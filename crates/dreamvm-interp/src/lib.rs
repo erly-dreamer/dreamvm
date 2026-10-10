@@ -95958,3 +95958,2918 @@ impl ResidentCodeMutationRetirementTransfer {
         )
     }
 }
+
+
+pub(crate) struct MapUpdateSettlementRequestOwnerFlight {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    live: usize,
+    y_extent: usize,
+    owner: ExecutionModuleDispatchBorrow,
+    _thread_bound: (),
+}
+impl crate::resident_owner_transfer::Custody for MapUpdateSettlementRequest {
+    type Flight = MapUpdateSettlementRequestOwnerFlight;
+    type Forward = ();
+    type Inverse = ();
+    fn prepare(
+        &self,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        Ok(((), ()))
+    }
+    fn prepare_restore(
+        _source: &Self::Flight,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        Ok(())
+    }
+    fn validate_restore(
+        _source: &Self::Flight,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let () = storage;
+        let MapUpdateSettlementRequest {
+            generation,
+            resume_ip,
+            live,
+            y_extent,
+            owner,
+            _thread_bound,
+        } = self;
+        MapUpdateSettlementRequestOwnerFlight {
+            generation,
+            resume_ip,
+            live,
+            y_extent,
+            owner,
+            _thread_bound: (),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let () = storage;
+        let MapUpdateSettlementRequestOwnerFlight {
+            generation,
+            resume_ip,
+            live,
+            y_extent,
+            owner,
+            _thread_bound,
+        } = source;
+        MapUpdateSettlementRequest {
+            generation,
+            resume_ip,
+            live,
+            y_extent,
+            owner,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+pub(crate) struct ResidentExceptionMaterializationRequestOwnerFlight {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    roots: Option<ResidentExceptionRootSelection>,
+    metadata: Option<ResidentExceptionInstallMetadata>,
+    plan: crate::resident_owner_transfer::Flight<Option<PreparedTermBuildPlan>>,
+    retry_writable_initialization: bool,
+    _thread_bound: (),
+}
+impl crate::resident_owner_transfer::Custody for ResidentExceptionMaterializationRequest {
+    type Flight = ResidentExceptionMaterializationRequestOwnerFlight;
+    type Forward = (crate::resident_owner_transfer::Forward<Option<PreparedTermBuildPlan>>,);
+    type Inverse = (crate::resident_owner_transfer::Inverse<Option<PreparedTermBuildPlan>>,);
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (plan_forward, plan_inverse) =
+            <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.plan, scope, lease,
+            )?;
+        Ok(((plan_forward,), (plan_inverse,)))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.plan, scope, lease)?;
+        Ok((plan_storage,))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::validate_restore(&source.plan, scope, lease)?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (plan_storage,) = storage;
+        let ResidentExceptionMaterializationRequest {
+            generation,
+            resume_ip,
+            roots,
+            metadata,
+            plan,
+            retry_writable_initialization,
+            _thread_bound,
+        } = self;
+        ResidentExceptionMaterializationRequestOwnerFlight {
+            generation,
+            resume_ip,
+            roots,
+            metadata,
+            plan:
+                <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(
+                    plan,
+                    plan_storage,
+                ),
+            retry_writable_initialization,
+            _thread_bound: (),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (plan_storage,) = storage;
+        let ResidentExceptionMaterializationRequestOwnerFlight {
+            generation,
+            resume_ip,
+            roots,
+            metadata,
+            plan,
+            retry_writable_initialization,
+            _thread_bound,
+        } = source;
+        ResidentExceptionMaterializationRequest {
+            generation,
+            resume_ip,
+            roots,
+            metadata,
+            plan:
+                <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(
+                    plan,
+                    plan_storage,
+                ),
+            retry_writable_initialization,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+pub(crate) struct ResidentExceptionUnwindRequestOwnerFlight {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    exception_root_count: usize,
+    class: dreamvm_error::Class,
+    flags: ExceptionFlags,
+    target: ResidentExceptionUnwindTarget,
+    exception_trace_start: usize,
+    exception_trace_mark_count: usize,
+    exception_trace_marks: Vec<ResidentExceptionFromMark>,
+    plan: crate::resident_owner_transfer::Flight<Option<PreparedTermBuildPlan>>,
+    _thread_bound: (),
+}
+impl crate::resident_owner_transfer::Custody for ResidentExceptionUnwindRequest {
+    type Flight = ResidentExceptionUnwindRequestOwnerFlight;
+    type Forward = (crate::resident_owner_transfer::Forward<Option<PreparedTermBuildPlan>>,);
+    type Inverse = (crate::resident_owner_transfer::Inverse<Option<PreparedTermBuildPlan>>,);
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (plan_forward, plan_inverse) =
+            <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.plan, scope, lease,
+            )?;
+        Ok(((plan_forward,), (plan_inverse,)))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let plan_storage = <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(&source.plan, scope, lease)?;
+        Ok((plan_storage,))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::validate_restore(&source.plan, scope, lease)?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (plan_storage,) = storage;
+        let ResidentExceptionUnwindRequest {
+            generation,
+            resume_ip,
+            exception_root_count,
+            class,
+            flags,
+            target,
+            exception_trace_start,
+            exception_trace_mark_count,
+            exception_trace_marks,
+            plan,
+            _thread_bound,
+        } = self;
+        ResidentExceptionUnwindRequestOwnerFlight {
+            generation,
+            resume_ip,
+            exception_root_count,
+            class,
+            flags,
+            target,
+            exception_trace_start,
+            exception_trace_mark_count,
+            exception_trace_marks,
+            plan:
+                <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::withdraw(
+                    plan,
+                    plan_storage,
+                ),
+            _thread_bound: (),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (plan_storage,) = storage;
+        let ResidentExceptionUnwindRequestOwnerFlight {
+            generation,
+            resume_ip,
+            exception_root_count,
+            class,
+            flags,
+            target,
+            exception_trace_start,
+            exception_trace_mark_count,
+            exception_trace_marks,
+            plan,
+            _thread_bound,
+        } = source;
+        ResidentExceptionUnwindRequest {
+            generation,
+            resume_ip,
+            exception_root_count,
+            class,
+            flags,
+            target,
+            exception_trace_start,
+            exception_trace_mark_count,
+            exception_trace_marks,
+            plan:
+                <Option<PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::restore(
+                    plan,
+                    plan_storage,
+                ),
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+pub(crate) struct ResidentProcessBifCompletionOwnerFlight {
+    call: crate::resident_owner_transfer::Flight<ResidentProcessBifCall>,
+    invocation: crate::resident_owner_transfer::Flight<ResidentStatelessBifInvocation>,
+    effect: Option<dreamvm_process::SelectedProcessBifEffect>,
+}
+impl crate::resident_owner_transfer::Custody for ResidentProcessBifCompletion {
+    type Flight = ResidentProcessBifCompletionOwnerFlight;
+    type Forward = (
+        crate::resident_owner_transfer::Forward<ResidentProcessBifCall>,
+        crate::resident_owner_transfer::Forward<ResidentStatelessBifInvocation>,
+    );
+    type Inverse = (
+        crate::resident_owner_transfer::Inverse<ResidentProcessBifCall>,
+        crate::resident_owner_transfer::Inverse<ResidentStatelessBifInvocation>,
+    );
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (call_forward, call_inverse) =
+            <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::prepare(
+                &self.call, scope, lease,
+            )?;
+        let (invocation_forward, invocation_inverse) =
+            <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::prepare(
+                &self.invocation,
+                scope,
+                lease,
+            )?;
+        Ok((
+            (call_forward, invocation_forward),
+            (call_inverse, invocation_inverse),
+        ))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let call_storage =
+            <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::prepare_restore(
+                &source.call,
+                scope,
+                lease,
+            )?;
+        let invocation_storage = <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::prepare_restore(&source.invocation, scope, lease)?;
+        Ok((call_storage, invocation_storage))
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.call,
+            scope,
+            lease,
+        )?;
+        <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::validate_restore(&source.invocation, scope, lease)?;
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (call_storage, invocation_storage) = storage;
+        let ResidentProcessBifCompletion {
+            call,
+            invocation,
+            effect,
+        } = self;
+        ResidentProcessBifCompletionOwnerFlight { call: <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::withdraw(call, call_storage), invocation: <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::withdraw(invocation, invocation_storage), effect }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (call_storage, invocation_storage) = storage;
+        let ResidentProcessBifCompletionOwnerFlight {
+            call,
+            invocation,
+            effect,
+        } = source;
+        ResidentProcessBifCompletion {
+            call: <ResidentProcessBifCall as crate::resident_owner_transfer::Custody>::restore(
+                call,
+                call_storage,
+            ),
+            invocation:
+                <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::restore(
+                    invocation,
+                    invocation_storage,
+                ),
+            effect,
+        }
+    }
+}
+
+pub(crate) struct WritableConstructionSettlementRequestOwnerFlight {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    live: usize,
+    _thread_bound: (),
+}
+impl crate::resident_owner_transfer::Custody for WritableConstructionSettlementRequest {
+    type Flight = WritableConstructionSettlementRequestOwnerFlight;
+    type Forward = ();
+    type Inverse = ();
+    fn prepare(
+        &self,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        Ok(((), ()))
+    }
+    fn prepare_restore(
+        _source: &Self::Flight,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        Ok(())
+    }
+    fn validate_restore(
+        _source: &Self::Flight,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let () = storage;
+        let WritableConstructionSettlementRequest {
+            generation,
+            resume_ip,
+            live,
+            _thread_bound,
+        } = self;
+        WritableConstructionSettlementRequestOwnerFlight {
+            generation,
+            resume_ip,
+            live,
+            _thread_bound: (),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let () = storage;
+        let WritableConstructionSettlementRequestOwnerFlight {
+            generation,
+            resume_ip,
+            live,
+            _thread_bound,
+        } = source;
+        WritableConstructionSettlementRequest {
+            generation,
+            resume_ip,
+            live,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+pub(crate) struct WritableInitializationRequestOwnerFlight {
+    resume_ip: usize,
+    capacity: usize,
+    x_extent: usize,
+    y_extent: usize,
+    _thread_bound: (),
+}
+impl crate::resident_owner_transfer::Custody for WritableInitializationRequest {
+    type Flight = WritableInitializationRequestOwnerFlight;
+    type Forward = ();
+    type Inverse = ();
+    fn prepare(
+        &self,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        Ok(((), ()))
+    }
+    fn prepare_restore(
+        _source: &Self::Flight,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        Ok(())
+    }
+    fn validate_restore(
+        _source: &Self::Flight,
+        _scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        Ok(())
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let () = storage;
+        let WritableInitializationRequest {
+            resume_ip,
+            capacity,
+            x_extent,
+            y_extent,
+            _thread_bound,
+        } = self;
+        WritableInitializationRequestOwnerFlight {
+            resume_ip,
+            capacity,
+            x_extent,
+            y_extent,
+            _thread_bound: (),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let () = storage;
+        let WritableInitializationRequestOwnerFlight {
+            resume_ip,
+            capacity,
+            x_extent,
+            y_extent,
+            _thread_bound,
+        } = source;
+        WritableInitializationRequest {
+            resume_ip,
+            capacity,
+            x_extent,
+            y_extent,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+pub(crate) enum InterpErrorOwnerFlight {
+    InstructionPointerOutOfRange {
+        ip: usize,
+        module: String,
+    },
+    UnsupportedInstruction {
+        opcode: u32,
+        name: &'static str,
+    },
+    ForeignActivatedOperand,
+    MissingLexicalTermLender,
+    LexicalSemanticWorkspaceRequested {
+        resume_ip: usize,
+    },
+    MalformedLexicalOperand,
+    LexicalSemanticService {
+        resume_ip: usize,
+        allocation_retry: bool,
+    },
+    LexicalSemanticRootRequested {
+        resume_ip: usize,
+        admission: LexicalSemanticRootAdmission,
+    },
+    LexicalSemanticFailure(PreparedLexicalSemanticWorkspaceRejection),
+    GetMapElementsSettlementRequested {
+        request: GetMapElementsSettlementRequest,
+    },
+    GetMapElementsSettlementFailed(GetMapElementsSettlementFailure),
+    MapUpdateSettlementRequested {
+        request: crate::resident_owner_transfer::Flight<MapUpdateSettlementRequest>,
+    },
+    MapUpdateSettlementFailed(MapUpdateSettlementFailure),
+    ResidentNifInitSettlementRequested {
+        request: ResidentNifInitRequest,
+    },
+    ResidentNifInitSettlementFailed(ResidentNifInitFailure),
+    WritableConstructionSettlementRequested {
+        request: crate::resident_owner_transfer::Flight<WritableConstructionSettlementRequest>,
+    },
+    WritableConstructionSettlementFailed(WritableConstructionSettlementFailure),
+    WritableInitializationRequested {
+        request: crate::resident_owner_transfer::Flight<WritableInitializationRequest>,
+    },
+    WritableInitializationFailed(WritableInitializationFailure),
+    SelectedTracePatternSourceRequested {
+        request: SelectedTracePatternSourceRequest,
+    },
+    SelectedCallTraceEmissionRequested {
+        request: SelectedCallTraceEmissionRequest,
+    },
+    SelectedSendRequested {
+        request: SelectedSendRequest,
+    },
+    SelectedSendOptionsPending {
+        resume_ip: usize,
+    },
+    RuntimeDebuggerSendRequested {
+        request: RuntimeDebuggerSendRequest,
+    },
+    SelectedInetControlRequested {
+        request: SelectedInetControlRequest,
+    },
+    SelectedTraceSemanticService {
+        resume_ip: usize,
+        allocation_retry: bool,
+    },
+    SelectedTracePatternSourceFailed(SelectedTracePatternSourceFailure),
+    SelectedMatchSpecSourceFailed(SelectedMatchSpecSourceFailure),
+    SelectedCallTraceEmissionFailed(SelectedCallTraceEmissionFailure),
+    SelectedSendFailed(SelectedSendFailure),
+    InlineApplyContinuationRequired,
+    InvalidLabel(Label),
+    GuardFailedNoBranch,
+    OwnedUncaughtException(OwnedUncaughtException),
+    RegisterOutOfBounds {
+        reg: Register,
+    },
+    FunctionNotFound {
+        name: AtomIndex,
+        arity: u32,
+    },
+    WaitingForMessage {
+        resume_ip: usize,
+    },
+    Yielded {
+        resume_ip: usize,
+    },
+    ResidentSourceRetirementRequired {
+        resume_ip: usize,
+    },
+    ResidentYieldingBifReady,
+    OperandMaterializationRequested {
+        request: OperandMaterializationRequest,
+    },
+    OperandMaterializationFailed(OperandMaterializationFailure),
+    ListDeconstructionRequested {
+        request: ListDeconstructionRequest,
+    },
+    ListDeconstructionFailed(ListDeconstructionFailure),
+    TupleElementProjectionRequested {
+        request: TupleElementProjectionRequest,
+    },
+    TupleElementProjectionFailed(TupleElementProjectionFailure),
+    UpdateRecordMaterializationRequested {
+        request: UpdateRecordMaterializationRequest,
+    },
+    UpdateRecordMaterializationFailed(UpdateRecordMaterializationFailure),
+    PersistentTermSettlementRequested {
+        request: ResidentPersistentTermRequest,
+    },
+    PersistentTermSettlementFailed(ResidentPersistentTermFailure),
+    EtsSettlementRequested {
+        request: ResidentEtsRequest,
+    },
+    EtsSettlementFailed(ResidentEtsFailure),
+    ResidentReceiveRemovalRequested {
+        request: ResidentReceiveRemovalRequest,
+    },
+    ResidentReceiveService {
+        resume_ip: usize,
+        allocation_retry: bool,
+    },
+    ResidentReceiveFailed(ResidentReceiveFailure),
+    SelectValMaterializationRequested {
+        request: SelectValMaterializationRequest,
+    },
+    SelectValMaterializationFailed(SelectValMaterializationFailure),
+    PutRecordMaterializationRequested {
+        request: PutRecordMaterializationRequest,
+    },
+    PutRecordMaterializationFailed(PutRecordMaterializationFailure),
+    ModuleInfoMaterializationRequested {
+        request: ModuleInfoMaterializationRequest,
+    },
+    ModuleInfoMaterializationFailed(ModuleInfoMaterializationFailure),
+    ResidentExceptionMaterializationRequested {
+        request: crate::resident_owner_transfer::Flight<ResidentExceptionMaterializationRequest>,
+    },
+    ResidentExceptionMaterializationFailed(ResidentExceptionMaterializationFailure),
+    ResidentExceptionUnwindRequested {
+        request: crate::resident_owner_transfer::Flight<ResidentExceptionUnwindRequest>,
+    },
+    ResidentExceptionUnwindFailed(ResidentExceptionUnwindFailure),
+    ResidentExceptionUncaughtReady {
+        terminal: ResidentExceptionUncaughtTerminal,
+    },
+    ResidentExceptionReady,
+    StatelessBifDispatchRequested {
+        request: ResidentStatelessBifRequest,
+    },
+    PutListConstructionRequested {
+        request: ResidentPutListRequest,
+    },
+    PutTupleConstructionRequested {
+        request: ResidentPutTupleRequest,
+    },
+    ProcessBifSettlementReady {
+        completion: crate::resident_owner_transfer::Flight<ResidentProcessBifCompletion>,
+    },
+    ProcessBifPrepublicationFailed {
+        failure: ResidentStatelessBifFailure,
+    },
+    ProcessBifNotHandled,
+    ResidentPortSettlementRequested {
+        request: crate::resident_owner_transfer::Flight<ResidentPortSettlementRequest>,
+    },
+    ResidentPortPrepublicationFailed {
+        failure: ResidentStatelessBifFailure,
+    },
+    StatelessBifDispatchFailed(ResidentStatelessBifFailure),
+    ResidentIntrospectAdmissionFailed,
+    ResidentInternalSystemTaskAdmissionFailed,
+    ResidentInternalSystemTaskServiceBoundary,
+    ResidentIntrospectServiceBoundary,
+    ResidentSignalServiceBoundary,
+    WaitingForTimeout {
+        resume_ip: usize,
+        timeout_ip: usize,
+        timeout_ms: u64,
+    },
+    Trapped {
+        resume_ip: usize,
+        future: DebugFuture,
+    },
+    CallablePurgePending {
+        resume_ip: usize,
+    },
+    ModuleActivationPending {
+        resume_ip: usize,
+    },
+    ModuleActivationRetryInstallFailed,
+    Hibernate {
+        continuation: HibernateContinuation,
+    },
+    ModuleNotLoaded {
+        module: AtomIndex,
+        resume_ip: usize,
+    },
+    HaltCalled,
+    OwnedExit {
+        reason: OwnedTerm,
+    },
+}
+pub(crate) enum InterpErrorOwnerForwardStorage {
+    InstructionPointerOutOfRange {},
+    UnsupportedInstruction {},
+    ForeignActivatedOperand {},
+    MissingLexicalTermLender {},
+    LexicalSemanticWorkspaceRequested {},
+    MalformedLexicalOperand {},
+    LexicalSemanticService {},
+    LexicalSemanticRootRequested {},
+    LexicalSemanticFailure {},
+    GetMapElementsSettlementRequested {},
+    GetMapElementsSettlementFailed {},
+    MapUpdateSettlementRequested {
+        request: crate::resident_owner_transfer::Forward<MapUpdateSettlementRequest>,
+    },
+    MapUpdateSettlementFailed {},
+    ResidentNifInitSettlementRequested {},
+    ResidentNifInitSettlementFailed {},
+    WritableConstructionSettlementRequested {
+        request: crate::resident_owner_transfer::Forward<WritableConstructionSettlementRequest>,
+    },
+    WritableConstructionSettlementFailed {},
+    WritableInitializationRequested {
+        request: crate::resident_owner_transfer::Forward<WritableInitializationRequest>,
+    },
+    WritableInitializationFailed {},
+    SelectedTracePatternSourceRequested {},
+    SelectedCallTraceEmissionRequested {},
+    SelectedSendRequested {},
+    SelectedSendOptionsPending {},
+    RuntimeDebuggerSendRequested {},
+    SelectedInetControlRequested {},
+    SelectedTraceSemanticService {},
+    SelectedTracePatternSourceFailed {},
+    SelectedMatchSpecSourceFailed {},
+    SelectedCallTraceEmissionFailed {},
+    SelectedSendFailed {},
+    InlineApplyContinuationRequired {},
+    InvalidLabel {},
+    GuardFailedNoBranch {},
+    OwnedUncaughtException {},
+    RegisterOutOfBounds {},
+    FunctionNotFound {},
+    WaitingForMessage {},
+    Yielded {},
+    ResidentSourceRetirementRequired {},
+    ResidentYieldingBifReady {},
+    OperandMaterializationRequested {},
+    OperandMaterializationFailed {},
+    ListDeconstructionRequested {},
+    ListDeconstructionFailed {},
+    TupleElementProjectionRequested {},
+    TupleElementProjectionFailed {},
+    UpdateRecordMaterializationRequested {},
+    UpdateRecordMaterializationFailed {},
+    PersistentTermSettlementRequested {},
+    PersistentTermSettlementFailed {},
+    EtsSettlementRequested {},
+    EtsSettlementFailed {},
+    ResidentReceiveRemovalRequested {},
+    ResidentReceiveService {},
+    ResidentReceiveFailed {},
+    SelectValMaterializationRequested {},
+    SelectValMaterializationFailed {},
+    PutRecordMaterializationRequested {},
+    PutRecordMaterializationFailed {},
+    ModuleInfoMaterializationRequested {},
+    ModuleInfoMaterializationFailed {},
+    ResidentExceptionMaterializationRequested {
+        request: crate::resident_owner_transfer::Forward<ResidentExceptionMaterializationRequest>,
+    },
+    ResidentExceptionMaterializationFailed {},
+    ResidentExceptionUnwindRequested {
+        request: crate::resident_owner_transfer::Forward<ResidentExceptionUnwindRequest>,
+    },
+    ResidentExceptionUnwindFailed {},
+    ResidentExceptionUncaughtReady {},
+    ResidentExceptionReady {},
+    StatelessBifDispatchRequested {},
+    PutListConstructionRequested {},
+    PutTupleConstructionRequested {},
+    ProcessBifSettlementReady {
+        completion: crate::resident_owner_transfer::Forward<ResidentProcessBifCompletion>,
+    },
+    ProcessBifPrepublicationFailed {},
+    ProcessBifNotHandled {},
+    ResidentPortSettlementRequested {
+        request: crate::resident_owner_transfer::Forward<ResidentPortSettlementRequest>,
+    },
+    ResidentPortPrepublicationFailed {},
+    StatelessBifDispatchFailed {},
+    ResidentIntrospectAdmissionFailed {},
+    ResidentInternalSystemTaskAdmissionFailed {},
+    ResidentInternalSystemTaskServiceBoundary {},
+    ResidentIntrospectServiceBoundary {},
+    ResidentSignalServiceBoundary {},
+    WaitingForTimeout {},
+    Trapped {},
+    CallablePurgePending {},
+    ModuleActivationPending {},
+    ModuleActivationRetryInstallFailed {},
+    Hibernate {},
+    ModuleNotLoaded {},
+    HaltCalled {},
+    OwnedExit {},
+}
+pub(crate) enum InterpErrorOwnerInverseStorage {
+    InstructionPointerOutOfRange {},
+    UnsupportedInstruction {},
+    ForeignActivatedOperand {},
+    MissingLexicalTermLender {},
+    LexicalSemanticWorkspaceRequested {},
+    MalformedLexicalOperand {},
+    LexicalSemanticService {},
+    LexicalSemanticRootRequested {},
+    LexicalSemanticFailure {},
+    GetMapElementsSettlementRequested {},
+    GetMapElementsSettlementFailed {},
+    MapUpdateSettlementRequested {
+        request: crate::resident_owner_transfer::Inverse<MapUpdateSettlementRequest>,
+    },
+    MapUpdateSettlementFailed {},
+    ResidentNifInitSettlementRequested {},
+    ResidentNifInitSettlementFailed {},
+    WritableConstructionSettlementRequested {
+        request: crate::resident_owner_transfer::Inverse<WritableConstructionSettlementRequest>,
+    },
+    WritableConstructionSettlementFailed {},
+    WritableInitializationRequested {
+        request: crate::resident_owner_transfer::Inverse<WritableInitializationRequest>,
+    },
+    WritableInitializationFailed {},
+    SelectedTracePatternSourceRequested {},
+    SelectedCallTraceEmissionRequested {},
+    SelectedSendRequested {},
+    SelectedSendOptionsPending {},
+    RuntimeDebuggerSendRequested {},
+    SelectedInetControlRequested {},
+    SelectedTraceSemanticService {},
+    SelectedTracePatternSourceFailed {},
+    SelectedMatchSpecSourceFailed {},
+    SelectedCallTraceEmissionFailed {},
+    SelectedSendFailed {},
+    InlineApplyContinuationRequired {},
+    InvalidLabel {},
+    GuardFailedNoBranch {},
+    OwnedUncaughtException {},
+    RegisterOutOfBounds {},
+    FunctionNotFound {},
+    WaitingForMessage {},
+    Yielded {},
+    ResidentSourceRetirementRequired {},
+    ResidentYieldingBifReady {},
+    OperandMaterializationRequested {},
+    OperandMaterializationFailed {},
+    ListDeconstructionRequested {},
+    ListDeconstructionFailed {},
+    TupleElementProjectionRequested {},
+    TupleElementProjectionFailed {},
+    UpdateRecordMaterializationRequested {},
+    UpdateRecordMaterializationFailed {},
+    PersistentTermSettlementRequested {},
+    PersistentTermSettlementFailed {},
+    EtsSettlementRequested {},
+    EtsSettlementFailed {},
+    ResidentReceiveRemovalRequested {},
+    ResidentReceiveService {},
+    ResidentReceiveFailed {},
+    SelectValMaterializationRequested {},
+    SelectValMaterializationFailed {},
+    PutRecordMaterializationRequested {},
+    PutRecordMaterializationFailed {},
+    ModuleInfoMaterializationRequested {},
+    ModuleInfoMaterializationFailed {},
+    ResidentExceptionMaterializationRequested {
+        request: crate::resident_owner_transfer::Inverse<ResidentExceptionMaterializationRequest>,
+    },
+    ResidentExceptionMaterializationFailed {},
+    ResidentExceptionUnwindRequested {
+        request: crate::resident_owner_transfer::Inverse<ResidentExceptionUnwindRequest>,
+    },
+    ResidentExceptionUnwindFailed {},
+    ResidentExceptionUncaughtReady {},
+    ResidentExceptionReady {},
+    StatelessBifDispatchRequested {},
+    PutListConstructionRequested {},
+    PutTupleConstructionRequested {},
+    ProcessBifSettlementReady {
+        completion: crate::resident_owner_transfer::Inverse<ResidentProcessBifCompletion>,
+    },
+    ProcessBifPrepublicationFailed {},
+    ProcessBifNotHandled {},
+    ResidentPortSettlementRequested {
+        request: crate::resident_owner_transfer::Inverse<ResidentPortSettlementRequest>,
+    },
+    ResidentPortPrepublicationFailed {},
+    StatelessBifDispatchFailed {},
+    ResidentIntrospectAdmissionFailed {},
+    ResidentInternalSystemTaskAdmissionFailed {},
+    ResidentInternalSystemTaskServiceBoundary {},
+    ResidentIntrospectServiceBoundary {},
+    ResidentSignalServiceBoundary {},
+    WaitingForTimeout {},
+    Trapped {},
+    CallablePurgePending {},
+    ModuleActivationPending {},
+    ModuleActivationRetryInstallFailed {},
+    Hibernate {},
+    ModuleNotLoaded {},
+    HaltCalled {},
+    OwnedExit {},
+}
+impl crate::resident_owner_transfer::Custody for InterpError {
+    type Flight = InterpErrorOwnerFlight;
+    type Forward = InterpErrorOwnerForwardStorage;
+    type Inverse = InterpErrorOwnerInverseStorage;
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        match self {
+            InterpError::InstructionPointerOutOfRange { .. } => Ok((
+                InterpErrorOwnerForwardStorage::InstructionPointerOutOfRange {},
+                InterpErrorOwnerInverseStorage::InstructionPointerOutOfRange {},
+            )),
+            InterpError::UnsupportedInstruction { .. } => Ok((
+                InterpErrorOwnerForwardStorage::UnsupportedInstruction {},
+                InterpErrorOwnerInverseStorage::UnsupportedInstruction {},
+            )),
+            InterpError::ForeignActivatedOperand => Ok((
+                InterpErrorOwnerForwardStorage::ForeignActivatedOperand {},
+                InterpErrorOwnerInverseStorage::ForeignActivatedOperand {},
+            )),
+            InterpError::MissingLexicalTermLender => Ok((
+                InterpErrorOwnerForwardStorage::MissingLexicalTermLender {},
+                InterpErrorOwnerInverseStorage::MissingLexicalTermLender {},
+            )),
+            InterpError::LexicalSemanticWorkspaceRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::LexicalSemanticWorkspaceRequested {},
+                InterpErrorOwnerInverseStorage::LexicalSemanticWorkspaceRequested {},
+            )),
+            InterpError::MalformedLexicalOperand => Ok((
+                InterpErrorOwnerForwardStorage::MalformedLexicalOperand {},
+                InterpErrorOwnerInverseStorage::MalformedLexicalOperand {},
+            )),
+            InterpError::LexicalSemanticService { .. } => Ok((
+                InterpErrorOwnerForwardStorage::LexicalSemanticService {},
+                InterpErrorOwnerInverseStorage::LexicalSemanticService {},
+            )),
+            InterpError::LexicalSemanticRootRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::LexicalSemanticRootRequested {},
+                InterpErrorOwnerInverseStorage::LexicalSemanticRootRequested {},
+            )),
+            InterpError::LexicalSemanticFailure(_) => Ok((
+                InterpErrorOwnerForwardStorage::LexicalSemanticFailure {},
+                InterpErrorOwnerInverseStorage::LexicalSemanticFailure {},
+            )),
+            InterpError::GetMapElementsSettlementRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::GetMapElementsSettlementRequested {},
+                InterpErrorOwnerInverseStorage::GetMapElementsSettlementRequested {},
+            )),
+            InterpError::GetMapElementsSettlementFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::GetMapElementsSettlementFailed {},
+                InterpErrorOwnerInverseStorage::GetMapElementsSettlementFailed {},
+            )),
+            InterpError::MapUpdateSettlementRequested { request, .. } => {
+                let (request_forward, request_inverse) = <MapUpdateSettlementRequest as crate::resident_owner_transfer::Custody>::prepare(request, scope, lease)?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::MapUpdateSettlementRequested {
+                        request: request_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::MapUpdateSettlementRequested {
+                        request: request_inverse,
+                    },
+                ))
+            }
+            InterpError::MapUpdateSettlementFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::MapUpdateSettlementFailed {},
+                InterpErrorOwnerInverseStorage::MapUpdateSettlementFailed {},
+            )),
+            InterpError::ResidentNifInitSettlementRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ResidentNifInitSettlementRequested {},
+                InterpErrorOwnerInverseStorage::ResidentNifInitSettlementRequested {},
+            )),
+            InterpError::ResidentNifInitSettlementFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::ResidentNifInitSettlementFailed {},
+                InterpErrorOwnerInverseStorage::ResidentNifInitSettlementFailed {},
+            )),
+            InterpError::WritableConstructionSettlementRequested { request, .. } => {
+                let (request_forward, request_inverse) = <WritableConstructionSettlementRequest as crate::resident_owner_transfer::Custody>::prepare(request, scope, lease)?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::WritableConstructionSettlementRequested {
+                        request: request_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::WritableConstructionSettlementRequested {
+                        request: request_inverse,
+                    },
+                ))
+            }
+            InterpError::WritableConstructionSettlementFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::WritableConstructionSettlementFailed {},
+                InterpErrorOwnerInverseStorage::WritableConstructionSettlementFailed {},
+            )),
+            InterpError::WritableInitializationRequested { request, .. } => {
+                let (request_forward, request_inverse) = <WritableInitializationRequest as crate::resident_owner_transfer::Custody>::prepare(request, scope, lease)?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::WritableInitializationRequested {
+                        request: request_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::WritableInitializationRequested {
+                        request: request_inverse,
+                    },
+                ))
+            }
+            InterpError::WritableInitializationFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::WritableInitializationFailed {},
+                InterpErrorOwnerInverseStorage::WritableInitializationFailed {},
+            )),
+            InterpError::SelectedTracePatternSourceRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::SelectedTracePatternSourceRequested {},
+                InterpErrorOwnerInverseStorage::SelectedTracePatternSourceRequested {},
+            )),
+            InterpError::SelectedCallTraceEmissionRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::SelectedCallTraceEmissionRequested {},
+                InterpErrorOwnerInverseStorage::SelectedCallTraceEmissionRequested {},
+            )),
+            InterpError::SelectedSendRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::SelectedSendRequested {},
+                InterpErrorOwnerInverseStorage::SelectedSendRequested {},
+            )),
+            InterpError::SelectedSendOptionsPending { .. } => Ok((
+                InterpErrorOwnerForwardStorage::SelectedSendOptionsPending {},
+                InterpErrorOwnerInverseStorage::SelectedSendOptionsPending {},
+            )),
+            InterpError::RuntimeDebuggerSendRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::RuntimeDebuggerSendRequested {},
+                InterpErrorOwnerInverseStorage::RuntimeDebuggerSendRequested {},
+            )),
+            InterpError::SelectedInetControlRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::SelectedInetControlRequested {},
+                InterpErrorOwnerInverseStorage::SelectedInetControlRequested {},
+            )),
+            InterpError::SelectedTraceSemanticService { .. } => Ok((
+                InterpErrorOwnerForwardStorage::SelectedTraceSemanticService {},
+                InterpErrorOwnerInverseStorage::SelectedTraceSemanticService {},
+            )),
+            InterpError::SelectedTracePatternSourceFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::SelectedTracePatternSourceFailed {},
+                InterpErrorOwnerInverseStorage::SelectedTracePatternSourceFailed {},
+            )),
+            InterpError::SelectedMatchSpecSourceFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::SelectedMatchSpecSourceFailed {},
+                InterpErrorOwnerInverseStorage::SelectedMatchSpecSourceFailed {},
+            )),
+            InterpError::SelectedCallTraceEmissionFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::SelectedCallTraceEmissionFailed {},
+                InterpErrorOwnerInverseStorage::SelectedCallTraceEmissionFailed {},
+            )),
+            InterpError::SelectedSendFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::SelectedSendFailed {},
+                InterpErrorOwnerInverseStorage::SelectedSendFailed {},
+            )),
+            InterpError::InlineApplyContinuationRequired => Ok((
+                InterpErrorOwnerForwardStorage::InlineApplyContinuationRequired {},
+                InterpErrorOwnerInverseStorage::InlineApplyContinuationRequired {},
+            )),
+            InterpError::InvalidLabel(_) => Ok((
+                InterpErrorOwnerForwardStorage::InvalidLabel {},
+                InterpErrorOwnerInverseStorage::InvalidLabel {},
+            )),
+            InterpError::GuardFailedNoBranch => Ok((
+                InterpErrorOwnerForwardStorage::GuardFailedNoBranch {},
+                InterpErrorOwnerInverseStorage::GuardFailedNoBranch {},
+            )),
+            InterpError::OwnedUncaughtException(_) => Ok((
+                InterpErrorOwnerForwardStorage::OwnedUncaughtException {},
+                InterpErrorOwnerInverseStorage::OwnedUncaughtException {},
+            )),
+            InterpError::RegisterOutOfBounds { .. } => Ok((
+                InterpErrorOwnerForwardStorage::RegisterOutOfBounds {},
+                InterpErrorOwnerInverseStorage::RegisterOutOfBounds {},
+            )),
+            InterpError::FunctionNotFound { .. } => Ok((
+                InterpErrorOwnerForwardStorage::FunctionNotFound {},
+                InterpErrorOwnerInverseStorage::FunctionNotFound {},
+            )),
+            InterpError::WaitingForMessage { .. } => Ok((
+                InterpErrorOwnerForwardStorage::WaitingForMessage {},
+                InterpErrorOwnerInverseStorage::WaitingForMessage {},
+            )),
+            InterpError::Yielded { .. } => Ok((
+                InterpErrorOwnerForwardStorage::Yielded {},
+                InterpErrorOwnerInverseStorage::Yielded {},
+            )),
+            InterpError::ResidentSourceRetirementRequired { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ResidentSourceRetirementRequired {},
+                InterpErrorOwnerInverseStorage::ResidentSourceRetirementRequired {},
+            )),
+            InterpError::ResidentYieldingBifReady => Ok((
+                InterpErrorOwnerForwardStorage::ResidentYieldingBifReady {},
+                InterpErrorOwnerInverseStorage::ResidentYieldingBifReady {},
+            )),
+            InterpError::OperandMaterializationRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::OperandMaterializationRequested {},
+                InterpErrorOwnerInverseStorage::OperandMaterializationRequested {},
+            )),
+            InterpError::OperandMaterializationFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::OperandMaterializationFailed {},
+                InterpErrorOwnerInverseStorage::OperandMaterializationFailed {},
+            )),
+            InterpError::ListDeconstructionRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ListDeconstructionRequested {},
+                InterpErrorOwnerInverseStorage::ListDeconstructionRequested {},
+            )),
+            InterpError::ListDeconstructionFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::ListDeconstructionFailed {},
+                InterpErrorOwnerInverseStorage::ListDeconstructionFailed {},
+            )),
+            InterpError::TupleElementProjectionRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::TupleElementProjectionRequested {},
+                InterpErrorOwnerInverseStorage::TupleElementProjectionRequested {},
+            )),
+            InterpError::TupleElementProjectionFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::TupleElementProjectionFailed {},
+                InterpErrorOwnerInverseStorage::TupleElementProjectionFailed {},
+            )),
+            InterpError::UpdateRecordMaterializationRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::UpdateRecordMaterializationRequested {},
+                InterpErrorOwnerInverseStorage::UpdateRecordMaterializationRequested {},
+            )),
+            InterpError::UpdateRecordMaterializationFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::UpdateRecordMaterializationFailed {},
+                InterpErrorOwnerInverseStorage::UpdateRecordMaterializationFailed {},
+            )),
+            InterpError::PersistentTermSettlementRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::PersistentTermSettlementRequested {},
+                InterpErrorOwnerInverseStorage::PersistentTermSettlementRequested {},
+            )),
+            InterpError::PersistentTermSettlementFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::PersistentTermSettlementFailed {},
+                InterpErrorOwnerInverseStorage::PersistentTermSettlementFailed {},
+            )),
+            InterpError::EtsSettlementRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::EtsSettlementRequested {},
+                InterpErrorOwnerInverseStorage::EtsSettlementRequested {},
+            )),
+            InterpError::EtsSettlementFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::EtsSettlementFailed {},
+                InterpErrorOwnerInverseStorage::EtsSettlementFailed {},
+            )),
+            InterpError::ResidentReceiveRemovalRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ResidentReceiveRemovalRequested {},
+                InterpErrorOwnerInverseStorage::ResidentReceiveRemovalRequested {},
+            )),
+            InterpError::ResidentReceiveService { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ResidentReceiveService {},
+                InterpErrorOwnerInverseStorage::ResidentReceiveService {},
+            )),
+            InterpError::ResidentReceiveFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::ResidentReceiveFailed {},
+                InterpErrorOwnerInverseStorage::ResidentReceiveFailed {},
+            )),
+            InterpError::SelectValMaterializationRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::SelectValMaterializationRequested {},
+                InterpErrorOwnerInverseStorage::SelectValMaterializationRequested {},
+            )),
+            InterpError::SelectValMaterializationFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::SelectValMaterializationFailed {},
+                InterpErrorOwnerInverseStorage::SelectValMaterializationFailed {},
+            )),
+            InterpError::PutRecordMaterializationRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::PutRecordMaterializationRequested {},
+                InterpErrorOwnerInverseStorage::PutRecordMaterializationRequested {},
+            )),
+            InterpError::PutRecordMaterializationFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::PutRecordMaterializationFailed {},
+                InterpErrorOwnerInverseStorage::PutRecordMaterializationFailed {},
+            )),
+            InterpError::ModuleInfoMaterializationRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ModuleInfoMaterializationRequested {},
+                InterpErrorOwnerInverseStorage::ModuleInfoMaterializationRequested {},
+            )),
+            InterpError::ModuleInfoMaterializationFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::ModuleInfoMaterializationFailed {},
+                InterpErrorOwnerInverseStorage::ModuleInfoMaterializationFailed {},
+            )),
+            InterpError::ResidentExceptionMaterializationRequested { request, .. } => {
+                let (request_forward, request_inverse) = <ResidentExceptionMaterializationRequest as crate::resident_owner_transfer::Custody>::prepare(request, scope, lease)?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::ResidentExceptionMaterializationRequested {
+                        request: request_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::ResidentExceptionMaterializationRequested {
+                        request: request_inverse,
+                    },
+                ))
+            }
+            InterpError::ResidentExceptionMaterializationFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::ResidentExceptionMaterializationFailed {},
+                InterpErrorOwnerInverseStorage::ResidentExceptionMaterializationFailed {},
+            )),
+            InterpError::ResidentExceptionUnwindRequested { request, .. } => {
+                let (request_forward, request_inverse) = <ResidentExceptionUnwindRequest as crate::resident_owner_transfer::Custody>::prepare(request, scope, lease)?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::ResidentExceptionUnwindRequested {
+                        request: request_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::ResidentExceptionUnwindRequested {
+                        request: request_inverse,
+                    },
+                ))
+            }
+            InterpError::ResidentExceptionUnwindFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::ResidentExceptionUnwindFailed {},
+                InterpErrorOwnerInverseStorage::ResidentExceptionUnwindFailed {},
+            )),
+            InterpError::ResidentExceptionUncaughtReady { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ResidentExceptionUncaughtReady {},
+                InterpErrorOwnerInverseStorage::ResidentExceptionUncaughtReady {},
+            )),
+            InterpError::ResidentExceptionReady => Ok((
+                InterpErrorOwnerForwardStorage::ResidentExceptionReady {},
+                InterpErrorOwnerInverseStorage::ResidentExceptionReady {},
+            )),
+            InterpError::StatelessBifDispatchRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::StatelessBifDispatchRequested {},
+                InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {},
+            )),
+            InterpError::PutListConstructionRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::PutListConstructionRequested {},
+                InterpErrorOwnerInverseStorage::PutListConstructionRequested {},
+            )),
+            InterpError::PutTupleConstructionRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::PutTupleConstructionRequested {},
+                InterpErrorOwnerInverseStorage::PutTupleConstructionRequested {},
+            )),
+            InterpError::ProcessBifSettlementReady { completion, .. } => {
+                let (completion_forward, completion_inverse) = <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::prepare(completion, scope, lease)?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::ProcessBifSettlementReady {
+                        completion: completion_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::ProcessBifSettlementReady {
+                        completion: completion_inverse,
+                    },
+                ))
+            }
+            InterpError::ProcessBifPrepublicationFailed { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ProcessBifPrepublicationFailed {},
+                InterpErrorOwnerInverseStorage::ProcessBifPrepublicationFailed {},
+            )),
+            InterpError::ProcessBifNotHandled => Ok((
+                InterpErrorOwnerForwardStorage::ProcessBifNotHandled {},
+                InterpErrorOwnerInverseStorage::ProcessBifNotHandled {},
+            )),
+            InterpError::ResidentPortSettlementRequested { request, .. } => {
+                let (request_forward, request_inverse) = <ResidentPortSettlementRequest as crate::resident_owner_transfer::Custody>::prepare(request, scope, lease)?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::ResidentPortSettlementRequested {
+                        request: request_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::ResidentPortSettlementRequested {
+                        request: request_inverse,
+                    },
+                ))
+            }
+            InterpError::ResidentPortPrepublicationFailed { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ResidentPortPrepublicationFailed {},
+                InterpErrorOwnerInverseStorage::ResidentPortPrepublicationFailed {},
+            )),
+            InterpError::StatelessBifDispatchFailed(_) => Ok((
+                InterpErrorOwnerForwardStorage::StatelessBifDispatchFailed {},
+                InterpErrorOwnerInverseStorage::StatelessBifDispatchFailed {},
+            )),
+            InterpError::ResidentIntrospectAdmissionFailed => Ok((
+                InterpErrorOwnerForwardStorage::ResidentIntrospectAdmissionFailed {},
+                InterpErrorOwnerInverseStorage::ResidentIntrospectAdmissionFailed {},
+            )),
+            InterpError::ResidentInternalSystemTaskAdmissionFailed => Ok((
+                InterpErrorOwnerForwardStorage::ResidentInternalSystemTaskAdmissionFailed {},
+                InterpErrorOwnerInverseStorage::ResidentInternalSystemTaskAdmissionFailed {},
+            )),
+            InterpError::ResidentInternalSystemTaskServiceBoundary => Ok((
+                InterpErrorOwnerForwardStorage::ResidentInternalSystemTaskServiceBoundary {},
+                InterpErrorOwnerInverseStorage::ResidentInternalSystemTaskServiceBoundary {},
+            )),
+            InterpError::ResidentIntrospectServiceBoundary => Ok((
+                InterpErrorOwnerForwardStorage::ResidentIntrospectServiceBoundary {},
+                InterpErrorOwnerInverseStorage::ResidentIntrospectServiceBoundary {},
+            )),
+            InterpError::ResidentSignalServiceBoundary => Ok((
+                InterpErrorOwnerForwardStorage::ResidentSignalServiceBoundary {},
+                InterpErrorOwnerInverseStorage::ResidentSignalServiceBoundary {},
+            )),
+            InterpError::WaitingForTimeout { .. } => Ok((
+                InterpErrorOwnerForwardStorage::WaitingForTimeout {},
+                InterpErrorOwnerInverseStorage::WaitingForTimeout {},
+            )),
+            InterpError::Trapped { .. } => Ok((
+                InterpErrorOwnerForwardStorage::Trapped {},
+                InterpErrorOwnerInverseStorage::Trapped {},
+            )),
+            InterpError::CallablePurgePending { .. } => Ok((
+                InterpErrorOwnerForwardStorage::CallablePurgePending {},
+                InterpErrorOwnerInverseStorage::CallablePurgePending {},
+            )),
+            InterpError::ModuleActivationPending { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ModuleActivationPending {},
+                InterpErrorOwnerInverseStorage::ModuleActivationPending {},
+            )),
+            InterpError::ModuleActivationRetryInstallFailed => Ok((
+                InterpErrorOwnerForwardStorage::ModuleActivationRetryInstallFailed {},
+                InterpErrorOwnerInverseStorage::ModuleActivationRetryInstallFailed {},
+            )),
+            InterpError::Hibernate { .. } => Ok((
+                InterpErrorOwnerForwardStorage::Hibernate {},
+                InterpErrorOwnerInverseStorage::Hibernate {},
+            )),
+            InterpError::ModuleNotLoaded { .. } => Ok((
+                InterpErrorOwnerForwardStorage::ModuleNotLoaded {},
+                InterpErrorOwnerInverseStorage::ModuleNotLoaded {},
+            )),
+            InterpError::HaltCalled => Ok((
+                InterpErrorOwnerForwardStorage::HaltCalled {},
+                InterpErrorOwnerInverseStorage::HaltCalled {},
+            )),
+            InterpError::OwnedExit { .. } => Ok((
+                InterpErrorOwnerForwardStorage::OwnedExit {},
+                InterpErrorOwnerInverseStorage::OwnedExit {},
+            )),
+        }
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            InterpErrorOwnerFlight::InstructionPointerOutOfRange { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::InstructionPointerOutOfRange {})
+            }
+            InterpErrorOwnerFlight::UnsupportedInstruction { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::UnsupportedInstruction {})
+            }
+            InterpErrorOwnerFlight::ForeignActivatedOperand => {
+                Ok(InterpErrorOwnerInverseStorage::ForeignActivatedOperand {})
+            }
+            InterpErrorOwnerFlight::MissingLexicalTermLender => {
+                Ok(InterpErrorOwnerInverseStorage::MissingLexicalTermLender {})
+            }
+            InterpErrorOwnerFlight::LexicalSemanticWorkspaceRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::LexicalSemanticWorkspaceRequested {})
+            }
+            InterpErrorOwnerFlight::MalformedLexicalOperand => {
+                Ok(InterpErrorOwnerInverseStorage::MalformedLexicalOperand {})
+            }
+            InterpErrorOwnerFlight::LexicalSemanticService { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::LexicalSemanticService {})
+            }
+            InterpErrorOwnerFlight::LexicalSemanticRootRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::LexicalSemanticRootRequested {})
+            }
+            InterpErrorOwnerFlight::LexicalSemanticFailure(_) => {
+                Ok(InterpErrorOwnerInverseStorage::LexicalSemanticFailure {})
+            }
+            InterpErrorOwnerFlight::GetMapElementsSettlementRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::GetMapElementsSettlementRequested {})
+            }
+            InterpErrorOwnerFlight::GetMapElementsSettlementFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::GetMapElementsSettlementFailed {})
+            }
+            InterpErrorOwnerFlight::MapUpdateSettlementRequested { request, .. } => {
+                let request_storage = <MapUpdateSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(
+                    InterpErrorOwnerInverseStorage::MapUpdateSettlementRequested {
+                        request: request_storage,
+                    },
+                )
+            }
+            InterpErrorOwnerFlight::MapUpdateSettlementFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::MapUpdateSettlementFailed {})
+            }
+            InterpErrorOwnerFlight::ResidentNifInitSettlementRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentNifInitSettlementRequested {})
+            }
+            InterpErrorOwnerFlight::ResidentNifInitSettlementFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentNifInitSettlementFailed {})
+            }
+            InterpErrorOwnerFlight::WritableConstructionSettlementRequested { request, .. } => {
+                let request_storage = <WritableConstructionSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(
+                    InterpErrorOwnerInverseStorage::WritableConstructionSettlementRequested {
+                        request: request_storage,
+                    },
+                )
+            }
+            InterpErrorOwnerFlight::WritableConstructionSettlementFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::WritableConstructionSettlementFailed {})
+            }
+            InterpErrorOwnerFlight::WritableInitializationRequested { request, .. } => {
+                let request_storage = <WritableInitializationRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(
+                    InterpErrorOwnerInverseStorage::WritableInitializationRequested {
+                        request: request_storage,
+                    },
+                )
+            }
+            InterpErrorOwnerFlight::WritableInitializationFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::WritableInitializationFailed {})
+            }
+            InterpErrorOwnerFlight::SelectedTracePatternSourceRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedTracePatternSourceRequested {})
+            }
+            InterpErrorOwnerFlight::SelectedCallTraceEmissionRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedCallTraceEmissionRequested {})
+            }
+            InterpErrorOwnerFlight::SelectedSendRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedSendRequested {})
+            }
+            InterpErrorOwnerFlight::SelectedSendOptionsPending { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedSendOptionsPending {})
+            }
+            InterpErrorOwnerFlight::RuntimeDebuggerSendRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::RuntimeDebuggerSendRequested {})
+            }
+            InterpErrorOwnerFlight::SelectedInetControlRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedInetControlRequested {})
+            }
+            InterpErrorOwnerFlight::SelectedTraceSemanticService { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedTraceSemanticService {})
+            }
+            InterpErrorOwnerFlight::SelectedTracePatternSourceFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedTracePatternSourceFailed {})
+            }
+            InterpErrorOwnerFlight::SelectedMatchSpecSourceFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedMatchSpecSourceFailed {})
+            }
+            InterpErrorOwnerFlight::SelectedCallTraceEmissionFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedCallTraceEmissionFailed {})
+            }
+            InterpErrorOwnerFlight::SelectedSendFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::SelectedSendFailed {})
+            }
+            InterpErrorOwnerFlight::InlineApplyContinuationRequired => {
+                Ok(InterpErrorOwnerInverseStorage::InlineApplyContinuationRequired {})
+            }
+            InterpErrorOwnerFlight::InvalidLabel(_) => {
+                Ok(InterpErrorOwnerInverseStorage::InvalidLabel {})
+            }
+            InterpErrorOwnerFlight::GuardFailedNoBranch => {
+                Ok(InterpErrorOwnerInverseStorage::GuardFailedNoBranch {})
+            }
+            InterpErrorOwnerFlight::OwnedUncaughtException(_) => {
+                Ok(InterpErrorOwnerInverseStorage::OwnedUncaughtException {})
+            }
+            InterpErrorOwnerFlight::RegisterOutOfBounds { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::RegisterOutOfBounds {})
+            }
+            InterpErrorOwnerFlight::FunctionNotFound { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::FunctionNotFound {})
+            }
+            InterpErrorOwnerFlight::WaitingForMessage { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::WaitingForMessage {})
+            }
+            InterpErrorOwnerFlight::Yielded { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::Yielded {})
+            }
+            InterpErrorOwnerFlight::ResidentSourceRetirementRequired { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentSourceRetirementRequired {})
+            }
+            InterpErrorOwnerFlight::ResidentYieldingBifReady => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentYieldingBifReady {})
+            }
+            InterpErrorOwnerFlight::OperandMaterializationRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::OperandMaterializationRequested {})
+            }
+            InterpErrorOwnerFlight::OperandMaterializationFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::OperandMaterializationFailed {})
+            }
+            InterpErrorOwnerFlight::ListDeconstructionRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ListDeconstructionRequested {})
+            }
+            InterpErrorOwnerFlight::ListDeconstructionFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::ListDeconstructionFailed {})
+            }
+            InterpErrorOwnerFlight::TupleElementProjectionRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::TupleElementProjectionRequested {})
+            }
+            InterpErrorOwnerFlight::TupleElementProjectionFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::TupleElementProjectionFailed {})
+            }
+            InterpErrorOwnerFlight::UpdateRecordMaterializationRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::UpdateRecordMaterializationRequested {})
+            }
+            InterpErrorOwnerFlight::UpdateRecordMaterializationFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::UpdateRecordMaterializationFailed {})
+            }
+            InterpErrorOwnerFlight::PersistentTermSettlementRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::PersistentTermSettlementRequested {})
+            }
+            InterpErrorOwnerFlight::PersistentTermSettlementFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::PersistentTermSettlementFailed {})
+            }
+            InterpErrorOwnerFlight::EtsSettlementRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::EtsSettlementRequested {})
+            }
+            InterpErrorOwnerFlight::EtsSettlementFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::EtsSettlementFailed {})
+            }
+            InterpErrorOwnerFlight::ResidentReceiveRemovalRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentReceiveRemovalRequested {})
+            }
+            InterpErrorOwnerFlight::ResidentReceiveService { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentReceiveService {})
+            }
+            InterpErrorOwnerFlight::ResidentReceiveFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentReceiveFailed {})
+            }
+            InterpErrorOwnerFlight::SelectValMaterializationRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::SelectValMaterializationRequested {})
+            }
+            InterpErrorOwnerFlight::SelectValMaterializationFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::SelectValMaterializationFailed {})
+            }
+            InterpErrorOwnerFlight::PutRecordMaterializationRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::PutRecordMaterializationRequested {})
+            }
+            InterpErrorOwnerFlight::PutRecordMaterializationFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::PutRecordMaterializationFailed {})
+            }
+            InterpErrorOwnerFlight::ModuleInfoMaterializationRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ModuleInfoMaterializationRequested {})
+            }
+            InterpErrorOwnerFlight::ModuleInfoMaterializationFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::ModuleInfoMaterializationFailed {})
+            }
+            InterpErrorOwnerFlight::ResidentExceptionMaterializationRequested {
+                request, ..
+            } => {
+                let request_storage = <ResidentExceptionMaterializationRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(
+                    InterpErrorOwnerInverseStorage::ResidentExceptionMaterializationRequested {
+                        request: request_storage,
+                    },
+                )
+            }
+            InterpErrorOwnerFlight::ResidentExceptionMaterializationFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentExceptionMaterializationFailed {})
+            }
+            InterpErrorOwnerFlight::ResidentExceptionUnwindRequested { request, .. } => {
+                let request_storage = <ResidentExceptionUnwindRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(
+                    InterpErrorOwnerInverseStorage::ResidentExceptionUnwindRequested {
+                        request: request_storage,
+                    },
+                )
+            }
+            InterpErrorOwnerFlight::ResidentExceptionUnwindFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentExceptionUnwindFailed {})
+            }
+            InterpErrorOwnerFlight::ResidentExceptionUncaughtReady { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentExceptionUncaughtReady {})
+            }
+            InterpErrorOwnerFlight::ResidentExceptionReady => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentExceptionReady {})
+            }
+            InterpErrorOwnerFlight::StatelessBifDispatchRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {})
+            }
+            InterpErrorOwnerFlight::PutListConstructionRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::PutListConstructionRequested {})
+            }
+            InterpErrorOwnerFlight::PutTupleConstructionRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::PutTupleConstructionRequested {})
+            }
+            InterpErrorOwnerFlight::ProcessBifSettlementReady { completion, .. } => {
+                let completion_storage = <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::prepare_restore(completion, scope, lease)?;
+                Ok(InterpErrorOwnerInverseStorage::ProcessBifSettlementReady {
+                    completion: completion_storage,
+                })
+            }
+            InterpErrorOwnerFlight::ProcessBifPrepublicationFailed { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ProcessBifPrepublicationFailed {})
+            }
+            InterpErrorOwnerFlight::ProcessBifNotHandled => {
+                Ok(InterpErrorOwnerInverseStorage::ProcessBifNotHandled {})
+            }
+            InterpErrorOwnerFlight::ResidentPortSettlementRequested { request, .. } => {
+                let request_storage = <ResidentPortSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(
+                    InterpErrorOwnerInverseStorage::ResidentPortSettlementRequested {
+                        request: request_storage,
+                    },
+                )
+            }
+            InterpErrorOwnerFlight::ResidentPortPrepublicationFailed { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentPortPrepublicationFailed {})
+            }
+            InterpErrorOwnerFlight::StatelessBifDispatchFailed(_) => {
+                Ok(InterpErrorOwnerInverseStorage::StatelessBifDispatchFailed {})
+            }
+            InterpErrorOwnerFlight::ResidentIntrospectAdmissionFailed => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentIntrospectAdmissionFailed {})
+            }
+            InterpErrorOwnerFlight::ResidentInternalSystemTaskAdmissionFailed => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentInternalSystemTaskAdmissionFailed {})
+            }
+            InterpErrorOwnerFlight::ResidentInternalSystemTaskServiceBoundary => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentInternalSystemTaskServiceBoundary {})
+            }
+            InterpErrorOwnerFlight::ResidentIntrospectServiceBoundary => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentIntrospectServiceBoundary {})
+            }
+            InterpErrorOwnerFlight::ResidentSignalServiceBoundary => {
+                Ok(InterpErrorOwnerInverseStorage::ResidentSignalServiceBoundary {})
+            }
+            InterpErrorOwnerFlight::WaitingForTimeout { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::WaitingForTimeout {})
+            }
+            InterpErrorOwnerFlight::Trapped { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::Trapped {})
+            }
+            InterpErrorOwnerFlight::CallablePurgePending { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::CallablePurgePending {})
+            }
+            InterpErrorOwnerFlight::ModuleActivationPending { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ModuleActivationPending {})
+            }
+            InterpErrorOwnerFlight::ModuleActivationRetryInstallFailed => {
+                Ok(InterpErrorOwnerInverseStorage::ModuleActivationRetryInstallFailed {})
+            }
+            InterpErrorOwnerFlight::Hibernate { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::Hibernate {})
+            }
+            InterpErrorOwnerFlight::ModuleNotLoaded { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::ModuleNotLoaded {})
+            }
+            InterpErrorOwnerFlight::HaltCalled => Ok(InterpErrorOwnerInverseStorage::HaltCalled {}),
+            InterpErrorOwnerFlight::OwnedExit { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::OwnedExit {})
+            }
+        }
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            InterpErrorOwnerFlight::InstructionPointerOutOfRange { .. } => Ok(()),
+            InterpErrorOwnerFlight::UnsupportedInstruction { .. } => Ok(()),
+            InterpErrorOwnerFlight::ForeignActivatedOperand => Ok(()),
+            InterpErrorOwnerFlight::MissingLexicalTermLender => Ok(()),
+            InterpErrorOwnerFlight::LexicalSemanticWorkspaceRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::MalformedLexicalOperand => Ok(()),
+            InterpErrorOwnerFlight::LexicalSemanticService { .. } => Ok(()),
+            InterpErrorOwnerFlight::LexicalSemanticRootRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::LexicalSemanticFailure(_) => Ok(()),
+            InterpErrorOwnerFlight::GetMapElementsSettlementRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::GetMapElementsSettlementFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::MapUpdateSettlementRequested { request, .. } => {
+                <MapUpdateSettlementRequest as crate::resident_owner_transfer::Custody>::validate_restore(request, scope, lease)?;
+                Ok(())
+            }
+            InterpErrorOwnerFlight::MapUpdateSettlementFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::ResidentNifInitSettlementRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::ResidentNifInitSettlementFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::WritableConstructionSettlementRequested { request, .. } => {
+                <WritableConstructionSettlementRequest as crate::resident_owner_transfer::Custody>::validate_restore(request, scope, lease)?;
+                Ok(())
+            }
+            InterpErrorOwnerFlight::WritableConstructionSettlementFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::WritableInitializationRequested { request, .. } => {
+                <WritableInitializationRequest as crate::resident_owner_transfer::Custody>::validate_restore(request, scope, lease)?;
+                Ok(())
+            }
+            InterpErrorOwnerFlight::WritableInitializationFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::SelectedTracePatternSourceRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::SelectedCallTraceEmissionRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::SelectedSendRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::SelectedSendOptionsPending { .. } => Ok(()),
+            InterpErrorOwnerFlight::RuntimeDebuggerSendRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::SelectedInetControlRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::SelectedTraceSemanticService { .. } => Ok(()),
+            InterpErrorOwnerFlight::SelectedTracePatternSourceFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::SelectedMatchSpecSourceFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::SelectedCallTraceEmissionFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::SelectedSendFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::InlineApplyContinuationRequired => Ok(()),
+            InterpErrorOwnerFlight::InvalidLabel(_) => Ok(()),
+            InterpErrorOwnerFlight::GuardFailedNoBranch => Ok(()),
+            InterpErrorOwnerFlight::OwnedUncaughtException(_) => Ok(()),
+            InterpErrorOwnerFlight::RegisterOutOfBounds { .. } => Ok(()),
+            InterpErrorOwnerFlight::FunctionNotFound { .. } => Ok(()),
+            InterpErrorOwnerFlight::WaitingForMessage { .. } => Ok(()),
+            InterpErrorOwnerFlight::Yielded { .. } => Ok(()),
+            InterpErrorOwnerFlight::ResidentSourceRetirementRequired { .. } => Ok(()),
+            InterpErrorOwnerFlight::ResidentYieldingBifReady => Ok(()),
+            InterpErrorOwnerFlight::OperandMaterializationRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::OperandMaterializationFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::ListDeconstructionRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::ListDeconstructionFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::TupleElementProjectionRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::TupleElementProjectionFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::UpdateRecordMaterializationRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::UpdateRecordMaterializationFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::PersistentTermSettlementRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::PersistentTermSettlementFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::EtsSettlementRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::EtsSettlementFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::ResidentReceiveRemovalRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::ResidentReceiveService { .. } => Ok(()),
+            InterpErrorOwnerFlight::ResidentReceiveFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::SelectValMaterializationRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::SelectValMaterializationFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::PutRecordMaterializationRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::PutRecordMaterializationFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::ModuleInfoMaterializationRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::ModuleInfoMaterializationFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::ResidentExceptionMaterializationRequested {
+                request, ..
+            } => {
+                <ResidentExceptionMaterializationRequest as crate::resident_owner_transfer::Custody>::validate_restore(request, scope, lease)?;
+                Ok(())
+            }
+            InterpErrorOwnerFlight::ResidentExceptionMaterializationFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::ResidentExceptionUnwindRequested { request, .. } => {
+                <ResidentExceptionUnwindRequest as crate::resident_owner_transfer::Custody>::validate_restore(request, scope, lease)?;
+                Ok(())
+            }
+            InterpErrorOwnerFlight::ResidentExceptionUnwindFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::ResidentExceptionUncaughtReady { .. } => Ok(()),
+            InterpErrorOwnerFlight::ResidentExceptionReady => Ok(()),
+            InterpErrorOwnerFlight::StatelessBifDispatchRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::PutListConstructionRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::PutTupleConstructionRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::ProcessBifSettlementReady { completion, .. } => {
+                <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::validate_restore(completion, scope, lease)?;
+                Ok(())
+            }
+            InterpErrorOwnerFlight::ProcessBifPrepublicationFailed { .. } => Ok(()),
+            InterpErrorOwnerFlight::ProcessBifNotHandled => Ok(()),
+            InterpErrorOwnerFlight::ResidentPortSettlementRequested { request, .. } => {
+                <ResidentPortSettlementRequest as crate::resident_owner_transfer::Custody>::validate_restore(request, scope, lease)?;
+                Ok(())
+            }
+            InterpErrorOwnerFlight::ResidentPortPrepublicationFailed { .. } => Ok(()),
+            InterpErrorOwnerFlight::StatelessBifDispatchFailed(_) => Ok(()),
+            InterpErrorOwnerFlight::ResidentIntrospectAdmissionFailed => Ok(()),
+            InterpErrorOwnerFlight::ResidentInternalSystemTaskAdmissionFailed => Ok(()),
+            InterpErrorOwnerFlight::ResidentInternalSystemTaskServiceBoundary => Ok(()),
+            InterpErrorOwnerFlight::ResidentIntrospectServiceBoundary => Ok(()),
+            InterpErrorOwnerFlight::ResidentSignalServiceBoundary => Ok(()),
+            InterpErrorOwnerFlight::WaitingForTimeout { .. } => Ok(()),
+            InterpErrorOwnerFlight::Trapped { .. } => Ok(()),
+            InterpErrorOwnerFlight::CallablePurgePending { .. } => Ok(()),
+            InterpErrorOwnerFlight::ModuleActivationPending { .. } => Ok(()),
+            InterpErrorOwnerFlight::ModuleActivationRetryInstallFailed => Ok(()),
+            InterpErrorOwnerFlight::Hibernate { .. } => Ok(()),
+            InterpErrorOwnerFlight::ModuleNotLoaded { .. } => Ok(()),
+            InterpErrorOwnerFlight::HaltCalled => Ok(()),
+            InterpErrorOwnerFlight::OwnedExit { .. } => Ok(()),
+        }
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        match (self, storage) {
+            (InterpError::InstructionPointerOutOfRange { ip, module }, InterpErrorOwnerForwardStorage::InstructionPointerOutOfRange {  }) => {
+                InterpErrorOwnerFlight::InstructionPointerOutOfRange { ip, module }
+            }
+            (InterpError::UnsupportedInstruction { opcode, name }, InterpErrorOwnerForwardStorage::UnsupportedInstruction {  }) => {
+                InterpErrorOwnerFlight::UnsupportedInstruction { opcode, name }
+            }
+            (InterpError::ForeignActivatedOperand, InterpErrorOwnerForwardStorage::ForeignActivatedOperand {  }) => {
+                InterpErrorOwnerFlight::ForeignActivatedOperand
+            }
+            (InterpError::MissingLexicalTermLender, InterpErrorOwnerForwardStorage::MissingLexicalTermLender {  }) => {
+                InterpErrorOwnerFlight::MissingLexicalTermLender
+            }
+            (InterpError::LexicalSemanticWorkspaceRequested { resume_ip }, InterpErrorOwnerForwardStorage::LexicalSemanticWorkspaceRequested {  }) => {
+                InterpErrorOwnerFlight::LexicalSemanticWorkspaceRequested { resume_ip }
+            }
+            (InterpError::MalformedLexicalOperand, InterpErrorOwnerForwardStorage::MalformedLexicalOperand {  }) => {
+                InterpErrorOwnerFlight::MalformedLexicalOperand
+            }
+            (InterpError::LexicalSemanticService { resume_ip, allocation_retry }, InterpErrorOwnerForwardStorage::LexicalSemanticService {  }) => {
+                InterpErrorOwnerFlight::LexicalSemanticService { resume_ip, allocation_retry }
+            }
+            (InterpError::LexicalSemanticRootRequested { resume_ip, admission }, InterpErrorOwnerForwardStorage::LexicalSemanticRootRequested {  }) => {
+                InterpErrorOwnerFlight::LexicalSemanticRootRequested { resume_ip, admission }
+            }
+            (InterpError::LexicalSemanticFailure(f0), InterpErrorOwnerForwardStorage::LexicalSemanticFailure {  }) => {
+                InterpErrorOwnerFlight::LexicalSemanticFailure(f0)
+            }
+            (InterpError::GetMapElementsSettlementRequested { request }, InterpErrorOwnerForwardStorage::GetMapElementsSettlementRequested {  }) => {
+                InterpErrorOwnerFlight::GetMapElementsSettlementRequested { request }
+            }
+            (InterpError::GetMapElementsSettlementFailed(f0), InterpErrorOwnerForwardStorage::GetMapElementsSettlementFailed {  }) => {
+                InterpErrorOwnerFlight::GetMapElementsSettlementFailed(f0)
+            }
+            (InterpError::MapUpdateSettlementRequested { request }, InterpErrorOwnerForwardStorage::MapUpdateSettlementRequested { request: request_storage }) => {
+                InterpErrorOwnerFlight::MapUpdateSettlementRequested { request: <MapUpdateSettlementRequest as crate::resident_owner_transfer::Custody>::withdraw(request, request_storage) }
+            }
+            (InterpError::MapUpdateSettlementFailed(f0), InterpErrorOwnerForwardStorage::MapUpdateSettlementFailed {  }) => {
+                InterpErrorOwnerFlight::MapUpdateSettlementFailed(f0)
+            }
+            (InterpError::ResidentNifInitSettlementRequested { request }, InterpErrorOwnerForwardStorage::ResidentNifInitSettlementRequested {  }) => {
+                InterpErrorOwnerFlight::ResidentNifInitSettlementRequested { request }
+            }
+            (InterpError::ResidentNifInitSettlementFailed(f0), InterpErrorOwnerForwardStorage::ResidentNifInitSettlementFailed {  }) => {
+                InterpErrorOwnerFlight::ResidentNifInitSettlementFailed(f0)
+            }
+            (InterpError::WritableConstructionSettlementRequested { request }, InterpErrorOwnerForwardStorage::WritableConstructionSettlementRequested { request: request_storage }) => {
+                InterpErrorOwnerFlight::WritableConstructionSettlementRequested { request: <WritableConstructionSettlementRequest as crate::resident_owner_transfer::Custody>::withdraw(request, request_storage) }
+            }
+            (InterpError::WritableConstructionSettlementFailed(f0), InterpErrorOwnerForwardStorage::WritableConstructionSettlementFailed {  }) => {
+                InterpErrorOwnerFlight::WritableConstructionSettlementFailed(f0)
+            }
+            (InterpError::WritableInitializationRequested { request }, InterpErrorOwnerForwardStorage::WritableInitializationRequested { request: request_storage }) => {
+                InterpErrorOwnerFlight::WritableInitializationRequested { request: <WritableInitializationRequest as crate::resident_owner_transfer::Custody>::withdraw(request, request_storage) }
+            }
+            (InterpError::WritableInitializationFailed(f0), InterpErrorOwnerForwardStorage::WritableInitializationFailed {  }) => {
+                InterpErrorOwnerFlight::WritableInitializationFailed(f0)
+            }
+            (InterpError::SelectedTracePatternSourceRequested { request }, InterpErrorOwnerForwardStorage::SelectedTracePatternSourceRequested {  }) => {
+                InterpErrorOwnerFlight::SelectedTracePatternSourceRequested { request }
+            }
+            (InterpError::SelectedCallTraceEmissionRequested { request }, InterpErrorOwnerForwardStorage::SelectedCallTraceEmissionRequested {  }) => {
+                InterpErrorOwnerFlight::SelectedCallTraceEmissionRequested { request }
+            }
+            (InterpError::SelectedSendRequested { request }, InterpErrorOwnerForwardStorage::SelectedSendRequested {  }) => {
+                InterpErrorOwnerFlight::SelectedSendRequested { request }
+            }
+            (InterpError::SelectedSendOptionsPending { resume_ip }, InterpErrorOwnerForwardStorage::SelectedSendOptionsPending {  }) => {
+                InterpErrorOwnerFlight::SelectedSendOptionsPending { resume_ip }
+            }
+            (InterpError::RuntimeDebuggerSendRequested { request }, InterpErrorOwnerForwardStorage::RuntimeDebuggerSendRequested {  }) => {
+                InterpErrorOwnerFlight::RuntimeDebuggerSendRequested { request }
+            }
+            (InterpError::SelectedInetControlRequested { request }, InterpErrorOwnerForwardStorage::SelectedInetControlRequested {  }) => {
+                InterpErrorOwnerFlight::SelectedInetControlRequested { request }
+            }
+            (InterpError::SelectedTraceSemanticService { resume_ip, allocation_retry }, InterpErrorOwnerForwardStorage::SelectedTraceSemanticService {  }) => {
+                InterpErrorOwnerFlight::SelectedTraceSemanticService { resume_ip, allocation_retry }
+            }
+            (InterpError::SelectedTracePatternSourceFailed(f0), InterpErrorOwnerForwardStorage::SelectedTracePatternSourceFailed {  }) => {
+                InterpErrorOwnerFlight::SelectedTracePatternSourceFailed(f0)
+            }
+            (InterpError::SelectedMatchSpecSourceFailed(f0), InterpErrorOwnerForwardStorage::SelectedMatchSpecSourceFailed {  }) => {
+                InterpErrorOwnerFlight::SelectedMatchSpecSourceFailed(f0)
+            }
+            (InterpError::SelectedCallTraceEmissionFailed(f0), InterpErrorOwnerForwardStorage::SelectedCallTraceEmissionFailed {  }) => {
+                InterpErrorOwnerFlight::SelectedCallTraceEmissionFailed(f0)
+            }
+            (InterpError::SelectedSendFailed(f0), InterpErrorOwnerForwardStorage::SelectedSendFailed {  }) => {
+                InterpErrorOwnerFlight::SelectedSendFailed(f0)
+            }
+            (InterpError::InlineApplyContinuationRequired, InterpErrorOwnerForwardStorage::InlineApplyContinuationRequired {  }) => {
+                InterpErrorOwnerFlight::InlineApplyContinuationRequired
+            }
+            (InterpError::InvalidLabel(f0), InterpErrorOwnerForwardStorage::InvalidLabel {  }) => {
+                InterpErrorOwnerFlight::InvalidLabel(f0)
+            }
+            (InterpError::GuardFailedNoBranch, InterpErrorOwnerForwardStorage::GuardFailedNoBranch {  }) => {
+                InterpErrorOwnerFlight::GuardFailedNoBranch
+            }
+            (InterpError::OwnedUncaughtException(f0), InterpErrorOwnerForwardStorage::OwnedUncaughtException {  }) => {
+                InterpErrorOwnerFlight::OwnedUncaughtException(f0)
+            }
+            (InterpError::RegisterOutOfBounds { reg }, InterpErrorOwnerForwardStorage::RegisterOutOfBounds {  }) => {
+                InterpErrorOwnerFlight::RegisterOutOfBounds { reg }
+            }
+            (InterpError::FunctionNotFound { name, arity }, InterpErrorOwnerForwardStorage::FunctionNotFound {  }) => {
+                InterpErrorOwnerFlight::FunctionNotFound { name, arity }
+            }
+            (InterpError::WaitingForMessage { resume_ip }, InterpErrorOwnerForwardStorage::WaitingForMessage {  }) => {
+                InterpErrorOwnerFlight::WaitingForMessage { resume_ip }
+            }
+            (InterpError::Yielded { resume_ip }, InterpErrorOwnerForwardStorage::Yielded {  }) => {
+                InterpErrorOwnerFlight::Yielded { resume_ip }
+            }
+            (InterpError::ResidentSourceRetirementRequired { resume_ip }, InterpErrorOwnerForwardStorage::ResidentSourceRetirementRequired {  }) => {
+                InterpErrorOwnerFlight::ResidentSourceRetirementRequired { resume_ip }
+            }
+            (InterpError::ResidentYieldingBifReady, InterpErrorOwnerForwardStorage::ResidentYieldingBifReady {  }) => {
+                InterpErrorOwnerFlight::ResidentYieldingBifReady
+            }
+            (InterpError::OperandMaterializationRequested { request }, InterpErrorOwnerForwardStorage::OperandMaterializationRequested {  }) => {
+                InterpErrorOwnerFlight::OperandMaterializationRequested { request }
+            }
+            (InterpError::OperandMaterializationFailed(f0), InterpErrorOwnerForwardStorage::OperandMaterializationFailed {  }) => {
+                InterpErrorOwnerFlight::OperandMaterializationFailed(f0)
+            }
+            (InterpError::ListDeconstructionRequested { request }, InterpErrorOwnerForwardStorage::ListDeconstructionRequested {  }) => {
+                InterpErrorOwnerFlight::ListDeconstructionRequested { request }
+            }
+            (InterpError::ListDeconstructionFailed(f0), InterpErrorOwnerForwardStorage::ListDeconstructionFailed {  }) => {
+                InterpErrorOwnerFlight::ListDeconstructionFailed(f0)
+            }
+            (InterpError::TupleElementProjectionRequested { request }, InterpErrorOwnerForwardStorage::TupleElementProjectionRequested {  }) => {
+                InterpErrorOwnerFlight::TupleElementProjectionRequested { request }
+            }
+            (InterpError::TupleElementProjectionFailed(f0), InterpErrorOwnerForwardStorage::TupleElementProjectionFailed {  }) => {
+                InterpErrorOwnerFlight::TupleElementProjectionFailed(f0)
+            }
+            (InterpError::UpdateRecordMaterializationRequested { request }, InterpErrorOwnerForwardStorage::UpdateRecordMaterializationRequested {  }) => {
+                InterpErrorOwnerFlight::UpdateRecordMaterializationRequested { request }
+            }
+            (InterpError::UpdateRecordMaterializationFailed(f0), InterpErrorOwnerForwardStorage::UpdateRecordMaterializationFailed {  }) => {
+                InterpErrorOwnerFlight::UpdateRecordMaterializationFailed(f0)
+            }
+            (InterpError::PersistentTermSettlementRequested { request }, InterpErrorOwnerForwardStorage::PersistentTermSettlementRequested {  }) => {
+                InterpErrorOwnerFlight::PersistentTermSettlementRequested { request }
+            }
+            (InterpError::PersistentTermSettlementFailed(f0), InterpErrorOwnerForwardStorage::PersistentTermSettlementFailed {  }) => {
+                InterpErrorOwnerFlight::PersistentTermSettlementFailed(f0)
+            }
+            (InterpError::EtsSettlementRequested { request }, InterpErrorOwnerForwardStorage::EtsSettlementRequested {  }) => {
+                InterpErrorOwnerFlight::EtsSettlementRequested { request }
+            }
+            (InterpError::EtsSettlementFailed(f0), InterpErrorOwnerForwardStorage::EtsSettlementFailed {  }) => {
+                InterpErrorOwnerFlight::EtsSettlementFailed(f0)
+            }
+            (InterpError::ResidentReceiveRemovalRequested { request }, InterpErrorOwnerForwardStorage::ResidentReceiveRemovalRequested {  }) => {
+                InterpErrorOwnerFlight::ResidentReceiveRemovalRequested { request }
+            }
+            (InterpError::ResidentReceiveService { resume_ip, allocation_retry }, InterpErrorOwnerForwardStorage::ResidentReceiveService {  }) => {
+                InterpErrorOwnerFlight::ResidentReceiveService { resume_ip, allocation_retry }
+            }
+            (InterpError::ResidentReceiveFailed(f0), InterpErrorOwnerForwardStorage::ResidentReceiveFailed {  }) => {
+                InterpErrorOwnerFlight::ResidentReceiveFailed(f0)
+            }
+            (InterpError::SelectValMaterializationRequested { request }, InterpErrorOwnerForwardStorage::SelectValMaterializationRequested {  }) => {
+                InterpErrorOwnerFlight::SelectValMaterializationRequested { request }
+            }
+            (InterpError::SelectValMaterializationFailed(f0), InterpErrorOwnerForwardStorage::SelectValMaterializationFailed {  }) => {
+                InterpErrorOwnerFlight::SelectValMaterializationFailed(f0)
+            }
+            (InterpError::PutRecordMaterializationRequested { request }, InterpErrorOwnerForwardStorage::PutRecordMaterializationRequested {  }) => {
+                InterpErrorOwnerFlight::PutRecordMaterializationRequested { request }
+            }
+            (InterpError::PutRecordMaterializationFailed(f0), InterpErrorOwnerForwardStorage::PutRecordMaterializationFailed {  }) => {
+                InterpErrorOwnerFlight::PutRecordMaterializationFailed(f0)
+            }
+            (InterpError::ModuleInfoMaterializationRequested { request }, InterpErrorOwnerForwardStorage::ModuleInfoMaterializationRequested {  }) => {
+                InterpErrorOwnerFlight::ModuleInfoMaterializationRequested { request }
+            }
+            (InterpError::ModuleInfoMaterializationFailed(f0), InterpErrorOwnerForwardStorage::ModuleInfoMaterializationFailed {  }) => {
+                InterpErrorOwnerFlight::ModuleInfoMaterializationFailed(f0)
+            }
+            (InterpError::ResidentExceptionMaterializationRequested { request }, InterpErrorOwnerForwardStorage::ResidentExceptionMaterializationRequested { request: request_storage }) => {
+                InterpErrorOwnerFlight::ResidentExceptionMaterializationRequested { request: <ResidentExceptionMaterializationRequest as crate::resident_owner_transfer::Custody>::withdraw(request, request_storage) }
+            }
+            (InterpError::ResidentExceptionMaterializationFailed(f0), InterpErrorOwnerForwardStorage::ResidentExceptionMaterializationFailed {  }) => {
+                InterpErrorOwnerFlight::ResidentExceptionMaterializationFailed(f0)
+            }
+            (InterpError::ResidentExceptionUnwindRequested { request }, InterpErrorOwnerForwardStorage::ResidentExceptionUnwindRequested { request: request_storage }) => {
+                InterpErrorOwnerFlight::ResidentExceptionUnwindRequested { request: <ResidentExceptionUnwindRequest as crate::resident_owner_transfer::Custody>::withdraw(request, request_storage) }
+            }
+            (InterpError::ResidentExceptionUnwindFailed(f0), InterpErrorOwnerForwardStorage::ResidentExceptionUnwindFailed {  }) => {
+                InterpErrorOwnerFlight::ResidentExceptionUnwindFailed(f0)
+            }
+            (InterpError::ResidentExceptionUncaughtReady { terminal }, InterpErrorOwnerForwardStorage::ResidentExceptionUncaughtReady {  }) => {
+                InterpErrorOwnerFlight::ResidentExceptionUncaughtReady { terminal }
+            }
+            (InterpError::ResidentExceptionReady, InterpErrorOwnerForwardStorage::ResidentExceptionReady {  }) => {
+                InterpErrorOwnerFlight::ResidentExceptionReady
+            }
+            (InterpError::StatelessBifDispatchRequested { request }, InterpErrorOwnerForwardStorage::StatelessBifDispatchRequested {  }) => {
+                InterpErrorOwnerFlight::StatelessBifDispatchRequested { request }
+            }
+            (InterpError::PutListConstructionRequested { request }, InterpErrorOwnerForwardStorage::PutListConstructionRequested {  }) => {
+                InterpErrorOwnerFlight::PutListConstructionRequested { request }
+            }
+            (InterpError::PutTupleConstructionRequested { request }, InterpErrorOwnerForwardStorage::PutTupleConstructionRequested {  }) => {
+                InterpErrorOwnerFlight::PutTupleConstructionRequested { request }
+            }
+            (InterpError::ProcessBifSettlementReady { completion }, InterpErrorOwnerForwardStorage::ProcessBifSettlementReady { completion: completion_storage }) => {
+                InterpErrorOwnerFlight::ProcessBifSettlementReady { completion: <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::withdraw(completion, completion_storage) }
+            }
+            (InterpError::ProcessBifPrepublicationFailed { failure }, InterpErrorOwnerForwardStorage::ProcessBifPrepublicationFailed {  }) => {
+                InterpErrorOwnerFlight::ProcessBifPrepublicationFailed { failure }
+            }
+            (InterpError::ProcessBifNotHandled, InterpErrorOwnerForwardStorage::ProcessBifNotHandled {  }) => {
+                InterpErrorOwnerFlight::ProcessBifNotHandled
+            }
+            (InterpError::ResidentPortSettlementRequested { request }, InterpErrorOwnerForwardStorage::ResidentPortSettlementRequested { request: request_storage }) => {
+                InterpErrorOwnerFlight::ResidentPortSettlementRequested { request: <ResidentPortSettlementRequest as crate::resident_owner_transfer::Custody>::withdraw(request, request_storage) }
+            }
+            (InterpError::ResidentPortPrepublicationFailed { failure }, InterpErrorOwnerForwardStorage::ResidentPortPrepublicationFailed {  }) => {
+                InterpErrorOwnerFlight::ResidentPortPrepublicationFailed { failure }
+            }
+            (InterpError::StatelessBifDispatchFailed(f0), InterpErrorOwnerForwardStorage::StatelessBifDispatchFailed {  }) => {
+                InterpErrorOwnerFlight::StatelessBifDispatchFailed(f0)
+            }
+            (InterpError::ResidentIntrospectAdmissionFailed, InterpErrorOwnerForwardStorage::ResidentIntrospectAdmissionFailed {  }) => {
+                InterpErrorOwnerFlight::ResidentIntrospectAdmissionFailed
+            }
+            (InterpError::ResidentInternalSystemTaskAdmissionFailed, InterpErrorOwnerForwardStorage::ResidentInternalSystemTaskAdmissionFailed {  }) => {
+                InterpErrorOwnerFlight::ResidentInternalSystemTaskAdmissionFailed
+            }
+            (InterpError::ResidentInternalSystemTaskServiceBoundary, InterpErrorOwnerForwardStorage::ResidentInternalSystemTaskServiceBoundary {  }) => {
+                InterpErrorOwnerFlight::ResidentInternalSystemTaskServiceBoundary
+            }
+            (InterpError::ResidentIntrospectServiceBoundary, InterpErrorOwnerForwardStorage::ResidentIntrospectServiceBoundary {  }) => {
+                InterpErrorOwnerFlight::ResidentIntrospectServiceBoundary
+            }
+            (InterpError::ResidentSignalServiceBoundary, InterpErrorOwnerForwardStorage::ResidentSignalServiceBoundary {  }) => {
+                InterpErrorOwnerFlight::ResidentSignalServiceBoundary
+            }
+            (InterpError::WaitingForTimeout { resume_ip, timeout_ip, timeout_ms }, InterpErrorOwnerForwardStorage::WaitingForTimeout {  }) => {
+                InterpErrorOwnerFlight::WaitingForTimeout { resume_ip, timeout_ip, timeout_ms }
+            }
+            (InterpError::Trapped { resume_ip, future }, InterpErrorOwnerForwardStorage::Trapped {  }) => {
+                InterpErrorOwnerFlight::Trapped { resume_ip, future }
+            }
+            (InterpError::CallablePurgePending { resume_ip }, InterpErrorOwnerForwardStorage::CallablePurgePending {  }) => {
+                InterpErrorOwnerFlight::CallablePurgePending { resume_ip }
+            }
+            (InterpError::ModuleActivationPending { resume_ip }, InterpErrorOwnerForwardStorage::ModuleActivationPending {  }) => {
+                InterpErrorOwnerFlight::ModuleActivationPending { resume_ip }
+            }
+            (InterpError::ModuleActivationRetryInstallFailed, InterpErrorOwnerForwardStorage::ModuleActivationRetryInstallFailed {  }) => {
+                InterpErrorOwnerFlight::ModuleActivationRetryInstallFailed
+            }
+            (InterpError::Hibernate { continuation }, InterpErrorOwnerForwardStorage::Hibernate {  }) => {
+                InterpErrorOwnerFlight::Hibernate { continuation }
+            }
+            (InterpError::ModuleNotLoaded { module, resume_ip }, InterpErrorOwnerForwardStorage::ModuleNotLoaded {  }) => {
+                InterpErrorOwnerFlight::ModuleNotLoaded { module, resume_ip }
+            }
+            (InterpError::HaltCalled, InterpErrorOwnerForwardStorage::HaltCalled {  }) => {
+                InterpErrorOwnerFlight::HaltCalled
+            }
+            (InterpError::OwnedExit { reason }, InterpErrorOwnerForwardStorage::OwnedExit {  }) => {
+                InterpErrorOwnerFlight::OwnedExit { reason }
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        match (source, storage) {
+            (InterpErrorOwnerFlight::InstructionPointerOutOfRange { ip, module }, InterpErrorOwnerInverseStorage::InstructionPointerOutOfRange {  }) => {
+                InterpError::InstructionPointerOutOfRange { ip, module }
+            }
+            (InterpErrorOwnerFlight::UnsupportedInstruction { opcode, name }, InterpErrorOwnerInverseStorage::UnsupportedInstruction {  }) => {
+                InterpError::UnsupportedInstruction { opcode, name }
+            }
+            (InterpErrorOwnerFlight::ForeignActivatedOperand, InterpErrorOwnerInverseStorage::ForeignActivatedOperand {  }) => {
+                InterpError::ForeignActivatedOperand
+            }
+            (InterpErrorOwnerFlight::MissingLexicalTermLender, InterpErrorOwnerInverseStorage::MissingLexicalTermLender {  }) => {
+                InterpError::MissingLexicalTermLender
+            }
+            (InterpErrorOwnerFlight::LexicalSemanticWorkspaceRequested { resume_ip }, InterpErrorOwnerInverseStorage::LexicalSemanticWorkspaceRequested {  }) => {
+                InterpError::LexicalSemanticWorkspaceRequested { resume_ip }
+            }
+            (InterpErrorOwnerFlight::MalformedLexicalOperand, InterpErrorOwnerInverseStorage::MalformedLexicalOperand {  }) => {
+                InterpError::MalformedLexicalOperand
+            }
+            (InterpErrorOwnerFlight::LexicalSemanticService { resume_ip, allocation_retry }, InterpErrorOwnerInverseStorage::LexicalSemanticService {  }) => {
+                InterpError::LexicalSemanticService { resume_ip, allocation_retry }
+            }
+            (InterpErrorOwnerFlight::LexicalSemanticRootRequested { resume_ip, admission }, InterpErrorOwnerInverseStorage::LexicalSemanticRootRequested {  }) => {
+                InterpError::LexicalSemanticRootRequested { resume_ip, admission }
+            }
+            (InterpErrorOwnerFlight::LexicalSemanticFailure(f0), InterpErrorOwnerInverseStorage::LexicalSemanticFailure {  }) => {
+                InterpError::LexicalSemanticFailure(f0)
+            }
+            (InterpErrorOwnerFlight::GetMapElementsSettlementRequested { request }, InterpErrorOwnerInverseStorage::GetMapElementsSettlementRequested {  }) => {
+                InterpError::GetMapElementsSettlementRequested { request }
+            }
+            (InterpErrorOwnerFlight::GetMapElementsSettlementFailed(f0), InterpErrorOwnerInverseStorage::GetMapElementsSettlementFailed {  }) => {
+                InterpError::GetMapElementsSettlementFailed(f0)
+            }
+            (InterpErrorOwnerFlight::MapUpdateSettlementRequested { request }, InterpErrorOwnerInverseStorage::MapUpdateSettlementRequested { request: request_storage }) => {
+                InterpError::MapUpdateSettlementRequested { request: <MapUpdateSettlementRequest as crate::resident_owner_transfer::Custody>::restore(request, request_storage) }
+            }
+            (InterpErrorOwnerFlight::MapUpdateSettlementFailed(f0), InterpErrorOwnerInverseStorage::MapUpdateSettlementFailed {  }) => {
+                InterpError::MapUpdateSettlementFailed(f0)
+            }
+            (InterpErrorOwnerFlight::ResidentNifInitSettlementRequested { request }, InterpErrorOwnerInverseStorage::ResidentNifInitSettlementRequested {  }) => {
+                InterpError::ResidentNifInitSettlementRequested { request }
+            }
+            (InterpErrorOwnerFlight::ResidentNifInitSettlementFailed(f0), InterpErrorOwnerInverseStorage::ResidentNifInitSettlementFailed {  }) => {
+                InterpError::ResidentNifInitSettlementFailed(f0)
+            }
+            (InterpErrorOwnerFlight::WritableConstructionSettlementRequested { request }, InterpErrorOwnerInverseStorage::WritableConstructionSettlementRequested { request: request_storage }) => {
+                InterpError::WritableConstructionSettlementRequested { request: <WritableConstructionSettlementRequest as crate::resident_owner_transfer::Custody>::restore(request, request_storage) }
+            }
+            (InterpErrorOwnerFlight::WritableConstructionSettlementFailed(f0), InterpErrorOwnerInverseStorage::WritableConstructionSettlementFailed {  }) => {
+                InterpError::WritableConstructionSettlementFailed(f0)
+            }
+            (InterpErrorOwnerFlight::WritableInitializationRequested { request }, InterpErrorOwnerInverseStorage::WritableInitializationRequested { request: request_storage }) => {
+                InterpError::WritableInitializationRequested { request: <WritableInitializationRequest as crate::resident_owner_transfer::Custody>::restore(request, request_storage) }
+            }
+            (InterpErrorOwnerFlight::WritableInitializationFailed(f0), InterpErrorOwnerInverseStorage::WritableInitializationFailed {  }) => {
+                InterpError::WritableInitializationFailed(f0)
+            }
+            (InterpErrorOwnerFlight::SelectedTracePatternSourceRequested { request }, InterpErrorOwnerInverseStorage::SelectedTracePatternSourceRequested {  }) => {
+                InterpError::SelectedTracePatternSourceRequested { request }
+            }
+            (InterpErrorOwnerFlight::SelectedCallTraceEmissionRequested { request }, InterpErrorOwnerInverseStorage::SelectedCallTraceEmissionRequested {  }) => {
+                InterpError::SelectedCallTraceEmissionRequested { request }
+            }
+            (InterpErrorOwnerFlight::SelectedSendRequested { request }, InterpErrorOwnerInverseStorage::SelectedSendRequested {  }) => {
+                InterpError::SelectedSendRequested { request }
+            }
+            (InterpErrorOwnerFlight::SelectedSendOptionsPending { resume_ip }, InterpErrorOwnerInverseStorage::SelectedSendOptionsPending {  }) => {
+                InterpError::SelectedSendOptionsPending { resume_ip }
+            }
+            (InterpErrorOwnerFlight::RuntimeDebuggerSendRequested { request }, InterpErrorOwnerInverseStorage::RuntimeDebuggerSendRequested {  }) => {
+                InterpError::RuntimeDebuggerSendRequested { request }
+            }
+            (InterpErrorOwnerFlight::SelectedInetControlRequested { request }, InterpErrorOwnerInverseStorage::SelectedInetControlRequested {  }) => {
+                InterpError::SelectedInetControlRequested { request }
+            }
+            (InterpErrorOwnerFlight::SelectedTraceSemanticService { resume_ip, allocation_retry }, InterpErrorOwnerInverseStorage::SelectedTraceSemanticService {  }) => {
+                InterpError::SelectedTraceSemanticService { resume_ip, allocation_retry }
+            }
+            (InterpErrorOwnerFlight::SelectedTracePatternSourceFailed(f0), InterpErrorOwnerInverseStorage::SelectedTracePatternSourceFailed {  }) => {
+                InterpError::SelectedTracePatternSourceFailed(f0)
+            }
+            (InterpErrorOwnerFlight::SelectedMatchSpecSourceFailed(f0), InterpErrorOwnerInverseStorage::SelectedMatchSpecSourceFailed {  }) => {
+                InterpError::SelectedMatchSpecSourceFailed(f0)
+            }
+            (InterpErrorOwnerFlight::SelectedCallTraceEmissionFailed(f0), InterpErrorOwnerInverseStorage::SelectedCallTraceEmissionFailed {  }) => {
+                InterpError::SelectedCallTraceEmissionFailed(f0)
+            }
+            (InterpErrorOwnerFlight::SelectedSendFailed(f0), InterpErrorOwnerInverseStorage::SelectedSendFailed {  }) => {
+                InterpError::SelectedSendFailed(f0)
+            }
+            (InterpErrorOwnerFlight::InlineApplyContinuationRequired, InterpErrorOwnerInverseStorage::InlineApplyContinuationRequired {  }) => {
+                InterpError::InlineApplyContinuationRequired
+            }
+            (InterpErrorOwnerFlight::InvalidLabel(f0), InterpErrorOwnerInverseStorage::InvalidLabel {  }) => {
+                InterpError::InvalidLabel(f0)
+            }
+            (InterpErrorOwnerFlight::GuardFailedNoBranch, InterpErrorOwnerInverseStorage::GuardFailedNoBranch {  }) => {
+                InterpError::GuardFailedNoBranch
+            }
+            (InterpErrorOwnerFlight::OwnedUncaughtException(f0), InterpErrorOwnerInverseStorage::OwnedUncaughtException {  }) => {
+                InterpError::OwnedUncaughtException(f0)
+            }
+            (InterpErrorOwnerFlight::RegisterOutOfBounds { reg }, InterpErrorOwnerInverseStorage::RegisterOutOfBounds {  }) => {
+                InterpError::RegisterOutOfBounds { reg }
+            }
+            (InterpErrorOwnerFlight::FunctionNotFound { name, arity }, InterpErrorOwnerInverseStorage::FunctionNotFound {  }) => {
+                InterpError::FunctionNotFound { name, arity }
+            }
+            (InterpErrorOwnerFlight::WaitingForMessage { resume_ip }, InterpErrorOwnerInverseStorage::WaitingForMessage {  }) => {
+                InterpError::WaitingForMessage { resume_ip }
+            }
+            (InterpErrorOwnerFlight::Yielded { resume_ip }, InterpErrorOwnerInverseStorage::Yielded {  }) => {
+                InterpError::Yielded { resume_ip }
+            }
+            (InterpErrorOwnerFlight::ResidentSourceRetirementRequired { resume_ip }, InterpErrorOwnerInverseStorage::ResidentSourceRetirementRequired {  }) => {
+                InterpError::ResidentSourceRetirementRequired { resume_ip }
+            }
+            (InterpErrorOwnerFlight::ResidentYieldingBifReady, InterpErrorOwnerInverseStorage::ResidentYieldingBifReady {  }) => {
+                InterpError::ResidentYieldingBifReady
+            }
+            (InterpErrorOwnerFlight::OperandMaterializationRequested { request }, InterpErrorOwnerInverseStorage::OperandMaterializationRequested {  }) => {
+                InterpError::OperandMaterializationRequested { request }
+            }
+            (InterpErrorOwnerFlight::OperandMaterializationFailed(f0), InterpErrorOwnerInverseStorage::OperandMaterializationFailed {  }) => {
+                InterpError::OperandMaterializationFailed(f0)
+            }
+            (InterpErrorOwnerFlight::ListDeconstructionRequested { request }, InterpErrorOwnerInverseStorage::ListDeconstructionRequested {  }) => {
+                InterpError::ListDeconstructionRequested { request }
+            }
+            (InterpErrorOwnerFlight::ListDeconstructionFailed(f0), InterpErrorOwnerInverseStorage::ListDeconstructionFailed {  }) => {
+                InterpError::ListDeconstructionFailed(f0)
+            }
+            (InterpErrorOwnerFlight::TupleElementProjectionRequested { request }, InterpErrorOwnerInverseStorage::TupleElementProjectionRequested {  }) => {
+                InterpError::TupleElementProjectionRequested { request }
+            }
+            (InterpErrorOwnerFlight::TupleElementProjectionFailed(f0), InterpErrorOwnerInverseStorage::TupleElementProjectionFailed {  }) => {
+                InterpError::TupleElementProjectionFailed(f0)
+            }
+            (InterpErrorOwnerFlight::UpdateRecordMaterializationRequested { request }, InterpErrorOwnerInverseStorage::UpdateRecordMaterializationRequested {  }) => {
+                InterpError::UpdateRecordMaterializationRequested { request }
+            }
+            (InterpErrorOwnerFlight::UpdateRecordMaterializationFailed(f0), InterpErrorOwnerInverseStorage::UpdateRecordMaterializationFailed {  }) => {
+                InterpError::UpdateRecordMaterializationFailed(f0)
+            }
+            (InterpErrorOwnerFlight::PersistentTermSettlementRequested { request }, InterpErrorOwnerInverseStorage::PersistentTermSettlementRequested {  }) => {
+                InterpError::PersistentTermSettlementRequested { request }
+            }
+            (InterpErrorOwnerFlight::PersistentTermSettlementFailed(f0), InterpErrorOwnerInverseStorage::PersistentTermSettlementFailed {  }) => {
+                InterpError::PersistentTermSettlementFailed(f0)
+            }
+            (InterpErrorOwnerFlight::EtsSettlementRequested { request }, InterpErrorOwnerInverseStorage::EtsSettlementRequested {  }) => {
+                InterpError::EtsSettlementRequested { request }
+            }
+            (InterpErrorOwnerFlight::EtsSettlementFailed(f0), InterpErrorOwnerInverseStorage::EtsSettlementFailed {  }) => {
+                InterpError::EtsSettlementFailed(f0)
+            }
+            (InterpErrorOwnerFlight::ResidentReceiveRemovalRequested { request }, InterpErrorOwnerInverseStorage::ResidentReceiveRemovalRequested {  }) => {
+                InterpError::ResidentReceiveRemovalRequested { request }
+            }
+            (InterpErrorOwnerFlight::ResidentReceiveService { resume_ip, allocation_retry }, InterpErrorOwnerInverseStorage::ResidentReceiveService {  }) => {
+                InterpError::ResidentReceiveService { resume_ip, allocation_retry }
+            }
+            (InterpErrorOwnerFlight::ResidentReceiveFailed(f0), InterpErrorOwnerInverseStorage::ResidentReceiveFailed {  }) => {
+                InterpError::ResidentReceiveFailed(f0)
+            }
+            (InterpErrorOwnerFlight::SelectValMaterializationRequested { request }, InterpErrorOwnerInverseStorage::SelectValMaterializationRequested {  }) => {
+                InterpError::SelectValMaterializationRequested { request }
+            }
+            (InterpErrorOwnerFlight::SelectValMaterializationFailed(f0), InterpErrorOwnerInverseStorage::SelectValMaterializationFailed {  }) => {
+                InterpError::SelectValMaterializationFailed(f0)
+            }
+            (InterpErrorOwnerFlight::PutRecordMaterializationRequested { request }, InterpErrorOwnerInverseStorage::PutRecordMaterializationRequested {  }) => {
+                InterpError::PutRecordMaterializationRequested { request }
+            }
+            (InterpErrorOwnerFlight::PutRecordMaterializationFailed(f0), InterpErrorOwnerInverseStorage::PutRecordMaterializationFailed {  }) => {
+                InterpError::PutRecordMaterializationFailed(f0)
+            }
+            (InterpErrorOwnerFlight::ModuleInfoMaterializationRequested { request }, InterpErrorOwnerInverseStorage::ModuleInfoMaterializationRequested {  }) => {
+                InterpError::ModuleInfoMaterializationRequested { request }
+            }
+            (InterpErrorOwnerFlight::ModuleInfoMaterializationFailed(f0), InterpErrorOwnerInverseStorage::ModuleInfoMaterializationFailed {  }) => {
+                InterpError::ModuleInfoMaterializationFailed(f0)
+            }
+            (InterpErrorOwnerFlight::ResidentExceptionMaterializationRequested { request }, InterpErrorOwnerInverseStorage::ResidentExceptionMaterializationRequested { request: request_storage }) => {
+                InterpError::ResidentExceptionMaterializationRequested { request: <ResidentExceptionMaterializationRequest as crate::resident_owner_transfer::Custody>::restore(request, request_storage) }
+            }
+            (InterpErrorOwnerFlight::ResidentExceptionMaterializationFailed(f0), InterpErrorOwnerInverseStorage::ResidentExceptionMaterializationFailed {  }) => {
+                InterpError::ResidentExceptionMaterializationFailed(f0)
+            }
+            (InterpErrorOwnerFlight::ResidentExceptionUnwindRequested { request }, InterpErrorOwnerInverseStorage::ResidentExceptionUnwindRequested { request: request_storage }) => {
+                InterpError::ResidentExceptionUnwindRequested { request: <ResidentExceptionUnwindRequest as crate::resident_owner_transfer::Custody>::restore(request, request_storage) }
+            }
+            (InterpErrorOwnerFlight::ResidentExceptionUnwindFailed(f0), InterpErrorOwnerInverseStorage::ResidentExceptionUnwindFailed {  }) => {
+                InterpError::ResidentExceptionUnwindFailed(f0)
+            }
+            (InterpErrorOwnerFlight::ResidentExceptionUncaughtReady { terminal }, InterpErrorOwnerInverseStorage::ResidentExceptionUncaughtReady {  }) => {
+                InterpError::ResidentExceptionUncaughtReady { terminal }
+            }
+            (InterpErrorOwnerFlight::ResidentExceptionReady, InterpErrorOwnerInverseStorage::ResidentExceptionReady {  }) => {
+                InterpError::ResidentExceptionReady
+            }
+            (InterpErrorOwnerFlight::StatelessBifDispatchRequested { request }, InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {  }) => {
+                InterpError::StatelessBifDispatchRequested { request }
+            }
+            (InterpErrorOwnerFlight::PutListConstructionRequested { request }, InterpErrorOwnerInverseStorage::PutListConstructionRequested {  }) => {
+                InterpError::PutListConstructionRequested { request }
+            }
+            (InterpErrorOwnerFlight::PutTupleConstructionRequested { request }, InterpErrorOwnerInverseStorage::PutTupleConstructionRequested {  }) => {
+                InterpError::PutTupleConstructionRequested { request }
+            }
+            (InterpErrorOwnerFlight::ProcessBifSettlementReady { completion }, InterpErrorOwnerInverseStorage::ProcessBifSettlementReady { completion: completion_storage }) => {
+                InterpError::ProcessBifSettlementReady { completion: <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::restore(completion, completion_storage) }
+            }
+            (InterpErrorOwnerFlight::ProcessBifPrepublicationFailed { failure }, InterpErrorOwnerInverseStorage::ProcessBifPrepublicationFailed {  }) => {
+                InterpError::ProcessBifPrepublicationFailed { failure }
+            }
+            (InterpErrorOwnerFlight::ProcessBifNotHandled, InterpErrorOwnerInverseStorage::ProcessBifNotHandled {  }) => {
+                InterpError::ProcessBifNotHandled
+            }
+            (InterpErrorOwnerFlight::ResidentPortSettlementRequested { request }, InterpErrorOwnerInverseStorage::ResidentPortSettlementRequested { request: request_storage }) => {
+                InterpError::ResidentPortSettlementRequested { request: <ResidentPortSettlementRequest as crate::resident_owner_transfer::Custody>::restore(request, request_storage) }
+            }
+            (InterpErrorOwnerFlight::ResidentPortPrepublicationFailed { failure }, InterpErrorOwnerInverseStorage::ResidentPortPrepublicationFailed {  }) => {
+                InterpError::ResidentPortPrepublicationFailed { failure }
+            }
+            (InterpErrorOwnerFlight::StatelessBifDispatchFailed(f0), InterpErrorOwnerInverseStorage::StatelessBifDispatchFailed {  }) => {
+                InterpError::StatelessBifDispatchFailed(f0)
+            }
+            (InterpErrorOwnerFlight::ResidentIntrospectAdmissionFailed, InterpErrorOwnerInverseStorage::ResidentIntrospectAdmissionFailed {  }) => {
+                InterpError::ResidentIntrospectAdmissionFailed
+            }
+            (InterpErrorOwnerFlight::ResidentInternalSystemTaskAdmissionFailed, InterpErrorOwnerInverseStorage::ResidentInternalSystemTaskAdmissionFailed {  }) => {
+                InterpError::ResidentInternalSystemTaskAdmissionFailed
+            }
+            (InterpErrorOwnerFlight::ResidentInternalSystemTaskServiceBoundary, InterpErrorOwnerInverseStorage::ResidentInternalSystemTaskServiceBoundary {  }) => {
+                InterpError::ResidentInternalSystemTaskServiceBoundary
+            }
+            (InterpErrorOwnerFlight::ResidentIntrospectServiceBoundary, InterpErrorOwnerInverseStorage::ResidentIntrospectServiceBoundary {  }) => {
+                InterpError::ResidentIntrospectServiceBoundary
+            }
+            (InterpErrorOwnerFlight::ResidentSignalServiceBoundary, InterpErrorOwnerInverseStorage::ResidentSignalServiceBoundary {  }) => {
+                InterpError::ResidentSignalServiceBoundary
+            }
+            (InterpErrorOwnerFlight::WaitingForTimeout { resume_ip, timeout_ip, timeout_ms }, InterpErrorOwnerInverseStorage::WaitingForTimeout {  }) => {
+                InterpError::WaitingForTimeout { resume_ip, timeout_ip, timeout_ms }
+            }
+            (InterpErrorOwnerFlight::Trapped { resume_ip, future }, InterpErrorOwnerInverseStorage::Trapped {  }) => {
+                InterpError::Trapped { resume_ip, future }
+            }
+            (InterpErrorOwnerFlight::CallablePurgePending { resume_ip }, InterpErrorOwnerInverseStorage::CallablePurgePending {  }) => {
+                InterpError::CallablePurgePending { resume_ip }
+            }
+            (InterpErrorOwnerFlight::ModuleActivationPending { resume_ip }, InterpErrorOwnerInverseStorage::ModuleActivationPending {  }) => {
+                InterpError::ModuleActivationPending { resume_ip }
+            }
+            (InterpErrorOwnerFlight::ModuleActivationRetryInstallFailed, InterpErrorOwnerInverseStorage::ModuleActivationRetryInstallFailed {  }) => {
+                InterpError::ModuleActivationRetryInstallFailed
+            }
+            (InterpErrorOwnerFlight::Hibernate { continuation }, InterpErrorOwnerInverseStorage::Hibernate {  }) => {
+                InterpError::Hibernate { continuation }
+            }
+            (InterpErrorOwnerFlight::ModuleNotLoaded { module, resume_ip }, InterpErrorOwnerInverseStorage::ModuleNotLoaded {  }) => {
+                InterpError::ModuleNotLoaded { module, resume_ip }
+            }
+            (InterpErrorOwnerFlight::HaltCalled, InterpErrorOwnerInverseStorage::HaltCalled {  }) => {
+                InterpError::HaltCalled
+            }
+            (InterpErrorOwnerFlight::OwnedExit { reason }, InterpErrorOwnerInverseStorage::OwnedExit {  }) => {
+                InterpError::OwnedExit { reason }
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+}
+
+pub(crate) enum ResidentStatelessBifInvocationOwnerFlight {
+    NotHandled,
+    Synchronous {
+        terminal: crate::resident_owner_transfer::Flight<ResidentStatelessBifStagedTerminal>,
+        retained_pins: crate::resident_owner_transfer::Flight<Vec<Option<RegionSetPinnedTerm>>>,
+    },
+    Trap(dreamvm_error::TrapFuture),
+    Yielding(crate::resident_owner_transfer::Flight<dreamvm_error::YieldingBifStart>),
+    MailboxAwait(dreamvm_error::MailboxAwaitStart),
+    ExitBuild(dreamvm_bif_traits::NativeExitBuild),
+}
+pub(crate) enum ResidentStatelessBifInvocationOwnerForwardStorage {
+    NotHandled {},
+    Synchronous {
+        terminal: crate::resident_owner_transfer::Forward<ResidentStatelessBifStagedTerminal>,
+        retained_pins: crate::resident_owner_transfer::Forward<Vec<Option<RegionSetPinnedTerm>>>,
+    },
+    Trap {},
+    Yielding {
+        f0: crate::resident_owner_transfer::Forward<dreamvm_error::YieldingBifStart>,
+    },
+    MailboxAwait {},
+    ExitBuild {},
+}
+pub(crate) enum ResidentStatelessBifInvocationOwnerInverseStorage {
+    NotHandled {},
+    Synchronous {
+        terminal: crate::resident_owner_transfer::Inverse<ResidentStatelessBifStagedTerminal>,
+        retained_pins: crate::resident_owner_transfer::Inverse<Vec<Option<RegionSetPinnedTerm>>>,
+    },
+    Trap {},
+    Yielding {
+        f0: crate::resident_owner_transfer::Inverse<dreamvm_error::YieldingBifStart>,
+    },
+    MailboxAwait {},
+    ExitBuild {},
+}
+impl crate::resident_owner_transfer::Custody for ResidentStatelessBifInvocation {
+    type Flight = ResidentStatelessBifInvocationOwnerFlight;
+    type Forward = ResidentStatelessBifInvocationOwnerForwardStorage;
+    type Inverse = ResidentStatelessBifInvocationOwnerInverseStorage;
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        match self {
+            ResidentStatelessBifInvocation::NotHandled => Ok((
+                ResidentStatelessBifInvocationOwnerForwardStorage::NotHandled {},
+                ResidentStatelessBifInvocationOwnerInverseStorage::NotHandled {},
+            )),
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal,
+                retained_pins,
+                ..
+            } => {
+                let (terminal_forward, terminal_inverse) = <ResidentStatelessBifStagedTerminal as crate::resident_owner_transfer::Custody>::prepare(terminal, scope, lease)?;
+                let (retained_pins_forward, retained_pins_inverse) = <Vec<
+                    Option<RegionSetPinnedTerm>,
+                > as crate::resident_owner_transfer::Custody>::prepare(
+                    retained_pins,
+                    scope,
+                    lease,
+                )?;
+                Ok((
+                    ResidentStatelessBifInvocationOwnerForwardStorage::Synchronous {
+                        terminal: terminal_forward,
+                        retained_pins: retained_pins_forward,
+                    },
+                    ResidentStatelessBifInvocationOwnerInverseStorage::Synchronous {
+                        terminal: terminal_inverse,
+                        retained_pins: retained_pins_inverse,
+                    },
+                ))
+            }
+            ResidentStatelessBifInvocation::Trap(_) => Ok((
+                ResidentStatelessBifInvocationOwnerForwardStorage::Trap {},
+                ResidentStatelessBifInvocationOwnerInverseStorage::Trap {},
+            )),
+            ResidentStatelessBifInvocation::Yielding(f0) => {
+                let (f0_forward, f0_inverse) = <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::prepare(f0, scope, lease)?;
+                Ok((
+                    ResidentStatelessBifInvocationOwnerForwardStorage::Yielding { f0: f0_forward },
+                    ResidentStatelessBifInvocationOwnerInverseStorage::Yielding { f0: f0_inverse },
+                ))
+            }
+            ResidentStatelessBifInvocation::MailboxAwait(_) => Ok((
+                ResidentStatelessBifInvocationOwnerForwardStorage::MailboxAwait {},
+                ResidentStatelessBifInvocationOwnerInverseStorage::MailboxAwait {},
+            )),
+            ResidentStatelessBifInvocation::ExitBuild(_) => Ok((
+                ResidentStatelessBifInvocationOwnerForwardStorage::ExitBuild {},
+                ResidentStatelessBifInvocationOwnerInverseStorage::ExitBuild {},
+            )),
+        }
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            ResidentStatelessBifInvocationOwnerFlight::NotHandled => {
+                Ok(ResidentStatelessBifInvocationOwnerInverseStorage::NotHandled {})
+            }
+            ResidentStatelessBifInvocationOwnerFlight::Synchronous {
+                terminal,
+                retained_pins,
+                ..
+            } => {
+                let terminal_storage = <ResidentStatelessBifStagedTerminal as crate::resident_owner_transfer::Custody>::prepare_restore(terminal, scope, lease)?;
+                let retained_pins_storage = <Vec<Option<RegionSetPinnedTerm>> as crate::resident_owner_transfer::Custody>::prepare_restore(retained_pins, scope, lease)?;
+                Ok(
+                    ResidentStatelessBifInvocationOwnerInverseStorage::Synchronous {
+                        terminal: terminal_storage,
+                        retained_pins: retained_pins_storage,
+                    },
+                )
+            }
+            ResidentStatelessBifInvocationOwnerFlight::Trap(_) => {
+                Ok(ResidentStatelessBifInvocationOwnerInverseStorage::Trap {})
+            }
+            ResidentStatelessBifInvocationOwnerFlight::Yielding(f0) => {
+                let f0_storage = <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentStatelessBifInvocationOwnerInverseStorage::Yielding { f0: f0_storage })
+            }
+            ResidentStatelessBifInvocationOwnerFlight::MailboxAwait(_) => {
+                Ok(ResidentStatelessBifInvocationOwnerInverseStorage::MailboxAwait {})
+            }
+            ResidentStatelessBifInvocationOwnerFlight::ExitBuild(_) => {
+                Ok(ResidentStatelessBifInvocationOwnerInverseStorage::ExitBuild {})
+            }
+        }
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            ResidentStatelessBifInvocationOwnerFlight::NotHandled => Ok(()),
+            ResidentStatelessBifInvocationOwnerFlight::Synchronous {
+                terminal,
+                retained_pins,
+                ..
+            } => {
+                <ResidentStatelessBifStagedTerminal as crate::resident_owner_transfer::Custody>::validate_restore(terminal, scope, lease)?;
+                <Vec<Option<RegionSetPinnedTerm>> as crate::resident_owner_transfer::Custody>::validate_restore(retained_pins, scope, lease)?;
+                Ok(())
+            }
+            ResidentStatelessBifInvocationOwnerFlight::Trap(_) => Ok(()),
+            ResidentStatelessBifInvocationOwnerFlight::Yielding(f0) => {
+                <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::validate_restore(f0, scope, lease)?;
+                Ok(())
+            }
+            ResidentStatelessBifInvocationOwnerFlight::MailboxAwait(_) => Ok(()),
+            ResidentStatelessBifInvocationOwnerFlight::ExitBuild(_) => Ok(()),
+        }
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        match (self, storage) {
+            (ResidentStatelessBifInvocation::NotHandled, ResidentStatelessBifInvocationOwnerForwardStorage::NotHandled {  }) => {
+                ResidentStatelessBifInvocationOwnerFlight::NotHandled
+            }
+            (ResidentStatelessBifInvocation::Synchronous { terminal, retained_pins }, ResidentStatelessBifInvocationOwnerForwardStorage::Synchronous { terminal: terminal_storage, retained_pins: retained_pins_storage }) => {
+                ResidentStatelessBifInvocationOwnerFlight::Synchronous { terminal: <ResidentStatelessBifStagedTerminal as crate::resident_owner_transfer::Custody>::withdraw(terminal, terminal_storage), retained_pins: <Vec<Option<RegionSetPinnedTerm>> as crate::resident_owner_transfer::Custody>::withdraw(retained_pins, retained_pins_storage) }
+            }
+            (ResidentStatelessBifInvocation::Trap(f0), ResidentStatelessBifInvocationOwnerForwardStorage::Trap {  }) => {
+                ResidentStatelessBifInvocationOwnerFlight::Trap(f0)
+            }
+            (ResidentStatelessBifInvocation::Yielding(f0), ResidentStatelessBifInvocationOwnerForwardStorage::Yielding { f0: f0_storage }) => {
+                ResidentStatelessBifInvocationOwnerFlight::Yielding(<dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentStatelessBifInvocation::MailboxAwait(f0), ResidentStatelessBifInvocationOwnerForwardStorage::MailboxAwait {  }) => {
+                ResidentStatelessBifInvocationOwnerFlight::MailboxAwait(f0)
+            }
+            (ResidentStatelessBifInvocation::ExitBuild(f0), ResidentStatelessBifInvocationOwnerForwardStorage::ExitBuild {  }) => {
+                ResidentStatelessBifInvocationOwnerFlight::ExitBuild(f0)
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        match (source, storage) {
+            (ResidentStatelessBifInvocationOwnerFlight::NotHandled, ResidentStatelessBifInvocationOwnerInverseStorage::NotHandled {  }) => {
+                ResidentStatelessBifInvocation::NotHandled
+            }
+            (ResidentStatelessBifInvocationOwnerFlight::Synchronous { terminal, retained_pins }, ResidentStatelessBifInvocationOwnerInverseStorage::Synchronous { terminal: terminal_storage, retained_pins: retained_pins_storage }) => {
+                ResidentStatelessBifInvocation::Synchronous { terminal: <ResidentStatelessBifStagedTerminal as crate::resident_owner_transfer::Custody>::restore(terminal, terminal_storage), retained_pins: <Vec<Option<RegionSetPinnedTerm>> as crate::resident_owner_transfer::Custody>::restore(retained_pins, retained_pins_storage) }
+            }
+            (ResidentStatelessBifInvocationOwnerFlight::Trap(f0), ResidentStatelessBifInvocationOwnerInverseStorage::Trap {  }) => {
+                ResidentStatelessBifInvocation::Trap(f0)
+            }
+            (ResidentStatelessBifInvocationOwnerFlight::Yielding(f0), ResidentStatelessBifInvocationOwnerInverseStorage::Yielding { f0: f0_storage }) => {
+                ResidentStatelessBifInvocation::Yielding(<dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
+            }
+            (ResidentStatelessBifInvocationOwnerFlight::MailboxAwait(f0), ResidentStatelessBifInvocationOwnerInverseStorage::MailboxAwait {  }) => {
+                ResidentStatelessBifInvocation::MailboxAwait(f0)
+            }
+            (ResidentStatelessBifInvocationOwnerFlight::ExitBuild(f0), ResidentStatelessBifInvocationOwnerInverseStorage::ExitBuild {  }) => {
+                ResidentStatelessBifInvocation::ExitBuild(f0)
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+}
+
+pub(crate) enum ResidentStatelessBifStagedTerminalOwnerFlight {
+    GuardFailed,
+    ReturnArgument(usize),
+    ReturnTerm(crate::resident_owner_transfer::Flight<RegionSetPinnedTerm>),
+    ReturnAtom(erly_symbols::Atom),
+    ReturnSmall(i64),
+    ReturnNil,
+    ReturnBuild {
+        arguments: ResidentBuildArgumentSelection,
+        pins: Box<[usize]>,
+        plan: crate::resident_owner_transfer::Flight<PreparedTermBuildPlan>,
+    },
+    Exception {
+        spec: ExceptionSpec,
+        value: crate::resident_owner_transfer::Flight<Option<RegionSetPinnedTerm>>,
+    },
+    UserRaise {
+        class: dreamvm_error::Class,
+        reason_argument: usize,
+        top_frame_args_argument: Option<usize>,
+        error_info_pin: Option<usize>,
+        has_arglist: bool,
+    },
+}
+pub(crate) enum ResidentStatelessBifStagedTerminalOwnerForwardStorage {
+    GuardFailed {},
+    ReturnArgument {},
+    ReturnTerm {
+        f0: crate::resident_owner_transfer::Forward<RegionSetPinnedTerm>,
+    },
+    ReturnAtom {},
+    ReturnSmall {},
+    ReturnNil {},
+    ReturnBuild {
+        plan: crate::resident_owner_transfer::Forward<PreparedTermBuildPlan>,
+    },
+    Exception {
+        value: crate::resident_owner_transfer::Forward<Option<RegionSetPinnedTerm>>,
+    },
+    UserRaise {},
+}
+pub(crate) enum ResidentStatelessBifStagedTerminalOwnerInverseStorage {
+    GuardFailed {},
+    ReturnArgument {},
+    ReturnTerm {
+        f0: crate::resident_owner_transfer::Inverse<RegionSetPinnedTerm>,
+    },
+    ReturnAtom {},
+    ReturnSmall {},
+    ReturnNil {},
+    ReturnBuild {
+        plan: crate::resident_owner_transfer::Inverse<PreparedTermBuildPlan>,
+    },
+    Exception {
+        value: crate::resident_owner_transfer::Inverse<Option<RegionSetPinnedTerm>>,
+    },
+    UserRaise {},
+}
+impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTerminal {
+    type Flight = ResidentStatelessBifStagedTerminalOwnerFlight;
+    type Forward = ResidentStatelessBifStagedTerminalOwnerForwardStorage;
+    type Inverse = ResidentStatelessBifStagedTerminalOwnerInverseStorage;
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        match self {
+            ResidentStatelessBifStagedTerminal::GuardFailed => Ok((
+                ResidentStatelessBifStagedTerminalOwnerForwardStorage::GuardFailed {},
+                ResidentStatelessBifStagedTerminalOwnerInverseStorage::GuardFailed {},
+            )),
+            ResidentStatelessBifStagedTerminal::ReturnArgument(_) => Ok((
+                ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnArgument {},
+                ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnArgument {},
+            )),
+            ResidentStatelessBifStagedTerminal::ReturnTerm(f0) => {
+                let (f0_forward, f0_inverse) =
+                    <RegionSetPinnedTerm as crate::resident_owner_transfer::Custody>::prepare(
+                        f0, scope, lease,
+                    )?;
+                Ok((
+                    ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnTerm {
+                        f0: f0_forward,
+                    },
+                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnTerm {
+                        f0: f0_inverse,
+                    },
+                ))
+            }
+            ResidentStatelessBifStagedTerminal::ReturnAtom(_) => Ok((
+                ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnAtom {},
+                ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnAtom {},
+            )),
+            ResidentStatelessBifStagedTerminal::ReturnSmall(_) => Ok((
+                ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnSmall {},
+                ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnSmall {},
+            )),
+            ResidentStatelessBifStagedTerminal::ReturnNil => Ok((
+                ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnNil {},
+                ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnNil {},
+            )),
+            ResidentStatelessBifStagedTerminal::ReturnBuild { plan, .. } => {
+                let (plan_forward, plan_inverse) =
+                    <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare(
+                        plan, scope, lease,
+                    )?;
+                Ok((
+                    ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnBuild {
+                        plan: plan_forward,
+                    },
+                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild {
+                        plan: plan_inverse,
+                    },
+                ))
+            }
+            ResidentStatelessBifStagedTerminal::Exception { value, .. } => {
+                let (value_forward, value_inverse) = <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::prepare(value, scope, lease)?;
+                Ok((
+                    ResidentStatelessBifStagedTerminalOwnerForwardStorage::Exception {
+                        value: value_forward,
+                    },
+                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::Exception {
+                        value: value_inverse,
+                    },
+                ))
+            }
+            ResidentStatelessBifStagedTerminal::UserRaise { .. } => Ok((
+                ResidentStatelessBifStagedTerminalOwnerForwardStorage::UserRaise {},
+                ResidentStatelessBifStagedTerminalOwnerInverseStorage::UserRaise {},
+            )),
+        }
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            ResidentStatelessBifStagedTerminalOwnerFlight::GuardFailed => {
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::GuardFailed {})
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnArgument(_) => {
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnArgument {})
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnTerm(f0) => {
+                let f0_storage = <RegionSetPinnedTerm as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(
+                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnTerm {
+                        f0: f0_storage,
+                    },
+                )
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnAtom(_) => {
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnAtom {})
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnSmall(_) => {
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnSmall {})
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnNil => {
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnNil {})
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { plan, .. } => {
+                let plan_storage = <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(
+                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild {
+                        plan: plan_storage,
+                    },
+                )
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::Exception { value, .. } => {
+                let value_storage = <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::prepare_restore(value, scope, lease)?;
+                Ok(
+                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::Exception {
+                        value: value_storage,
+                    },
+                )
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::UserRaise { .. } => {
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::UserRaise {})
+            }
+        }
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        match source {
+            ResidentStatelessBifStagedTerminalOwnerFlight::GuardFailed => Ok(()),
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnArgument(_) => Ok(()),
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnTerm(f0) => {
+                <RegionSetPinnedTerm as crate::resident_owner_transfer::Custody>::validate_restore(
+                    f0, scope, lease,
+                )?;
+                Ok(())
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnAtom(_) => Ok(()),
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnSmall(_) => Ok(()),
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnNil => Ok(()),
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { plan, .. } => {
+                <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::validate_restore(plan, scope, lease)?;
+                Ok(())
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::Exception { value, .. } => {
+                <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::validate_restore(value, scope, lease)?;
+                Ok(())
+            }
+            ResidentStatelessBifStagedTerminalOwnerFlight::UserRaise { .. } => Ok(()),
+        }
+    }
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        match (self, storage) {
+            (ResidentStatelessBifStagedTerminal::GuardFailed, ResidentStatelessBifStagedTerminalOwnerForwardStorage::GuardFailed {  }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::GuardFailed
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnArgument(f0), ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnArgument {  }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnArgument(f0)
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnTerm(f0), ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnTerm { f0: f0_storage }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnTerm(<RegionSetPinnedTerm as crate::resident_owner_transfer::Custody>::withdraw(f0, f0_storage))
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnAtom(f0), ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnAtom {  }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnAtom(f0)
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnSmall(f0), ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnSmall {  }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnSmall(f0)
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnNil, ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnNil {  }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnNil
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnBuild { arguments, pins, plan }, ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnBuild { plan: plan_storage }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { arguments, pins, plan: <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentStatelessBifStagedTerminal::Exception { spec, value }, ResidentStatelessBifStagedTerminalOwnerForwardStorage::Exception { value: value_storage }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::Exception { spec, value: <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::withdraw(value, value_storage) }
+            }
+            (ResidentStatelessBifStagedTerminal::UserRaise { class, reason_argument, top_frame_args_argument, error_info_pin, has_arglist }, ResidentStatelessBifStagedTerminalOwnerForwardStorage::UserRaise {  }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::UserRaise { class, reason_argument, top_frame_args_argument, error_info_pin, has_arglist }
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        match (source, storage) {
+            (ResidentStatelessBifStagedTerminalOwnerFlight::GuardFailed, ResidentStatelessBifStagedTerminalOwnerInverseStorage::GuardFailed {  }) => {
+                ResidentStatelessBifStagedTerminal::GuardFailed
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnArgument(f0), ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnArgument {  }) => {
+                ResidentStatelessBifStagedTerminal::ReturnArgument(f0)
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnTerm(f0), ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnTerm { f0: f0_storage }) => {
+                ResidentStatelessBifStagedTerminal::ReturnTerm(<RegionSetPinnedTerm as crate::resident_owner_transfer::Custody>::restore(f0, f0_storage))
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnAtom(f0), ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnAtom {  }) => {
+                ResidentStatelessBifStagedTerminal::ReturnAtom(f0)
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnSmall(f0), ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnSmall {  }) => {
+                ResidentStatelessBifStagedTerminal::ReturnSmall(f0)
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnNil, ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnNil {  }) => {
+                ResidentStatelessBifStagedTerminal::ReturnNil
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { arguments, pins, plan }, ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild { plan: plan_storage }) => {
+                ResidentStatelessBifStagedTerminal::ReturnBuild { arguments, pins, plan: <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::Exception { spec, value }, ResidentStatelessBifStagedTerminalOwnerInverseStorage::Exception { value: value_storage }) => {
+                ResidentStatelessBifStagedTerminal::Exception { spec, value: <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::restore(value, value_storage) }
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::UserRaise { class, reason_argument, top_frame_args_argument, error_info_pin, has_arglist }, ResidentStatelessBifStagedTerminalOwnerInverseStorage::UserRaise {  }) => {
+                ResidentStatelessBifStagedTerminal::UserRaise { class, reason_argument, top_frame_args_argument, error_info_pin, has_arglist }
+            }
+            _ => panic!("custody storage must match its unchanged source stage"),
+        }
+    }
+}
+
+/// Inert custody of the original post-dispatch outcome.
+/// This carrier exposes no roots or dispatch authority. Whole resident
+/// admission and the original heap install remain required before restoration.
+#[doc(hidden)]
+pub struct InterpErrorTransfer {
+    inner: crate::resident_owner_transfer::Flight<InterpError>,
+}
+/// Preadmitted empty forward storage for original outcome custody.
+#[doc(hidden)]
+pub struct InterpErrorForward {
+    inner: crate::resident_owner_transfer::Forward<InterpError>,
+}
+/// Original empty inverse storage retained on the source worker until ACK.
+#[doc(hidden)]
+pub struct InterpErrorInverse {
+    inner: crate::resident_owner_transfer::Inverse<InterpError>,
+}
+impl InterpError {
+    /// Qualify every retained holder and admit both directions before withdrawal.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (InterpErrorForward, InterpErrorInverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        <Self as crate::resident_owner_transfer::Custody>::prepare(self, scope, lease).map(
+            |(forward, inverse)| {
+                (
+                    InterpErrorForward { inner: forward },
+                    InterpErrorInverse { inner: inverse },
+                )
+            },
+        )
+    }
+    /// Consume the original owner with its preadmitted forward storage.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(self, storage: InterpErrorForward) -> InterpErrorTransfer {
+        InterpErrorTransfer {
+            inner: <Self as crate::resident_owner_transfer::Custody>::withdraw(self, storage.inner),
+        }
+    }
+}
+impl InterpErrorTransfer {
+    /// Qualify all original holders and admit destination inverse storage.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<InterpErrorInverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <InterpError as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &self.inner,
+            scope,
+            lease,
+        )
+        .map(|inner| InterpErrorInverse { inner })
+    }
+    /// Revalidate source inverse restoration without allocating.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <InterpError as crate::resident_owner_transfer::Custody>::validate_restore(
+            &self.inner,
+            scope,
+            lease,
+        )
+    }
+    /// Rejoin original outcome ownership after complete holder qualification.
+    /// The caller must consume this storage in the same uncollected heap install
+    /// transaction that admitted or validated it, before BEAM execution resumes.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(self, storage: InterpErrorInverse) -> InterpError {
+        <InterpError as crate::resident_owner_transfer::Custody>::restore(self.inner, storage.inner)
+    }
+}
