@@ -1114,6 +1114,25 @@ impl TextArtifact {
 
 #[cfg(feature = "scoped-term-control-jit")]
 impl TextArtifact {
+    pub(super) fn qualified_term_entry(
+        &self,
+        packet: &dreamvm_native_statepoint::TermControlPlan,
+    ) -> Option<&[u8]> {
+        let key = dreamvm_native_code::PersistentArtifactKey::decode_canonical(
+            self.descriptor.canonical_key(),
+        )
+        .ok()?;
+        let (plan, layout) = key.scoped_term_control_fingerprints().ok()?;
+        if plan != dreamvm_native_code::Fingerprint::new(*packet.fingerprint())
+            || layout != crate::execution_word_lowering::term_entry_adapter::term_provider_layout_fingerprint()
+            || self.descriptor.canonical_key() != key.canonical_bytes()
+        { return None; }
+        self.term_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
+            packet.execution().source.entry.0,
+            dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
+        ))
+    }
+
     pub(super) fn term_entry_bytes(
         &self,
         identity: dreamvm_native_code::NativeFunctionIdentity,

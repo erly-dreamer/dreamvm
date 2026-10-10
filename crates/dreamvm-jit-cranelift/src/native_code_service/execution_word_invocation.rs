@@ -212,14 +212,7 @@ impl SelectedNativeExecutor for Executor {
             .as_ref()
             .is_some_and(|artifact| artifact.term_packet().is_some())
         {
-            return run_term(
-                lease,
-                Box::new(TermContinuation {
-                    request,
-                    binding,
-                    retired_output: None,
-                }),
-            );
+            return run_term(lease, Box::new(TermContinuation { request, binding }));
         }
         let Some(scratch) = Scratch::new(&binding) else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
@@ -732,7 +725,6 @@ pub(super) mod observation {
 struct TermContinuation {
     request: NativeLocalCallEntryRequest,
     binding: CodeBindingLease,
-    retired_output: Option<dreamvm_interp::NativeTermControlResult>,
 }
 #[cfg(feature = "scoped-term-control-jit")]
 impl SelectedNativeContinuation for TermContinuation {
@@ -740,19 +732,19 @@ impl SelectedNativeContinuation for TermContinuation {
         &self.request
     }
     fn resume_in_scope(
-        mut self: Box<Self>,
+        self: Box<Self>,
         mut scope: SelectedNativeRunScope<'_, '_>,
     ) -> SelectedNativeScopedRunResult {
         let result = {
             let Some(artifact) = self.binding.binding.artifact.as_ref() else {
                 return SelectedNativeScopedRunResult::new(
-                    SelectedNativeOutcome::ProtocolFailure,
+                    SelectedNativeOutcome::ProtocolFailure { displaced: None },
                     Some(self),
                 );
             };
             let Some(packet) = artifact.term_packet() else {
                 return SelectedNativeScopedRunResult::new(
-                    SelectedNativeOutcome::ProtocolFailure,
+                    SelectedNativeOutcome::ProtocolFailure { displaced: None },
                     Some(self),
                 );
             };
@@ -770,8 +762,7 @@ impl SelectedNativeContinuation for TermContinuation {
                 )
             })
         };
-        let (outcome, retained, retired) = finish_term_invocation(result);
-        self.retired_output = retired;
+        let (outcome, retained) = finish_term_invocation(result);
         if retained {
             SelectedNativeScopedRunResult::new(SelectedNativeOutcome::Yield(self), None)
         } else {
@@ -788,14 +779,20 @@ impl SelectedNativeContinuation for TermContinuation {
 #[cfg(feature = "scoped-term-control-jit")]
 fn run_term<'store>(
     mut lease: SelectedNativeRunLease<'store>,
-    mut continuation: Box<TermContinuation>,
+    continuation: Box<TermContinuation>,
 ) -> SelectedNativeRunResult<'store> {
     let result = {
         let Some(artifact) = continuation.binding.binding.artifact.as_ref() else {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ProtocolFailure);
+            return SelectedNativeRunResult::new(
+                lease,
+                SelectedNativeOutcome::ProtocolFailure { displaced: None },
+            );
         };
         let Some(packet) = artifact.term_packet() else {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ProtocolFailure);
+            return SelectedNativeRunResult::new(
+                lease,
+                SelectedNativeOutcome::ProtocolFailure { displaced: None },
+            );
         };
         lease.with_native_term_control_entry(&continuation.request, packet, |scope| {
             execute_term(
@@ -812,8 +809,7 @@ fn run_term<'store>(
             )
         })
     };
-    let (outcome, retained, retired) = finish_term_invocation(result);
-    continuation.retired_output = retired;
+    let (outcome, retained) = finish_term_invocation(result);
     let outcome = if retained {
         SelectedNativeOutcome::Yield(continuation)
     } else {
@@ -836,20 +832,21 @@ fn execute_term<'services, 'scope, 'loan, 'heap, 'plan>(
     >,
     source: BeamSourceIdentity,
 ) -> crate::execution_word_lowering::term_invocation::TermInvocationResult {
-    let identity = dreamvm_native_code::NativeFunctionIdentity::new(
-        packet.execution().source.entry.0,
-        dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
-    );
-    let entry = artifact
-        .text
-        .as_ref()
-        .and_then(|text| text.term_entry_bytes(identity))
-        .unwrap_or(&[]);
     #[cfg(test)]
     let resumed = scope.source_ordinal() != Some(packet.entry());
-    let result = crate::execution_word_lowering::term_invocation::invoke(entry, packet, scope);
+    let result = crate::execution_word_lowering::term_invocation::invoke(
+        artifact.text.as_deref(),
+        packet,
+        scope,
+    );
     #[cfg(test)]
-    observation::record(source, resumed, result.status);
+    observation::record_term(
+        source,
+        packet.execution().source.entry.0 as usize,
+        packet.execution().function.arity,
+        resumed,
+        result.status,
+    );
     #[cfg(not(test))]
     let _ = source;
     result
@@ -860,14 +857,10 @@ fn finish_term_invocation(
         crate::execution_word_lowering::term_invocation::TermInvocationResult,
         dreamvm_sched::SelectedNativeLoanRefusal,
     >,
-) -> (
-    SelectedNativeOutcome,
-    bool,
-    Option<dreamvm_interp::NativeTermControlResult>,
-) {
+) -> (SelectedNativeOutcome, bool) {
     use dreamvm_interp::NativeTermControlResult as Result;
     let Ok(result) = result else {
-        return (SelectedNativeOutcome::ContinueBytecode, false, None);
+        return (SelectedNativeOutcome::ContinueBytecode, false);
     };
     let (output, panic) = result
         .output
@@ -879,21 +872,18 @@ fn finish_term_invocation(
                 displaced: output,
             },
             false,
-            None,
         );
     }
     match (result.status, output) {
-        (0, Some(Result::Return(request))) => (SelectedNativeOutcome::Return(request), false, None),
-        (1 | 2, Some(Result::Pending(error))) => {
-            (SelectedNativeOutcome::Pending(error), false, None)
-        }
+        (0, Some(Result::Return(request))) => (SelectedNativeOutcome::Return(request), false),
+        (1 | 2, Some(Result::Pending(error))) => (SelectedNativeOutcome::Pending(error), false),
         (5, Some(Result::BudgetBeforeInstruction)) => {
-            (SelectedNativeOutcome::ContinueBytecode, true, None)
+            (SelectedNativeOutcome::ContinueBytecode, true)
         }
         (6, Some(Result::EpochBeforeInstruction))
         | (4, Some(Result::BeforeInstructionDeopt))
         | (1, Some(Result::HeapCheckPending))
-        | (7, None) => (SelectedNativeOutcome::ContinueBytecode, false, None),
-        (_, original) => (SelectedNativeOutcome::ProtocolFailure, false, original),
+        | (7, None) => (SelectedNativeOutcome::ContinueBytecode, false),
+        (_, displaced) => (SelectedNativeOutcome::ProtocolFailure { displaced }, false),
     }
 }

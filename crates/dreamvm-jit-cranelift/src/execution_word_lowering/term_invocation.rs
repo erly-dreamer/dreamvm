@@ -76,7 +76,7 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan>(
     reason = "retain the original scoped ABI lifetime extents"
 )]
 pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan>(
-    entry: &[u8],
+    text: Option<&crate::safe_artifact_loader::TextArtifact>,
     packet: &'plan TermControlPlan,
     scope: &mut dreamvm_interp::NativeTermControlInvocationScope<
         'services,
@@ -93,12 +93,14 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan>(
             output: scope.take_output(),
         };
     };
-    if entry.is_empty() || !scope.matches_plan(packet) {
+    let entry = text.and_then(|text| text.qualified_term_entry(packet));
+    if entry.is_none() || !scope.matches_plan(packet) {
         return TermInvocationResult {
             status: 7,
             output: scope.take_output(),
         };
     }
+    let entry = entry.expect("qualified selected term entry");
     let epoch = scope.code_epoch();
     let mut runtime = TermRuntimePrefix {
         header: AbiHeader::new(
