@@ -384,6 +384,10 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
     ///
     /// # Errors
     /// Refuses unqualified helper arguments or a workspace barrier before debit.
+    ///
+    /// # Panics
+    /// Panics if a qualified original native holder disappears during its
+    /// exclusive operation loan, violating the runtime ownership invariant.
     #[allow(
         clippy::too_many_arguments,
         clippy::result_large_err,
