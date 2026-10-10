@@ -44,6 +44,7 @@ impl PreparedIntegerTextArtifactBuild {
     pub(crate) fn key(&self) -> &PersistentArtifactKey {
         &self.key
     }
+    #[cfg(test)]
     pub(crate) fn statepoints(&self) -> &OwnedIntegerRecursionStatepoints {
         &self.statepoints
     }

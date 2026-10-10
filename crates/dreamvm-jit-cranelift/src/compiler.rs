@@ -4274,40 +4274,6 @@ pub fn emit_static_module_artifact(
         .map(Some)
 }
 
-/// Emit one store-bound artifact with the admitted object-output ceiling.
-///
-/// This is the private P3 worker seam. It follows the same one-shot prepared
-/// build as ordinary static emission, but passes the already-reserved object
-/// extent into the diagnostic output buffer's hard allocation gate. It grants
-/// no store insertion, address, binding, publication, or invocation authority.
-pub(super) fn emit_static_module_artifact_for_store(
-    module: &DreamModule,
-    key: &PersistentArtifactKey,
-    bif_table: &BifTable,
-    max_object_bytes: usize,
-) -> Result<Option<StaticModuleArtifact>, StaticArtifactEmissionError> {
-    validate_current_static_artifact_key(key, bif_table)
-        .map_err(StaticArtifactEmissionErrorInner::from)?;
-    let graph = ArtifactModulePlan::new(module, key, bif_table)
-        .map_err(StaticArtifactEmissionErrorInner::from)?;
-    if graph.definitions.is_empty() {
-        return Ok(None);
-    }
-    let plan =
-        ArtifactConsumerPlan::from_plan(&graph).map_err(StaticArtifactEmissionErrorInner::from)?;
-    let prepared =
-        PreparedTextArtifactBuild::try_new(plan).map_err(StaticArtifactEmissionErrorInner::from)?;
-    emit_prepared_artifact_module_product_for_budget(
-        prepared,
-        module,
-        bif_table,
-        Some(max_object_bytes),
-    )
-    .map(|emission| Some(emission.artifact))
-    .map_err(StaticArtifactEmissionErrorInner::from)
-    .map_err(StaticArtifactEmissionError::from)
-}
-
 /// Emit one static module artifact while collecting an opt-in diagnostic for
 /// one exact admitted definition.
 ///
@@ -6689,20 +6655,6 @@ impl NativeSymbolNamespace {
     fn function_name(self, function: NativeFunctionIdentity) -> String {
         ArtifactFunctionSymbol::new(self.0, function).linker_name()
     }
-}
-
-/// Declare a native function with a symbol supplied by the backend adapter.
-///
-/// The object adapter supplies the artifact-local symbol without changing
-/// signature construction or definition lowering.
-fn declare_native_function(
-    module_backend: &mut impl Module,
-    symbol_name: &str,
-    linkage: Linkage,
-    call_conv: Option<CallConv>,
-) -> Result<FuncId, cranelift_module::ModuleError> {
-    let signature = main_sig(module_backend, call_conv);
-    module_backend.declare_function(symbol_name, linkage, &signature)
 }
 
 fn lower_main_wrapper(

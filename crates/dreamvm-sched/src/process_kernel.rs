@@ -16314,7 +16314,7 @@ pub(crate) enum BeamOwnerTransferInventoryRefusal {
 /// The Store supplies the exact withdrawn-body proof; this module supplies the
 /// actual State and native-owner absence. No flight exposes a root visitor.
 #[cfg(feature = "beam")]
-pub(crate) fn admit_beam_owner_transfer_inventory(
+fn admit_beam_owner_transfer_inventory(
     state: &ProcessState,
     hosts: &HostAttachmentStore,
     fibers: &NativeFiberRegistry,
@@ -104202,7 +104202,7 @@ impl PendingSelectedPortStart {
 }
 #[cfg(feature = "beam")]
 impl PendingSelectedPortStartFlight {
-    pub(crate) fn restore(self) -> PendingSelectedPortStart {
+    fn restore(self) -> PendingSelectedPortStart {
         let Self {
             identity,
             handle,

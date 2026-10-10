@@ -8853,13 +8853,6 @@ impl PendingResidentFiberReceive {
     }
 }
 impl PendingResidentFiberReceiveFlight {
-    pub(crate) fn prepare_receive_inverse_into(
-        &self,
-        inverse: &mut ReceiveRemovalCustodyInverse,
-    ) -> Result<(), TaskHolderRefusal> {
-        *inverse = self.prepare_receive_inverse()?;
-        Ok(())
-    }
     pub(crate) fn prepare_receive_inverse(
         &self,
     ) -> Result<ReceiveRemovalCustodyInverse, TaskHolderRefusal> {
