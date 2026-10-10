@@ -152,11 +152,13 @@ impl YieldingBifSeed for Seed {
             } else {
                 Phase::Read
             },
-            sorted: 1,
-            low: 0,
-            high: 1,
-            shift: 0,
-            moving: None,
+            scratch: Vec::new(),
+            width: 1,
+            run_start: 0,
+            left: 0,
+            left_end: 0,
+            right: 0,
+            right_end: 0,
             read: 0,
         }))
     }
@@ -174,7 +176,7 @@ enum Phase {
     Snapshot,
     Read,
     Sort,
-    Shift,
+    Merge,
     Dedup,
     Build,
     Return,
@@ -192,11 +194,13 @@ struct Construction {
     rows: Vec<Row>,
     unique: Vec<(YieldingRootId, YieldingRootId)>,
     phase: Phase,
-    sorted: usize,
-    low: usize,
-    high: usize,
-    shift: usize,
-    moving: Option<Row>,
+    scratch: Vec<Row>,
+    width: usize,
+    run_start: usize,
+    left: usize,
+    left_end: usize,
+    right: usize,
+    right_end: usize,
     read: usize,
 }
 impl Construction {
@@ -337,47 +341,70 @@ impl YieldingBifContinuation for Construction {
                     });
                 }
                 Phase::Sort => {
-                    if self.sorted >= self.rows.len() {
+                    if self.width >= self.rows.len() {
                         self.unique
                             .try_reserve_exact(self.rows.len())
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
                         self.phase = Phase::Dedup;
                         continue;
                     }
-                    if self.low == self.high {
-                        self.moving = Some(self.rows[self.sorted]);
-                        self.shift = self.sorted;
-                        self.phase = Phase::Shift;
+                    // Admit the entire destination before moving any row. Both
+                    // buffers contain only coordinates into the original slab.
+                    if self.scratch.capacity() < self.rows.len() {
+                        self.scratch
+                            .try_reserve_exact(self.rows.len() - self.scratch.len())
+                            .map_err(|_| YieldingResumeFailure::Allocation)?;
+                    }
+                    if self.run_start == self.rows.len() {
+                        core::mem::swap(&mut self.rows, &mut self.scratch);
+                        self.scratch.clear();
+                        self.width = self.width.saturating_mul(2).min(self.rows.len());
+                        self.run_start = 0;
                         continue;
                     }
-                    let mid = self.low + (self.high - self.low) / 2;
-                    let Some(order) = Self::compare(
-                        context,
-                        self.rows[self.sorted].key,
-                        self.rows[mid].key,
-                        &mut reductions,
-                    )?
-                    else {
-                        return Ok(YieldingBifStep::Yielded { reductions });
-                    };
-                    // Equal keys insert after earlier source ordinals.
-                    if order == Ordering::Less {
-                        self.high = mid;
-                    } else {
-                        self.low = mid + 1;
-                    }
+                    self.left = self.run_start;
+                    self.left_end = self
+                        .run_start
+                        .saturating_add(self.width)
+                        .min(self.rows.len());
+                    self.right = self.left_end;
+                    self.right_end = self.right.saturating_add(self.width).min(self.rows.len());
+                    self.phase = Phase::Merge;
                 }
-                Phase::Shift => {
-                    if self.shift > self.low {
-                        self.rows[self.shift] = self.rows[self.shift - 1];
-                        self.shift -= 1;
-                    } else {
-                        self.rows[self.low] = self.moving.take().unwrap();
-                        self.sorted += 1;
-                        self.low = 0;
-                        self.high = self.sorted;
+                Phase::Merge => {
+                    if self.left == self.left_end && self.right == self.right_end {
+                        self.run_start = self.right_end;
                         self.phase = Phase::Sort;
+                        continue;
                     }
+                    let take_left = if self.right == self.right_end {
+                        true
+                    } else if self.left == self.left_end {
+                        false
+                    } else {
+                        let Some(order) = Self::compare(
+                            context,
+                            self.rows[self.left].key,
+                            self.rows[self.right].key,
+                            &mut reductions,
+                        )?
+                        else {
+                            return Ok(YieldingBifStep::Yielded { reductions });
+                        };
+                        // Stable equality preserves source ordinal order, so
+                        // adjacent deduplication still selects the last value.
+                        order != Ordering::Greater
+                    };
+                    let row = if take_left {
+                        let row = self.rows[self.left];
+                        self.left += 1;
+                        row
+                    } else {
+                        let row = self.rows[self.right];
+                        self.right += 1;
+                        row
+                    };
+                    self.scratch.push(row);
                 }
                 Phase::Dedup => {
                     if self.read == self.rows.len() {
@@ -413,6 +440,7 @@ impl YieldingBifContinuation for Construction {
                     context.replace_root_with_ordered_canonical_map(self.result, &self.unique)?;
                     self.unique.clear();
                     self.rows.clear();
+                    self.scratch.clear();
                     self.phase = Phase::Return;
                 }
                 Phase::Return => {

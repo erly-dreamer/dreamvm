@@ -29,8 +29,12 @@ non-map input raises `{badmap, Map}` through the lexical admission body.
 `maps:from_list/1` and `maps:from_keys/2` retain the actual list argument in the existing yielding
 root slab. It validates proper-list structure and exact pair arity before
 publishing a map through the current canonical map service. Fresh key and
-value seats retain source ordinals. Bounded stable ordering and adjacent
-exact-key deduplication keep the last value for duplicate keys. `from_keys`
+value seats retain source ordinals. A resumable bottom-up stable merge orders
+those slab coordinates with bounded semantic comparisons and row moves.
+Its fallibly admitted scratch contains only root IDs. This avoids quadratic
+insertion shifts for reverse or mixed input while keeping roots in their
+original slab. Adjacent exact-key deduplication keeps the last value for
+duplicate keys. `from_keys`
 retains a fresh seat for its common value at each key, without synthesizing
 input tuples. Preparation refusal retains the complete
 cohort; successful publication consumes it once. Pair admission, semantic comparison, and each coordinate move are bounded.
