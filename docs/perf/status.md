@@ -15,16 +15,17 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.254 s | 0.139 s | 1.83 |
-| Mutual recursion | 0.154 s | 0.100 s | 1.54 |
-| Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 1.260 s | 0.160 s | 7.88 |
-| Gen_server | 1.366 s | 0.211 s | 6.47 |
-| Mix app rebuild | 66.619 s | 4.539 s | 14.68 |
-| Mix no-op | 6.169 s | 1.078 s | 5.72 |
+| Fib 35 | 0.252 s | 0.139 s | 1.81 |
+| Mutual recursion | 0.160 s | 0.100 s | 1.60 |
+| Tail chain | 0.297 s | 0.190 s | 1.56 |
+| Ring | 1.254 s | 0.160 s | 7.84 |
+| Gen_server | 1.301 s | 0.211 s | 6.17 |
+| Mix app rebuild | 46.005 s | 4.539 s | 10.14 |
+| Mix no-op | 6.111 s | 1.078 s | 5.67 |
 
-These rows come from separate frozen, same-host campaigns, rather than one
-measurement of the current checkout. The
+These candidate rows use the same frozen ordinary release in separate
+same-host command and Mix campaigns. Recovery ceilings retain the qualified
+reference measurements. The
 [current runtime evidence](runs/c1-c3-current-runtime-2026-10-09.md) records
 source identities, matched inputs, references, variation and attribution limits.
 No measured recovery row meets its ceiling. The last maintained full binary-parser run reaches its unchanged 120-second
@@ -86,11 +87,20 @@ can erase the expected benefit of compact storage:
 | Message operation | Receiver-owned graph, ordered publication and fresh lifecycle admission | Successful local work passes through general request/result custody and repeated context transitions |
 | Native quantum | Exact reduction debit, interrupt observation and publication at suspension | Retained execution repeatedly reconstructs and qualifies general backend and scheduler state |
 
+The integrated Float, non-tail PID send/3 and canonical trace-phase candidate
+reduces Mix rebuild time by 30.94 percent against the preceding normal release
+campaign, while no-op changes by less than one percent. Gen_server improves
+by 4.13 percent against its adjacent control; ring and the native command rows
+establish no meaningful gain. These combined observations do not isolate any
+one component. All existing answer, artifact-set and no-op preservation checks
+pass, and no recovery row meets its ceiling.
+
 These are structural questions about complete operations. Removing one
 unsupported writer or cold lock can test part of the explanation, but does not
 vindicate the remaining design. The Float correction has affected ownership
-and pinned-OTP numeric evidence; its real application gain remains to be
-measured. The retained native tail already executes its full zero-parent
+and pinned-OTP numeric evidence; the combined application result supports
+ordinary construction as substantial work without assigning the gain solely
+to Float. The retained native tail already executes its full zero-parent
 region, so missing broader JIT coverage does not explain that row's residual.
 Broader coverage remains necessary for other workloads.
 
@@ -100,8 +110,16 @@ the general fitting graph-append branches. Complete relocation requires whole
 roots once selected, but the result lifetime alone does not require selecting
 relocation. Fresh no-op attribution to the actual output variant and capacity
 refusal must establish whether this is a material caller before another writer
-cut. Similarly, messaging needs attribution through the complete successful
-hop, and native execution needs its remaining slot/control costs separated
+cut. Fitting term builds, including Float, stage new nodes without traversing
+the retained graph. Fitting Fragment imports differ: they initialize
+heap-sized visited marks and traverse all reachable retained objects before
+appending the imported graph. Merely adding generated-output append would
+therefore leave repeated work proportional to retained heap and graph size.
+That traversal currently validates supplied descendants, payloads and
+attachments; eliminating it requires a complete original-owner admission
+contract, rather than deleting a safety check. Similarly, messaging needs
+attribution through the complete successful hop, and native execution needs
+its remaining slot/control costs separated
 from frame publication. If the required copying and lifetime costs dominate
 after repeated protocol work is removed, the selected model needs
 reconsideration under its existing safety and BEAM contracts.

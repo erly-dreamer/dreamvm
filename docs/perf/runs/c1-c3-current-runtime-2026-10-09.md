@@ -2040,3 +2040,52 @@ the lock. Admission, acknowledgements, cancellation, takeover and publication
 remain with their original authority. It does not change reduction budgets or
 native epoch checks. Raw capture, maps, profile and leaf records use
 `tail-same-child-` outside Git.
+
+## Integrated construction and trace-phase release
+
+The next ordinary release combines fitting finite Float construction, ready
+non-tail PID send/3 in the original Dispatcher and the sole atomic trace phase.
+Its affected qualification passes: term ownership laws, pinned-OTP numeric
+operations, send/root/retry behavior, lifecycle laws and real-BEAM trace
+behavior. Strict owning-library lints also pass. Source remains fixed during
+measurement. The binary uses the normal release profile, no diagnostic
+features, PGO or extra compiler flags, with SHA-256
+`66a34ceaaa29df8cf95db52140e0bdd1af490f0f9ba589e3a17adf3aa3f42802`.
+
+The existing CPU-2 command sampler interleaves three rounds with the adjacent
+borrowed-Dispatcher executable, reconstructed pre-arc default and pinned OTP.
+No build or profiler runs concurrently; host samples remain at least 95 percent
+idle. All answers match.
+
+| Command | Candidate ms | Adjacent ms | Pre-arc ms | OTP ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 252 | 256 | 96 | 139 |
+| Mutual recursion | 160 | 163 | 63 | 100 |
+| Tail chain | 297 | 299 | 156 | 192 |
+| Ring | 1,254 | 1,253 | 159 | 111 |
+| Gen_server | 1,301 | 1,357 | 205 | 98 |
+
+Gen_server candidate samples are 1,290/1,301/1,307 milliseconds versus
+1,345/1,357/1,381 milliseconds, a 4.13 percent median improvement. Ring samples
+are 1,254/1,254/1,262 versus 1,247/1,253/1,254 milliseconds. Native command
+samples overlap their adjacent controls; fib's first candidate sample is
+335 milliseconds versus later 250/252. No ring or native command gain is
+established. These observations cannot assign a gain to any one component.
+
+The existing Mix sampler then runs three alternating paired rounds on CPU 2
+with one scheduler. DREAM rebuild samples are 45.945/46.060/46.005 seconds;
+OTP samples are 0.371/0.358/0.360 seconds. DREAM no-op samples are
+6.130/6.111/6.100 seconds; OTP samples are 0.228/0.232/0.229 seconds. All
+rebuilds reproduce the reference artifact names and module set. Every no-op
+compiles zero source and preserves its preceding subject's exact hashes.
+The boot proxy remains a different subject and is not subtracted.
+
+Rebuild falls from the earlier normal release campaign's 66.619 seconds to
+46.005 seconds, or 30.94 percent. That control precedes the borrowed Opcode
+send as well as this combined cut, so this is not an isolated Float comparison.
+No-op changes from 6.169 to 6.111 seconds and establishes no substantial gain.
+The rebuild result supports whole-heap construction as a material structural
+cost, but remains 10.14 times its recovery ceiling. Fresh remaining application
+attribution takes priority over extending more small scalar shortcuts.
+No recovery row meets its ceiling. Raw identities, builds, commands, samples
+and host records use `float-trace-phase-` in the existing external directory.
