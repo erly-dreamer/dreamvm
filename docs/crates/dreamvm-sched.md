@@ -6001,3 +6001,11 @@ Task receives that lease before publication. A hidden, unpublished or explicitly
 retained different activated owner keeps its direct entry semantics. This
 identity join makes ordinary published local calls eligible for the paired
 native consumer without creating a second generation authority.
+
+Complete Task transfer carries prepared receive removals in direct fiber waits,
+receive retries, native send continuations and outcomes, and inet forwarding.
+Fresh rare-state preparation keeps its original rootless allocation in source
+rollback storage; every destination allocation is admitted before the heap
+installation receipt is consumed. Inet control retains its original outer
+allocation through the same source inverse. Generation, live token, frozen
+timer, trace and purpose fields restore in their original phase.
