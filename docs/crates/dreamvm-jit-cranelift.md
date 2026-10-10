@@ -1930,3 +1930,12 @@ observation consults the original installed weak service, supported host target,
 reserved directories, construction pairing and worker sender. Failed, closed
 or absent services do not report an available execution tier. This observation
 grants no invocation or generation authority.
+
+The selected integer emitter bounds each arithmetic register operand by the
+already qualified canonical small range. Exact admitted literals narrow only
+that operation's interval; mathematically impossible lower or upper overflow
+checks are omitted. Every remaining bound, reduction debit, interrupt poll,
+parent capacity check and deopt publication stays in place. This consumes no
+facts across control-flow edges and grants no additional source admission.
+Guard-based subtraction elimination remains deferred because the current
+selected semantic facts do not carry merged scalar range proofs.

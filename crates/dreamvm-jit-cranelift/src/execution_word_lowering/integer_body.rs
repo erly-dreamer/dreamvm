@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64};
+use cranelift_codegen::ir::types::{I8, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Value, ValueDef,
 };
@@ -1007,23 +1007,36 @@ pub(crate) fn lower_integer_body(
             }
             Instruction::GcBif2 { bif, a, b, dst, .. }
             | Instruction::Bif2 { bif, a, b, dst, .. } => {
+                let subtract = match crate::compiler::inspection_integer_opcode(bif_table, *bif) {
+                    Some(crate::compiler::InspectionIntegerOpcode::Add) => false,
+                    Some(crate::compiler::InspectionIntegerOpcode::Sub) => true,
+                    _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
+                };
+                let (check_lower, check_upper) = constant_arithmetic_checks(a, b, subtract);
                 let a = operand(&mut builder, &variables, a)?;
                 let b = operand(&mut builder, &variables, b)?;
-                let value = match crate::compiler::inspection_integer_opcode(bif_table, *bif) {
-                    Some(crate::compiler::InspectionIntegerOpcode::Add) => builder.ins().iadd(a, b),
-                    Some(crate::compiler::InspectionIntegerOpcode::Sub) => builder.ins().isub(a, b),
-                    _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
+                let value = if subtract {
+                    builder.ins().isub(a, b)
+                } else {
+                    builder.ins().iadd(a, b)
                 };
                 // Two i61 operands cannot overflow i64 under addition/subtraction;
                 // their mathematical result still must fit the selected i61 tag.
-                let lower =
+                let lower = check_lower.then(|| {
                     builder
                         .ins()
-                        .icmp_imm(IntCC::SignedGreaterThanOrEqual, value, FIXNUM_MIN);
-                let upper = builder
-                    .ins()
-                    .icmp_imm(IntCC::SignedLessThanOrEqual, value, FIXNUM_MAX);
-                let fits = builder.ins().band(lower, upper);
+                        .icmp_imm(IntCC::SignedGreaterThanOrEqual, value, FIXNUM_MIN)
+                });
+                let upper = check_upper.then(|| {
+                    builder
+                        .ins()
+                        .icmp_imm(IntCC::SignedLessThanOrEqual, value, FIXNUM_MAX)
+                });
+                let fits = match (lower, upper) {
+                    (Some(lower), Some(upper)) => builder.ins().band(lower, upper),
+                    (Some(bound), None) | (None, Some(bound)) => bound,
+                    (None, None) => builder.ins().iconst(I8, 1),
+                };
                 let accepted = builder.create_block();
                 let deopt = exit_block(
                     &mut builder,
@@ -1402,6 +1415,31 @@ fn validate_instruction(
     }
 }
 
+// Each register already holds a qualified i61 scalar. Exact admitted literals
+// narrow only this operation's mathematical range; no facts cross CFG edges.
+fn constant_arithmetic_checks(a: &Operand, b: &Operand, subtract: bool) -> (bool, bool) {
+    let bounds = |operand: &Operand| match operand {
+        Operand::Literal(value) => {
+            let value = value
+                .as_small()
+                .expect("admitted arithmetic literal is small");
+            (i128::from(value), i128::from(value))
+        }
+        Operand::Register(_) => (i128::from(FIXNUM_MIN), i128::from(FIXNUM_MAX)),
+    };
+    let (a_min, a_max) = bounds(a);
+    let (b_min, b_max) = bounds(b);
+    let (minimum, maximum) = if subtract {
+        (a_min - b_max, a_max - b_min)
+    } else {
+        (a_min + b_min, a_max + b_max)
+    };
+    (
+        minimum < i128::from(FIXNUM_MIN),
+        maximum > i128::from(FIXNUM_MAX),
+    )
+}
+
 fn valid_register(register: Register) -> bool {
     matches!(register, Register::X(0 | 1) | Register::Y(0))
 }
@@ -1735,6 +1773,67 @@ mod tests {
     use cranelift_object::{ObjectBuilder, ObjectModule};
     use dreamvm_ir::lower;
     use dreamvm_loader::parse_beam;
+
+    #[test]
+    fn constant_arithmetic_preserves_required_signed_boundary_checks() {
+        let register = Operand::Register(Register::X(0));
+        let literal = |value| Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(value)));
+        assert_eq!(
+            constant_arithmetic_checks(&register, &register, false),
+            (true, true)
+        );
+        assert_eq!(
+            constant_arithmetic_checks(&register, &register, true),
+            (true, true)
+        );
+        for value in [FIXNUM_MIN, -1, 0, 1, FIXNUM_MAX] {
+            for subtract in [false, true] {
+                for reverse in [false, true] {
+                    let constant = literal(value);
+                    let (a, b) = if reverse {
+                        (&constant, &register)
+                    } else {
+                        (&register, &constant)
+                    };
+                    let (lower, upper) = constant_arithmetic_checks(a, b, subtract);
+                    for operand in [FIXNUM_MIN, -1, 0, 1, FIXNUM_MAX] {
+                        let (a, b) = if reverse {
+                            (value, operand)
+                        } else {
+                            (operand, value)
+                        };
+                        let result = if subtract {
+                            i128::from(a) - i128::from(b)
+                        } else {
+                            i128::from(a) + i128::from(b)
+                        };
+                        assert!(lower || result >= i128::from(FIXNUM_MIN));
+                        assert!(upper || result <= i128::from(FIXNUM_MAX));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            constant_arithmetic_checks(&register, &literal(1), false),
+            (false, true)
+        );
+        assert_eq!(
+            constant_arithmetic_checks(&register, &literal(1), true),
+            (true, false)
+        );
+        assert_eq!(
+            constant_arithmetic_checks(&register, &literal(-1), false),
+            (true, false)
+        );
+        assert_eq!(
+            constant_arithmetic_checks(&register, &literal(-1), true),
+            (false, true)
+        );
+        assert_eq!(
+            constant_arithmetic_checks(&register, &literal(0), false),
+            (false, false)
+        );
+    }
 
     #[test]
     fn real_fib_completed_return_seal_rejects_wrong_source_store() {
