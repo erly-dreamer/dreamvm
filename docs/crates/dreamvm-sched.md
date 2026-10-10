@@ -6063,3 +6063,11 @@ the current Environment into the active resident scope. The provider reports
 its original service's current execution availability; absent, failed or
 lifecycle-only composition reports `emu`. This borrow retains no additional
 owner and grants no entry, root, binding or generation authority.
+
+Uncaught emulator reports finish their canonical owned system payload before
+physical owner close. The original closing completion retains that staged
+payload without a second retry queue. Destination resolution remains after
+physical close and uses the canonical shared delivery route and arrival ingress,
+including sibling schedulers. Prepublication refusal returns original payload
+custody for contained retirement under the existing best-effort report policy;
+accepted arrival publication is never replayed.

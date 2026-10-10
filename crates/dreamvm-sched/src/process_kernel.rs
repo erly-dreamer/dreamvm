@@ -1570,7 +1570,9 @@ impl RunningNativeEncodeBuild {
     }
 }
 
-fn retire_selected_send_values<T>(value: T) -> Option<crate::host_attachment::HostPanic> {
+pub(crate) fn retire_selected_send_values<T>(
+    value: T,
+) -> Option<crate::host_attachment::HostPanic> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(value))).err()
 }
 
@@ -16937,6 +16939,39 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
 
 #[cfg(feature = "beam")]
 impl<'scope> ActiveBeamKernelResidentScope<'scope> {
+    pub(crate) fn prepare_emulator_report_message(
+        &self,
+        recipe: dreamvm_nif::SelectedEncodeRecipe,
+    ) -> Result<dreamvm_process::ResidentStagedMessage, ()> {
+        let (owned, plan) = recipe.into_parts();
+        let (payload, incident) = match dreamvm_gc::ProcessHeap::build_off_vm_owned_plan_recoverable(
+            self.context.state.term_domain_lease(),
+            owned,
+            plan,
+            |atom: erly_symbols::Atom| self.context.state.atom_table().intern(atom.as_str()),
+        ) {
+            Ok(built) => built,
+            Err(source) => {
+                if let Some(incident) = retire_selected_send_values(source) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
+        };
+        if incident {
+            tracing::error!(target: "dreamvm_sched::emulator_report", "report build contained an owner-retirement panic");
+        }
+        dreamvm_process::ResidentStagedMessage::try_from_selected_system_payload(
+            payload,
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system")),
+        )
+        .map_err(|payload| {
+            if let Some(incident) = retire_selected_send_values(payload) {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+        })
+    }
+
     pub(crate) fn schedule_resident_address(&self) -> crate::resident_store::ResidentAddress {
         match &self.context.residents {
             ResidentAccess::Current(resident) => resident.address(),
@@ -65881,6 +65916,33 @@ impl ProcessKernel {
             plan,
             dreamvm_resources::SelectedMessageFrom::Port(port.clone()),
         )
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn publish_emulator_report_message(
+        &mut self,
+        target: &DreamPid,
+        message: dreamvm_process::ResidentStagedMessage,
+    ) -> Result<(), dreamvm_process::ResidentStagedMessage> {
+        let route = match self.state.prepare_resident_delivery_route(target) {
+            Ok(Some(route)) => route,
+            _ => return Err(message),
+        };
+        let delivery = match route.prepare_user_message_recover(message) {
+            Ok(delivery) => delivery,
+            Err((route, message)) => {
+                if let Some(incident) = retire_selected_send_values(route) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(message);
+            }
+        };
+        if let Err(incident) = self.with_resident_owner(|owner| {
+            dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+        }) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "beam")]

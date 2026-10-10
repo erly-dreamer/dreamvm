@@ -993,7 +993,7 @@ struct BeamSlotDriver<'slot> {
 pub(crate) struct PendingEmulatorErrorReport {
     system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
 
-    recipe: SelectedEncodeRecipe,
+    message: dreamvm_process::ResidentStagedMessage,
 }
 
 /// Complete selected emulator report source sealed before owner close.
@@ -1078,15 +1078,16 @@ impl Encode for SelectedEmulatorErrorReportEncode {
 
 impl PendingEmulatorErrorReport {
     /// Prepare the complete selected emulator message before the dying owner
-    /// closes. Only its rootless destination and one owned exit-reason role
+    /// closes. Only its rootless destination and original staged payload
     /// survive into post-close settlement.
     fn prepare(
-        process: &dreamvm_process::Process,
+        active: &crate::process_kernel::ActiveBeamKernelResidentScope<'_>,
         system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
         reason: OwnedTerm,
         distributed: bool,
         timestamp_us: i64,
-    ) -> Result<Self, OwnedTerm> {
+    ) -> Result<Self, ()> {
+        let process = active.process();
         let source = process.pid.clone();
         let group_leader = process
             .group_leader
@@ -1100,11 +1101,19 @@ impl PendingEmulatorErrorReport {
             timestamp_us,
         }) {
             Ok(recipe) => recipe,
-            Err(failure) => return Err(failure.source.reason),
+            Err(failure) => {
+                if let Some(incident) =
+                    crate::process_kernel::retire_selected_send_values(failure.source.reason)
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
+                return Err(());
+            }
         };
+        let message = active.prepare_emulator_report_message(recipe)?;
         Ok(Self {
             system_logger,
-            recipe,
+            message,
         })
     }
 }
@@ -1217,18 +1226,17 @@ impl PendingActiveBeamCompletion {
 // Exact stopped post-slot source custody; no effect is published in flight.
 pub(crate) struct PendingEmulatorErrorReportFlight {
     system_logger: dreamvm_bif_erlang::vm_registries::SystemLoggerDestination,
-    recipe: dreamvm_nif::SelectedEncodeRecipeTransfer,
+    message: dreamvm_process::ResidentStagedMessage,
 }
 impl PendingEmulatorErrorReport {
     pub(crate) fn into_owner_transfer(self) -> PendingEmulatorErrorReportFlight {
         let Self {
             system_logger,
-            recipe,
+            message,
         } = self;
-        let recipe = recipe.into_transfer();
         PendingEmulatorErrorReportFlight {
             system_logger,
-            recipe,
+            message,
         }
     }
 }
@@ -1236,12 +1244,11 @@ impl PendingEmulatorErrorReportFlight {
     pub(crate) fn restore(self) -> PendingEmulatorErrorReport {
         let Self {
             system_logger,
-            recipe,
+            message,
         } = self;
-        let recipe = recipe.restore();
         PendingEmulatorErrorReport {
             system_logger,
-            recipe,
+            message,
         }
     }
 }
@@ -1474,7 +1481,7 @@ impl BeamSlotDriver<'_> {
             .load(std::sync::atomic::Ordering::Relaxed);
         let timestamp_us = dreamvm_bif_erlang::os_system_time_us();
         let emulator_report = PendingEmulatorErrorReport::prepare(
-            active.process(),
+            active,
             system_logger,
             caught_reason.clone(),
             distributed,
@@ -3210,15 +3217,21 @@ impl Scheduler {
     fn emit_selected_uncaught_error_report(&mut self, report: PendingEmulatorErrorReport) {
         let PendingEmulatorErrorReport {
             system_logger,
-            recipe,
+            message,
         } = report;
-        let Some(target) = self.resolve_selected_system_logger_destination(system_logger) else {
-            return;
+        let message = match self.resolve_selected_system_logger_destination(system_logger) {
+            Some(target) => match self
+                .kernel
+                .publish_emulator_report_message(&target, message)
+            {
+                Ok(()) => return,
+                Err(message) => message,
+            },
+            None => message,
         };
-        let (owned, plan) = recipe.into_parts();
-        let _ = self
-            .kernel
-            .publish_selected_message_owned_build_plan(&target, plan, owned, true);
+        if let Some(incident) = crate::process_kernel::retire_selected_send_values(message) {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
     }
 
     /// Compile portable ETF arguments into canonical owners for one direct
