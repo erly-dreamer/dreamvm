@@ -2018,14 +2018,16 @@ Scoped bytecode, refusal and protocol-failure outcomes return their original
 continuation for post-restoration retirement. The backend does not release its
 final binding or artifact owner under the scheduler's active heap borrower.
 
-The inactive term-control emitter carries exact source ordinal, original
+The private term-control emitter carries exact source ordinal, original
 StandardCost debit, and pre-effect poll operands into each scoped operation
 call. Before codegen, its receipt check independently joins actual call
-constants to bound source instructions and the owned plan. The branch seal joins original source successors and ordered tuple read-span
-terminal edges. Runtime publication and original helper custody still require
-the complete invocation consumer.
+constants to bound source instructions and the owned plan. The branch seal
+joins original source successors and ordered tuple read-span terminal edges.
+Its helper borrows the original interpreter scope. Generated Pending returns
+the original request to the scheduler's ordinary Task settlement match without
+another Dispatcher invocation.
 
-The inactive general-term object now emits a closed entry, clause body, and
+The private general-term object emits a closed entry, clause body, and
 operation thunk. Only the thunk calls the installed scoped operation pointer.
 The entry consumes actual private Rust contexts through owning ABI offsets: a
 header, helper pointer and original epoch reference; a header and exact plan
@@ -2033,10 +2035,23 @@ reference; and a header, original typed lender reference and source ordinal.
 It checks an explicit distinct version and exact declared geometry before
 loading body inputs. No termword banks or duplicate reduction state are added.
 Budget and epoch stops remain distinct from original request, Return, deopt,
-protocol and entry refusal. The frame borrows the original service-bearing invocation scope. The prepared
-term build retains the original lowered context and owned plan through exact
-key construction, closed object emission, inspection, and manifest validation.
+protocol and entry refusal. The frame borrows the original service-bearing
+invocation scope. Cold preparation qualifies source instructions and actual
+CLIF before submitting a sealed, immutable worker draft. The worker retains
+that draft, the original lowered context and owned plan through exact key
+construction, emission, inspection and manifest validation; it retains no
+whole-module source clone or callable generation lease.
 Physical admission requires the separately selected term product and actual
 provider layout fingerprint; it grants no runtime invocation authority.
-Grouped read custody, original result escrow, scheduler invocation and the
-default-off feature gate remain activation prerequisites.
+The original TextArtifact seals authenticated plan and layout commitments at
+physical admission, included in its existing concrete owner accounting.
+The private invocation bridge accepts this retained executable owner, compares
+its immutable commitments with the original scope packet, and borrows its
+exact selected definition. It accepts no arbitrary byte slice and decodes no
+persistent key during a native quantum.
+
+Original pending output and caught framework panic travel in the existing
+native outcome until owner restoration. Scoped continuation retirement and
+displaced-output retirement then use the original incident consumer. The
+direct owning-crate feature remains default off. Scheduled generated execution
+and measured performance require qualification before product activation.
