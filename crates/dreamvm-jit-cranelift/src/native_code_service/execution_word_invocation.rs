@@ -684,6 +684,9 @@ pub(super) mod observation {
         let mut watch = WATCH.get();
         if matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source)
             && watch.term_head == Some((entry_ip, arity))
+            // Entry refusal also occurs before entering the retained machine
+            // code. It cannot establish generated execution of this head.
+            && status != 7
         {
             watch.counts.term_calls += 1;
             WATCH.set(watch);
