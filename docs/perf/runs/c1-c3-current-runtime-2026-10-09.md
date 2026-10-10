@@ -1933,6 +1933,11 @@ descriptors. It does so even when its capacity calculation retains the current
 capacities. This identifies a substantial construction boundary to investigate:
 which result producers can use existing nonmoving destination writers while
 preserving typed-record admission, alias semantics and source-preserving refusal?
+The profiled installer already attempts nonmoving append before replacement,
+as does current source. This is an observed fallback cost, not evidence that
+append-first dispatch is missing. The next attribution must distinguish vacant
+word and slot capacity from record-byte capacity, excluded node shapes and
+active-writable alias constraints.
 It does not establish that all sampled replacements fit those writers or that
 removing this work alone closes the application gap. Raw profiles and reports
 use `structural-current-macro-` under the existing external scratch directory.

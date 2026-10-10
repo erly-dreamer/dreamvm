@@ -113,6 +113,11 @@ in no-op. Rebuild callers lead chiefly through relocated-space initialization
 and stateless BIF result construction; no-op callers include persistent-term
 import. The generic result builder prepares a replacement and rewrites existing
 young and old contents even when its descriptor keeps the existing capacities.
+Both the profiled source and current source already attempt nonmoving append
+before this fallback. The missing explanation is why real application results
+miss that admission, rather than an absent append-first branch. Retained word
+capacity alone does not prove that typed-record bytes, node shapes or writable
+alias rules permit a nonmoving commit.
 This makes whole-heap reconstruction during ordinary construction a stronger
 current investigation than extending another send lane. It does not prove that
 every observed replacement fits an available nonmoving writer, or predict the
