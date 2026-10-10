@@ -1,0 +1,171 @@
+# Scoped native term-control regions
+
+Status: Proposal, not execution permission or a selected product.
+Documentation effect: maintainer execution and reconstruction contract.
+
+## Decision to resolve
+
+ADR 0053 selects a closed Small-only product. Its arity, X2/Y1 banks,
+literal restrictions and no-helper object graph cannot express compiler
+type-lattice functions. Enlarging those banks alone would not make maps,
+tuple records or semantic comparisons executable. This proposal selects a
+different complete boundary for review, rather than retagging that product.
+
+The first target is generated tuple/type dispatch coupled to canonical map
+lookup and update in one original scheduled execution loan. There is no
+performance attribution yet. Existing compiler return traces identify
+`beam_types` and `beam_ssa_type`; the distributed leaf profile does not prove
+that this boundary explains the rebuild gap.
+
+The code server remains the generation authority, the service remains the
+artifact and binding owner, and the resident Store remains the process and
+RunLease authority. A generated block chooses control flow. It does not
+acquire a heap, collect, resolve a generation or execute a BIF independently.
+
+## Entry and helper ABI
+
+A fresh coordinated product decision must assign the product discriminator,
+ABI version, packet encoding and layout digest. None is assigned here. The
+integer ABI 2.0 and its exits retain their existing meaning.
+
+The proposed entry uses System V on the initially supported Linux x86-64
+target:
+
+```text
+entry(runtime_context*, code_context*, frame_context*) -> u32
+operation(runtime_context*, code_context*, frame_context*, site_ordinal:u32)
+    -> u32
+```
+
+Every context has the existing checked ABI header. Layout offsets come from
+the actual owning Rust types. The entry's exit values distinguish completed
+Return, reduction Yield, epoch Interrupt, before-instruction Deopt, entry
+Refused and original pending semantic operation. The operation result
+distinguishes completed successor, pending original operation and terminal
+failure. These are separate enums; an operation result is not an entry exit.
+Their exact numbers and meanings enter the layout digest before publication.
+
+The runtime context contains the original interrupt word and one scoped
+canonical operation function pointer. The function pointer is installed only
+by the owning runtime bridge, not read from bytecode or supplied by a caller.
+The code context binds the original packet and activated generation. The
+frame context lends the actual current X bank, actual current Y frame, their
+preadmitted extents, source selector and reduction count. It contains no
+private duplicate term bank or native parent stack.
+
+The helper receives no raw argument words or destination addresses. Its site
+ordinal selects a sealed operation obligation: original instruction,
+operand coordinates, destination, fail/success edges, frame shape and paid
+phase. It freshly checks that obligation and invokes the existing canonical
+operation under the original Dispatcher/ProcessTermContext lender. A helper
+cannot name an arbitrary BIF or bypass its option or argument validation.
+No Rust panic may unwind through generated code; the bridge contains it and
+returns an original terminal failure before any subsequent generated opcode.
+
+The loaded object remains closed: generated definitions directly call only
+their own local operation thunk. That thunk performs the runtime-context
+indirect helper call. This new indirect-helper meaning needs explicit loader,
+descriptor, statepoint and invocation governance; the current integer closed
+graph does not authorize it. The implementation must identify any additional
+unsafe boundary and qualify it before activation. This document supplies no
+exception to ADR 0009.
+
+## One canonical word and root lender
+
+Before entry, reserve every destination and frame/control extent fallibly.
+The existing must-initialized proof qualifies loads and moves at every CFG
+join. Only initialized canonical ExecutionWords may be copied. Dead slots
+receive their original canonical Nil/NonValue transitions. Generated code
+does not decode heap layouts, synthesize atoms or fabricate term words.
+
+Tuple arity/tag tests and projection initially use the same scoped operation
+callback as map operations. Later direct lowering requires actual canonical
+layout authority and separate evidence; it is not a prerequisite for the
+first complete boundary. Literal reads use the original activated module's
+literal qualification, not a private native literal owner.
+
+The canonical X/Y slots remain the sole term storage. A helper temporarily
+reborrows those slots through the original owner. Fitting, nonmoving operations
+return before generated execution resumes. They cannot move the bank storage
+or collect under borrowed generated pointers. A capacity or semantic-work
+miss exits generated code with the original holder still inventoried. Only
+then may the existing kernel admit complete roots, collect or suspend.
+
+The bridge must prove that its canonical-bank pointer loan survives a scoped
+Rust reborrow and resumes only after that reborrow ends. Existing integer
+scratch does not prove this. The lender must not keep an overlapping Rust
+slice or ProcessImpl reference active while the helper mutates those banks.
+If the original lender cannot express that separation, this is a blocking
+representation prerequisite, not permission to manufacture a second bank.
+
+Normal and tail calls initially leave the region through original call
+dispatch. Existing ReturnFrames, catch state, Y roots and external-caller
+attachments own their usual continuation. A native control attachment is
+rootless and inert, binds the exact packet site, and resumes only after the
+original continuation commits. No hidden X values survive BEAM call clobber.
+An exception retires that attachment through the existing unwind path.
+
+## Source, debit and suspension
+
+Generated instructions retain the same standard debit and required interrupt
+observations as their bytecode counterparts. Each operation obligation binds
+its debit phase. A helper is entered only after the packet-prescribed debit;
+it receives the actual remaining reductions through the frame context.
+Its canonical semantic driver charges additional work once.
+
+On fitting completion the helper publishes destination and successor once,
+then returns that sealed successor to generated control. On a miss it retains
+the original prepared action or receipt, exact instruction source, current
+roots and deferred debit. The outer native exit moves that original request
+to the existing kernel consumer. It must not recreate the operation or replay
+a completed comparison, map point, side effect or fee.
+
+The kernel settles under the same resident owner. On continuation, a fresh
+runtime loan reloads canonical slots and the exact successor. An epoch change
+deopts to ordinary bytecode after qualified publication, retaining the exact
+paid phase. Return, handler unwind, purge, shutdown and preparation refusal
+reuse the original retirement rules. Provider/binding retirement occurs only
+after the active borrower has restored its owner.
+
+## First complete producer and consumer
+
+Use the existing real `map_ops_test` fixture's `get_key/2`, `assoc_key/3` and
+`assoc_guarded/3` contracts as the spine. Add one combined exported function
+to that same fixture, with this semantic shape, and regenerate through the
+pinned provenance workflow:
+
+```erlang
+term_control(Map, Key) when is_map(Map) ->
+    case Map of
+        #{Key := {type, Value}} -> Map#{Key := {type, Value}};
+        #{} -> Map#{Key => {type, none}}
+    end.
+```
+
+Its actual loaded IR decides the admitted region. Tuple construction uses
+the existing canonical fitting constructor through an obligation, just as
+tuple projection uses the canonical source loan. The function accepts
+heap-backed terms and returns a map; a Small-only leaf cannot establish this
+contract. This shape covers the map-pattern fallthrough and aliasing that the
+recent tail-map regression exposed, without changing map-BIF return semantics.
+
+The first implementation includes selection, full ordered packet obligations,
+object/helper thunk emission, exact key and descriptor admission, original
+binding, scheduled entry, fitting completion, capacity fallback and a real
+yield/resume. It does not stop at an unused helper schema. Existing map
+differentials supply missing-key, badmap, exact key equality and alias cases;
+existing forced-collection laws supply moving fallback. A source-qualified
+runtime assertion must establish that the generated region actually runs.
+
+Owning changes are coupled: native-statepoint owns generic term site evidence;
+JIT owns emitter and packet consumer; interp owns the original operation
+continuation and canonical banks; sched owns the scoped helper lender and
+post-borrow retirement; native-code owns exact product/object admission.
+Term/GC retain their existing writers and root inventories.
+
+Reuse the integer service, loader, generation pairing and retained quantum
+lender. Keep the integer product separately exact while it has active
+consumers. Do not delete its proven scalar emitter during the first generic
+cut. Once the new product actually subsumes that emitter with equal source,
+debit, root, lifetime and performance qualification, remove the duplicate
+entry/packet specialization directly rather than keep a runtime selector.
