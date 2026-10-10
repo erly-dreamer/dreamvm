@@ -698,6 +698,18 @@ fn checked_external_call(
     Ok(result)
 }
 
+// The closed term plan reuses exact semantic encoding without changing integer
+// packet bytes or admitting term operations into the integer product.
+pub(crate) fn term_control_execution_fingerprint(
+    execution: &CompilerExecutionIr,
+) -> Result<[u8; 32], IntegerRecursionBeforeInstructionRejection> {
+    use sha2::{Digest, Sha256};
+    let mut encoding = CanonicalIntegerEncoding(Sha256::new());
+    encoding.0.update(b"DREAM.term-control.execution.v1\0");
+    encoding.execution_with_term_consumption(execution, true)?;
+    Ok(encoding.0.finalize().into())
+}
+
 struct CanonicalIntegerEncoding(sha2::Sha256);
 impl CanonicalIntegerEncoding {
     fn word(&mut self, value: u64) {
@@ -750,6 +762,13 @@ impl CanonicalIntegerEncoding {
         &mut self,
         execution: &CompilerExecutionIr,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        self.execution_with_term_consumption(execution, false)
+    }
+    fn execution_with_term_consumption(
+        &mut self,
+        execution: &CompilerExecutionIr,
+        term_consumption: bool,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
         use dreamvm_ir::*;
         self.source(InstructionSource {
             function: execution.source,
@@ -792,7 +811,7 @@ impl CanonicalIntegerEncoding {
             self.length(node.effects().len())?;
             for effect in node.effects() {
                 self.subsite(effect.subsite)?;
-                self.effect(effect.kind)?;
+                self.effect(effect.kind, term_consumption)?;
             }
             self.length(node.statepoints().len())?;
             for point in node.statepoints() {
@@ -867,6 +886,7 @@ impl CanonicalIntegerEncoding {
     fn effect(
         &mut self,
         effect: dreamvm_ir::SemanticEffectKind,
+        term_consumption: bool,
     ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
         use dreamvm_ir::*;
         match effect {
@@ -903,8 +923,25 @@ impl CanonicalIntegerEncoding {
                     RaiseEffect::Always => 2,
                 });
             }
-            SemanticEffectKind::Heap(HeapEffect::Consume(_))
-            | SemanticEffectKind::Frame(FrameEffect::Trim { .. })
+            SemanticEffectKind::Heap(HeapEffect::Consume(kind)) => {
+                if !term_consumption {
+                    return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+                }
+                self.word(6);
+                self.word(match kind {
+                    HeapValueKind::Tuple => 1,
+                    HeapValueKind::Map => 2,
+                    HeapValueKind::Cons
+                    | HeapValueKind::NativeRecord
+                    | HeapValueKind::Binary
+                    | HeapValueKind::Closure
+                    | HeapValueKind::Float
+                    | HeapValueKind::Stacktrace => {
+                        return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+                    }
+                });
+            }
+            SemanticEffectKind::Frame(FrameEffect::Trim { .. })
             | SemanticEffectKind::Handler(_)
             | SemanticEffectKind::Mailbox(_)
             | SemanticEffectKind::ReceiveMarker(_)

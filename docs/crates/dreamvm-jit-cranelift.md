@@ -2018,3 +2018,11 @@ epoch polling, canonical root publication, or next-quantum admission.
 Scoped bytecode, refusal and protocol-failure outcomes return their original
 continuation for post-restoration retirement. The backend does not release its
 final binding or artifact owner under the scheduler's active heap borrower.
+
+The inactive term-control emitter carries exact source ordinal, original
+StandardCost debit, and pre-effect poll operands into each scoped operation
+call. Before codegen, its receipt check independently joins actual call
+constants to bound source instructions and the owned plan. This is not yet a
+complete branch or publication seal. Canonical helper custody, grouped source
+projection, actual context layout, and distinct product admission remain
+prerequisites for runtime activation.

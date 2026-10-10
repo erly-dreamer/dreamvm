@@ -386,3 +386,10 @@ contain an external call. This immutable fact derives from the same actions
 bound by the canonical fingerprint at ownership attachment, with no caller
 setter. Runtime invocation reads it directly instead of rescanning every
 publication source. Exact external-site lookup still qualifies actual exits.
+
+The inactive term-control plan owns an explicit canonical fingerprint of the
+complete ordered semantic IR and exact source flow, opcode debit, and pre-effect
+poll obligations. Its tuple/map consumption encoding is separate from the
+integer packet domain; it does not broaden the integer product. Unsupported
+semantic effects or instruction subsites still refuse. The digest grants no
+generation, helper, or invocation authority.

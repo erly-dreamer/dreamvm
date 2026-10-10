@@ -12,6 +12,7 @@ use cranelift_codegen::{
     isa::CallConv,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Switch};
+use dreamvm_interp::{CostModel, StandardCost};
 use dreamvm_ir::{DreamModule, FunctionIr};
 use dreamvm_native_statepoint::{
     TermControlFlow, TermControlOperation, TermControlPlan, TermControlRejection,
@@ -22,6 +23,8 @@ use dreamvm_native_statepoint::{
 pub(crate) struct TermControlCall {
     pub(crate) ordinal: u32,
     pub(crate) call: Inst,
+    pub(crate) debit: u32,
+    pub(crate) poll: u32,
 }
 
 /// The original source plan and generated control remain owned together.
@@ -29,6 +32,80 @@ pub(crate) struct TermControlDraft {
     pub(crate) plan: TermControlPlan,
     pub(crate) context: Context,
     pub(crate) calls: Vec<TermControlCall>,
+}
+
+impl TermControlDraft {
+    /// Requalify actual emitted helper arguments against the original source.
+    /// Must run before codegen rewrites the original CLIF values/instructions.
+    pub(crate) fn verify_operation_receipts(
+        &self,
+        module: &DreamModule,
+    ) -> Result<(), TermControlRejection> {
+        use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
+        let binding = self
+            .plan
+            .execution()
+            .bind(module)
+            .map_err(|_| TermControlRejection::Semantic)?;
+        let operation_count = self
+            .plan
+            .sites()
+            .iter()
+            .filter(|site| matches!(site.flow, TermControlFlow::Operation { .. }))
+            .count();
+        if self.calls.len() != operation_count {
+            return Err(TermControlRejection::Semantic);
+        }
+        let function = &self.context.func;
+        let actual_calls = function
+            .layout
+            .blocks()
+            .flat_map(|block| function.layout.block_insts(block))
+            .filter(|inst| function.dfg.insts[*inst].opcode() == Opcode::CallIndirect)
+            .count();
+        if actual_calls != self.calls.len() {
+            return Err(TermControlRejection::Semantic);
+        }
+        let constant = |value| match function.dfg.value_def(value) {
+            ValueDef::Result(inst, _) => match function.dfg.insts[inst] {
+                InstructionData::UnaryImm {
+                    imm,
+                    opcode: Opcode::Iconst,
+                } => Some(imm.bits()),
+                _ => None,
+            },
+            _ => None,
+        };
+        for (receipt, (ordinal, site)) in self.calls.iter().zip(
+            self.plan
+                .sites()
+                .iter()
+                .enumerate()
+                .filter(|(_, site)| matches!(site.flow, TermControlFlow::Operation { .. })),
+        ) {
+            let instruction = binding
+                .resolve_instruction(site.source)
+                .ok_or(TermControlRejection::Semantic)?;
+            if receipt.ordinal as usize != ordinal
+                || receipt.debit != StandardCost::cost(instruction)
+                || receipt.debit != site.opcode_debit
+                || receipt.poll != u32::from(site.poll_before_operation)
+                || function.dfg.insts[receipt.call].opcode() != Opcode::CallIndirect
+            {
+                return Err(TermControlRejection::Semantic);
+            }
+            let args = function.dfg.inst_args(receipt.call);
+            // First operand is the helper address, then three original handles.
+            if args.len() != 7
+                || constant(args[4]) != Some(ordinal as i64)
+                || constant(args[5]) != Some(i64::from(receipt.debit))
+                || constant(args[6]) != Some(i64::from(receipt.poll))
+            {
+                return Err(TermControlRejection::Semantic);
+            }
+        }
+        Ok(())
+    }
 }
 
 // Private draft protocol, not persistent product or integer exit vocabulary.
@@ -67,6 +144,9 @@ mod tests {
             })
             .expect("real combined clause function");
         let draft = lower_term_control(&module, function).expect("actual tuple/map CFG admission");
+        draft
+            .verify_operation_receipts(&module)
+            .expect("actual original source/debit/poll join");
         cranelift_codegen::verify_function(
             &draft.context.func,
             &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
@@ -121,7 +201,7 @@ pub(crate) fn lower_term_control(
     context.func.signature.returns.push(AbiParam::new(I32));
     let mut helper = Signature::new(CallConv::SystemV);
     helper.params.extend([AbiParam::new(I64); 3]);
-    helper.params.push(AbiParam::new(I32));
+    helper.params.extend([AbiParam::new(I32); 3]);
     helper.returns.push(AbiParam::new(I32));
     let helper = context.func.import_signature(helper);
     let mut calls = Vec::new();
@@ -167,14 +247,29 @@ pub(crate) fn lower_term_control(
                 failure,
             } => {
                 let site_value = builder.ins().iconst(I32, ordinal as i64);
+                let instruction = module
+                    .instructions
+                    .get(site.source.offset.index())
+                    .ok_or(TermControlRejection::Semantic)?;
+                let debit = StandardCost::cost(instruction);
+                if debit != site.opcode_debit || !site.poll_before_operation {
+                    return Err(TermControlRejection::Semantic);
+                }
+                // The original Return has the required epoch/fuel boundary.
+                // Every primitive also qualifies fresh epoch before any effects.
+                let poll = 1u32;
+                let debit_value = builder.ins().iconst(I32, i64::from(debit));
+                let poll_value = builder.ins().iconst(I32, i64::from(poll));
                 let call = builder.ins().call_indirect(
                     helper,
                     helper_address,
-                    &[runtime, code, frame, site_value],
+                    &[runtime, code, frame, site_value, debit_value, poll_value],
                 );
                 calls.push(TermControlCall {
                     ordinal: ordinal as u32,
                     call,
+                    debit,
+                    poll,
                 });
                 let outcome = builder.inst_results(call)[0];
                 let mut completion = Switch::new();

@@ -58,6 +58,10 @@ pub struct TermControlSite {
     pub source: InstructionSource,
     /// Control derived from that instruction and its authoritative actions.
     pub flow: TermControlFlow,
+    /// Opcode reductions, independently joined to the compiler cost model.
+    pub opcode_debit: u32,
+    /// Fresh epoch qualification occurs before any operation effects.
+    pub poll_before_operation: bool,
 }
 
 /// Owned semantic plan for the actual inactive clause-control emitter.
@@ -66,6 +70,7 @@ pub struct TermControlPlan {
     execution: CompilerExecutionIr,
     sites: Vec<TermControlSite>,
     entry: u32,
+    fingerprint: [u8; 32],
 }
 
 impl TermControlPlan {
@@ -76,6 +81,11 @@ impl TermControlPlan {
     /// Original reachable sites in source order.
     pub fn sites(&self) -> &[TermControlSite] {
         &self.sites
+    }
+    /// Canonical exact semantic and ordered control commitment.
+    /// This digest grants no generation or runtime invocation authority.
+    pub fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
     }
     /// Entry ordinal in the original reachable-site directory.
     pub fn entry(&self) -> u32 {
@@ -234,6 +244,8 @@ pub fn prepare_term_control_plan(
         sites.push(TermControlSite {
             source: node.source,
             flow,
+            opcode_debit: u32::from(operation == Some(TermControlOperation::Return)),
+            poll_before_operation: operation.is_some(),
         });
     }
     let entry_ip = *module
@@ -245,9 +257,53 @@ pub fn prepare_term_control_plan(
         .position(|site| site.source.offset.index() == entry_ip)
         .and_then(|entry| u32::try_from(entry).ok())
         .ok_or(TermControlRejection::Semantic)?;
+    use sha2::{Digest, Sha256};
+    let execution_digest =
+        crate::integer_recursion_before_instruction::term_control_execution_fingerprint(&execution)
+            .map_err(|_| TermControlRejection::Unsupported)?;
+    let mut digest = Sha256::new();
+    digest.update(b"DREAM.term-control.plan.v1\0");
+    digest.update(execution_digest);
+    digest.update(entry.to_le_bytes());
+    digest.update((sites.len() as u64).to_le_bytes());
+    for site in &sites {
+        digest.update((site.source.offset.index() as u64).to_le_bytes());
+        digest.update(site.opcode_debit.to_le_bytes());
+        digest.update(u32::from(site.poll_before_operation).to_le_bytes());
+        match site.flow {
+            TermControlFlow::Direct(target) => {
+                digest.update(0u32.to_le_bytes());
+                digest.update(target.to_le_bytes());
+            }
+            TermControlFlow::Operation {
+                operation,
+                success,
+                failure,
+            } => {
+                let tag: u32 = match operation {
+                    TermControlOperation::Move => 1,
+                    TermControlOperation::MapTest => 2,
+                    TermControlOperation::TupleTest => 3,
+                    TermControlOperation::TupleProjection => 4,
+                    TermControlOperation::MapLookup => 5,
+                    TermControlOperation::MapUpdate => 6,
+                    TermControlOperation::TupleConstruction => 7,
+                    TermControlOperation::HeapCheck => 8,
+                    TermControlOperation::Return => 9,
+                };
+                digest.update(tag.to_le_bytes());
+                for target in [success, failure] {
+                    digest.update(u32::from(target.is_some()).to_le_bytes());
+                    digest.update(target.unwrap_or(0).to_le_bytes());
+                }
+            }
+        }
+    }
+    let fingerprint = digest.finalize().into();
     Ok(TermControlPlan {
         execution,
         sites,
         entry,
+        fingerprint,
     })
 }
