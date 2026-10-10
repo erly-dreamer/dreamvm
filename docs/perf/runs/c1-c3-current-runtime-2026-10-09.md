@@ -2333,3 +2333,20 @@ No recovery row meets its ceiling. The next complete map-lookup cut is
 separately committed and remains unqualified by this frozen measurement.
 External records use `cold-migration-home-` and row-specific
 `-cold-migration-home.log` names. No raw evidence is committed.
+
+### Lexical map-lookup affected qualification
+
+Ordinary fitting GetMapElements now advances and publishes through the
+original Dispatcher lender. The canonical installer and per-pair publication
+schedule remain shared with the kernel path. Moving misses restore the exact
+selection to its inventoried holder. Escaped source-free progress is consumed
+once, without repeated semantic advancement or debit. Successful publication
+reloads both loop-local instruction position and reduction budget.
+
+The existing pinned-OTP lookup and tuple-key differentials pass, including
+partial misses, X/Y aliases, HAMT inputs and activated literals. The existing
+invalid multi-pair alias validator and base-debit law also pass. Strict
+all-target clippy for interpreter, process and scheduler passes after
+documenting the intentionally inline move-only semantic admission. Workspace
+formatting passes. External records use `lexical-get-map-elements-`.
+This qualifies affected behavior, not release speed or final acceptance.
