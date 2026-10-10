@@ -2126,3 +2126,11 @@ the original source loan ends; yield resumes retain the same quantum until
 ordinary schedule-out. These checks establish affected behavior, not a
 performance gain or broad candidate acceptance. Normal release measurements
 of the integrated changes remain pending.
+
+The fitting ImportedTermBuild cut passes its compound alias, envelope,
+identity-provenance, refusal and fault laws, strict owning-library clippy,
+and affected persistent-term, ETS and file-return real-BEAM checks. The
+existing replacement path still handles unsupported generated families and
+capacity misses. Retained graph validation remains mandatory; the cut avoids
+replacement and rewriting unchanged coordinates when the combined import
+and result fit. This is correctness qualification, not measured recovery.
