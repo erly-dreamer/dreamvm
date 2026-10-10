@@ -16145,32 +16145,48 @@ mod tests {
             .expect("mixed fixture must emit exactly");
 
         // Pin the complete private graph and consumer projection, not only
-        // their definition counts. A backend-seam refactor must consume the
-        // same recipes, bindings, symbols, and rejection inventory. ADR 0042
+        // their definition counts. The closed key now also carries explicit
+        // Legacy product inputs in its Debug projection. A backend-seam
+        // refactor must consume the same recipes, bindings, symbols, and
+        // rejection inventory. ADR 0042
         // makes the exact BIF ABI part of the key, and the complete key digest
         // namespaces object symbols. A corrected BIF inventory therefore
         // changes the graph, object, and manifest pins while the structural
         // and material assertions below must remain stable.
-        assert_eq!(
-            digest(format!("{graph:#?}").as_bytes()).to_string(),
-            "aca1d4c75b6a067efc2513872492d7dfe091c8bf66ab980fc05f1011e825bd92"
-        );
-        assert_eq!(
-            digest(format!("{plan:#?}").as_bytes()).to_string(),
-            "2055e2efa35c54ea094a5905c11d9ad48ed8c91c3c2605ec31db1ac8f7c7541b"
-        );
 
         assert_eq!(product.object().len(), 6_440);
-        assert_eq!(
-            digest(product.object()).to_string(),
-            "f536d25bb39c760a4cad28d01cc1df80f366e24febd7381b8b931c0c400a0151"
-        );
+
         let manifest = product.manifest().canonical_bytes();
         assert_eq!(manifest.len(), 1_109);
-        assert_eq!(
-            digest(&manifest).to_string(),
-            "e573b5353b2673676396670c0af550c43c8d4b2f799de64474cca5f6f83947cd"
-        );
+        let digest_mismatches = [
+            (
+                "graph",
+                digest(format!("{graph:#?}").as_bytes()).to_string(),
+                "3a50af48f6bca5f47c4a7385503d046970243f05a238cd18dd224ad009fb59d4",
+            ),
+            (
+                "plan",
+                digest(format!("{plan:#?}").as_bytes()).to_string(),
+                "2055e2efa35c54ea094a5905c11d9ad48ed8c91c3c2605ec31db1ac8f7c7541b",
+            ),
+            (
+                "object",
+                digest(product.object()).to_string(),
+                "f536d25bb39c760a4cad28d01cc1df80f366e24febd7381b8b931c0c400a0151",
+            ),
+            (
+                "manifest",
+                digest(&manifest).to_string(),
+                "e573b5353b2673676396670c0af550c43c8d4b2f799de64474cca5f6f83947cd",
+            ),
+        ]
+        .into_iter()
+        .filter_map(|(label, actual, expected)| {
+            (actual != expected).then(|| {
+                format!("jit_shared_callout_literals {label}: actual={actual}, expected={expected}")
+            })
+        })
+        .collect::<Vec<_>>();
 
         let materials = product
             .manifest()
@@ -16213,6 +16229,11 @@ mod tests {
                 "19:Entry:3:LiteralEtf:27:",
                 "56ee8f57ac1633ba2661ab96cb1c790c7d35b943e46f6503674a44688903a357\n",
             )
+        );
+        assert!(
+            digest_mismatches.is_empty(),
+            "mixed artifact digest mismatches:\n{}",
+            digest_mismatches.join("\n")
         );
     }
 
@@ -16823,8 +16844,11 @@ mod tests {
         rejected_entries: &'static [u32],
     }
 
-    // The prim_socket:nif_setopt/5 once-only trap contract changes the complete
-    // BIF fingerprint even for artifacts without socket calls.
+    // BifTable fingerprints this executable's actual sorted linker inventory,
+    // including unused rows and lookup metadata. Provider linkage and feature
+    // composition can change that inventory, so these pins require the
+    // canonical workspace composition. The keys retain LegacyOwningAbi12 and
+    // an empty runtime feature set; the default does not retag this fixture.
     // ADR 0042 binds each artifact key to the exact BIF ABI, and canonical
     // object symbols include that key digest. A BIF inventory correction must
     // therefore refresh key, object, and manifest pins together. Definition,
@@ -16836,7 +16860,7 @@ mod tests {
         BaseArtifactGolden {
             fixture: "arith",
             key_bytes: 328,
-            key_sha256: "f209fac676ac83d8dc7f39b3ef1476917956a0fc7716943b656d9bea827e7a33",
+            key_sha256: "61eeac561fb599794ffeb60ca284d9e6a9b1b0bccc137c4f9f9f275537293de6",
             object_bytes: 2_392,
             object_sha256: "06ae0d2d2b9926237b588579add2b85805e466d2156d1116e218facd4f5294fa",
             manifest_bytes: 668,
@@ -16897,6 +16921,7 @@ mod tests {
 
         let digest = |bytes: &[u8]| Fingerprint::new(Sha256::digest(bytes).into());
         let bif_table = BifTable::new();
+        let mut digest_mismatches = Vec::new();
 
         for golden in PREPARED_BUILD_BASE_GOLDENS {
             let module = lowered_fixture_module(golden.fixture, &bif_table);
@@ -16999,6 +17024,36 @@ mod tests {
             let manifest_bytes = product.manifest().canonical_bytes();
             let definition_descriptors = format!("{:#?}", product.manifest().definitions());
             let relocations = format!("{:#?}", product.manifest().relocations());
+            for (label, actual, expected) in [
+                ("key", digest(&key_bytes).to_string(), golden.key_sha256),
+                (
+                    "object",
+                    digest(product.object()).to_string(),
+                    golden.object_sha256,
+                ),
+                (
+                    "manifest",
+                    digest(&manifest_bytes).to_string(),
+                    golden.manifest_sha256,
+                ),
+                (
+                    "definition descriptors",
+                    digest(definition_descriptors.as_bytes()).to_string(),
+                    golden.definition_descriptor_sha256,
+                ),
+                (
+                    "relocations",
+                    digest(relocations.as_bytes()).to_string(),
+                    golden.relocation_sha256,
+                ),
+            ] {
+                if actual != expected {
+                    digest_mismatches.push(format!(
+                        "{} {label}: actual={actual}, expected={expected}",
+                        golden.fixture
+                    ));
+                }
+            }
 
             assert_eq!(
                 product.manifest().abi().native_frame().minimum_layout,
@@ -17008,60 +17063,35 @@ mod tests {
             );
 
             assert_eq!(key_bytes.len(), golden.key_bytes, "{} key", golden.fixture);
-            assert_eq!(
-                digest(&key_bytes).to_string(),
-                golden.key_sha256,
-                "{} key",
-                golden.fixture
-            );
+
             assert_eq!(
                 product.object().len(),
                 golden.object_bytes,
                 "{} object",
                 golden.fixture
             );
-            assert_eq!(
-                digest(product.object()).to_string(),
-                golden.object_sha256,
-                "{} object",
-                golden.fixture
-            );
+
             assert_eq!(
                 manifest_bytes.len(),
                 golden.manifest_bytes,
                 "{} manifest",
                 golden.fixture
             );
-            assert_eq!(
-                digest(&manifest_bytes).to_string(),
-                golden.manifest_sha256,
-                "{} manifest",
-                golden.fixture
-            );
+
             assert_eq!(
                 product.manifest().definitions().len(),
                 golden.definition_descriptor_count,
                 "{} definition descriptors",
                 golden.fixture
             );
-            assert_eq!(
-                digest(definition_descriptors.as_bytes()).to_string(),
-                golden.definition_descriptor_sha256,
-                "{} definition descriptors",
-                golden.fixture
-            );
+
             assert_eq!(
                 product.manifest().relocations().len(),
                 golden.relocation_count,
                 "{} relocations",
                 golden.fixture
             );
-            assert_eq!(
-                digest(relocations.as_bytes()).to_string(),
-                golden.relocation_sha256,
-                "{} relocations",
-                golden.fixture
-            );
+
             assert_eq!(
                 product.manifest().rejected_entries(),
                 golden.rejected_entries,
@@ -17069,6 +17099,11 @@ mod tests {
                 golden.fixture
             );
         }
+        assert!(
+            digest_mismatches.is_empty(),
+            "artifact digest mismatches:\n{}",
+            digest_mismatches.join("\n")
+        );
     }
 
     fn assert_object_reservation_error_observation(
@@ -17287,9 +17322,9 @@ mod tests {
             definition_inventory_bytes: 240,
             material_inventory_bytes: 0,
             relocation_inventory_bytes: 0,
-            retained_schema_bytes: 992,
-            retained_heap_bytes: 2_092,
-            retained_requested_bytes: 6_188,
+            retained_schema_bytes: 1_000,
+            retained_heap_bytes: 2_100,
+            retained_requested_bytes: 6_196,
             material_payload_bytes: 0,
             relocation_field_bytes: 0,
             p1_build_scratch_peak_bytes: 1_336,
@@ -17319,9 +17354,9 @@ mod tests {
             definition_inventory_bytes: 912,
             material_inventory_bytes: 0,
             relocation_inventory_bytes: 1_040,
-            retained_schema_bytes: 3_376,
-            retained_heap_bytes: 5_419,
-            retained_requested_bytes: 25_899,
+            retained_schema_bytes: 3_384,
+            retained_heap_bytes: 5_427,
+            retained_requested_bytes: 25_907,
             material_payload_bytes: 0,
             relocation_field_bytes: 52,
             p1_build_scratch_peak_bytes: 5_550,
@@ -17351,9 +17386,9 @@ mod tests {
             definition_inventory_bytes: 96,
             material_inventory_bytes: 0,
             relocation_inventory_bytes: 80,
-            retained_schema_bytes: 784,
-            retained_heap_bytes: 1_815,
-            retained_requested_bytes: 5_911,
+            retained_schema_bytes: 792,
+            retained_heap_bytes: 1_823,
+            retained_requested_bytes: 5_919,
             material_payload_bytes: 0,
             relocation_field_bytes: 4,
             p1_build_scratch_peak_bytes: 804,
@@ -17390,9 +17425,9 @@ mod tests {
             definition_inventory_bytes: 240,
             material_inventory_bytes: 320,
             relocation_inventory_bytes: 240,
-            retained_schema_bytes: 1_600,
-            retained_heap_bytes: 3_141,
-            retained_requested_bytes: 11_333,
+            retained_schema_bytes: 1_608,
+            retained_heap_bytes: 3_149,
+            retained_requested_bytes: 11_341,
             material_payload_bytes: 254,
             relocation_field_bytes: 12,
             p1_build_scratch_peak_bytes: 3_064,
@@ -17522,7 +17557,9 @@ mod tests {
                 actuals.metadata.relocation_inventory_bytes,
                 golden.relocation_inventory_bytes
             );
-            assert_eq!(actuals.metadata.schema_owner_bytes, 512);
+            // The closed product enum now has a discriminant. Its descriptor
+            // field adds eight aligned bytes to the original schema owner.
+            assert_eq!(actuals.metadata.schema_owner_bytes, 520);
             assert_eq!(actuals.metadata.concrete_owner_bytes, 104);
             assert_eq!(
                 actuals.metadata.retained_schema_bytes,

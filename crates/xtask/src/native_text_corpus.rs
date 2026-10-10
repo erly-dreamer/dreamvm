@@ -3846,7 +3846,7 @@ mod tests {
                 .as_object()
                 .expect("feature basis")
                 .len(),
-            8
+            9
         );
         let input_hash = |provider: Value| {
             fingerprint(

@@ -37,7 +37,7 @@
         "relocation_count": 0,
         "text_mapped_bytes": 4096,
         "material_mapped_bytes": 0,
-        "retained_requested_bytes": 6390,
+        "retained_requested_bytes": 6398,
         "transient_peak_bytes": 3728
       },
       "accounting_after_drop": {
@@ -105,7 +105,7 @@
         "relocation_count": 0,
         "text_mapped_bytes": 4096,
         "material_mapped_bytes": 0,
-        "retained_requested_bytes": 6390,
+        "retained_requested_bytes": 6398,
         "transient_peak_bytes": 3728
       },
       "accounting_after_drop": {
@@ -158,7 +158,7 @@
         "relocation_count": 1,
         "text_mapped_bytes": 4096,
         "material_mapped_bytes": 0,
-        "retained_requested_bytes": 6113,
+        "retained_requested_bytes": 6121,
         "transient_peak_bytes": 2844
       },
       "accounting_after_drop": {
@@ -200,18 +200,18 @@
       {
         "artifact": "becfb63ab5dc8f5bd35f2227119b1ea9e95c32e62d1303256ea5df93f98475c3",
         "before_retained_requested_bytes": 0,
-        "current_retained_requested_bytes": 6390,
+        "current_retained_requested_bytes": 6398,
         "current_transient_peak_bytes": 3728,
-        "conservative_coexistence_peak_bytes": 10118,
-        "after_retained_requested_bytes": 6390
+        "conservative_coexistence_peak_bytes": 10126,
+        "after_retained_requested_bytes": 6398
       },
       {
         "artifact": "2e20248c3036f42d30a013c55fd321f784a5421f6ca01c4d08d27b8739de8634",
-        "before_retained_requested_bytes": 6390,
-        "current_retained_requested_bytes": 6113,
+        "before_retained_requested_bytes": 6398,
+        "current_retained_requested_bytes": 6121,
         "current_transient_peak_bytes": 2844,
-        "conservative_coexistence_peak_bytes": 15347,
-        "after_retained_requested_bytes": 12503
+        "conservative_coexistence_peak_bytes": 15363,
+        "after_retained_requested_bytes": 12519
       }
     ],
     "non_artifact_rows": [
@@ -222,7 +222,7 @@
         "reason": "the module produced no native artifact definition"
       }
     ],
-    "peak_total_requested_bytes": 15347,
-    "final_retained_requested_bytes": 12503
+    "peak_total_requested_bytes": 15363,
+    "final_retained_requested_bytes": 12519
   }
 }
