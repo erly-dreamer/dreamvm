@@ -71748,6 +71748,7 @@ impl ProcessKernel {
         &mut self,
         home: &mut crate::offline_evacuation::MigrationHome,
         destination: usize,
+        halt: &crate::environment::SharedHaltCell,
     ) -> Result<bool, ()> {
         use crate::offline_evacuation::{
             MigrationEnvelope, MigrationOffer, SourceMigration, SourceMigrationPhase,
@@ -71822,34 +71823,67 @@ impl ProcessKernel {
                 return Err(());
             }
         };
-        let migration = match directory.begin_owner_migration(route.clone(), destination, fence) {
-            Ok(migration) => migration,
-            Err((_error, fence)) => {
-                home.source = Some(SourceMigration {
-                    seat: Some(source),
-                    phase: SourceMigrationPhase::Restore {
-                        custody: crate::resident_store::ResidentBodyOwnerRefusedCustody::Transfer(
-                            flight,
-                        ),
-                        inverse,
-                        proof: SourceReseatProof::Unstarted { route, fence },
-                    },
-                });
-                return Err(());
-            }
-        };
+        // All owning values stay outside the halt mutex until admission. A
+        // rejected halt boundary leaves the exact sealed flight unstarted.
+        let mut fence = Some(fence);
+        let mut flight = Some(flight);
+        let mut origin = Some(origin);
+        let mut reply = Some(reply);
+        let mut batch = Some(batch);
+        let mut publication = None;
         home.source = Some(SourceMigration {
             seat: Some(source),
             phase: SourceMigrationPhase::Awaiting(inverse),
         });
-        batch.push_prepared(MigrationEnvelope::Offer(MigrationOffer {
-            flight,
-            migration,
-            membership,
-            origin,
-            reply,
-        }));
-        match sender.commit_prepared(batch) {
+        let admitted = halt.admit_owner_handoff(|| {
+            let migration = match directory.begin_owner_migration(
+                route.clone(),
+                destination,
+                fence.take().expect("the original fence is admitted once"),
+            ) {
+                Ok(migration) => migration,
+                Err((_error, retained)) => {
+                    fence = Some(retained);
+                    return false;
+                }
+            };
+            let mut prepared = batch.take().expect("the original offer storage is admitted once");
+            prepared.push_prepared(MigrationEnvelope::Offer(MigrationOffer {
+                flight: flight.take().expect("the original flight is admitted once"),
+                migration,
+                membership,
+                origin: origin.take().expect("the original pending origin is admitted once"),
+                reply: reply.take().expect("the original reply storage is admitted once"),
+            }));
+            publication = Some(sender.commit_prepared(prepared));
+            if publication.as_ref().is_some_and(Result::is_ok) {
+                if let Some(router) = &self.host_op_router {
+                    router.activity.record(router.home);
+                }
+            }
+            true
+        });
+        if admitted != Some(true) {
+            let source = home.source.take().expect("unpublished custody retains its source");
+            let SourceMigrationPhase::Awaiting(inverse) = source.phase else {
+                unreachable!("unpublished custody retains its original inverse")
+            };
+            home.source = Some(SourceMigration {
+                seat: source.seat,
+                phase: SourceMigrationPhase::Restore {
+                    custody: crate::resident_store::ResidentBodyOwnerRefusedCustody::Transfer(
+                        flight.take().expect("refusal retains the original flight"),
+                    ),
+                    inverse,
+                    proof: SourceReseatProof::Unstarted {
+                        route,
+                        fence: fence.take().expect("refusal retains the original fence"),
+                    },
+                },
+            });
+            return Err(());
+        }
+        match publication.expect("an admitted movement retains its queue outcome") {
             Ok(()) => {
                 wake.notify_one();
                 Ok(true)
@@ -72216,7 +72250,11 @@ impl ProcessKernel {
 
     /// Drive original owner-transfer custody outside every execution lease.
     #[cfg(feature = "beam")]
-    pub(crate) fn service_offline_owner_transfers(&mut self, allow_new_withdrawal: bool) {
+    pub(crate) fn service_offline_owner_transfers(
+        &mut self,
+        allow_new_withdrawal: bool,
+        halt: &crate::environment::SharedHaltCell,
+    ) {
         let Some(mut home) = self.migration_home.take() else {
             return;
         };
@@ -72238,7 +72276,7 @@ impl ProcessKernel {
             && home.home >= online
             && home.source.is_none()
         {
-            let _ = self.begin_offline_owner_transfer(&mut home, 0);
+            let _ = self.begin_offline_owner_transfer(&mut home, 0, halt);
         }
         if !home.has_pending_custody()
             && let Some(transitions) = self.online_transitions.as_ref()

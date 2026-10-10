@@ -6283,3 +6283,12 @@ original route for detached fallback. An accepted arrival is never replayed
 following a seat incident. Self sends, unsupported graphs and active sequential
 trace propagation retain the existing fallback; this join does not enable
 shared routing or change the graph-copy ownership contract.
+
+Owner evacuation preadmits graph, timer, inverse and transport storage before
+joining the original halt action mutex. That narrow admission checks the sole
+halt publication and permits only original directory movement and prepared
+queue publication. Rejection retains the whole original flight and source
+inverse for unstarted rollback. Accepted publication records the original
+cross-scheduler activity before releasing halt admission. No user retirement,
+allocation or callback into halt occurs under that mutex. The controller
+remains inactive until the complete physical-owner drain is connected.

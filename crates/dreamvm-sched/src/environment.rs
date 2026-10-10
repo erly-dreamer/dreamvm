@@ -215,6 +215,22 @@ impl SharedHaltCell {
         self.request_with_seal(code, kind, || {})
     }
 
+    /// Admit an already prepared owner handoff before the original halt seals.
+    /// The callback may only publish bounded preadmitted custody. It must not
+    /// allocate, retire user sources, or call back into the halt authority.
+    pub(crate) fn admit_owner_handoff<R>(&self, publish: impl FnOnce() -> R) -> Option<R> {
+        let guard = self
+            .action
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.published.load(Ordering::Relaxed) != Self::UNSET {
+            return None;
+        }
+        let result = publish();
+        drop(guard);
+        Some(result)
+    }
+
     fn request_with_seal(&self, code: i32, kind: HaltKind, seal: impl FnOnce()) -> bool {
         let mut retained = self
             .action

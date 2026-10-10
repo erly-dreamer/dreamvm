@@ -4892,6 +4892,7 @@ impl Scheduler {
                 self.kernel.service_offline_owner_transfers(
                     self.env.trace_lifecycle.request().is_none()
                         && !self.env.halt_cell.is_pending(),
+                    &self.env.halt_cell,
                 );
                 // Once prior publication permits drain, pause before ordinary
                 // arrival service as well as before opcodes. Queued inheritance
