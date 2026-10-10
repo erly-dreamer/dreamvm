@@ -96549,7 +96549,7 @@ mod tests {
             }
         }
         assert!(
-            matches!(result, Some(erly_etf::Term::Atom(atom)) if atom.as_str() == "system_limit")
+            matches!(result, Some(erly_etf::Term::Atom(ref atom)) if atom.as_str() == "system_limit")
         );
         assert_eq!(scheduler.kernel.residents.resident_count(), 0);
         std::fs::remove_dir_all(directory).unwrap();
