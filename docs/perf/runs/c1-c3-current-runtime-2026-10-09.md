@@ -1886,3 +1886,24 @@ the borrowed path. An alias reply must retain alias-signal custody and receiver
 signal order; resolving it to an ordinary PID message would bypass alias
 deactivation semantics. A ring result therefore cannot establish gen_server
 recovery.
+
+## Refreshed current application measurement
+
+The frozen ordinary integrated release used by the preceding command-time
+comparison also runs the existing Mix sampler with one scheduler, CPU 2 and
+three alternating paired rounds against pinned OTP. No builds or profiles
+run concurrently; the final host samples are 96 to 97 percent idle. Rebuild
+samples are 66.619/66.403/66.743 seconds and no-op samples are
+6.162/6.174/6.169 seconds. Pinned OTP rebuild samples are
+0.362/0.357/0.362 seconds and no-op samples are 0.226/0.229/0.229 seconds.
+Every rebuild produces the exact reference artifact set and every no-op
+compiles zero sources and preserves its preceding manifest.
+
+Current medians are 66.619 and 6.169 seconds. Qualified pre-arc recovery
+ceilings remain 4.539 and 1.078 seconds, leaving ratios of 14.68 and 5.72.
+The earlier 72.079/6.680-second selected campaign predates intervening
+implementation changes; this measurement does not isolate native refusal
+repair or any individual cut. It establishes that the current application
+gap remains large despite the cleared compiler differentials. The external
+records are `integrated-current-macro.log` and
+`integrated-current-macro-host-vmstat.log`.

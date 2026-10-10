@@ -20,8 +20,8 @@ The latest qualified command-time observations are:
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
 | Ring | 1.677 s | 0.160 s | 10.48 |
 | Gen_server | 1.347 s | 0.211 s | 6.38 |
-| Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
-| Mix no-op | 6.680 s | 1.078 s | 6.20 |
+| Mix app rebuild | 66.619 s | 4.539 s | 14.68 |
+| Mix no-op | 6.169 s | 1.078 s | 5.72 |
 
 These rows come from separate frozen, same-host campaigns, rather than one
 measurement of the current checkout. The
