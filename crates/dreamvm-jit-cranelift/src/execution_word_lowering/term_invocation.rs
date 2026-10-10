@@ -31,11 +31,12 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan>(
     let Some(site) = code.packet.sites().get(ordinal as usize) else {
         return 3;
     };
-    let TermControlFlow::Operation {
-        success, failure, ..
-    } = site.flow
-    else {
-        return 3;
+    let (success, failure, is_operation) = match site.flow {
+        TermControlFlow::Operation {
+            success, failure, ..
+        } => (success, failure, true),
+        TermControlFlow::BeforeInstructionEscape => (None, None, false),
+        TermControlFlow::Direct(_) => return 3,
     };
     let success = code
         .packet
@@ -49,7 +50,7 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan>(
     })) {
         Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(ordinal) == success => 0,
         Ok(Ok(NativeTermControlStep::BranchFailure { ordinal })) if Some(ordinal) == failure => 1,
-        Ok(Ok(NativeTermControlStep::Return)) if success.is_none() => 0,
+        Ok(Ok(NativeTermControlStep::Return)) if is_operation && success.is_none() => 0,
         Ok(Ok(NativeTermControlStep::Pending)) => 2,
         Ok(Ok(NativeTermControlStep::Terminal)) => 3,
         Ok(Ok(NativeTermControlStep::RepeatOriginalOpcode)) => 4,

@@ -57,11 +57,19 @@ impl TermControlDraft {
             .bind(module)
             .map_err(|_| TermControlRejection::Semantic)?;
         for site in self.plan.sites() {
-            if matches!(site.flow, TermControlFlow::Operation { .. }) {
+            if matches!(
+                site.flow,
+                TermControlFlow::Operation { .. } | TermControlFlow::BeforeInstructionEscape
+            ) {
                 let instruction = binding
                     .resolve_instruction(site.source)
                     .ok_or(TermControlRejection::Semantic)?;
-                if site.opcode_debit != StandardCost::cost(instruction) {
+                if if matches!(site.flow, TermControlFlow::BeforeInstructionEscape) {
+                    site.opcode_debit != 0
+                        || !matches!(instruction, dreamvm_ir::Instruction::CallOnly { .. })
+                } else {
+                    site.opcode_debit != StandardCost::cost(instruction)
+                } {
                     return Err(TermControlRejection::Semantic);
                 }
             }
@@ -75,7 +83,12 @@ impl TermControlDraft {
             .plan
             .sites()
             .iter()
-            .filter(|site| matches!(site.flow, TermControlFlow::Operation { .. }))
+            .filter(|site| {
+                matches!(
+                    site.flow,
+                    TermControlFlow::Operation { .. } | TermControlFlow::BeforeInstructionEscape
+                )
+            })
             .count();
         if self.calls.len() != operation_count
             || self.source_blocks.len() != self.plan.sites().len()
@@ -156,13 +169,17 @@ impl TermControlDraft {
             },
             _ => None,
         };
-        for (receipt, (ordinal, site)) in self.calls.iter().zip(
-            self.plan
-                .sites()
+        for (receipt, (ordinal, site)) in
+            self.calls
                 .iter()
-                .enumerate()
-                .filter(|(_, site)| matches!(site.flow, TermControlFlow::Operation { .. })),
-        ) {
+                .zip(self.plan.sites().iter().enumerate().filter(|(_, site)| {
+                    matches!(
+                        site.flow,
+                        TermControlFlow::Operation { .. }
+                            | TermControlFlow::BeforeInstructionEscape
+                    )
+                }))
+        {
             if receipt.ordinal as usize != ordinal
                 || receipt.debit != site.opcode_debit
                 || receipt.poll != u32::from(site.poll_before_operation)
@@ -209,13 +226,14 @@ impl TermControlDraft {
             {
                 return Err(TermControlRejection::Semantic);
             }
-            let TermControlFlow::Operation {
-                operation,
-                success,
-                failure,
-            } = site.flow
-            else {
-                return Err(TermControlRejection::Semantic);
+            let (operation, success, failure) = match site.flow {
+                TermControlFlow::Operation {
+                    operation,
+                    success,
+                    failure,
+                } => (Some(operation), success, failure),
+                TermControlFlow::BeforeInstructionEscape => (None, None, None),
+                TermControlFlow::Direct(_) => return Err(TermControlRejection::Semantic),
             };
             if function.layout.inst_block(receipt.call) != Some(self.source_blocks[ordinal])
                 || function.layout.inst_block(receipt.branches[0])
@@ -225,15 +243,31 @@ impl TermControlDraft {
             }
             let targets = [
                 self.plan.read_span(ordinal as u32).map_or_else(
-                    || success.map_or(self.exits[0], |target| self.source_blocks[target as usize]),
+                    || {
+                        success.map_or(
+                            if operation.is_some() {
+                                self.exits[0]
+                            } else {
+                                self.exits[3]
+                            },
+                            |target| self.source_blocks[target as usize],
+                        )
+                    },
                     |span| self.source_blocks[span.terminal_success as usize],
                 ),
-                failure.map_or(self.exits[4], |target| self.source_blocks[target as usize]),
+                failure.map_or(
+                    if operation.is_some() {
+                        self.exits[4]
+                    } else {
+                        self.exits[3]
+                    },
+                    |target| self.source_blocks[target as usize],
+                ),
                 self.exits[1],
                 self.exits[2],
                 if matches!(
                     operation,
-                    TermControlOperation::MapLookup | TermControlOperation::MapUpdate
+                    Some(TermControlOperation::MapLookup | TermControlOperation::MapUpdate)
                 ) {
                     self.source_blocks[ordinal]
                 } else {
@@ -568,17 +602,27 @@ pub(crate) fn lower_term_control(
             TermControlFlow::Direct(target) => {
                 builder.ins().jump(blocks[target as usize], &[]);
             }
-            TermControlFlow::Operation {
-                operation,
-                success,
-                failure,
-            } => {
+            flow @ (TermControlFlow::Operation { .. }
+            | TermControlFlow::BeforeInstructionEscape) => {
+                let (operation, success, failure) = match flow {
+                    TermControlFlow::Operation {
+                        operation,
+                        success,
+                        failure,
+                    } => (Some(operation), success, failure),
+                    TermControlFlow::BeforeInstructionEscape => (None, None, None),
+                    TermControlFlow::Direct(_) => unreachable!(),
+                };
                 let site_value = builder.ins().iconst(I32, ordinal as i64);
                 let instruction = module
                     .instructions
                     .get(site.source.offset.index())
                     .ok_or(TermControlRejection::Semantic)?;
-                let debit = StandardCost::cost(instruction);
+                let debit = if operation.is_none() {
+                    0
+                } else {
+                    StandardCost::cost(instruction)
+                };
                 if debit != site.opcode_debit || !site.poll_before_operation {
                     return Err(TermControlRejection::Semantic);
                 }
@@ -597,17 +641,20 @@ pub(crate) fn lower_term_control(
                     plan.read_span(ordinal as u32).map_or_else(
                         || match success {
                             Some(target) => blocks[target as usize],
-                            None if operation == TermControlOperation::Return => returned,
+                            None if operation == Some(TermControlOperation::Return) => returned,
                             None => invalid,
                         },
                         |span| blocks[span.terminal_success as usize],
                     ),
-                    failure.map_or(deopt, |target| blocks[target as usize]),
+                    failure.map_or(
+                        if operation.is_some() { deopt } else { invalid },
+                        |target| blocks[target as usize],
+                    ),
                     pending,
                     terminal,
                     if matches!(
                         operation,
-                        TermControlOperation::MapLookup | TermControlOperation::MapUpdate
+                        Some(TermControlOperation::MapLookup | TermControlOperation::MapUpdate)
                     ) {
                         blocks[ordinal]
                     } else {
