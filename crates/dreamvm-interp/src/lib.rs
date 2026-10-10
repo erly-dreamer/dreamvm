@@ -56689,7 +56689,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             self.process.consume_native_instruction_debit(ip);
             let module = &module_arc;
-            match self.dispatch_instr(instr, module, &mut ip, &mut fcalls) {
+            match self.dispatch_instr(
+                instr,
+                module,
+                fcalls_before_instruction,
+                &mut ip,
+                &mut fcalls,
+            ) {
                 Ok(()) => {
                     // Immediate-yield-on-self-GC: if the instruction just run was
                     // an explicit `erlang:garbage_collect/0` or
@@ -57925,6 +57931,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         instr: &Instruction,
         module: &ExecutionModuleDispatchBorrow,
+        fcalls_before_instruction: i32,
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
@@ -58064,7 +58071,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
 
             Instruction::PutList { head, tail, dst } => {
-                self.with_canonical_dispatch(ip, fcalls, |s| s.op_put_list(head, tail, dst, module))
+                self.with_canonical_dispatch(ip, fcalls, |s| {
+                    s.op_put_list(head, tail, dst, module, fcalls_before_instruction)
+                })
+            }
+
+            Instruction::PutTuple { dst, elements } => {
+                self.with_canonical_dispatch(ip, fcalls, |s| {
+                    s.op_put_tuple(dst, elements, module, fcalls_before_instruction)
+                })
             }
 
             _ => self.with_canonical_dispatch(ip, fcalls, |s| s.dispatch_cold(instr, module)),
@@ -60793,9 +60808,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.op_select_val(src, fail, cases, module)
             }
 
-            Instruction::PutList { head, tail, dst } => self.op_put_list(head, tail, dst, module),
+            Instruction::PutList { head, tail, dst } => {
+                self.op_put_list(head, tail, dst, module, self.process.fcalls)
+            }
 
-            Instruction::PutTuple { dst, elements } => self.op_put_tuple(dst, elements, module),
+            Instruction::PutTuple { dst, elements } => {
+                self.op_put_tuple(dst, elements, module, self.process.fcalls)
+            }
 
             Instruction::GetTupleElement { src, index, dst } => {
                 self.op_get_tuple_element(src, index, dst, module)
@@ -77231,6 +77250,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         tail: &Operand,
         dst: &Register,
         module: &DreamModule,
+        fcalls_before_instruction: i32,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         if self.process.resident_stateless_bif.is_none() {
@@ -77261,7 +77281,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         domain,
                         |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                     )
-                })?;
+                });
+                let completed = match completed {
+                    Ok(completed) => completed,
+                    Err(error) => {
+                        // Preparation fails before execution. Preserve the same
+                        // original unpaid budget as stopped request settlement.
+                        self.process.fcalls = fcalls_before_instruction;
+                        return Err(error);
+                    }
+                };
                 if completed {
                     return Ok(DispatchStep::Continue);
                 }
@@ -77290,6 +77319,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dst: &Register,
         elements: &Vec<Operand>,
         module: &DreamModule,
+        fcalls_before_instruction: i32,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
         if self.process.resident_stateless_bif.is_none() {
@@ -77317,7 +77347,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         domain,
                         |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                     )
-                })?;
+                });
+                let completed = match completed {
+                    Ok(completed) => completed,
+                    Err(error) => {
+                        // Preparation fails before execution. Preserve the same
+                        // original unpaid budget as stopped request settlement.
+                        self.process.fcalls = fcalls_before_instruction;
+                        return Err(error);
+                    }
+                };
                 if completed {
                     return Ok(DispatchStep::Continue);
                 }
@@ -84779,7 +84818,13 @@ mod tests {
             for _ in 0..128 {
                 let image = dispatcher.cur_module.owner().dispatch_borrow();
                 dispatcher
-                    .dispatch_instr(&image.instructions[ip], &image, &mut ip, &mut fcalls)
+                    .dispatch_instr(
+                        &image.instructions[ip],
+                        &image,
+                        fcalls,
+                        &mut ip,
+                        &mut fcalls,
+                    )
                     .unwrap_or_else(|_| panic!("real fixture instruction must continue"));
                 dispatcher.process.ip = ip;
                 dispatcher.process.fcalls = fcalls;
@@ -88489,6 +88534,7 @@ mod tests {
                     match dispatcher.dispatch_instr(
                         &image.instructions[ip],
                         &image,
+                        fcalls,
                         &mut ip,
                         &mut fcalls,
                     ) {
@@ -88871,7 +88917,13 @@ mod tests {
             let mut fcalls = dispatcher.process.fcalls;
             let image = dispatcher.cur_module.owner().dispatch_borrow();
             assert!(matches!(
-                dispatcher.dispatch_instr(&image.instructions[ip], &image, &mut ip, &mut fcalls,),
+                dispatcher.dispatch_instr(
+                    &image.instructions[ip],
+                    &image,
+                    fcalls,
+                    &mut ip,
+                    &mut fcalls,
+                ),
                 Err(DispatchStop::Error(InterpError::ResidentYieldingBifReady))
             ));
             assert!(dispatcher.process.has_resident_yielding_bif());
@@ -88962,6 +89014,7 @@ mod tests {
                     match dispatcher.dispatch_instr(
                         &image.instructions[ip],
                         &image,
+                        fcalls,
                         &mut ip,
                         &mut fcalls,
                     ) {
