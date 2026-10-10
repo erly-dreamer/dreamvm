@@ -956,3 +956,36 @@ and the exact replay `native-covered-measure.py`. No new native leaf handoff
 is inferred to help: current cross-module certificates cannot preserve a
 callee Return poll and both source bindings by folding it into a caller poll.
 That larger complete boundary remains required for fused external execution.
+
+
+### Recursion counters isolate execution work
+
+The unchanged maintained counter harness supplies three repeated CPU-2 samples
+with per-binary boot subtraction. It uses mutual input 40 and tail-chain input
+100,000,000, distinct from the smaller command-time mutual input. Both current
+and pre-arc binaries produce matching answers against the same pinned OTP.
+
+| Row | Current instructions | Pre-arc instructions | OTP instructions | Current cycles | Pre-arc cycles | OTP cycles |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Mutual recursion | 30.330 B | 15.694 B | 12.010 B | 7.995 B | 2.874 B | 2.620 B |
+| Tail chain | 3.803 B | 2.110 B | 2.942 B | 0.971 B | 0.511 B | 0.527 B |
+
+The adjacent pre-arc campaign's OTP cycles are 2.615 B and 0.525 B, consistent
+with the current campaign. Instruction boot shares are current 2/11 percent,
+pre-arc 1/4 percent and OTP 6/20 percent for mutual/tail respectively. Mutual
+execution remains 1.93 times its pre-arc instruction ceiling and 2.78 times its
+cycle ceiling. Tail execution remains 1.29 and 1.84 times its OTP ceilings;
+the pre-arc win requires OTP parity. Command startup therefore does not explain
+these execution gaps.
+
+Source review finds no reduction overcharging: original calls and returns each
+pay once, and certified resume skips the paid debit. No required poll or
+checked arithmetic can be removed on that observation alone. The next native
+candidate must identify extra hot emission or demonstrated bridge cost rather
+than treating command-time differences as generated-body attribution.
+
+External reports are `native-covered-current-counters.log` and
+`native-covered-prearc-counters.log`; `native-covered-counter-identity.txt`
+records executable, input and harness hashes and the exact row settings.
+The small-band differential checks and small-field extraction/real-BEAM
+bitfield checks pass. Their performance effects are not measured yet.
