@@ -66204,27 +66204,6 @@ impl ProcessKernel {
         )
     }
 
-    /// Publish one prepared build whose exact immutable source roles travel
-    /// with the destination transaction.
-    #[cfg(feature = "beam")]
-    pub(crate) fn publish_selected_message_owned_build_plan(
-        &mut self,
-        target: &DreamPid,
-        plan: PreparedTermBuildPlan,
-        owned: Vec<OwnedTerm>,
-        wake_target: bool,
-    ) -> Result<Option<ResidentMailboxPublicationOutcome>, ResidentMailboxPublicationFailure> {
-        self.publish_selected_mailbox_payload(
-            target,
-            SelectedMailboxPayload::BuildOwned { plan, owned },
-            dreamvm_process::InboxMessageTokenPurpose::Preserve,
-            false,
-            wake_target,
-            None,
-            None,
-        )
-    }
-
     /// Publish the original Port DOWN with its exact private flush identity.
     /// Reservation precedes heap installation; refusal leaves the source FIFO intact.
     #[cfg(feature = "beam")]
