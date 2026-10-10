@@ -7,7 +7,7 @@
 //! in `docs/process/backlog.md`: the active-mode socket *reader* path. The
 //! hypothesis: when a socket is `{active, once}`/`{active, true}` and the owner
 //! is blocked in `receive` while the scheduler has parked idle, incoming data
-//! might not re-schedule the owner promptly -- a liveness gap mirroring the
+//! might not re-schedule the owner promptly, a liveness gap mirroring the
 //! acceptor bug.
 //!
 //! ## What this proves
@@ -18,16 +18,17 @@
 //! native socket reader), and the scheduler's
 //! idle parks (`do_park_for_io` / `do_park_until_next_timer`) select on
 //! `socket_delivery_notify` whenever an active-mode registration exists
-//! (`registration_count() > 0`). Unlike the acceptor case -- a *passive*
+//! (`registration_count() > 0`). Unlike the acceptor case, a *passive*
 //! acceptor owns no registration, so the park had no socket gate and slept to
-//! the timer deadline -- an active-mode socket is registered by construction the
+//! the timer deadline, an active-mode socket is registered by construction the
 //! moment `{active, _}` is armed, so the park always listens for its delivery.
 //!
 //! This drives the REAL [`Scheduler::run_entry`] loop (NOT `BootExecutor`,
 //! whose `has_trap_waiting` 1 ms re-poll masks idle-park latency), which is the
 //! exact idle path that exposed the acceptor bug. The fixture's peer delays
-//! ~800 ms before sending, so the owner -- armed `{active, once}`, blocked in a
-//! 4000 ms `receive`, with no other runnable work -- genuinely parks idle. A
+//! ~800 ms after the owner arms active-once before sending, so the owner, armed
+//! `{active, once}`, blocked in a
+//! 4000 ms `receive`, with no other runnable work, genuinely parks idle. A
 //! liveness gap would stall delivery until the 4000 ms `after` fired and the
 //! fixture would return `error(active_once_idle_timeout)`. A wedge (no delivery
 //! at all) is turned into a failure by the outer wall-clock cap.
@@ -36,8 +37,11 @@
 //!
 //! Verified against OTP 29.0.5 (`active_idle_diff`): the equivalent program
 //! delivers `{tcp, S, <<"late">>}` at ~800 ms (tracking the peer's send), never
-//! waiting out the 4000 ms `after` -- VERDICT `{delivered, ~800}`. DREAM must
-//! match: the fixture returns `ok`.
+//! waiting out the 4000 ms `after`, VERDICT `{delivered, ~800}`. DREAM must
+//! match: the fixture returns monotonic milliseconds around its active receive.
+//! Cold socket setup and close remain in the separately reported whole-run
+//! time;
+//! the independent 20 s cap still bounds the complete test execution.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -59,16 +63,17 @@ fn lower_module(_sched: &Scheduler, label: &str, bytes: &[u8]) -> DreamModule {
 ///
 /// Bounded by an outer wall-clock cap on a dedicated scheduler thread: a
 /// regression that fails to wake the idle park would stall the owner until its
-/// 4000 ms `after` -- and a true wedge would never return -- so the cap turns
+/// 4000 ms `after`, and a true wedge would never return, so the cap turns
 /// either into a test failure instead of a hung suite.
 #[test]
 fn active_once_idle_owner_wakes_on_late_send() {
-    let (tx, rx) = std::sync::mpsc::channel::<Result<Duration, String>>();
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(Duration, i64), String>>();
 
     let handle = std::thread::spawn(move || {
         let mut sched = Scheduler::new(AtomTable::default(), dreamvm::build_bif_table())
             .expect("qualified test VM clock");
-        // Socket calls and captured-function spawn use their genuine OTP wrappers.
+        // Socket calls and captured-function spawn use their genuine OTP
+        // wrappers.
         let otp = dreamvm_test_toolchain::OtpInstallation::discover()
             .expect("pinned OTP must be installed");
         for ebin in otp.ebin_dirs().expect("pinned OTP code path") {
@@ -92,7 +97,8 @@ fn active_once_idle_owner_wakes_on_late_send() {
             .expect("tokio runtime");
         let _guard = runtime.handle().enter();
 
-        // Initialize the genuine default-module owner before spawning the socket probe.
+        // Initialize the genuine default-module owner before spawning the
+        // socket probe.
         // inet_config requires the genuine application environment owner.
         let atoms = sched.arc_atom_table();
         let kernel_keys = dreamvm_sched::kernel_app_keys_from_code_path(&sched.code_path(), &atoms)
@@ -135,14 +141,20 @@ fn active_once_idle_owner_wakes_on_late_send() {
 
         let started = Instant::now();
         let result = match sched.run_entry(&entry) {
-            Ok(_value) => Ok(started.elapsed()),
+            Ok(value) => value
+                .as_portable_small()
+                .map(|receive_ms| (started.elapsed(), receive_ms))
+                .ok_or_else(|| {
+                    "fixture must return active-receive milliseconds as a small integer".to_owned()
+                }),
             Err(e) => Err(format!("{e:?}")),
         };
         let _ = tx.send(result);
     });
 
     // The fixture's internal receives are bounded (4000 ms active-once wait,
-    // ~800 ms peer delay); a healthy run completes in ~1 s. Cap the whole thing
+    // ~800 ms peer delay). Cold socket setup is measured separately from the
+    // active receive and can dominate total execution. Cap the whole thing
     // at 20 s so a regression that idles-until-timer (or wedges) surfaces as a
     // failure rather than hanging the suite.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -160,7 +172,8 @@ fn active_once_idle_owner_wakes_on_late_send() {
     };
 
     match outcome {
-        Some(Ok(elapsed)) => {
+        Some(Ok((whole_elapsed, receive_ms))) => {
+            eprintln!("TCP active receive: {receive_ms} ms; whole run: {whole_elapsed:?}");
             let _ = handle.join();
             // Timing band proves the seam, not just a return code:
             //  - lower bound (>= 700 ms, the ~800 ms peer delay minus slack):
@@ -170,15 +183,17 @@ fn active_once_idle_owner_wakes_on_late_send() {
             //  - upper bound (< 4000 ms `after`): the wake was prompt; a
             //    liveness gap would stall until the receive timeout fired.
             assert!(
-                elapsed >= Duration::from_millis(700),
-                "run completed in {elapsed:?} (< 700 ms): the owner did not park \
-                 and wait for the real delayed send -- the idle window was not \
+                receive_ms >= 700,
+                "active receive completed in {receive_ms} ms (< 700 ms); \
+                 whole run {whole_elapsed:?}: the owner did not park \
+                 and wait for the real delayed send, the idle window was not \
                  exercised, so this run does not prove the wakeup seam"
             );
             assert!(
-                elapsed < Duration::from_millis(3500),
-                "run completed in {elapsed:?} (>= 3500 ms): delivery stalled \
-                 toward the 4000 ms receive timeout -- the idle-parked owner was \
+                receive_ms < 3500,
+                "active receive completed in {receive_ms} ms (>= 3500 ms); \
+                 whole run {whole_elapsed:?}: delivery stalled \
+                 toward the 4000 ms receive timeout, the idle-parked owner was \
                  not woken promptly by the late send (the liveness gap)"
             );
         }
@@ -198,8 +213,8 @@ fn active_once_idle_owner_wakes_on_late_send() {
             panic!(
                 "active-mode idle-park delivery wedged (no result within the \
                  wall-clock cap). A reader push that failed to poke \
-                 socket_delivery_notify -- or an idle park that did not listen \
-                 for it -- would leave the parked owner un-rescheduled."
+                 socket_delivery_notify, or an idle park that did not listen \
+                 for it, would leave the parked owner un-rescheduled."
             );
         }
     }
