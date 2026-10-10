@@ -3421,27 +3421,58 @@ mod tests {
         use erly_etf::Term;
         let atom = |name| Term::Atom(erly_symbols::Atom::known(name));
         let key = atom("key");
-        for (input, expected) in [
+        // This is the existing pinned map-update oracle's long compound key.
+        // Separate equal inputs exercise the original semantic service path;
+        // the observed escape is required, with no fabricated heap capacity.
+        let compound_key = || {
+            Term::Tuple(vec![
+                atom("resident_key"),
+                Term::Map(
+                    (0..4096)
+                        .map(|value| (Term::Integer(value), Term::Integer(value * 3)))
+                        .collect(),
+                ),
+                Term::Binary(vec![0x5a; 192]),
+            ])
+        };
+        for (input, key, expected, require_pending) in [
             (
                 Term::Map(vec![(
                     key.clone(),
                     Term::Tuple(vec![atom("type"), Term::SmallInteger(41)]),
                 )]),
+                key.clone(),
                 Some(Term::Tuple(vec![
                     Term::Tuple(vec![atom("updated"), Term::SmallInteger(41)]),
                     Term::SmallInteger(1),
                     atom("true"),
                 ])),
+                false,
             ),
             (
                 Term::Map(vec![]),
+                key.clone(),
                 Some(Term::Tuple(vec![
                     Term::Tuple(vec![atom("inserted"), atom("none")]),
                     Term::SmallInteger(1),
                     atom("true"),
                 ])),
+                false,
             ),
-            (atom("not_map"), None),
+            (
+                Term::Map(vec![(
+                    compound_key(),
+                    Term::Tuple(vec![atom("type"), Term::SmallInteger(47)]),
+                )]),
+                compound_key(),
+                Some(Term::Tuple(vec![
+                    Term::Tuple(vec![atom("updated"), Term::SmallInteger(47)]),
+                    Term::SmallInteger(1),
+                    atom("true"),
+                ])),
+                true,
+            ),
+            (atom("not_map"), key.clone(), None, false),
         ] {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
@@ -3550,6 +3581,12 @@ mod tests {
                 counts.term_calls > 0,
                 "actual generated term invocation: {counts:?}"
             );
+            if require_pending {
+                assert!(
+                    counts.term_pending > 0,
+                    "exact generated head escaped to original Task settlement: {counts:?}"
+                );
+            }
         }
     }
 

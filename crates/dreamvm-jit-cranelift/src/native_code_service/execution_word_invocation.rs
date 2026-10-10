@@ -643,6 +643,7 @@ pub(super) mod observation {
     pub(in crate::native_code_service) struct Counts {
         pub calls: u64,
         pub term_calls: u64,
+        pub term_pending: u64,
         pub resumes: u64,
         pub scoped_resumes: u64,
         pub exits: [u64; 5],
@@ -656,7 +657,7 @@ pub(super) mod observation {
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,counts:Counts{calls:0,term_calls:0,resumes:0,scoped_resumes:0,exits:[0;5]}
+            source:None,capacity:256,term_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,resumes:0,scoped_resumes:0,exits:[0;5]}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -667,6 +668,7 @@ pub(super) mod observation {
             counts: Counts {
                 calls: 0,
                 term_calls: 0,
+                term_pending: 0,
                 resumes: 0,
                 scoped_resumes: 0,
                 exits: [0; 5],
@@ -699,6 +701,7 @@ pub(super) mod observation {
             && status != 7
         {
             watch.counts.term_calls += 1;
+            watch.counts.term_pending += u64::from(status == 1);
             WATCH.set(watch);
         }
     }
