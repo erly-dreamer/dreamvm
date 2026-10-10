@@ -1376,3 +1376,45 @@ External records are `structural-recovery-source-identity.txt`,
 `same-owner-direct-copy-root-laws-exact.log`,
 `same-owner-direct-copy-real-beam.log`, and
 `checked-small-arithmetic-focused.log`.
+
+## Early actual native argument admission
+
+The next ordinary release checks the actual Small-only argument contract
+before native service preparation and derives sealed external-call presence
+once at attachment. It retains the generated caller product and original
+ABI, source, root and dispatch owners. Its executable SHA-256 is
+`6170439feab02efef4e2da35bd4bb543d195aa86b3ba06571de6defb4aa5db6d`.
+The existing CPU-2 interleaved sampler, ordinary release profile, pinned
+OTP 29.0.5 and lexical tuple control are unchanged. All answers match.
+
+| Command | Current median ms | Lexical tuple median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 2,089 | 2,038 | 160 | 110 |
+| Gen_server | 1,402 | 1,423 | 205 | 96 |
+| Fib 35 | 239 | 242 | 96 | 137 |
+| Parser, one pass | 1,453 | 1,614 | 215 | 89 |
+
+Current/control samples are ring 2,063/2,089/2,221 versus
+2,030/2,038/2,042 ms, gen_server 1,389/1,402/1,421 versus
+1,407/1,423/1,424 ms, fib 237/239/240 versus 230/242/244 ms, and parser
+1,443/1,453/1,564 versus 1,612/1,614/1,624 ms. The correction removes the
+combined candidate's 31,432-ms parser and 2,245-ms gen_server regressions.
+Parser additionally improves by 9.98 percent against the lexical tuple
+control. Messaging and fib do not establish a further win against that
+control. No maintained recovery row meets its ceiling, and this one-pass
+diagnostic does not qualify the full parser workload.
+
+This separates one implementation error from the broader representation
+question. Unsupported actual native inputs repeatedly paid preparation work
+before frame rejection. The earlier allocator-heavy profile describes that
+regressed build; it cannot identify what dominates the corrected executable.
+Receiver graph copying remains a selected design cost. Its direct-copy
+implementation can also repeat source discovery on a late capacity miss,
+but current evidence does not establish the frequency or CPU share of those
+misses. Those questions require attribution on the corrected source before
+a further ownership or copying design decision.
+
+External records are `native-entry-preflight-source-identity.txt`,
+`native-entry-preflight-default-release-build.log`,
+`{ring,gen_server,fib}-native-entry-preflight.log`,
+`parser-one-pass-native-entry-preflight.log` and their replay files.

@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.282 s | 0.138 s | 2.04 |
+| Fib 35 | 0.239 s | 0.138 s | 1.73 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 2.074 s | 0.158 s | 13.13 |
-| Gen_server | 2.245 s | 0.205 s | 10.95 |
+| Ring | 2.089 s | 0.158 s | 13.22 |
+| Gen_server | 1.402 s | 0.205 s | 6.84 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -35,9 +35,11 @@ The combined external-caller, inline-build, checked-small and direct-copy
 candidate establishes no messaging win against its adjacent frozen control.
 Gen_server becomes 59.33 percent slower, and the completed one-pass parser
 diagnostic becomes 19.50 times slower. All compared answers match. Early actual
-native input admission is now corrected, but its CPU effect remains unmeasured.
-The combined candidate is unaccepted; the new source does not yet qualify a
-recovery row.
+native input admission removes that regression: gen_server returns to 1.402
+seconds and the one-pass parser diagnostic to 1.453 seconds. Parser is also
+9.98 percent faster than the adjacent lexical tuple control. Messaging and
+fib samples establish no further gain against that control. The corrected
+candidate is unaccepted and still qualifies no recovery row.
 
 Same-source selected native execution reduces fib command time by 98.37 percent
 against the interpreter. Ring and gen_server show no meaningful native gain.
@@ -161,7 +163,8 @@ Inbox preadmission, graph staging, guarded commit and miss cancellation. Wake
 qualification follows restoration. It removes a duplicate withdrawal and
 restoration introduced by the first implementation, while retaining the exact
 seat, root, arrival and containment contracts. The real send, receive,
-mailbox-cap and collection checks pass. Its total CPU cost remains unmeasured.
+mailbox-cap and collection checks pass. The combined corrected candidate establishes no additional messaging win;
+its measurement does not isolate the direct-copy contribution.
 
 ## Historical baseline
 
