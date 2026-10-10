@@ -1955,13 +1955,16 @@ pub trait NativeCallBackend {
     fn install_return_atom(&mut self, _value: Atom) -> bool {
         false
     }
-    /// Stage a small integer projected from this call's qualified term view.
-    /// Declining preserves the ordinary pinned return path.
+    /// Stage a representable small integer from this call's qualified term view
+    /// or a brand-checked scalar return.
+    /// Declining returns `false` without mutation and preserves the ordinary
+    /// pinned or semantic-build return path.
     fn install_return_small(&mut self, _value: i64) -> bool {
         false
     }
-    /// Stage nil projected from this call's qualified term view.
-    /// Declining preserves the ordinary pinned return path.
+    /// Stage nil from this call's qualified term view or brand-checked return.
+    /// Declining returns `false` without mutation and preserves the ordinary
+    /// pinned or semantic-build return path.
     fn install_return_nil(&mut self) -> bool {
         false
     }
@@ -2339,7 +2342,10 @@ impl<'call> NativeCall<'call> {
         self.return_atom(args, Atom::known(if value { "true" } else { "false" }))
     }
 
-    /// Build and install one signed small integer as the synchronous result.
+    /// Install one signed small integer as the synchronous result.
+    ///
+    /// A representable value uses the optional owner-local immediate terminal.
+    /// Decline or an out-of-range value retains the ordinary build path.
     ///
     /// # Errors
     ///
@@ -2350,13 +2356,28 @@ impl<'call> NativeCall<'call> {
         args: BifArgs<'call>,
         value: i64,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if dreamvm_term::ExecutionWord::small(value).is_ok()
+            && self.backend.install_return_small(value)
+        {
+            self.terminal_installed = true;
+            return Ok(NativeOutcome::Return(InstalledReturn {
+                _brand: PhantomData,
+            }));
+        }
         self.return_built(args, &[], move |builder| {
             let value = builder.small(value)?;
             builder.select(value)
         })
     }
 
-    /// Build and install canonical nil as the synchronous result.
+    /// Install canonical nil as the synchronous result.
+    ///
+    /// The optional owner-local immediate terminal avoids building a recipe.
+    /// A backend that declines retains the ordinary build path.
     ///
     /// # Errors
     ///
@@ -2366,6 +2387,16 @@ impl<'call> NativeCall<'call> {
         &mut self,
         args: BifArgs<'call>,
     ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if self.backend.install_return_nil() {
+            self.terminal_installed = true;
+            return Ok(NativeOutcome::Return(InstalledReturn {
+                _brand: PhantomData,
+            }));
+        }
         self.return_built(args, &[], |builder| {
             let value = builder.nil()?;
             builder.select(value)
@@ -3941,6 +3972,68 @@ mod tests {
         assert!(small.built);
         assert!(nil.built);
         assert!(binary.built);
+    }
+
+    #[test]
+    fn immediate_small_and_nil_returns_preserve_brand_latch_and_invalid_value() {
+        let brand = NativeCallBrand::new();
+        let foreign_brand = NativeCallBrand::new();
+        let arguments = EmptyArgs;
+        let args = BifArgs::from_scope(TermScope::from_backend(&brand, &arguments));
+        for nil in [false, true] {
+            let mut recording = RecordingCall {
+                immediate_returns: true,
+                build_failure: Some(NativeCallBackendRejection::Allocation),
+                ..RecordingCall::default()
+            };
+            let mut foreign = NativeCall::from_backend(&foreign_brand, &mut recording);
+            let refusal = if nil {
+                foreign.return_nil(args)
+            } else {
+                foreign.return_small(args, -17)
+            };
+            assert!(matches!(
+                refusal,
+                Err(NativeCallInstallRejection::ForeignCall)
+            ));
+            assert!(recording.returned_small.is_none());
+            assert!(!recording.returned_nil);
+            let mut call = NativeCall::from_backend(&brand, &mut recording);
+            let outcome = if nil {
+                call.return_nil(args)
+            } else {
+                call.return_small(args, -17)
+            };
+            assert!(matches!(outcome, Ok(NativeOutcome::Return(_))));
+            assert!(matches!(
+                call.return_nil(args),
+                Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+            ));
+            assert!(matches!(
+                call.return_small(args, 1),
+                Err(NativeCallInstallRejection::TerminalAlreadyInstalled)
+            ));
+            assert_eq!(recording.returned_small, (!nil).then_some(-17));
+            assert_eq!(recording.returned_nil, nil);
+            assert!(!recording.built);
+        }
+        let mut recording = RecordingCall {
+            immediate_returns: true,
+            ..RecordingCall::default()
+        };
+        let mut call = NativeCall::from_backend(&brand, &mut recording);
+        assert!(matches!(
+            call.return_small(args, i64::MAX),
+            Err(NativeCallInstallRejection::Build(
+                RegionSetTermBuildRejection::Capacity
+            ))
+        ));
+        assert!(matches!(
+            call.return_nil(args),
+            Ok(NativeOutcome::Return(_))
+        ));
+        assert!(recording.returned_small.is_none());
+        assert!(!recording.built);
     }
 
     #[test]

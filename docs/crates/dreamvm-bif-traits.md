@@ -215,6 +215,13 @@ for irreversible effects still validate their exact preprepared destination.
 observation within the original lexical call. It exposes no binary carrier,
 descriptor coordinate or owner and does not classify from visible length.
 
+Brand-checked small and nil returns share the existing owner-local immediate
+terminals used by qualified term returns. Small values validate canonical
+representability before backend admission. A declined terminal or invalid
+small value retains the original semantic-build path and error precedence;
+only successful installation latches the call. No recipe or root cohort is
+allocated for an accepted immediate return.
+
 Callback documents retain a canonical Port identity as a scalar subject.
 The semantic view and selected NIF builder consume that same identity, so
 Port trace_status probes use the actual Port rather than a substitute PID.
