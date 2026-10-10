@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.243 s | 0.138 s | 1.76 |
+| Fib 35 | 0.242 s | 0.138 s | 1.75 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 2.039 s | 0.158 s | 12.91 |
-| Gen_server | 1.379 s | 0.205 s | 6.73 |
+| Ring | 2.155 s | 0.158 s | 13.64 |
+| Gen_server | 1.417 s | 0.205 s | 6.91 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
@@ -195,9 +195,25 @@ requires no sequential trace destination, although every ordinary local PID
 has that destination. Destination description is not token activity. The
 correction admits tokenless sends using the original current-token predicate;
 active tokens retain canonical propagation, and direct tokenless Inbox
-delivery retains Reset. Affected OTP checks and normal-release measurement are
-pending. The earlier direct-copy measurements therefore do not test normal
-local sends through that intended consumer and cannot reject its design.
+delivery retains Reset. The pinned-OTP reset differential, scheduler trace
+oracle and affected real-BEAM delivery, receive, mailbox and root checks pass.
+Normal-release ring and gen_server medians increase by 4.97 and 4.27 percent
+against the adjacent identity-source control. Fib and the one-pass parser
+establish no gain. The corrected eligibility predicate earns no performance
+claim, and no recovery row qualifies.
+
+This result requires reassessing the complete operation rather than another
+small adapter improvement. Removing a branch sampled at 11.76 percent of ring
+cycles could not alone close the roughly thirteenfold command-time gap even
+if its replacement were free. The diagnostic samples and command times have
+different executable classes, so this is a scale comparison, not a precise
+speedup prediction. The current fitting path still prepares generic copy and
+build plans; physical graph copying, source qualification and publication
+remain distinct costs. The next attribution must establish which work dominates
+after the now-reachable direct path. If generic reconstruction dominates,
+revise the consumer around one complete lexical operation. If mandatory graph
+copying dominates, reconsider the selected attachment and lifetime boundary.
+Neither conclusion follows from authority deletion or a passing oracle alone.
 
 A further concrete projection mismatch is the identity adapter's source
 reconstruction. The original owner lender already supplies a qualified,

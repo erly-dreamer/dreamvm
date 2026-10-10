@@ -1497,3 +1497,46 @@ Raw records are `identity-projection-source-identity.txt`,
 `phoenix-locks-corrected-check.log`, `{ring,gen_server,fib}-identity-projection.log`,
 `parser-one-pass-identity-projection.log`, and
 `structural-corrected-workspace-nextest.log`. They remain outside Git.
+
+## Tokenless direct-send eligibility
+
+The normal release corrects the direct-send producer's confusion between a
+sequential trace destination and an active current token. Ordinary local PID
+sends always describe a trace destination. Tokenless sends can now enter the
+existing same-owner direct-copy consumer; current tokens retain canonical
+propagation and events. Tokenless direct arrival retains receiver token Reset.
+The pinned-OTP reset differential, committed scheduler trace oracle and affected
+real-BEAM send, receive, mailbox-cap and collection-root checks pass.
+
+The ordinary release SHA-256 is
+`19fb9b5da9231c55ec29869ee3c6cfc977cb25f34f285badea84c95a0dc4c859`.
+The existing CPU-2 commands interleave it with the frozen identity-source
+release, qualified pre-arc release and OTP. No Cargo, rustc or nextest process
+runs during measurement; the host observation is 99 percent idle. No PGO or
+RUSTFLAGS applies. All answers match.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 2,155 | 2,053 | 157 | 112 |
+| Gen_server | 1,417 | 1,359 | 202 | 99 |
+| Fib 35 | 242 | 245 | 100 | 138 |
+| Parser, one pass | 1,442 | 1,445 | 217 | 88 |
+
+Current/preceding samples are ring 2,051/2,155/2,166 versus
+2,005/2,053/2,073 ms, gen_server 1,391/1,417/1,423 versus
+1,358/1,359/1,402 ms, fib 239/242/243 versus 241/245/252 ms, and parser
+1,440/1,442/1,447 versus 1,437/1,445/1,463 ms. Ring and gen_server medians
+increase by 4.97 and 4.27 percent. Fib and parser samples overlap. This cut
+establishes no performance win or qualified recovery row. Eligibility alone
+does not establish how often the direct consumer completes; its fitting and
+same-owner admission can still decline. Further attribution must distinguish
+successful direct-copy work from misses and fallback before selecting a design
+change. The one-pass diagnostic does not accept the full parser workload.
+
+Raw records are `direct-send-token-gate-source-identity.txt`,
+`direct-send-token-gate-default-release-build.log`,
+`direct-send-token-gate-host.log`, `direct-send-token-gate-reset-oracle.log`,
+`direct-send-token-gate-trace-oracle.log`,
+`direct-send-token-gate-real-beam.log`, and
+`{ring,gen_server,fib,parser-one-pass}-direct-send-token-gate.log`.
+They remain outside Git.
