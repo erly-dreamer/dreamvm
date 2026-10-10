@@ -1,5 +1,12 @@
 # dreamvm-gc
 
+A destination holder-preflight refusal can consume the unique heap install
+receipt to return the exact unchanged original heap to inert flight custody.
+The same publication and lease must still qualify. An unrelated heap refuses
+without consuming the receipt or either owner. No execution or collection may
+occur between installation and this rollback; the original complete inventory
+and source placeholder remain the scheduler's authority.
+
 The lexical ProcessTermScope forwards owner-checked pin transfer and restoration
 to the sole RegionSet owner. Refusal returns the unchanged original pin or
 transfer carrier; success preserves the original publication receipt without

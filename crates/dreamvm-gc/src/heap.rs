@@ -80,6 +80,46 @@ mod process_heap_owner_transfer_tests {
     use dreamvm_term::{VmIdentityDomain, VmIdentityRuntimeOwner};
 
     #[test]
+    fn refused_target_install_returns_exact_original_heap_without_new_admission() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (owner, source_lease) = runtime.claim_term_domain_owner().unwrap();
+        let target_lease = owner.acquire_scheduler_lease().unwrap();
+        let heap = ProcessHeap::new_in_term_domain(&source_lease).unwrap();
+        let original = heap.region_set.root_scan_identity(&source_lease).unwrap();
+        let transfer = heap
+            .prepare_owner_transfer(&source_lease, |_| Ok::<_, ()>(()))
+            .unwrap_or_else(|_| panic!("the intact empty source inventory admits"));
+        let transfer = std::thread::spawn(move || {
+            let (heap, receipt) = transfer
+                .install(&target_lease)
+                .unwrap_or_else(|_| panic!("the exact heap installs for target preflight"));
+            let sibling = ProcessHeap::new_in_term_domain(&target_lease).unwrap();
+            let (error, sibling, receipt) = match receipt.undo_install(sibling, &target_lease) {
+                Err(refusal) => refusal,
+                Ok(_) => panic!("an unrelated heap cannot join original flight custody"),
+            };
+            assert!(matches!(
+                error,
+                ProcessHeapOwnerTransferFailure::PublicationChanged
+            ));
+            drop(sibling);
+            receipt
+                .undo_install(heap, &target_lease)
+                .unwrap_or_else(|_| panic!("refused target preflight returns original custody"))
+        })
+        .join()
+        .unwrap();
+        let (mut heap, receipt) = transfer
+            .install(&source_lease)
+            .unwrap_or_else(|_| panic!("original heap returns to its source seat"));
+        heap.with_term_scope(|scope| receipt.validate(&scope, &source_lease).unwrap());
+        assert!(
+            original.same_publication(&heap.region_set.root_scan_identity(&source_lease).unwrap())
+        );
+        drop(receipt);
+    }
+
+    #[test]
     fn original_heap_transfer_retains_refusals_and_joins_only_same_publication() {
         let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
         let (owner, lease) = runtime.claim_term_domain_owner().unwrap();
@@ -9628,6 +9668,54 @@ impl ProcessHeapOwnerTransfer {
 }
 
 impl ProcessHeapOwnerInstallReceipt {
+    /// Return an unpublished installation to its original admitted flight.
+    ///
+    /// Target holder preflight may refuse after the heap installs. Before any
+    /// execution or collection, the unchanged receipt rejoins that exact heap
+    /// without rescanning an interpreter that is still inert transfer custody.
+    /// The source retains its complete inventory and rollback seat separately.
+    ///
+    /// # Errors
+    /// Refusal preserves both original heap and unique installation receipt.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves exact rollback custody"
+    )]
+    pub fn undo_install(
+        self,
+        heap: ProcessHeap,
+        lease: &SchedulerTermLease,
+    ) -> Result<
+        ProcessHeapOwnerTransfer,
+        (
+            ProcessHeapOwnerTransferFailure<core::convert::Infallible>,
+            ProcessHeap,
+            Self,
+        ),
+    > {
+        let identity = match heap.region_set.root_scan_identity(lease) {
+            Ok(identity) => identity,
+            Err(error) => {
+                return Err((
+                    ProcessHeapOwnerTransferFailure::TermDomain(error),
+                    heap,
+                    self,
+                ));
+            }
+        };
+        if !self.identity.same_publication(&identity) {
+            return Err((
+                ProcessHeapOwnerTransferFailure::PublicationChanged,
+                heap,
+                self,
+            ));
+        }
+        Ok(ProcessHeapOwnerTransfer {
+            heap,
+            identity: self.identity,
+        })
+    }
+
     /// Requalify this original-heap join against the actual installed scope.
     ///
     /// The upper installer validates every retained holder before consuming
