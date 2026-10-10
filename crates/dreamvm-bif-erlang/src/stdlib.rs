@@ -4437,8 +4437,11 @@ impl YieldingBifContinuation for SelectedFunInfoEnvironmentContinuation {
 // erlang:++/2 and erlang:--/2 (list concat / subtract)
 // ---------------------------------------------------------------------------
 
-/// Selected `erlang:'++'/2` entry. The continuation owns its source roots and
-/// copies only bounded chunks into the destination process heap.
+/// Selected `erlang:'++'/2` entry. Empty-left append returns the original
+/// right argument. A proper left spine of at most 31 cells with a nil right
+/// argument returns the original left argument; other appends use a
+/// continuation that owns its source roots and copies bounded chunks into the
+/// destination process heap.
 
 #[dreamvm_bif_macro::bif(
     module = "erlang",
@@ -4448,9 +4451,43 @@ impl YieldingBifContinuation for SelectedFunInfoEnvironmentContinuation {
     charge_owner = "continuation"
 )]
 pub fn bif_append_op_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // OTP returns the exact RHS without inspecting it when the LHS is nil.
+    // This also preserves the historical `[] ++ NonList` behavior.
+    if matches!(args.with_term_ref(0, |left| left.is_nil()), Ok(true)) {
+        return match call.return_argument(args, 1) {
+            Ok(outcome) => outcome,
+            Err(rejection) => {
+                let exception = crate::arith::selected_install_exception(rejection);
+                call.raise(exception)
+                    .expect("a rejected append return leaves the exception terminal available")
+            }
+        };
+    }
+
+    // Nil-RHS append only needs to validate the left spine before returning
+    // its original root. Keep this synchronous probe below one 32-cell
+    // reduction, and leave longer, improper, cyclic, or refused walks to the
+    // existing continuation with its original roots and debit.
+    let right_is_nil = matches!(args.with_term_ref(1, |right| right.is_nil()), Ok(true));
+    if right_is_nil
+        && matches!(
+            args.with_term_ref(0, |left| left.visit_list(31, |_| true)),
+            Ok(Ok(TermRefListVisit::Proper { .. }))
+        )
+    {
+        return match call.return_argument(args, 0) {
+            Ok(outcome) => outcome,
+            Err(rejection) => {
+                let exception = crate::arith::selected_install_exception(rejection);
+                call.raise(exception)
+                    .expect("a rejected append return leaves the exception terminal available")
+            }
+        };
+    }
+
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(AppendSeed))
 }
 

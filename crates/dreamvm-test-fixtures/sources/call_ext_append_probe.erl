@@ -5,7 +5,7 @@
 %% The result pins a proper append, the empty-left identity, an improper-right
 %% result, and the exact BIF frame for an improper left operand.
 -module(call_ext_append_probe).
--export([run/0, append/2]).
+-export([run/0, run_identity_cases/0, append/2, append_tail/2]).
 
 run() ->
     {
@@ -15,9 +15,33 @@ run() ->
         append_error([1 | tail], [2])
     }.
 
+%% Keep a separate result focused on nil-RHS validation and the append
+%% reduction boundary. The final size-only case crosses the existing bounded
+%% append slice and exercises its continuation path without printing a large
+%% result term.
+run_identity_cases() ->
+    {
+        append([], not_a_list),
+        length(append_tail(sequence(31), [])),
+        length(append(sequence(32), [])),
+        length(append(sequence(8193), [])),
+        append_error([1 | tail], [])
+    }.
+
 append(Left, Right) ->
     Appended = Left ++ Right,
     identity(Appended).
+
+append_tail(Left, Right) ->
+    Left ++ Right.
+
+sequence(N) ->
+    sequence(N, []).
+
+sequence(0, Acc) ->
+    Acc;
+sequence(N, Acc) ->
+    sequence(N - 1, [N | Acc]).
 
 identity(Value) ->
     Value.

@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-10T20:08:13Z"
-git_commit       = "5c00ae339fe8c3cb60792f9cfa35eea5239adf0f"
+generated_at     = "2026-10-10T23:46:52Z"
+git_commit       = "f25dc5974dfeb45e0c03f0f569cfd781b3895f6e"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -39,7 +39,7 @@ bs_test_tail2_fixture = "8a69891fbd16d351685607d37dd1318900d63826bc0dee19f3b6bad
 bs_u64_fastpath = "8fe0d2c2e151a9736a2b4d4a94b5a46d704351bd80a42865486b490131179060"
 c12_sup_gen_server_driver = "1a06f4d7029268717df80c3e52be1bc76191dcfe349d307aaaa57286553cedc8"
 cacerts_vm_isolation_probe = "7e697e588c2cc86df3f2511847ed1cc7b68a0fe718c234cdb8e717170d954c01"
-call_ext_append_probe = "fa102d839c3c99fa5ae6753a39e5a24abcfabc25332635fd185e540015f0e255"
+call_ext_append_probe = "6fcd7a1d033e519a9e87e7e5f88b1e528a0013eb14f96c751123ba70c7174df5"
 callext_bif_loop = "9ea501ffd0f0ef98d4c1332f25fcdceae3388322e8c4469c72a7dca76d7dd715"
 cfg_reload_cb = "1e702703f12277c61cedeba9cb760878b11cfb05ebece32c8065206afe97df6a"
 cfg_reload_cb_v2 = "6e1c5a1ad44c7daefcee1e0413e52d3ac6a2c70ccb00ae615791a49ec517e11a"
