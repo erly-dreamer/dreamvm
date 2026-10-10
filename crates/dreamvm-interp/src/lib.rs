@@ -31419,8 +31419,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
         let cost = P::CostModel::cost(instruction);
-        let mut pins = Vec::new();
-        let mut roles = [None; 2];
         let fitting = owner.activated_module().belongs_to_vm(identity_domain)
             && !request.operands.iter().any(|operand| {
                 matches!(
@@ -31428,79 +31426,80 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ResidentPutListOperand::Literal(ModuleValue::Image(_))
                 )
             });
-        for (ordinal, operand) in request.operands.iter().enumerate().filter(|_| fitting) {
-            match operand {
-                ResidentPutListOperand::Register(register) => {
-                    let word = self.resident_process_word(*register)?;
-                    pins.try_reserve(1)
-                        .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                    let pin = heap
-                        .with_term_ref(word, |value| value.pin())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    roles[ordinal] = Some(pins.len());
-                    pins.push(pin);
-                }
-                ResidentPutListOperand::Literal(_) => {}
-            }
-        }
         if fitting {
-            // Match canonical register-source validation, destination admission,
-            // then literal preparation. Inputs precede aliased destination writes.
-            let destination = self
-                .reserve_operand_destination(request.destination)
-                .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
-            let owner = self
-                .dispatch_module
-                .as_ref()
-                .expect("validated original module");
-            let plan = PreparedTermBuildPlan::build(pins.len(), |builder, roots| {
-                let mut value = |ordinal: usize| -> Result<_, RegionSetTermBuildRejection> {
-                    Ok(match &request.operands[ordinal] {
-                        ResidentPutListOperand::Register(_) => builder.existing(
-                            roots
-                                .get(roles[ordinal].expect("registered role"))
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                        )?,
-                        ResidentPutListOperand::Literal(ModuleValue::Small(value)) => {
-                            builder.small(*value)?
+            let mut destination = None;
+            let built = heap
+                .try_rooted_cons_build(lease, |loan| -> Result<_, InterpError> {
+                    let mut words = [loan.nil(); 2];
+                    for (ordinal, operand) in request.operands.iter().enumerate() {
+                        if let ResidentPutListOperand::Register(register) = operand {
+                            let word = self.resident_process_word(*register)?;
+                            words[ordinal] = loan
+                                .qualify_register(word)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         }
-                        ResidentPutListOperand::Literal(ModuleValue::Atom(index)) => builder.atom(
-                            owner
+                    }
+                    destination = Some(
+                        self.reserve_operand_destination(request.destination)
+                            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
+                    );
+                    let owner = self
+                        .dispatch_module
+                        .as_ref()
+                        .expect("validated original module");
+                    // Prepare all scalar literals before destination admission and
+                    // atom resolution, matching the original portable plan order.
+                    for (ordinal, operand) in request.operands.iter().enumerate() {
+                        if let ResidentPutListOperand::Literal(value) = operand {
+                            words[ordinal] = match value {
+                                ModuleValue::Small(value) => loan
+                                    .small(*value)
+                                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                                ModuleValue::Nil => loan.nil(),
+                                ModuleValue::Atom(index) => {
+                                    owner
+                                        .activated_module()
+                                        .atom(*index)
+                                        .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                                    loan.nil()
+                                }
+                                ModuleValue::Image(_) => {
+                                    return Err(ResidentStatelessBifFailure::TerminalInstall.into());
+                                }
+                            };
+                        }
+                    }
+                    loan.validate_publication()
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    for (ordinal, operand) in request.operands.iter().enumerate() {
+                        if let ResidentPutListOperand::Literal(ModuleValue::Atom(index)) = operand {
+                            let atom = owner
                                 .activated_module()
                                 .atom(*index)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                                .atom()
-                                .clone(),
-                        )?,
-                        ResidentPutListOperand::Literal(ModuleValue::Nil) => builder.nil()?,
-                        ResidentPutListOperand::Literal(ModuleValue::Image(_)) => {
-                            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                                .expect("literal atom was validated before destination admission");
+                            let atom = resolve_atom
+                                .resolve(atom.atom().clone())
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            words[ordinal] = loan
+                                .atom(&atom)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
                         }
-                    })
-                };
-                let head = value(0)?;
-                let tail = value(1)?;
-                let value = builder.cons(head, tail)?;
-                builder.select_result(value)
-            })
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-            match heap
-                .try_bounded_cons_build(lease, plan, pins, |atom| resolve_atom.resolve(atom))
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-            {
-                dreamvm_gc::ProcessRegionConsBuildAttempt::Appended(built) => {
-                    built.publish_into(self.prepared_operand_destination_slot(destination));
-                    self.next_resident_stateless_bif_generation = request
-                        .generation
-                        .get()
-                        .checked_add(1)
-                        .and_then(core::num::NonZeroU64::new);
-                    self.fcalls = self.fcalls.saturating_sub(cost as i32);
-                    self.ip += 1;
-                    return Ok(None);
-                }
-                dreamvm_gc::ProcessRegionConsBuildAttempt::NeedsGrowth(pending) => drop(pending),
+                    }
+                    Ok(words)
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+            if let Some(built) = built {
+                built.publish_into(self.prepared_operand_destination_slot(
+                    destination.expect("prepared cons destination"),
+                ));
+                self.next_resident_stateless_bif_generation = request
+                    .generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.fcalls = self.fcalls.saturating_sub(cost as i32);
+                self.ip += 1;
+                return Ok(None);
             }
         }
         // The failed fitting attempt publishes nothing. Canonical admission

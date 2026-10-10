@@ -1219,3 +1219,10 @@ algorithm for ordinary and fused tails; source loans end before original
 descriptor handoff and commit. Misses return owned preparation and local roots,
 while moving installation requalifies them normally. Domain admission, writable
 checks, sealed shapes, capacity, fault checks and accounting remain unchanged.
+
+Ordinary single-cons construction qualifies original register words and scalar
+literals under one lexical source loan, then uses the existing canonical
+two-word append writer. Exact publication, root loci and vacant starts still
+qualify before publication. The fitting path allocates no semantic plan, pin
+cohort or pair vector. Capacity misses publish nothing and retain the ordinary
+complete-root construction route.

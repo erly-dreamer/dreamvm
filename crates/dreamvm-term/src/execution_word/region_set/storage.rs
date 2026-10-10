@@ -2503,6 +2503,66 @@ pub struct PreparedResidentBinaryMatchSource {
     bit_end: u64,
 }
 
+/// Root qualification and scalar preparation inside one original cons loan.
+/// No source projection, movement or root publication is available here.
+#[doc(hidden)]
+pub struct RegionSetConsBuildLoan<'owner> {
+    owner: &'owner RegionSetOwner,
+    lease: &'owner SchedulerTermLease,
+    source: Option<LiveB5Source<'owner>>,
+}
+
+impl RegionSetConsBuildLoan<'_> {
+    /// Qualify one original register before destination or literal preparation.
+    /// # Errors
+    /// Rejects nonvalues, malformed words and foreign or stale owner coordinates.
+    pub fn qualify_register(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<ExecutionWord, RegionSetTermRefRejection> {
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        if self.source.is_none()
+            && matches!(
+                decoded,
+                DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
+            )
+        {
+            self.source = Some(
+                LiveB5Source::open_region_set_detach(self.owner)
+                    .map_err(map_root_storage_rejection)
+                    .map_err(RegionSetTermRefRejection::Root)?,
+            );
+        }
+        self.owner
+            .validate_decoded_owner_term_in_source(decoded, self.source.as_ref())?;
+        Ok(word)
+    }
+    /// Encode a canonical small integer.
+    /// # Errors
+    /// Rejects values outside the canonical small range.
+    pub fn small(&self, value: i64) -> Result<ExecutionWord, ExecutionWordError> {
+        self.owner.small_word(value)
+    }
+    /// Encode an atom resolved by the original destination authority.
+    /// # Errors
+    /// Rejects an index outside the canonical atom payload.
+    pub fn atom(&self, atom: &AtomIndex) -> Result<ExecutionWord, ExecutionWordError> {
+        self.owner.atom_word(atom)
+    }
+    /// Return canonical nil.
+    pub fn nil(&self) -> ExecutionWord {
+        self.owner.nil_word()
+    }
+    /// Validate the original publication before resolving literal atoms.
+    /// # Errors
+    /// Rejects an expired domain or incompatible scheduler lease.
+    pub fn validate_publication(&self) -> Result<(), TermDomainClockRejection> {
+        self.owner.validate_term_publication(self.lease)
+    }
+}
+
 /// Borrowed root validation for one unchanged resident owner.
 ///
 /// Compound roots share one lazily reconstructed direct layout. Each word
@@ -28669,6 +28729,67 @@ impl RegionSetOwner {
                 })
             }
         }
+    }
+
+    /// Append one original cons under a nonmoving lexical source loan.
+    ///
+    /// # Errors
+    /// Rejects malformed register sources, callback refusal, stale publication,
+    /// or invalid final roots before any write. A capacity miss changes nothing.
+    ///
+    /// # Panics
+    /// Panics if the exclusively borrowed owner changes after its complete
+    /// nonmoving append extent was qualified.
+    #[doc(hidden)]
+    pub fn try_rooted_cons_build<E>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        base: RegionSetFragmentInstallVHeapBase,
+        prepare: impl FnOnce(&mut RegionSetConsBuildLoan<'_>) -> Result<[ExecutionWord; 2], E>,
+    ) -> Result<Result<Option<RegionSetTermBuildCommit>, E>, RegionSetTermBuildRejection> {
+        let words = {
+            let mut loan = RegionSetConsBuildLoan {
+                owner: self,
+                lease,
+                source: None,
+            };
+            let words = match prepare(&mut loan) {
+                Ok(words) => words,
+                Err(error) => return Ok(Err(error)),
+            };
+            let identity = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetTermBuildRejection::TermDomain)?;
+            let mut admission = RegionSetRootAdmissionView {
+                owner: self,
+                source: loan.source,
+            };
+            for (index, word) in words.iter().copied().enumerate() {
+                if word == ExecutionWord::non_value() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                admission
+                    .admit(&identity, word)
+                    .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+            }
+            if admission.source.is_none() {
+                admission.source = Some(
+                    LiveB5Source::open_region_set_detach(self)
+                        .map_err(map_term_build_relocation_rejection)?,
+                );
+            }
+            if !Self::has_cons_build_capacity(
+                admission.source.as_ref().expect("capacity source is open"),
+                2,
+            )? {
+                return Ok(Ok(None));
+            }
+            words
+        };
+        Ok(Ok(Some(
+            self.try_append_rooted_snapshot_cons(&[words[1]], 0, words[0], base)
+                .expect("the original cons extent was qualified before publication"),
+        )))
     }
 
     fn try_append_rooted_snapshot_cons(
@@ -87222,6 +87343,68 @@ mod tests {
         assert_eq!(owner_projection_state(&owner), before);
         owner.close();
     }
+    #[test]
+    fn single_cons_loan_preserves_aliases_callback_refusal_and_capacity_miss() {
+        let domain = Domain::new();
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 4;
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 0,
+            old_binary_words: 0,
+        };
+        let first = owner
+            .try_rooted_cons_build(&domain.lease, base, |loan| {
+                loan.validate_publication().unwrap();
+                Ok::<_, ()>([loan.small(7).unwrap(), loan.nil()])
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let alias = first.exported_root;
+        let before = owner_projection_state(&owner);
+        let refusal = owner.try_rooted_cons_build(&domain.lease, base, |loan| {
+            loan.qualify_register(alias).unwrap();
+            Err::<[ExecutionWord; 2], _>(())
+        });
+        assert!(matches!(refusal, Ok(Err(()))));
+        assert_eq!(owner_projection_state(&owner), before);
+        let second = owner
+            .try_rooted_cons_build(&domain.lease, base, |loan| {
+                let tail = loan.qualify_register(alias).unwrap();
+                loan.validate_publication().unwrap();
+                Ok::<_, ()>([loan.small(8).unwrap(), tail])
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(second.rewritten_existing_roots.is_none());
+        assert_eq!(
+            owner_projection_state(&owner).base_address,
+            before.base_address
+        );
+        assert!(owner.with_owner_term_ref(alias, |_| ()).is_ok());
+        let full = owner_projection_state(&owner);
+        let miss = owner.try_rooted_cons_build(&domain.lease, base, |loan| {
+            let tail = loan.qualify_register(second.exported_root).unwrap();
+            loan.validate_publication().unwrap();
+            Ok::<_, ()>([loan.small(9).unwrap(), tail])
+        });
+        assert!(matches!(miss, Ok(Ok(None))));
+        assert_eq!(owner_projection_state(&owner), full);
+        owner.close();
+    }
+
     #[test]
     fn bounded_cons_builder_grows_once_then_preserves_unselected_root_coordinates() {
         let scalar = PreparedTermBuildPlan::build(0, |builder, _| {

@@ -2965,3 +2965,10 @@ produce the same sealed cohort. Source refusal, mismatch and successful
 publication retain their original error/debit and destination ordering. A
 capacity miss enters the existing stateless moving path, which requalifies the
 original request instead of retaining a source loan across collection or yield.
+
+Fitting PutList construction retains the original opcode owner and source
+registers through one lexical heap loan. Register validation precedes
+destination reservation and literal preparation; destination domain admission
+precedes atom resolution. Successful publication alone advances the nonce, IP
+and reduction debit. A capacity miss promotes the unchanged original request
+into existing complete-root construction. PutTuple retains its current route.

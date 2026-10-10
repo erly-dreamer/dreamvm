@@ -5007,6 +5007,39 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Append one ordinary cons without a portable plan or transient pins.
+    /// # Errors
+    /// Source, preparation and publication failures precede mutation.
+    #[doc(hidden)]
+    pub fn try_rooted_cons_build<E>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepare: impl FnOnce(
+            &mut dreamvm_term::RegionSetConsBuildLoan<'_>,
+        ) -> Result<[ExecutionWord; 2], E>,
+    ) -> Result<Result<Option<ProcessBuiltTerm>, E>, RegionSetTermBuildRejection> {
+        let base = self.heap.region_set_binary_vheap_base();
+        let commit = match self
+            .heap
+            .region_set
+            .try_rooted_cons_build(lease, base, prepare)?
+        {
+            Ok(Some(commit)) => commit,
+            Ok(None) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
+        };
+        self.heap.account_constructed_words(commit.allocation_words);
+        self.heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok(Ok(Some(ProcessBuiltTerm {
+            cohort_outputs: None,
+            word: commit.exported_root,
+            _thread_bound: core::marker::PhantomData,
+        })))
+    }
+
     /// Try a bounded rooted-cons plan before enumerating complete roots.
     ///
     /// Sources stay in the caller's selected slab. Transient pins validate the

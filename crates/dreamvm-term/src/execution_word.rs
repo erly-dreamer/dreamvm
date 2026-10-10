@@ -192,7 +192,7 @@ pub use region_set::{
     RegionRootValidationRejection, RegionSetBinarySizeInteger, RegionSetBoundedMapProjection,
     RegionSetCollectionCommit, RegionSetCollectionExcludedReachability, RegionSetCollectionKind,
     RegionSetCollectionRejection, RegionSetCollectionReport, RegionSetCollectionRootRange,
-    RegionSetDetachedMailboxCohort, RegionSetDetachedMailboxInstallCommit,
+    RegionSetConsBuildLoan, RegionSetDetachedMailboxCohort, RegionSetDetachedMailboxInstallCommit,
     RegionSetDetachedMessageCommit, RegionSetDetachedTermDetachRejection,
     RegionSetDetachedTermInstallCommit, RegionSetFragmentDetachCancellation,
     RegionSetFragmentDetachCapacityNeed, RegionSetFragmentDetachCommit,

@@ -824,3 +824,8 @@ The BsMatch fitting join forwards one exact source loan to the canonical term
 owner. It charges the original tail commit and retains the original prepared
 plan, local roots and publication identity on a capacity miss. Neither the
 preparation closure nor the returned miss supplies moving-root authority.
+
+The ordinary single-cons loan forwards original register qualification and
+scalar preparation into the canonical nonmoving writer. Committed word and
+binary accounting remain the heap owner's responsibility. A capacity miss has
+no heap effect and returns to the interpreter's original admission path.
