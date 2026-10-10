@@ -95648,3 +95648,106 @@ impl<P: SchedulingPolicy> ProcessImplOwnerTransfer<P> {
         Ok(state)
     }
 }
+
+/// Inert custody of one original rootless writable request.
+///
+/// This preserves its scalar operation identity and register extents. It grants
+/// no heap projection or writable authority; the original resident holder
+/// validates the restored request before executing its existing terminal.
+#[doc(hidden)]
+#[must_use = "original request custody must restore or retire"]
+pub struct WritableConstructionSettlementRequestTransfer {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    live: usize,
+}
+
+impl WritableConstructionSettlementRequest {
+    /// Move the original scalar request into inert owner-transfer custody.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(self) -> WritableConstructionSettlementRequestTransfer {
+        let Self {
+            generation,
+            resume_ip,
+            live,
+            _thread_bound: _,
+        } = self;
+        WritableConstructionSettlementRequestTransfer {
+            generation,
+            resume_ip,
+            live,
+        }
+    }
+}
+
+impl WritableConstructionSettlementRequestTransfer {
+    /// Restore the same original request for canonical resident validation.
+    #[doc(hidden)]
+    pub fn restore(self) -> WritableConstructionSettlementRequest {
+        let Self {
+            generation,
+            resume_ip,
+            live,
+        } = self;
+        WritableConstructionSettlementRequest {
+            generation,
+            resume_ip,
+            live,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
+/// Inert custody of one original rootless writable request.
+///
+/// This preserves its scalar operation identity and register extents. It grants
+/// no heap projection or writable authority; the original resident holder
+/// validates the restored request before executing its existing terminal.
+#[doc(hidden)]
+#[must_use = "original request custody must restore or retire"]
+pub struct WritableInitializationRequestTransfer {
+    resume_ip: usize,
+    capacity: usize,
+    x_extent: usize,
+    y_extent: usize,
+}
+
+impl WritableInitializationRequest {
+    /// Move the original scalar request into inert owner-transfer custody.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(self) -> WritableInitializationRequestTransfer {
+        let Self {
+            resume_ip,
+            capacity,
+            x_extent,
+            y_extent,
+            _thread_bound: _,
+        } = self;
+        WritableInitializationRequestTransfer {
+            resume_ip,
+            capacity,
+            x_extent,
+            y_extent,
+        }
+    }
+}
+
+impl WritableInitializationRequestTransfer {
+    /// Restore the same original request for canonical resident validation.
+    #[doc(hidden)]
+    pub fn restore(self) -> WritableInitializationRequest {
+        let Self {
+            resume_ip,
+            capacity,
+            x_extent,
+            y_extent,
+        } = self;
+        WritableInitializationRequest {
+            resume_ip,
+            capacity,
+            x_extent,
+            y_extent,
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}

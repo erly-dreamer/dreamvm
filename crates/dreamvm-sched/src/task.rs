@@ -4195,7 +4195,7 @@ pub struct Task<P: SchedulingPolicy> {
 
     /// Empty unique terminal cleanup admitted before instruction execution.
     /// Sources enter only when this owner transfers to the selected terminal.
-    terminal_cleanup: Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner>,
+    terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
 
     /// One original slot outcome waiting only for its GC trace publication.
     /// All escaping values are already canonical owned sources, not heap words.
@@ -4336,7 +4336,7 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &bool = profile_runnable;
         let _: &Option<dreamvm_process::DirectoryGeneration> = pending_schedule_in;
         // The spare cohort is empty, so it owns neither words nor detached sources.
-        let _: &Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner> =
+        let _: &Option<crate::process_kernel::TaskTerminalCleanupSpare> =
             terminal_cleanup;
         // The GC continuation retains only owned values and scalar phase metadata.
         let _: &Option<crate::run_loop::GcRetrySeat> = pending_post_dispatch_gc;
@@ -4365,7 +4365,7 @@ impl<P: SchedulingPolicy> Task<P> {
     ) -> Result<(), crate::process_kernel::ResidentTerminalPrepareError> {
         if self.terminal_cleanup.is_none() {
             self.terminal_cleanup =
-                Some(crate::process_kernel::PreparedResidentTerminalCleanupOwner::try_new()?);
+                Some(crate::process_kernel::TaskTerminalCleanupSpare::try_new()?);
         }
         Ok(())
     }
@@ -4376,6 +4376,7 @@ impl<P: SchedulingPolicy> Task<P> {
         self.terminal_cleanup
             .take()
             .expect("instruction entry preadmits terminal cleanup")
+            .into_owner()
     }
 
     /// Fallibly materialize and preflight the cold root-task slot.
@@ -5018,6 +5019,253 @@ mod tests {
     }
 }
 
+
+// Materialization flight preserves every original purpose and its admitted seat.
+pub(crate) enum PendingResidentMaterializationFlight {
+    Operand(OperandMaterializationRequest),
+    ListDeconstruction(ListDeconstructionRequest),
+    TupleElement(TupleElementProjectionRequest),
+    UpdateRecord(UpdateRecordMaterializationRequest),
+    PersistentTerm(ResidentPersistentTermRequest),
+    NifInit(ResidentNifInitRequest),
+    Ets(dreamvm_interp::ResidentEtsRequest),
+    SelectVal(SelectValMaterializationRequest),
+    PutRecord(PutRecordMaterializationRequest),
+    ModuleInfo(ModuleInfoMaterializationRequest),
+    StatelessBif(ResidentStatelessBifRequest),
+    WritableConstruction(dreamvm_interp::WritableConstructionSettlementRequestTransfer),
+    WritableConstructionException(dreamvm_interp::WritableConstructionSettlementRequestTransfer),
+    WritableInitialization(dreamvm_interp::WritableInitializationRequestTransfer),
+    DistSpawn(PendingResidentDistSpawn),
+    LocalSpawn(PendingResidentLocalSpawn),
+    NativeSpawn(crate::selected_native_spawn::PendingResidentNativeSpawn),
+    ClassicBirth(PendingResidentClassicBirth),
+    PrimitivePortConnect(crate::primitive_port_connect::PendingResidentPrimitivePortConnect),
+    ClassicDatagram(crate::classic_datagram::PendingResidentClassicDatagram),
+    PortHome(crate::port_home_operation::PendingResidentPortHome),
+    TracePatternSource(SelectedTracePatternSourceRequest),
+    CallTrace(PendingResidentCallTrace),
+    NameRegistry(PendingResidentNameRegistry),
+    RootlessTrace(crate::process_kernel::PendingSelectedRootlessTrace),
+    FailedNativeBuild(PendingNativeBuildRetirement),
+    FiberEval(PendingResidentFiberEval),
+    FiberResolver(PendingResidentFiberResolver),
+    FiberExit(PendingResidentFiberExit),
+    FiberTimerArm(PendingResidentFiberTimerArm),
+    FiberGenCall(PendingResidentFiberGenCall),
+    FiberMultiCall(PendingResidentFiberMultiCall),
+    MailboxAwaitStart(PendingResidentMailboxAwaitSeed),
+    Send(PendingResidentSend),
+    InetControl(PendingResidentInetControl),
+    ReceiveRemoval(PendingResidentReceiveRemoval),
+    ExceptionFrom(PendingResidentExceptionFromSequence),
+}
+
+impl PendingResidentMaterialization {
+    fn into_owner_transfer(self) -> PendingResidentMaterializationFlight {
+        match self {
+            Self::Operand(value) => PendingResidentMaterializationFlight::Operand(value),
+            Self::ListDeconstruction(value) => {
+                PendingResidentMaterializationFlight::ListDeconstruction(value)
+            }
+            Self::TupleElement(value) => PendingResidentMaterializationFlight::TupleElement(value),
+            Self::UpdateRecord(value) => PendingResidentMaterializationFlight::UpdateRecord(value),
+            Self::PersistentTerm(value) => {
+                PendingResidentMaterializationFlight::PersistentTerm(value)
+            }
+            Self::NifInit(value) => PendingResidentMaterializationFlight::NifInit(value),
+            Self::Ets(value) => PendingResidentMaterializationFlight::Ets(value),
+            Self::SelectVal(value) => PendingResidentMaterializationFlight::SelectVal(value),
+            Self::PutRecord(value) => PendingResidentMaterializationFlight::PutRecord(value),
+            Self::ModuleInfo(value) => PendingResidentMaterializationFlight::ModuleInfo(value),
+            Self::StatelessBif(value) => PendingResidentMaterializationFlight::StatelessBif(value),
+            Self::WritableConstruction(value) => {
+                PendingResidentMaterializationFlight::WritableConstruction(
+                    value.into_owner_transfer(),
+                )
+            }
+            Self::WritableConstructionException(value) => {
+                PendingResidentMaterializationFlight::WritableConstructionException(
+                    value.into_owner_transfer(),
+                )
+            }
+            Self::WritableInitialization(value) => {
+                PendingResidentMaterializationFlight::WritableInitialization(
+                    value.into_owner_transfer(),
+                )
+            }
+            Self::DistSpawn(value) => PendingResidentMaterializationFlight::DistSpawn(value),
+            Self::LocalSpawn(value) => PendingResidentMaterializationFlight::LocalSpawn(value),
+            Self::NativeSpawn(value) => PendingResidentMaterializationFlight::NativeSpawn(value),
+            Self::ClassicBirth(value) => PendingResidentMaterializationFlight::ClassicBirth(value),
+            Self::PrimitivePortConnect(value) => {
+                PendingResidentMaterializationFlight::PrimitivePortConnect(value)
+            }
+            Self::ClassicDatagram(value) => {
+                PendingResidentMaterializationFlight::ClassicDatagram(value)
+            }
+            Self::PortHome(value) => PendingResidentMaterializationFlight::PortHome(value),
+            Self::TracePatternSource(value) => {
+                PendingResidentMaterializationFlight::TracePatternSource(value)
+            }
+            Self::CallTrace(value) => PendingResidentMaterializationFlight::CallTrace(value),
+            Self::NameRegistry(value) => PendingResidentMaterializationFlight::NameRegistry(value),
+            Self::RootlessTrace(value) => {
+                PendingResidentMaterializationFlight::RootlessTrace(value)
+            }
+            Self::FailedNativeBuild(value) => {
+                PendingResidentMaterializationFlight::FailedNativeBuild(value)
+            }
+            Self::FiberEval(value) => PendingResidentMaterializationFlight::FiberEval(value),
+            Self::FiberResolver(value) => {
+                PendingResidentMaterializationFlight::FiberResolver(value)
+            }
+            Self::FiberExit(value) => PendingResidentMaterializationFlight::FiberExit(value),
+            Self::FiberTimerArm(value) => {
+                PendingResidentMaterializationFlight::FiberTimerArm(value)
+            }
+            Self::FiberGenCall(value) => PendingResidentMaterializationFlight::FiberGenCall(value),
+            Self::FiberMultiCall(value) => {
+                PendingResidentMaterializationFlight::FiberMultiCall(value)
+            }
+            Self::MailboxAwaitStart(value) => {
+                PendingResidentMaterializationFlight::MailboxAwaitStart(value)
+            }
+            Self::Send(value) => PendingResidentMaterializationFlight::Send(value),
+            Self::InetControl(value) => PendingResidentMaterializationFlight::InetControl(value),
+            Self::ReceiveRemoval(value) => {
+                PendingResidentMaterializationFlight::ReceiveRemoval(value)
+            }
+            Self::ExceptionFrom(value) => {
+                PendingResidentMaterializationFlight::ExceptionFrom(value)
+            }
+        }
+    }
+}
+
+impl PendingResidentMaterializationFlight {
+    fn restore(self) -> PendingResidentMaterialization {
+        match self {
+            Self::Operand(value) => PendingResidentMaterialization::Operand(value),
+            Self::ListDeconstruction(value) => {
+                PendingResidentMaterialization::ListDeconstruction(value)
+            }
+            Self::TupleElement(value) => PendingResidentMaterialization::TupleElement(value),
+            Self::UpdateRecord(value) => PendingResidentMaterialization::UpdateRecord(value),
+            Self::PersistentTerm(value) => PendingResidentMaterialization::PersistentTerm(value),
+            Self::NifInit(value) => PendingResidentMaterialization::NifInit(value),
+            Self::Ets(value) => PendingResidentMaterialization::Ets(value),
+            Self::SelectVal(value) => PendingResidentMaterialization::SelectVal(value),
+            Self::PutRecord(value) => PendingResidentMaterialization::PutRecord(value),
+            Self::ModuleInfo(value) => PendingResidentMaterialization::ModuleInfo(value),
+            Self::StatelessBif(value) => PendingResidentMaterialization::StatelessBif(value),
+            Self::WritableConstruction(value) => {
+                PendingResidentMaterialization::WritableConstruction(value.restore())
+            }
+            Self::WritableConstructionException(value) => {
+                PendingResidentMaterialization::WritableConstructionException(value.restore())
+            }
+            Self::WritableInitialization(value) => {
+                PendingResidentMaterialization::WritableInitialization(value.restore())
+            }
+            Self::DistSpawn(value) => PendingResidentMaterialization::DistSpawn(value),
+            Self::LocalSpawn(value) => PendingResidentMaterialization::LocalSpawn(value),
+            Self::NativeSpawn(value) => PendingResidentMaterialization::NativeSpawn(value),
+            Self::ClassicBirth(value) => PendingResidentMaterialization::ClassicBirth(value),
+            Self::PrimitivePortConnect(value) => {
+                PendingResidentMaterialization::PrimitivePortConnect(value)
+            }
+            Self::ClassicDatagram(value) => PendingResidentMaterialization::ClassicDatagram(value),
+            Self::PortHome(value) => PendingResidentMaterialization::PortHome(value),
+            Self::TracePatternSource(value) => {
+                PendingResidentMaterialization::TracePatternSource(value)
+            }
+            Self::CallTrace(value) => PendingResidentMaterialization::CallTrace(value),
+            Self::NameRegistry(value) => PendingResidentMaterialization::NameRegistry(value),
+            Self::RootlessTrace(value) => PendingResidentMaterialization::RootlessTrace(value),
+            Self::FailedNativeBuild(value) => {
+                PendingResidentMaterialization::FailedNativeBuild(value)
+            }
+            Self::FiberEval(value) => PendingResidentMaterialization::FiberEval(value),
+            Self::FiberResolver(value) => PendingResidentMaterialization::FiberResolver(value),
+            Self::FiberExit(value) => PendingResidentMaterialization::FiberExit(value),
+            Self::FiberTimerArm(value) => PendingResidentMaterialization::FiberTimerArm(value),
+            Self::FiberGenCall(value) => PendingResidentMaterialization::FiberGenCall(value),
+            Self::FiberMultiCall(value) => PendingResidentMaterialization::FiberMultiCall(value),
+            Self::MailboxAwaitStart(value) => {
+                PendingResidentMaterialization::MailboxAwaitStart(value)
+            }
+            Self::Send(value) => PendingResidentMaterialization::Send(value),
+            Self::InetControl(value) => PendingResidentMaterialization::InetControl(value),
+            Self::ReceiveRemoval(value) => PendingResidentMaterialization::ReceiveRemoval(value),
+            Self::ExceptionFrom(value) => PendingResidentMaterialization::ExceptionFrom(value),
+        }
+    }
+}
+
+pub(crate) struct ResidentMaterializationSeatFlight(
+    Vec<Option<PendingResidentMaterializationFlight>>,
+);
+pub(crate) struct ResidentMaterializationSeatForward(
+    Vec<Option<PendingResidentMaterializationFlight>>,
+);
+pub(crate) struct ResidentMaterializationSeatInverse(Vec<Option<PendingResidentMaterialization>>);
+
+impl ResidentMaterializationSeat {
+    pub(crate) fn prepare_owner_transfer_storage(
+        &self,
+    ) -> Result<ResidentMaterializationSeatForward, TaskHolderRefusal> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.0.capacity())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        Ok(ResidentMaterializationSeatForward(values))
+    }
+    pub(crate) fn into_prepared_owner_transfer(
+        self,
+        storage: ResidentMaterializationSeatForward,
+    ) -> (
+        ResidentMaterializationSeatFlight,
+        ResidentMaterializationSeatInverse,
+    ) {
+        let Self(mut original) = self;
+        let ResidentMaterializationSeatForward(mut values) = storage;
+        assert!(values.is_empty());
+        assert!(values.capacity() >= original.len());
+        for value in original.drain(..) {
+            values.push(value.map(PendingResidentMaterialization::into_owner_transfer));
+        }
+        (
+            ResidentMaterializationSeatFlight(values),
+            ResidentMaterializationSeatInverse(original),
+        )
+    }
+}
+
+impl ResidentMaterializationSeatFlight {
+    pub(crate) fn prepare_owner_restore_storage(
+        &self,
+    ) -> Result<ResidentMaterializationSeatInverse, TaskHolderRefusal> {
+        let mut values = Vec::new();
+        values
+            .try_reserve_exact(self.0.capacity())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        Ok(ResidentMaterializationSeatInverse(values))
+    }
+    pub(crate) fn into_prepared_owner_restore(
+        self,
+        storage: ResidentMaterializationSeatInverse,
+    ) -> ResidentMaterializationSeat {
+        let ResidentMaterializationSeatInverse(mut values) = storage;
+        assert!(values.is_empty());
+        assert!(values.capacity() >= self.0.len());
+        for value in self.0 {
+            values.push(value.map(PendingResidentMaterializationFlight::restore));
+        }
+        ResidentMaterializationSeat(values)
+    }
+}
+
 // Complete task custody. Original ResidentBody inventory remains Store-owned.
 type TaskWorkspaceTransfer = dreamvm_term::PreparedLexicalSemanticWorkspaceTransfer;
 type TaskWorkspaceForward = dreamvm_term::PreparedLexicalSemanticWorkspaceOwnerTransferStorage;
@@ -5030,11 +5278,11 @@ pub(crate) struct TaskOwnerMetadata {
     module: Arc<ActivatedExecutionModule>,
     profile_runnable: bool,
     pending_schedule_in: Option<dreamvm_process::DirectoryGeneration>,
-    terminal_cleanup: Option<crate::process_kernel::PreparedResidentTerminalCleanupOwner>,
+    terminal_cleanup: bool,
     pending_post_dispatch_gc: Option<crate::run_loop::GcRetrySeat>,
     pending_hibernate_collection: Option<dreamvm_interp::HibernateContinuation>,
     on_load_destination: Option<OnLoadCoordinatorDestination>,
-    pending_resident_materialization: ResidentMaterializationSeat,
+    pending_resident_materialization: ResidentMaterializationSeatFlight,
     pending_selected_dist_spawn: Option<dreamvm_process::SelectedDistSpawnTicket>,
     pending_fiber_relationship: Option<PendingResidentFiberRelationship>,
     pending_fiber_receive: Option<PendingResidentFiberReceive>,
@@ -5048,11 +5296,14 @@ pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {
 }
 
 pub(crate) struct TaskOwnerTransferStorage<P: SchedulingPolicy> {
+    materialization: ResidentMaterializationSeatForward,
     interp: dreamvm_interp::ProcessImplOwnerTransferStorage<P>,
     workspace: Option<(TaskWorkspaceForward, TaskWorkspaceInverse)>,
 }
 
 pub(crate) struct TaskOwnerRollbackStorage<P: SchedulingPolicy> {
+    terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
+    materialization: ResidentMaterializationSeatInverse,
     interp: dreamvm_interp::ProcessImplOwnerRollbackStorage<P>,
     workspace: Option<(
         Box<[PreparedLexicalSemanticWorkspace; 1]>,
@@ -5116,7 +5367,14 @@ impl<P: SchedulingPolicy> Task<P> {
                 Ok::<_, TaskHolderRefusal>((forward, inverse))
             })
             .transpose()?;
-        Ok(TaskOwnerTransferStorage { interp, workspace })
+        let materialization = self
+            .pending_resident_materialization
+            .prepare_owner_transfer_storage()?;
+        Ok(TaskOwnerTransferStorage {
+            interp,
+            workspace,
+            materialization,
+        })
     }
 
     pub(crate) fn into_prepared_owner_transfer(
@@ -5157,12 +5415,14 @@ impl<P: SchedulingPolicy> Task<P> {
             }
             _ => panic!("task workspace and source preadmission shape must match"),
         };
+        let (pending_resident_materialization, materialization) =
+            pending_resident_materialization.into_prepared_owner_transfer(storage.materialization);
         let metadata = TaskOwnerMetadata {
             pid,
             module,
             profile_runnable,
             pending_schedule_in,
-            terminal_cleanup,
+            terminal_cleanup: terminal_cleanup.is_some(),
             pending_post_dispatch_gc,
             pending_hibernate_collection,
             on_load_destination,
@@ -5179,6 +5439,8 @@ impl<P: SchedulingPolicy> Task<P> {
                 workspace,
             },
             TaskOwnerRollbackStorage {
+                terminal_cleanup,
+                materialization,
                 interp: inverse_interp,
                 workspace: inverse_workspace,
             },
@@ -5191,13 +5453,15 @@ impl TaskOwnerMetadata {
         self,
         interp: ProcessImpl<P>,
         lexical_semantic_workspace: Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
+        materialization: ResidentMaterializationSeatInverse,
+        terminal_cleanup: Option<crate::process_kernel::TaskTerminalCleanupSpare>,
     ) -> Task<P> {
         let Self {
             pid,
             module,
             profile_runnable,
             pending_schedule_in,
-            terminal_cleanup,
+            terminal_cleanup: cleanup_present,
             pending_post_dispatch_gc,
             pending_hibernate_collection,
             on_load_destination,
@@ -5207,6 +5471,9 @@ impl TaskOwnerMetadata {
             pending_fiber_receive,
             pending_mailbox_await_trace,
         } = self;
+        let pending_resident_materialization =
+            pending_resident_materialization.into_prepared_owner_restore(materialization);
+        assert_eq!(cleanup_present, terminal_cleanup.is_some());
         Task {
             interp,
             lexical_semantic_workspace,
@@ -5258,15 +5525,40 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
             Ok(storage) => storage,
             Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
         };
+        let materialization = match self
+            .metadata
+            .pending_resident_materialization
+            .prepare_owner_restore_storage()
+        {
+            Ok(storage) => storage,
+            Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
+        };
+        let terminal_cleanup = if self.metadata.terminal_cleanup {
+            match crate::process_kernel::TaskTerminalCleanupSpare::try_new() {
+                Ok(spare) => Some(spare),
+                Err(_) => {
+                    return Err((
+                        TaskTransferRefusal::Holder(TaskHolderRefusal::Allocation),
+                        self,
+                        receipt,
+                    ));
+                }
+            }
+        } else {
+            None
+        };
         let Self {
             interp,
             metadata,
             workspace,
         } = self;
         match interp.restore_owner_transfer(scope, lease, receipt) {
-            Ok(interp) => {
-                Ok(metadata.restore(interp, restore_task_workspace(workspace, workspace_storage)))
-            }
+            Ok(interp) => Ok(metadata.restore(
+                interp,
+                restore_task_workspace(workspace, workspace_storage),
+                materialization,
+                terminal_cleanup,
+            )),
             Err((refusal, interp, receipt)) => Err((
                 refusal,
                 Self {
@@ -5312,11 +5604,16 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
         let TaskOwnerRollbackStorage {
             interp: inverse_interp,
             workspace: inverse_workspace,
+            materialization,
+            terminal_cleanup,
         } = storage;
         match interp.restore_owner_transfer_to_source(scope, lease, receipt, inverse_interp) {
-            Ok(interp) => {
-                Ok(metadata.restore(interp, restore_task_workspace(workspace, inverse_workspace)))
-            }
+            Ok(interp) => Ok(metadata.restore(
+                interp,
+                restore_task_workspace(workspace, inverse_workspace),
+                materialization,
+                terminal_cleanup,
+            )),
             Err((refusal, interp, receipt, inverse_interp)) => Err((
                 refusal,
                 Self {
@@ -5326,6 +5623,8 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
                 },
                 receipt,
                 TaskOwnerRollbackStorage {
+                    terminal_cleanup,
+                    materialization,
                     interp: inverse_interp,
                     workspace: inverse_workspace,
                 },

@@ -9,6 +9,12 @@ unique receipt. Source rollback reuses its original inverse buffers. Scheduler
 seating, complete inventory and RunLease remain separate required authorities;
 this candidate does not enable production movement.
 
+Writable settlement and initialization requests keep their ordinary lexical
+markers. Their inert transfer custody retains only the original scalar
+generation, resume position and register extents, without projection or writer
+authority. Restored requests still pass the original resident holder's
+validation before settlement.
+
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw
 bytes and absolute filename through complete-root result publication. Missing

@@ -7912,6 +7912,24 @@ pub(crate) struct PreparedResidentTerminalCleanupOwner {
     storage: Vec<PreparedResidentTerminalCleanup>,
 }
 
+/// Preadmitted empty cleanup storage, before any terminal owns its fields.
+///
+/// This type exposes no field projection. A Task can retain this spare but
+/// must consume it before terminal preparation populates the cleanup owner.
+pub(crate) struct TaskTerminalCleanupSpare {
+    owner: PreparedResidentTerminalCleanupOwner,
+}
+
+impl TaskTerminalCleanupSpare {
+    pub(crate) fn try_new() -> Result<Self, ResidentTerminalPrepareError> {
+        PreparedResidentTerminalCleanupOwner::try_new().map(|owner| Self { owner })
+    }
+
+    pub(crate) fn into_owner(self) -> PreparedResidentTerminalCleanupOwner {
+        self.owner
+    }
+}
+
 pub(crate) struct PreparedResidentTerminalCleanup {
     #[cfg(feature = "beam")]
     classic_exit: PreparedClassicPortExitProgress,

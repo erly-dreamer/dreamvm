@@ -5830,3 +5830,11 @@ installation receipt. Source rollback reuses the original empty workspace box
 and preadmitted inverse storage without allocation. These carriers do not seal
 a second root inventory or authorize seating; the original ResidentBody
 inventory and Store source and destination custody remain authoritative.
+
+Materialization custody preserves each original purpose, including the
+writable request's scalar generation and register extents. Its original empty
+seat vector remains source-local inverse storage. A Task's terminal cleanup
+field owns an opaque spare that cannot be populated without consuming it;
+source rollback retains that exact spare, while a target preadmits another
+empty spare before consuming the heap receipt. Rootful terminal cleanup owners
+never enter this spare protocol.
