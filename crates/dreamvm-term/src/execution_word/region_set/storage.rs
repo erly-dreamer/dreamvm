@@ -45631,7 +45631,7 @@ impl RegionSetOwner {
             && cold_len == source.descriptor.cold_len
             && Self::is_direct_fragment_graph(&plan)
         {
-            trace_b5_reachability(&source, existing_roots)
+            validate_b5_reachability_for_fitting_append(&source, existing_roots)
                 .map_err(map_fragment_import_scan_rejection)?;
             let fragments = core::slice::from_ref(fragment);
             let plans = core::slice::from_ref(&plan);
@@ -46396,7 +46396,7 @@ impl RegionSetOwner {
             && plans.iter().all(Self::is_direct_fragment_graph)
         {
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
-            trace_b5_reachability(&source, existing_roots)
+            validate_b5_reachability_for_fitting_append(&source, existing_roots)
                 .map_err(map_fragment_import_scan_rejection)?;
             let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
                 &source,
@@ -46676,7 +46676,7 @@ impl RegionSetOwner {
                 };
                 // Validate the entire retained cohort before preparing any
                 // live writes. The sole added object has no children or leases.
-                trace_b5_reachability(&source, existing_roots)
+                validate_b5_reachability_for_fitting_append(&source, existing_roots)
                     .map_err(map_fragment_import_scan_rejection)?;
                 let mut retained_roots = Vec::new();
                 retained_roots
@@ -60127,8 +60127,24 @@ fn trace_b5_reachability_charging_descriptor_suffix(
     roots: &[ExecutionWord],
     first_charged_descriptor: usize,
 ) -> Result<B5Reachability, B5RelocationRejection> {
+    trace_b5_reachability_with_reservation(source, roots, first_charged_descriptor, false)
+}
+
+fn validate_b5_reachability_for_fitting_append(
+    source: &LiveB5Source<'_>,
+    roots: &[ExecutionWord],
+) -> Result<(), B5RelocationRejection> {
+    trace_b5_reachability_with_reservation(source, roots, 0, true).map(|_| ())
+}
+
+fn trace_b5_reachability_with_reservation(
+    source: &LiveB5Source<'_>,
+    roots: &[ExecutionWord],
+    first_charged_descriptor: usize,
+    roots_only_reservation: bool,
+) -> Result<B5Reachability, B5RelocationRejection> {
     let (mut reachability, mut pending, mut origin_allocations, traversal_bound) =
-        new_b5_reachability_trace(source, roots.len())?;
+        new_b5_reachability_trace_with_reservation(source, roots.len(), roots_only_reservation)?;
     reachability.binary_charge_descriptor_start = first_charged_descriptor;
     let mut cursor = 0;
     extend_b5_reachability(
@@ -60158,11 +60174,23 @@ fn new_b5_reachability_trace(
     source: &LiveB5Source<'_>,
     root_bound: usize,
 ) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
+    new_b5_reachability_trace_with_reservation(source, root_bound, false)
+}
+
+fn new_b5_reachability_trace_with_reservation(
+    source: &LiveB5Source<'_>,
+    root_bound: usize,
+    roots_only_reservation: bool,
+) -> Result<PreparedB5ReachabilityTrace, B5RelocationRejection> {
     let traversal_bound = b5_trace_traversal_bound(source, root_bound)?;
     let allocator = capture_allocator();
     let mut pending = BuildVec::new_in(allocator.clone());
     pending
-        .try_reserve_exact(traversal_bound)
+        .try_reserve_exact(if roots_only_reservation {
+            root_bound
+        } else {
+            traversal_bound
+        })
         .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     let reachability = B5Reachability {
         young_object_starts: zeroed_trace_marks(source.descriptor.young_len, allocator.clone())?,
@@ -61221,6 +61249,12 @@ fn push_b5_trace_work(
 ) -> Result<(), B5RelocationRejection> {
     if pending.len() >= bound {
         return Err(B5RelocationRejection::TraversalBoundExceeded);
+    }
+    if pending.len() == pending.capacity() {
+        let target = pending.capacity().saturating_mul(2).max(1).min(bound);
+        pending
+            .try_reserve_exact(target - pending.len())
+            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     }
     pending.push(work);
     Ok(())
@@ -62861,6 +62895,30 @@ mod tests {
                 .is_err()
         );
         owner.close();
+    }
+
+    #[test]
+    fn lazy_b5_validation_worklist_grows_within_original_bound() {
+        let mut pending = BuildVec::new_in(capture_allocator());
+        for index in 0..3 {
+            push_b5_trace_work(
+                &mut pending,
+                3,
+                (nil_word(), RelocationWordLocation::Root(index)),
+            )
+            .unwrap();
+            assert_eq!(pending.len(), index + 1);
+            assert!(pending.capacity() <= 3);
+        }
+        assert!(matches!(
+            push_b5_trace_work(
+                &mut pending,
+                3,
+                (nil_word(), RelocationWordLocation::Root(3))
+            ),
+            Err(B5RelocationRejection::TraversalBoundExceeded)
+        ));
+        assert_eq!(pending.len(), 3);
     }
 
     #[test]

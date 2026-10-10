@@ -1175,3 +1175,11 @@ for a type-only observation. Reference bounds, magic-reference markers,
 flat-map canonical order and native-record field counts remain qualified by
 their existing validators. HAMT roots retain the original semantic projection.
 No reader or classification proof survives the lexical callback.
+
+Fitting Fragment append validates the complete retained graph with the original
+B5 traversal and dense visited marks. Its temporary worklist initially reserves
+only the retained roots and grows fallibly up to the same checked traversal
+bound. The bound still validates all cold payloads and attachment markers;
+reachable payload and binary accounting checks retain the original traversal.
+Collection and replacement retain their eager worklist reservation. No trace
+or validation proof survives the append preparation.
