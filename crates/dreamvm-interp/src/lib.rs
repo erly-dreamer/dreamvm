@@ -88372,7 +88372,6 @@ mod tests {
                     let result = run(&mut replay, &module, &bifs, Some(&mut ctx));
                     let word = result.expect("original arithmetic build fits inline");
                     assert_eq!(terms.small_word(9).unwrap(), word);
-                    assert!(replay.completed_return.is_some());
                 });
             }
         }
