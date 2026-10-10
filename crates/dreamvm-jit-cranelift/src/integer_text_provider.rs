@@ -1,0 +1,266 @@
+//! Concrete selected integer object producer; no runtime invocation authority.
+use super::*;
+use crate::execution_word_lowering::entry_adapter::{
+    emit_integer_entry_adapter, integer_provider_layout_fingerprint,
+};
+use dreamvm_native_code::Fingerprint;
+use dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints;
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum IntegerTextProviderError {
+    #[error("integer body admission refused the source region")]
+    Lowering,
+    #[error("actual integer statepoint sealing refused")]
+    Statepoints,
+    #[error("selected integer persistent key refused")]
+    Key,
+    #[error("selected prepared build closure refused")]
+    Prepared,
+    #[error("selected integer object backend refused")]
+    Artifact,
+    #[error("selected integer entry adapter refused")]
+    Adapter,
+    #[error("selected integer commitments differ from actual producer inputs")]
+    Commitment,
+    #[error("selected integer control storage could not be reserved")]
+    Allocation,
+}
+
+pub(crate) struct PreparedIntegerTextArtifactBuild {
+    prepared: PreparedTextArtifactBuild,
+    key: PersistentArtifactKey,
+    body: Context,
+    statepoints: OwnedIntegerRecursionStatepoints,
+    entry_identity: NativeFunctionIdentity,
+    body_identity: NativeFunctionIdentity,
+}
+pub(crate) struct EmittedIntegerTextArtifact {
+    pub(crate) artifact: StaticModuleArtifact,
+    pub(crate) statepoints: OwnedIntegerRecursionStatepoints,
+}
+impl PreparedIntegerTextArtifactBuild {
+    pub(crate) fn key(&self) -> &PersistentArtifactKey {
+        &self.key
+    }
+    pub(crate) fn statepoints(&self) -> &OwnedIntegerRecursionStatepoints {
+        &self.statepoints
+    }
+    pub(crate) fn prepare(
+        module: &DreamModule,
+        head: &FunctionIr,
+        bif_table: &BifTable,
+        mut runtime: RuntimeIdentity,
+    ) -> Result<Self, IntegerTextProviderError> {
+        use IntegerTextProviderError as Error;
+        runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
+        runtime.bif_abi =
+            crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
+        let draft = lower_execution_word_integer_body(module, head, bif_table, CallConv::SystemV)
+            .map_err(|_| Error::Lowering)?;
+        let (body, statepoints) = draft
+            .into_context_and_statepoints()
+            .map_err(|_| Error::Statepoints)?;
+        let mut dimensions = current_static_artifact_dimensions(runtime);
+        dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
+        dimensions.schemas =
+            ArtifactSchemaVersions::new(ARTIFACT_MANIFEST_ENCODING_VERSION, 4, 1, 1, 2, 2, 2, 2);
+        let key = PersistentArtifactKey::try_new_execution_word_integer(
+            module.metadata.source_identity,
+            dimensions,
+            Fingerprint::new(*statepoints.fingerprint()),
+            integer_provider_layout_fingerprint(),
+        )
+        .map_err(|_| Error::Key)?;
+        let entry_identity = NativeFunctionIdentity::new(
+            head.entry.0,
+            NativeFunctionRole::ExecutionWordIntegerEntry,
+        );
+        let body_identity =
+            NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::ExecutionWordIntegerBody);
+        let mut members = Vec::new();
+        members
+            .try_reserve_exact(statepoints.execution().len())
+            .map_err(|_| Error::Allocation)?;
+        members.extend(statepoints.execution().iter().map(|ir| ir.source.entry.0));
+        let definitions = [
+            ArtifactConsumerDefinition {
+                identity: entry_identity,
+                symbol: ArtifactFunctionSymbol::new(key.digest(), entry_identity).linker_name(),
+                linkage: ArtifactConsumerLinkage::CatalogEntry,
+                calling_convention: ArtifactCallConvention::Standard,
+                local_bindings: vec![ArtifactLocalBinding {
+                    ordinal: 0,
+                    target: body_identity,
+                }],
+                recipe: ArtifactEmissionRecipe::IntegerEntryWrapper {
+                    entry_label: head.entry.0,
+                    body: body_identity,
+                },
+            },
+            ArtifactConsumerDefinition {
+                identity: body_identity,
+                symbol: ArtifactFunctionSymbol::new(key.digest(), body_identity).linker_name(),
+                linkage: ArtifactConsumerLinkage::InternalBody,
+                calling_convention: ArtifactCallConvention::Standard,
+                local_bindings: Vec::new(),
+                recipe: ArtifactEmissionRecipe::IntegerBody {
+                    members,
+                    selected_entry: head.entry.0,
+                },
+            },
+        ]
+        .into_iter()
+        .map(|definition| (definition.identity, definition))
+        .collect();
+        let rejected_entries = module
+            .functions
+            .iter()
+            .filter(|function| function.entry != head.entry)
+            .map(|function| function.entry.0)
+            .collect();
+        let consumer = ArtifactConsumerPlan {
+            artifact_key: ArtifactPlanKey::Persistent(Box::new(key.clone())),
+            definitions,
+            rejected_entries,
+        };
+        let prepared = PreparedTextArtifactBuild::try_new(consumer).map_err(|_| Error::Prepared)?;
+        Ok(Self {
+            prepared,
+            key,
+            body,
+            statepoints,
+            entry_identity,
+            body_identity,
+        })
+    }
+    pub(crate) fn emit(
+        self,
+        max_object_bytes: usize,
+    ) -> Result<EmittedIntegerTextArtifact, IntegerTextProviderError> {
+        use IntegerTextProviderError as Error;
+        let Self {
+            prepared,
+            key,
+            mut body,
+            statepoints,
+            entry_identity,
+            body_identity,
+        } = self;
+        if key
+            .execution_word_integer_fingerprints()
+            .map_err(|_| Error::Key)?
+            != (
+                Fingerprint::new(*statepoints.fingerprint()),
+                integer_provider_layout_fingerprint(),
+            )
+        {
+            return Err(Error::Commitment);
+        }
+        let plan = prepared
+            .into_consumer_for_key(&key)
+            .map_err(|_| Error::Prepared)?;
+        let mut object = baseline_object_module(&key).map_err(|_| Error::Artifact)?;
+        let arena =
+            ArtifactModuleBindingArena::declare(&mut object, &plan).map_err(|_| Error::Prepared)?;
+        let body_id = arena.definitions[&body_identity].func_id;
+        body.func.name = UserFuncName::user(0, body_id.as_u32());
+        if body.func.signature.call_conv != CallConv::SystemV {
+            return Err(Error::Commitment);
+        }
+        arena
+            .validate_completed_clif(body_identity, &body.func)
+            .map_err(|_| Error::Prepared)?;
+        let mut adapter = emit_integer_entry_adapter(
+            &mut object,
+            body_id,
+            &plan.definitions[&entry_identity].symbol,
+        )
+        .map_err(|_| Error::Adapter)?;
+        adapter.context.func.name = UserFuncName::user(0, adapter.function.as_u32());
+        if adapter.function != arena.definitions[&entry_identity].func_id
+            || adapter.context.func.signature.call_conv != CallConv::SystemV
+        {
+            return Err(Error::Commitment);
+        }
+        arena
+            .validate_completed_clif(entry_identity, &adapter.context.func)
+            .map_err(|_| Error::Prepared)?;
+        object
+            .define_function(body_id, &mut body)
+            .map_err(|_| Error::Artifact)?;
+        object
+            .define_function(adapter.function, &mut adapter.context)
+            .map_err(|_| Error::Artifact)?;
+        let product = object.finish();
+        let mut buffer = BoundedObjectBuffer::new(Some(max_object_bytes));
+        let emission = product.object.emit(&mut buffer);
+        let (bytes, _) = buffer.finish(emission).map_err(|_| Error::Artifact)?;
+        let inspected = inspect_artifact_module_object(&bytes, &plan, &BTreeMap::new())
+            .map_err(|_| Error::Artifact)?;
+        let manifest = artifact_manifest_from_inspection(&key, &bytes, &plan, &inspected)
+            .map_err(|_| Error::Artifact)?;
+        Ok(EmittedIntegerTextArtifact {
+            artifact: StaticModuleArtifact {
+                object: bytes,
+                manifest,
+            },
+            statepoints,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn real_fib_prepared_integer_product_emits_exact_owned_packet_and_closed_object() {
+        let bif_table = BifTable::new();
+        let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fib"))
+            .expect("committed BEAM fixture parses");
+        let module = dreamvm_ir::lower(&repr, &bif_table).expect("real fixture lowers");
+        let head = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|atom| atom.as_str() == "fib")
+            })
+            .expect("real fib entry");
+        let runtime = RuntimeIdentity {
+            otp_release: "test".to_owned(),
+            runtime_profile: "test".to_owned(),
+            runtime_archives: BTreeMap::new(),
+            features: BTreeSet::new(),
+            capabilities: BTreeSet::new(),
+            helper_abi: dreamvm_native_code::helper_abi_fingerprint(),
+            bif_abi: crate::static_catalog::static_bif_abi_fingerprint(&bif_table)
+                .expect("actual dense BIF catalog"),
+        };
+        let prepared =
+            PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
+                .expect("actual integer provider prepares");
+        let key = prepared.key().clone();
+        let fingerprint = *prepared.statepoints().fingerprint();
+        let emitted = prepared
+            .emit(1024 * 1024)
+            .expect("actual closed object emits");
+        assert_eq!(*emitted.statepoints.fingerprint(), fingerprint);
+        assert_eq!(
+            key.execution_word_integer_fingerprints()
+                .expect("selected commitments")
+                .0,
+            Fingerprint::new(fingerprint)
+        );
+        assert_eq!(emitted.artifact.manifest.definitions().len(), 2);
+        assert!(!emitted.artifact.object.is_empty());
+        emitted
+            .artifact
+            .manifest
+            .validate_object(&emitted.artifact.object)
+            .expect("selected manifest independently validates");
+        drop(module);
+        assert!(!emitted.statepoints.execution().is_empty());
+    }
+}

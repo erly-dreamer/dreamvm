@@ -1725,3 +1725,19 @@ and the parent return directory plus body-bank geometry. It does not identify
 machine bytes or entry-context geometry; the final product must bind those
 actual adapter and object facts separately. No product tag, invocation or
 runtime debit permit is selected by this compiler-local seam.
+
+
+### Prepared execution-word integer object producer
+
+The private selected producer seals the original integer body and owned
+statepoints before defining either machine function. Its prepared closure
+contains the selected three-context entry and local ten-word body with one
+local call edge. Both signatures explicitly select SystemV. The producer
+recomputes reconstruction and actual entry-layout fingerprints, binds them in
+the selected persistent key, and uses the existing bounded object emission,
+closed relocation inspection and manifest construction paths. Legacy recipes
+cannot consume these selected definitions.
+
+The producer returns the object and its original owned packet together. Safe
+loaded artifact retention and packet storage charging remain the next consumer
+boundary; this producer grants no runtime entry or generation authority.

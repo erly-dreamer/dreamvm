@@ -41,14 +41,14 @@ struct FramePrefix {
 }
 
 /// A real entry definition and its actual call into a closed local body.
-pub(super) struct IntegerEntryAdapterDraft {
-    pub(super) context: Context,
-    pub(super) function: FuncId,
-    pub(super) body_call: Inst,
+pub(crate) struct IntegerEntryAdapterDraft {
+    pub(crate) context: Context,
+    pub(crate) function: FuncId,
+    pub(crate) body_call: Inst,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(super) enum IntegerEntryAdapterError {
+pub(crate) enum IntegerEntryAdapterError {
     #[error("integer entry requires a closed local body on the selected target")]
     UnsupportedSignature,
     #[error(transparent)]
@@ -60,7 +60,7 @@ pub(super) enum IntegerEntryAdapterError {
 /// All prefixes are checked before loading their body inputs. The closed local
 /// call retains the private ten-argument signature rather than treating it as
 /// the entry ABI. Bad prefixes refuse without publishing a reconstructed state.
-pub(super) fn emit_integer_entry_adapter(
+pub(crate) fn emit_integer_entry_adapter(
     object: &mut ObjectModule,
     body: FuncId,
     name: &str,
@@ -76,6 +76,7 @@ pub(super) fn emit_integer_entry_adapter(
         return Err(IntegerEntryAdapterError::UnsupportedSignature);
     }
     let mut context = object.make_context();
+    context.func.signature.call_conv = cranelift_codegen::isa::CallConv::SystemV;
     context
         .func
         .signature
@@ -203,4 +204,66 @@ fn check_header<T>(builder: &mut FunctionBuilder<'_>, address: Value, kind: AbiK
     let valid = builder.ins().band(valid, version);
     let valid = builder.ins().band(valid, size);
     builder.ins().band(valid, align)
+}
+
+/// Actual selected prefixes required by the generated integer entry.
+pub(crate) fn integer_provider_requirements() -> dreamvm_native_code::ArtifactAbiRequirements {
+    use dreamvm_native_code::{
+        AbiLayout, AbiRequirement, AbiVersion, HELPER_CATALOG_VERSION, NativeHelper,
+    };
+    let requirement = |kind, layout| AbiRequirement {
+        kind,
+        minimum_version: AbiVersion::new(2, 0),
+        minimum_layout: layout,
+    };
+    dreamvm_native_code::ArtifactAbiRequirements::new(
+        requirement(AbiKind::RUNTIME_CTX, AbiLayout::of::<RuntimePrefix>()),
+        requirement(AbiKind::CODE_CTX, AbiLayout::of::<CodePrefix>()),
+        requirement(AbiKind::NATIVE_FRAME, AbiLayout::of::<FramePrefix>()),
+        HELPER_CATALOG_VERSION,
+        NativeHelper::COUNT as u32,
+    )
+}
+/// Canonical digest of the actual layouts, arguments, return and exit meanings.
+pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fingerprint {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"DREAM.execution-word-integer.provider-layout.v1\0");
+    digest.update(ABI_MAGIC);
+    for requirement in [
+        integer_provider_requirements().runtime_ctx(),
+        integer_provider_requirements().code_ctx(),
+        integer_provider_requirements().native_frame(),
+    ] {
+        for value in [
+            u64::from(requirement.kind.get()),
+            u64::from(requirement.minimum_version.major()),
+            u64::from(requirement.minimum_version.minor()),
+            u64::from(requirement.minimum_layout.size()),
+            u64::from(requirement.minimum_layout.align()),
+        ] {
+            digest.update(value.to_le_bytes());
+        }
+    }
+    for value in [
+        offset_of!(RuntimePrefix, interrupt),
+        offset_of!(FramePrefix, x),
+        offset_of!(FramePrefix, y),
+        offset_of!(FramePrefix, parents),
+        offset_of!(FramePrefix, parent_capacity),
+        offset_of!(FramePrefix, metadata),
+        offset_of!(FramePrefix, reductions),
+        offset_of!(FramePrefix, observed_interrupt),
+        offset_of!(FramePrefix, resume),
+        offset_of!(FramePrefix, parent_count),
+        size_of::<[u64; 4]>(),
+        size_of::<[u64; 2]>(),
+    ] {
+        digest.update((value as u64).to_le_bytes());
+    }
+    // Explicit SystemV convention, entry/body I64 args, I32 return and exact exits.
+    for value in [1u64, 3, 10, 64, 32, 0, 1, 2, 3, 4] {
+        digest.update(value.to_le_bytes());
+    }
+    dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }

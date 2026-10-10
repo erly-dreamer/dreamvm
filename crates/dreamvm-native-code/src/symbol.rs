@@ -28,6 +28,10 @@ pub enum NativeFunctionRole {
     FusedEntry = 5,
     /// Direct body for a fused tail SCC.
     FusedTail = 6,
+    /// Three-context entry of the selected execution-word integer product.
+    ExecutionWordIntegerEntry = 7,
+    /// Closed ten-word body reached only from its selected integer entry.
+    ExecutionWordIntegerBody = 8,
 }
 
 impl NativeFunctionRole {

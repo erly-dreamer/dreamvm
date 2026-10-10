@@ -517,3 +517,11 @@ integer constructor requires both commitments; the ordinary constructor refuses
 the selected product. Strict decoding consumes both full fields and refuses
 missing or truncated commitments. Concrete producer admission must recompute
 both from actual emitted statepoints and selected physical prefixes.
+
+The selected manifest branch appends distinct integer-entry and integer-body
+roles while preserving historical role meanings and encodings. It requires one
+catalog System V entry, one internal System V body at the same source label,
+exact selected prefixes and one entry-to-body local 32-bit x86 relocation.
+Historical manifests refuse these new roles. The concrete producer recomputes
+layout identity from the actual prefix types and emitted signature/exit
+contract; manifest declarations remain subject to the safe physical loader.

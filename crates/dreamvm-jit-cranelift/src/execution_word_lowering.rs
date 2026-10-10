@@ -22,7 +22,7 @@ use dreamvm_ir::{
     InstructionReachability, Label, Register,
 };
 
-mod entry_adapter;
+pub(crate) mod entry_adapter;
 mod integer_body;
 pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body};
 

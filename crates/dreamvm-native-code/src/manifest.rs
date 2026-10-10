@@ -768,6 +768,7 @@ impl ArtifactManifest {
             return Err(ArtifactManifestError::EmptyObject);
         }
         self.validate_abi()?;
+        self.validate_integer_product()?;
         if self.definitions.is_empty() {
             return Err(ArtifactManifestError::EmptyDefinitions);
         }
@@ -907,6 +908,84 @@ impl ArtifactManifest {
         Ok(())
     }
 
+    fn validate_integer_product(&self) -> Result<(), ArtifactManifestError> {
+        use crate::NativeExecutionProduct;
+        let word_role = |role| {
+            matches!(
+                role,
+                NativeFunctionRole::ExecutionWordIntegerEntry
+                    | NativeFunctionRole::ExecutionWordIntegerBody
+            )
+        };
+        match self.key.dimensions().product {
+            NativeExecutionProduct::LegacyOwningAbi12 => {
+                if self
+                    .definitions
+                    .iter()
+                    .any(|definition| word_role(definition.identity.role()))
+                {
+                    return Err(ArtifactManifestError::IntegerProductGraph);
+                }
+            }
+            NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                if self.definitions.len() != 2 || self.relocations.len() != 1 {
+                    return Err(ArtifactManifestError::IntegerProductGraph);
+                }
+                let entry = self
+                    .definitions
+                    .iter()
+                    .find(|definition| {
+                        definition.identity.role() == NativeFunctionRole::ExecutionWordIntegerEntry
+                    })
+                    .ok_or(ArtifactManifestError::IntegerProductGraph)?;
+                let body = self
+                    .definitions
+                    .iter()
+                    .find(|definition| {
+                        definition.identity.role() == NativeFunctionRole::ExecutionWordIntegerBody
+                    })
+                    .ok_or(ArtifactManifestError::IntegerProductGraph)?;
+                if entry.identity.entry_label() != body.identity.entry_label()
+                    || entry.linkage != ArtifactDefinitionLinkage::CatalogEntry
+                    || body.linkage != ArtifactDefinitionLinkage::InternalBody
+                    || entry.calling_convention != ArtifactCallConvention::SystemV
+                    || body.calling_convention != ArtifactCallConvention::SystemV
+                    || entry.local_contexts != [body.identity]
+                    || !body.local_contexts.is_empty()
+                    || !entry.materials.is_empty()
+                    || !body.materials.is_empty()
+                {
+                    return Err(ArtifactManifestError::IntegerProductGraph);
+                }
+                let relocation = self.relocations[0];
+                if relocation.source != entry.identity
+                    || relocation.target != body.identity
+                    || relocation.size_bits != 32
+                    || !matches!(
+                        relocation.kind,
+                        ArtifactRelocationKind::Relative | ArtifactRelocationKind::PltRelative
+                    )
+                    || !matches!(
+                        relocation.encoding,
+                        ArtifactRelocationEncoding::Generic | ArtifactRelocationEncoding::X86Branch
+                    )
+                {
+                    return Err(ArtifactManifestError::IntegerProductGraph);
+                }
+                for (actual, expected) in [
+                    (self.abi.runtime_ctx.minimum_layout, AbiLayout::new(32, 8)),
+                    (self.abi.code_ctx.minimum_layout, AbiLayout::new(24, 4)),
+                    (self.abi.native_frame.minimum_layout, AbiLayout::new(96, 8)),
+                ] {
+                    if actual != expected {
+                        return Err(ArtifactManifestError::IntegerProductGraph);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn validate_abi(&self) -> Result<(), ArtifactManifestError> {
         let version = self.key.dimensions().product.abi_version();
         for (what, requirement, expected_kind) in [
@@ -959,6 +1038,8 @@ impl ArtifactManifest {
 /// Why a per-module artifact manifest is invalid or incompatible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactManifestError {
+    /// The selected integer product lacks its exact entry/body/relocation graph.
+    IntegerProductGraph,
     /// The fixed manifest prefix did not match.
     InvalidMagic,
     /// Only the exact current pre-1.0 schema is accepted.
@@ -1374,6 +1455,8 @@ impl<'a> ManifestDecoder<'a> {
             4 => NativeFunctionRole::FusedBody,
             5 => NativeFunctionRole::FusedEntry,
             6 => NativeFunctionRole::FusedTail,
+            7 => NativeFunctionRole::ExecutionWordIntegerEntry,
+            8 => NativeFunctionRole::ExecutionWordIntegerBody,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",

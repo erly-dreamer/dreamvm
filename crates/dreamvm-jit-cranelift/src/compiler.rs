@@ -733,6 +733,14 @@ enum ArtifactCallConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 enum ArtifactEmissionRecipe {
+    IntegerBody {
+        members: Vec<u32>,
+        selected_entry: u32,
+    },
+    IntegerEntryWrapper {
+        entry_label: u32,
+        body: NativeFunctionIdentity,
+    },
     Ordinary {
         entry_label: u32,
     },
@@ -1459,11 +1467,13 @@ impl PreparedTextArtifactBuildDeclarations {
 
 fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>> {
     match recipe {
-        ArtifactEmissionRecipe::RecursionBody { members, .. }
+        ArtifactEmissionRecipe::IntegerBody { members, .. }
+        | ArtifactEmissionRecipe::RecursionBody { members, .. }
         | ArtifactEmissionRecipe::FusedCall { members, .. }
         | ArtifactEmissionRecipe::FusedSharedBody { members }
         | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
-        ArtifactEmissionRecipe::Ordinary { .. }
+        ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
+        | ArtifactEmissionRecipe::Ordinary { .. }
         | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
         | ArtifactEmissionRecipe::TailEntryWrapper { .. }
         | ArtifactEmissionRecipe::FusedEntryWrapper { .. } => None,
@@ -1635,8 +1645,29 @@ impl ArtifactModuleBindingArena {
                 ArtifactCallConvention::Tail => Some(CallConv::Tail),
             };
             let linkage = definition.linkage.cranelift();
+            let signature = match &definition.recipe {
+                ArtifactEmissionRecipe::IntegerBody { .. }
+                | ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => {
+                    let mut signature = module_backend.make_signature();
+                    signature.call_conv = CallConv::SystemV;
+                    let arguments = if matches!(
+                        definition.recipe,
+                        ArtifactEmissionRecipe::IntegerBody { .. }
+                    ) {
+                        10
+                    } else {
+                        3
+                    };
+                    signature
+                        .params
+                        .extend((0..arguments).map(|_| AbiParam::new(I64)));
+                    signature.returns.push(AbiParam::new(I32));
+                    signature
+                }
+                _ => main_sig(module_backend, call_conv),
+            };
             let func_id =
-                declare_native_function(module_backend, &definition.symbol, linkage, call_conv)?;
+                module_backend.declare_function(&definition.symbol, linkage, &signature)?;
             if let Some(first) = identities_by_func_id.insert(func_id, identity) {
                 return Err(ArtifactConsumerError::DuplicateFunctionId {
                     func_id,
@@ -1648,7 +1679,7 @@ impl ArtifactModuleBindingArena {
                 identity,
                 BoundArtifactDefinition {
                     func_id,
-                    signature: main_sig(module_backend, call_conv),
+                    signature,
                     linkage: definition.linkage,
                     local_bindings: Vec::with_capacity(definition.local_bindings.len()),
                 },
@@ -2890,6 +2921,13 @@ fn lower_artifact_definition(
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
+        ArtifactEmissionRecipe::IntegerBody { .. }
+        | ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => {
+            Err(ArtifactObjectError::IncompatibleRecipe {
+                definition: definition_identity,
+                reason: "selected integer recipes require their sealed prepared Context and packet",
+            })
+        }
         ArtifactEmissionRecipe::Ordinary { entry_label } => {
             if definition_identity
                 != NativeFunctionIdentity::new(*entry_label, NativeFunctionRole::Entry)
@@ -3380,7 +3418,14 @@ pub(crate) fn current_static_artifact_provider(runtime: RuntimeIdentity) -> Stat
 }
 
 fn artifact_abi_requirements(key: &PersistentArtifactKey) -> ArtifactAbiRequirements {
-    current_static_artifact_provider(key.dimensions().runtime.clone()).requirements()
+    match key.dimensions().product {
+        NativeExecutionProduct::LegacyOwningAbi12 => {
+            current_static_artifact_provider(key.dimensions().runtime.clone()).requirements()
+        }
+        NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+            crate::execution_word_lowering::entry_adapter::integer_provider_requirements()
+        }
+    }
 }
 
 fn artifact_manifest_from_inspection(
@@ -16764,11 +16809,13 @@ mod tests {
             );
 
             let recipe_members = match &definition.recipe {
-                ArtifactEmissionRecipe::RecursionBody { members, .. }
+                ArtifactEmissionRecipe::IntegerBody { members, .. }
+                | ArtifactEmissionRecipe::RecursionBody { members, .. }
                 | ArtifactEmissionRecipe::FusedCall { members, .. }
                 | ArtifactEmissionRecipe::FusedSharedBody { members }
                 | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
-                ArtifactEmissionRecipe::Ordinary { .. }
+                ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
+                | ArtifactEmissionRecipe::Ordinary { .. }
                 | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
                 | ArtifactEmissionRecipe::TailEntryWrapper { .. }
                 | ArtifactEmissionRecipe::FusedEntryWrapper { .. } => None,
@@ -18758,6 +18805,8 @@ mod tests {
                     ArtifactEmissionRecipe::FusedSharedBody { .. } => "fused-body",
                     ArtifactEmissionRecipe::FusedEntryWrapper { .. } => "fused-wrapper",
                     ArtifactEmissionRecipe::FusedTail { .. } => "fused-tail",
+                    ArtifactEmissionRecipe::IntegerBody { .. } => "integer-body",
+                    ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => "integer-wrapper",
                 });
             }
             assert_eq!(first, second, "{name} object determinism");
@@ -19932,3 +19981,9 @@ mod tests {
         );
     }
 }
+
+#[path = "integer_text_provider.rs"]
+mod integer_text_provider;
+pub(crate) use integer_text_provider::{
+    EmittedIntegerTextArtifact, PreparedIntegerTextArtifactBuild,
+};
