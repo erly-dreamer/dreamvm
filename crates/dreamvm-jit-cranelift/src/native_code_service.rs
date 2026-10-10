@@ -1683,16 +1683,11 @@ impl NativeCodeService {
             .find_entry(source)
             .map(|index| matches!(state.entry(index).state, EntryState::Owned { .. }));
         for slot in &mut state.cold_entries {
-            if slot.as_ref().is_some_and(|row| !row.generation.is_alive()) {
-                *slot = None;
-            }
-        }
-        for slot in &mut state.cold_entries {
             if let Some(row) = slot {
-                if row.generation.matches(callable)
-                    && row.source == source
+                if row.source == source
                     && row.entry_ip == entry_ip
                     && row.arity == arity
+                    && row.generation.matches(callable)
                 {
                     match row.policy {
                         ColdEntryPolicy::InterpreterOnly => return false,
@@ -1710,6 +1705,13 @@ impl NativeCodeService {
                     row.count = row.count.saturating_add(1).min(INTEGER_COLD_OBSERVATIONS);
                     return row.count == INTEGER_COLD_OBSERVATIONS;
                 }
+            }
+        }
+        // Known rows retain their exact weak identity without scanning expiry.
+        // Only a new observation needs reclaimed directory capacity.
+        for slot in &mut state.cold_entries {
+            if slot.as_ref().is_some_and(|row| !row.generation.is_alive()) {
+                *slot = None;
             }
         }
         let Some(slot) = state.cold_entries.iter_mut().find(|slot| slot.is_none()) else {
@@ -1763,11 +1765,6 @@ impl NativeCodeService {
         let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
             return false;
         };
-        let Some(head) = module.functions.iter().find(|head| {
-            head.arity == arity && module.label_offsets.get(&head.entry) == Some(&entry_ip)
-        }) else {
-            return false;
-        };
         let state = lock(&self.inner.state);
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
@@ -1781,15 +1778,23 @@ impl NativeCodeService {
         let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
             return false;
         };
+        if artifact.statepoints.is_none() {
+            return false;
+        }
+        let Some(text) = artifact.text.as_ref() else {
+            return false;
+        };
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
+            return false;
+        }
         let identity = dreamvm_native_code::NativeFunctionIdentity::new(
             head.entry.0,
             dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,
         );
-        artifact.statepoints.is_some()
-            && artifact
-                .text
-                .as_ref()
-                .is_some_and(|text| text.integer_entry_bytes(identity).is_some())
+        text.integer_entry_bytes(identity).is_some()
     }
 
     /// Bind the retained original packet to this exact callable generation.

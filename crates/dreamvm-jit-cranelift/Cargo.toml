@@ -58,12 +58,13 @@ required-features = ["code-lifetime-tournament"]
 
 [features]
 # The production C1 runtime uses the selected term and interpreter authority.
-# Native lowering and object inspection remain available without a generated
-# execution entry until their resident binding is replaced.
+# ADR 0053 selects the bounded integer native default candidate. Acceptance
+# still requires same-source measurement and integrated checks.
+# --no-default-features preserves the original interpreter composition.
 default = []
 
 # ADR 0053: private generated invocation under the actual resident lease.
-# Qualification is pending; this direct crate feature remains off by default.
+# Default-candidate qualification remains pending under the owning ADR.
 execution-word-jit = []
 
 # Retained feature forwarding for object inspection consumers. The interpreter
@@ -93,10 +94,9 @@ code-lifetime-tournament = []
 # their ordinary configuration.
 code-lifetime-tournament-loom = ["code-lifetime-tournament", "dep:loom"]
 
-# Per ADR 0009 §4: the default build forbids unsafe_code (enforced via
-# `#![cfg_attr(not(feature = "unsafe-jit"), forbid(unsafe_code))]` in lib.rs).
-# The private artifact loader retains its audited mapping boundary under this
-# feature. Executable shim and native-entry owners are absent.
+# The opt-out build forbids unsafe code unless private object inspection is
+# requested. The selected invocation bridge and private artifact mapping
+# boundary retain their separate narrow module allowances under ADR 0053.
 # The workspace lint `lints.workspace = true` cannot be mixed with per-crate
 # overrides, so we replicate the workspace lint set here.
 [lints.rust]

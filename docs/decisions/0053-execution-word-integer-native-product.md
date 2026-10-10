@@ -1,9 +1,9 @@
 # 0053: Select the execution-word integer native product
 
-Status: Accepted (execution admission remains gated)
+Status: Accepted (bounded default candidate, acceptance pending)
 Date: 2026-10-10
 
-Amends: ADRs 0042 and 0050.
+Amends: ADRs 0009, 0042 and 0050.
 Relates to: ADRs 0009, 0041, 0044 and 0049.
 
 ## Context
@@ -109,15 +109,41 @@ refusals preserve the interpreter's lease without entering generated code.
 
 ### Opening and performance acceptance
 
-The replacement invocation feature is `execution-word-jit`, initially off in
-its owning backend crate. It inherits no activation evidence from `unsafe-jit`
-or the retired product. New invocation unsafe stays confined to its private
-audited bridge; the existing safe-loader mapping exception does not authorize
-that bridge. Required fault, ownership, root, purge, real-BEAM differential and
-ADR 0009 benchmark evidence must close before enabling it by default.
+The replacement invocation feature is `execution-word-jit` in its owning
+backend crate. It inherits no activation evidence from `unsafe-jit` or the
+retired product. New invocation unsafe stays confined to its private audited
+bridge; the existing safe-loader mapping exception does not authorize that
+bridge. Required fault, ownership, root, purge, real-BEAM differential and
+benchmark evidence remain mandatory.
 
-Default activation requires an explicit evidence-backed amendment here. The
-C1/C3 recovery goal additionally requires every maintained metric to meet its
-qualified pre-arc or pinned-OTP threshold. Integer lowering laws, artifact
+#### Bounded default candidate
+
+Select the feature as the owning crate's default candidate for its existing
+nonmoving production runtime. This changes no root, loader, generation,
+reduction, refusal or invocation authority. Unsupported regions retain the
+canonical interpreter, and `--no-default-features` retains the original
+lifecycle-only service API and interpreter composition.
+
+The current source default remains disabled until qualification. Acceptance
+is pending. It requires same-current-source selected versus
+interpreter measurements and green integrated gate and workspace nextest.
+Measure the existing maintained scheduled CLI Fibonacci workload on the same
+host with the feature enabled and disabled. Preserve exact results and the
+existing workload protocol. This realistic end-to-end benchmark qualifies the
+ADR 0009 measurement requirement instead of introducing a separate Criterion
+process; the required improvement remains at least 20 percent. Historical
+interpreter timings and integrated speedups alone do not qualify the paired
+comparison. Measured numbers will be recorded here only after that comparison.
+
+After these gates close, this bounded selection explicitly permits the audited
+integer invocation bridge as the default exception to ADR 0009's safe-default
+posture. Both selected and opt-out compositions must remain checked. Machine
+execution is outside Miri's supported execution model; the concrete ABI,
+independent publication verification, compiler receipt mutation rejection,
+loader fault tests and actual scheduled execution laws qualify this boundary.
+This grants no exception to other unsafe algorithms or later live movement.
+
+The C1/C3 recovery goal additionally requires every maintained metric to meet
+its qualified pre-arc or pinned-OTP threshold. Integer lowering laws, artifact
 proofs, a microbenchmark or a faster Fibonacci result cannot accept that goal.
 Use existing same-host workload harnesses and keep raw evidence outside Git.

@@ -34,8 +34,9 @@ claims and late admission qualification. A bounded per-generation service
 binding directory retains shared artifacts and weak callable identities;
 only active invocation retains an ordinary callable lease. The direct
 `execution-word-jit` feature compiles the private resident execution bridge and
-fresh paired factory. It remains off by default pending qualification under
-ADR 0053. `LegacyOwningAbi12` is ineligible for runtime binding.
+fresh paired factory. It remains off by default while the bounded candidate
+under ADR 0053 awaits same-source measurement and integrated acceptance.
+`LegacyOwningAbi12` is ineligible for runtime binding.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
@@ -102,7 +103,7 @@ Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-jit-cranelift` lowers supported `dreamvm-ir::DreamModule` regions
 to closed native objects with Cranelift. Admission, artifact inspection and the selected prepared producer remain
-available. The default-off private bridge supplies actual binding and invocation
+available. The selected private bridge supplies actual binding and invocation
 consumers under the original resident execution loan. BEAM semantics and reduction costs remain canonical
 interpreter definitions. Unsupported regions produce typed admission errors.
 
@@ -1792,7 +1793,9 @@ transient allocation peak or authorize invocation.
 
 ### Private resident execution bridge
 
-The direct `execution-word-jit` feature remains off by default. Its fresh
+The direct `execution-word-jit` feature remains off by default while its
+bounded default candidate awaits the gates in ADR 0053. Disabling default
+features retains the original lifecycle-only factory and interpreter. Its fresh
 per-VM factory constructs the original lifecycle owner and a weak executor
 paired with that same service. Owned artifact hits bind without rebuilding a
 compiler Context. Cold requests remain nonblocking and continue bytecode while
@@ -1880,7 +1883,7 @@ and does not replace the existing profile differential oracle.
 
 Cold local-call observation preserves the original compiler's eighth-call
 threshold. Its row types, directory storage and physical accounting compile
-only with the direct `execution-word-jit` feature; the default lifecycle
+only with the direct `execution-word-jit` feature; the opt-out lifecycle
 composition allocates no observation directory. The paired service preadmits
 a fixed directory bounded by its existing entry ceiling; each row observes an
 exact callable generation weakly
@@ -1905,3 +1908,11 @@ requires collection before the first post-request native resume, and checks
 that the second ordinary apply reuses those roots to return both exact results.
 The continuation contains scalar control and exact code owners; heap roots
 stay in the interpreter's original inventory below the native frame base.
+
+Cold observation lookup compares source, entry and arity before exact weak
+callable identity. Existing rows do not scan generation expiry; a lookup miss
+prunes expired rows before bounded directory admission. This changes no row
+policy or accounting. Ready-entry lookup first requires the original owned
+production packet and text, then uses the module's indexed function lookup
+with exact entry-label offset and arity checks. Positive eligibility still
+comes only from that retained text's selected entry definition.

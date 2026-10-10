@@ -1354,7 +1354,7 @@ pub struct CallableGenerationObserver {
 impl CallableGenerationObserver {
     /// Compare with the exact allocation retained by an admitted activation.
     pub fn matches(&self, lease: &CallableGenerationLease) -> bool {
-        Weak::ptr_eq(&self.record, &Arc::downgrade(&lease.record))
+        core::ptr::eq(self.record.as_ptr(), Arc::as_ptr(&lease.record))
     }
 
     /// Observe whether the original generation still has a strong owner.
