@@ -395,6 +395,8 @@ struct MapUpdatePostCollectionAuthority<'roots> {
 
     semantic_roots_len: usize,
 
+    pending_point_roots_len: usize,
+
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
 }
 
@@ -5742,12 +5744,13 @@ impl<'roots> RootInventory<'roots> {
         } = self;
         let map_update_range = ranges.ranges[RootCategory::ResidentMapUpdate.index()];
         let mut post_collection = match _zero_roots.map_update_post_collection.take() {
-            Some(authority) => ProcessRegionPostCollection::map_update(
+            Some(authority) => ProcessRegionPostCollection::map_update_with_pending_point_roots(
                 authority.update_generation,
                 map_update_range.start,
                 map_update_range.len,
                 authority.roots_len,
                 authority.semantic_roots_len,
+                authority.pending_point_roots_len,
                 authority.workspace,
             ),
             None => {
@@ -6013,7 +6016,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 sink.root(category, slot);
             }
         },
-        |update_generation, roots_len, semantic_roots_len, workspace| {
+        |update_generation, roots_len, semantic_roots_len, pending_point_roots_len, workspace| {
             assert!(
                 map_update_post_collection.is_none(),
                 "one interpreter owns at most one map-update workspace"
@@ -6022,6 +6025,7 @@ fn visit_execution<'roots, const HEAP_BEARING_ONLY: bool>(
                 update_generation,
                 roots_len,
                 semantic_roots_len,
+                pending_point_roots_len,
                 workspace,
             });
         },

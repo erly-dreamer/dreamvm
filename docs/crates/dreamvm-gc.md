@@ -866,3 +866,9 @@ the owning interpreter holder's complete inventory. Root visitation changes
 only those slots, not the original publication observation or point recipe.
 Moving or collection therefore does not make a stale point installable; the
 consumer retains the existing same-publication check and promotion recovery.
+
+The map-update postcollection hook retains the exact unpublished point-root
+suffix count separately from operand and semantic roots. Collection rewrites
+that suffix in the same category, while candidate workspace refresh receives
+only its original operand and semantic prefix. The separate result stays at
+its original ordinal; a pending receipt never changes semantic root roles.

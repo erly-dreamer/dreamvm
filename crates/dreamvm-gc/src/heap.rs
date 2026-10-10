@@ -7114,6 +7114,7 @@ struct ProcessRegionMapUpdatePostCollection<'roots> {
     category_start: usize,
     roots_len: usize,
     semantic_roots_len: usize,
+    pending_point_roots_len: usize,
     workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
 }
 
@@ -7223,9 +7224,43 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
         semantic_roots_len: usize,
         workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
     ) -> Self {
+        Self::map_update_with_pending_point_roots(
+            update_generation,
+            category_start,
+            category_len,
+            roots_len,
+            semantic_roots_len,
+            0,
+            workspace,
+        )
+    }
+
+    /// Bind the original map workspace and its unpublished point-root suffix.
+    ///
+    /// The suffix contains only the original local current-map, key and value
+    /// slots; semantic workspace ordinals still name the unchanged prefix.
+    ///
+    /// # Panics
+    /// Panics if the suffix is neither empty nor one complete point, or if
+    /// checked category geometry disagrees with the original holder inventory.
+    #[must_use]
+    pub fn map_update_with_pending_point_roots(
+        update_generation: u64,
+        category_start: usize,
+        category_len: usize,
+        roots_len: usize,
+        semantic_roots_len: usize,
+        pending_point_roots_len: usize,
+        workspace: &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
+    ) -> Self {
+        assert!(
+            matches!(pending_point_roots_len, 0 | 3),
+            "one pending point retains exactly its original local root cohort"
+        );
         let expected = roots_len
             .checked_add(semantic_roots_len)
             .and_then(|count| count.checked_add(1))
+            .and_then(|count| count.checked_add(pending_point_roots_len))
             .expect("map-update collection category length fits usize");
         assert_eq!(
             category_len, expected,
@@ -7237,6 +7272,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
                 category_start,
                 roots_len,
                 semantic_roots_len,
+                pending_point_roots_len,
                 workspace,
             }),
             map_query: None,
@@ -7412,6 +7448,7 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
                 .roots_len
                 .checked_add(map_update.semantic_roots_len)
                 .and_then(|count| count.checked_add(1))
+                .and_then(|count| count.checked_add(map_update.pending_point_roots_len))
                 .expect("map-update collection category length fits usize");
             let category_end = map_update
                 .category_start
@@ -7421,7 +7458,13 @@ impl<'roots> ProcessRegionPostCollection<'roots> {
                 .get(map_update.category_start..category_end)
                 .expect("verified map-update category remains in rewritten roots");
             let (roots, tail) = category.split_at(map_update.roots_len);
-            let (semantic_roots, result) = tail.split_at(map_update.semantic_roots_len);
+            let (semantic_roots, tail) = tail.split_at(map_update.semantic_roots_len);
+            let (result, pending_point_roots) = tail.split_at(1);
+            assert_eq!(
+                pending_point_roots.len(),
+                map_update.pending_point_roots_len,
+                "the original pending point remains a distinct root suffix"
+            );
             assert_eq!(
                 result.len(),
                 1,

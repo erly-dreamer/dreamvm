@@ -54229,6 +54229,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             u64,
             usize,
             usize,
+            usize,
             &'roots mut PreparedMapUpdateCandidateSemanticWorkspace,
         ),
         retain_map_query: impl FnOnce(
@@ -54375,6 +54376,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         visit(InterpreterExecutionRootRole::ResidentMapUpdate, root);
                     }
                     visit(InterpreterExecutionRootRole::ResidentMapUpdate, result);
+                    let pending_point_roots_len =
+                        pending_point.as_ref().map_or(0, |point| point.root_count());
                     if let Some(point) = pending_point {
                         point.visit_roots_mut(|root| {
                             visit(InterpreterExecutionRootRole::ResidentMapUpdate, root);
@@ -54384,6 +54387,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         generation.get(),
                         roots_len,
                         semantic_roots_len,
+                        pending_point_roots_len,
                         candidate_semantics,
                     );
                 }
@@ -84922,7 +84926,7 @@ mod tests {
                     visits += 1;
                 }
             },
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
             |_, _, _, _| {},
             |_, _, _, _| {},
             |_, _, _, _, _| {},
@@ -85404,7 +85408,7 @@ mod tests {
                     assert_eq!(*slot, nil, "committed tail frame retains a physical Y root");
                 }
             },
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
             |_, _, _, _| {},
             |_, _, _, _| {},
             |_, _, _, _, _| {},
@@ -85568,7 +85572,7 @@ mod tests {
                     }
                 }
             },
-            |_generation, _roots, _semantic, _workspace| {},
+            |_generation, _roots, _semantic, pending_point_roots_len, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _source, _start, _semantic, _workspace| {},
@@ -86436,7 +86440,7 @@ mod tests {
         process.visit_execution_roots_mut(
             InterpreterExecutionRootLifecycle::Running { x_extent, y_extent },
             |_role, _slot| {},
-            |_generation, _roots, _semantic, _workspace| {},
+            |_generation, _roots, _semantic, pending_point_roots_len, _workspace| {},
             |generation, roots, semantic, workspace| {
                 assert!(workspace.is_clear());
                 query_receipt = Some((generation, roots, semantic));
@@ -86610,7 +86614,7 @@ mod tests {
                     visited.push(*slot);
                 }
             },
-            |_generation, _roots, _semantic, _workspace| {},
+            |_generation, _roots, _semantic, pending_point_roots_len, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _roots, _semantic, _workspace| {},
             |_generation, _source, _start, _semantic, _workspace| {},
@@ -88454,7 +88458,7 @@ mod tests {
                     *root = rewritten;
                 }
             },
-            |_, _, _, _| {},
+            |_, _, _, _, _| {},
             |_, _, _, _| {},
             |_, _, _, _| {},
             |_, _, _, _, _| {},
@@ -89664,7 +89668,7 @@ mod tests {
                                 rejection = admission.admit(*word).err();
                             }
                         },
-                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
                         |_, _, _, _| {},
                         |_, _, _, _| {},
                         |_, _, _, _, _| {},
