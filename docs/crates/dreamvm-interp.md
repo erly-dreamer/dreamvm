@@ -3041,3 +3041,10 @@ may retain zero capacity; canonical admission replenishes live and cleanup stora
 before effects. Source preparation allocates no replacement vacant buffers.
 Generic invocation still
 uses its original admitted cohort while the lexical-first escape join is pending.
+
+A prepared nonmoving map-point miss remains in the original map-update holder.
+Its local root slots join the existing map-update inventory category and its
+whole-owner flight moves that same boxed allocation and receipt unchanged.
+The receipt's weak publication observation grants no installation authority.
+Collection rewrites its inventoried roots; the consumer must freshly qualify
+the original publication or recover the original promotion before retry.

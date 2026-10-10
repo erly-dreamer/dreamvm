@@ -10898,6 +10898,7 @@ struct ResidentMapUpdateHolder {
     flat_promotion_roles: Vec<usize>,
     flat_promotion_order: Vec<usize>,
     current_result_semantic_ordinal: Option<usize>,
+    pending_point: Option<dreamvm_gc::PreparedProcessRegionMapUpdatePoint>,
     stage: ResidentMapUpdateStage,
 }
 
@@ -33511,6 +33512,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             flat_promotion_roles: Vec::new(),
             flat_promotion_order: Vec::new(),
             current_result_semantic_ordinal: None,
+            pending_point: None,
             stage: ResidentMapUpdateStage::ClassifySource,
         });
         self.next_map_update_generation = generation
@@ -35609,6 +35611,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             flat_promotion_roles: Vec::new(),
             flat_promotion_order: Vec::new(),
             current_result_semantic_ordinal: None,
+            pending_point: None,
             stage: ResidentMapUpdateStage::ClassifySource,
         });
         self.next_map_update_generation = generation
@@ -54300,6 +54303,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         semantic_roots,
                         result,
                         candidate_semantics,
+                        pending_point,
                         ..
                     } = holder;
                     let roots_len = roots.len();
@@ -54311,6 +54315,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         visit(InterpreterExecutionRootRole::ResidentMapUpdate, root);
                     }
                     visit(InterpreterExecutionRootRole::ResidentMapUpdate, result);
+                    if let Some(point) = pending_point {
+                        point.visit_roots_mut(|root| {
+                            visit(InterpreterExecutionRootRole::ResidentMapUpdate, root);
+                        });
+                    }
                     retain_map_update(
                         generation.get(),
                         roots_len,
@@ -54827,6 +54836,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 .len()
                                 .checked_add(holder.semantic_roots.len())
                                 .and_then(|count| count.checked_add(1))
+                                .and_then(|count| {
+                                    count.checked_add(
+                                        holder
+                                            .pending_point
+                                            .as_ref()
+                                            .map_or(0, |point| point.root_count()),
+                                    )
+                                })
                                 .expect("resident map-update root count fits usize")
                         });
                     if let Some(send) = self.selected_send.as_ref() {
@@ -60252,6 +60269,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 flat_promotion_roles: Vec::new(),
                 flat_promotion_order: Vec::new(),
                 current_result_semantic_ordinal: None,
+                pending_point: None,
                 stage: ResidentMapUpdateStage::ClassifySource,
             });
             self.process.next_map_update_generation = generation
@@ -86034,6 +86052,7 @@ mod tests {
             flat_promotion_roles: Vec::new(),
             flat_promotion_order: Vec::new(),
             current_result_semantic_ordinal: None,
+            pending_point: None,
             stage,
         });
         let request = MapUpdateSettlementRequest {
@@ -91492,6 +91511,7 @@ pub(crate) struct ResidentMapUpdateHolderOwnerFlight {
     flat_promotion_roles: Vec<usize>,
     flat_promotion_order: Vec<usize>,
     current_result_semantic_ordinal: Option<usize>,
+    pending_point: Option<dreamvm_gc::PreparedProcessRegionMapUpdatePoint>,
     stage: ResidentMapUpdateStage,
 }
 impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
@@ -91570,9 +91590,10 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             flat_promotion_roles,
             flat_promotion_order,
             current_result_semantic_ordinal,
+            pending_point,
             stage,
         } = self;
-        ResidentMapUpdateHolderOwnerFlight { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, stage }
+        ResidentMapUpdateHolderOwnerFlight { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::withdraw(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, stage }
     }
     fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
         let (candidate_semantics_storage,) = storage;
@@ -91614,9 +91635,10 @@ impl crate::resident_owner_transfer::Custody for ResidentMapUpdateHolder {
             flat_promotion_roles,
             flat_promotion_order,
             current_result_semantic_ordinal,
+            pending_point,
             stage,
         } = source;
-        ResidentMapUpdateHolder { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, stage }
+        ResidentMapUpdateHolder { completion, generation, resume_ip, next_ip, bif_tail, owner, operation, fail, fail_ip, destination, dst, live, y_extent, source, resolved_source_role, pairs, resident_coordinates, activated_values, resolved_activated_roles, destination_root_ordinal, roots, semantic_roots, semantic_root_prefix, semantic_root_admission, result, result_initialized, pair_order, pair_scratch, selections, semantic_plan, source_kind, candidate_semantics: <PreparedMapUpdateCandidateSemanticWorkspace as crate::resident_owner_transfer::Custody>::restore(candidate_semantics, candidate_semantics_storage), resident_candidate_root, flat_promotion_hashes, flat_promotion_roles, flat_promotion_order, current_result_semantic_ordinal, pending_point, stage }
     }
 }
 

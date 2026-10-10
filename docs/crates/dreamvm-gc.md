@@ -860,3 +860,9 @@ dispatch through ProcessTermContext. Their canonical nonmoving preparation,
 final publication checks and construction accounting are unchanged. A fitting
 miss publishes no result and leaves moving construction to the original
 complete-root consumer. No collection occurs within the writer loan.
+
+An unpublished map-point receipt can lend its original local root slots to
+the owning interpreter holder's complete inventory. Root visitation changes
+only those slots, not the original publication observation or point recipe.
+Moving or collection therefore does not make a stale point installable; the
+consumer retains the existing same-publication check and promotion recovery.

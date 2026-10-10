@@ -7841,6 +7841,25 @@ pub struct PreparedProcessRegionMapUpdatePoint {
 }
 
 impl PreparedProcessRegionMapUpdatePoint {
+    /// Count the original local roots retained by this unpublished point.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn root_count(&self) -> usize {
+        self.local_roots.len()
+    }
+
+    /// Visit the original point roots as part of its owning holder inventory.
+    ///
+    /// The publication receipt remains unchanged. Collection can rewrite these
+    /// slots, but installing the receipt still requires fresh publication
+    /// qualification; a stale receipt must return its original promotion.
+    #[doc(hidden)]
+    pub fn visit_roots_mut(&mut self, mut visit: impl FnMut(&mut ExecutionWord)) {
+        for root in &mut self.local_roots {
+            visit(root);
+        }
+    }
+
     /// Recover the move-only promotion if complete inventory cannot open.
     pub fn take_flat_promotion(&mut self) -> Option<dreamvm_term::PreparedMapUpdateFlatPromotion> {
         self.receipt.take_flat_promotion()
