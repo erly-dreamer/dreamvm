@@ -98,6 +98,24 @@ impl TermControlPlan {
     pub fn sites(&self) -> &[TermControlSite] {
         &self.sites
     }
+    /// Requested retained heap payload, including spare plan directory capacity.
+    /// Inline packet storage belongs to its containing artifact owner.
+    /// Returns `None` on checked geometry overflow.
+    pub fn retained_heap_bytes(&self) -> Option<u64> {
+        let sites = self
+            .sites
+            .capacity()
+            .checked_mul(core::mem::size_of::<TermControlSite>())?;
+        let spans = self
+            .read_spans
+            .capacity()
+            .checked_mul(core::mem::size_of::<TermControlReadSpan>())?;
+        u64::try_from(sites.checked_add(spans)?).ok()?.checked_add(
+            crate::integer_recursion_before_instruction::execution_retained_heap_bytes(
+                &self.execution,
+            )?,
+        )
+    }
     /// Source-bound read span starting at this exact original ordinal.
     pub fn read_span(&self, start: u32) -> Option<&TermControlReadSpan> {
         self.read_spans.iter().find(|span| span.start == start)
