@@ -31,8 +31,13 @@ AOT status is unchanged.
 
 Runtime candidate classification recognizes the historical `LegacyOwningAbi12`
 tag and returns `LegacyProductUnavailable` before provider or linked-entry
-resolution. Canonical key and manifest inspection remain available through
-their passive validators. No replacement executable product is selected.
+resolution. [ADR 0053](../decisions/0053-execution-word-integer-native-product.md)
+selects `ExecutionWordIntegerAbi20` with a distinct persistent-key branch that
+requires actual reconstruction and provider-layout fingerprints. The legacy
+constructor cannot create that branch, and strict decoding rejects truncated
+or retagged legacy inputs. Selection does not open runtime execution: the
+complete service binding and production RunLease invocation remain gated.
+Canonical key and manifest inspection remain passive validation surfaces.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
