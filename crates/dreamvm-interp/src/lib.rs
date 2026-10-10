@@ -79223,13 +79223,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     (Failure::RootInventory, promotion)
                 }
             };
-            if let Some(promotion) = promotion {
-                if let Err(failure) = self
+            if let Some(promotion) = promotion
+                && let Err(failure) = self
                     .process
                     .restore_map_update_flat_promotion(&request, selection, promotion)
-                {
-                    return Err(Err(failure));
-                }
+            {
+                return Err(Err(failure));
             }
             Err(Err(failure))
         });
