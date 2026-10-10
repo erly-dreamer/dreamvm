@@ -475,12 +475,24 @@ impl MigrationHome {
 impl MigrationReply {
     /// A target writes exactly one result into the source's original reply seat.
     /// Queue refusal retains that same completed result for the target retry.
-    pub(crate) fn complete(mut self, result: MigrationEnvelope) -> Result<(), Self> {
+    pub(crate) fn complete(
+        mut self,
+        result: MigrationEnvelope,
+        activity: Option<&dreamvm_resources::CrossSchedulerActivity>,
+        home: usize,
+    ) -> Result<(), Self> {
         self.batch.push_prepared(result);
-        self.retry()
+        self.retry(activity, home)
     }
 
-    pub(crate) fn retry(mut self) -> Result<(), Self> {
+    pub(crate) fn retry(
+        mut self,
+        activity: Option<&dreamvm_resources::CrossSchedulerActivity>,
+        home: usize,
+    ) -> Result<(), Self> {
+        if let Some(activity) = activity {
+            activity.record(home);
+        }
         match self.sender.commit_prepared(self.batch) {
             Ok(()) => {
                 self.wake.notify_one();

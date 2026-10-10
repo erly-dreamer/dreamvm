@@ -71855,12 +71855,10 @@ impl ProcessKernel {
                 origin: origin.take().expect("the original pending origin is admitted once"),
                 reply: reply.take().expect("the original reply storage is admitted once"),
             }));
-            publication = Some(sender.commit_prepared(prepared));
-            if publication.as_ref().is_some_and(Result::is_ok) {
-                if let Some(router) = &self.host_op_router {
-                    router.activity.record(router.home);
-                }
+            if let Some(router) = &self.host_op_router {
+                router.activity.record(router.home);
             }
+            publication = Some(sender.commit_prepared(prepared));
             true
         });
         if admitted != Some(true) {
@@ -72136,7 +72134,10 @@ impl ProcessKernel {
             return false;
         };
         match target {
-            TargetMigration::Reply(reply) => match reply.retry() {
+            TargetMigration::Reply(reply) => match reply.retry(
+                self.host_op_router.as_ref().map(|router| router.activity.as_ref()),
+                home.home,
+            ) {
                 Ok(()) => true,
                 Err(reply) => {
                     home.target = Some(TargetMigration::Reply(reply));
@@ -72149,7 +72150,11 @@ impl ProcessKernel {
                 reply,
             } => match custody.into_original_transfer(self.state.term_domain_lease()) {
                 Ok(flight) => {
-                    match reply.complete(MigrationEnvelope::Refused { flight, migration }) {
+                    match reply.complete(
+                        MigrationEnvelope::Refused { flight, migration },
+                        self.host_op_router.as_ref().map(|router| router.activity.as_ref()),
+                        home.home,
+                    ) {
                         Ok(()) => true,
                         Err(reply) => {
                             home.target = Some(TargetMigration::Reply(reply));
@@ -72175,7 +72180,11 @@ impl ProcessKernel {
                     .residents
                     .finish_migration_installation(installation, &mut migration)
                 {
-                    Ok(ack) => match reply.complete(MigrationEnvelope::Installed(ack)) {
+                    Ok(ack) => match reply.complete(
+                        MigrationEnvelope::Installed(ack),
+                        self.host_op_router.as_ref().map(|router| router.activity.as_ref()),
+                        home.home,
+                    ) {
                         Ok(()) => true,
                         Err(reply) => {
                             home.target = Some(TargetMigration::Reply(reply));
