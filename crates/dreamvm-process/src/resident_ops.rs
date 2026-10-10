@@ -1912,7 +1912,9 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
             dreamvm_term::RegionSetPersistentMapPairFailure<core::convert::Infallible>,
         ),
     > {
-        self.try_install_resident_get_map_elements_selection(lease, selection, capability)
+        dreamvm_gc::ProcessTermScope::try_install_resident_get_map_elements_selection(
+            self, lease, selection, capability,
+        )
     }
 
     fn nil(&self) -> ExecutionWord {
