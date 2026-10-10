@@ -87389,8 +87389,9 @@ mod tests {
         ] {
             let refusal = owner.try_rooted_cons_build(&domain.lease, base, |loan| {
                 loan.validate_publication().unwrap();
-                let word =
-                    loan.resolve_atom(original.atom().clone(), &mut |_| Ok::<_, ()>(resolved))?;
+                let word = loan.resolve_atom(original.atom().clone(), &mut |_| {
+                    Ok::<_, ()>(resolved.clone())
+                })?;
                 Ok::<_, TermBuildPlanPreparationRejection<()>>([word, loan.nil()])
             });
             assert!(matches!(
