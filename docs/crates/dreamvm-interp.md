@@ -3127,3 +3127,9 @@ submit that original source but cannot bypass the integer argument gate
 until readiness exists. Integer-only cold calls keep their original early
 small-argument refusal. The existing request, trace exclusion, epoch and
 opcode debit still govern entry after either readiness observation.
+
+The private scoped term component enables only its general-term nomination
+observation. Without that component, integer small-argument refusal stays
+before callable lookup and readiness service work. The owning backend
+forwards this consumer wiring only for its explicit term component; it
+does not change the default product or grant executable invocation.

@@ -433,29 +433,33 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(probe) = ctx.native_local_entry_probe else {
             return Ok(DispatchStep::Continue);
         };
-        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
-        else {
-            return Ok(DispatchStep::Continue);
+        #[cfg(feature = "scoped-term-control-jit")]
+        let term_ready = {
+            let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+            else {
+                return Ok(DispatchStep::Continue);
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            let Some(function) = owner.function_at_ip(target_ip) else {
+                return Ok(DispatchStep::Continue);
+            };
+            if function.arity != arity {
+                return Ok(DispatchStep::Continue);
+            }
+            // A cold request never grants entry into the general term product.
+            probe.should_nominate_term_control(callable, target_ip, arity, self.bif_table)
         };
-        let owner = self.cur_module.owner().dispatch_borrow();
-        let Some(function) = owner.function_at_ip(target_ip) else {
-            return Ok(DispatchStep::Continue);
-        };
-        if function.arity != arity {
-            return Ok(DispatchStep::Continue);
-        }
-        // Only the exact ready sealed term product can bypass the integer
-        // argument shape. Cold submission never grants native entry.
-        let term_ready =
-            probe.should_nominate_term_control(callable, target_ip, arity, self.bif_table);
-        let Some(terms) = ctx.term_context else {
-            return Ok(DispatchStep::Continue);
-        };
+        #[cfg(not(feature = "scoped-term-control-jit"))]
+        let term_ready = false;
         if !term_ready {
-            // Preserve the integer-only cold path's original early refusal.
+            // With term control absent this retains the original integer fast
+            // refusal before callable lookup or any readiness observation.
             if !(1..=2).contains(&arity) {
                 return Ok(DispatchStep::Continue);
             }
+            let Some(terms) = ctx.term_context else {
+                return Ok(DispatchStep::Continue);
+            };
             for index in 0..u16::try_from(arity).expect("the selected entry arity is bounded") {
                 let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
                     return Ok(DispatchStep::Continue);
@@ -469,9 +473,21 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                     return Ok(DispatchStep::Continue);
                 }
             }
-            if !probe.should_nominate(callable, target_ip, arity, self.bif_table) {
-                return Ok(DispatchStep::Continue);
-            }
+        } else if ctx.term_context.is_none() {
+            return Ok(DispatchStep::Continue);
+        }
+        let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+        else {
+            return Ok(DispatchStep::Continue);
+        };
+        let owner = self.cur_module.owner().dispatch_borrow();
+        let Some(function) = owner.function_at_ip(target_ip) else {
+            return Ok(DispatchStep::Continue);
+        };
+        if function.arity != arity
+            || (!term_ready && !probe.should_nominate(callable, target_ip, arity, self.bif_table))
+        {
+            return Ok(DispatchStep::Continue);
         }
         // Observe the epoch before the canonical rows. A later publication
         // either appears under this read guard or invalidates the observed epoch.
