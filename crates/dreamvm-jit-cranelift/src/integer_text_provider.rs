@@ -54,15 +54,24 @@ impl PreparedIntegerTextArtifactBuild {
         bif_table: &BifTable,
         mut runtime: RuntimeIdentity,
     ) -> Result<Self, IntegerTextProviderError> {
-        use crate::execution_word_lowering::RecursiveCallPublicationError as LoweringError;
+        use crate::execution_word_lowering::RecursiveCallPublicationError as Lowering;
         use IntegerTextProviderError as Error;
         let draft = lower_execution_word_integer_body(module, head, bif_table, CallConv::SystemV)
             .map_err(|error| match error {
-            LoweringError::NotRecursion | LoweringError::UnsupportedIntegerBody => {
-                Error::Unsupported
-            }
-            LoweringError::Storage => Error::Allocation,
-            _ => Error::Lowering,
+            // These are immutable closed-product admission restrictions,
+            // not construction failures that a resource retry can repair.
+            Lowering::NotRecursion
+            | Lowering::UnsupportedIntegerBody
+            | Lowering::UnsupportedInitialization
+            | Lowering::UninitializedWord
+            | Lowering::ProofLimit
+            | Lowering::TailFrame => Error::Unsupported,
+            Lowering::Storage => Error::Allocation,
+            Lowering::NotLocalCall
+            | Lowering::NonmemberCall
+            | Lowering::RegisterExtent
+            | Lowering::Offset
+            | Lowering::Semantic => Error::Lowering,
         })?;
         let (body, statepoints) = draft
             .into_context_and_statepoints()

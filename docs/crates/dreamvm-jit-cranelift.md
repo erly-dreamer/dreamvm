@@ -1985,3 +1985,13 @@ heads of that exact callable generation reuse the observation. This grants no
 execution eligibility or callable ownership; reloads qualify independently.
 Allocation, preparation, capacity and worker refusals remain retryable. An owned
 product lacking one requested head remains an entry-specific observation.
+
+Integer product preparation distinguishes immutable admission refusals from
+retryable construction failures. Unsupported initialization, unproved term
+roles, fixed proof-bound exhaustion and a retained tail frame decline the
+closed product before emission. The canonical source scanner skips those
+heads just as it skips unsupported instructions. Storage refusal remains an
+allocation error, while inconsistent semantic facts remain a lowering error;
+neither supplies a terminal negative observation. The existing weak-generation
+source-wide no-definitions result is valid only after every head declines
+with a definite unsupported result.
