@@ -446,7 +446,7 @@ impl ReservedBeamProcess<'_> {
             .prepare_runtime_seat(
                 candidate,
                 &publication,
-                ResidentExecution::Active(ActiveExecution::Beam(Box::new(task))),
+                ResidentExecution::Active(ActiveExecution::Beam(crate::resident_store::BeamTaskOwner::new(task))),
                 InitialMembership::Queued,
             )
             .map_err(|_| DirectSpawnError::SystemLimit)?;
@@ -487,7 +487,7 @@ impl ReservedBeamProcess<'_> {
         let seat = match kernel.residents.prepare_runtime_seat(
             candidate,
             &publication,
-            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task))),
+            ResidentExecution::Active(ActiveExecution::Beam(crate::resident_store::BeamTaskOwner::new(task))),
             InitialMembership::Queued,
         ) {
             Ok(seat) => seat,

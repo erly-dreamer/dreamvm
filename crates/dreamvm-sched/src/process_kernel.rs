@@ -95832,7 +95832,7 @@ mod tests {
             })
             .expect("the relationship fixture initializes under its resident heap");
         lease.replace_execution_for_test(crate::resident_store::ResidentExecution::Active(
-            crate::resident_store::ActiveExecution::Beam(Box::new(crate::Task::new(
+            crate::resident_store::ActiveExecution::Beam(crate::resident_store::BeamTaskOwner::new(crate::Task::new(
                 pid, interp, module,
             ))),
         ));
@@ -97960,7 +97960,7 @@ mod tests {
             InterpreterProcess::new_in_term_scope(pid.clone(), heap)
         });
         lease.replace_execution_for_test(crate::resident_store::ResidentExecution::Active(
-            crate::resident_store::ActiveExecution::Beam(Box::new(crate::Task::new(
+            crate::resident_store::ActiveExecution::Beam(crate::resident_store::BeamTaskOwner::new(crate::Task::new(
                 pid, interp, activated,
             ))),
         ));

@@ -453,10 +453,67 @@ pub(crate) enum PendingBeamIntentHeader {
 pub(crate) enum ActiveExecution {
     Taskless,
     #[cfg(feature = "beam")]
-    Beam(Box<Task<crate::LatencyPolicy>>),
+    Beam(BeamTaskOwner),
     RustHost(HostAttachmentKey),
     #[cfg_attr(feature = "beam", allow(dead_code))]
     Fiber(FiberAttachmentKey),
+}
+
+/// Original one-element Task allocation, reusable without allocation on rollback.
+#[cfg(feature = "beam")]
+pub(crate) struct BeamTaskOwner(Box<[Task<crate::LatencyPolicy>; 1]>);
+
+#[cfg(feature = "beam")]
+impl BeamTaskOwner {
+    pub(crate) fn new(task: Task<crate::LatencyPolicy>) -> Self {
+        Self(Box::new([task]))
+    }
+
+    fn as_ref(&self) -> &Task<crate::LatencyPolicy> {
+        &self.0[0]
+    }
+    fn as_mut(&mut self) -> &mut Task<crate::LatencyPolicy> {
+        &mut self.0[0]
+    }
+
+    fn into_original_storage(
+        self,
+    ) -> (Task<crate::LatencyPolicy>, Vec<Task<crate::LatencyPolicy>>) {
+        let slice: Box<[Task<crate::LatencyPolicy>]> = self.0;
+        let mut storage = slice.into_vec();
+        let task = storage
+            .pop()
+            .expect("one original Task allocation owns its payload");
+        assert_eq!(storage.capacity(), 1);
+        (task, storage)
+    }
+
+    fn refill(
+        mut storage: Vec<Task<crate::LatencyPolicy>>,
+        task: Task<crate::LatencyPolicy>,
+    ) -> Self {
+        assert!(storage.is_empty() && storage.capacity() == 1);
+        storage.push(task);
+        let boxed = storage.into_boxed_slice().try_into().unwrap_or_else(|_| {
+            panic!("the original Task allocation contains exactly one restored payload")
+        });
+        Self(boxed)
+    }
+}
+
+#[cfg(feature = "beam")]
+impl core::ops::Deref for BeamTaskOwner {
+    type Target = Task<crate::LatencyPolicy>;
+    fn deref(&self) -> &Self::Target {
+        self.as_ref()
+    }
+}
+
+#[cfg(feature = "beam")]
+impl core::ops::DerefMut for BeamTaskOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.as_mut()
+    }
 }
 
 /// Exhaustive pending or active execution association.
@@ -887,6 +944,47 @@ pub(crate) struct ResidentBody {
     contents: Option<ResidentBodyContents>,
 }
 
+/// Sole one-element resident allocation, retained empty for source rollback.
+pub(crate) struct ResidentBodyOwner(Box<[ResidentBody; 1]>);
+
+impl core::ops::Deref for ResidentBodyOwner {
+    type Target = ResidentBody;
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl core::ops::DerefMut for ResidentBodyOwner {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
+impl ResidentBodyOwner {
+    fn into_body(self) -> ResidentBody {
+        let slice: Box<[ResidentBody]> = self.0;
+        slice
+            .into_vec()
+            .pop()
+            .expect("one resident allocation owns its payload")
+    }
+
+    #[cfg(feature = "beam")]
+    fn try_empty() -> Result<Self, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let mut storage = Vec::new();
+        storage
+            .try_reserve_exact(1)
+            .map_err(|_| dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        if storage.capacity() != 1 {
+            return Err(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation);
+        }
+        storage.push(ResidentBody { contents: None });
+        Ok(Self(storage.into_boxed_slice().try_into().unwrap_or_else(
+            |_| panic!("one prepared resident allocation owns one empty slot"),
+        )))
+    }
+}
+
 /// Complete payload of the sole body allocation, absent only in transfer custody.
 pub(crate) struct ResidentBodyContents {
     #[cfg(test)]
@@ -1169,7 +1267,7 @@ impl ResidentBody {
         process: Process,
         heap: ProcessHeap,
         mut execution: ResidentExecution,
-    ) -> Box<Self> {
+    ) -> ResidentBodyOwner {
         let (startup_cleanup, startup_drive_gate) = match execution.view_mut() {
             #[cfg(feature = "beam")]
             ResidentExecutionViewMut::PendingSpawn(PendingPlan::BeamFiber {
@@ -1210,7 +1308,7 @@ impl ResidentBody {
                 .bind_drive_gate(gate);
         }
         dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
-            Box::new(Self {
+            ResidentBodyOwner(Box::new([Self {
                 contents: Some(ResidentBodyContents {
                     #[cfg(test)]
                     terminal_status_drop_probe: None,
@@ -1233,7 +1331,7 @@ impl ResidentBody {
 
                     heap,
                 }),
-            })
+            }]))
         })
     }
 
@@ -1264,7 +1362,7 @@ struct ResidentSlot {
     directory_generation: Option<DirectoryGeneration>,
     route_epoch: Option<RouteEpoch>,
     resident_generation: ResidentGeneration,
-    body: Option<Box<ResidentBody>>,
+    body: Option<ResidentBodyOwner>,
     membership: Membership,
     slot_generation: SlotGeneration,
 }
@@ -1296,7 +1394,7 @@ impl ResidentSlot {
         let _: &Option<DirectoryGeneration> = directory_generation;
         let _: &Option<RouteEpoch> = route_epoch;
         let _: &ResidentGeneration = resident_generation;
-        let _: &Option<Box<ResidentBody>> = body;
+        let _: &Option<ResidentBodyOwner> = body;
         let _: &Membership = membership;
         let _: &SlotGeneration = slot_generation;
         let _: fn(&ResidentBody) = ResidentBody::assert_gc_field_contract;
@@ -1413,14 +1511,14 @@ impl PreparedMigrationResidentSeat<'_> {
     )]
     pub(crate) fn publish<'route>(
         self,
-        body: Box<ResidentBody>,
+        body: ResidentBodyOwner,
         activation: dreamvm_process::PreparedPidMigrationActivation<'route>,
     ) -> Result<
         ResidentMigrationDestinationAck,
         (
             ResidentSeatError,
             Self,
-            Box<ResidentBody>,
+            ResidentBodyOwner,
             dreamvm_process::PreparedPidMigrationActivation<'route>,
         ),
     > {
@@ -1901,9 +1999,9 @@ impl PreparedResidentSeat<'_> {
     #[cfg(test)]
     pub(crate) fn publish(
         self,
-        body: Box<ResidentBody>,
+        body: ResidentBodyOwner,
         membership: InitialMembership,
-    ) -> Result<ResidentAddress, (ResidentSeatError, Box<ResidentBody>)> {
+    ) -> Result<ResidentAddress, (ResidentSeatError, ResidentBodyOwner)> {
         if body.process.pid != self.pid {
             return Err((ResidentSeatError::ProcessIdentity, body));
         }
@@ -1933,7 +2031,7 @@ impl PreparedResidentSeat<'_> {
 
     fn publish_validated(
         self,
-        body: Box<ResidentBody>,
+        body: ResidentBodyOwner,
         enqueue: Option<EnqueuePlan>,
     ) -> ResidentAddress {
         let Self {
@@ -2144,7 +2242,7 @@ impl ResidentStore {
     pub(crate) fn withdraw_migration(
         &mut self,
         route: &ResolvedPidRoute,
-    ) -> Result<(ResidentMigrationSource, Box<ResidentBody>), ResidentSeatError> {
+    ) -> Result<(ResidentMigrationSource, ResidentBodyOwner), ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
@@ -2255,14 +2353,14 @@ impl ResidentStore {
     pub(crate) fn restore_migration(
         &mut self,
         source: ResidentMigrationSource,
-        body: Box<ResidentBody>,
+        body: ResidentBodyOwner,
         restoration: &dreamvm_process::PreparedPidMigrationRestoration<'_>,
     ) -> Result<
         (),
         (
             ResidentSeatError,
             ResidentMigrationSource,
-            Box<ResidentBody>,
+            ResidentBodyOwner,
         ),
     > {
         let validate = || {
@@ -6309,7 +6407,7 @@ impl ResidentStore {
         address: ResidentAddress,
         lease_generation: LeaseGeneration,
         origin: LeaseOrigin,
-        body: Box<ResidentBody>,
+        body: ResidentBodyOwner,
     ) {
         assert!(
             self.recovery.is_none(),
@@ -6494,7 +6592,7 @@ pub(crate) struct RunLease<'store> {
     address: ResidentAddress,
     lease_generation: LeaseGeneration,
     origin: LeaseOrigin,
-    body: Option<Box<ResidentBody>>,
+    body: Option<ResidentBodyOwner>,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
@@ -6586,7 +6684,7 @@ impl PendingBeamIntentClaim<'_, '_> {
         );
         let prior = std::mem::replace(
             &mut self.lease.body_mut().execution,
-            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task))),
+            ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::new(task))),
         );
         assert!(
             matches!(prior, ResidentExecution::Active(ActiveExecution::Taskless)),
@@ -8001,7 +8099,7 @@ impl<'store> RunLease<'store> {
             return false;
         }
         self.body_mut().execution =
-            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task)));
+            ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::new(task)));
         self.process_mut().flags.is_fiber = true;
         self.process_mut().status = ProcessStatus::TrapWaiting;
         // Do not leave an active fiber at the shared spawn FIFO front, where
@@ -9565,7 +9663,7 @@ struct PeerWithdrawal<'store> {
     address: ResidentAddress,
     lease_generation: LeaseGeneration,
     origin: LeaseOrigin,
-    body: Option<Box<ResidentBody>>,
+    body: Option<ResidentBodyOwner>,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
@@ -9584,7 +9682,7 @@ struct WithdrawnPeer {
     address: ResidentAddress,
     lease_generation: LeaseGeneration,
     origin: LeaseOrigin,
-    body: Option<Box<ResidentBody>>,
+    body: Option<ResidentBodyOwner>,
 }
 
 impl<'store> PeerPairWithdrawal<'store> {
@@ -10126,7 +10224,7 @@ impl Drop for PeerWithdrawal<'_> {
 pub(crate) struct CloseTransaction<'store> {
     store: &'store mut ResidentStore,
     address: ResidentAddress,
-    body: Option<Box<ResidentBody>>,
+    body: Option<ResidentBodyOwner>,
     directory_claim: Option<ResidentCloseClaim>,
     _thread_bound: PhantomData<Rc<()>>,
 }
@@ -10276,7 +10374,7 @@ impl CloseTransaction<'_> {
     }
 }
 
-fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<()> {
+fn drop_terminal_resident_body(body: ResidentBodyOwner) -> std::thread::Result<()> {
     let ResidentBodyContents {
         #[cfg(test)]
         terminal_status_drop_probe,
@@ -10299,6 +10397,7 @@ fn drop_terminal_resident_body(body: Box<ResidentBody>) -> std::thread::Result<(
 
         heap,
     } = body
+        .into_body()
         .contents
         .expect("terminal destruction owns its complete body");
     let mut first = None;
@@ -10445,7 +10544,7 @@ mod tests {
         fn body(
             &mut self,
             priority: ProcessPriority,
-        ) -> (Pid, DirectoryGeneration, Box<ResidentBody>) {
+        ) -> (Pid, DirectoryGeneration, ResidentBodyOwner) {
             self.body_with_opts(priority, SpawnOpts::default())
         }
 
@@ -10453,7 +10552,7 @@ mod tests {
             &mut self,
             priority: ProcessPriority,
             opts: SpawnOpts,
-        ) -> (Pid, DirectoryGeneration, Box<ResidentBody>) {
+        ) -> (Pid, DirectoryGeneration, ResidentBodyOwner) {
             let reserved =
                 ProcessState::reserve_direct_process(&mut self.table, opts, self.store.home())
                     .expect("the fixture reserves one exact process owner");
@@ -10467,7 +10566,7 @@ mod tests {
                 .expect("the fixture retains its exact directory token");
             process.flags.priority = priority;
             #[cfg(feature = "beam")]
-            let execution = ResidentExecution::Active(ActiveExecution::Beam(Box::new(
+            let execution = ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::new(
                 active_beam_task(&pid, &self.table, &mut heap),
             )));
             #[cfg(not(feature = "beam"))]
@@ -10572,7 +10671,7 @@ mod tests {
         let body = lease.body_mut().contents.as_mut().unwrap();
         let task = active_beam_task(&body.process.pid, table, &mut body.heap);
         lease.body_mut().execution =
-            ResidentExecution::Active(ActiveExecution::Beam(Box::new(task)));
+            ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::new(task)));
     }
 
     fn runtime_state_and_store(home: usize) -> (ProcessState, ResidentStore) {
