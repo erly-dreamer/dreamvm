@@ -1183,3 +1183,10 @@ bound. The bound still validates all cold payloads and attachment markers;
 reachable payload and binary accounting checks retain the original traversal.
 Collection and replacement retain their eager worklist reservation. No trace
 or validation proof survives the append preparation.
+
+Fragment import laws distinguish fitting append from replacement. Physical
+allocation checks include the selected young-word capacity, packed start marks,
+cold directory and aligned vacant typed-record reserve. Stopped-growth fixtures
+grow beyond the imported owner's actual capacities. The root-rewriting batch
+law starts with a full bounded word section so its next import necessarily
+moves; its stale-word rejection remains required.

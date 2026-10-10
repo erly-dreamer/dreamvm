@@ -65520,6 +65520,46 @@ mod tests {
         }
     }
 
+    // Check physical storage independently from the requested-byte receipt.
+    // Amortized capacity and vacant typed-record storage are real allocation.
+    fn assert_fragment_reserved_geometry(owner: &RegionSetOwner, young_capacity: usize) -> usize {
+        let source = LiveB5Source::open(owner).unwrap();
+        let descriptor = source.descriptor;
+        assert_eq!(descriptor.young_capacity, young_capacity);
+        let mut layout = Layout::new::<B5Header>();
+        for section in [
+            Layout::new::<CanonicalDescriptor>(),
+            Layout::array::<ObjectStorageWord>(descriptor.young_capacity).unwrap(),
+            Layout::array::<u8>(descriptor.young_capacity.div_ceil(STARTS_PER_BYTE)).unwrap(),
+            Layout::array::<ObjectStorageWord>(descriptor.old_capacity).unwrap(),
+            Layout::array::<u8>(descriptor.old_capacity.div_ceil(STARTS_PER_BYTE)).unwrap(),
+            Layout::array::<ColdDescriptorSlot>(descriptor.cold_capacity).unwrap(),
+        ] {
+            layout = layout.extend(section).unwrap().0;
+        }
+        for kind in source.record_kinds() {
+            layout = layout.extend(kind.layout()).unwrap().0;
+        }
+        let vacant_record_extent = DescriptorRecordKind::ALL
+            .iter()
+            .map(|kind| kind.layout().size() + kind.layout().align() - 1)
+            .max()
+            .unwrap();
+        let reserve = (descriptor.cold_capacity - descriptor.cold_len) * vacant_record_extent;
+        let record_end = layout.size();
+        layout = layout
+            .extend(Layout::array::<u8>(reserve).unwrap())
+            .unwrap()
+            .0;
+        let expected_bytes = layout.pad_to_align().size();
+        assert_eq!(
+            source.unused_record_reserve().unwrap(),
+            expected_bytes - record_end
+        );
+        assert_eq!(owner.requested_bytes().unwrap(), expected_bytes);
+        expected_bytes
+    }
+
     #[test]
     fn fragment_heap_copy_installs_inline_binary_families_without_a_cold_owner() {
         for (kind, bit_len, data) in [
@@ -65562,15 +65602,7 @@ mod tests {
                 })
             ));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(
-                projection.requested_bytes,
-                match data.len() {
-                    0 => 136,
-                    1 => 144,
-                    8 => 200,
-                    _ => unreachable!("the inline boundary cohort is closed"),
-                }
-            );
+            assert_fragment_reserved_geometry(&success.owner, 64);
             assert_eq!(projection.descriptor.young_len, 3 + data.len());
             assert_eq!(projection.descriptor.cold_len, 0);
             assert_eq!(projection.direct_words[0].2, DirectStartShape::Boxed);
@@ -65623,7 +65655,7 @@ mod tests {
         assert_eq!(success.exported_roots.len(), 2);
         assert_eq!(success.exported_roots[0], success.exported_roots[1]);
         let projection = owner_projection_state(&success.owner);
-        assert_eq!(projection.requested_bytes, 224);
+        assert_fragment_reserved_geometry(&success.owner, 64);
         assert_eq!(projection.descriptor.young_len, 6);
         assert_eq!(projection.descriptor.cold_len, 1);
         assert_eq!(projection.direct_words[0].2, DirectStartShape::Boxed);
@@ -65834,7 +65866,7 @@ mod tests {
             ));
             assert_eq!(success.exported_roots[1], external_word(2));
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 272);
+            assert_fragment_reserved_geometry(&success.owner, 64);
             assert_eq!(projection.descriptor.young_len, 6);
             assert_eq!(projection.descriptor.cold_len, 2);
             assert!(matches!(
@@ -65868,7 +65900,7 @@ mod tests {
     fn fragment_heap_copy_resource_import_has_exact_inhabited_layout_delta() {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
-        for (resource_count, expected_bytes, expected_cold_len) in [(1, 312, 2), (2, 344, 3)] {
+        for (resource_count, expected_cold_len) in [(1, 2), (2, 3)] {
             let owner = RegionSetOwner::build(
                 &domain.lease,
                 FreshB5Input {
@@ -65903,10 +65935,14 @@ mod tests {
                 .install_fragment_copy(&domain.lease, existing_roots, transit)
                 .unwrap_or_else(|_| panic!("the inhabited Resource import must install"));
             let after = owner_projection_state(&success.owner);
-            assert_eq!(after.requested_bytes, expected_bytes);
+            assert_fragment_reserved_geometry(&success.owner, 7);
             assert_eq!(
                 after.requested_bytes - before.requested_bytes,
                 resource_count * size_of::<ResidentResourceDescriptor>()
+                    + LiveB5Source::open(&success.owner)
+                        .unwrap()
+                        .unused_record_reserve()
+                        .unwrap()
             );
             assert_eq!(after.descriptor.young_len, 3);
             assert_eq!(after.descriptor.young_capacity, 7);
@@ -66041,11 +66077,15 @@ mod tests {
             .install_fragment_copy(&domain.lease, Box::new([]), transit)
             .unwrap_or_else(|_| panic!("one inhabited MagicRef import must install"));
         let after = owner_projection_state(&success.owner);
-        assert_eq!(after.requested_bytes, 344);
+        assert_fragment_reserved_geometry(&success.owner, 7);
         assert_eq!(
             after.requested_bytes - before.requested_bytes,
-            size_of::<ResidentMagicRefDescriptor>(),
-            "the pre-reserved cold slot leaves only the 64-byte record delta"
+            size_of::<ResidentMagicRefDescriptor>()
+                + LiveB5Source::open(&success.owner)
+                    .unwrap()
+                    .unused_record_reserve()
+                    .unwrap(),
+            "the allocation includes typed storage for the vacant cold slots"
         );
         assert_eq!(after.descriptor.cold_len, 2);
         assert_eq!(after.descriptor.cold_capacity, 4);
@@ -67169,7 +67209,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("unaligned leased BitBinary copy must succeed"));
             assert_eq!(success.imported_allocation_words, 8);
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 224);
+            assert_fragment_reserved_geometry(&success.owner, 64);
             assert_eq!(
                 projection.direct_words[0].3,
                 ObjectStorageWord::header(ObjectKind::BitBinary, 5).unwrap()
@@ -67197,7 +67237,7 @@ mod tests {
                 .unwrap_or_else(|_| panic!("distinct leased loci must copy"));
             assert_eq!(success.imported_allocation_words, 16);
             let projection = owner_projection_state(&success.owner);
-            assert_eq!(projection.requested_bytes, 336);
+            assert_fragment_reserved_geometry(&success.owner, 64);
             assert_eq!(projection.descriptor.young_len, 12);
             assert_eq!(projection.descriptor.cold_len, 2);
             assert_ne!(success.exported_roots[0], success.exported_roots[1]);
@@ -67333,10 +67373,9 @@ mod tests {
             .install_fragment_copy(&domain.lease, existing_roots, transit)
             .unwrap_or_else(|_| panic!("the inhabited binary import must install"));
         let after = owner_projection_state(&success.owner);
-        assert_eq!(after.requested_bytes, 344);
-        assert_eq!(after.requested_bytes - before.requested_bytes, 64);
+        assert_fragment_reserved_geometry(&success.owner, 64);
         assert_eq!(after.descriptor.young_len, 9);
-        assert_eq!(after.descriptor.young_capacity, 9);
+        assert_eq!(after.descriptor.young_capacity, 64);
         assert_eq!(after.descriptor.cold_len, 2);
         assert_eq!(after.descriptor.cold_capacity, 4);
         assert_eq!(success.existing_roots.len(), 2);
@@ -67583,14 +67622,15 @@ mod tests {
             let success = owner
                 .install_fragment_copy(&domain.lease, Box::new([]), transit)
                 .unwrap_or_else(|_| panic!("the frozen owner form must install"));
+            let descriptor = owner_projection_state(&success.owner).descriptor;
             let grown = success
                 .owner
                 .grow_stopped(
                     success.exported_roots,
                     B5Growth {
-                        young_capacity: 12,
-                        old_capacity: 0,
-                        cold_capacity: 3,
+                        young_capacity: descriptor.young_capacity + 1,
+                        old_capacity: descriptor.old_capacity,
+                        cold_capacity: descriptor.cold_capacity + 1,
                     },
                 )
                 .ok()
@@ -67777,7 +67817,17 @@ mod tests {
     fn production_fragment_batch_install_rewrites_existing_roots_and_publishes_aliases_once() {
         let domain = Domain::new();
         let fragments = HamtFragmentDomain::new(&domain.vm);
-        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input_with_capacity(0, 4, DirectStartShape::Boxed),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
         let (existing_fragment, existing_probe) = fragments.sealed_two_root_alias_graph();
         let transit = owner
             .prepare_fragment_heap_copy_transit(&domain.lease, existing_fragment)
@@ -76197,9 +76247,17 @@ mod tests {
         };
 
         assert_funs(&success.owner, &success.exported_roots);
+        let descriptor = owner_projection_state(&success.owner).descriptor;
         let grown = success
             .owner
-            .grow_stopped(success.exported_roots, RELOCATION_GROWTH)
+            .grow_stopped(
+                success.exported_roots,
+                B5Growth {
+                    young_capacity: descriptor.young_capacity + 1,
+                    old_capacity: descriptor.old_capacity + 1,
+                    cold_capacity: descriptor.cold_capacity + 1,
+                },
+            )
             .unwrap_or_else(|failure| panic!("Fun growth rejected: {:?}", failure.rejection));
         assert_funs(&grown.owner, &grown.roots);
         let collected = grown

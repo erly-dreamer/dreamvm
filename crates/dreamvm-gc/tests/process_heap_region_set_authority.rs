@@ -978,7 +978,7 @@ fn same_vm_owned_term_install_resolves_atoms_and_preserves_shared_sources() {
             )
         })
         .unwrap();
-    let stale_existing = existing;
+    let original_existing = existing; // Fitting imports retain these canonical roots.
     let policy_before = destination.observation();
     let mut installed = destination.with_term_scope(|scope| scope.nil());
     let mut shared_resolver_calls = 0_usize;
@@ -1026,8 +1026,12 @@ fn same_vm_owned_term_install_resolves_atoms_and_preserves_shared_sources() {
         policy_before.min_bin_vheap_size
     );
     destination.with_term_scope(|mut scope| {
-        for stale in stale_existing {
-            assert!(scope.with_term_ref(stale, |_| ()).is_err());
+        assert_eq!(
+            existing, original_existing,
+            "a fitting import preserves its original owner"
+        );
+        for original_root in original_existing {
+            assert!(scope.with_term_ref(original_root, |_| ()).is_ok());
         }
         scope
             .with_term_ref(installed, |tuple| {
@@ -1648,7 +1652,7 @@ fn same_vm_owned_term_cohort_installs_aliases_and_immediates_atomically() {
             .install_prepared_fragment(sealed_two_root_fragment(&fragment_domain), &mut existing)
     })
     .unwrap();
-    let stale_existing = existing;
+    let original_existing = existing; // Fitting imports retain these canonical roots.
     let policy_before = heap.observation();
     let mut outputs =
         heap.with_term_scope(|scope| [scope.nil(), scope.nil(), scope.nil(), scope.nil()]);
@@ -1702,8 +1706,12 @@ fn same_vm_owned_term_cohort_installs_aliases_and_immediates_atomically() {
         policy_before.min_bin_vheap_size
     );
     heap.with_term_scope(|mut scope| {
-        for stale in stale_existing {
-            assert!(scope.with_term_ref(stale, |_| ()).is_err());
+        assert_eq!(
+            existing, original_existing,
+            "a fitting import preserves its original owner"
+        );
+        for original_root in original_existing {
+            assert!(scope.with_term_ref(original_root, |_| ()).is_ok());
         }
         scope
             .with_term_ref_pair(outputs[0], outputs[1], |tuple, cons| {
@@ -1900,7 +1908,7 @@ fn same_vm_owned_term_import_batch_commits_distinct_sources_once() {
             .install_prepared_fragment(sealed_two_root_fragment(&fragment_domain), &mut existing)
     })
     .unwrap();
-    let stale_existing = existing;
+    let original_existing = existing; // Fitting imports retain these canonical roots.
     let policy_before = heap.observation();
     let mut outputs = heap.with_term_scope(|scope| {
         [
@@ -1969,8 +1977,12 @@ fn same_vm_owned_term_import_batch_commits_distinct_sources_once() {
         policy_before.min_bin_vheap_size
     );
     heap.with_term_scope(|mut scope| {
-        for stale in stale_existing {
-            assert!(scope.with_term_ref(stale, |_| ()).is_err());
+        assert_eq!(
+            existing, original_existing,
+            "a fitting import preserves its original owner"
+        );
+        for original_root in original_existing {
+            assert!(scope.with_term_ref(original_root, |_| ()).is_ok());
         }
         for rewritten in existing {
             scope.with_term_ref(rewritten, |_| ()).unwrap();
@@ -2198,7 +2210,7 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
             )
         })
         .unwrap();
-    let stale_existing = existing;
+    let original_existing = existing; // Fitting imports retain these canonical roots.
     let mut installed = destination.with_term_scope(|scope| scope.nil());
     destination
         .with_term_scope(|mut scope| {
@@ -2215,10 +2227,13 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
             installer.install_prepared_detached_term(detached, &mut installed)
         })
         .unwrap();
-    assert_ne!(existing, stale_existing);
+    assert_eq!(
+        existing, original_existing,
+        "a fitting import preserves its original owner"
+    );
     destination.with_term_scope(|mut scope| {
-        for stale in stale_existing {
-            assert!(scope.with_term_ref(stale, |_| ()).is_err());
+        for original_root in original_existing {
+            assert!(scope.with_term_ref(original_root, |_| ()).is_ok());
         }
         scope
             .with_term_ref_pair(existing[0], existing[1], |tuple, cons| {
@@ -2247,7 +2262,7 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
     let mailbox = detach_source().into_mailbox();
     let mut payload = destination.with_term_scope(|scope| scope.nil());
     let mut label = destination.with_term_scope(|scope| scope.nil());
-    let stale_before_mailbox = existing;
+    let original_before_mailbox = existing;
     destination
         .with_term_scope(|mut scope| {
             let installer = scope
@@ -2265,10 +2280,15 @@ fn detached_selected_fragment_root_installs_only_the_reply_body() {
             installer.install_prepared_mailbox_cohort(mailbox, &mut payload, Some(&mut label))
         })
         .unwrap();
-    assert_ne!(existing, stale_before_mailbox);
     destination.with_term_scope(|mut scope| {
-        for stale in stale_before_mailbox {
-            assert!(scope.with_term_ref(stale, |_| ()).is_err());
+        // A fitting Ref import retains the owner; an actual miss replaces it.
+        // Each original root remains valid exactly when it was not rewritten.
+        for (original_root, current_root) in original_before_mailbox.into_iter().zip(existing) {
+            assert_eq!(
+                scope.with_term_ref(original_root, |_| ()).is_ok(),
+                original_root == current_root
+            );
+            scope.with_term_ref(current_root, |_| ()).unwrap();
         }
         scope
             .with_term_ref_pair(existing[0], existing[1], |tuple, cons| {
@@ -2446,7 +2466,7 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
                 )
             })
             .unwrap();
-        let stale = existing;
+        let original_existing = existing;
         let mut payload = destination.with_term_scope(|scope| scope.nil());
         let mut label = destination.with_term_scope(|scope| scope.nil());
         let commit = destination
@@ -2465,10 +2485,13 @@ fn detached_mailbox_cohort_installs_inline_and_mixed_roles_atomically() {
             })
             .unwrap();
         assert_eq!(commit.report.exported_roots, 1);
-        assert_ne!(existing, stale);
+        assert_eq!(
+            existing, original_existing,
+            "a fitting import preserves its original owner"
+        );
         destination.with_term_scope(|mut scope| {
-            for stale_root in stale {
-                assert!(scope.with_term_ref(stale_root, |_| ()).is_err());
+            for original_root in original_existing {
+                assert!(scope.with_term_ref(original_root, |_| ()).is_ok());
             }
             scope
                 .with_term_ref_pair(payload, label, |payload, label| {

@@ -805,3 +805,10 @@ inventory provenance remain scheduler responsibilities.
 ProcessTermScope forwards borrowed original-pin transfer and restore
 qualification to its canonical RegionSet owner. These empty local custody
 receipts retain no heap and authorize no collection or execution.
+
+Owned Fragment import laws retain exact existing roots when the complete graph
+fits the original owner. Alias, manifest and binary-vheap checks remain required.
+The detached reply law also checks that a subsequent cold-reference mailbox
+import preserves original coordinates when fitting and rejects original words
+when it actually replaces the owner. These are test
+contract corrections; the public import API is unchanged.
