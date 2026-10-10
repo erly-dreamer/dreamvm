@@ -903,8 +903,11 @@ foreign, unsealed, replaced or retired generations refuse. Refusal returns the
 original service request; a consumed generation claim is not restored.
 
 The pending claim retains a weak callable record; the resulting move-only
-`NativeGenerationAdmissionLease` retains only the native record and borrows its
-activated module. Neither an idle claim nor an idle service binding contributes
+`NativeGenerationAdmissionLease` retains the native record and a weak reference
+to its exact callable allocation, and borrows its activated module. Its matcher
+joins an existing activation by callable allocation, rather than source bytes
+or a module-name lookup. Matching grants no entry or purge permission and mints
+no activation. Neither an idle claim nor an idle service binding contributes
 to the callable activation Arc count. Active native invocation separately owns
 an ordinary `CallableGenerationLease`. It creates no
 artifact owner, provider, service BindingOpen, binding directory, native entry

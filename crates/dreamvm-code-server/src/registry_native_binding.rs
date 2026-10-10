@@ -76,11 +76,22 @@ impl std::fmt::Debug for NativeGenerationBindingClaim {
 #[must_use = "a native binding must retain its exact generation admission"]
 pub struct NativeGenerationAdmissionLease {
     record: Arc<GenerationRecord>,
+    callable: Weak<CallableGenerationRecord>,
 }
 impl NativeGenerationAdmissionLease {
     /// Borrow the exact activated module whose publication admitted this binding.
     pub fn module(&self) -> &ActivatedExecutionModule {
         &self.record.module
+    }
+
+    /// Whether an actual activation belongs to this exact admitted binding.
+    ///
+    /// This compares the retained callable allocation, including its code
+    /// server provenance. It does not admit entry, reopen purge, or create an
+    /// activation lease. The service still owns binding admission and native
+    /// execution additionally requires the scheduler's current RunLease.
+    pub fn matches_callable_activation(&self, callable: &CallableGenerationLease) -> bool {
+        Weak::ptr_eq(&self.callable, &Arc::downgrade(&callable.record))
     }
 }
 impl std::fmt::Debug for NativeGenerationAdmissionLease {
@@ -267,6 +278,9 @@ impl CodeServer {
         {
             return Err(refusal(Error::Stale, request));
         }
-        Ok(NativeGenerationAdmissionLease { record })
+        Ok(NativeGenerationAdmissionLease {
+            record,
+            callable: Arc::downgrade(&callable),
+        })
     }
 }

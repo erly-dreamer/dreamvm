@@ -1407,8 +1407,17 @@ fn native_generation_binding_one_shot_and_exact_module_survive_server_close() {
         .finish_native_generation_binding(claim)
         .expect("late exact join");
     assert!(std::ptr::eq(admission.module(), callable.module()));
+    assert!(admission.matches_callable_activation(&callable));
+    publish_native_binding_fixture(&mut harness, name.as_str(), "replacement");
+    let replacement = harness.server.admit_current_module(&name).unwrap();
+    assert!(!admission.matches_callable_activation(&replacement));
+    let (mut foreign, _foreign_backend, _foreign_service) = native_binding_harness();
+    publish_native_binding_fixture(&mut foreign, name.as_str(), "first");
+    let foreign_callable = foreign.server.admit_current_module(&name).unwrap();
+    assert!(!admission.matches_callable_activation(&foreign_callable));
     harness.server.close();
     assert!(std::ptr::eq(admission.module(), callable.module()));
+    assert!(admission.matches_callable_activation(&callable));
     assert_eq!(
         harness
             .server
