@@ -2463,3 +2463,13 @@ milliseconds, so its median difference does not establish a useful gain.
 No recovery row meets its ceiling, even at the fastest observed samples.
 External records use `lexical-map-update-qualified-opcode-`; source and
 binary identity remain external with the raw logs.
+
+The corrected opcode candidate's existing ordering and promotion/GC
+differential also passes its added real tail put/update case and retained
+map alias lookups. The stable-merge construction candidate is now integrated.
+Its existing advanced-map differential, extended with reversed separated
+duplicates across merge runs and an exact float key, passes against pinned
+OTP. The existing full map-semantics differential, affected strict all-target
+clippy and formatting pass. Rows and scratch contain only original root
+coordinates; the original slab, comparator, deduplication and publication
+remain authoritative. Normal release CPU measurement remains pending.
