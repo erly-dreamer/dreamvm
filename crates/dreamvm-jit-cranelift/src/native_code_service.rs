@@ -2558,7 +2558,12 @@ mod tests {
                 function,
                 &[
                     erly_etf::Term::Integer(2),
-                    erly_etf::Term::BigInt((dreamvm_term::fixnum::FIXNUM_MAX - 1).into()),
+                    erly_etf::Term::BigInt(erly_etf::BigInt {
+                        sign: erly_etf::Sign::Positive,
+                        digits: ((dreamvm_term::fixnum::FIXNUM_MAX - 1) as u64)
+                            .to_le_bytes()
+                            .to_vec(),
+                    }),
                 ],
             )
             .expect("original direct entry");
@@ -2571,7 +2576,12 @@ mod tests {
                         dreamvm_etf::owned_to_etf(value).expect("original selected result");
                     assert_eq!(
                         actual,
-                        erly_etf::Term::BigInt((dreamvm_term::fixnum::FIXNUM_MAX + 1).into())
+                        erly_etf::Term::BigInt(erly_etf::BigInt {
+                            sign: erly_etf::Sign::Positive,
+                            digits: ((dreamvm_term::fixnum::FIXNUM_MAX + 1) as u64)
+                                .to_le_bytes()
+                                .to_vec()
+                        })
                     );
                     let counts = execution_word_invocation::observation::snapshot();
                     assert!(counts.calls > 0, "actual generated call: {counts:?}");
