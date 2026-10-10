@@ -11111,6 +11111,73 @@ impl ActiveBeamResidentScope<'_> {
         })
     }
 
+    /// Complete only this send's newly nominated Action under the original peer.
+    /// A failed queue finish restores the peer and leaves its Action necessary.
+    #[cfg(feature = "beam")]
+    pub(crate) fn with_stopped_send_peer_terms<R>(
+        &mut self,
+        pid: &Pid,
+        action: PreparedPendingResident,
+        visit: impl for<'heap> FnOnce(
+            &mut Process,
+            dreamvm_gc::ProcessTermScope<'heap>,
+            bool,
+        ) -> (R, bool),
+    ) -> Result<Option<(R, bool)>, ResidentSeatError> {
+        if self.addresses_pid(pid) {
+            return Err(ResidentSeatError::Duplicate);
+        }
+        let Some(address) = self.address_by_pid(pid)? else {
+            return Ok(None);
+        };
+        self.prevalidate()?;
+        let mut peer = PeerWithdrawal::new_with_runtime(self.store, address, self.runtime_owner)?;
+        let queued = matches!(peer.origin, LeaseOrigin::Queued(_));
+        let pending_special = peer.store.pending_trap.members.contains(&address.slot)
+            || peer.store.pending_service.members.contains(&address.slot)
+            || peer
+                .store
+                .pending_owner_exit
+                .members
+                .contains(&address.slot);
+        let body = peer.body_mut();
+        let ready = !pending_special
+            && action.insert
+            && action.address == address
+            && action.kind == PendingResidentKind::Action
+            && matches!(
+                &body.execution,
+                ResidentExecution::Active(ActiveExecution::Beam(task))
+                    if !task.as_ref().interp.has_active_resident_receive_candidate()
+                        && task.as_ref().pending_resident_materialization.is_none()
+            )
+            && body.pending_owner_exit.is_none()
+            && body.deferred_owner_exit.is_none()
+            && body.pending_service.is_none()
+            && body.process.pending_trap.is_none();
+        let ResidentBodyContents { process, heap, .. } = body
+            .contents
+            .as_mut()
+            .expect("a withdrawn peer retains its body");
+        let (value, completed) = heap.with_term_scope(|scope| visit(process, scope, ready));
+        let disposition = if completed && ready && !queued {
+            PeerDisposition::Queued { front: false }
+        } else {
+            PeerDisposition::Restore
+        };
+        let finished = peer
+            .finish(
+                disposition,
+                self.address,
+                self.lease_generation,
+                self.origin,
+            )
+            .is_ok();
+        // On finish refusal Drop restores the exact original gap. The caller
+        // must publish its prepared Action rather than replay the accepted send.
+        Ok(Some((value, completed && ready && finished)))
+    }
+
     pub(crate) fn with_peer_body_mut<R>(
         &mut self,
         pid: &Pid,

@@ -7,6 +7,17 @@ including a sibling home. Absence of a forwarding transport is not absence of
 the process or permission to fold sibling state locally. Moving or refused
 ingress retains the event; dead recipients use the original noproc response.
 
+A plain same-owner send may complete its newly nominated Action while the
+original receiver remains withdrawn. Canonical front publication must succeed
+without a trace holder or retirement incident, and the original guarded suffix
+probe must atomically consume an empty ingress claim. Existing Action, Service,
+Trap, owner-exit and materialization obligations keep the original Action path.
+An already queued peer restores its exact position; a parked peer uses the
+existing checked queue disposition. Every finish refusal or postpublication
+unwind publishes the original prepared Action and never replays the send.
+An arrival after the empty probe follows the original Quiet-to-notified ingress
+wake transition, rather than a retained empty observation.
+
 Ordinary BEAM slot entry lends the Scheduler's original VM runtime owner into
 the current resident scope and its stopped-peer operations. The capability is
 borrowed only for that lexical operation and is never cloned or stored in a

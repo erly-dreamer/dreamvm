@@ -2108,6 +2108,23 @@ impl ResidentAccess<'_> {
         }
     }
 
+    #[cfg(feature = "beam")]
+    fn with_stopped_send_peer_terms<R>(
+        &mut self,
+        pid: &DreamPid,
+        action: PreparedPendingResident,
+        visit: impl for<'heap> FnOnce(
+            &mut dreamvm_process::Process,
+            dreamvm_gc::ProcessTermScope<'heap>,
+            bool,
+        ) -> (R, bool),
+    ) -> Result<Option<(R, bool)>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => lease.with_stopped_send_peer_terms(pid, action, visit),
+            Self::Unleased(_) => Ok(None),
+        }
+    }
+
     fn with_noncurrent_body_mut<R>(
         &mut self,
         pid: &DreamPid,
@@ -4009,14 +4026,15 @@ fn commit_owner_local_send_copy(
     let lease = context.state.term_domain_lease();
     let mut published = false;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let result = context.residents.with_stopped_peer_terms(
+        let result = context.residents.with_stopped_send_peer_terms(
             &target_pid,
+            action,
             |peer, mut target, front_publication_ready| {
                 let Some((locator, batch)) =
                     peer.inbox
                         .prepare_same_owner_arrival(target.nil(), priority, from)
                 else {
-                    return false;
+                    return (false, false);
                 };
                 let accepted = target
                     .with_prepared_resident_graph_copy(source, lease, &[message], |copy| {
@@ -4049,7 +4067,7 @@ fn commit_owner_local_send_copy(
                     peer.inbox.cancel_same_owner_arrival(&locator);
                 }
                 published = accepted;
-                if accepted && front_publication_ready {
+                let completed = if accepted && front_publication_ready {
                     publish_same_owner_message_front(
                         peer,
                         &mut target,
@@ -4057,15 +4075,19 @@ fn commit_owner_local_send_copy(
                         &atoms,
                         receive_vm,
                         &locator,
-                    );
-                }
-                accepted
+                    )
+                } else {
+                    false
+                };
+                (accepted, completed)
             },
         );
         if published {
             // The original receiver owns the arrival before restoration.
             // Never replay a send after that irreversible publication.
-            context.residents.commit_pending(action);
+            if !matches!(&result, Ok(Some((true, true)))) {
+                context.residents.commit_pending(action);
+            }
             // As in the routed lane, a reported post-publication seat
             // refusal does not withdraw the accepted original arrival.
             drop(result);
@@ -4076,6 +4098,9 @@ fn commit_owner_local_send_copy(
         Ok(true) => Err(()),
         Ok(false) => Ok(route),
         Err(incident) => {
+            if published {
+                context.residents.commit_pending(action);
+            }
             containment.terminal.holder_drop_panic = Some(incident);
             Err(())
         }
@@ -8975,8 +9000,9 @@ fn prepare_selected_receive_trace_routes_for_drain(
 }
 
 /// Publish only the newly copied FIFO front under its original stopped owner.
-/// Accepted arrivals always keep their Action for the canonical wake and
-/// signal fold after peer restoration, including every postacceptance miss.
+/// An incident-free plain receiver may finish its newly nominated Action
+/// after exact empty-suffix quiescence and successful peer disposition. Every
+/// postacceptance miss retains the Action for canonical wake and signal folding.
 #[cfg(feature = "beam")]
 fn publish_same_owner_message_front(
     process: &mut dreamvm_process::Process,
@@ -8985,7 +9011,7 @@ fn publish_same_owner_message_front(
     atoms: &dreamvm_atom_table::AtomTable,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     locator: &dreamvm_process::inbox::SameOwnerInboxArrival,
-) {
+) -> bool {
     if process.has_selected_receive_trace_holder()
         || process.has_pending_signals()
         || process.flags.is_fiber
@@ -8995,26 +9021,26 @@ fn publish_same_owner_message_front(
             ProcessStatus::Waiting | ProcessStatus::Runnable
         )
     {
-        return;
+        return false;
     }
     let Some(owner) = process.take_arrival_owner_claim() else {
-        return;
+        return false;
     };
     let mut drain = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
     let Some(front) = drain.claim_front() else {
         // The canonical empty probe atomically quiets ingress and consumes its
         // claim. Dropping this now-disarmed drain does not seal admission.
-        return;
+        return false;
     };
     if !front.is_same_owner_arrival(locator) {
         process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
-        return;
+        return false;
     }
     let routes = match prepare_selected_receive_trace_routes(vm, process) {
         Ok(routes) => routes,
         Err(()) => {
             process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
-            return;
+            return false;
         }
     };
     let mut transaction = match process.prepare_running_resident_inbox(heap.nil(), front) {
@@ -9025,19 +9051,19 @@ fn publish_same_owner_message_front(
             // The original Action retains the front and its normal terminal
             // policy; accepting the send never becomes permission to replay it.
             process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
-            return;
+            return false;
         }
     };
     #[cfg(feature = "test-observability")]
     if take_test_selected_resident_action_install_retry() {
         process.restore_arrival_owner_claim(transaction.restore_and_take_owner_claim());
-        return;
+        return false;
     }
     let postcommit = match transaction.try_install_same_owner_message(heap, lease, atoms) {
         Ok(postcommit) => postcommit,
         Err(()) => {
             process.restore_arrival_owner_claim(transaction.restore_and_take_owner_claim());
-            return;
+            return false;
         }
     };
     let receive_trace = selected_receive_trace_after_install(&postcommit, routes);
@@ -9047,15 +9073,28 @@ fn publish_same_owner_message_front(
     if let Some(receive_trace) = receive_trace {
         process.install_selected_receive_trace_holder(receive_trace);
     }
-    // Keep the original suffix claim, even when currently empty. Its Action
-    // owns quiescence, receive-candidate policy and wake disposition exactly as
-    // on the ordinary staged path. A retirement incident has the same contained
-    // postcommit disposition and cannot replay this accepted arrival.
+    // Only an incident-free plain receiver may consume an empty suffix here.
+    // Other suffixes keep their original claim and Action. A retirement
+    // incident cannot replay the accepted arrival.
     if incident {
         tracing::error!(target: "dreamvm_sched::resident_delivery",
             "copied message postcommit retirement contained a panic");
     }
-    process.restore_arrival_owner_claim(transaction.commit_and_take_owner_claim());
+    let owner = transaction.commit_and_take_owner_claim();
+    if !incident && !process.has_selected_receive_trace_holder() {
+        let mut suffix = dreamvm_process::ArrivalIngress::begin_guarded_resident_drain(owner);
+        if let Some(front) = suffix.claim_front() {
+            process.restore_arrival_owner_claim(front.restore_and_take_owner_claim());
+        } else {
+            // Quiet and claim consumption are atomic under the original ingress
+            // lock. Any later arrival follows the original wake channel.
+            process.status = ProcessStatus::Runnable;
+            return true;
+        }
+    } else {
+        process.restore_arrival_owner_claim(owner);
+    }
+    false
 }
 
 /// Pair the immutable route snapshot with the exact postcommit inbox entry.
@@ -98196,9 +98235,10 @@ mod tests {
                 .unwrap()
                 .unwrap();
             assert!(driven.prepared_terminal.is_none());
-            assert!(
+            assert_eq!(
                 scheduler.kernel.test_resident_has_pending_action(&receiver),
-                "accepted copied publication retains its original Action until wake and signal folding"
+                older_arrival,
+                "only an exact empty suffix completes the newly nominated Action"
             );
             assert!(matches!(
                 scheduler
