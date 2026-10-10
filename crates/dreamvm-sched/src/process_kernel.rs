@@ -28,6 +28,11 @@ thread_local! {
     pub(crate) static TEST_PORT_COMMAND_PRIOR_ARRIVAL: std::cell::RefCell<Option<(DreamPid, HostOp)>> = const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(all(test, feature = "beam"))]
+std::thread_local! {
+    static REJECT_NEXT_SPAWN_LIMIT_ARGUMENT_STORAGE: Cell<bool> = const { Cell::new(false) };
+}
+
 #[cfg(all(test, feature = "beam", feature = "fault-inject"))]
 thread_local! {
     static TEST_SCHEDULE_TRACE_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
@@ -39278,6 +39283,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .entry_view(call.bif().slot())
             .ok_or(Failure::Dispatch)?;
         let mut selected = Vec::new();
+        #[cfg(all(test, feature = "beam"))]
+        if REJECT_NEXT_SPAWN_LIMIT_ARGUMENT_STORAGE.with(|reject| reject.replace(false)) {
+            selected
+                .try_reserve_exact(usize::MAX)
+                .map_err(|_| Failure::HolderAllocation)?;
+        }
         selected
             .try_reserve_exact(entry.arity as usize)
             .map_err(|_| Failure::HolderAllocation)?;
@@ -96410,6 +96421,138 @@ mod tests {
             .claim_resident_home()
             .expect("the unit fixture starts on its final owner thread");
         kernel
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn decided_spawn_quota_refusal_survives_storage_retry_and_quota_release() {
+        let Some(erlc) = dreamvm_test_toolchain::OtpInstallation::discover()
+            .ok()
+            .and_then(|otp| otp.executable("erlc").ok())
+        else {
+            eprintln!("skipping: pinned OTP erlc not installed");
+            return;
+        };
+        let directory = std::env::temp_dir().join(format!(
+            "dreamvm-spawn-quota-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("spawn_quota_retry.erl");
+        std::fs::write(&source, "-module(spawn_quota_retry).\n-export([run/0, child/0]).\nrun() -> try spawn(?MODULE, child, []) of _ -> wrongly_spawned catch error:system_limit -> system_limit end.\nchild() -> receive stop -> ok end.\n").unwrap();
+        assert!(
+            std::process::Command::new(erlc)
+                .arg("-o")
+                .arg(&directory)
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let mut bifs = dreamvm_bif_erlang::BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
+        for fixture in ["otp/erlang", "otp/erts_internal"] {
+            let beam =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).unwrap();
+            let module =
+                dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .unwrap();
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .unwrap();
+        }
+        let bytes = std::fs::read(directory.join("spawn_quota_retry.beam")).unwrap();
+        let beam = dreamvm_loader::parse_beam(&bytes).unwrap();
+        let module =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+        let entry = scheduler
+            .prepare_selected_direct_entry(scheduler.atom_table().intern("run").unwrap(), &[])
+            .unwrap();
+        scheduler.set_max_processes(1);
+        let pid = scheduler.spawn_activated_module(module, entry, SpawnOpts::default());
+        assert_eq!(scheduler.kernel.residents.resident_count(), 1);
+        REJECT_NEXT_SPAWN_LIMIT_ARGUMENT_STORAGE.with(|reject| reject.set(true));
+        let mut refused = None;
+        for _ in 0..400 {
+            match scheduler.run_one() {
+                crate::RunResult::Exception(target, failure) if target == pid => {
+                    panic!("quota refusal must remain catchable: {failure:?}")
+                }
+                crate::RunResult::Exited(target, _, _) if target == pid => {
+                    panic!("exception storage must refuse before completion")
+                }
+                _ => {}
+            }
+            refused = scheduler
+                .kernel
+                .with_beam_task(&pid, |task| {
+                    match task.pending_resident_materialization.as_ref() {
+                        Some(crate::task::PendingResidentMaterialization::LocalSpawn(pending))
+                            if matches!(
+                                pending.phase,
+                                crate::task::PendingResidentLocalSpawnPhase::QuotaRefused
+                            ) =>
+                        {
+                            Some((
+                                task.interp.ip,
+                                pending
+                                    .call
+                                    .as_ref()
+                                    .expect("original call retained through allocation refusal")
+                                    .bif()
+                                    .slot(),
+                            ))
+                        }
+                        _ => None,
+                    }
+                })
+                .flatten();
+            if refused.is_some() {
+                break;
+            }
+        }
+        assert!(
+            refused.is_some(),
+            "real quota decision must retain its refused exception builder"
+        );
+        assert!(
+            !REJECT_NEXT_SPAWN_LIMIT_ARGUMENT_STORAGE.with(Cell::get),
+            "actual exception argument reservation consumed its storage refusal"
+        );
+        assert_eq!(scheduler.kernel.residents.resident_count(), 1);
+        assert!(scheduler.kernel.resident_pid(&pid).is_some());
+        // Reopening quota must not turn this original decided refusal into birth.
+        scheduler.set_max_processes(2);
+        let mut result = None;
+        for _ in 0..400 {
+            assert!(
+                scheduler.kernel.residents.resident_count() <= 1,
+                "decided refusal never admits a child after quota release"
+            );
+            match scheduler.run_one() {
+                crate::RunResult::Exited(target, _, value) if target == pid => {
+                    result = Some(dreamvm_etf::owned_to_etf(value).unwrap());
+                    break;
+                }
+                crate::RunResult::Exception(target, failure) if target == pid => {
+                    panic!("retained refusal must reach real catch handler: {failure:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            matches!(result, Some(erly_etf::Term::Atom(atom)) if atom.as_str() == "system_limit")
+        );
+        assert_eq!(scheduler.kernel.residents.resident_count(), 0);
+        std::fs::remove_dir_all(directory).unwrap();
     }
 
     #[cfg(feature = "beam")]
