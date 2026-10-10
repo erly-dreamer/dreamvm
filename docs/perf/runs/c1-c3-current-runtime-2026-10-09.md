@@ -1815,3 +1815,21 @@ rather than a fresh lease per internal request, cross those boundaries.
 
 The external records use `runtime-owner-ring-frame-pointer-`, with separate
 flat, inclusive and caller reports, and `runtime-owner-*-packet-assembly.txt`.
+
+## Integrated copied-front and physical-owner checks
+
+The reviewed OwnerLocal copied-front candidate passes the affected real-BEAM
+send, receiver collection, root observation and retained Action retry laws.
+The receive/call trace and taskless fallback batch also passes, as does the
+original process Inbox invisible-root and stale-slot law. External records are
+`front-publication-affected-beam.log`, `front-publication-trace-beam.log` and
+`front-publication-root-row-law.log`.
+
+The original physical-owner movement series is integrated with the lexical
+runtime-owner borrow and copied-front candidate. The affected movement,
+timer, distribution and recipient-identity batch passes. Its new causal law
+observes publication before Action folding only for the exact newly accepted
+FIFO front; an older accepted row retains the ordinary drain. Both outcomes
+retain original Action and receiver root custody. The external record is
+`integrated-front-physical-affected-recheck.log`. This establishes affected
+correctness, not useful scheduler scaling, a CPU gain or final acceptance.

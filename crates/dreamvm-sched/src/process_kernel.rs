@@ -61257,31 +61257,6 @@ impl ProcessKernel {
         )
     }
 
-    /// Progress only the original admitted publication at a lifecycle pause.
-    #[cfg(feature = "beam")]
-    #[cfg(test)]
-    pub(crate) fn drive_trace_lifecycle_beam_slot<R>(
-        &mut self,
-        online_count: usize,
-        restore_origin: &Cell<bool>,
-        dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
-        native_executor: Option<&dyn crate::SelectedNativeExecutor>,
-        run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
-        halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
-    ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
-        self.drive_selected_beam(
-            None,
-            online_count,
-            None,
-            true,
-            restore_origin,
-            dist_buf_busy_limit,
-            native_executor,
-            run,
-            halt_cleanup,
-        )
-    }
-
     #[cfg(feature = "beam")]
     #[allow(
         clippy::too_many_arguments,
