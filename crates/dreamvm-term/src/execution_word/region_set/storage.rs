@@ -28934,7 +28934,7 @@ impl RegionSetOwner {
         plan: &mut PreparedTermBuild,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
-        if !Self::term_tail_plan_supported(plan) {
+        if !Self::term_tail_plan_supported(roots, plan) {
             return Ok(None);
         }
         let source = LiveB5Source::open_region_set_detach(self)
@@ -29010,7 +29010,7 @@ impl RegionSetOwner {
         }
     }
 
-    fn term_tail_plan_supported(plan: &PreparedTermBuild) -> bool {
+    fn term_tail_plan_supported(roots: &[ExecutionWord], plan: &PreparedTermBuild) -> bool {
         !(plan.active_writable_alias.is_some()
             || !plan.nodes.iter().all(|node| {
                 matches!(
@@ -30082,7 +30082,7 @@ impl RegionSetOwner {
                 window,
                 cursor,
             });
-        let stage = if Self::term_tail_plan_supported(&plan) {
+        let stage = if Self::term_tail_plan_supported(&roots, &plan) {
             Self::prepare_term_tail_in_source(
                 lease,
                 &roots,
