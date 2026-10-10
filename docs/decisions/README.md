@@ -60,6 +60,7 @@ supersede older ones.
 - [0052: Observe VM allocation origins without replacing value owners](0052-observe-vm-allocation-origins.md) (accepted for safe runtime integration of the qualified provider; complete accounting and global activation remain open)
 
 - [0053: Select the execution-word integer native product](0053-execution-word-integer-native-product.md) (accepted contract; selects exact ABI 2.0, product and artifact commitments; bounded integer invocation is an ordinary default candidate, with integrated performance acceptance pending)
+- [0054: Select the scoped term-control native product](0054-scoped-term-control-native-product.md) (accepted contract; selects distinct ABI 3.0, source plan, original helper lender and closed entry/body/thunk graph; invocation and performance acceptance remain pending)
 
 ## How to add an ADR
 

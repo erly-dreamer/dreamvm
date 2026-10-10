@@ -1,7 +1,16 @@
 # 0009: Feature-gated unsafe performance paths
 
-Status: Accepted (amended by ADRs 0013, 0024, 0046, 0049, and 0052)
+Status: Accepted (amended by ADRs 0013, 0024, 0046, 0049, 0052, 0053 and 0054)
 Date: 2026-05-26
+
+## ADR 0054 amendment
+
+ADR 0054 selects a distinct scoped term-control product. New helper invocation
+stays in one private audited backend bridge behind its direct default-off
+feature. Existing integer and mapping evidence do not qualify that invocation.
+Its realistic paired comparison uses the maintained compiler and performance
+harnesses, retaining the ordinary minimum improvement and correctness gates.
+Production promotion remains pending; this contract grants no default opening.
 
 ## ADR 0052 amendment
 

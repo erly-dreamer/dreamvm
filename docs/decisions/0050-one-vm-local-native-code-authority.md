@@ -1,7 +1,12 @@
 # 0050: Use one VM-local native code authority
 
-Status: Accepted
+Status: Accepted (amended by ADRs 0053 and 0054)
 Date: 2026-08-09
+
+ADRs 0053 and 0054 select the integer and scoped term-control products within
+this same VM-local service. They preserve its single artifact and binding
+owner, original code-server generation authority and production RunLease.
+Each product retains its own invocation and performance acceptance gates.
 
 Amends: ADR 0024 (default-on legacy JIT), ADR 0038 (AOT native artifacts), ADR
 0042 (native execution products and generation bindings), and ADR 0044

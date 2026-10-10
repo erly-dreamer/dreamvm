@@ -1,15 +1,17 @@
 # Scoped native term-control regions
 
-Status: Proposal, not execution permission or a selected product.
+Status: Selected contract under ADR 0054; invocation and acceptance pending.
 Documentation effect: maintainer execution and reconstruction contract.
 
-## Decision to resolve
+## Region boundary
 
 ADR 0053 selects a closed Small-only product. Its arity, X2/Y1 banks,
 literal restrictions and no-helper object graph cannot express compiler
 type-lattice functions. Enlarging those banks alone would not make maps,
-tuple records or semantic comparisons executable. This proposal selects a
-different complete boundary for review, rather than retagging that product.
+tuple records or semantic comparisons executable.
+[ADR 0054](../../decisions/0054-scoped-term-control-native-product.md) selects
+the distinct product and complete boundary described here. It does not qualify
+runtime invocation or performance acceptance.
 
 The first target is generated tuple/type dispatch coupled to canonical map
 lookup and update in one original scheduled execution loan. There is no
@@ -24,9 +26,10 @@ acquire a heap, collect, resolve a generation or execute a BIF independently.
 
 ## Entry and helper ABI
 
-A fresh coordinated product decision must assign the product discriminator,
-ABI version, packet encoding and layout digest. None is assigned here. The
-integer ABI 2.0 and its exits retain their existing meaning.
+ADR 0054 assigns the distinct product discriminator, ABI version, source plan
+encoding and concrete layout contract. The producer must derive its layout
+digest from those actual inputs. Integer ABI 2.0 and its exits retain their
+existing meaning.
 
 The proposed entry uses System V on the initially supported Linux x86-64
 target:
@@ -55,9 +58,9 @@ The runtime context contains the original interrupt word and one scoped
 canonical operation function pointer. The function pointer is installed only
 by the owning runtime bridge, not read from bytecode or supplied by a caller.
 The code context binds the original packet and activated generation. The
-frame context contains the original scoped lender handle, qualified register
-extents, source selector and reduction count. It exports no ExecutionWord
-bank to generated code. The existing NativeIntegerSlot and integer scratch
+frame context contains the original scoped invocation handle and source
+selector. Register extents and reductions stay in the original lender. It
+exports no ExecutionWord bank to generated code. The existing NativeIntegerSlot and integer scratch
 remain Small/Nil/NonValue only. There is no private duplicate term bank or
 native parent stack.
 
@@ -70,13 +73,13 @@ cannot name an arbitrary BIF or bypass its option or argument validation.
 No Rust panic may unwind through generated code; the bridge contains it and
 returns an original terminal failure before any subsequent generated opcode.
 
-The loaded object remains closed: generated definitions directly call only
-their own local operation thunk. That thunk performs the runtime-context
-indirect helper call. This new indirect-helper meaning needs explicit loader,
-descriptor, statepoint and invocation governance; the current integer closed
-graph does not authorize it. The implementation must identify any additional
-unsafe boundary and qualify it before activation. This document supplies no
-exception to ADR 0009.
+The loaded object remains closed: the entry directly calls its own local body,
+which directly calls its local operation thunk. That thunk performs the
+runtime-context indirect helper call. ADR 0054 governs this distinct helper
+meaning at the loader, descriptor, statepoint and invocation boundary. The
+implementation must qualify the complete source and lifetime join before
+activation. New unsafe invocation stays private behind the owning default-off
+feature until its correctness and measurement requirements pass.
 
 ## One canonical word and root lender
 

@@ -1,7 +1,12 @@
 # 0042: Native execution products and generation bindings
 
-Status: Accepted (amended by ADRs 0044 and 0050)
+Status: Accepted (amended by ADRs 0044, 0050, 0053 and 0054)
 Date: 2026-08-08
+
+ADRs 0053 and 0054 select distinct execution-word integer and scoped
+term-control products with exact source and provider-layout commitments.
+They retain the original service and generation authorities. Their separate
+invocation and performance gates do not grant historical products admission.
 
 Amended 2026-08-09 by ADR 0050: one VM-local `NativeCodeService` becomes the
 sole P3 artifact store and P4 binding-directory owner. The code server retains
