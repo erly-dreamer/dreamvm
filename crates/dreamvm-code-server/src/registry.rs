@@ -1043,6 +1043,27 @@ impl GenerationRecord {
         true
     }
 
+    // Callable purge closes entry before native retirement. Advance the
+    // existing lifecycle revision even if the displayed state remains Old;
+    // abort reopens the route but cannot resurrect a prior binding claim.
+    fn invalidate_binding_admission(&self) {
+        let mut lifecycle = self
+            .lifecycle
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if lifecycle.state != GenerationRecordState::Sealed(CommittedGenerationLifecycle::Old) {
+            return;
+        }
+        match lifecycle.revision.checked_add(1) {
+            Some(revision) => lifecycle.revision = revision,
+            None => {
+                lifecycle.revision_exhausted = true;
+                lifecycle.state =
+                    GenerationRecordState::Sealed(CommittedGenerationLifecycle::Retired);
+            }
+        }
+    }
+
     fn snapshot(&self) -> CommittedGenerationSnapshot {
         let lifecycle = self
             .lifecycle
@@ -1068,6 +1089,7 @@ impl GenerationRecord {
 /// postcommit generation lease rather than reconstructing this value.
 struct CommittedGenerationSeal {
     record: Arc<GenerationRecord>,
+    binding_open_issued: bool,
 }
 
 impl std::fmt::Debug for CommittedGenerationSeal {
@@ -3920,7 +3942,10 @@ impl CodeServer {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &record.module))
             );
-            entry.native_generation = Some(CommittedGenerationSeal { record });
+            entry.native_generation = Some(CommittedGenerationSeal {
+                record,
+                binding_open_issued: false,
+            });
         }
         GenerationSealCompletion::Sealed { generations }
     }
@@ -4011,7 +4036,10 @@ impl CodeServer {
                     .as_ref()
                     .is_some_and(|current| Arc::ptr_eq(current, &record))
             );
-            entry.native_generation = Some(CommittedGenerationSeal { record });
+            entry.native_generation = Some(CommittedGenerationSeal {
+                record,
+                binding_open_issued: false,
+            });
         }
         Ok(GenerationSealCompletion::Sealed { generations })
     }
@@ -5981,6 +6009,9 @@ impl CodeServer {
         };
         let generation = record.identity.generation;
         let control = Arc::new(CallablePurgeControl::new());
+        if let Some(record) = &entry.native_generation_record_old {
+            record.invalidate_binding_admission();
+        }
         entry.callable_old = Some(CallableOldGeneration::PurgePending {
             record,
             attempt,
@@ -6090,6 +6121,9 @@ impl CodeServer {
             .take()
             .expect("the validated failed on-load candidate remains pending");
         let generation = pending.generation;
+        if let Some(record) = &entry.native_generation_record_old {
+            record.invalidate_binding_admission();
+        }
         let saved_old = entry.take_old_lane();
         let record = pending.callable;
         debug_assert_eq!(record.identity.code_server, code_server);
@@ -6476,3 +6510,10 @@ impl CodeServer {
 #[cfg(test)]
 #[path = "registry_activation_claim_tests.rs"]
 mod activation_claim_tests;
+
+#[path = "registry_native_binding.rs"]
+mod native_binding;
+pub use native_binding::{
+    NativeGenerationAdmissionLease, NativeGenerationBindingClaim, NativeGenerationBindingRefusal,
+    NativeGenerationBindingRejection,
+};

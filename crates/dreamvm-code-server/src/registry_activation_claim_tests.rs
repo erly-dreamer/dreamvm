@@ -1292,3 +1292,394 @@ fn prepare_fixture_failed_purge(
         .unwrap_or_else(|_| panic!("fixture purge permission cleanup must not panic"));
     result
 }
+
+struct BindingFixtureBackend(Arc<Mutex<Option<dreamvm_native_code::NativeCodeBackendWitness>>>);
+struct BindingFixtureLifecycle;
+impl dreamvm_native_code::NativeCodeServiceLifecycle for BindingFixtureLifecycle {
+    fn begin_close(&self) {}
+}
+impl dreamvm_native_code::NativeCodeServiceBackendFactory for BindingFixtureBackend {
+    fn build(
+        &self,
+        _plan: Arc<dreamvm_native_code::VmNativeTextPlan>,
+        witness: dreamvm_native_code::NativeCodeBackendWitness,
+    ) -> Box<dyn dreamvm_native_code::NativeCodeServiceLifecycle> {
+        *self.0.lock().unwrap() = Some(witness);
+        Box::new(BindingFixtureLifecycle)
+    }
+}
+fn native_binding_harness() -> (
+    ActivationHarness,
+    dreamvm_native_code::NativeCodeBackendWitness,
+    dreamvm_native_code::NativeCodeServiceOwner,
+) {
+    use dreamvm_native_code::{
+        Fingerprint, NativeCodeServiceFactory, RuntimeIdentity, VmNativeTextPlanExpectation,
+    };
+    use std::collections::{BTreeMap, BTreeSet};
+    // Construction-only fixture ABI inventories. No native product is built.
+    let runtime = RuntimeIdentity {
+        otp_release: "28".into(),
+        runtime_profile: "binding-construction-unit".into(),
+        runtime_archives: BTreeMap::new(),
+        features: BTreeSet::new(),
+        capabilities: BTreeSet::new(),
+        helper_abi: Fingerprint::new([1; 32]),
+        bif_abi: Fingerprint::new([2; 32]),
+    };
+    let plan = VmNativeTextPlanExpectation::new(runtime.clone(), BTreeSet::new())
+        .bind_runtime("28", "binding-construction-unit", BTreeMap::new())
+        .finalize(BTreeSet::new(), runtime.helper_abi, runtime.bif_abi)
+        .expect("exact construction plan");
+    let witness = Arc::new(Mutex::new(None));
+    let mut service =
+        NativeCodeServiceFactory::new(BindingFixtureBackend(Arc::clone(&witness))).build(plan);
+    let mut harness = ActivationHarness::new();
+    harness.server = CodeServer::new_with_native_code(
+        harness.server.domain.identity.clone(),
+        Arc::clone(&harness.atoms),
+        service.take_code_server_grant().expect("one service grant"),
+    );
+    let backend = witness
+        .lock()
+        .unwrap()
+        .take()
+        .expect("actual factory issued backend half");
+    (harness, backend, service)
+}
+fn publish_native_binding_fixture(harness: &mut ActivationHarness, name: &str, function: &str) {
+    let (module, info) = portable_module(name, function);
+    let mut claim = harness
+        .server
+        .reserve_module_activation(module, info, None)
+        .expect("reserve real generation transaction");
+    claim
+        .prepare_activation(&harness.lease)
+        .expect("activate exact module");
+    let token = harness
+        .server
+        .stage_activated(claim.into_prepared().expect("prepared owner"))
+        .expect("stage owner");
+    let crate::CodePermissionAdmission::Acquired(permission) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::Mutation)
+    else {
+        panic!("isolated mutation")
+    };
+    let mut tokens = vec![token];
+    let (_, completion) = harness
+        .server
+        .prepare_staged_modules_for_publication(&permission, &mut tokens)
+        .expect("complete publication prevalidation")
+        .commit_and_seal();
+    assert!(matches!(
+        completion,
+        GenerationSealCompletion::Sealed { .. }
+    ));
+    permission
+        .release()
+        .expect("release publication permission");
+}
+
+#[test]
+fn native_generation_binding_one_shot_and_exact_module_survive_server_close() {
+    let (mut harness, backend, _service) = native_binding_harness();
+    let name = atom("native_binding_once");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let callable = harness
+        .server
+        .admit_current_module(&name)
+        .expect("exact callable lease");
+    let claim = harness
+        .server
+        .prepare_native_generation_binding(&callable, backend.prepare_generation_join())
+        .expect("exact claim");
+    assert_eq!(
+        harness
+            .server
+            .prepare_native_generation_binding(&callable, backend.prepare_generation_join())
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::AlreadyIssued
+    );
+    let admission = harness
+        .server
+        .finish_native_generation_binding(claim)
+        .expect("late exact join");
+    assert!(std::ptr::eq(admission.module(), callable.module()));
+    harness.server.close();
+    assert!(std::ptr::eq(admission.module(), callable.module()));
+    assert_eq!(
+        harness
+            .server
+            .prepare_native_generation_binding(&callable, backend.prepare_generation_join())
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::Closed
+    );
+}
+
+#[test]
+fn native_generation_binding_foreign_service_refusal_preserves_request() {
+    let (mut first, backend, _first_service) = native_binding_harness();
+    let (mut second, _other_backend, _second_service) = native_binding_harness();
+    let name = atom("native_binding_foreign");
+    publish_native_binding_fixture(&mut first, name.as_str(), "first");
+    publish_native_binding_fixture(&mut second, name.as_str(), "second");
+    let callable = second.server.admit_current_module(&name).unwrap();
+    let refusal = second
+        .server
+        .prepare_native_generation_binding(&callable, backend.prepare_generation_join())
+        .unwrap_err();
+    assert_eq!(
+        refusal.reason,
+        NativeGenerationBindingRejection::ForeignService
+    );
+    let own_callable = first.server.admit_current_module(&name).unwrap();
+    let claim = first
+        .server
+        .prepare_native_generation_binding(&own_callable, refusal.request)
+        .expect("original request still joins original service");
+    drop(
+        first
+            .server
+            .finish_native_generation_binding(claim)
+            .expect("foreign refusal consumed no grant"),
+    );
+}
+
+#[test]
+fn native_generation_binding_late_route_change_and_purge_close_refuse() {
+    let (mut harness, backend, _service) = native_binding_harness();
+    let name = atom("native_binding_late");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let old_callable = harness.server.admit_current_module(&name).unwrap();
+    let claim = harness
+        .server
+        .prepare_native_generation_binding(&old_callable, backend.prepare_generation_join())
+        .unwrap();
+    publish_native_binding_fixture(&mut harness, name.as_str(), "second");
+    assert_eq!(
+        harness
+            .server
+            .finish_native_generation_binding(claim)
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::Stale
+    );
+    let current = harness.server.admit_current_module(&name).unwrap();
+    drop(
+        harness
+            .server
+            .prepare_native_generation_binding(&current, backend.prepare_generation_join())
+            .expect("new current has independent grant"),
+    );
+    let PrepareCallablePurge::Prepared(_purge) = prepare_fixture_purge(&mut harness.server, &name)
+    else {
+        panic!("exact old purge prepares")
+    };
+    assert_eq!(
+        harness
+            .server
+            .prepare_native_generation_binding(&old_callable, backend.prepare_generation_join())
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::PurgeClosed
+    );
+}
+
+#[test]
+fn native_generation_binding_old_open_revalidates_pending_purge() {
+    let (mut harness, backend, _service) = native_binding_harness();
+    let name = atom("native_binding_old");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let callable = harness.server.admit_current_module(&name).unwrap();
+    publish_native_binding_fixture(&mut harness, name.as_str(), "second");
+    let claim = harness
+        .server
+        .prepare_native_generation_binding(&callable, backend.prepare_generation_join())
+        .expect("exact open old route");
+    let PrepareCallablePurge::Prepared(_purge) = prepare_fixture_purge(&mut harness.server, &name)
+    else {
+        panic!("exact old purge prepares")
+    };
+    assert_eq!(
+        harness
+            .server
+            .finish_native_generation_binding(claim)
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::PurgeClosed
+    );
+}
+
+#[test]
+fn native_generation_binding_idle_claim_and_admission_do_not_pin_activations() {
+    let (mut harness, backend, _service) = native_binding_harness();
+    let name = atom("native_binding_idle");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let callable = harness.server.admit_current_module(&name).unwrap();
+    let claim = harness
+        .server
+        .prepare_native_generation_binding(&callable, backend.prepare_generation_join())
+        .unwrap();
+    assert_eq!(
+        harness
+            .server
+            .callable_generation_snapshot(&name, ModuleGeneration::Current)
+            .unwrap()
+            .live_leases,
+        1
+    );
+    drop(callable);
+    assert_eq!(
+        harness
+            .server
+            .callable_generation_snapshot(&name, ModuleGeneration::Current)
+            .unwrap()
+            .live_leases,
+        0
+    );
+    let admission = harness
+        .server
+        .finish_native_generation_binding(claim)
+        .expect("weak claim resolves exact retained callable allocation");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "second");
+    let old = harness
+        .server
+        .modules
+        .get(&name)
+        .unwrap()
+        .callable_old
+        .as_ref()
+        .unwrap();
+    assert!(
+        !old.has_live_leases(),
+        "idle service binding does not enter actual activation predicate"
+    );
+    let activation = CallableGenerationLease {
+        record: Arc::clone(old.record()),
+    };
+    assert!(
+        harness
+            .server
+            .modules
+            .get(&name)
+            .unwrap()
+            .callable_old
+            .as_ref()
+            .unwrap()
+            .has_live_leases(),
+        "actual invocation remains an active holder"
+    );
+    drop(activation);
+    assert!(
+        !harness
+            .server
+            .modules
+            .get(&name)
+            .unwrap()
+            .callable_old
+            .as_ref()
+            .unwrap()
+            .has_live_leases()
+    );
+    let PrepareCallablePurge::Prepared(token) = prepare_fixture_purge(&mut harness.server, &name)
+    else {
+        panic!("idle binding permits old purge admission")
+    };
+    let crate::CodePermissionAdmission::Acquired(permission) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::Mutation)
+    else {
+        panic!("isolated purge mutation")
+    };
+    harness
+        .server
+        .complete_old_callable_purge(&permission, &mut Some(token))
+        .expect("old purge completes while idle binding owns only exact module");
+    permission.release().expect("release purge permission");
+    assert!(!harness.server.has_old_code(&name));
+    assert_eq!(admission.module().module().module_name(), &name);
+}
+
+#[test]
+fn native_generation_binding_purge_abort_invalidates_prior_claim() {
+    let (mut harness, backend, _service) = native_binding_harness();
+    let name = atom("native_binding_purge_aba");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let callable = harness.server.admit_current_module(&name).unwrap();
+    publish_native_binding_fixture(&mut harness, name.as_str(), "second");
+    let claim = harness
+        .server
+        .prepare_native_generation_binding(&callable, backend.prepare_generation_join())
+        .unwrap();
+    let before = harness
+        .server
+        .committed_generation_snapshot(&name, ModuleGeneration::Old)
+        .unwrap();
+    let PrepareCallablePurge::Prepared(token) = prepare_fixture_purge(&mut harness.server, &name)
+    else {
+        panic!("exact old cutoff")
+    };
+    let crate::CodePermissionAdmission::Acquired(permission) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::Mutation)
+    else {
+        panic!("isolated abort mutation")
+    };
+    harness
+        .server
+        .abort_old_callable_purge(&permission, &mut Some(token))
+        .expect("actual old route reopens");
+    permission.release().expect("release abort permission");
+    let after = harness
+        .server
+        .committed_generation_snapshot(&name, ModuleGeneration::Old)
+        .unwrap();
+    assert_eq!(after.state, Some(CommittedGenerationLifecycle::Old));
+    assert!(after.revision > before.revision);
+    assert_eq!(
+        harness
+            .server
+            .finish_native_generation_binding(claim)
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::Stale
+    );
+}
+
+#[test]
+fn native_generation_binding_cutoff_revision_exhaustion_fails_closed() {
+    let (mut harness, backend, _service) = native_binding_harness();
+    let name = atom("native_binding_revision_limit");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let callable = harness.server.admit_current_module(&name).unwrap();
+    publish_native_binding_fixture(&mut harness, name.as_str(), "second");
+    let record = &harness
+        .server
+        .modules
+        .get(&name)
+        .unwrap()
+        .native_generation_old
+        .as_ref()
+        .unwrap()
+        .record;
+    record.lifecycle.lock().unwrap().revision = u64::MAX;
+    let PrepareCallablePurge::Prepared(_token) = prepare_fixture_purge(&mut harness.server, &name)
+    else {
+        panic!("actual cutoff remains callable purge authority")
+    };
+    let after = harness
+        .server
+        .committed_generation_snapshot(&name, ModuleGeneration::Old)
+        .unwrap();
+    assert!(after.revision_exhausted);
+    assert_eq!(after.state, Some(CommittedGenerationLifecycle::Retired));
+    assert!(
+        harness
+            .server
+            .prepare_native_generation_binding(&callable, backend.prepare_generation_join())
+            .is_err()
+    );
+}

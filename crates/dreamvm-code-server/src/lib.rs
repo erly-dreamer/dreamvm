@@ -140,9 +140,11 @@ pub use registry::{
     CommittedGenerationLifecycle, CommittedGenerationSnapshot, DeleteResult, GenerationCommitError,
     GenerationCommitReceipt, GenerationSealCompletion, GenerationSealError, LoadBinaryStageState,
     LoadResult, LoadedFilename, ModuleActivationResolution, ModuleActivationRetry, ModuleEntry,
-    ModuleGeneration, ModuleSnapshot, OldCodeScanIdentity, PendingModule, PendingModuleError,
-    PendingOnLoadExecutionLease, PendingOnLoadState, PrepareCallablePurge,
-    PrepareFailedOnLoadPurgeError, RollbackResult, StageModuleError, StagedModuleToken,
+    ModuleGeneration, ModuleSnapshot, NativeGenerationAdmissionLease, NativeGenerationBindingClaim,
+    NativeGenerationBindingRefusal, NativeGenerationBindingRejection, OldCodeScanIdentity,
+    PendingModule, PendingModuleError, PendingOnLoadExecutionLease, PendingOnLoadState,
+    PrepareCallablePurge, PrepareFailedOnLoadPurgeError, RollbackResult, StageModuleError,
+    StagedModuleToken,
 };
 /// Rustler module-keyed `init!` load-transaction compatibility types.
 ///

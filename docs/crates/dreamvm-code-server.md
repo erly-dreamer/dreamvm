@@ -880,3 +880,36 @@ Admitted NIF-load begin also reconciles resolved purge owners before selecting
 its predecessor binding. Pending on-load callbacks therefore do not observe a
 logically removed old NIF or collide with its searchable resource types while
 physical retirement was deferred by a nongated preparation probe.
+
+### Exact native generation admission
+
+`prepare_native_generation_binding` accepts an existing exact callable lease
+and the actual backend's move-only service provenance request. It checks the
+paired service, exact retained callable and native records, exact activated
+module allocation and live current or open-old lifecycle. Each retained seal
+issues its sole generation binding claim once. The seal remains the code
+server's lifecycle owner after issuance; abandoning a claim cannot reissue its
+grant or accidentally retire the callable generation.
+
+`finish_native_generation_binding` consumes that claim and repeats service,
+record, module, callable route and nonwrapping native revision checks. Moving
+current to old changes the route revision and refuses an earlier claim.
+The actual old callable cutoff also advances the existing native lifecycle
+revision without changing its displayed Old state. A later abort reopens entry
+but cannot resurrect an earlier claim; exhaustion retires native admission.
+Pending or killing callable purge blocks both new claims and late completion;
+an aborted purge permits entry through the existing callable protocol. Closed,
+foreign, unsealed, replaced or retired generations refuse. Refusal returns the
+original service request; a consumed generation claim is not restored.
+
+The pending claim retains a weak callable record; the resulting move-only
+`NativeGenerationAdmissionLease` retains only the native record and borrows its
+activated module. Neither an idle claim nor an idle service binding contributes
+to the callable activation Arc count. Active native invocation separately owns
+an ordinary `CallableGenerationLease`. It creates no
+artifact owner, provider, service BindingOpen, binding directory, native entry
+or invocation API. The service must retain this admission beside its own
+artifact and owned statepoint packet, complete the selected product and literal
+joins, and publish its own binding atomically. Existing admission leases keep
+their module owner alive through code-server retirement. New execution still
+requires the service's route admission and production scheduler RunLease.

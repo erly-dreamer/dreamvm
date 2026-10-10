@@ -491,3 +491,16 @@ Synchronous. Filesystem I/O is confined to an explicitly opened or created
 `NativeDiagnosticDirectory`; ordinary value construction and decoding remain
 sans-I/O. The crate performs no async work, global registration, native
 invocation, object loading, or executable-memory management.
+
+### Exact service provenance join
+
+The actual backend witness now prepares a move-only
+`NativeCodeGenerationJoinRequest`. The code-server witness consumes that
+request through `join_backend_request`, privately comparing the original
+construction provenance. Foreign service refusal returns the same request.
+The same closed operation can be repeated at late generation admission without
+allocating or cloning the request. No equality, hash, identity query, raw seal,
+product, semantic IR or invocation authority is exposed. Service close remains
+the concrete backend's admission responsibility. This seam supplies provenance
+for the code server's exact one-shot generation claim; it creates no service
+binding directory or artifact owner.

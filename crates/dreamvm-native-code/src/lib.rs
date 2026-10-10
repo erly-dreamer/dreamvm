@@ -158,8 +158,8 @@ pub use manifest::{
 };
 pub use native_code_service::{
     NativeCodeBackendWitness, NativeCodeCodeServerGrant, NativeCodeCodeServerWitness,
-    NativeCodeServiceBackendFactory, NativeCodeServiceFactory, NativeCodeServiceLifecycle,
-    NativeCodeServiceOwner,
+    NativeCodeGenerationJoinRequest, NativeCodeServiceBackendFactory, NativeCodeServiceFactory,
+    NativeCodeServiceLifecycle, NativeCodeServiceOwner,
 };
 pub use product::NativeExecutionProduct;
 pub use registration::{

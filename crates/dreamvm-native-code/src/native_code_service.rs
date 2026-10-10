@@ -46,6 +46,27 @@ impl NativeCodeCodeServerGrant {
     }
 }
 
+/// Move-only request for joining backend service provenance to a generation.
+///
+/// This retains construction provenance only. It authorizes no product,
+/// semantic IR, module generation, binding publication or native invocation.
+/// Refusal returns this exact request without allocating or cloning it.
+#[doc(hidden)]
+pub struct NativeCodeGenerationJoinRequest {
+    pairing: Arc<NativeCodeServicePairing>,
+}
+
+impl NativeCodeBackendWitness {
+    /// Prepare one provenance request from this backend's actual service half.
+    /// The code server must join it again at final generation admission.
+    #[doc(hidden)]
+    pub fn prepare_generation_join(&self) -> NativeCodeGenerationJoinRequest {
+        NativeCodeGenerationJoinRequest {
+            pairing: Arc::clone(&self._pairing),
+        }
+    }
+}
+
 /// Code-server half of one native-code service construction pair.
 ///
 /// This move-only value is construction provenance, not a VM identifier. It
@@ -53,6 +74,24 @@ impl NativeCodeCodeServerGrant {
 #[doc(hidden)]
 pub struct NativeCodeCodeServerWitness {
     _pairing: Arc<NativeCodeServicePairing>,
+}
+
+impl NativeCodeCodeServerWitness {
+    /// Join a move-only request to this exact construction's code-server half.
+    ///
+    /// # Errors
+    /// Returns the original request when it belongs to another service.
+    #[doc(hidden)]
+    pub fn join_backend_request(
+        &self,
+        request: NativeCodeGenerationJoinRequest,
+    ) -> Result<NativeCodeGenerationJoinRequest, NativeCodeGenerationJoinRequest> {
+        if Arc::ptr_eq(&self._pairing, &request.pairing) {
+            Ok(request)
+        } else {
+            Err(request)
+        }
+    }
 }
 
 /// Backend lifecycle hidden behind one VM-local native-code owner.
