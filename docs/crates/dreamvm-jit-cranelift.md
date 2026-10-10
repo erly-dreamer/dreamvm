@@ -1869,3 +1869,11 @@ request; pending and unsupported calls remain bytecode before scheduler
 handoff. The probe borrows the actual BIF table for synchronous preparation,
 retains no binding, and grants no invocation authority. The original scoped
 consumer still performs exact generation binding and lease qualification.
+
+The resident trace transition law begins with an actual generated reduction
+yield, installs a call-count pattern through the pinned Erlang wrapper and
+original process BIF, and observes the same VM code epoch advance. It requires
+an actual generated interrupt exit followed by the exact bytecode Fibonacci
+result and positive original call-count readback. The count depends on the
+publication point; this law makes no deterministic midcall OTP count claim
+and does not replace the existing profile differential oracle.

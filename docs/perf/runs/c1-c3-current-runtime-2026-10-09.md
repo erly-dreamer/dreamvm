@@ -359,3 +359,37 @@ The executable SHA-256 is
 Raw measurements and profiles remain outside Git under `rejection-cut` names.
 The ordinary product default remains interpreter-only. Full recovery and
 native default qualification remain open.
+
+## Native readiness before scheduler handoff
+
+The original weak executor observes its retained exact head artifact before
+native nomination. Unsupported and pending calls keep their original bytecode
+state without native control or scheduler reentry. Cold requests still submit
+canonical work without waiting; generation binding remains downstream under
+the original lease. Actual execution, fallback, purge and reservation laws
+pass. The fused tail fixture rejects a non-head entry and wrong arity.
+
+| Command time | Selected candidate | Pre-arc | OTP | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 0.284 s | 0.100 s | 0.139 s | 0.139 s |
+| Ring, processes 1000, hops 100000 | 3.141 s | 0.163 s | 0.111 s | 0.163 s |
+| Gen_server, requests 10000 | 1.861 s | 0.206 s | 0.098 s | 0.206 s |
+| Fib 0 startup control | 0.176 s | 0.052 s | 0.120 s | 0.120 s |
+
+All subjects return the same answer. Fib 35 samples are 0.281, 0.284 and
+0.372 seconds. Ring samples are 3.109, 3.141 and 3.145 seconds; gen_server
+samples are 1.853, 1.861 and 1.862 seconds. The preceding selected comparison
+is not interleaved in this run, so small changes are preliminary. Paired
+interpreter medians remain 3.171 seconds on ring and 1.767 seconds on
+gen_server. The startup control shows cold-tier overhead on trivial work,
+independent of the remaining native-body cost. The historical runtime uses
+compile-on-eighth-call admission; restoring that passive generation-qualified
+policy is the next bounded startup correction.
+
+A profile of a fresh ordinary CLI fib 35 invocation samples generated text.
+This qualifies cold submission through the new probe in addition to the
+prewarmed execution laws. It does not accept every native execution contract
+or a default switch. The executable SHA-256 is
+`ada2eb6b1321b72eff55edc9cead47ab1ed828802c6b04e506146605960209cd`.
+Raw commands, samples and profiles remain outside Git under `readiness-cut`
+names. No measured row meets its recovery ceiling.

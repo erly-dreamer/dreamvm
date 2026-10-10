@@ -3007,6 +3007,190 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_native_trace_interrupt() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider
+            .upgrade()
+            .expect("original construction retains service");
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        for name in ["otp/erlang", "otp/erts_internal"] {
+            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+                .expect("parse pinned purge wrapper");
+            let module =
+                dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower pinned purge wrapper");
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .expect("activate pinned purge wrapper");
+        }
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original joined callable publication");
+        let function = scheduler.atom_table().intern("fib").expect("fib atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[erly_etf::Term::Integer(26)])
+            .expect("original direct entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original CLI boot-driver entry");
+        execution_word_invocation::observation::begin(source, 256);
+        for _ in 0..1000 {
+            scheduler.run_one();
+            if execution_word_invocation::observation::snapshot().exits[1] > 0 {
+                break;
+            }
+        }
+        assert!(execution_word_invocation::observation::snapshot().exits[1] > 0);
+        let environment = scheduler.arc_environment();
+        let epoch_before = environment.code_load_epoch.load();
+        let erlang = scheduler
+            .code_server()
+            .acquire_current_for_dispatch(&erly_symbols::Atom::known("erlang"))
+            .expect("actual pinned erlang wrapper owner");
+        let mfa = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("fib")),
+            erly_etf::Term::Atom(erly_symbols::Atom::known("fib")),
+            erly_etf::Term::SmallInteger(1),
+        ]);
+        let pattern = scheduler
+            .atom_table()
+            .intern("trace_pattern")
+            .expect("trace_pattern atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                pattern,
+                &[
+                    mfa.clone(),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+                    erly_etf::Term::List {
+                        elements: vec![erly_etf::Term::Atom(erly_symbols::Atom::known(
+                            "call_count",
+                        ))],
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
+                ],
+            )
+            .expect("actual trace pattern argument cohort");
+        let driver =
+            scheduler.spawn_activated_module(Arc::clone(&erlang), entry, Default::default());
+        let mut installed = false;
+        let mut finished = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == driver => {
+                    let value = dreamvm_etf::owned_to_etf(value).expect("trace publication result");
+                    assert!(matches!(
+                        value,
+                        erly_etf::Term::SmallInteger(1) | erly_etf::Term::Integer(1)
+                    ));
+                    assert!(
+                        environment.code_load_epoch.load() > epoch_before,
+                        "actual trace publication advances original shared epoch"
+                    );
+                    installed = true;
+                }
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    assert!(
+                        installed,
+                        "original native process must survive to actual trace publication"
+                    );
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("original resumed result"),
+                        erly_etf::Term::Integer(121393)
+                    );
+                    finished = true;
+                }
+                RunResult::Exception(owner, error) if owner == driver || owner == pid => {
+                    panic!("real trace interrupt law raised {error:?}")
+                }
+                _ => {}
+            }
+            if installed && finished {
+                break;
+            }
+        }
+        assert!(
+            installed && finished,
+            "real publication and original fib must finish within bounded slots"
+        );
+        let counts = execution_word_invocation::observation::snapshot();
+        assert!(
+            counts.exits[2] > 0,
+            "actual generated Interrupt2 after trace barrier: {counts:?}"
+        );
+        assert!(
+            counts.resumes > 0,
+            "original yielded native control resumed: {counts:?}"
+        );
+        let info = scheduler
+            .atom_table()
+            .intern("trace_info")
+            .expect("trace_info atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                info,
+                &[
+                    mfa,
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("call_count")),
+                ],
+            )
+            .expect("actual trace readback cohort");
+        let driver = scheduler.spawn_activated_module(erlang, entry, Default::default());
+        for _ in 0..5000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == driver => {
+                    let erly_etf::Term::Tuple(ref values) =
+                        dreamvm_etf::owned_to_etf(value).expect("actual trace readback")
+                    else {
+                        panic!("call count must return tuple");
+                    };
+                    assert_eq!(
+                        values.first(),
+                        Some(&erly_etf::Term::Atom(erly_symbols::Atom::known(
+                            "call_count"
+                        )))
+                    );
+                    assert!(
+                        matches!(values.get(1), Some(erly_etf::Term::SmallInteger(n)) if *n > 0)
+                            || matches!(values.get(1), Some(erly_etf::Term::Integer(n)) if *n > 0),
+                        "ordinary bytecode must publish actual positive call count: {values:?}"
+                    );
+                    return;
+                }
+                RunResult::Exception(owner, error) if owner == driver => {
+                    panic!("trace readback raised {error:?}")
+                }
+                _ => {}
+            }
+        }
+        panic!("actual trace readback did not finish within bounded slots");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[test]
     fn real_fib_service_bindings_reuse_exact_generations_and_retire_after_last_activation() {
         use dreamvm_code_server::{ModuleGeneration, NativeGenerationBindingRejection};
