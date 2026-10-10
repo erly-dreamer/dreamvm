@@ -1491,6 +1491,16 @@ address parsing, Mnesia, xmerl and TLS socket-close receive. Empty child
 output and deadlines do not prove one shared runtime cause or justify
 loosening limits. Diagnose affected paths before another integrated sweep.
 
+A quiet exact replay of `binary_module_matches_otp` still reaches its original
+60-second DREAM limit with no child output. The identical battery extracted
+without edits also reaches that limit on the frozen ordinary corrected-gate
+release, with no output and approximately one CPU active. The failure is not
+confined to the broad sweep or debug executable class. This does not yet
+distinguish source parsing, evaluation, execution or output publication; the
+next diagnosis must locate the active runtime work before changing code.
+`binary-module-quiet-replay.log` and
+`binary-module-normal-release-replay.log` retain these results outside Git.
+
 Raw records are `identity-projection-source-identity.txt`,
 `identity-projection-default-release-build.log`,
 `identity-projection-focused.log`, `cold-unsupported-head-corrected.log`,
