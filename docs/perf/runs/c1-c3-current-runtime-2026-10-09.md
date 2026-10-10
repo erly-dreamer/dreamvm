@@ -2508,3 +2508,14 @@ the original interpreter word storage and scoped heap lender, with canonical
 map and comparison operations and original suspension continuations.
 That requires a governed helper contract beyond the closed integer ABI;
 the source limitation alone does not quantify its contribution to the gap.
+
+The subsequent scoped hybrid-child cut reuses one qualified parent descriptor
+through semantic child preflight, schedule discovery and checkpoint projection
+under the original immutable source borrow. Detached maps still read their
+original semantic Store. Only coordinates and version state survive; each
+resume qualifies the parent afresh. Independent source review finds no error
+precedence or custody change. All seven affected existing hybrid semantic,
+alias, cycle, hashing and collection laws pass, as does strict all-target
+term clippy. External records use `scoped-hybrid-child-`. This is a qualified
+source cut without a measured performance claim; the frozen timing table
+remains unchanged until a meaningful integrated execution candidate is ready.
