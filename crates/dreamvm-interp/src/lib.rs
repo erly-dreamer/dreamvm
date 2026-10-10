@@ -190,8 +190,8 @@ mod selected_native_entry;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlLoan, NativeTermControlResult,
-    NativeTermReturnRequest,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlInvocationScope,
+    NativeTermControlLoan, NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
 
 mod selected_atomic_load;
@@ -57102,6 +57102,27 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    pub(crate) fn debugger_entry_pending(&self) -> bool {
+        self.call_stack.last().is_some_and(|frame| {
+            frame
+                .debugger_saved_x
+                .is_some_and(|bank| bank.entry_pending)
+        }) || self
+            .selected_completed_call_trace_entry
+            .as_ref()
+            .is_some_and(|entry| {
+                entry.trace_frame_depth.is_some_and(|depth| {
+                    depth + 1 == self.call_stack.len()
+                        && depth > 0
+                        && self.call_stack[depth - 1]
+                            .debugger_saved_x
+                            .is_some_and(|bank| bank.entry_pending)
+                })
+            })
+    }
+}
+
 // Dispatch returns move-only scheduler handoffs through InterpError; preserve
 // those inline after effects and when allocation admission is refused.
 #[allow(clippy::result_large_err)]
@@ -73915,23 +73936,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     fn debugger_entry_pending(&self) -> bool {
-        self.process.call_stack.last().is_some_and(|frame| {
-            frame
-                .debugger_saved_x
-                .is_some_and(|bank| bank.entry_pending)
-        }) || self
-            .process
-            .selected_completed_call_trace_entry
-            .as_ref()
-            .is_some_and(|entry| {
-                entry.trace_frame_depth.is_some_and(|depth| {
-                    depth + 1 == self.process.call_stack.len()
-                        && depth > 0
-                        && self.process.call_stack[depth - 1]
-                            .debugger_saved_x
-                            .is_some_and(|bank| bank.entry_pending)
-                })
-            })
+        self.process.debugger_entry_pending()
     }
 
     fn finish_debugger_entry(

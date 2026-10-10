@@ -994,4 +994,7 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallLoan<'_, '_, P> {
 
 #[path = "selected_native_term_control.rs"]
 mod term_control;
-pub use term_control::{NativeTermControlLoan, NativeTermControlResult, NativeTermReturnRequest};
+pub use term_control::{
+    NativeTermControlInvocationScope, NativeTermControlLoan, NativeTermControlResult,
+    NativeTermControlStep, NativeTermReturnRequest,
+};

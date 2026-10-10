@@ -3095,6 +3095,16 @@ Sealed term consumption charges the original opcode before its fresh budget
 and epoch poll. The sole native holder records the exact source and paid
 phase for interruption or pending escape. Successful completion clears that
 phase and must select an original sealed successor. Partial map completion
-clears only the opcode phase and retains its canonical cursor for the next
-bounded step. Return retains its paid phase for the original return consumer;
+retains the exact paid phase and its canonical cursor for the next bounded
+step until the opcode completes or transfers to ordinary dispatch. Return retains its paid phase for the original return consumer;
 compound results never pass through the integer result publisher.
+
+The scoped term invocation borrows the original workspace, scheduler term
+lease, VM identity and atom resolver beside the original sealed lender. Its
+one-shot output retains only the original pending control or paid return
+request until generated exit hands it to Task. Direct source normalization
+follows sealed original marker and jump edges, polls before effects, and
+deopts at debugger-bearing markers. The invocation counts actual direct,
+operation and repeated-point attempts against the original slot step cap and
+uses the original yield strategy and allocation-pressure observation. No
+qualification is retained across an invocation boundary.
