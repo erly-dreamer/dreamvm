@@ -89,6 +89,13 @@ final byte count and mutation generation when the loan ends.
 
 ## Cross-scheduler coordination
 
+Normal-scheduler online completion may carry an opaque observation of its
+original operation identity. Equality uses the original std or loom Arc
+allocation. The observation owns no count, result, requester, or execution
+capability; the scheduler transition and stopped call retain those authorities.
+No Tokio channel enters this transport layer.
+
+
 The VM Environment owns one `trace_lifecycle` coordination handle for exact
 bulk trace exclusion. Its typed lexical permits carry no process or port
 identity. A reversible request rejects new lifecycle admission, drains existing

@@ -4,6 +4,7 @@
 //! only queued requests and their physical-home acknowledgements. Requesters
 //! must install their original call completion before publishing a request.
 
+use dreamvm_resources::cross_sched::SchedulerOnlineOperationIdentity;
 use std::collections::VecDeque;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -12,6 +13,7 @@ use tokio::sync::mpsc;
 /// One source-free completion, retained by the issuing original Task.
 pub(crate) struct SchedulerOnlineCompletion {
     receiver: mpsc::Receiver<usize>,
+    identity: SchedulerOnlineOperationIdentity,
 }
 
 impl SchedulerOnlineCompletion {
@@ -27,7 +29,7 @@ impl SchedulerOnlineCompletion {
 struct Request {
     target: usize,
     reply: mpsc::OwnedPermit<usize>,
-    identity: mpsc::Sender<usize>,
+    identity: SchedulerOnlineOperationIdentity,
     acknowledged: Box<[bool]>,
 }
 
@@ -52,7 +54,7 @@ pub(crate) struct SchedulerOnlineTransitions {
 /// Exact currently active request observation; it owns no execution authority.
 pub(crate) struct SchedulerOnlineHomeRequest {
     target: usize,
-    reply: mpsc::Sender<usize>,
+    identity: SchedulerOnlineOperationIdentity,
 }
 
 impl SchedulerOnlineHomeRequest {
@@ -128,12 +130,13 @@ impl SchedulerOnlineTransitions {
             .try_reserve_exact(self.wakes.len())
             .map_err(|_| ())?;
         acknowledged.resize(self.wakes.len(), false);
-        let (identity, receiver) = mpsc::channel(1);
-        let reply = identity.clone().try_reserve_owned().map_err(|_| ())?;
+        let (sender, receiver) = mpsc::channel(1);
+        let reply = sender.try_reserve_owned().map_err(|_| ())?;
+        let identity = SchedulerOnlineOperationIdentity::new();
         let request = Request {
             target,
             reply,
-            identity,
+            identity: identity.clone(),
             acknowledged: acknowledged.into_boxed_slice(),
         };
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -146,7 +149,7 @@ impl SchedulerOnlineTransitions {
                 owner: Arc::clone(self),
                 request: Some(request),
             },
-            SchedulerOnlineCompletion { receiver },
+            SchedulerOnlineCompletion { receiver, identity },
         ))
     }
 
@@ -159,7 +162,7 @@ impl SchedulerOnlineTransitions {
         }
         Some(SchedulerOnlineHomeRequest {
             target: active.request.target,
-            reply: active.request.identity.clone(),
+            identity: active.request.identity.clone(),
         })
     }
 
@@ -181,8 +184,8 @@ impl SchedulerOnlineTransitions {
         if active.request.target != observation.target
             || !active
                 .request
-                .reply
-                .same_channel_as_sender(&observation.reply)
+                .identity
+                .same_operation(&observation.identity)
         {
             return Err(observation);
         }

@@ -47,6 +47,33 @@ use loom::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
+/// Exact identity of one original normal-scheduler online operation.
+///
+/// This observation contains no result, count, requester, or execution owner.
+/// The original scheduler operation and stopped call retain their own custody.
+#[derive(Clone, Debug)]
+pub struct SchedulerOnlineOperationIdentity(Arc<()>);
+
+impl Default for SchedulerOnlineOperationIdentity {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SchedulerOnlineOperationIdentity {
+    /// Mint the identity before publishing the original operation.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Arc::new(()))
+    }
+
+    /// Compare observations of the same original operation.
+    #[must_use]
+    pub fn same_operation(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
 /// The seq_trace message-token a cross-scheduler [`CrossSchedSignal::Send`]
 /// carries.
 ///
