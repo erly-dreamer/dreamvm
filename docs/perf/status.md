@@ -215,6 +215,28 @@ revise the consumer around one complete lexical operation. If mandatory graph
 copying dominates, reconsider the selected attachment and lifetime boundary.
 Neither conclusion follows from authority deletion or a passing oracle alone.
 
+The corrected-gate caller profile still observes source detachment and Owned
+inbox installation, with no direct graph-copy caller. Live source explains
+that result: the direct consumer recognizes only `Routed(Local)` destinations,
+whereas the ordinary single-owner composition prepares `OwnerLocal` when PID
+routes are disabled. These command rows therefore do not measure completed
+direct copy. The next ordinary send boundary must consume the existing
+OwnerLocal authority; enabling a different routing composition to exercise a
+consumer would not recover the measured product.
+
+Construction has a related operation-boundary mismatch. Ordinary cons, tuple
+and binary-match dispatch returns typed requests to owning settlement even
+when the original nonmoving heap operation fits. Fitting settlement continues
+inside the same active kernel and heap scope, so this is dispatch exit and
+re-entry, not a runqueue round trip. It nevertheless reconstructs and
+requalifies an operation whose original exclusive scope remains available.
+A scoped nonmoving construction capability is a structural candidate; moving
+misses, suspension and effects still need the canonical owning boundary.
+Binary matching additionally reconstructs destination lists, old register
+arguments and an output cohort. Its immutable cursor and alias semantics need
+explicit consideration before replacing that transaction. Native coverage
+and these interpreter boundaries are separate recovery questions.
+
 A further concrete projection mismatch is the identity adapter's source
 reconstruction. The original owner lender already supplies a qualified,
 immutable B5 view. PID and reference callbacks reopen the complete cold

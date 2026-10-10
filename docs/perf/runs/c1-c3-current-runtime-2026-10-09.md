@@ -1540,3 +1540,24 @@ Raw records are `direct-send-token-gate-source-identity.txt`,
 `direct-send-token-gate-real-beam.log`, and
 `{ring,gen_server,fib,parser-one-pass}-direct-send-token-gate.log`.
 They remain outside Git.
+
+The matching frame-pointer diagnostic release returns the same ring and
+gen_server answers with no lost perf samples. Its SHA-256 is
+`29a5eb0bd054ca89f0a0e580dc11a8bced2f3229b0c3a90f3a1e8db10640b540`.
+It adds `-C force-frame-pointers=yes` and supplies caller attribution only;
+the ordinary timing comparison above uses the separate unmodified release.
+Ring still samples source detachment at 10.81 percent of cycles and staged
+Inbox drain at 22.04 percent. No direct graph-copy caller is observed.
+
+Source identifies the composition mismatch: `same_owner_arrival_pid` and its
+arrival consumer recognize only `Routed(Local)`, while
+`prepare_direct_pid_delivery_route` returns `OwnerLocal` when PID routes are
+disabled. The maintained single-owner rows therefore bypass the direct
+consumer before borrowing the receiver. They cannot establish that completed
+direct copy is cheaper or more expensive. Correcting eligibility alone does
+not qualify the complete production path.
+
+The raw `{ring,gen-server}` profiles and caller reports use the prefix
+`direct-send-token-gate-` and suffix `-frame-pointer`; the diagnostic build
+record is `direct-send-token-gate-frame-pointer-build.log`. All remain outside
+Git.
