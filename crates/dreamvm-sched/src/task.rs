@@ -8320,6 +8320,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     }
 }
 impl<P: SchedulingPolicy> Task<P> {
+    #[cfg(test)]
     pub(crate) fn apply_pending_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
@@ -8518,6 +8519,7 @@ impl ResidentMaterializationSeatFlight {
 }
 
 impl ResidentMaterializationSeatFlight {
+    #[cfg(test)]
     pub(crate) fn visit_nested_terminal_reservations(
         &self,
         visitor: &mut impl FnMut(
@@ -8556,6 +8558,7 @@ impl ResidentMaterializationSeatFlight {
     }
 }
 impl ResidentMaterializationSeat {
+    #[cfg(test)]
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
@@ -8605,6 +8608,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     }
 }
 impl<P: SchedulingPolicy> Task<P> {
+    #[cfg(test)]
     pub(crate) fn apply_nested_terminal_reservations(
         &mut self,
         visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),

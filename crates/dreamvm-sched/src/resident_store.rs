@@ -1758,10 +1758,6 @@ impl ResidentBodyOwnerRefusedCustody {
 #[cfg(feature = "beam")]
 #[cfg(test)]
 impl ResidentBodyOwnerTransfer {
-    pub(crate) fn pid(&self) -> &Pid {
-        self.metadata.process.pid()
-    }
-
     fn retained_task_refusal(
         task: crate::task::TaskOwnerTransfer<crate::LatencyPolicy>,
         metadata: ResidentBodyOwnerMetadata,
@@ -2918,6 +2914,7 @@ impl PreparedResidentSeat<'_> {
         Ok(self.publish_validated(body, enqueue))
     }
 
+    #[cfg(test)]
     fn publish_validated(
         self,
         body: ResidentBodyOwner,
