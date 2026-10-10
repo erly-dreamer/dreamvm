@@ -2188,12 +2188,11 @@ cargo --config 'build.rustdocflags=["-D","warnings"]' \
   doc --no-deps -p dreamvm-interp
 ```
 
-Use the optional representation and JIT seam when touching shared execution
-paths:
+Use the real-BEAM matching tests when touching binary execution paths:
 
 ```console
-cargo test -p dreamvm-interp --features unsafe-arena
-cargo test -p dreamvm-interp --features unsafe-jit
+cargo nextest run -p dreamvm-interp \
+  --test bs_match_fail_restore --test bs_u64_fastpath
 ```
 
 Exact native-boundary attribution additionally requires:
