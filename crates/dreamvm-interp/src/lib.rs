@@ -88159,8 +88159,7 @@ mod tests {
             None,
         );
         for fitting in [true, false] {
-            let mut heap =
-                dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128)
+            let mut heap = dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128)
                     .unwrap();
             let mut process = heap.with_term_scope(|scope| {
                 Process::new_in_term_scope(
@@ -88206,12 +88205,18 @@ mod tests {
                         .publish_into(&mut prior);
                 }
                 process.x_regs[3] = prior;
+                // Canonical descriptor growth rounds three live floats to four
+                // slots. Four live floats leave no descriptor slot for the sum.
+                let float_count = if fitting { 3 } else { 4 };
                 let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-                    let value = builder.float(7.0)?;
-                    builder.select_result(value)
+                    let mut values = Vec::with_capacity(float_count);
+                    for index in 0..float_count {
+                        values.push(builder.float(7.0 + index as f64)?);
+                    }
+                    builder.select_cohort_results(&values)
                 })
                 .unwrap();
-                scope
+                let built = scope
                     .prepare_term_build(
                         &activation.lease,
                         plan,
@@ -88233,48 +88238,14 @@ mod tests {
                     .unwrap_or_else(|_| panic!("original float argument admission"))
                     .build()
                     .unwrap()
-                    .into_parts()
-                    .0
-                    .publish_into(&mut process.x_regs[0]);
-                process.x_regs[1] = process.x_regs[0];
-                if !fitting {
-                    let (limit, occupied) = scope.young_allocation_pressure_base();
-                    let remaining = limit - occupied;
-                    assert!(remaining > 0);
-                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
-                        let value = builder.small(29)?;
-                        let tuple = builder.tuple(&vec![value; remaining - 1])?;
-                        builder.select_result(tuple)
-                    })
+                    .into_cohort()
                     .unwrap();
-                    scope
-                        .prepare_term_build(
-                            &activation.lease,
-                            plan,
-                            dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
-                                process.x_regs.len(),
-                                Box::new([]),
-                            )
-                            .unwrap(),
-                            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
-                            |_| {
-                                let mut roots =
-                                    dreamvm_gc::Rootset::with_capacity(process.x_regs.len());
-                                for root in &mut process.x_regs {
-                                    roots.push(root);
-                                }
-                                Ok::<_, core::convert::Infallible>(roots)
-                            },
-                        )
-                        .unwrap_or_else(|_| panic!("original tuple exhausts the young tail"))
-                        .build()
-                        .unwrap()
-                        .into_parts()
-                        .0
-                        .publish_into(&mut process.x_regs[3]);
-                    let (limit, occupied) = scope.young_allocation_pressure_base();
-                    assert_eq!(occupied, limit);
+                for (index, value) in built.into_values().enumerate() {
+                    let destination = if index == 0 { 0 } else { index + 3 };
+                    value.publish_into(&mut process.x_regs[destination]);
                 }
+                process.x_regs[1] = process.x_regs[0];
+                prior = process.x_regs[3];
                 let before = process.x_regs[3];
                 let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
                 let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
@@ -88303,7 +88274,9 @@ mod tests {
                         invocation,
                     }) = result
                     else {
-                        panic!("full original young tail retains the prepared arithmetic miss");
+                        panic!(
+                            "full original descriptor capacity retains the prepared arithmetic miss"
+                        );
                     };
                     assert!(process.prepare_resident_stateless_bif(&request).is_ok());
                     assert!(matches!(
@@ -88342,6 +88315,7 @@ mod tests {
             }
         }
     }
+
 
     #[test]
     fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() {
