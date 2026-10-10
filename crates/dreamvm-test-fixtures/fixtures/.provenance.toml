@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-10T10:12:17Z"
-git_commit       = "f98d639881d50fe62d80badc40caf0025814e24c"
+generated_at     = "2026-10-10T11:17:50Z"
+git_commit       = "c16945badb04118ebbbefd8a763eaadeb52c70e3"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -224,8 +224,9 @@ init_started_gate = "5259e376b7f0fec8cda4cda7f9935e85ed198fc33d19df4e8e03bbbd516
 jit_bitmatch = "14bfa3615a560294f3e8ba6d05bed0cb7a81e910f02104a52eae4c279a009654"
 jit_callext_a = "60ced2c4289abf31c400c2207a54ddf0a3ae504e7afe1409c19f77f3dc9af8ce"
 jit_callext_b = "fcc1190c5e807239c26e5af4ca4933d0bfc6531f2e0b933bc7fd83b42b63836d"
-jit_callext_native_a = "365c72735050d87397e48ea1a94792174e80d7d91bedec37353b4c51a347b592"
-jit_callext_native_drv = "aa1eb37e3ad246612bc7d62e3959c1a9583661105a282b470131256e8e00ed1d"
+jit_callext_b_v2 = "c269dc0a15e0d6e9fc4a4cfdf20ab1733d1f4c1798063d868abf9574dde00104"
+jit_callext_native_a = "9c16bfc6d857fafff18e803a07ef6ff67f8db61e04e9c66f727e400d58e1bb7a"
+jit_callext_native_drv = "23d61608e452e2c440eee62ee1d87c43f549610c87f5c9a04e47b189d418a279"
 jit_error_tail = "44e19ea1dee30024a2d821a1e3f2fa6faa2b069bbe49b62f664130e8b86fbd65"
 jit_heap_exit_call_args = "21d6470ea012e4820b61873d69e49cfadf552574405d4e3a522a1b1349af5586"
 jit_recursion_callout_ext = "0b9db25cfc01b0d3ae57bce441fd9bfe7913be30cecbdeb9e5163bf091a8e9d5"

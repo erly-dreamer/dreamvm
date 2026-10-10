@@ -383,6 +383,7 @@ static REC_SAVED_Y_BEAM: &[u8] = include_bytes!("../fixtures/rec_saved_y.beam");
 static JIT_TAILCHAIN_BEAM: &[u8] = include_bytes!("../fixtures/jit_tailchain.beam");
 static JIT_CALLEXT_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_a.beam");
 static JIT_CALLEXT_B_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_b.beam");
+static JIT_CALLEXT_B_V2_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_b_v2.beam");
 static JIT_CALLEXT_NATIVE_DRV_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_callext_native_drv.beam");
 static JIT_CALLEXT_NATIVE_A_BEAM: &[u8] = include_bytes!("../fixtures/jit_callext_native_a.beam");
@@ -2308,6 +2309,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_error_tail" => JIT_ERROR_TAIL_BEAM,
         "jit_callext_a" => JIT_CALLEXT_A_BEAM,
         "jit_callext_b" => JIT_CALLEXT_B_BEAM,
+        "jit_callext_b_v2" => JIT_CALLEXT_B_V2_BEAM,
         "jit_callext_native_drv" => JIT_CALLEXT_NATIVE_DRV_BEAM,
         "jit_callext_native_a" => JIT_CALLEXT_NATIVE_A_BEAM,
         "jit_slot_drv" => JIT_SLOT_DRV_BEAM,

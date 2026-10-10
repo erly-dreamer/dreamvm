@@ -2936,18 +2936,55 @@ mod tests {
     #[test]
     fn real_scheduler_generated_external_caller_resumes_after_normal_return() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
-        for (caller_name, function_name, args, expected, overflow) in [(
-            "jit_callext_native_a",
-            "hot",
-            vec![erly_etf::Term::Integer(7)],
-            Some(erly_etf::Term::SmallInteger(17)),
-            false,
-        )] {
+        let big = |value: i64| {
+            erly_etf::Term::BigInt(erly_etf::BigInt {
+                sign: erly_etf::Sign::Positive,
+                digits: (value as u64).to_le_bytes().to_vec(),
+            })
+        };
+        for (caller_name, _function_name, args, expected, overflow, unwind) in [
+            (
+                "jit_callext_native_a",
+                "hot",
+                vec![erly_etf::Term::Integer(7)],
+                Some(erly_etf::Term::SmallInteger(17)),
+                false,
+                false,
+            ),
+            (
+                "jit_callext_native_a",
+                "hot",
+                vec![big(dreamvm_term::fixnum::FIXNUM_MAX - 5)],
+                Some(big(dreamvm_term::fixnum::FIXNUM_MAX + 5)),
+                true,
+                false,
+            ),
+            (
+                "jit_callext_native_a",
+                "hot",
+                vec![erly_etf::Term::Atom(erly_symbols::Atom::known(
+                    "not_integer",
+                ))],
+                None,
+                false,
+                false,
+            ),
+            (
+                "jit_callext_native_a",
+                "hot",
+                vec![erly_etf::Term::Integer(7)],
+                None,
+                false,
+                true,
+            ),
+        ] {
             let mut bifs = BifTable::new();
             bifs.extend_process_bif_resolver();
             let plan = production_plan(&bifs);
             let callee = lowered_fixture_module("jit_callext_b", &bifs);
+            let throwing_callee = unwind.then(|| lowered_fixture_module("jit_callext_b_v2", &bifs));
             let caller = lowered_fixture_module(caller_name, &bifs);
+            let driver = lowered_fixture_module("jit_callext_native_drv", &bifs);
             let source = match caller.metadata.source_identity {
                 BeamSourceIdentity::RawBeam(source) => source,
                 _ => panic!("real fixture source"),
@@ -2977,13 +3014,18 @@ mod tests {
             scheduler
                 .activate_portable_module(callee)
                 .expect("original callee publication");
-            let activated = scheduler
+            if let Some(throwing_callee) = throwing_callee {
+                scheduler
+                    .activate_portable_module(throwing_callee)
+                    .expect("canonical throwing callee generation publication");
+            }
+            scheduler
                 .activate_portable_module(caller)
                 .expect("original caller publication");
-            let function = scheduler
-                .atom_table()
-                .intern(function_name)
-                .expect("entry atom");
+            let activated = scheduler
+                .activate_portable_module(driver)
+                .expect("ordinary incoming call driver");
+            let function = scheduler.atom_table().intern("entry").expect("entry atom");
             let entry = scheduler
                 .prepare_selected_direct_entry(function, &args)
                 .expect("original direct entry");
@@ -3004,11 +3046,11 @@ mod tests {
                             let counts = execution_word_invocation::observation::snapshot();
                             assert!(counts.calls > 0, "actual leaf invocation: {counts:?}");
                             assert!(
-                                counts.resumes >= 3,
+                                counts.resumes >= if overflow { 1 } else { 3 },
                                 "actual generated caller return resumes: {counts:?}"
                             );
                             assert!(
-                                counts.exits[3] >= 4,
+                                counts.exits[3] >= if overflow { 1 } else { 4 },
                                 "normal and final tail external handoffs: {counts:?}"
                             );
                             assert_eq!(counts.exits[4], 0, "no invalid generated refusal");
@@ -3017,32 +3059,102 @@ mod tests {
                             }
                         } else {
                             let SchedulerExitReason::Abnormal(reason) = reason else {
-                                panic!("noninteger guard must fail");
+                                panic!("ordinary external callee must raise");
                             };
                             let reason =
                                 dreamvm_etf::owned_to_etf(reason).expect("original exception");
                             let erly_etf::Term::Tuple(ref fields) = reason else {
-                                panic!("function_clause reason shape");
+                                panic!("ordinary callee exception reason shape");
                             };
                             assert_eq!(
                                 fields.first(),
                                 Some(&erly_etf::Term::Atom(erly_symbols::Atom::known(
-                                    "function_clause"
+                                    if unwind {
+                                        "parked_caller"
+                                    } else {
+                                        "function_clause"
+                                    }
                                 )))
                             );
+                            if unwind {
+                                let counts = execution_word_invocation::observation::snapshot();
+                                assert!(
+                                    counts.calls > 0,
+                                    "actual generated caller before exception: {counts:?}"
+                                );
+                                assert!(
+                                    counts.exits[3] > 0,
+                                    "actual external publication before exception: {counts:?}"
+                                );
+                                assert_eq!(
+                                    counts.resumes, 0,
+                                    "exception must retire rather than resume caller"
+                                );
+                                assert_eq!(
+                                    counts.exits[4], 0,
+                                    "no generated refusal substituted for unwind"
+                                );
+                            }
                         }
                         finished = true;
                         break;
                     }
                     RunResult::Exception(owner, error) if owner == pid => {
-                        panic!("external leaf raised {error:?}")
+                        assert!(expected.is_none(), "external caller raised {error:?}");
+                        let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                        else {
+                            panic!("ordinary callee has an owned exception terminal: {error:?}");
+                        };
+                        let (_, _, reason, stacktrace) = exception.into_parts();
+                        assert_eq!(
+                            dreamvm_etf::owned_to_etf(reason).expect("original exception reason"),
+                            erly_etf::Term::Atom(erly_symbols::Atom::known(if unwind {
+                                "parked_caller"
+                            } else {
+                                "function_clause"
+                            }))
+                        );
+                        assert!(matches!(
+                            dreamvm_etf::owned_to_etf(stacktrace).expect("original stacktrace"),
+                            erly_etf::Term::List { .. }
+                        ));
+                        if unwind {
+                            let counts = execution_word_invocation::observation::snapshot();
+                            assert!(counts.calls > 0, "actual caller before unwind: {counts:?}");
+                            assert!(counts.exits[3] > 0, "actual external publication: {counts:?}");
+                            assert_eq!(counts.resumes, 0, "unwind retires caller control");
+                            assert_eq!(counts.exits[4], 0, "unwind is not generated refusal");
+                        }
+                        finished = true;
+                        break;
                     }
                     _ => {}
                 }
             }
             assert!(
                 finished,
-                "external leaf exceeded original scheduler step bound"
+                "external caller exceeded original scheduler step bound"
+            );
+            let service = provider.upgrade().expect("original live service");
+            let binding_witnesses: Vec<_> = lock(&service.inner.state)
+                .bindings
+                .iter()
+                .filter_map(|slot| match slot {
+                    BindingSlot::Owned(binding) => Some(Arc::downgrade(binding)),
+                    _ => None,
+                })
+                .collect();
+            assert!(
+                !binding_witnesses.is_empty(),
+                "actual selected binding admission"
+            );
+            service.close();
+            await_closed(&service);
+            assert!(
+                binding_witnesses
+                    .iter()
+                    .all(|binding| binding.upgrade().is_none()),
+                "terminal caller retained an invocation binding after directory close"
             );
         }
     }
