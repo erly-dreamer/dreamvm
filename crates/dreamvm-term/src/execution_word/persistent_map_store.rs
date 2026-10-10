@@ -1552,7 +1552,7 @@ impl SemanticLocalIdentity {
         }
     }
 
-    fn reference(words: &[u32]) -> Result<Self, PersistentMapRejection> {
+    pub(super) fn reference(words: &[u32]) -> Result<Self, PersistentMapRejection> {
         if words.is_empty() || words.len() > erly_symbols::REF_MAX_IDS {
             return Err(PersistentMapRejection::InvalidFragmentProjection);
         }

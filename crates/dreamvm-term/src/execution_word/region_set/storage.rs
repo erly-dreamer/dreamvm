@@ -122,8 +122,8 @@ use super::super::persistent_map_store::{
     PersistentNestedStoreEdge, PersistentSemanticForest, PersistentSemanticPlan,
     PersistentSemanticPlanBindingSession, PreparedSemanticObject, PreparedSemanticOperation,
     ReachableSemanticBindingFamily, ReachableSemanticBindingNeed, SemanticBinary,
-    SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticObjectHeader,
-    SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
+    SemanticBinarySource, SemanticCanonicalIdentity, SemanticEquality, SemanticLocalIdentity,
+    SemanticObjectHeader, SemanticResourceIdentity, SemanticScalar, SemanticValue, SemanticWork,
     SemanticWorkspaceScratchBudget, SocketPersistentObject, compare_scalars, hash_scalar,
     lexical_atom_map_scalar, lexical_binary_bit_len, lexical_bounded_map_field,
     lexical_bounded_persistent_root, lexical_callable_arity, lexical_exact_f64, lexical_fconv_f64,
@@ -13630,11 +13630,121 @@ impl RegionSetTermRef<'_> {
         {
             return Ok(class);
         }
+        if let Some(source) = self.source {
+            source.marker().validate_domain_liveness().map_err(|_| {
+                map_live_semantic_rejection(PersistentMapRejection::InvalidFragmentProjection)
+            })?;
+            if let Some(class) = self
+                .class_in_open_source(source)
+                .map_err(map_live_semantic_rejection)?
+            {
+                return Ok(class);
+            }
+        }
         let source = self
             .semantic_source()
             .map_err(map_live_semantic_rejection)?;
         super::super::persistent_map_store::lexical_term_class(&source)
             .map_err(map_live_semantic_rejection)
+    }
+
+    // Classification retains the same root and payload validators while avoiding
+    // wire identity normalization, which only semantic identity operations need.
+    fn class_in_open_source(
+        &self,
+        source: &LiveB5Source<'_>,
+    ) -> Result<Option<LexicalTermClass>, PersistentMapRejection> {
+        let invalid = || PersistentMapRejection::InvalidFragmentProjection;
+        let class = match self
+            .word
+            .decode()
+            .map_err(|_| PersistentMapRejection::InvalidFragmentWord)?
+        {
+            DecodedExecutionWord::Direct(reference) => {
+                let (space, start, kind) = source
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(|_| invalid())?;
+                if kind == DirectKind::Cons {
+                    LexicalTermClass::ListCell
+                } else {
+                    let header = LiveRegionSemanticSource::direct_header(source, space, start)?;
+                    match header.kind() {
+                        ObjectKind::Tuple => LexicalTermClass::Tuple {
+                            arity: usize::try_from(header.payload_words())
+                                .map_err(|_| PersistentMapRejection::CounterOverflow)?,
+                        },
+                        ObjectKind::Binary | ObjectKind::BitBinary => LexicalTermClass::Binary {
+                            bit_len: source
+                                .validate_binary_window(space, start, header)
+                                .map_err(|_| invalid())?
+                                .bit_len,
+                        },
+                        _ => return Err(invalid()),
+                    }
+                }
+            }
+            DecodedExecutionWord::External(reference) => {
+                let qualified =
+                    LiveRegionSemanticSource::qualified_descriptor(self.owner, source, reference)?;
+                if qualified.kind == DescriptorRecordKind::HamtMap {
+                    // Detached semantic roots retain their original projection.
+                    return Ok(None);
+                }
+                if qualified.kind == DescriptorRecordKind::ResidentFun {
+                    self.owner
+                        .project_fun_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| invalid())?;
+                    return Ok(Some(LexicalTermClass::Function));
+                }
+                match self
+                    .owner
+                    .project_descriptor_in_source(qualified, Some(source))
+                    .map_err(|_| invalid())?
+                {
+                    ResidentDescriptorView::BigInt(value) => {
+                        CanonicalBigInt::from_borrowed(
+                            value.sign == ResidentBigIntSign::Negative,
+                            &value.limbs,
+                        )?;
+                        LexicalTermClass::Integer
+                    }
+                    ResidentDescriptorView::Float(value) => {
+                        ExactFiniteFloat::from_bits(value.bits)?;
+                        LexicalTermClass::Float
+                    }
+                    ResidentDescriptorView::Ref(value) => {
+                        SemanticLocalIdentity::reference(value.identity.ids())?;
+                        LexicalTermClass::Reference
+                    }
+                    ResidentDescriptorView::MagicRef(value) => {
+                        SemanticLocalIdentity::reference(value.identity.ids())?;
+                        LexicalTermClass::Reference
+                    }
+                    ResidentDescriptorView::Pid(_) => LexicalTermClass::Pid,
+                    ResidentDescriptorView::Port(_) => LexicalTermClass::Port,
+                    ResidentDescriptorView::Resource(_) => LexicalTermClass::Resource,
+                    ResidentDescriptorView::FlatMap(map) => {
+                        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
+                            return Err(PersistentMapRejection::SemanticContract {
+                                message: "live resident flat map is not canonical at build",
+                            });
+                        }
+                        LexicalTermClass::Map {
+                            pairs: map.pair_count,
+                        }
+                    }
+                    ResidentDescriptorView::NativeRecord(record) => {
+                        LexicalTermClass::NativeRecord {
+                            fields: record.children.len(),
+                        }
+                    }
+                    ResidentDescriptorView::BinaryLease(_)
+                    | ResidentDescriptorView::MatchContext(_) => return Err(invalid()),
+                }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(class))
     }
 
     /// Project the exact OTP lexical role used by UTF construction sizing.
@@ -62703,6 +62813,54 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn lexical_class_preserves_tuple_validation_and_expired_domain_refusal() {
+        let domain = Domain::new();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput {
+                    words: vec![
+                        ObjectStorageWord::header(ObjectKind::Tuple, 1).unwrap(),
+                        ObjectStorageWord::execution(nil_word()),
+                    ]
+                    .into_boxed_slice(),
+                    starts: vec![DirectStartShape::Boxed, DirectStartShape::Interior]
+                        .into_boxed_slice(),
+                    capacity: 2,
+                },
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let root = owner
+            .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+            .unwrap();
+        assert_eq!(
+            owner
+                .with_owner_term_ref(root, |term| term.class())
+                .unwrap()
+                .unwrap(),
+            LexicalTermClass::Tuple { arity: 1 }
+        );
+        assert!(matches!(
+            owner.with_owner_term_ref(ExecutionWord::non_value(), |term| term.class()),
+            Err(RegionSetTermRefRejection::NonValue)
+        ));
+        drop(domain);
+        // Root storage is still present, but projection must reject its dead domain.
+        assert!(
+            owner
+                .with_owner_term_ref(root, |term| term.class())
+                .unwrap()
+                .is_err()
+        );
+        owner.close();
     }
 
     #[test]

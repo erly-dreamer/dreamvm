@@ -1167,3 +1167,11 @@ window, lease generation and inactive writer epoch. The destination receives
 a distinct context whose source edge uses the ordinary relocation resolver.
 Initial contexts, inline binaries and active writers keep their existing
 construction paths. No borrowed word or validation proof survives settlement.
+
+Lexical resident class projection borrows the original opened B5 reader and
+retains root admission, domain liveness and typed payload validation. Direct
+and ordinary descriptor families avoid constructing semantic wire identities
+for a type-only observation. Reference bounds, magic-reference markers,
+flat-map canonical order and native-record field counts remain qualified by
+their existing validators. HAMT roots retain the original semantic projection.
+No reader or classification proof survives the lexical callback.
