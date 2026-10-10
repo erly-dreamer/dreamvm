@@ -76,6 +76,37 @@ recovery. The wider maintained basket below still needs current qualification.
 
 ## Structural recovery assessment
 
+The next implementation choice depends on three unresolved design questions,
+in priority order:
+
+1. Are ordinary compact-term reads cheap through the actual consumer APIs?
+   Matching and guards can prepare source roles, barriers and semantic state
+   around an otherwise synchronous read. A corrected-product Mix caller
+   profile must separate this preparation from genuine semantic traversal.
+   If preparation has little self cost, read-boundary redesign is not the
+   explanation for the application gap.
+2. Does compact construction amortize preparation across useful work?
+   Inline cons and tuple construction remove dispatch reconstruction, but
+   generic writers still prepare staging buffers and recipes. Parser and Mix
+   attribution must distinguish this preparation from necessary destination
+   writes, collection and allocation accounting before another writer change.
+3. Is receiver copying plus ordered publication competitive with the prior
+   sharing model? The complete borrowed PID send retains copy planning,
+   terminal preadmission and the original Action. Its measured result must
+   establish whether preserving dispatch continuity removes substantial work.
+   A small result requires reconsidering the copying and publication boundary,
+   rather than assuming that extending more borrowed lanes will close the gap.
+
+Useful generated coverage is a separate cross-cutting constraint. The current
+Small-only scalar product cannot restore historical parser and Mix heap/BIF
+coverage merely by being enabled. Complete execution regions must preserve
+their original lexical lenders across supported operations. Fib and tail
+already execute fused regions; broader admission cannot explain their residual
+body or yield-publication costs. Exact lifetime, interrupt and root obligations
+remain required, while the narrow scalar ABI and admission scope are design
+choices. Neither useful coverage nor the selected term-access design is
+accepted as performant by the authority closeout.
+
 The current ring evidence challenges the uniform request/result protocol on
 ordinary operations. Disassembly proves kilobyte-sized control-carrier moves
 around a message containing only three heap words. Keeping the RunLease alive
