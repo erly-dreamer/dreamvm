@@ -80147,7 +80147,7 @@ impl ProcessKernel {
             .observe(caller)
             .unwrap()
             .expect("same original owner");
-        let driven = self.drive_selected_beam(usize::MAX, Some((caller, address)), false, &Cell::new(false), &limit, None, |scope| {
+        let driven = self.drive_selected_beam(None, usize::MAX, Some((caller, address)), false, &Cell::new(false), &limit, None, |scope| {
             let (task, mut heap, mut resident) = scope.into_parts();
             assert_eq!(&resident.process().pid, caller);
             let (x, y) = task.interp.suspended_execution_root_extents();
@@ -97980,7 +97980,7 @@ mod tests {
             );
             let mut waiting = false;
             for _ in 0..32 {
-                if matches!(scheduler.run_one(), RunResult::Waiting(ref pid) if pid == &receiver) {
+                if matches!(scheduler.run_one(), crate::RunResult::Waiting(ref pid) if pid == &receiver) {
                     waiting = true;
                     break;
                 }
