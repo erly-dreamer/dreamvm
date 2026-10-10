@@ -521,3 +521,35 @@ The executable SHA-256 is
 Raw commands, samples and profile remain outside Git under `terminal-policy`
 names. Ordinary product defaults remain interpreter-only; performance recovery
 and native default qualification remain open.
+
+## Single qualification within native borrowers
+
+Active BEAM projection performs its original fresh lease validation once,
+then keeps execution-kind ordering and exhaustive root-field checks within
+that borrower. Native integer reads recognize only the canonical NonValue
+sentinel, with every other word retaining its original term projection once.
+Existing lease laws and real native yield, overflow, purge, tracing and major
+collection laws pass. No proof survives a callback or scheduler turn.
+
+| Command time | Previous selected candidate | Integrated candidate | Pre-arc | OTP | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ring, processes 1000, hops 100000 | 2.573 s | 2.534 s | 0.162 s | 0.112 s | 0.162 s |
+| Gen_server, requests 10000 | 1.696 s | 1.692 s | 0.204 s | 0.098 s | 0.204 s |
+| Fib 35 | Not paired | 0.246 s | 0.097 s | 0.138 s | 0.138 s |
+| Fib 0 startup control | Not paired | 0.119 s | 0.051 s | 0.088 s | 0.088 s |
+
+The same existing interleaved harness returns matching answers. Ring candidate
+samples are 2.512, 2.534 and 2.564 seconds, versus 2.567, 2.573 and 2.594
+seconds for the preceding selected candidate. This is a small matched gain;
+gen_server samples overlap at 1.688, 1.692 and 1.702 seconds versus 1.688,
+1.696 and 1.734 seconds. Fib samples are 0.233, 0.246 and 0.330 seconds;
+the large upper spread and absence of a paired preceding candidate limit gain
+attribution. Startup samples are 0.118, 0.119 and 0.121 seconds, with a fresh
+OTP reference of 0.087, 0.088 and 0.089 seconds. Its lower OTP median also
+changes this run's recovery ceiling; do not reuse an unrelated earlier boot
+control. No row meets its ceiling.
+
+The executable SHA-256 is
+`d40d57ff6c6aef7ee0c91ad5104bb3b99ac063aecaa69a778d316d6fa9f51e93`.
+Raw commands and samples remain outside Git under `single-qualification`
+names. Performance recovery and default native activation remain unaccepted.

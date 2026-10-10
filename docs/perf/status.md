@@ -14,12 +14,15 @@ comparison records:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.256 s | 0.139 s | 1.84 |
-| Fib 0 startup | 0.144 s | 0.120 s | 1.20 |
-| Ring | 2.581 s | 0.161 s | 16.03 |
-| Gen_server | 1.710 s | 0.200 s | 8.55 |
+| Fib 35 | 0.246 s | 0.138 s | 1.78 |
+| Fib 0 startup | 0.119 s | 0.088 s | 1.35 |
+| Ring | 2.534 s | 0.162 s | 15.64 |
+| Gen_server | 1.692 s | 0.204 s | 8.29 |
 
-The integrated send and unsupported-preparation cuts improve matched ring
+A subsequent single-qualification cut gives a small matched ring gain;
+gen_server overlaps variation and fib has a large upper sample spread. The
+fresh OTP startup reference is also lower. Earlier integrated send and
+unsupported-preparation cuts improve matched ring
 and gen_server command time by about 17% and 8%. They repair the intermediate
 gen_server regression. Actual native execution, yield/resume, deoptimization,
 reload, purge, trace interruption and collection with ordinary ancestor roots
