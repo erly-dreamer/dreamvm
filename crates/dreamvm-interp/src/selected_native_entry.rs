@@ -399,13 +399,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Retire a published native source after original settlement advances.
     ///
     /// The caller must have ended the native continuation. A same-IP service
-    /// or retry retains the exact paid source for ordinary settlement.
+    /// or retry in the same execution owner retains the exact paid source.
     #[doc(hidden)]
     pub fn reconcile_completed_native_pending_source(&mut self) {
         if self.native_local_call.active.as_ref().is_some_and(|state| {
             state.paid.is_some()
                 && state.resume == state.source.offset.index() as u64 + 1
-                && state.source.offset.index() != self.ip
+                && (state.source.offset.index() != self.ip
+                    || self
+                        .dispatch_module
+                        .as_ref()
+                        .is_some_and(|owner| !state.owner.same_owner(owner)))
         }) {
             self.native_local_call.active = None;
         }

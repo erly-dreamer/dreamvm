@@ -6405,7 +6405,9 @@ it does not skip directly to the final slot error match. The exact same-slot
 receipt stays
 live until that handoff. Once canonical settlement advances the IP and no
 native continuation remains, the original paid source control retires at
-the next iteration boundary. Same-IP service and retry retain it. Runtime
+the next iteration boundary. A changed dispatch owner also retires that
+source, even if its numeric IP matches. Same-owner, same-IP service and retry
+retain it. Runtime
 control retirement still follows owner
 restoration. A paid native Return carries only its original source and owner;
 Task validates it and arms the existing ordinary return continuation. X0 and
