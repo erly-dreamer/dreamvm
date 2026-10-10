@@ -1122,3 +1122,55 @@ the other affected cursor, bitfield, refusal, fault and native exit checks pass.
 External records are `tcp-active-receive-window-dream.log`,
 `tcp-active-receive-window-otp.log`, `parser-cold-layout-focused-corrected.log`
 and `parser-source-join-reserve-corrected.log`.
+
+## Fitting parser source and cold native exits
+
+The next ordinary release retains the exact binary-match source through fitting
+tail preparation and marks original native publication exits cold. It adds no
+runtime selector, range facts, changed polls or debit policy. Its executable
+SHA-256 is
+`e63e7cecbff01b9bfa4e6af8118a322567c84eef916773359e1204ebdf5ae555`.
+Focused parser and native exit checks, affected all-target clippy and formatting
+pass. The integrated
+workspace sweep above predates these checkpoints; final acceptance remains open.
+
+Three quiet CPU-2 rounds use the unchanged interleaved harness and matched
+answers. The adjacent preceding executable is the nonmoving export and
+arithmetic candidate, rather than the older inbox candidate.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 244 | 250 | 98 | 137 |
+| Mutual recursion | 156 | 160 | 65 | 100 |
+| Tail chain | 280 | 283 | 151 | 189 |
+| Parser, one pass | 1,678 | 1,766 | 227 | 88 |
+
+Current/preceding samples are fib 227/244/325 versus 247/250/301 ms,
+mutual 155/156/157 versus 157/160/161 ms, tail 279/280/284 versus
+268/283/286 ms, and parser 1,668/1,678/1,841 versus 1,751/1,766/1,807 ms.
+Fib and tail overlap substantially; their medians alone do not establish a
+speedup. The completed parser diagnostic improves by 4.98 percent but remains
+7.39 times the slower reference. Its smaller input still does not qualify the
+maintained 200-pass parser row.
+
+The existing boot-subtracted counter harness uses mutual input 40, tail input
+100,000,000 and three repetitions on the same quiet CPU.
+
+| Row | Current instructions | Preceding instructions | Current cycles | Preceding cycles | Current OTP cycles |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mutual recursion | 28.995 B | 29.013 B | 7.329 B | 7.905 B | 2.634 B |
+| Tail chain | 3.054 B | 2.994 B | 0.820 B | 0.849 B | 0.521 B |
+
+The preceding campaign's OTP cycles are 2.642 B and 0.525 B. Mutual cycles
+improve by 7.29 percent with negligible instruction change; its smaller
+command-time row improves by 2.50 percent. Tail cycles improve by 3.42 percent
+while instructions rise by 2.00 percent. Keep this tradeoff visible rather than
+claiming universal native improvement. Mutual remains about 2.55 times its
+pre-arc cycle ceiling, and tail about 1.57 times OTP. No measured recovery row
+qualifies. Ordinary cons construction is the next source-proven repeated
+preparation owner; its actual share and any candidate gain need measurement.
+
+External records are `parser-source-native-cold-source-identity.txt`,
+`parser-one-pass-source-native-cold.log`, `*-source-native-cold-wall.log`,
+`parser-native-cold-current-counters.log`,
+`parser-native-cold-previous-counters.log` and their replay files.
