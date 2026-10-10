@@ -365,7 +365,7 @@ pub struct SelectedMailboxAwaitCleanupSnapshot {
 #[doc(hidden)]
 #[must_use = "a selected mailbox-await admission must install or retire"]
 pub struct SelectedMailboxAwaitAdmission {
-    prepared_rare: Option<ProcessRareStateBox>,
+    prepared_rare: Option<crate::resident_ops::PreparedReceiveRareState>,
     state: SelectedMailboxAwaitState,
 }
 
@@ -7360,7 +7360,9 @@ impl Process {
             }
         };
         let prepared_rare = if self.rare.is_none() {
-            match ProcessRareStateBox::try_new(self.identity_domain.clone()) {
+            match crate::resident_ops::PreparedReceiveRareState::try_new(
+                self.identity_domain.clone(),
+            ) {
                 Ok(rare) => Some(rare),
                 Err(source) => {
                     return Err(SelectedMailboxAwaitAdmissionFailure::new(
@@ -7400,6 +7402,7 @@ impl Process {
                 .prepared_rare
                 .take()
                 .expect("a missing selected rare state was preallocated")
+                .into_original()
         });
         assert!(
             rare.selected_mailbox_await.is_none(),
@@ -11143,5 +11146,709 @@ mod migration_tests {
                 .iter()
                 .all(|target| target.as_portable_small() == Some(99))
         );
+    }
+}
+
+/// Inert original selected await admission and its fresh cold-state recipe.
+#[doc(hidden)]
+pub struct SelectedMailboxAwaitAdmissionTransfer {
+    prepared_rare_domain: Option<VmIdentityDomain>,
+    state: SelectedMailboxAwaitState,
+}
+/// Source-local original or preadmitted target fresh await storage.
+#[doc(hidden)]
+pub struct SelectedMailboxAwaitAdmissionInverse {
+    prepared_rare: Option<crate::resident_ops::PreparedReceiveRareState>,
+}
+impl SelectedMailboxAwaitAdmission {
+    /// Withdraw an uncommitted admission without moving live rare state.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(
+        self,
+    ) -> (
+        SelectedMailboxAwaitAdmissionTransfer,
+        SelectedMailboxAwaitAdmissionInverse,
+    ) {
+        let Self {
+            prepared_rare,
+            state,
+        } = self;
+        let prepared_rare_domain = prepared_rare.as_ref().map(|rare| rare.domain().clone());
+        (
+            SelectedMailboxAwaitAdmissionTransfer {
+                prepared_rare_domain,
+                state,
+            },
+            SelectedMailboxAwaitAdmissionInverse { prepared_rare },
+        )
+    }
+}
+impl SelectedMailboxAwaitAdmissionTransfer {
+    /// Preadmit fresh target storage before complete heap receipt consumption.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore(
+        &self,
+    ) -> Result<SelectedMailboxAwaitAdmissionInverse, std::collections::TryReserveError> {
+        let prepared_rare = self
+            .prepared_rare_domain
+            .as_ref()
+            .map(|domain| crate::resident_ops::PreparedReceiveRareState::try_new(domain.clone()))
+            .transpose()?;
+        Ok(SelectedMailboxAwaitAdmissionInverse { prepared_rare })
+    }
+    /// Rejoin the original complete admission with its admitted fresh storage.
+    #[doc(hidden)]
+    pub fn restore(
+        self,
+        inverse: SelectedMailboxAwaitAdmissionInverse,
+    ) -> SelectedMailboxAwaitAdmission {
+        assert!(
+            match (&self.prepared_rare_domain, &inverse.prepared_rare) {
+                (Some(domain), Some(rare)) => domain.same_vm(rare.domain()),
+                (None, None) => true,
+                _ => false,
+            },
+            "await admission and original fresh storage retain the same VM"
+        );
+        SelectedMailboxAwaitAdmission {
+            prepared_rare: inverse.prepared_rare,
+            state: self.state,
+        }
+    }
+}
+// Complete original Process and rare-state custody. The original resident
+// root inventory and exact installed heap remain upper scheduler authorities.
+struct ProcessRareOwnerFlight {
+    timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
+    seq_trace_clock: u64,
+    seq_trace_lastcnt: u64,
+    seq_trace_counter_generation: Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,
+    pending_work_limits: Option<PendingWorkLimits>,
+    resident_send_detach_generation: u64,
+    resident_send_detach: Option<(
+        crate::ResidentSendSourceDetachRequest,
+        crate::ResidentSendSourceDetachSessionTransfer,
+    )>,
+    resident_native_mailbox_detach_generation: u64,
+    resident_native_mailbox_detach: Option<(
+        crate::ResidentNativeMailboxDetachRequest,
+        crate::ResidentNativeMailboxDetachSessionTransfer,
+    )>,
+    selected_native_ref_cursor: Option<ResidentMailboxAwaitCursor>,
+    resident_signal_fold_generation: u64,
+    resident_signal_fold: Option<ResidentSignalFoldHolder>,
+    selected_mailbox_await_generation: u64,
+    selected_mailbox_await: Option<SelectedMailboxAwaitState>,
+    selected_receive_trace: Option<SelectedPendingReceiveTrace>,
+    native_pending_messages: Option<PendingMessageTracker>,
+    deferred_message_builders: HashMap<u64, Box<dyn DeferredMessageBuilder>>,
+    next_deferred_message_id: u64,
+    node_monitors: Vec<erly_symbols::Atom>,
+    links: PidRegistrySet,
+    priority_links: PidRegistrySet,
+    monitors_out: RefRegistryMap<OutgoingMonitorTarget>,
+    selected_monitor_tags: RefRegistryMap<OwnedTerm>,
+    priority_monitors_out: RefRegistrySet,
+    alias_monitors_out: RefRegistryMap<AliasMonitorMode>,
+    port_monitors_out: RefRegistryMap<PortMonitorOut>,
+    dist_spawn_reply_state: RefRegistryMap<crate::table::DistSpawnReplyState>,
+    monitors_in: RefRegistryMap<Pid>,
+    name_monitors_in: RefRegistryMap<AtomIndex>,
+    links_unlinking: PidRegistryMap<u64>,
+    suspenders: PidRegistryMap<u32>,
+    suspending: PidRegistryMap<u32>,
+    active_suspends: PidRegistrySet,
+    suspending_remote: PidRegistrySet,
+    dist_busy_ports: PortRegistrySet,
+    io_opts: HashMap<AtomIndex, ExecutionWord>,
+    io_reply_waiters: RefRegistryMap<IoReplyCell>,
+    introspect_reply_waiters: RefRegistryMap<IntrospectReplyCell>,
+    pending_purge_scan: Option<PendingPurgeScan>,
+    last_calls: VecDeque<(AtomIndex, AtomIndex, u32)>,
+    pending_introspect: Vec<PendingIntrospect>,
+    selected_introspect_admission_status: Option<ProcessStatus>,
+    resident_introspect_source: Option<ExecutionWord>,
+    pending_system_gc: Vec<PendingSystemGc>,
+    pending_system_code_checks: Vec<PendingSystemCodeCheck>,
+    pending_internal_system_code_checks: Vec<PendingInternalSystemCodeCheck>,
+    fiber_park: Option<FiberPark>,
+    fiber_wake_timer: Option<DreamRef>,
+}
+struct ProcessRareOwnerForward {
+    send: Option<crate::ResidentSendSourceDetachSessionOwnerTransferStorage>,
+    native: Option<crate::ResidentNativeMailboxDetachSessionForward>,
+}
+struct ProcessRareOwnerInverse {
+    original: Vec<ProcessRareState>,
+    send: Option<crate::ResidentSendSourceDetachSessionOwnerRestoreStorage>,
+    native: Option<crate::ResidentNativeMailboxDetachSessionInverse>,
+}
+impl ProcessRareStateBox {
+    fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (ProcessRareOwnerForward, ProcessRareOwnerInverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let send = self
+            .resident_send_detach
+            .as_ref()
+            .map(|(_, owner)| {
+                let forward = owner.prepare_owner_transfer_storage(scope, lease)?;
+                let inverse = owner.prepare_owner_rollback_storage(scope, lease)?;
+                Ok::<_, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection>((
+                    forward, inverse,
+                ))
+            })
+            .transpose()?;
+        let native = self
+            .resident_native_mailbox_detach
+            .as_ref()
+            .map(|(_, owner)| owner.prepare_owner_transfer_storage(scope, lease))
+            .transpose()?;
+        let (send_forward, send_inverse) = match send {
+            Some((f, i)) => (Some(f), Some(i)),
+            None => (None, None),
+        };
+        let (native_forward, native_inverse) = match native {
+            Some((f, i)) => (Some(f), Some(i)),
+            None => (None, None),
+        };
+        Ok((
+            ProcessRareOwnerForward {
+                send: send_forward,
+                native: native_forward,
+            },
+            ProcessRareOwnerInverse {
+                original: Vec::new(),
+                send: send_inverse,
+                native: native_inverse,
+            },
+        ))
+    }
+    fn into_prepared_owner_transfer(
+        self,
+        storage: ProcessRareOwnerForward,
+        inverse: &mut ProcessRareOwnerInverse,
+    ) -> ProcessRareOwnerFlight {
+        let boxed: Box<[ProcessRareState]> = self.0;
+        let mut original = boxed.into_vec();
+        let payload = original.pop().expect("one original rare-state allocation");
+        inverse.original = original;
+        let ProcessRareState {
+            timer_cancellations,
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_work_limits,
+            resident_send_detach_generation,
+            resident_send_detach,
+            resident_native_mailbox_detach_generation,
+            resident_native_mailbox_detach,
+            selected_native_ref_cursor,
+            resident_signal_fold_generation,
+            resident_signal_fold,
+            selected_mailbox_await_generation,
+            selected_mailbox_await,
+            selected_receive_trace,
+            native_pending_messages,
+            deferred_message_builders,
+            next_deferred_message_id,
+            node_monitors,
+            links,
+            priority_links,
+            monitors_out,
+            selected_monitor_tags,
+            priority_monitors_out,
+            alias_monitors_out,
+            port_monitors_out,
+            dist_spawn_reply_state,
+            monitors_in,
+            name_monitors_in,
+            links_unlinking,
+            suspenders,
+            suspending,
+            active_suspends,
+            suspending_remote,
+            dist_busy_ports,
+            io_opts,
+            io_reply_waiters,
+            introspect_reply_waiters,
+            pending_purge_scan,
+            last_calls,
+            pending_introspect,
+            selected_introspect_admission_status,
+            resident_introspect_source,
+            pending_system_gc,
+            pending_system_code_checks,
+            pending_internal_system_code_checks,
+            fiber_park,
+            fiber_wake_timer,
+        } = payload;
+        let resident_send_detach = match (resident_send_detach, storage.send) {
+            (Some((request, owner)), Some(storage)) => {
+                Some((request, owner.into_prepared_owner_transfer(storage)))
+            }
+            (None, None) => None,
+            _ => panic!("original send detach and forward storage must match"),
+        };
+        let resident_native_mailbox_detach = match (resident_native_mailbox_detach, storage.native)
+        {
+            (Some((request, owner)), Some(storage)) => {
+                Some((request, owner.into_prepared_owner_transfer(storage)))
+            }
+            (None, None) => None,
+            _ => panic!("original native detach and forward storage must match"),
+        };
+        ProcessRareOwnerFlight {
+            timer_cancellations,
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_work_limits,
+            resident_send_detach_generation,
+            resident_send_detach,
+            resident_native_mailbox_detach_generation,
+            resident_native_mailbox_detach,
+            selected_native_ref_cursor,
+            resident_signal_fold_generation,
+            resident_signal_fold,
+            selected_mailbox_await_generation,
+            selected_mailbox_await,
+            selected_receive_trace,
+            native_pending_messages,
+            deferred_message_builders,
+            next_deferred_message_id,
+            node_monitors,
+            links,
+            priority_links,
+            monitors_out,
+            selected_monitor_tags,
+            priority_monitors_out,
+            alias_monitors_out,
+            port_monitors_out,
+            dist_spawn_reply_state,
+            monitors_in,
+            name_monitors_in,
+            links_unlinking,
+            suspenders,
+            suspending,
+            active_suspends,
+            suspending_remote,
+            dist_busy_ports,
+            io_opts,
+            io_reply_waiters,
+            introspect_reply_waiters,
+            pending_purge_scan,
+            last_calls,
+            pending_introspect,
+            selected_introspect_admission_status,
+            resident_introspect_source,
+            pending_system_gc,
+            pending_system_code_checks,
+            pending_internal_system_code_checks,
+            fiber_park,
+            fiber_wake_timer,
+        }
+    }
+}
+impl ProcessRareOwnerFlight {
+    fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<ProcessRareOwnerInverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection>
+    {
+        let send = self
+            .resident_send_detach
+            .as_ref()
+            .map(|(_, owner)| owner.prepare_owner_restore_storage(scope, lease))
+            .transpose()?;
+        let native = self
+            .resident_native_mailbox_detach
+            .as_ref()
+            .map(|(_, owner)| owner.prepare_owner_restore_storage(scope, lease))
+            .transpose()?;
+        let mut original = Vec::new();
+        original
+            .try_reserve_exact(1)
+            .map_err(|_| dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation)?;
+        if original.capacity() != 1 {
+            return Err(dreamvm_term::RegionSetSemanticWorkspaceTransferRejection::Allocation);
+        }
+        Ok(ProcessRareOwnerInverse {
+            original,
+            send,
+            native,
+        })
+    }
+    fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        if let Some((_, owner)) = &self.resident_send_detach {
+            owner.validate_owner_restore(scope, lease)?;
+        }
+        if let Some((_, owner)) = &self.resident_native_mailbox_detach {
+            owner.validate_owner_restore(scope, lease)?;
+        }
+        Ok(())
+    }
+    fn into_prepared_owner_restore(self, inverse: ProcessRareOwnerInverse) -> ProcessRareStateBox {
+        let Self {
+            timer_cancellations,
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_work_limits,
+            resident_send_detach_generation,
+            resident_send_detach,
+            resident_native_mailbox_detach_generation,
+            resident_native_mailbox_detach,
+            selected_native_ref_cursor,
+            resident_signal_fold_generation,
+            resident_signal_fold,
+            selected_mailbox_await_generation,
+            selected_mailbox_await,
+            selected_receive_trace,
+            native_pending_messages,
+            deferred_message_builders,
+            next_deferred_message_id,
+            node_monitors,
+            links,
+            priority_links,
+            monitors_out,
+            selected_monitor_tags,
+            priority_monitors_out,
+            alias_monitors_out,
+            port_monitors_out,
+            dist_spawn_reply_state,
+            monitors_in,
+            name_monitors_in,
+            links_unlinking,
+            suspenders,
+            suspending,
+            active_suspends,
+            suspending_remote,
+            dist_busy_ports,
+            io_opts,
+            io_reply_waiters,
+            introspect_reply_waiters,
+            pending_purge_scan,
+            last_calls,
+            pending_introspect,
+            selected_introspect_admission_status,
+            resident_introspect_source,
+            pending_system_gc,
+            pending_system_code_checks,
+            pending_internal_system_code_checks,
+            fiber_park,
+            fiber_wake_timer,
+        } = self;
+        let ProcessRareOwnerInverse {
+            mut original,
+            send,
+            native,
+        } = inverse;
+        let resident_send_detach = match (resident_send_detach, send) {
+            (Some((request, owner)), Some(inverse)) => {
+                Some((request, owner.into_prepared_owner_restore(inverse)))
+            }
+            (None, None) => None,
+            _ => panic!("original send detach and inverse storage must match"),
+        };
+        let resident_native_mailbox_detach = match (resident_native_mailbox_detach, native) {
+            (Some((request, owner)), Some(inverse)) => {
+                Some((request, owner.into_prepared_owner_restore(inverse)))
+            }
+            (None, None) => None,
+            _ => panic!("original native detach and inverse storage must match"),
+        };
+        original.push(ProcessRareState {
+            timer_cancellations,
+            seq_trace_clock,
+            seq_trace_lastcnt,
+            seq_trace_counter_generation,
+            pending_work_limits,
+            resident_send_detach_generation,
+            resident_send_detach,
+            resident_native_mailbox_detach_generation,
+            resident_native_mailbox_detach,
+            selected_native_ref_cursor,
+            resident_signal_fold_generation,
+            resident_signal_fold,
+            selected_mailbox_await_generation,
+            selected_mailbox_await,
+            selected_receive_trace,
+            native_pending_messages,
+            deferred_message_builders,
+            next_deferred_message_id,
+            node_monitors,
+            links,
+            priority_links,
+            monitors_out,
+            selected_monitor_tags,
+            priority_monitors_out,
+            alias_monitors_out,
+            port_monitors_out,
+            dist_spawn_reply_state,
+            monitors_in,
+            name_monitors_in,
+            links_unlinking,
+            suspenders,
+            suspending,
+            active_suspends,
+            suspending_remote,
+            dist_busy_ports,
+            io_opts,
+            io_reply_waiters,
+            introspect_reply_waiters,
+            pending_purge_scan,
+            last_calls,
+            pending_introspect,
+            selected_introspect_admission_status,
+            resident_introspect_source,
+            pending_system_gc,
+            pending_system_code_checks,
+            pending_internal_system_code_checks,
+            fiber_park,
+            fiber_wake_timer,
+        });
+        ProcessRareStateBox(
+            original.into_boxed_slice().try_into().unwrap_or_else(|_| {
+                unreachable!("one original rare state fills its exact allocation")
+            }),
+        )
+    }
+}
+/// Inert complete original lifecycle record, requiring its original heap join.
+#[doc(hidden)]
+pub struct ProcessOwnerTransfer {
+    pid: Pid,
+    identity_domain: VmIdentityDomain,
+    parent: Option<Pid>,
+    scheduler_binding: Option<core::num::NonZeroUsize>,
+    inbox: Inbox,
+    arrival_owner: Option<crate::ArrivalOwnerClaim>,
+    unlink_id_counter: AtomicU64,
+    flags: ProcessFlags,
+    status: ProcessStatus,
+    spawn_intent: Option<SpawnIntent>,
+    receive_timer: Option<DreamRef>,
+    receive_timeout_ip: Option<usize>,
+    receive_timed_out: Option<usize>,
+    pinned_code_gen: Option<CodePin>,
+    group_leader: Option<Pid>,
+    pending_trap: Option<TrapFuture>,
+    pending_owner_exit_reason: Option<ExitReason>,
+    trap_wants_mailbox: bool,
+    initial_call: Option<(AtomIndex, AtomIndex, u32)>,
+    reductions: u64,
+    rare: Option<ProcessRareOwnerFlight>,
+}
+/// Complete preadmitted lifecycle conversion storage while source stays intact.
+#[doc(hidden)]
+pub struct ProcessOwnerTransferStorage {
+    rare: Option<(ProcessRareOwnerForward, ProcessRareOwnerInverse)>,
+}
+/// Source-local original rare allocation and lower inverse buffers.
+#[doc(hidden)]
+pub struct ProcessOwnerRollbackStorage {
+    rare: Option<ProcessRareOwnerInverse>,
+}
+impl Process {
+    /// Admit both conversion directions without consuming original lifecycle state.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ProcessOwnerTransferStorage,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let rare = self
+            .rare
+            .as_ref()
+            .map(|rare| rare.prepare_owner_transfer_storage(scope, lease))
+            .transpose()?;
+        Ok(ProcessOwnerTransferStorage { rare })
+    }
+    /// Withdraw complete original lifecycle state with its admitted storage.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: ProcessOwnerTransferStorage,
+    ) -> (ProcessOwnerTransfer, ProcessOwnerRollbackStorage) {
+        let Self {
+            pid,
+            identity_domain,
+            parent,
+            scheduler_binding,
+            inbox,
+            arrival_owner,
+            unlink_id_counter,
+            flags,
+            status,
+            spawn_intent,
+            receive_timer,
+            receive_timeout_ip,
+            receive_timed_out,
+            pinned_code_gen,
+            group_leader,
+            pending_trap,
+            pending_owner_exit_reason,
+            trap_wants_mailbox,
+            initial_call,
+            reductions,
+            rare,
+        } = self;
+        let (rare, inverse) = match (rare, storage.rare) {
+            (Some(rare), Some((forward, mut inverse))) => {
+                let flight = rare.into_prepared_owner_transfer(forward, &mut inverse);
+                (Some(flight), Some(inverse))
+            }
+            (None, None) => (None, None),
+            _ => panic!("original rare state and source storage must match"),
+        };
+        (
+            ProcessOwnerTransfer {
+                pid,
+                identity_domain,
+                parent,
+                scheduler_binding,
+                inbox,
+                arrival_owner,
+                unlink_id_counter,
+                flags,
+                status,
+                spawn_intent,
+                receive_timer,
+                receive_timeout_ip,
+                receive_timed_out,
+                pinned_code_gen,
+                group_leader,
+                pending_trap,
+                pending_owner_exit_reason,
+                trap_wants_mailbox,
+                initial_call,
+                reductions,
+                rare,
+            },
+            ProcessOwnerRollbackStorage { rare: inverse },
+        )
+    }
+}
+impl ProcessOwnerTransfer {
+    /// Exact original process identity for destination seating.
+    #[doc(hidden)]
+    pub fn pid(&self) -> &Pid {
+        &self.pid
+    }
+    /// Original explicit scheduling affinity, without granting execution.
+    #[doc(hidden)]
+    pub fn scheduler_binding(&self) -> Option<usize> {
+        self.scheduler_binding.map(core::num::NonZeroUsize::get)
+    }
+    /// Original priority used by the canonical destination lane admission.
+    #[doc(hidden)]
+    pub fn priority(&self) -> ProcessPriority {
+        self.flags.priority
+    }
+    /// Original explicit pending-work constraints for canonical seat admission.
+    #[doc(hidden)]
+    pub fn pending_work_limits(&self) -> PendingWorkLimits {
+        self.rare
+            .as_ref()
+            .and_then(|rare| rare.pending_work_limits)
+            .unwrap_or_default()
+    }
+    /// Qualify retained lower holders and preadmit destination rare storage.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ProcessOwnerRollbackStorage,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let rare = self
+            .rare
+            .as_ref()
+            .map(|rare| rare.prepare_owner_restore_storage(scope, lease))
+            .transpose()?;
+        Ok(ProcessOwnerRollbackStorage { rare })
+    }
+    /// Validate source restoration without allocating or consuming custody.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        if let Some(rare) = &self.rare {
+            rare.validate_owner_restore(scope, lease)?;
+        }
+        Ok(())
+    }
+    /// Restore all original fields under the same qualified heap install.
+    /// Whole resident restoration must finish before execution or collection.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(self, inverse: ProcessOwnerRollbackStorage) -> Process {
+        let Self {
+            pid,
+            identity_domain,
+            parent,
+            scheduler_binding,
+            inbox,
+            arrival_owner,
+            unlink_id_counter,
+            flags,
+            status,
+            spawn_intent,
+            receive_timer,
+            receive_timeout_ip,
+            receive_timed_out,
+            pinned_code_gen,
+            group_leader,
+            pending_trap,
+            pending_owner_exit_reason,
+            trap_wants_mailbox,
+            initial_call,
+            reductions,
+            rare,
+        } = self;
+        let rare = match (rare, inverse.rare) {
+            (Some(rare), Some(inverse)) => Some(rare.into_prepared_owner_restore(inverse)),
+            (None, None) => None,
+            _ => panic!("original rare state and restore storage must match"),
+        };
+        Process {
+            pid,
+            identity_domain,
+            parent,
+            scheduler_binding,
+            inbox,
+            arrival_owner,
+            unlink_id_counter,
+            flags,
+            status,
+            spawn_intent,
+            receive_timer,
+            receive_timeout_ip,
+            receive_timed_out,
+            pinned_code_gen,
+            group_leader,
+            pending_trap,
+            pending_owner_exit_reason,
+            trap_wants_mailbox,
+            initial_call,
+            reductions,
+            rare,
+        }
     }
 }

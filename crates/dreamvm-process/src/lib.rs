@@ -294,10 +294,12 @@ pub use process::{IntrospectReplyCell, IoReplyCell};
 #[doc(hidden)]
 pub use process::{
     ProcessAdmission, ProcessExecutionRootCounts, ProcessExecutionRootKind,
+    ProcessOwnerRollbackStorage, ProcessOwnerTransfer, ProcessOwnerTransferStorage,
     ProcessSelectedExecutionRootCensus, ResidentSignalFoldAdmission, ResidentSignalFoldMessagePlan,
     ResidentSignalFoldReason, ResidentSignalFoldRequest, ResidentSignalFoldSnapshot,
     SelectedMailboxAwaitAdmission, SelectedMailboxAwaitAdmissionFailure,
-    SelectedMailboxAwaitAdmissionFailureReason, SelectedMailboxAwaitCleanup,
+    SelectedMailboxAwaitAdmissionFailureReason, SelectedMailboxAwaitAdmissionInverse,
+    SelectedMailboxAwaitAdmissionTransfer, SelectedMailboxAwaitCleanup,
     SelectedMailboxAwaitCleanupSnapshot, SelectedMailboxAwaitPhase,
     SelectedMailboxAwaitResumeEvent, SelectedProcessInfoLink, SelectedProcessInfoSnapshot,
     SelectedProcessInfoStatus,
@@ -381,6 +383,8 @@ pub use resident_ops::{
     PreparedResidentInetControlForward, PreparedResidentInetControlForwardTransfer,
     ResidentInetControlMailboxPreparation, ResidentInetControlMailboxPreparationFailure,
     ResidentNativeMailboxDetachRequest, ResidentNativeMailboxDetachSession,
+    ResidentNativeMailboxDetachSessionForward, ResidentNativeMailboxDetachSessionInverse,
+    ResidentNativeMailboxDetachSessionTransfer,
 };
 
 #[doc(hidden)]

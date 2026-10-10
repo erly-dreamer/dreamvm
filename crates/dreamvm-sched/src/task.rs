@@ -6493,6 +6493,7 @@ impl PendingResidentMailboxAwaitStartBox {
     }
     fn into_owner_transfer(
         self,
+        receive: &mut ReceiveRemovalCustodyInverse,
     ) -> (
         PendingResidentMailboxAwaitStartFlight,
         MailboxAwaitBoxInverse,
@@ -6502,7 +6503,7 @@ impl PendingResidentMailboxAwaitStartBox {
         assert_eq!(original.capacity(), 1);
         let source = original.pop().expect("original mailbox terminal singleton");
         (
-            source.into_owner_transfer(),
+            source.into_owner_transfer(receive),
             MailboxAwaitBoxInverse(original),
         )
     }
@@ -6533,11 +6534,12 @@ impl MailboxAwaitBoxInverse {
     fn restore(
         self,
         source: PendingResidentMailboxAwaitStartFlight,
+        receive: &mut ReceiveRemovalCustodyInverse,
     ) -> PendingResidentMailboxAwaitStartBox {
         let Self(mut original) = self;
         assert!(original.is_empty());
         assert_eq!(original.capacity(), 1);
-        original.push(source.restore());
+        original.push(source.restore(receive));
         let singleton = match original.into_boxed_slice().try_into() {
             Ok(singleton) => singleton,
             Err(_) => panic!("one restored original mailbox terminal"),
@@ -6547,7 +6549,7 @@ impl MailboxAwaitBoxInverse {
 }
 pub(crate) struct PendingResidentMailboxAwaitStartFlight {
     call: Option<PendingResidentMailboxAwaitCallFlight>,
-    admission: Option<dreamvm_process::SelectedMailboxAwaitAdmission>,
+    admission: Option<dreamvm_process::SelectedMailboxAwaitAdmissionTransfer>,
     alias: Option<dreamvm_process::SelectedProcessAliasReservation>,
     monitor: PendingResidentMailboxAwaitMonitor,
     target: Pid,
@@ -6558,7 +6560,10 @@ pub(crate) struct PendingResidentMailboxAwaitStartFlight {
     generation: Option<core::num::NonZeroU64>,
 }
 impl PendingResidentMailboxAwaitStart {
-    fn into_owner_transfer(self) -> PendingResidentMailboxAwaitStartFlight {
+    fn into_owner_transfer(
+        self,
+        receive: &mut ReceiveRemovalCustodyInverse,
+    ) -> PendingResidentMailboxAwaitStartFlight {
         let Self {
             call,
             admission,
@@ -6572,6 +6577,11 @@ impl PendingResidentMailboxAwaitStart {
             generation,
         } = self;
         let call = call.map(PendingResidentMailboxAwaitCall::into_owner_transfer);
+        let admission = admission.map(|admission| {
+            let (flight, inverse) = admission.into_owner_transfer();
+            receive.await_admission = Some(inverse);
+            flight
+        });
         PendingResidentMailboxAwaitStartFlight {
             call,
             admission,
@@ -6587,7 +6597,10 @@ impl PendingResidentMailboxAwaitStart {
     }
 }
 impl PendingResidentMailboxAwaitStartFlight {
-    fn restore(self) -> PendingResidentMailboxAwaitStart {
+    fn restore(
+        self,
+        receive: &mut ReceiveRemovalCustodyInverse,
+    ) -> PendingResidentMailboxAwaitStart {
         let Self {
             call,
             admission,
@@ -6601,6 +6614,14 @@ impl PendingResidentMailboxAwaitStartFlight {
             generation,
         } = self;
         let call = call.map(PendingResidentMailboxAwaitCallFlight::restore);
+        let admission = admission.map(|flight| {
+            flight.restore(
+                receive
+                    .await_admission
+                    .take()
+                    .expect("original await fresh preparation inverse"),
+            )
+        });
         PendingResidentMailboxAwaitStart {
             call,
             admission,
@@ -6769,7 +6790,7 @@ impl PendingResidentSendCompletion {
                 )
             }
             Self::MailboxAwait(value) => {
-                let (value, inverse) = value.into_owner_transfer();
+                let (value, inverse) = value.into_owner_transfer(receive);
                 let inverse = Some(inverse);
                 (
                     PendingResidentSendCompletionFlight::MailboxAwait(value),
@@ -6823,7 +6844,7 @@ impl PendingResidentSendCompletionFlight {
             Self::MailboxAwait(value) => {
                 let value = inverse
                     .expect("original mailbox allocation inverse")
-                    .restore(value);
+                    .restore(value, receive);
                 PendingResidentSendCompletion::MailboxAwait(value)
             }
         }
@@ -8760,6 +8781,7 @@ impl PendingResidentMaterializationFlight {
 pub(crate) struct ReceiveRemovalCustodyInverse {
     removal: Option<dreamvm_process::PreparedResidentReceiveRemovalInverse>,
     inet: Option<Vec<PendingResidentInetControl>>,
+    await_admission: Option<dreamvm_process::SelectedMailboxAwaitAdmissionInverse>,
 }
 pub(crate) enum PendingResidentFiberReceiveFlight {
     Waiting {
@@ -8852,6 +8874,7 @@ impl PendingResidentFiberReceiveFlight {
         Ok(ReceiveRemovalCustodyInverse {
             removal,
             inet: None,
+            await_admission: None,
         })
     }
     pub(crate) fn restore(
@@ -8934,6 +8957,7 @@ impl PendingResidentSendCompletionFlight {
         match self {
             Self::NativeFiber(value) => value.prepare_receive_inverse(),
             Self::InetControl(value) => value.prepare_receive_inverse(),
+            Self::MailboxAwait(value) => value.prepare_receive_inverse(),
             _ => Ok(ReceiveRemovalCustodyInverse::default()),
         }
     }
@@ -9018,6 +9042,7 @@ impl PendingResidentReceiveRemovalFlight {
         Ok(ReceiveRemovalCustodyInverse {
             removal,
             inet: None,
+            await_admission: None,
         })
     }
     fn restore(self, inverse: &mut ReceiveRemovalCustodyInverse) -> PendingResidentReceiveRemoval {
@@ -9102,6 +9127,7 @@ impl PendingResidentInetControlFlight {
         Ok(ReceiveRemovalCustodyInverse {
             removal,
             inet: None,
+            await_admission: None,
         })
     }
     fn restore(self, inverse: &mut ReceiveRemovalCustodyInverse) -> PendingResidentInetControl {
@@ -9193,5 +9219,20 @@ impl PendingResidentMaterializationFlight {
             Self::FailedNativeBuild(value) => value.prepare_receive_inverse(),
             _ => Ok(ReceiveRemovalCustodyInverse::default()),
         }
+    }
+}
+
+impl PendingResidentMailboxAwaitStartFlight {
+    fn prepare_receive_inverse(&self) -> Result<ReceiveRemovalCustodyInverse, TaskHolderRefusal> {
+        let await_admission = self
+            .admission
+            .as_ref()
+            .map(|admission| admission.prepare_owner_restore())
+            .transpose()
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        Ok(ReceiveRemovalCustodyInverse {
+            await_admission,
+            ..ReceiveRemovalCustodyInverse::default()
+        })
     }
 }

@@ -2501,3 +2501,33 @@ timer. Its source inverse retains the original untouched fresh allocation;
 target restore preadmits equivalent cold storage before heap-receipt consumption.
 This preparation accepts no live rare-state owner and supplies no mailbox or
 heap execution authority.
+
+Whole process custody preserves the original native mailbox detach session
+through its existing canonical cohort-detach transfer. The exact mailbox
+candidate, live-token state, role schema, partial owned outputs, traversal,
+Hybrid entry, semantic workspace and pending capacity need remain intact.
+Borrowed source preparation admits forward and original inverse storage before
+withdrawal. Target restoration qualifies and preadmits that same complete
+lower transaction; source rollback revalidates and consumes original inverse
+buffers without allocation. The carrier exposes no roots, projection or
+mailbox removal operation. Original Process root inventory, unique heap custody
+and scheduler seating remain separate required authorities.
+
+Complete lifecycle custody moves every original Process and rare-state field.
+Installed send and native-mailbox detach sessions reuse their qualified lower
+custodies; arrival ownership, the original inbox, timers, live awaits, traced
+roles, relationships, deferred builders and terminal state stay with that sole
+record. Source preparation admits lower forward and inverse buffers while the
+record remains intact. Withdrawal retains the emptied original rare singleton
+allocation locally; target preadmission reserves its replacement before the
+whole resident consumes the exact heap receipt. Source restoration validates
+lower holders and refills the original rare allocation without allocation.
+The opaque flight exposes only original seating facts, supplies no root visitor
+or execution permission, and requires the scheduler's complete original root
+inventory and same-heap installation join before restoration.
+
+Selected mailbox-await admission uses the same private fresh cold-state
+preparation as receive removal. Its original recipe, cursor, generation and
+identities remain intact; source inverse retains the untouched fresh allocation
+and target preadmission supplies equivalent fresh storage. This uncommitted
+preparation neither transports nor substitutes an arbitrary live rare state.

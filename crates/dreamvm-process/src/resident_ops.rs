@@ -4416,12 +4416,19 @@ impl ResidentSendSources {
 /// Fresh cold storage retained only by an uncommitted receive removal.
 /// The private constructor and field prevent live process state from entering
 /// this preparation before the ordinary receive commit consumes it.
-struct PreparedReceiveRareState {
+pub(crate) struct PreparedReceiveRareState {
     original: crate::process::ProcessRareStateBox,
     domain: dreamvm_term::VmIdentityDomain,
 }
 impl PreparedReceiveRareState {
-    fn try_new(
+    pub(crate) fn domain(&self) -> &dreamvm_term::VmIdentityDomain {
+        &self.domain
+    }
+    pub(crate) fn into_original(self) -> crate::process::ProcessRareStateBox {
+        self.original
+    }
+
+    pub(crate) fn try_new(
         domain: dreamvm_term::VmIdentityDomain,
     ) -> Result<Self, std::collections::TryReserveError> {
         let original = crate::process::ProcessRareStateBox::try_new(domain.clone())?;
@@ -11749,5 +11756,119 @@ mod receive_removal_transfer_tests {
             &*restored.original as *const crate::process::ProcessRareState,
             original
         );
+    }
+}
+
+/// Inert custody of the exact native mailbox detach and candidate.
+///
+/// This supplies no mailbox removal, heap projection or root inventory authority.
+#[doc(hidden)]
+pub struct ResidentNativeMailboxDetachSessionTransfer {
+    detach: dreamvm_gc::ProcessOwnedTermCohortDetachSessionTransfer,
+    candidate: ResidentNativeMailboxCandidate,
+    live_token: bool,
+}
+/// Preadmitted conversion storage for the original detach transaction.
+#[doc(hidden)]
+pub struct ResidentNativeMailboxDetachSessionForward(
+    dreamvm_gc::ProcessOwnedTermCohortDetachSessionOwnerTransferStorage,
+);
+/// Source-local original inverse storage, or preadmitted destination storage.
+#[doc(hidden)]
+pub struct ResidentNativeMailboxDetachSessionInverse(
+    dreamvm_gc::ProcessOwnedTermCohortDetachSessionOwnerRestoreStorage,
+);
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<ResidentNativeMailboxDetachSessionTransfer>();
+};
+impl ResidentNativeMailboxDetachSession {
+    /// Qualify the original transaction and admit both conversion directions.
+    ///
+    /// # Errors
+    /// Returns canonical owner or storage refusal with every original field intact.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (
+            ResidentNativeMailboxDetachSessionForward,
+            ResidentNativeMailboxDetachSessionInverse,
+        ),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let forward = self.detach.prepare_owner_transfer_storage(scope, lease)?;
+        let inverse = self.detach.prepare_owner_rollback_storage(scope, lease)?;
+        Ok((
+            ResidentNativeMailboxDetachSessionForward(forward),
+            ResidentNativeMailboxDetachSessionInverse(inverse),
+        ))
+    }
+    /// Move every original field using already admitted conversion storage.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        forward: ResidentNativeMailboxDetachSessionForward,
+    ) -> ResidentNativeMailboxDetachSessionTransfer {
+        let Self {
+            detach,
+            candidate,
+            live_token,
+        } = self;
+        ResidentNativeMailboxDetachSessionTransfer {
+            detach: detach.into_prepared_owner_transfer(forward.0),
+            candidate,
+            live_token,
+        }
+    }
+}
+impl ResidentNativeMailboxDetachSessionTransfer {
+    /// Qualify the seated original heap and admit the complete inverse before use.
+    ///
+    /// # Errors
+    /// Returns canonical owner or storage refusal without consuming custody.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentNativeMailboxDetachSessionInverse,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        self.detach
+            .prepare_owner_restore_storage(scope, lease)
+            .map(ResidentNativeMailboxDetachSessionInverse)
+    }
+    /// Revalidate original inverse custody without allocation or consumption.
+    ///
+    /// # Errors
+    /// Returns the exact canonical owner qualification refusal.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        self.detach.validate_owner_restore(scope, lease)
+    }
+    /// Restore the exact original session with its already admitted inverse.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        inverse: ResidentNativeMailboxDetachSessionInverse,
+    ) -> ResidentNativeMailboxDetachSession {
+        let Self {
+            detach,
+            candidate,
+            live_token,
+        } = self;
+        ResidentNativeMailboxDetachSession {
+            detach: detach.into_prepared_owner_restore(inverse.0),
+            candidate,
+            live_token,
+        }
     }
 }

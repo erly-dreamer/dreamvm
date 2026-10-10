@@ -6009,3 +6009,19 @@ rollback storage; every destination allocation is admitted before the heap
 installation receipt is consumed. Inet control retains its original outer
 allocation through the same source inverse. Generation, live token, frozen
 timer, trace and purpose fields restore in their original phase.
+
+Mailbox-await send completion preserves its original process-state admission
+through the same aligned receive inverse cohort. The original mailbox terminal
+singleton stays in source-local inverse storage; target restore preadmits both
+that singleton and the original admission's fresh cold storage before Task
+consumes the heap receipt. Native-build retry and every send phase delegate the
+same admission custody without replaying monitor, alias or timer effects.
+
+Complete resident transfer retains the original lifecycle record through its
+opaque Process custody. Source storage is admitted while the Process and Task
+remain intact; the same complete root inventory seals the heap before either
+converts. Destination preparation qualifies Process, terminal and Task holders
+before consuming the unique heap receipt. Source refusal revalidates their
+original inverses and refills the original body and rare-state allocations.
+Opaque flight facts admit the canonical destination seat without projecting
+process words or granting execution.

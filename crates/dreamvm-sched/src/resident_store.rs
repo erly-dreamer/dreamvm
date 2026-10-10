@@ -1455,6 +1455,7 @@ pub(crate) struct ResidentBodyTransferRootParts<'roots> {
 pub(crate) struct ResidentBodyOwnerTransferStorage {
     address: ResidentAddress,
     task: crate::task::TaskOwnerTransferStorage<crate::LatencyPolicy>,
+    process: dreamvm_process::ProcessOwnerTransferStorage,
     terminals: crate::process_kernel::ResidentBodyTerminalsForward,
 }
 
@@ -1463,6 +1464,7 @@ pub(crate) struct ResidentBodyOwnerRollbackStorage {
     body: ResidentBodyOwner,
     outer_task: Vec<Task<crate::LatencyPolicy>>,
     task: crate::task::TaskOwnerRollbackStorage<crate::LatencyPolicy>,
+    process: dreamvm_process::ProcessOwnerRollbackStorage,
     terminals: crate::process_kernel::ResidentBodyTerminalsInverse,
 }
 
@@ -1496,7 +1498,7 @@ pub(crate) struct ResidentBodyOwnerMetadata {
     pending_service: Option<PendingResidentServiceRetry>,
     pending_relationship_trace: Option<crate::process_kernel::PreparedSelectedRelationshipTrace>,
     terminals: crate::process_kernel::ResidentBodyTerminalsFlight,
-    process: Process,
+    process: dreamvm_process::ProcessOwnerTransfer,
 }
 
 #[cfg(feature = "beam")]
@@ -1542,9 +1544,11 @@ impl ResidentBodyOwnerOriginalMetadata {
     fn into_owner_transfer(
         self,
         storage: crate::process_kernel::ResidentBodyTerminalsForward,
+        process_storage: dreamvm_process::ProcessOwnerTransferStorage,
     ) -> (
         ResidentBodyOwnerMetadata,
         crate::process_kernel::ResidentBodyTerminalsInverse,
+        dreamvm_process::ProcessOwnerRollbackStorage,
     ) {
         let Self {
             #[cfg(test)]
@@ -1566,6 +1570,7 @@ impl ResidentBodyOwnerOriginalMetadata {
             deferred_owner_exit,
             storage,
         );
+        let (process, process_inverse) = process.into_prepared_owner_transfer(process_storage);
         (
             ResidentBodyOwnerMetadata {
                 #[cfg(test)]
@@ -1582,6 +1587,7 @@ impl ResidentBodyOwnerOriginalMetadata {
                 terminals,
             },
             inverse,
+            process_inverse,
         )
     }
 }
@@ -1590,6 +1596,7 @@ impl ResidentBodyOwnerMetadata {
     fn into_original(
         self,
         storage: crate::process_kernel::ResidentBodyTerminalsInverse,
+        process_storage: dreamvm_process::ProcessOwnerRollbackStorage,
     ) -> ResidentBodyOwnerOriginalMetadata {
         let Self {
             #[cfg(test)]
@@ -1607,6 +1614,7 @@ impl ResidentBodyOwnerMetadata {
         } = self;
         let (pending_owner_exit, deferred_owner_exit) =
             terminals.into_prepared_owner_restore(storage);
+        let process = process.into_prepared_owner_restore(process_storage);
         ResidentBodyOwnerOriginalMetadata {
             #[cfg(test)]
             terminal_status_drop_probe,
@@ -1726,7 +1734,7 @@ impl ResidentBodyOwnerRefusedCustody {
 #[cfg(feature = "beam")]
 impl ResidentBodyOwnerTransfer {
     pub(crate) fn pid(&self) -> &Pid {
-        &self.metadata.process.pid
+        self.metadata.process.pid()
     }
 
     fn retained_task_refusal(
@@ -1823,6 +1831,19 @@ impl ResidentBodyOwnerTransfer {
                 ));
             }
         };
+        let process_storage = match heap.with_term_scope(|mut scope| {
+            metadata
+                .process
+                .prepare_owner_restore_storage(&mut scope, lease)
+        }) {
+            Ok(storage) => storage,
+            Err(error) => {
+                return Err((
+                    ResidentBodyOwnerRestoreError::Holder(error),
+                    Self::retained_task_refusal(task, metadata, heap, receipt, lease),
+                ));
+            }
+        };
         let task = match heap
             .with_term_scope(|mut scope| task.restore_owner_transfer(&mut scope, lease, receipt))
         {
@@ -1835,7 +1856,7 @@ impl ResidentBodyOwnerTransfer {
             }
         };
         let mut task = task;
-        let mut metadata = metadata.into_original(terminal_storage);
+        let mut metadata = metadata.into_original(terminal_storage, process_storage);
         let mut replacements = replacements.into_iter();
         let mut apply = |ticket: &mut PreparedPendingResident| {
             let (original, replacement) = replacements
@@ -1896,7 +1917,10 @@ impl ResidentBodyOwnerTransfer {
             }
         };
         if let Err(error) = heap.with_term_scope(|mut scope| {
-            metadata.terminals.validate_owner_restore(&mut scope, lease)
+            metadata
+                .terminals
+                .validate_owner_restore(&mut scope, lease)?;
+            metadata.process.validate_owner_restore(&mut scope, lease)
         }) {
             return Err((
                 ResidentBodyOwnerRestoreError::Holder(error),
@@ -1908,6 +1932,7 @@ impl ResidentBodyOwnerTransfer {
             mut body,
             outer_task,
             task: inverse,
+            process: process_storage,
             terminals: terminal_storage,
         } = storage;
         let task = match heap.with_term_scope(|mut scope| {
@@ -1922,6 +1947,7 @@ impl ResidentBodyOwnerTransfer {
                         body,
                         outer_task,
                         task: inverse,
+                        process: process_storage,
                         terminals: terminal_storage,
                     },
                 ));
@@ -1929,7 +1955,7 @@ impl ResidentBodyOwnerTransfer {
         };
         body.restore_transfer_contents(
             metadata
-                .into_original(terminal_storage)
+                .into_original(terminal_storage, process_storage)
                 .into_contents(BeamTaskOwner::refill(outer_task, task), heap),
         );
         Ok(body)
@@ -2068,7 +2094,7 @@ impl ResidentStore {
                 ResidentSeatError::AdmissionMismatch,
             ));
         };
-        let (task, terminals) = contents
+        let (task, terminals, process) = contents
             .heap
             .with_term_scope(|mut scope| {
                 let task = task.prepare_owner_transfer_storage(&mut scope, lease)?;
@@ -2079,13 +2105,18 @@ impl ResidentStore {
                     lease,
                 )?;
                 Ok::<_, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection>((
-                    task, terminals,
+                    task,
+                    terminals,
+                    contents
+                        .process
+                        .prepare_owner_transfer_storage(&mut scope, lease)?,
                 ))
             })
             .map_err(ResidentBodyOwnerPreparationRefusal::Task)?;
         Ok(ResidentBodyOwnerTransferStorage {
             address,
             task,
+            process,
             terminals,
         })
     }
@@ -2197,7 +2228,8 @@ impl ResidentStore {
         };
         let (task, outer_task) = task.into_original_storage();
         let (task, inverse) = task.into_prepared_owner_transfer(storage.task);
-        let (metadata, terminals) = metadata.into_owner_transfer(storage.terminals);
+        let (metadata, terminals, process) =
+            metadata.into_owner_transfer(storage.terminals, storage.process);
         let transfer = ResidentBodyOwnerTransfer {
             task,
             metadata,
@@ -2209,6 +2241,7 @@ impl ResidentStore {
                 body,
                 outer_task,
                 task: inverse,
+                process,
                 terminals,
             },
         ))
@@ -2970,7 +3003,10 @@ impl ResidentStore {
         };
         self.prepare_beam_migration_seat(
             activation,
-            &body.process,
+            &body.process.pid,
+            body.process.scheduler_binding(),
+            body.process.flags.priority,
+            !body.process.pending_work_limits().is_empty(),
             task.pid == body.process.pid,
             membership,
         )
@@ -2985,10 +3021,13 @@ impl ResidentStore {
     ) -> Result<PreparedMigrationResidentSeat<'_>, ResidentSeatError> {
         self.prepare_beam_migration_seat(
             activation,
-            &flight.metadata.process,
+            flight.metadata.process.pid(),
+            flight.metadata.process.scheduler_binding(),
+            flight.metadata.process.priority(),
+            !flight.metadata.process.pending_work_limits().is_empty(),
             flight
                 .task
-                .matches_resident_pid(&flight.metadata.process.pid),
+                .matches_resident_pid(flight.metadata.process.pid()),
             membership,
         )
     }
@@ -2997,27 +3036,27 @@ impl ResidentStore {
     fn prepare_beam_migration_seat(
         &mut self,
         activation: &dreamvm_process::PreparedPidMigrationActivation<'_>,
-        process: &Process,
+        process_pid: &Pid,
+        scheduler_binding: Option<usize>,
+        priority: dreamvm_process::ProcessPriority,
+        limited: bool,
         original_task_matches: bool,
         membership: ResidentMigrationMembership,
     ) -> Result<PreparedMigrationResidentSeat<'_>, ResidentSeatError> {
         self.require_home()?;
         if !activation.matches_destination_seat(
             &self.directory,
-            &process.pid,
+            process_pid,
             activation.generation(),
             activation.epoch(),
             self.home,
         ) || !original_task_matches
-            || process.scheduler_binding().is_some()
+            || scheduler_binding.is_some()
         {
             return Err(ResidentSeatError::AdmissionMismatch);
         }
         let enqueue = if membership.queued {
-            Some(self.prevalidate_enqueue(
-                ResidentExecution::priority_value(process.flags.priority),
-                false,
-            )?)
+            Some(self.prevalidate_enqueue(ResidentExecution::priority_value(priority), false)?)
         } else {
             None
         };
@@ -3036,8 +3075,8 @@ impl ResidentStore {
             &pid,
             activation.generation(),
             Some(activation.epoch()),
-            &process.pid,
-            !process.pending_work_limits().is_empty(),
+            process_pid,
+            limited,
         )?;
         Ok(PreparedMigrationResidentSeat {
             seat,
