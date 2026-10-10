@@ -2977,3 +2977,8 @@ unavailable memory totals rather than inventing ERTS carrier accounting.
 The selected OS clock-source queries expose the original timer provider
 metadata and raw host samples through the existing selected result builder.
 They do not report corrected VM time or virtual test time.
+
+The original on-demand distribution start queue carries a typed duplicate
+refusal with the existing supervisor PID. Ordinary startup errors retain their
+reason text. The reply grants no process, route or distribution authority; the
+selected consumer qualifies the PID against its original VM domain.

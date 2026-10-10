@@ -2948,3 +2948,9 @@ sentinel before term projection. Every other slot uses the original owner term
 projection once, retaining malformed, foreign and stale-word refusal without
 a preceding duplicate owner validation. The sentinel remains control state,
 not a projectable BEAM term.
+
+On-demand distribution duplicate-start classification qualifies the exact
+registered supervisor in the original VM identity domain and shared observable
+liveness authority. It requires no owner-local resident body. Both synchronous
+and queued duplicates build the original PID-bearing already-started result
+through the existing selected result holder.

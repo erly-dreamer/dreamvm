@@ -1153,8 +1153,9 @@ pub struct NetKernelStartReq {
     pub opts: NetKernelStartOpts,
     /// The reply channel: the drive loop sends the started `net_kernel`
     /// supervisor pid on success (the trap resolves to `{ok, Pid}`), or an error
-    /// reason string on failure (resolves to `{error, Reason}`).
-    pub reply: tokio::sync::oneshot::Sender<Result<Pid, String>>,
+    /// refusal on failure. A duplicate resolves to `{error, {already_started, Pid}}`;
+    /// other failures resolve to `{error, Reason}`.
+    pub reply: tokio::sync::oneshot::Sender<Result<Pid, NetKernelStartError>>,
 }
 
 /// Apply the `dist_listen` / `hidden` options of one `net_kernel:start/1,2`
@@ -1192,6 +1193,18 @@ pub fn apply_net_kernel_start_node_flags(
             queue.push(NodeFlagChange::Listen(listen));
         }
     }
+}
+
+/// Original on-demand distribution start refusal.
+///
+/// A duplicate retains the PID of the existing distribution supervisor;
+/// other failures retain their original reason text.
+#[derive(Debug)]
+pub enum NetKernelStartError {
+    /// Distribution is already owned by this exact supervisor.
+    AlreadyStarted(Pid),
+    /// The original startup failed with this reason.
+    Failure(String),
 }
 
 /// Pending on-demand distribution starts owned by one VM.
@@ -1237,7 +1250,7 @@ pub fn request_net_kernel_start(
     queue: &NetKernelStartQueue,
     name: &str,
     opts: NetKernelStartOpts,
-) -> Option<tokio::sync::oneshot::Receiver<Result<Pid, String>>> {
+) -> Option<tokio::sync::oneshot::Receiver<Result<Pid, NetKernelStartError>>> {
     let (tx, rx) = tokio::sync::oneshot::channel();
     let req = NetKernelStartReq {
         name: name.to_owned(),

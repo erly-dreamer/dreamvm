@@ -218,6 +218,7 @@ fn net_kernel_second_start_reports_already_started() {
                  spawn(fun() -> \
                    {ok,P1}=net_kernel:start([n2,shortnames]), \
                    R2=net_kernel:start([n2,shortnames]), \
+                   {error,{already_started,P1}}=R2, \
                    io:format(\"DOUBLE=~p~n\",[{is_pid(P1),R2}]), \
                    halt(0) end), ok.",
             ])

@@ -65188,11 +65188,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let nk_atom = erly_symbols::Atom::known("net_kernel");
         let nk_idx = dreamvm_term::AtomIndex::pack(nk_atom, 0, 0);
+        // The registered supervisor may belong to a sibling scheduler. Shared
+        // observable liveness admits its original PID without borrowing a body.
         let already_pid =
             self.proc_ctx
                 .as_deref_mut()
                 .and_then(|ctx| match ctx.services.whereis_name(&nk_idx) {
-                    Some(dreamvm_process::RegName::Pid(pid)) => ctx.resident_ops.resident_pid(&pid),
+                    Some(dreamvm_process::RegName::Pid(pid)) => ctx
+                        .services
+                        .canonical_local_pid(&pid)
+                        .filter(|pid| ctx.resident_ops.is_alive_observed(pid)),
                     _ => None,
                 });
         if let Some(pid) = already_pid {
@@ -65245,7 +65250,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     Ok(Ok(_)) => std::task::Poll::Ready(NetKernelResultAnswer::Error(
                         erly_symbols::Atom::known("internal_error"),
                     )),
-                    Ok(Err(reason)) => {
+                    Ok(Err(dreamvm_bif_erlang::NetKernelStartError::AlreadyStarted(pid)))
+                        if pid.local_parts(&identity_domain).is_some() =>
+                    {
+                        std::task::Poll::Ready(NetKernelResultAnswer::AlreadyStarted(pid))
+                    }
+                    Ok(Err(dreamvm_bif_erlang::NetKernelStartError::AlreadyStarted(_))) => {
+                        std::task::Poll::Ready(NetKernelResultAnswer::Error(
+                            erly_symbols::Atom::known("internal_error"),
+                        ))
+                    }
+                    Ok(Err(dreamvm_bif_erlang::NetKernelStartError::Failure(reason))) => {
                         let reason = erly_symbols::Atom::from_utf8(reason.as_bytes())
                             .unwrap_or_else(|_| erly_symbols::Atom::known("start_failed"));
                         std::task::Poll::Ready(NetKernelResultAnswer::Error(reason))

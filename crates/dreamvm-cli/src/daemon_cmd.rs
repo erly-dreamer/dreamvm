@@ -11116,11 +11116,14 @@ async fn drive_scheduler_until_signal(
             );
             for req in dreamvm_bif_erlang::drain_net_kernel_start_requests(&net_kernel_start_queue)
             {
-                if on_demand.is_some() {
-                    // Already distributed: the intercept's whereis guard
-                    // normally returns already_started synchronously; this is
-                    // a belt-and-braces race guard so the caller never hangs.
-                    let _ = req.reply.send(Err("already_started".to_owned()));
+                if let Some(dist) = on_demand.as_ref() {
+                    // Preserve the exact supervisor that owns the existing
+                    // distribution, including a concurrent start's reply.
+                    let _ = req.reply.send(Err(
+                        dreamvm_bif_erlang::NetKernelStartError::AlreadyStarted(
+                            dist.net_kernel_pid.clone(),
+                        ),
+                    ));
                     continue;
                 }
                 match handle.block_on(bring_up_on_demand_dist(
@@ -11134,7 +11137,9 @@ async fn drive_scheduler_until_signal(
                         let _ = req.reply.send(Ok(pid));
                     }
                     Err(e) => {
-                        let _ = req.reply.send(Err(e));
+                        let _ = req
+                            .reply
+                            .send(Err(dreamvm_bif_erlang::NetKernelStartError::Failure(e)));
                     }
                 }
             }
@@ -12766,11 +12771,14 @@ fn pump_on_demand_dist_boot(
         });
     }
     for req in dreamvm_bif_erlang::drain_net_kernel_start_requests(net_kernel_start_queue) {
-        if on_demand.is_some() {
-            // Already distributed: the intercept's whereis guard normally
-            // answers `already_started` synchronously; this is a belt-and-braces
-            // race guard so the caller never hangs.
-            let _ = req.reply.send(Err("already_started".to_owned()));
+        if let Some(dist) = on_demand.as_ref() {
+            // The original distribution owner supplies the duplicate PID;
+            // receiver-side name lookup is not a replacement authority.
+            let _ = req.reply.send(Err(
+                dreamvm_bif_erlang::NetKernelStartError::AlreadyStarted(
+                    dist.net_kernel_pid.clone(),
+                ),
+            ));
             progressed = true;
             continue;
         }
@@ -12788,7 +12796,9 @@ fn pump_on_demand_dist_boot(
                 let _ = req.reply.send(Ok(pid));
             }
             Err(e) => {
-                let _ = req.reply.send(Err(e));
+                let _ = req
+                    .reply
+                    .send(Err(dreamvm_bif_erlang::NetKernelStartError::Failure(e)));
             }
         }
         progressed = true;

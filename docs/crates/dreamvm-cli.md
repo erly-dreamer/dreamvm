@@ -1106,3 +1106,10 @@ does not execute it.
 - Carrying speculative commands or unfinished designs. User-visible gaps
   belong in [Known limitations](../reference/known-limitations.md), and durable unfinished
   work belongs in the [backlog](../process/backlog.md).
+
+Both on-demand distribution drive loops answer a duplicate start with the PID
+retained by the existing distribution owner, including concurrent requests
+that passed the interpreter's registered-name check. This is the original
+installed supervisor, not a replacement identity or another registry. OTP's
+`erl_distribution:start/1` delegates to `supervisor:start_child/2`, whose
+already-running child branch returns that child's existing PID.
