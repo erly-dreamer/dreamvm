@@ -2916,7 +2916,7 @@ mod tests {
                         );
                         assert!(matches!(
                             dreamvm_etf::owned_to_etf(stacktrace).expect("original stacktrace"),
-                            erly_etf::Term::List(_)
+                            erly_etf::Term::List { .. }
                         ));
                         finished = true;
                         break;
