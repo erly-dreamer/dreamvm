@@ -1148,3 +1148,12 @@ flag, exact field-name storage and every field value before the existing
 nonmoving tail commit. Mixed graphs retain their original prepared placements
 and local roots. Slot or typed-record space misses retain the same plan for
 complete-root replacement; native-record updates keep their existing path.
+
+Immutable context-to-context cursor construction reuses the original context
+source view instead of constructing another identical binary window. The
+existing recipe retains the original root ordinal and immutable expectation;
+each fitting or moving settlement requalifies its cursor, carrier, exact
+window, lease generation and inactive writer epoch. The destination receives
+a distinct context whose source edge uses the ordinary relocation resolver.
+Initial contexts, inline binaries and active writers keep their existing
+construction paths. No borrowed word or validation proof survives settlement.
