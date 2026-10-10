@@ -94,7 +94,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
         use dreamvm_native_statepoint::{TermControlFlow, TermControlOperation as Operation};
-        let TermControlFlow::Operation { operation, .. } = site.flow else {
+        let TermControlFlow::Operation {
+            operation, failure, ..
+        } = site.flow
+        else {
             return Err(NativeLocalCallEntryRefusal::Publication);
         };
         let state = self
@@ -168,6 +171,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             });
         }
         let terms = dreamvm_process::ProcessTermContext::new(self.scope);
+        let mut unrepresented_guard_failure = false;
         let result: Result<(), InterpError> = (|| {
             match instruction {
                 Instruction::Move { src, dst } => {
@@ -192,6 +196,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                                 .map_err(|_| InterpError::MalformedLexicalOperand)
                         },
                     )?;
+                    if !passed && failure.is_none() {
+                        unrepresented_guard_failure = true;
+                        return Ok(());
+                    }
                     self.process.ip = if passed {
                         self.process.ip + 1
                     } else {
@@ -217,6 +225,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                         }.map_err(|_| InterpError::MalformedLexicalOperand)
                         },
                     )?;
+                    if !passed && failure.is_none() {
+                        unrepresented_guard_failure = true;
+                        return Ok(());
+                    }
                     self.process.ip = if passed {
                         self.process.ip + 1
                     } else {
@@ -320,6 +332,9 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             Ok(())
         })();
         Ok(match result {
+            Ok(()) if unrepresented_guard_failure => {
+                NativeTermControlResult::BeforeInstructionDeopt
+            }
             Ok(())
                 if self.process.ip == site.source.offset.index()
                     && matches!(operation, Operation::MapLookup | Operation::MapUpdate) =>
@@ -447,6 +462,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
         opcode_debit: u32,
         poll_before_operation: bool,
         steps: u32,
+        epoch: &std::sync::atomic::AtomicU64,
         workspace: &PreparedLexicalSemanticWorkspace,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
@@ -465,10 +481,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        let epoch = Arc::clone(self.original.process.code_load_epoch());
-        if let Some(stop) =
-            charge_and_poll_term_site(self.original.process, epoch.as_atomic(), &site, steps)?
-        {
+        if let Some(stop) = charge_and_poll_term_site(self.original.process, epoch, &site, steps)? {
             return Ok(stop);
         }
         let result = match self.original.consume_term_control_site(
@@ -643,6 +656,7 @@ pub struct NativeTermControlInvocationScope<
     atoms: &'services dreamvm_atom_table::AtomTable,
     output: Option<NativeTermControlResult>,
     steps: u32,
+    epoch: Arc<CodeLoadEpoch>,
 }
 impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
     NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'plan, P>
@@ -670,6 +684,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        let epoch = Arc::clone(loan.original.process.code_load_epoch());
         Ok(Self {
             loan,
             workspace,
@@ -678,6 +693,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             atoms,
             output: None,
             steps: 0,
+            epoch,
         })
     }
 
@@ -826,6 +842,9 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         if self.output.is_some() || self.loan.original.published {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        if self.loan.plan.read_span(ordinal).is_some() {
+            return self.invoke_tuple_read_span(ordinal, opcode_debit, poll_before_operation);
+        }
         // Qualify constants before advancing even original zero-cost markers.
         let site = *self
             .loan
@@ -851,6 +870,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 opcode_debit,
                 poll_before_operation,
                 self.steps,
+                self.epoch.as_atomic(),
                 self.workspace,
                 self.lease,
                 self.identity_domain,
@@ -940,6 +960,11 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        let span = *self
+            .loan
+            .plan
+            .read_span(ordinal)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         let first = *self
             .loan
             .plan
@@ -980,6 +1005,14 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         else {
             return Err(NativeLocalCallEntryRefusal::Publication);
         };
+        if span.start != ordinal
+            || span.heap != heap_ordinal
+            || span.projection != read_ordinal
+            || span.terminal_success != next_ordinal
+            || span.guard_failure != failure
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
         let instruction = |site: &dreamvm_native_statepoint::TermControlSite| {
             self.loan
                 .binding
@@ -1045,7 +1078,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         self.loan
             .qualify_site(ordinal, opcode_debit, poll_before_operation)?;
         let owner = self.loan.original.request.owner.shared_dispatch_borrow();
-        let epoch = Arc::clone(self.loan.original.process.code_load_epoch());
+        let epoch = &self.epoch;
         let process = &mut *self.loan.original.process;
         self.steps = self.steps.saturating_add(1);
         if let Some(stop) =
@@ -1085,6 +1118,12 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                     .is_tagged_tuple(arity as usize, owner.atom(tag))
                     .map_err(|_| InterpError::MalformedLexicalOperand)?
                 {
+                    if failure.is_none() {
+                        return Ok((
+                            ordinal,
+                            Some(NativeTermControlResult::BeforeInstructionDeopt),
+                        ));
+                    }
                     if fail == Label::NO_FAIL {
                         return Err(InterpError::GuardFailedNoBranch);
                     }
