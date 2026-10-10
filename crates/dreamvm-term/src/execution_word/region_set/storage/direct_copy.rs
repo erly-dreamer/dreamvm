@@ -309,8 +309,15 @@ impl RegionSetOwner {
         // the original tail writer mutates the target after all checks pass.
         let target = LiveB5Source::open_region_set_detach(self)
             .map_err(map_term_build_relocation_rejection)?;
-        let stage =
-            Self::prepare_term_tail_in_source(lease, &[], &mut plan, binary_base, &target, None)?;
+        let stage = Self::prepare_term_tail_in_source(
+            lease,
+            &[],
+            &mut plan,
+            binary_base,
+            &target,
+            None,
+            None,
+        )?;
         drop(target);
         drop(source);
         Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
