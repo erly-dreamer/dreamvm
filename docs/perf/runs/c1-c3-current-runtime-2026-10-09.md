@@ -1036,8 +1036,16 @@ Tail instructions decrease by 21.04 percent and observed cycles by about
 small. Native fuel already stays in SSA and publishes only at exits, so a
 hypothesized per-step budget memory dependency is rejected by source.
 Mandatory epoch loads remain. Tail instructions are close to OTP, but cycles
-remain 1.65 times OTP. Actual machine-code attribution is needed before claiming
-register spills or selecting another hot-code change.
+remain 1.65 times OTP.
+
+An owned-child debugger capture of this same ordinary executable follows the
+actual selected entry's local call into the generated tail body. Its steady
+ping/pong loop spans body offsets `0x381` through `0x5db`. Successful arithmetic
+guards jump over interleaved deopt publication and epilogues, spreading the hot
+loop across those cold blocks. Fuel remains in a register, and the required
+epoch load is present. Marking the original exit blocks cold is a bounded
+layout candidate; this inspection establishes no performance gain or reason
+to remove a guard. The external capture is `current-tail-native-entry-gdb.log`.
 
 ### Completed parser pass
 
