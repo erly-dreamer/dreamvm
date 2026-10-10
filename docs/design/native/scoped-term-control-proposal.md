@@ -147,6 +147,11 @@ read projections. The runtime executes that typed obligation directly through
 the existing owning primitives, not by redispatching the original opcode.
 Its intermediate fail edges and debit receipts remain individually described
 in the packet; grouping cannot skip a fault or reorder an aliased write.
+At every original required poll, failure or interruption, publish the exact
+current source and paid phase, with all earlier destination writes already
+canonical and no later write performed. Debit each primitive at its original
+locus, never charge a whole group upfront. A grouped helper is not an
+indivisible scheduling quantum.
 
 For the first map/tuple region, one read helper opens the original immutable
 semantic source and classifies the map, performs its dynamic-key membership
@@ -158,6 +163,15 @@ update preparation and commit, dropping immutable source loans before mutable
 handoff. It then returns directly to generated control in the same outer
 execution loan. Read preparation and write commit cannot share a source guard
 across mutation merely because they share an outer lender.
+The selected tuple must first have its original selected-result root and
+backing qualification. A source-map loan alone cannot qualify an externally
+backed or materialized selection. If selection needs import or root admission,
+retain the original selection custody and exit before projecting that tuple.
+
+Before returning pending progress, the helper seats the original inventoried
+holder and transfers its exact move-only request to the outer consumer. The
+site ordinal identifies the operation but cannot remint a request, replace its
+nonce or recreate the selected operands after suspension.
 
 Canonical map hashing/comparison, tuple field projection, tuple construction
 and map commit remain runtime primitives. They retain exact compound-key
@@ -178,8 +192,8 @@ pinned provenance workflow:
 ```erlang
 term_control(Map, Key) when is_map(Map) ->
     case Map of
-        #{Key := {type, Value}} -> Map#{Key := {type, Value}};
-        #{} -> Map#{Key => {type, none}}
+        #{Key := {type, Value}} -> Map#{Key := {updated, Value}};
+        #{} -> Map#{Key => {inserted, none}}
     end.
 ```
 
@@ -189,6 +203,8 @@ tuple projection uses the canonical source loan. The function accepts
 heap-backed terms and returns a map; a Small-only leaf cannot establish this
 contract. This shape covers the map-pattern fallthrough and aliasing that the
 recent tail-map regression exposed, without changing map-BIF return semantics.
+The distinct result tags require observable mutations on both branches; the
+exact arm cannot disappear as a reconstruction of the original value.
 
 The first implementation includes selection, full ordered packet obligations,
 object/helper thunk emission, exact key and descriptor admission, original
