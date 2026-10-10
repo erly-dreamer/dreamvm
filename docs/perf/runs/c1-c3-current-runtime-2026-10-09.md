@@ -754,3 +754,41 @@ The executable SHA-256 is
 `0993b4b6d594b5b3a969871bfd334ee08f4c828a6d1f4ceac7d1271251f7e485`.
 Raw output remains outside Git as `borrowed-inline-match-binary-parse.log`.
 Subsequent test-only refusal diagnostic changes are absent from this binary.
+
+## Integrated matching and identity follow-up
+
+The next frozen ordinary default includes fitting binary-match execution,
+PID and reference Fragment imports, original class projection and lazy bounded
+import validation. It also includes the process-trace routing and synchronous
+spawn-limit corrections and sibling physical drive during embedded boot.
+The subsequent startup failure sealing correction is absent. Rust, build
+class, pinned toolchains, CPU 2 and powersave governor remain unchanged.
+No build or test runs concurrently with these measurements.
+
+The existing interleaved runner uses three rounds and the original command
+inputs. All variants return the same expected answer.
+
+| Command | Current median ms | Pre-arc default median ms | OTP median ms | Recovery ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Ring, 1,000 processes and 100,000 hops | 2,564 | 163 | 112 | 15.73 |
+| Gen_server, 10,000 calls | 1,566 | 207 | 97 | 7.57 |
+| Fib, argument 35 | 247 | 99 | 140 | 1.76 |
+
+Current samples are 2,559, 2,564 and 2,713 ms for ring; 1,546, 1,566 and
+1,568 ms for gen_server; and 238, 247 and 254 ms for fib. The ratio uses
+the slower adjacent reference. These results establish no material recovery
+from the preceding message measurements; every row still misses its ceiling.
+They do not attribute the small gen_server change to one source edit.
+
+The unchanged binary-parse row again produces no answer before its
+120-second correctness deadline. No parser counters are reported for that
+failed row, and no differing computed result is established. Fitting matching
+and identity cuts alone therefore do not close the execution-time gaps.
+
+The executable SHA-256 is
+`fc30676174257f7ea2f69e9c6354514e14d80807097fc33bf65202f9c1980b37`.
+Raw source and input identities and command output remain outside Git as
+`integrated-correctness-source-identity.txt`,
+`ring-integrated-correctness.log`, `gen_server-integrated-correctness.log`,
+`fib-integrated-correctness.log` and
+`integrated-correctness-binary-parse.log`.
