@@ -59279,6 +59279,10 @@ pub(crate) struct DrivenBeam<R> {
 pub(crate) enum NativeStepOutcome {
     ContinueBytecode,
     Pending(dreamvm_interp::InterpError),
+    FrameworkPanic {
+        payload: Box<dyn core::any::Any + Send>,
+        displaced: Option<dreamvm_interp::NativeTermControlResult>,
+    },
     Yield,
     ProtocolFailure,
 }
@@ -61366,6 +61370,9 @@ impl ProcessKernel {
                     }
                     crate::SelectedNativeOutcome::Pending(error) => {
                         NativeStepOutcome::Pending(error)
+                    }
+                    crate::SelectedNativeOutcome::FrameworkPanic { payload, displaced } => {
+                        NativeStepOutcome::FrameworkPanic { payload, displaced }
                     }
                     crate::SelectedNativeOutcome::Return(request) => {
                         match task.interp.install_native_term_return(request) {

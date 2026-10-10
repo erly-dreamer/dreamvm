@@ -948,6 +948,31 @@ impl Default for RunningGcSnapshot {
     }
 }
 
+fn settle_restored_native_outcome(
+    outcome: crate::process_kernel::NativeStepOutcome,
+    pid: &DreamPid,
+    incident: &mut Option<crate::PendingSelectedSlotIncident>,
+) -> Option<crate::process_kernel::NativeStepOutcome> {
+    match outcome {
+        crate::process_kernel::NativeStepOutcome::ContinueBytecode => None,
+        crate::process_kernel::NativeStepOutcome::FrameworkPanic { payload, displaced } => {
+            // Both the generated lender and the original RunLease have ended.
+            // Retire normal escape custody before seating the primary incident.
+            if let Err(secondary) = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| drop(displaced)),
+            ) {
+                crate::host_attachment::retire_panic_contained(secondary);
+            }
+            // The existing incident Drop contains an independent control
+            // retirement panic before the original primary incident is seated.
+            drop(incident.take());
+            *incident = Some(crate::PendingSelectedSlotIncident::new(pid.clone(), payload));
+            None
+        }
+        outcome => Some(outcome),
+    }
+}
+
 /// Non-kernel half of one production BEAM scheduler slot.
 ///
 /// `ProcessKernel` keeps the exact withdrawn [`crate::RunLease`] armed for the
@@ -6752,6 +6777,8 @@ impl Scheduler {
                                     crate::process_kernel::NativeStepOutcome::ContinueBytecode
                                 }
                                 crate::SelectedNativeOutcome::Pending(error) => crate::process_kernel::NativeStepOutcome::Pending(error),
+                                crate::SelectedNativeOutcome::FrameworkPanic { payload, displaced } =>
+                                    crate::process_kernel::NativeStepOutcome::FrameworkPanic { payload, displaced },
                                 crate::SelectedNativeOutcome::Return(request) => {
                                     match task.interp.install_native_term_return(request) {
                                         Ok(()) => crate::process_kernel::NativeStepOutcome::ContinueBytecode,
@@ -6765,7 +6792,8 @@ impl Scheduler {
                                     crate::process_kernel::NativeStepOutcome::ProtocolFailure
                                 }
                             });
-                            if let Some(retirement) = retirement {
+                            if retirement.is_some() || matches!(native_settlement,
+                                Some(crate::process_kernel::NativeStepOutcome::FrameworkPanic { .. })) {
                                 native_retirement.replace(Some((
                                     retirement,
                                     native_settlement.take().expect("published native outcome"),
@@ -10713,10 +10741,9 @@ impl Scheduler {
                     drop(scope);
                     continuation.2 = fcalls;
                     continuation.4 += started.elapsed();
-                    same_slot_native_settlement = match outcome {
-                        crate::process_kernel::NativeStepOutcome::ContinueBytecode => None,
-                        outcome => Some(outcome),
-                    };
+                    same_slot_native_settlement = settle_restored_native_outcome(
+                        outcome, &continuation.0, &mut same_slot_incident,
+                    );
                     same_slot = Some(continuation);
                     continue;
                 }
@@ -10731,10 +10758,9 @@ impl Scheduler {
                             incident,
                         ));
                     }
-                    same_slot_native_settlement = match outcome {
-                        crate::process_kernel::NativeStepOutcome::ContinueBytecode => None,
-                        outcome => Some(outcome),
-                    };
+                    same_slot_native_settlement = settle_restored_native_outcome(
+                        outcome, &continuation.0, &mut same_slot_incident,
+                    );
                     same_slot = Some(continuation);
                     continue;
                 }

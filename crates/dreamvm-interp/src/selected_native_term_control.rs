@@ -638,8 +638,32 @@ pub enum NativeTermControlStep {
     BeforeInstructionDeopt,
 }
 
+/// Original one-shot invocation output and caught framework panic.
+/// Neither source retires until the scheduler restores its original borrower.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct NativeTermControlInvocationEscape {
+    output: Option<NativeTermControlResult>,
+    panic: Option<Box<dyn core::any::Any + Send>>,
+}
+impl NativeTermControlInvocationEscape {
+    /// Transfer both original sources to post-borrower settlement exactly once.
+    #[allow(
+        clippy::type_complexity,
+        reason = "normal control and its caught framework panic retain separate original custody"
+    )]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Option<NativeTermControlResult>,
+        Option<Box<dyn core::any::Any + Send>>,
+    ) {
+        (self.output, self.panic)
+    }
+}
+
 /// Actual invocation services borrowed beside the sole original term lender.
-/// The one-shot output carries only original control custody until Task takes it.
+/// The one-shot escape keeps original control and panic until owner restoration.
 #[doc(hidden)]
 pub struct NativeTermControlInvocationScope<
     'services,
@@ -654,7 +678,7 @@ pub struct NativeTermControlInvocationScope<
     lease: &'services SchedulerTermLease,
     identity_domain: &'services dreamvm_term::VmIdentityDomain,
     atoms: &'services dreamvm_atom_table::AtomTable,
-    output: Option<NativeTermControlResult>,
+    escape: NativeTermControlInvocationEscape,
     steps: u32,
     epoch: &'services std::sync::atomic::AtomicU64,
 }
@@ -692,7 +716,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             lease,
             identity_domain,
             atoms,
-            output: None,
+            escape: NativeTermControlInvocationEscape::default(),
             steps: 0,
             epoch,
         })
@@ -867,7 +891,10 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         opcode_debit: u32,
         poll_before_operation: bool,
     ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
-        if self.output.is_some() || self.loan.original.published {
+        if self.escape.output.is_some()
+            || self.escape.panic.is_some()
+            || self.loan.original.published
+        {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         if self.loan.plan.read_span(ordinal).is_some() {
@@ -953,7 +980,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 NativeTermControlStep::BeforeInstructionDeopt
             }
         };
-        self.output = Some(result);
+        self.escape.output = Some(result);
         Ok(step)
     }
 
@@ -980,7 +1007,8 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         poll_before_operation: bool,
     ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
         use dreamvm_native_statepoint::TermControlFlow;
-        if self.output.is_some()
+        if self.escape.output.is_some()
+            || self.escape.panic.is_some()
             || self.loan.original.published
             || !self.workspace.is_clear()
             || self.workspace.has_instruction_barrier()
@@ -1100,7 +1128,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 NativeTermControlResult::EpochBeforeInstruction => NativeTermControlStep::Interrupt,
                 _ => NativeTermControlStep::BeforeInstructionDeopt,
             };
-            self.output = Some(stop);
+            self.escape.output = Some(stop);
             return Ok(step);
         }
         self.loan
@@ -1115,7 +1143,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             } else {
                 NativeTermControlStep::Interrupt
             };
-            self.output = Some(stop);
+            self.escape.output = Some(stop);
             return Ok(step);
         }
         let word = match source {
@@ -1128,7 +1156,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 process.y_stack[process.y_top - 1 - usize::from(index)]
             }
             _ => {
-                self.output = Some(NativeTermControlResult::Pending(
+                self.escape.output = Some(NativeTermControlResult::Pending(
                     InterpError::RegisterOutOfBounds { reg: source },
                 ));
                 return Ok(NativeTermControlStep::Terminal);
@@ -1244,23 +1272,43 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                     }
                     _ => NativeTermControlStep::BeforeInstructionDeopt,
                 };
-                self.output = Some(stop);
+                self.escape.output = Some(stop);
                 Ok(step)
             }
             Err(error) => {
-                self.output = Some(NativeTermControlResult::Pending(error));
+                self.escape.output = Some(NativeTermControlResult::Pending(error));
                 Ok(NativeTermControlStep::Terminal)
             }
         }
     }
 
-    /// Transfer the original one-shot output after generated execution stops.
-    #[must_use]
-    pub fn take_output(&mut self) -> Option<NativeTermControlResult> {
-        let output = self.output.take();
-        if output.is_some() {
-            self.loan.original.published = true;
+    /// Retain the exact caught framework panic without retiring normal output.
+    ///
+    /// # Errors
+    /// Returns the unchanged payload if a panic is already retained. The closed
+    /// generated helper exits on its first catch and cannot submit another.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the unchanged caught framework payload"
+    )]
+    pub fn retain_framework_panic(
+        &mut self,
+        payload: Box<dyn core::any::Any + Send>,
+    ) -> Result<(), Box<dyn core::any::Any + Send>> {
+        if self.escape.panic.is_some() {
+            return Err(payload);
         }
-        output
+        self.escape.panic = Some(payload);
+        Ok(())
+    }
+
+    /// Transfer original control and panic together after generated execution stops.
+    #[must_use]
+    pub fn take_output(&mut self) -> Option<NativeTermControlInvocationEscape> {
+        if self.escape.output.is_none() && self.escape.panic.is_none() {
+            return None;
+        }
+        self.loan.original.published = true;
+        Some(core::mem::take(&mut self.escape))
     }
 }

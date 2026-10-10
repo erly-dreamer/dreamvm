@@ -6421,3 +6421,13 @@ accepted request for original bytecode fallback without callback effects.
 Retained entry borrows the same workspace instead of constructing another
 semantic owner. Code-prefix observations name only the exact original plan
 and source ordinal; the epoch borrow remains the original service atomic.
+
+A scoped helper framework panic follows the existing native deferred
+retirement stop even without a retired native control. After the original
+RunLease restores, normal displaced output retires under panic containment
+and the primary payload enters the original PendingSelectedSlotIncident.
+Cold entry performs the same handoff after restoring its original lease.
+A secondary control or output retirement incident remains contained by the
+existing incident policy. The original same-slot incident finish prevents
+ordinary bytecode from running before terminal containment; no Task error
+bank, new queue or generated context field participates.

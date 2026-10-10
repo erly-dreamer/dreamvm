@@ -3133,3 +3133,10 @@ observation. Without that component, integer small-argument refusal stays
 before callable lookup and readiness service work. The owning backend
 forwards this consumer wiring only for its explicit term component; it
 does not change the default product or grant executable invocation.
+
+The original invocation escape retains normal control and an optional exact
+framework panic together. Catching a helper panic never replaces, retires
+or allocates normal output. Generated terminal exit transfers both once;
+the adapter must take this escrow on every exit before its lender ends.
+The closed helper stops at its first caught panic. No arbitrary payload
+destructor or unwind crosses its C ABI boundary.

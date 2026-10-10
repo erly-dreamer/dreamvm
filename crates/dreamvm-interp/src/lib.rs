@@ -192,7 +192,7 @@ pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlInvocationScope,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlInvocationEscape, NativeTermControlInvocationScope,
     NativeTermControlLoan, NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
 

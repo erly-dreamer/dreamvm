@@ -488,6 +488,11 @@ pub enum SelectedNativeOutcome {
     ContinueBytecode,
     /// Forward the original term-operation request to ordinary Task settlement.
     Pending(dreamvm_interp::InterpError),
+    /// Exact caught framework incident retires only after owner restoration.
+    FrameworkPanic {
+        payload: Box<dyn core::any::Any + Send>,
+        displaced: Option<dreamvm_interp::NativeTermControlResult>,
+    },
     /// Consume the exact paid Return without copying the original result bank.
     Return(dreamvm_interp::NativeTermReturnRequest),
     /// Execute original external dispatch with inert caller control on its frame.
