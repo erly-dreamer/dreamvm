@@ -5,7 +5,9 @@
 %%   put_map_assoc / put_map_exact: erts_maps_put / badkey error
 -module(map_ops_test).
 -compile([{nowarn_possibly_unsafe_function, {erlang, list_to_atom, 1}}]).
--compile({no_inline, [literal_tuple/0, literal_child_map/0]}).
+-compile({no_inline, [literal_tuple/0, literal_child_map/0,
+                      tail_map_put/3, tail_map_update/3]}).
+-export([tail_map_put/3, tail_map_update/3, tail_map_bif_replay/2]).
 -export([
     literal_identity_across_gc/0,
     literal_identity_after_self_send/0,
@@ -1565,3 +1567,17 @@ literal_compound_update() ->
     Updated = id(Base#{{literal_key, [17, 23]} => {literal_value, [31, 47]}}),
     {Tag, [First, Second]} = maps:get({literal_key, [17, 23]}, Updated),
     {Tag, First, Second}.
+
+%% Untyped tails retain the map BIF call rather than a put_map opcode.
+
+tail_map_put(Key, Value, Map) ->
+    maps:put(Key, Value, Map).
+
+tail_map_update(Key, Value, Map) ->
+    maps:update(Key, Value, Map).
+
+tail_map_bif_replay(Map, Key) ->
+    Put = tail_map_put(Key, first, Map),
+    Updated = tail_map_update(Key, second, Put),
+    {get_key(Put, Key), get_key(Updated, Key), get_key(Map, Key),
+     Put =/= Updated}.

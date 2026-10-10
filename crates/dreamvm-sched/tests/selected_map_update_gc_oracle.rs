@@ -96,7 +96,8 @@ fn run_pinned_otp() -> Option<String> {
              map_ops_test:flat_promote(Flat,Make(),Make()), \
              map_ops_test:flat_gc_replace(#{{Make()=>first}},Make()), \
              map_ops_test:gc_overlay(Make(),Make()), \
-             map_ops_test:literal_compound_update() \
+             map_ops_test:literal_compound_update(), \
+             map_ops_test:tail_map_bif_replay(#{{tail_key=>original}},tail_key) \
          }}, \
          LoaderOrder = [ \
              Index(zz_map_loader_first), \
@@ -266,6 +267,26 @@ fn configured_scheduler() -> (
             )),
         "compound key and value must remain activated literal operands",
     );
+    for (function, target) in [("tail_map_put", "put"), ("tail_map_update", "update")] {
+        let body = function_body(&module, function, 3);
+        assert!(map_update_kinds(body).is_empty());
+        assert!(
+            body.iter().any(|instruction| {
+                let Instruction::CallExtOnly { dest, .. } = instruction else {
+                    return false;
+                };
+                module
+                    .atom(dest.module)
+                    .is_some_and(|atom| atom.as_str() == "maps")
+                    && module
+                        .atom(dest.function)
+                        .is_some_and(|atom| atom.as_str() == target)
+                    && dest.arity == 3
+                    && dest.bif_ref().is_some()
+            }),
+            "the untyped helper must exercise the actual selected tail map BIF"
+        );
+    }
     let has_required_pair = module.instructions.windows(2).any(|instructions| {
         matches!(
             instructions,
@@ -511,10 +532,30 @@ fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
     };
     assert_eq!(
         otp,
-        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34},{literal_value,31,47}},[11,15,16,17]}\n",
+        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34},{literal_value,31,47},{first,second,original,true}},[11,15,16,17]}\n",
     );
 
     let (mut scheduler, owner) = configured_scheduler();
+    assert_eq!(
+        run_to_exit(
+            &mut scheduler,
+            &owner,
+            "tail_map_bif_replay",
+            vec![
+                EtfTerm::Map(vec![(atom("tail_key"), atom("original"))]),
+                atom("tail_key"),
+            ]
+        ),
+        vec![
+            Token::BeginTuple(4),
+            Token::Atom("first".to_owned()),
+            Token::Atom("second".to_owned()),
+            Token::Atom("original".to_owned()),
+            Token::Atom("true".to_owned()),
+            Token::End
+        ],
+        "tail map calls must return before subsequent lookups and preserve aliases",
+    );
     assert_eq!(
         run_to_exit(&mut scheduler, &owner, "flat_update_matrix", vec![]),
         vec![
