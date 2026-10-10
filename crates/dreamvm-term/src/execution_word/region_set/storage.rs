@@ -57643,49 +57643,50 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
             hybrid_nodes.push(ordinal);
         }
     }
-    let mut hybrid_by_node = BuildVec::new_in(allocator.clone());
-    hybrid_by_node
-        .try_reserve_exact(nodes.len())
-        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-    hybrid_by_node.resize(nodes.len(), None);
-    for (hybrid, node) in hybrid_nodes.iter().copied().enumerate() {
-        hybrid_by_node[node] = Some(hybrid);
-    }
     let mut hybrid_dependencies = BuildVec::new_in(allocator.clone());
-    hybrid_dependencies
-        .try_reserve_exact(hybrid_nodes.len())
-        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-    for node in hybrid_nodes.iter().copied() {
-        let mut dependencies = BuildVec::new_in(allocator.clone());
-        let mut pending = BuildVec::new_in(allocator.clone());
-        let mut seen = DetachSet::with_hasher_in(Default::default(), allocator.clone());
-        pending
-            .try_reserve(edges[node].len())
+    if !hybrid_nodes.is_empty() {
+        let mut hybrid_by_node = BuildVec::new_in(allocator.clone());
+        hybrid_by_node
+            .try_reserve_exact(nodes.len())
             .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-        pending.extend(edges[node].iter().copied());
-        while let Some(child) = pending.pop() {
-            seen.try_reserve(1)
-                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-            if !seen.insert(child) {
-                continue;
-            }
-            if let Some(dependency) = hybrid_by_node[child] {
-                dependencies
-                    .try_reserve(1)
-                    .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-                if !dependencies.contains(&dependency) {
-                    dependencies.push(dependency);
-                }
-                continue;
-            }
-            pending
-                .try_reserve(edges[child].len())
-                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-            pending.extend(edges[child].iter().copied());
+        hybrid_by_node.resize(nodes.len(), None);
+        for (hybrid, node) in hybrid_nodes.iter().copied().enumerate() {
+            hybrid_by_node[node] = Some(hybrid);
         }
-        hybrid_dependencies.push(dependencies);
+        hybrid_dependencies
+            .try_reserve_exact(hybrid_nodes.len())
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        for node in hybrid_nodes.iter().copied() {
+            let mut dependencies = BuildVec::new_in(allocator.clone());
+            let mut pending = BuildVec::new_in(allocator.clone());
+            let mut seen = DetachSet::with_hasher_in(Default::default(), allocator.clone());
+            pending
+                .try_reserve(edges[node].len())
+                .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+            pending.extend(edges[node].iter().copied());
+            while let Some(child) = pending.pop() {
+                seen.try_reserve(1)
+                    .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+                if !seen.insert(child) {
+                    continue;
+                }
+                if let Some(dependency) = hybrid_by_node[child] {
+                    dependencies
+                        .try_reserve(1)
+                        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+                    if !dependencies.contains(&dependency) {
+                        dependencies.push(dependency);
+                    }
+                    continue;
+                }
+                pending
+                    .try_reserve(edges[child].len())
+                    .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+                pending.extend(edges[child].iter().copied());
+            }
+            hybrid_dependencies.push(dependencies);
+        }
     }
-
     Ok(RegionSetDetachTraversal {
         nodes,
         edges,

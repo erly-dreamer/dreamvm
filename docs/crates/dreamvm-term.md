@@ -1123,3 +1123,8 @@ original allocator, and progress can seal the same traversal without a second
 graph walk. Root publication identity, collection refresh, cancellation-map
 admission, final manifest and attachment sealing, and writable-slot pins keep
 their existing owners. Hybrid map cohorts retain their materialization path.
+
+Detach dependency planning allocates its node-to-hybrid inverse table only
+when discovery contains hybrid map nodes. Ordinary cohorts retain the same
+complete nodes, edges, identity and root validation, without initializing an
+unused temporary table. Hybrid dependency and cycle checks remain unchanged.
