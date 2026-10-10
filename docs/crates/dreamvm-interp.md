@@ -3024,3 +3024,11 @@ original current lexical lender before consulting the backend readiness probe
 or creating a scheduler request. Non-Small inputs retain ordinary bytecode
 without binding or caller-control admission. This applies the existing product
 input restriction, not a cached eligibility or alternate execution authority.
+
+Ordinary fitting cons and tuple construction can consume the dispatcher's
+existing current heap lender directly. Purpose-specific callbacks forward to
+the same canonical GC writers and shared interpreter settlement preparation.
+No collection or yield occurs in this borrow. Fit publishes the destination,
+nonce, instruction coordinate and debit once; misses retain the original request
+for complete-root fallback. Source qualification, literal resolution and final
+writer accounting remain unchanged.

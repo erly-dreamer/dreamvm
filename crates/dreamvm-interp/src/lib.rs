@@ -31411,24 +31411,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// # Errors
     /// Rejects stale coordinates, invalid sources, or canonical preparation.
     #[doc(hidden)]
-    pub fn settle_running_put_list(
+    fn try_running_put_list(
         &mut self,
-        request: ResidentPutListRequest,
-        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        owner: &ActivatedExecutionModule,
+        request: &ResidentPutListRequest,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
         mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
-    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+    ) -> Result<bool, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
             || self.ip != request.resume_ip
             || self.resident_stateless_bif.is_some()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
-        let owner = self
-            .dispatch_module
-            .as_ref()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let instruction = owner
             .module()
             .instructions
@@ -31446,7 +31443,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
         let cost = P::CostModel::cost(instruction);
-        let fitting = owner.activated_module().belongs_to_vm(identity_domain)
+        let fitting = owner.belongs_to_vm(identity_domain)
             && !request.operands.iter().any(|operand| {
                 matches!(
                     operand,
@@ -31470,10 +31467,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         self.reserve_operand_destination(request.destination)
                             .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
                     );
-                    let owner = self
-                        .dispatch_module
-                        .as_ref()
-                        .expect("validated original module");
                     // Prepare all scalar literals before destination admission and
                     // atom resolution, matching the original portable plan order.
                     for (ordinal, operand) in request.operands.iter().enumerate() {
@@ -31485,7 +31478,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 ModuleValue::Nil => loan.nil(),
                                 ModuleValue::Atom(index) => {
                                     owner
-                                        .activated_module()
                                         .atom(*index)
                                         .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
                                     loan.nil()
@@ -31501,7 +31493,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     for (ordinal, operand) in request.operands.iter().enumerate() {
                         if let ResidentPutListOperand::Literal(ModuleValue::Atom(index)) = operand {
                             let atom = owner
-                                .activated_module()
                                 .atom(*index)
                                 .expect("literal atom was validated before destination admission");
                             words[ordinal] = loan
@@ -31523,8 +31514,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .and_then(core::num::NonZeroU64::new);
                 self.fcalls = self.fcalls.saturating_sub(cost as i32);
                 self.ip += 1;
-                return Ok(None);
+                return Ok(true);
             }
+        }
+        Ok(false)
+    }
+
+    /// Settle the original construction through its current heap, or retain
+    /// complete original inputs in the canonical fallback holder.
+    /// # Errors
+    /// Returns stale coordinates, preparation or source qualification refusal.
+    #[doc(hidden)]
+    pub fn settle_running_put_list(
+        &mut self,
+        request: ResidentPutListRequest,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+        resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            .dispatch_borrow();
+        let fitting = {
+            let terms = dreamvm_process::ProcessTermContext::new(heap);
+            self.try_running_put_list(
+                owner.activated_module(),
+                &request,
+                &terms,
+                lease,
+                identity_domain,
+                resolve_atom,
+            )
+        };
+        if fitting? {
+            return Ok(None);
         }
         // The failed fitting attempt publishes nothing. Canonical admission
         // consumes the same still-available nonce and inventories original inputs.
@@ -31558,24 +31584,21 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// # Errors
     /// Rejects stale coordinates, invalid sources, or canonical preparation.
     #[doc(hidden)]
-    pub fn settle_running_put_tuple(
+    fn try_running_put_tuple(
         &mut self,
-        request: ResidentPutTupleRequest,
-        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        owner: &ActivatedExecutionModule,
+        request: &ResidentPutTupleRequest,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
         mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
-    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+    ) -> Result<bool, InterpError> {
         if self.next_resident_stateless_bif_generation != Some(request.generation)
             || self.ip != request.resume_ip
             || self.resident_stateless_bif.is_some()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
-        let owner = self
-            .dispatch_module
-            .as_ref()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         let instruction = owner
             .module()
             .instructions
@@ -31588,7 +31611,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
         let cost = P::CostModel::cost(instruction);
-        let fitting = owner.activated_module().belongs_to_vm(identity_domain)
+        let fitting = owner.belongs_to_vm(identity_domain)
             && !elements.iter().any(|operand| {
                 matches!(operand, Operand::Literal(value) if matches!(**value, ModuleValue::Image(_)))
             });
@@ -31596,10 +31619,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             let mut destination = None;
             let built = heap
                 .try_rooted_tuple_build(lease, |loan| -> Result<(), InterpError> {
-                    let owner = self
-                        .dispatch_module
-                        .as_ref()
-                        .expect("validated original module");
                     let Instruction::PutTuple { elements, .. } =
                         &owner.module().instructions[request.resume_ip]
                     else {
@@ -31617,10 +31636,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         self.reserve_operand_destination(request.destination)
                             .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
                     );
-                    let owner = self
-                        .dispatch_module
-                        .as_ref()
-                        .expect("validated original module");
                     let Instruction::PutTuple { elements, .. } =
                         &owner.module().instructions[request.resume_ip]
                     else {
@@ -31641,7 +31656,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                                 ModuleValue::Nil => loan.inputs().nil(),
                                 ModuleValue::Atom(index) => {
                                     owner
-                                        .activated_module()
                                         .atom(index)
                                         .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
                                     loan.inputs().nil()
@@ -31662,7 +31676,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             && let ModuleValue::Atom(index) = **value
                         {
                             let original = owner
-                                .activated_module()
                                 .atom(index)
                                 .expect("literal atom was validated before destination admission")
                                 .atom();
@@ -31688,8 +31701,43 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .and_then(core::num::NonZeroU64::new);
                 self.fcalls = self.fcalls.saturating_sub(cost as i32);
                 self.ip += 1;
-                return Ok(None);
+                return Ok(true);
             }
+        }
+        Ok(false)
+    }
+
+    /// Settle the original construction through its current heap, or retain
+    /// complete original inputs in the canonical fallback holder.
+    /// # Errors
+    /// Returns stale coordinates, preparation or source qualification refusal.
+    #[doc(hidden)]
+    pub fn settle_running_put_tuple(
+        &mut self,
+        request: ResidentPutTupleRequest,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        identity_domain: &dreamvm_term::VmIdentityDomain,
+        resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            .dispatch_borrow();
+        let fitting = {
+            let terms = dreamvm_process::ProcessTermContext::new(heap);
+            self.try_running_put_tuple(
+                owner.activated_module(),
+                &request,
+                &terms,
+                lease,
+                identity_domain,
+                resolve_atom,
+            )
+        };
+        if fitting? {
+            return Ok(None);
         }
         let owner = self
             .dispatch_module
@@ -77186,17 +77234,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .process
                 .next_resident_stateless_bif_generation
                 .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
-            return Err(InterpError::PutListConstructionRequested {
-                request: ResidentPutListRequest {
-                    generation,
-                    resume_ip: self.process.ip,
-                    destination: *dst,
-                    operands: [
-                        ResidentPutListOperand::from_operand(head),
-                        ResidentPutListOperand::from_operand(tail),
-                    ],
-                },
-            });
+            let request = ResidentPutListRequest {
+                generation,
+                resume_ip: self.process.ip,
+                destination: *dst,
+                operands: [
+                    ResidentPutListOperand::from_operand(head),
+                    ResidentPutListOperand::from_operand(tail),
+                ],
+            };
+            if let Some(context) = self.proc_ctx.as_deref_mut()
+                && let Some(terms) = context.term_context
+            {
+                let atoms = context.resident_ops.atom_table_handle();
+                let domain = context.services.identity_domain();
+                let completed = context.resident_ops.with_term_domain_lease(|lease| {
+                    self.process.try_running_put_list(
+                        self.cur_module.activated_module(),
+                        &request,
+                        terms,
+                        lease,
+                        domain,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    )
+                })?;
+                if completed {
+                    return Ok(DispatchStep::Continue);
+                }
+            }
+            return Err(InterpError::PutListConstructionRequested { request });
         }
 
         {
@@ -77227,14 +77293,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .process
                 .next_resident_stateless_bif_generation
                 .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
-            return Err(InterpError::PutTupleConstructionRequested {
-                request: ResidentPutTupleRequest {
-                    generation,
-                    resume_ip: self.process.ip,
-                    destination: *dst,
-                    arity: elements.len(),
-                },
-            });
+            let request = ResidentPutTupleRequest {
+                generation,
+                resume_ip: self.process.ip,
+                destination: *dst,
+                arity: elements.len(),
+            };
+            if let Some(context) = self.proc_ctx.as_deref_mut()
+                && let Some(terms) = context.term_context
+            {
+                let atoms = context.resident_ops.atom_table_handle();
+                let domain = context.services.identity_domain();
+                let completed = context.resident_ops.with_term_domain_lease(|lease| {
+                    self.process.try_running_put_tuple(
+                        self.cur_module.activated_module(),
+                        &request,
+                        terms,
+                        lease,
+                        domain,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    )
+                })?;
+                if completed {
+                    return Ok(DispatchStep::Continue);
+                }
+            }
+            return Err(InterpError::PutTupleConstructionRequested { request });
         }
 
         {

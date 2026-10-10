@@ -854,3 +854,11 @@ leave both heaps unchanged for detached delivery. The scheduler must install
 the copied payload and live label in the receiver's canonical inventoried
 arrival custody before either loan ends; no collection occurs inside this
 boundary and no source storage is attached to the receiver.
+
+Ordinary fitting cons and tuple construction can consume the dispatcher's
+existing current heap lender directly. Purpose-specific callbacks forward to
+the same canonical GC writers and shared interpreter settlement preparation.
+No collection or yield occurs in this borrow. Fit publishes the destination,
+nonce, instruction coordinate and debit once; misses retain the original request
+for complete-root fallback. Source qualification, literal resolution and final
+writer accounting remain unchanged.

@@ -1323,6 +1323,26 @@ impl<'a> CurrentResident<'a> {
 }
 
 trait CurrentProcessHeapBackend {
+    fn try_rooted_cons_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepare: &mut dyn FnMut(
+            &mut dreamvm_term::RegionSetConsBuildLoan<'_>,
+        ) -> Result<[ExecutionWord; 2], ()>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessBuiltTerm>, ()>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    >;
+
+    fn try_rooted_tuple_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepare: &mut dyn FnMut(&mut dreamvm_term::RegionSetTupleBuildLoan<'_>) -> Result<(), ()>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessBuiltTerm>, ()>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    >;
+
     #[allow(
         clippy::result_large_err,
         reason = "refusal retains the original canonical plan or prepared receipt"
@@ -1727,6 +1747,30 @@ trait CurrentProcessHeapBackend {
 }
 
 impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
+    fn try_rooted_cons_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepare: &mut dyn FnMut(
+            &mut dreamvm_term::RegionSetConsBuildLoan<'_>,
+        ) -> Result<[ExecutionWord; 2], ()>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessBuiltTerm>, ()>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    > {
+        dreamvm_gc::ProcessTermScope::try_rooted_cons_build(self, lease, |loan| prepare(loan))
+    }
+
+    fn try_rooted_tuple_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepare: &mut dyn FnMut(&mut dreamvm_term::RegionSetTupleBuildLoan<'_>) -> Result<(), ()>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessBuiltTerm>, ()>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    > {
+        dreamvm_gc::ProcessTermScope::try_rooted_tuple_build(self, lease, |loan| prepare(loan))
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "refusal retains the original canonical plan or prepared receipt"
@@ -2495,6 +2539,82 @@ fn resident_hibernate3_list_arity(
 }
 
 impl<'scope> ProcessTermContext<'scope> {
+    /// Prepare one original fitting cons through this exact current heap lender.
+    /// A miss publishes nothing and retains the original opcode inputs.
+    /// # Errors
+    /// Returns original source, callback or canonical writer refusal.
+    /// # Panics
+    /// Panics if the backend violates its exactly-once preparation contract.
+    #[doc(hidden)]
+    pub fn try_rooted_cons_build<E>(
+        &self,
+        lease: &SchedulerTermLease,
+        prepare: impl FnOnce(
+            &mut dreamvm_term::RegionSetConsBuildLoan<'_>,
+        ) -> Result<[ExecutionWord; 2], E>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessBuiltTerm>, E>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    > {
+        let mut prepare = Some(prepare);
+        let mut failure = None;
+        let result =
+            self.heap
+                .borrow_mut()
+                .try_rooted_cons_build(lease, &mut |loan| match prepare
+                    .take()
+                    .expect("one original construction preparation")(
+                    loan
+                ) {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        failure = Some(error);
+                        Err(())
+                    }
+                })?;
+        Ok(match result {
+            Ok(built) => Ok(built),
+            Err(()) => Err(failure.expect("original preparation refusal")),
+        })
+    }
+
+    /// Prepare one original fitting tuple through this exact current heap lender.
+    /// A miss publishes nothing and retains the original opcode inputs.
+    /// # Errors
+    /// Returns original source, callback or canonical writer refusal.
+    /// # Panics
+    /// Panics if the backend violates its exactly-once preparation contract.
+    #[doc(hidden)]
+    pub fn try_rooted_tuple_build<E>(
+        &self,
+        lease: &SchedulerTermLease,
+        prepare: impl FnOnce(&mut dreamvm_term::RegionSetTupleBuildLoan<'_>) -> Result<(), E>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessBuiltTerm>, E>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    > {
+        let mut prepare = Some(prepare);
+        let mut failure = None;
+        let result =
+            self.heap
+                .borrow_mut()
+                .try_rooted_tuple_build(lease, &mut |loan| match prepare
+                    .take()
+                    .expect("one original construction preparation")(
+                    loan
+                ) {
+                    Ok(value) => Ok(value),
+                    Err(error) => {
+                        failure = Some(error);
+                        Err(())
+                    }
+                })?;
+        Ok(match result {
+            Ok(built) => Ok(built),
+            Err(()) => Err(failure.expect("original preparation refusal")),
+        })
+    }
+
     /// Attempt the canonical nonmoving stateless result transaction through this
     /// exact lender. A miss retains its original prepared plan and local roots.
     ///
