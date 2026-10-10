@@ -96009,6 +96009,7 @@ mod tests {
                 .pid_directory_handle()
                 .enable_inbox_routes();
             scheduler.kernel.state.install_inbox_directory(routes);
+            scheduler.publish_initial_resident_routes(0);
             let environment = scheduler.arc_environment();
             let target_lease = environment.acquire_scheduler_term_lease().unwrap();
             let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
