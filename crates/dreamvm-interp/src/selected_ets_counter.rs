@@ -473,13 +473,12 @@ impl crate::resident_owner_transfer::Custody for CounterResultPlan {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let session_storage =
-            <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(
-                &source.session,
-                scope,
-                lease,
-            )?;
-        Ok((session_storage,))
+        <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.session,
+            scope,
+            lease,
+        )?;
+        Ok(((),))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -567,13 +566,12 @@ impl crate::resident_owner_transfer::Custody for ElementResultPlan {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let session_storage =
-            <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(
-                &source.session,
-                scope,
-                lease,
-            )?;
-        Ok((session_storage,))
+        <SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.session,
+            scope,
+            lease,
+        )?;
+        Ok(((),))
     }
     fn validate_restore(
         source: &Self::Flight,

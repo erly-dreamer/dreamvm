@@ -7931,10 +7931,12 @@ pub(crate) struct PreparedResidentTerminalCleanupOwner {
 ///
 /// This type exposes no field projection. A Task can retain this spare but
 /// must consume it before terminal preparation populates the cleanup owner.
+#[cfg(feature = "beam")]
 pub(crate) struct TaskTerminalCleanupSpare {
     owner: PreparedResidentTerminalCleanupOwner,
 }
 
+#[cfg(feature = "beam")]
 impl TaskTerminalCleanupSpare {
     pub(crate) fn try_new() -> Result<Self, ResidentTerminalPrepareError> {
         PreparedResidentTerminalCleanupOwner::try_new().map(|owner| Self { owner })
@@ -81981,18 +81983,17 @@ impl ProcessKernel {
         if self.selected_host_op_cutoff_active() {
             return None;
         }
-        self.host_op_rx.try_recv().ok().map(|operation| {
-            #[cfg(feature = "beam")]
-            let mut operation = operation;
-            // Channel acceptance establishes queued execution. Same-head retries
-            // bypass this boundary and preserve genuine immediate admission.
-            #[cfg(feature = "beam")]
-            if let HostOp::SelectedPortHome(request) = &mut operation {
-                request.command_execution =
-                    dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued;
-            }
-            operation
-        })
+        let operation = self.host_op_rx.try_recv().ok()?;
+        #[cfg(feature = "beam")]
+        let mut operation = operation;
+        // Channel acceptance establishes queued execution. Same-head retries
+        // bypass this boundary and preserve genuine immediate admission.
+        #[cfg(feature = "beam")]
+        if let HostOp::SelectedPortHome(request) = &mut operation {
+            request.command_execution =
+                dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued;
+        }
+        Some(operation)
     }
 
     /// Take at most one bounded HostOp without crossing the selected cutoff.
@@ -82002,18 +82003,17 @@ impl ProcessKernel {
         {
             return None;
         }
-        self.bounded_rx.try_recv().ok().map(|operation| {
-            #[cfg(feature = "beam")]
-            let mut operation = operation;
-            // Channel acceptance establishes queued execution. Same-head retries
-            // bypass this boundary and preserve genuine immediate admission.
-            #[cfg(feature = "beam")]
-            if let HostOp::SelectedPortHome(request) = &mut operation {
-                request.command_execution =
-                    dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued;
-            }
-            operation
-        })
+        let operation = self.bounded_rx.try_recv().ok()?;
+        #[cfg(feature = "beam")]
+        let mut operation = operation;
+        // Channel acceptance establishes queued execution. Same-head retries
+        // bypass this boundary and preserve genuine immediate admission.
+        #[cfg(feature = "beam")]
+        if let HostOp::SelectedPortHome(request) = &mut operation {
+            request.command_execution =
+                dreamvm_node_substrate::selected_port_home::SelectedPortCommandExecution::Queued;
+        }
+        Some(operation)
     }
 
     /// Accept a quiescence marker and fan its first round across the scheduler set.

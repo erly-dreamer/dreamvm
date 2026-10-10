@@ -1181,10 +1181,8 @@ impl crate::resident_owner_transfer::Custody for ConfigFdImport {
                 Ok(ConfigFdImportOwnerInverseStorage::Artifacts {})
             }
             ConfigFdImportOwnerFlight::Map { session, .. } => {
-                let session_storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
-                Ok(ConfigFdImportOwnerInverseStorage::Map {
-                    session: session_storage,
-                })
+                <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
+                Ok(ConfigFdImportOwnerInverseStorage::Map { session: () })
             }
             ConfigFdImportOwnerFlight::PreparedMap { plan, .. } => {
                 let plan_storage = <Option<dreamvm_term::PreparedTermBuildPlan> as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;

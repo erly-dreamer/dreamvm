@@ -91680,8 +91680,12 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingTraceChange {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        let target_storage = <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare_restore(&source.target, scope, lease)?;
-        Ok((target_storage,))
+        <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.target,
+            scope,
+            lease,
+        )?;
+        Ok(((),))
     }
     fn validate_restore(
         source: &Self::Flight,
@@ -92386,6 +92390,10 @@ impl crate::resident_owner_transfer::Custody for OwnedTracePatternStateRetiremen
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum ResidentCodeMutationRetirementOwnerFlight {
     Stateless(crate::resident_owner_transfer::Flight<StatelessRetirement>),
     PortSources(dreamvm_port::SelectedPortRetirement),
@@ -92625,12 +92633,8 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
                 Ok(ResidentCodeMutationRetirementOwnerInverseStorage::MetaTracer {})
             }
             ResidentCodeMutationRetirementOwnerFlight::OwnedBuildRecipe(_, f1) => {
-                let f1_storage = <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(f1, scope, lease)?;
-                Ok(
-                    ResidentCodeMutationRetirementOwnerInverseStorage::OwnedBuildRecipe {
-                        f1: f1_storage,
-                    },
-                )
+                <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(f1, scope, lease)?;
+                Ok(ResidentCodeMutationRetirementOwnerInverseStorage::OwnedBuildRecipe { f1: () })
             }
             ResidentCodeMutationRetirementOwnerFlight::OwnedTracePatternState(f0) => {
                 let f0_storage = <OwnedTracePatternStateRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
@@ -92796,6 +92800,10 @@ impl crate::resident_owner_transfer::Custody for ResidentCodeMutationRetirement 
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum ResidentEtsStageOwnerFlight {
     DeleteObjectValidate {
         table: Arc<ResidentEtsTable>,
@@ -93729,10 +93737,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 Ok(ResidentEtsStageOwnerInverseStorage::PageCompare {})
             }
             ResidentEtsStageOwnerFlight::PageResult { session, .. } => {
-                let session_storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::PageResult {
-                    session: session_storage,
-                })
+                <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::PageResult { session: () })
             }
             ResidentEtsStageOwnerFlight::RunNext => {
                 Ok(ResidentEtsStageOwnerInverseStorage::RunNext {})
@@ -93828,10 +93834,8 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
                 Ok(ResidentEtsStageOwnerInverseStorage::TakeResultImport { plan: plan_storage })
             }
             ResidentEtsStageOwnerFlight::MatchResultPlan { session, .. } => {
-                let session_storage = <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
-                Ok(ResidentEtsStageOwnerInverseStorage::MatchResultPlan {
-                    session: session_storage,
-                })
+                <dreamvm_term::SelectedTermBuildSession as crate::resident_owner_transfer::Custody>::prepare_restore(session, scope, lease)?;
+                Ok(ResidentEtsStageOwnerInverseStorage::MatchResultPlan { session: () })
             }
             ResidentEtsStageOwnerFlight::InsertNoop => {
                 Ok(ResidentEtsStageOwnerInverseStorage::InsertNoop {})
@@ -94417,6 +94421,10 @@ impl crate::resident_owner_transfer::Custody for ResidentEtsStage {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum ResidentNifInitStageOwnerFlight {
     AwaitingDetach,
     Detaching(
@@ -94575,6 +94583,10 @@ impl crate::resident_owner_transfer::Custody for ResidentNifInitStage {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum ResidentPersistentTermStageOwnerFlight {
     AwaitingDetach,
     Detaching(
@@ -94833,6 +94845,10 @@ impl crate::resident_owner_transfer::Custody for ResidentPersistentTermStage {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum ResidentPortSourceStageOwnerFlight {
     Detaching(
         crate::resident_owner_transfer::Flight<dreamvm_gc::ProcessOwnedTermCohortDetachSession>,
@@ -94996,12 +95012,8 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifOnceTermina
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
             ResidentStatelessBifOnceTerminalOwnerFlight::RootlessBuild(f0) => {
-                let f0_storage = <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(
-                    ResidentStatelessBifOnceTerminalOwnerInverseStorage::RootlessBuild {
-                        f0: f0_storage,
-                    },
-                )
+                <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentStatelessBifOnceTerminalOwnerInverseStorage::RootlessBuild { f0: () })
             }
             ResidentStatelessBifOnceTerminalOwnerFlight::Exception(_) => {
                 Ok(ResidentStatelessBifOnceTerminalOwnerInverseStorage::Exception {})
@@ -95162,8 +95174,8 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifTerminal {
                 Ok(ResidentStatelessBifTerminalOwnerInverseStorage::Trap {})
             }
             ResidentStatelessBifTerminalOwnerFlight::Yielding(f0) => {
-                let f0_storage = <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(ResidentStatelessBifTerminalOwnerInverseStorage::Yielding { f0: f0_storage })
+                <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentStatelessBifTerminalOwnerInverseStorage::Yielding { f0: () })
             }
             ResidentStatelessBifTerminalOwnerFlight::MailboxAwait => {
                 Ok(ResidentStatelessBifTerminalOwnerInverseStorage::MailboxAwait {})
@@ -95312,12 +95324,8 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingParkedPurpose {
     ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
         match source {
             ResidentYieldingParkedPurposeOwnerFlight::DisplayString { target, .. } => {
-                let target_storage = <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare_restore(target, scope, lease)?;
-                Ok(
-                    ResidentYieldingParkedPurposeOwnerInverseStorage::DisplayString {
-                        target: target_storage,
-                    },
-                )
+                <PreparedYieldingBuildTarget as crate::resident_owner_transfer::Custody>::prepare_restore(target, scope, lease)?;
+                Ok(ResidentYieldingParkedPurposeOwnerInverseStorage::DisplayString { target: () })
             }
             ResidentYieldingParkedPurposeOwnerFlight::RegexWaiting => {
                 Ok(ResidentYieldingParkedPurposeOwnerInverseStorage::RegexWaiting {})
@@ -95391,6 +95399,10 @@ impl crate::resident_owner_transfer::Custody for ResidentYieldingParkedPurpose {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum SelectedCallTraceSourceOwnerFlight {
     Building(ProcessWord),
     AwaitingDetach(ProcessWord),
@@ -95525,6 +95537,10 @@ impl crate::resident_owner_transfer::Custody for SelectedCallTraceSource {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum SelectedSendStateOwnerFlight {
     Options(SelectedSendOptionsHolder),
     Ready(crate::resident_owner_transfer::Flight<SelectedSendHolder>),
@@ -95635,6 +95651,10 @@ impl crate::resident_owner_transfer::Custody for SelectedSendState {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum SelectedTracePatternCompileStateOwnerFlight {
     Admission,
     AwaitingDetach,
@@ -96970,6 +96990,10 @@ impl crate::resident_owner_transfer::Custody for WritableInitializationRequest {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum InterpErrorOwnerFlight {
     NativeLocalCallEntryRequested(NativeLocalCallEntryRequest),
     InstructionPointerOutOfRange {
@@ -97868,12 +97892,8 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 Ok(InterpErrorOwnerInverseStorage::GetMapElementsSettlementFailed {})
             }
             InterpErrorOwnerFlight::MapUpdateSettlementRequested { request, .. } => {
-                let request_storage = <MapUpdateSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
-                Ok(
-                    InterpErrorOwnerInverseStorage::MapUpdateSettlementRequested {
-                        request: request_storage,
-                    },
-                )
+                <MapUpdateSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(InterpErrorOwnerInverseStorage::MapUpdateSettlementRequested { request: () })
             }
             InterpErrorOwnerFlight::MapUpdateSettlementFailed(_) => {
                 Ok(InterpErrorOwnerInverseStorage::MapUpdateSettlementFailed {})
@@ -97885,10 +97905,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 Ok(InterpErrorOwnerInverseStorage::ResidentNifInitSettlementFailed {})
             }
             InterpErrorOwnerFlight::WritableConstructionSettlementRequested { request, .. } => {
-                let request_storage = <WritableConstructionSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                <WritableConstructionSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
                 Ok(
                     InterpErrorOwnerInverseStorage::WritableConstructionSettlementRequested {
-                        request: request_storage,
+                        request: (),
                     },
                 )
             }
@@ -97896,12 +97916,8 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 Ok(InterpErrorOwnerInverseStorage::WritableConstructionSettlementFailed {})
             }
             InterpErrorOwnerFlight::WritableInitializationRequested { request, .. } => {
-                let request_storage = <WritableInitializationRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
-                Ok(
-                    InterpErrorOwnerInverseStorage::WritableInitializationRequested {
-                        request: request_storage,
-                    },
-                )
+                <WritableInitializationRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(InterpErrorOwnerInverseStorage::WritableInitializationRequested { request: () })
             }
             InterpErrorOwnerFlight::WritableInitializationFailed(_) => {
                 Ok(InterpErrorOwnerInverseStorage::WritableInitializationFailed {})
@@ -98087,12 +98103,8 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 Ok(InterpErrorOwnerInverseStorage::ProcessBifNotHandled {})
             }
             InterpErrorOwnerFlight::ResidentPortSettlementRequested { request, .. } => {
-                let request_storage = <ResidentPortSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
-                Ok(
-                    InterpErrorOwnerInverseStorage::ResidentPortSettlementRequested {
-                        request: request_storage,
-                    },
-                )
+                <ResidentPortSettlementRequest as crate::resident_owner_transfer::Custody>::prepare_restore(request, scope, lease)?;
+                Ok(InterpErrorOwnerInverseStorage::ResidentPortSettlementRequested { request: () })
             }
             InterpErrorOwnerFlight::ResidentPortPrepublicationFailed { .. } => {
                 Ok(InterpErrorOwnerInverseStorage::ResidentPortPrepublicationFailed {})
@@ -98825,6 +98837,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum ResidentStatelessBifInvocationOwnerFlight {
     NotHandled,
     Synchronous {
@@ -98951,8 +98967,8 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifInvocation 
                 Ok(ResidentStatelessBifInvocationOwnerInverseStorage::Trap {})
             }
             ResidentStatelessBifInvocationOwnerFlight::Yielding(f0) => {
-                let f0_storage = <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
-                Ok(ResidentStatelessBifInvocationOwnerInverseStorage::Yielding { f0: f0_storage })
+                <dreamvm_error::YieldingBifStart as crate::resident_owner_transfer::Custody>::prepare_restore(f0, scope, lease)?;
+                Ok(ResidentStatelessBifInvocationOwnerInverseStorage::Yielding { f0: () })
             }
             ResidentStatelessBifInvocationOwnerFlight::MailboxAwait(_) => {
                 Ok(ResidentStatelessBifInvocationOwnerInverseStorage::MailboxAwait {})
@@ -99201,12 +99217,8 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                 Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnNil {})
             }
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { plan, .. } => {
-                let plan_storage = <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
-                Ok(
-                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild {
-                        plan: plan_storage,
-                    },
-                )
+                <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
+                Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild { plan: () })
             }
             ResidentStatelessBifStagedTerminalOwnerFlight::Exception { value, .. } => {
                 let value_storage = <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::prepare_restore(value, scope, lease)?;

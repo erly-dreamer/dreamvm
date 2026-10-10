@@ -1272,6 +1272,10 @@ impl ResidentBody {
         let _: fn(&ChildDriveGate) = ChildDriveGate::assert_gc_field_contract;
     }
 
+    #[allow(
+        clippy::new_ret_no_self,
+        reason = "resident construction returns its sole allocated owner, not a movable unowned body"
+    )]
     pub(crate) fn new(
         process: Process,
         heap: ProcessHeap,
@@ -3445,6 +3449,7 @@ impl ResidentStore {
         Ok(())
     }
 
+    #[cfg(any(test, feature = "beam"))]
     fn first_queued_in_lane(&self, lane: QueueLane) -> Option<SlotId> {
         let mut slot = self.lanes[lane.index()].head;
         while slot != SlotId::NONE {

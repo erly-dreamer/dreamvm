@@ -1035,6 +1035,10 @@ impl crate::resident_owner_transfer::Custody for ResidentRustlerCallHolder {
     }
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move-only original owner custody remains inline to preserve allocation-free withdrawal and restoration"
+)]
 pub(crate) enum ResidentRustlerCallStageOwnerFlight {
     AwaitingDetach,
     Detaching(

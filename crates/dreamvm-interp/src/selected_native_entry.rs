@@ -206,6 +206,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
+    #[allow(
+        clippy::result_large_err,
+        reason = "dispatch returns the original move-only interpreter request without a fallible allocation"
+    )]
     pub(super) fn selected_native_local_call_entry(
         &mut self,
         arity: u32,
@@ -356,6 +360,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         }
     }
     /// Project canonical current integer slots without exporting words.
+    ///
+    /// # Errors
+    /// Rejects a stale entry or a slot that cannot be projected as a canonical
+    /// integer, nil or nonvalue under the original term scope.
     pub fn frame(&mut self) -> Result<NativeIntegerFrame, NativeLocalCallEntryRefusal> {
         let state = self
             .process
@@ -407,6 +415,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         })
     }
     /// Project one original saved parent and its separate return coordinate.
+    ///
+    /// # Errors
+    /// Rejects a stale entry, an out-of-range parent, an invalid return
+    /// coordinate or a saved slot outside the canonical integer representation.
     pub fn parent(
         &mut self,
         index: usize,
@@ -431,6 +443,13 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         })
     }
     /// Admit stack storage before invocation, leaving original values intact.
+    ///
+    /// # Errors
+    /// Rejects a stale entry, capacity beyond the parent bound or a failed
+    /// stack storage reservation.
+    ///
+    /// # Panics
+    /// Panics if the original entry disappears after its same-loan validation.
     pub fn prepare_parent_capacity(
         &mut self,
         capacity: usize,
@@ -474,6 +493,14 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         Ok(())
     }
     /// Validate the complete original packet publication before changing slots.
+    ///
+    /// # Errors
+    /// Rejects stale custody, mismatched source, debit, frame, parent or root
+    /// metadata, invalid scalar slots or insufficient preadmitted storage.
+    ///
+    /// # Panics
+    /// Panics if an already validated scalar or retained entry becomes invalid
+    /// during the allocation-free publication in this exclusive loan.
     pub fn publish_before_instruction<'actions>(
         &mut self,
         frame: NativeIntegerFrame,
@@ -621,6 +648,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         Ok(())
     }
     /// Publish a completed native return into the ordinary return consumer.
+    ///
+    /// # Errors
+    /// Rejects a noninteger result, increased reduction budget, invalid scalar,
+    /// stale entry or missing preadmitted result storage.
     pub fn publish_return(
         &mut self,
         result: NativeIntegerSlot,
