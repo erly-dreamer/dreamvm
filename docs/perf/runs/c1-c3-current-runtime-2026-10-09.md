@@ -2484,3 +2484,27 @@ compiler gap or qualify a recovery row. Arithmetic and messaging evidence
 is reused while iterating; those fixture bodies do not invoke map construction.
 Final performance acceptance still requires a coherent current candidate.
 External records use `yielding-map-stable-merge-`.
+
+A fresh normal-release compiler diagnostic samples the stable-merge binary
+for twenty seconds while the original calendar driver compiles. It records
+3974 user-cycle samples with no lost samples and no driver output before
+the intentional timeout. This is a leaf-only sample, without call stacks;
+it does not qualify elapsed time or identify the parent of a shared helper.
+Dispatcher instruction service accounts for 3.33 percent, ArcSwap local
+debt access for 2.58 percent, trace-session retirement draining for 2.49
+percent and microstate phase transitions for 1.87 percent. Term-source,
+publication and map validation costs are spread across separate helpers.
+No single named leaf establishes the compiler gap's cause. External records
+use `yielding-map-current-compiler-self`.
+
+Source review also establishes a coverage boundary: the selected ABI 2.0
+integer body admits at most two Small arguments and X0/X1/Y0 storage.
+Fresh runtime admission refuses non-Small inputs. Its instruction validator
+excludes tuple projection, map operations and generic term comparison.
+Pinned `beam_types:meet/2` operates on union, tuple and map records, so
+increasing scalar entry nomination cannot supply its missing generated
+execution. The next native boundary needs generated term control sharing
+the original interpreter word storage and scoped heap lender, with canonical
+map and comparison operations and original suspension continuations.
+That requires a governed helper contract beyond the closed integer ABI;
+the source limitation alone does not quantify its contribution to the gap.
