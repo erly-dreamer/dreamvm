@@ -89503,6 +89503,10 @@ mod tests {
 
     #[cfg(target_pointer_width = "64")]
     #[test]
+    #[allow(
+        clippy::result_large_err,
+        reason = "exercise the original move-only point failure without replacing its custody"
+    )]
     fn populated_map_point_preserves_custody_and_rewrites_its_pending_roots() {
         use crate::resident_owner_transfer::Custody;
         use core::convert::Infallible;
