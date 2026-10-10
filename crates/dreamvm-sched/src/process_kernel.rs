@@ -3935,6 +3935,11 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let ResidentAccess::Current(resident) = &context.residents else {
         return Outcome::Miss;
     };
+    // The original Store and sender body remain exclusively borrowed. This
+    // distinct-peer, tokenless transaction commits only the receiver Action;
+    // its receive trace retains a receiver holder without emitting sender
+    // effects. Shared arrivals cannot install a sender Action or self-signal
+    // flag inside this loan. Those queues retain ordinary bounded-slot service.
     if resident.process().has_selected_seq_trace_token() || resident.has_current_pending_action() {
         return Outcome::Miss;
     }
