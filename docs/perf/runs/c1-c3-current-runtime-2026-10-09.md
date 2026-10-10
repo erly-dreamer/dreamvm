@@ -2388,3 +2388,21 @@ map updates in `beam_types` become associative/exact opcodes through
 lookup completion. Typed `maps:put/3` can become a map-update opcode;
 untyped calls retain the BIF path. This establishes real opcode-update
 callers, not their dynamic share of the earlier inclusive profile.
+
+### Lexical map-update affected qualification
+
+The integrated associative/exact opcode candidate retains a capacity miss
+in its original map holder, including the existing boxed local roots and
+publication-bound point receipt. Complete inventory visits these slots and
+whole-owner custody moves that same allocation. Kernel settlement consumes
+produced progress once; stale publication recovers promotion and reprepares
+only the point. Fitting publication uses the original cursor and destination.
+
+The existing adjacent overlay-order and flat-promotion/GC pinned-OTP laws
+pass. Strict all-target clippy for GC, interpreter, process and scheduler
+passes after correcting root visitation's retained inventory lifetime and
+matching the existing promotion-restoration style. Formatting passes before
+the equivalent style correction. A populated pending-receipt custody law
+and normal release measurement remain pending. Existing movement laws leave
+that new seat empty and do not alone qualify it. External affected logs use
+`lexical-map-update-`.
