@@ -2025,7 +2025,8 @@ fn settle_running_non_send_materialization<'scope>(
             }
         }
         PendingResidentMaterialization::SchedulerOnline(pending) => {
-            match active_kernel.publish_running_selected_scheduler_online(task, heap_scope, pending) {
+            match active_kernel.publish_running_selected_scheduler_online(task, heap_scope, pending)
+            {
                 RunningResidentMaterialization::Installed => {
                     PendingResidentMaterializationAttempt::Installed
                 }
@@ -6752,8 +6753,8 @@ impl Scheduler {
                             );
                         }
                         let pre_iteration_fcalls = task.interp.fcalls;
-                        let (
                         let mut fitting_send_containment = None;
+                        let (
                             iteration_result,
                             iteration_wakeups,
                             iteration_signal_wakeups,
@@ -6939,7 +6940,6 @@ impl Scheduler {
                             }
                         };
 
-                        if !matches!(
                         if let Some(containment) = fitting_send_containment.take() {
                             let _ = active_kernel.finish_selected_beam_send_postpublication(
                                 task,
@@ -6948,6 +6948,7 @@ impl Scheduler {
                             );
                         }
 
+                        if !matches!(
                             &iteration_result,
                             Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
                                 | Err(InterpError::LexicalSemanticService { .. })

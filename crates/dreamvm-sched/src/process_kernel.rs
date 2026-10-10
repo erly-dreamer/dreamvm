@@ -3935,9 +3935,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let ResidentAccess::Current(resident) = &context.residents else {
         return Outcome::Miss;
     };
-    if resident.process().has_selected_seq_trace_token()
-        || resident.has_current_pending_action()
-    {
+    if resident.process().has_selected_seq_trace_token() || resident.has_current_pending_action() {
         return Outcome::Miss;
     }
     if context.residents.take_self_signal_drain() {
@@ -8983,7 +8981,10 @@ fn publish_same_owner_message_front(
         || process.has_pending_signals()
         || process.flags.is_fiber
         || process.trap_wants_mailbox
-        || !matches!(process.status, ProcessStatus::Waiting | ProcessStatus::Runnable)
+        || !matches!(
+            process.status,
+            ProcessStatus::Waiting | ProcessStatus::Runnable
+        )
     {
         return;
     }
@@ -16725,9 +16726,10 @@ fn admit_beam_owner_transfer_inventory(
         pending_relationship_trace,
     );
     let (task, store) = match (task, store) {
-        (Some(task), crate::resident_store::ResidentBodyTransferStoreRootAuthority::Running(store)) => {
-            (task, store)
-        }
+        (
+            Some(task),
+            crate::resident_store::ResidentBodyTransferStoreRootAuthority::Running(store),
+        ) => (task, store),
         (None, crate::resident_store::ResidentBodyTransferStoreRootAuthority::Pending(store)) => {
             let plan = RootCountPlan::taskless(process);
             let scope = RootScope::split_taskless(
@@ -18073,7 +18075,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             beam_birth_routes: _,
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
-            online_transitions: _,
+                online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -18266,7 +18268,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             beam_birth_routes: _,
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
-            online_transitions: _,
+                online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -55534,7 +55536,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             beam_birth_routes: _,
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
-            online_transitions: _,
+                online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
             host_op_router: _,
@@ -61529,11 +61531,11 @@ impl ProcessKernel {
             #[cfg(feature = "beam")]
             online_transitions,
             #[cfg(feature = "beam")]
-            migration_home: _,
+                migration_home: _,
             spawn_child_tx: _,
             spawn_child_rx: _,
             #[cfg(feature = "beam")]
-            retained_spawn_child_request: _,
+                retained_spawn_child_request: _,
             host_attachments,
             #[cfg(feature = "beam")]
                 file_device_service: _,
@@ -62210,11 +62212,11 @@ impl ProcessKernel {
                 beam_birth_routes: _,
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
-            online_transitions: _,
+                online_transitions: _,
             #[cfg(feature = "beam")]
-            migration_home: _,
+                migration_home: _,
             #[cfg(feature = "beam")]
-            retained_spawn_child_request: _,
+                retained_spawn_child_request: _,
         } = self;
         #[cfg(test)]
         {
@@ -62324,11 +62326,11 @@ impl ProcessKernel {
                 beam_birth_routes: _,
             beam_birth_cursor: _,
             #[cfg(feature = "beam")]
-            online_transitions: _,
+                online_transitions: _,
             #[cfg(feature = "beam")]
-            migration_home: _,
+                migration_home: _,
             #[cfg(feature = "beam")]
-            retained_spawn_child_request: _,
+                retained_spawn_child_request: _,
         } = self;
         #[cfg(test)]
         {
@@ -71915,7 +71917,10 @@ impl ProcessKernel {
         let (flight, inverse) = match prepared {
             Ok(prepared) => prepared,
             Err((error, body, storage)) => {
-                tracing::debug!(?error, "owner transfer preparation retained the original body");
+                tracing::debug!(
+                    ?error,
+                    "owner transfer preparation retained the original body"
+                );
                 home.source = Some(SourceMigration {
                     seat: Some(source),
                     phase: SourceMigrationPhase::Reseat {
@@ -71951,13 +71956,19 @@ impl ProcessKernel {
                     return false;
                 }
             };
-            let mut prepared = batch.take().expect("the original offer storage is admitted once");
+            let mut prepared = batch
+                .take()
+                .expect("the original offer storage is admitted once");
             prepared.push_prepared(MigrationEnvelope::Offer(MigrationOffer {
                 flight: flight.take().expect("the original flight is admitted once"),
                 migration,
                 membership,
-                origin: origin.take().expect("the original pending origin is admitted once"),
-                reply: reply.take().expect("the original reply storage is admitted once"),
+                origin: origin
+                    .take()
+                    .expect("the original pending origin is admitted once"),
+                reply: reply
+                    .take()
+                    .expect("the original reply storage is admitted once"),
             }));
             if let Some(router) = &self.host_op_router {
                 router.activity.record(router.home);
@@ -71966,7 +71977,10 @@ impl ProcessKernel {
             true
         });
         if admitted != Some(true) {
-            let source = home.source.take().expect("unpublished custody retains its source");
+            let source = home
+                .source
+                .take()
+                .expect("unpublished custody retains its source");
             let SourceMigrationPhase::Awaiting(inverse) = source.phase else {
                 unreachable!("unpublished custody retains its original inverse")
             };
@@ -72240,7 +72254,9 @@ impl ProcessKernel {
         };
         match target {
             TargetMigration::Reply(reply) => match reply.retry(
-                self.host_op_router.as_ref().map(|router| router.activity.as_ref()),
+                self.host_op_router
+                    .as_ref()
+                    .map(|router| router.activity.as_ref()),
                 home.home,
             ) {
                 Ok(()) => true,
@@ -72257,7 +72273,9 @@ impl ProcessKernel {
                 Ok(flight) => {
                     match reply.complete(
                         MigrationEnvelope::Refused { flight, migration },
-                        self.host_op_router.as_ref().map(|router| router.activity.as_ref()),
+                        self.host_op_router
+                            .as_ref()
+                            .map(|router| router.activity.as_ref()),
                         home.home,
                     ) {
                         Ok(()) => true,
@@ -72287,7 +72305,9 @@ impl ProcessKernel {
                 {
                     Ok(ack) => match reply.complete(
                         MigrationEnvelope::Installed(ack),
-                        self.host_op_router.as_ref().map(|router| router.activity.as_ref()),
+                        self.host_op_router
+                            .as_ref()
+                            .map(|router| router.activity.as_ref()),
                         home.home,
                     ) {
                         Ok(()) => true,
@@ -72330,7 +72350,10 @@ impl ProcessKernel {
                                 ) {
                                     Ok(installation) => Ok(installation),
                                     Err((error, custody, activation)) => {
-                                        tracing::debug!(?error, "target owner restore retained original custody");
+                                        tracing::debug!(
+                                            ?error,
+                                            "target owner restore retained original custody"
+                                        );
                                         drop(activation);
                                         Err(custody)
                                     }
@@ -85579,7 +85602,6 @@ impl ProcessKernel {
             }
         }
     }
-
 
     /// Consume one exact owner-claimed startup close on the native scheduler.
     /// The selected terminal retains the ticket until the resident seat is
