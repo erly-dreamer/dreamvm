@@ -1907,3 +1907,32 @@ repair or any individual cut. It establishes that the current application
 gap remains large despite the cleared compiler differentials. The external
 records are `integrated-current-macro.log` and
 `integrated-current-macro-host-vmstat.log`.
+
+## Structural application caller diagnostic
+
+The existing Mix harness runs one paired round on CPU 2 with the frozen
+runtime-owner frame-pointer diagnostic. This source includes corrected native
+refusal admission, but precedes the integrated front-publication, physical-owner
+and borrowed Dispatcher sends. Its executable identity is recorded above; this
+is not a current-tip measurement. Profiling uses user cycles at 199 Hz with
+frame-pointer caller chains, without concurrent builds. Rebuild and no-op pass
+the unchanged artifact-set and manifest-preservation checks. Their profiled
+times are diagnostic only and do not replace the qualified command-time rows.
+
+Rebuild attributes 26.97 percent of self samples to `rewrite_execution_word`.
+Its callers place 26.39 percent beneath `initialize_relocated_direct_space`,
+including 19.69 percent beneath `install_prepared_term_build` and the running
+stateless BIF result builder. No-op attributes 19.56 percent self samples to
+the same rewriting function, chiefly beneath multi-Fragment replacement and
+persistent-term settlement. Neither profile loses samples. These nested caller
+shares must not be added to their leaf self shares.
+
+Live source confirms that `prepare_term_build_candidate` prepares a stopped
+replacement, initializes relocated young and old spaces and rewrites roots and
+descriptors. It does so even when its capacity calculation retains the current
+capacities. This identifies a substantial construction boundary to investigate:
+which result producers can use existing nonmoving destination writers while
+preserving typed-record admission, alias semantics and source-preserving refusal?
+It does not establish that all sampled replacements fit those writers or that
+removing this work alone closes the application gap. Raw profiles and reports
+use `structural-current-macro-` under the existing external scratch directory.

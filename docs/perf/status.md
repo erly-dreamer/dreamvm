@@ -107,6 +107,19 @@ remain required, while the narrow scalar ABI and admission scope are design
 choices. Neither useful coverage nor the selected term-access design is
 accepted as performant by the authority closeout.
 
+The corrected runtime-owner diagnostic now supplies real Mix caller evidence.
+Heap-word rewriting has 26.97 percent self samples in rebuild and 19.56 percent
+in no-op. Rebuild callers lead chiefly through relocated-space initialization
+and stateless BIF result construction; no-op callers include persistent-term
+import. The generic result builder prepares a replacement and rewrites existing
+young and old contents even when its descriptor keeps the existing capacities.
+This makes whole-heap reconstruction during ordinary construction a stronger
+current investigation than extending another send lane. It does not prove that
+every observed replacement fits an available nonmoving writer, or predict the
+gain from changing it. The next source review must establish those exact
+admission and refusal boundaries. These are diagnostic samples of the corrected
+preceding product, not current-tip timing acceptance.
+
 The current ring evidence challenges the uniform request/result protocol on
 ordinary operations. Disassembly proves kilobyte-sized control-carrier moves
 around a message containing only three heap words. Keeping the RunLease alive
