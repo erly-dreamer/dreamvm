@@ -6838,7 +6838,8 @@ impl PrevalidatedResidentStagedPublication {
 }
 
 impl PrevalidatedResidentInboxPublication {
-    /// Install the coupled payload and label under one complete root inventory.
+    /// Install the coupled payload and label with a nonmoving owned fit or a
+    /// complete-root guarded fallback.
     ///
     /// # Errors
     ///
@@ -6920,7 +6921,15 @@ impl PrevalidatedResidentInboxPublication {
                 let owner_nil = heap.nil();
                 let mut outputs = [owner_nil; 2];
                 let root_count = 1 + usize::from(token.live_label().is_some());
-                let installer = match heap.prepare_guarded_owned_term_import_batch_install(
+                let commit = match heap.try_install_nonmoving_owned_inbox_batch(
+                    lease,
+                    &mut roles,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    &mut outputs[..root_count],
+                ) {
+                    Ok(Ok(Some(commit))) => commit,
+                    Ok(Ok(None)) => {
+                        let installer = match heap.prepare_guarded_owned_term_import_batch_install(
                     lease,
                     &mut roles,
                     |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
@@ -6972,9 +6981,17 @@ impl PrevalidatedResidentInboxPublication {
                         return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
                     }
                 };
-                let commit = installer
-                    .install_import_batch()
-                    .map_err(ResidentInboxPublicationInstallFailure::Install)?;
+                        installer
+                            .install_import_batch()
+                            .map_err(ResidentInboxPublicationInstallFailure::Install)?
+                    }
+                    Err(_) => {
+                        return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                    }
+                    Ok(Err(failure)) => {
+                        return Err(ResidentInboxPublicationInstallFailure::Install(failure));
+                    }
+                };
                 payload = outputs[0];
                 if let Some(label) = token.live_label_mut() {
                     *label = outputs[1];

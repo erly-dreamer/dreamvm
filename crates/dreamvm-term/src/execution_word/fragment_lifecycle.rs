@@ -4645,6 +4645,13 @@ impl PreparedOwnedTermImportBatch {
 }
 
 impl PreparedSharedOwnedTermImport {
+    pub(super) fn into_nonmoving_copy_source(self) -> FragmentHeapCopySource {
+        FragmentHeapCopySource {
+            backing: Some(FragmentHeapCopyBacking::Shared(self.fragment)),
+            roots: FragmentHeapCopyRootSelection::OwnedCohort(self.roots),
+        }
+    }
+
     pub(super) fn retire_contained(self) -> bool {
         retire_fragment_heap_copy_owner(FragmentHeapCopyBacking::Shared(self.fragment))
     }

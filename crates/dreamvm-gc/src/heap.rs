@@ -6687,6 +6687,53 @@ impl ProcessTermScope<'_> {
         })
     }
 
+    /// Attempt an ordinary owned inbox batch using only nonmoving tail storage.
+    ///
+    /// A miss retains the original batch for complete-root guarded installation.
+    /// Ready results have committed the tail, but remain unpublished inbox values.
+    ///
+    /// # Errors
+    ///
+    /// Source qualification and copy refusals preserve the original batch.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source qualification and copy refusal preserve distinct original errors"
+    )]
+    pub fn try_install_nonmoving_owned_inbox_batch<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        output_slots: &mut [ExecutionWord],
+    ) -> Result<
+        Result<Option<ProcessRegionOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        dreamvm_term::OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        if owned.as_ref().map_or(0, Vec::len) != output_slots.len() {
+            return Ok(Ok(None));
+        }
+        let base = self.heap.region_set_binary_vheap_base();
+        match self
+            .heap
+            .region_set
+            .try_install_same_vm_owned_term_import_batch(lease, owned, resolve_atom, base)?
+        {
+            Ok(Some(commit)) => {
+                debug_assert!(commit.rewritten_existing_roots.is_none());
+                self.heap.settle_region_set_install_report(&commit.report);
+                output_slots.copy_from_slice(&commit.exported_roots);
+                Ok(Ok(Some(ProcessRegionOwnedTermCohortInstallCommit {
+                    installed_values: output_slots.len(),
+                    report: commit.report,
+                    retirement_incident: commit.retirement_incident,
+                })))
+            }
+            Ok(None) => Ok(Ok(None)),
+            Err(failure) => Ok(Err(failure)),
+        }
+    }
+
     /// Prepare one guarded independently backed owned-value import batch.
     ///
     /// Holder admission and exact root scratch complete while `owned` remains

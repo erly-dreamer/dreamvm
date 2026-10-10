@@ -411,6 +411,15 @@ qualification before HAMT Store preparation; detached backings instead carry
 explicit per-object coordinate translations. Neither path introduces a second
 physical reader.
 
+Ordinary owned inbox batches borrow their original grouped Fragment backings
+for canonical graph discovery before attempting the existing nonmoving
+direct and typed-record tail writer. Detached sources retain ordinary VM and
+graph qualification, without activated-literal lineage. A shape or capacity
+miss preserves the original batch for complete-root import. Successful fits
+preserve all resident coordinates and binary accounting, publish initialized
+lengths last, and retain prepared backing owners until original roles and
+contained final backing retirement complete.
+
 A stopped root admission borrows one lazy direct-layout view of its exact
 resident owner. Each word still checks the scan stamp and its own direct or
 cold locus. Immediate-only scans need no layout projection. The view retains

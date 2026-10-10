@@ -2080,6 +2080,13 @@ candidate advances the cursor while leaving its inbox root and order intact.
 A matching candidate stays rooted through bounded detach retries; only a
 complete owned payload and live trace label permit exact inbox removal.
 
+Ordinary owned inbox publication attempts the canonical nonmoving import
+before invoking its complete-root admission closure. The original batch
+survives every fitting miss or refusal; the existing guarded moving
+installer remains the fallback. The same reserved inbox credit, payload and
+trace-label slots publish only after import commit, with contained backing-
+retirement incidents propagated through the original postcommit holder.
+
 Selected BEAM receive uses a separate purpose terminal. The inbox exposes an
 opaque lane, index, and generation candidate while the matched mailbox entry
 remains the canonical `InboxMessage` root. `loop_rec` may copy that payload into

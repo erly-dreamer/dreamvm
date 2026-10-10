@@ -307,6 +307,13 @@ the caller's exact destination order and performs no allocation after the
 source is consumed. Existing trace-label roles remain in the prepared
 owner-exit transaction and never enter this replacement fanout.
 
+Ordinary owned inbox imports first attempt exact nonmoving tail installation
+under the original process owner lease. This branch needs no execution-root
+inventory because it preserves every prior coordinate and performs no
+collection. A miss returns the original batch to the existing lazy complete-
+root admission and moving installer. Source and destination qualification
+remain fresh within the same call; no root proof is retained or cached.
+
 When a private process recipe pairs a replacement reason with a retained trace
 label from another backing, `prepare_guarded_owned_term_import_batch_install`
 admits the complete holder root inventory and reserves exact root scratch

@@ -32105,6 +32105,317 @@ impl RegionSetOwner {
         }
     }
 
+    /// Attempt one ordinary owned inbox import without relocating resident roots.
+    ///
+    /// Complete canonical source discovery and exact destination tail admission
+    /// precede publication. A shape or capacity miss retains the original batch
+    /// for complete-root installation. No activated-literal qualification is used.
+    ///
+    /// # Errors
+    ///
+    /// Source preparation and prepublication copy refusals retain the original
+    /// batch. Successful publication consumes it and contains backing retirement.
+    #[doc(hidden)]
+    #[allow(
+        clippy::type_complexity,
+        reason = "source preparation and retained copy refusal remain distinct"
+    )]
+    pub fn try_install_same_vm_owned_term_import_batch<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<
+        Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        self.try_install_same_vm_owned_term_import_batch_inner(
+            lease,
+            owned,
+            resolve_atom,
+            binary_base,
+            OwnedTermImportBatchFaultSelector::default(),
+        )
+    }
+
+    fn try_install_same_vm_owned_term_import_batch_inner<ResolveError>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        owned: &mut Option<Vec<OwnedTerm>>,
+        resolve_atom: impl OwnedTermCohortAtomResolver<Error = ResolveError>,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        faults: OwnedTermImportBatchFaultSelector,
+    ) -> Result<
+        Result<Option<RegionSetOwnedTermCohortInstallCommit>, RegionSetFragmentInstallFailure>,
+        OwnedTermImportBatchPreparationRejection<ResolveError>,
+    > {
+        let prepared = OwnedTerm::prepare_same_vm_process_import_batch_borrowed(
+            owned
+                .as_ref()
+                .expect("the original inbox batch remains owned"),
+            resolve_atom,
+        )?;
+        let (roles, shared) = prepared.into_import_parts();
+        let mut sources = Vec::new();
+        if sources.try_reserve_exact(shared.len()).is_err() {
+            return Ok(Err(RegionSetFragmentInstallFailure {
+                rejection: map_fragment_install_rejection(FragmentHeapCopyRejection::Allocation),
+                retirement_incident: false,
+            }));
+        }
+        sources.extend(
+            shared
+                .into_vec()
+                .into_iter()
+                .map(PreparedSharedOwnedTermImport::into_nonmoving_copy_source),
+        );
+        let copy_faults = faults.copy_selector();
+        let attempt = (|| {
+            self.root_scan_identity(lease)
+                .map_err(FragmentHeapCopyRejection::TermDomain)?;
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
+            faults.check(OwnedTermImportBatchFaultPoint::BeforeOutputScratch)?;
+            let mut outputs = Vec::new();
+            outputs
+                .try_reserve_exact(roles.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            for role in &roles {
+                outputs.push(
+                    match role {
+                        PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::Small(value)) => {
+                            self.small_word(*value)
+                        }
+                        PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::Atom(atom)) => {
+                            self.atom_word(atom)
+                        }
+                        PreparedOwnedTermImportRole::Inline(DetachedInlineTerm::Nil)
+                        | PreparedOwnedTermImportRole::SharedRoot { .. } => Ok(self.nil_word()),
+                    }
+                    .map_err(|_| FragmentHeapCopyRejection::Destination)?,
+                );
+            }
+            let mut outputs = finish_exact_box(outputs, roles.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let (destination, _binding) = self
+                .begin_fragment_heap_copy(lease)
+                .map_err(FragmentHeapCopyRejection::TermDomain)?;
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_fragment_relocation_rejection)?;
+            let mut plans = Vec::new();
+            plans
+                .try_reserve_exact(sources.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let mut next_direct = source.descriptor.young_len;
+            let mut next_descriptor = source.descriptor.cold_len;
+            let mut root_count = 0usize;
+            let mut imported_allocation_words = 0usize;
+            for (index, fragment) in sources.iter().enumerate() {
+                faults.check(OwnedTermImportBatchFaultPoint::BeforeSourceAdmission(
+                    index + 1,
+                ))?;
+                if !fragment.vm().same_vm(&lease.vm_identity_domain()) {
+                    return Err(FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::SourceVmMismatch,
+                    ));
+                }
+                let plan = FragmentCopyPlan::prepare_qualified(
+                    fragment,
+                    next_direct,
+                    next_descriptor,
+                    &copy_faults,
+                    &source,
+                    &lease.vm_identity_domain(),
+                    false,
+                    (!plans.is_empty()).then_some((&sources[..index], &plans)),
+                )?;
+                if plan.descriptor_inputs.iter().any(|input| !match input {
+                    Some(PreparedFragmentDescriptor::FlatMap(map)) => {
+                        map.pair_count.checked_mul(2) == Some(map.source_children.len())
+                            && map.destination_children.is_empty()
+                    }
+                    Some(PreparedFragmentDescriptor::Fun(fun)) => {
+                        fun.kind == FunKind::External
+                            && fun.source_children.is_empty()
+                            && fun.destination_children.is_empty()
+                    }
+                    _ => false,
+                }) || plan.binary_inputs.iter().any(|input| {
+                    matches!(
+                        input,
+                        Some(fragment_copy::PreparedFragmentBinary::Leased { .. })
+                    )
+                }) || plan.direct_starts.len() != plan.direct_words
+                    || plan.objects().iter().any(|object| {
+                        object.reused.is_none()
+                            && (object.binary_lease_slot.is_some()
+                                || !matches!(
+                                    (object.root.shape(), object.placement),
+                                    (
+                                        FragmentObjectShape::Tuple,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::Binary
+                                            | FragmentObjectShape::BitBinary,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Boxed,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::Cons,
+                                        FragmentCopyPlacement::Direct {
+                                            kind: DirectKind::Cons,
+                                            ..
+                                        }
+                                    ) | (
+                                        FragmentObjectShape::FlatMap
+                                            | FragmentObjectShape::HamtMap
+                                            | FragmentObjectShape::Fun,
+                                        FragmentCopyPlacement::Cold { .. }
+                                    )
+                                ))
+                    })
+                {
+                    return Ok(None);
+                }
+                next_direct = next_direct
+                    .checked_add(plan.direct_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                next_descriptor = next_descriptor
+                    .checked_add(plan.descriptor_inputs.len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                root_count = root_count
+                    .checked_add(plan.exported().len())
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                imported_allocation_words = imported_allocation_words
+                    .checked_add(plan.imported_allocation_words)
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?;
+                plans.push(plan);
+                faults.check(OwnedTermImportBatchFaultPoint::AfterSourcePlan(index + 1))?;
+            }
+            if next_direct > source.descriptor.young_capacity
+                || next_descriptor > source.descriptor.cold_capacity
+            {
+                return Ok(None);
+            }
+            let record_count = next_descriptor - source.descriptor.cold_len;
+            let Some(record_plans) =
+                Self::prepare_fragment_tail_record_layout(&source, &plans, record_count)?
+            else {
+                return Ok(None);
+            };
+            for index in source.descriptor.young_len..next_direct {
+                if source
+                    .start(DirectSpace::Young, index)
+                    .map_err(map_fragment_relocation_rejection)?
+                    != DirectStartShape::Vacant
+                    || !matches!(
+                        source
+                            .word(DirectSpace::Young, index)
+                            .map_err(map_fragment_relocation_rejection)?
+                            .decode_control(),
+                        Ok(ObjectStorageControl::Uninitialized)
+                    )
+                {
+                    return Err(FragmentHeapCopyRejection::Destination);
+                }
+            }
+            copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
+            faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+            let (mut tail, starts, exported) = Self::prepare_direct_fragment_tail(
+                &source,
+                &sources,
+                &plans,
+                next_direct,
+                root_count,
+                &copy_faults,
+            )?;
+            for (output, role) in outputs.iter_mut().zip(roles.iter()) {
+                if let PreparedOwnedTermImportRole::SharedRoot { source, root } = role {
+                    let plan = plans
+                        .get(*source)
+                        .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                    if *root >= plan.exported().len() {
+                        return Err(FragmentHeapCopyRejection::InvalidRoot);
+                    }
+                    let offset = plans[..*source]
+                        .iter()
+                        .map(|plan| plan.exported().len())
+                        .sum::<usize>();
+                    *output = *exported
+                        .get(offset + *root)
+                        .ok_or(FragmentHeapCopyRejection::InvalidRoot)?;
+                }
+            }
+            tail.records = Self::prepare_fragment_tail_records(
+                &source,
+                &sources,
+                &mut plans,
+                &record_plans,
+                &copy_faults,
+            )?;
+            tail.cold_end = next_descriptor;
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforeFinalMatch)?;
+            self.publication_marker()
+                .expect("a borrowed destination retains its marker")
+                .validate_fragment_heap_copy_destination(&destination, lease)
+                .map_err(|rejection| {
+                    FragmentHeapCopyRejection::Admission(
+                        FragmentHeapCopyAdmissionRejection::Binding(rejection),
+                    )
+                })?;
+            copy_faults.check(FragmentHeapCopyFaultPoint::BeforeSwap)?;
+            drop(source);
+            Ok(Some((
+                tail,
+                starts,
+                outputs,
+                imported_allocation_words,
+                root_count,
+            )))
+        })();
+        match attempt {
+            Ok(Some((tail, starts, outputs, imported_allocation_words, root_count))) => {
+                // Keep the prepared backing owners live while original roles retire.
+                // Their final backing drops remain in contained source retirement.
+                drop(
+                    owned
+                        .take()
+                        .expect("a successful fit consumes the original batch"),
+                );
+                self.commit_prepared_term_tail(PreparedTermBuildTail {
+                    starts: &starts,
+                    ..tail
+                });
+                let mut retirement_incident = false;
+                for source in sources {
+                    retirement_incident |= source.retire_contained();
+                }
+                Ok(Ok(Some(RegionSetOwnedTermCohortInstallCommit {
+                    rewritten_existing_roots: None,
+                    exported_roots: outputs,
+                    report: RegionSetFragmentInstallReport {
+                        imported_allocation_words,
+                        exported_roots: root_count,
+                        replacement_young_binary_words: binary_base.young_binary_words,
+                        replacement_old_binary_words: binary_base.old_binary_words,
+                        imported_young_binary_words: 0,
+                        imported_young_binary_leases: 0,
+                    },
+                    retirement_incident,
+                })))
+            }
+            Ok(None) => Ok(Ok(None)),
+            Err(rejection) => Ok(Err(RegionSetFragmentInstallFailure {
+                rejection: map_fragment_install_rejection(rejection),
+                retirement_incident: false,
+            })),
+        }
+    }
+
     /// Import one ordered activated-module value batch atomically.
     ///
     /// Exact activated backings enter the existing multi-source Fragment
@@ -73944,6 +74255,111 @@ mod tests {
         );
         assert_eq!(Arc::strong_count(&fault_bytes), 1);
         rejected_receiver.close();
+    }
+
+    #[test]
+    fn ordinary_owned_inbox_fit_preserves_roots_aliases_and_refused_source() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let (fragment, _) = fragments.sealed_two_root_alias_graph();
+        let terms = fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .collect::<Vec<_>>();
+        let mut owned = Some(vec![terms[0].clone(), terms[0].clone(), terms[1].clone()]);
+        let original_seat = owned.as_ref().unwrap().as_ptr();
+        let mut empty = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let empty_before = owner_projection_state(&empty);
+        assert!(
+            empty
+                .try_install_same_vm_owned_term_import_batch(
+                    &domain.lease,
+                    &mut owned,
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    RegionSetFragmentInstallVHeapBase::default(),
+                )
+                .unwrap()
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(owned.as_ref().unwrap().as_ptr(), original_seat);
+        assert_eq!(owner_projection_state(&empty), empty_before);
+        empty.close();
+
+        let fixture = binary_graph_fixture(&domain);
+        let descriptor = LiveB5Source::open(&fixture.owner).unwrap().descriptor;
+        let grown = fixture
+            .owner
+            .grow_stopped(
+                fixture.roots,
+                B5Growth {
+                    young_capacity: descriptor.young_capacity + 32,
+                    old_capacity: descriptor.old_capacity,
+                    cold_capacity: descriptor.cold_capacity,
+                },
+            )
+            .unwrap_or_else(|_| panic!("the original fixture grows"));
+        let mut owner = grown.owner;
+        let roots = grown.roots;
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        let totals = owner.scan_binary_vheap(&roots).unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: totals.young_words,
+            old_binary_words: totals.old_words,
+        };
+        let failure = owner
+            .try_install_same_vm_owned_term_import_batch_inner(
+                &domain.lease,
+                &mut owned,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                base,
+                OwnedTermImportBatchFaultSelector::selected(OwnedTermImportBatchFaultPoint::Copy(
+                    FragmentHeapCopyFaultPoint::BeforeSwap,
+                )),
+            )
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::PreparationPanicked
+        );
+        assert_eq!(owned.as_ref().unwrap().as_ptr(), original_seat);
+        assert_eq!(owner_projection_state(&owner), before);
+        let commit = owner
+            .try_install_same_vm_owned_term_import_batch(
+                &domain.lease,
+                &mut owned,
+                |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                base,
+            )
+            .unwrap()
+            .unwrap()
+            .expect("the complete ordinary alias graph fits");
+        assert!(owned.is_none());
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert!(
+            owner
+                .root_scan_identity(&domain.lease)
+                .unwrap()
+                .same_publication(&identity)
+        );
+        for root in roots.iter().copied() {
+            owner.shallow_validate_root_word(&identity, root).unwrap();
+        }
+        assert_eq!(commit.exported_roots[0], commit.exported_roots[1]);
+        assert_ne!(commit.exported_roots[0], commit.exported_roots[2]);
+        assert_eq!(commit.report.imported_allocation_words, 4);
+        assert_eq!(
+            commit.report.replacement_young_binary_words,
+            base.young_binary_words
+        );
+        assert_eq!(
+            commit.report.replacement_old_binary_words,
+            base.old_binary_words
+        );
+        owner.close();
     }
 
     #[test]
