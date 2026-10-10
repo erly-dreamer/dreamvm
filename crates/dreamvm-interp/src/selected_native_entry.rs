@@ -276,15 +276,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         retirement: Box<dyn NativeExternalCallerRetirement>,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         self.validate_native_local_call_entry(request)?;
-        if self.native_local_call.external_spare.is_none() {
+        if let Some(spare) = &mut self.native_local_call.external_spare {
+            spare.retirement = Some(retirement);
+        } else {
             self.native_local_call.external_spare =
                 Some(NativeExternalCallerAttachmentBox::try_new(retirement)?);
-        } else {
-            self.native_local_call
-                .external_spare
-                .as_mut()
-                .expect("present spare")
-                .retirement = Some(retirement);
         }
         Ok(())
     }

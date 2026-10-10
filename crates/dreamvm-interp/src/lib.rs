@@ -100096,10 +100096,10 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                 Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild { plan: () })
             }
             ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(pending) => {
-                let inverse = <dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::prepare_restore(pending, scope, lease)?;
+                <dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::prepare_restore(pending, scope, lease)?;
                 Ok(
                     ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnPreparedBuild {
-                        pending: inverse,
+                        pending: (),
                     },
                 )
             }
