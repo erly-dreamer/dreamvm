@@ -89576,7 +89576,9 @@ mod tests {
                             Box::new([]),
                         )
                         .unwrap(),
-                        |atom| Ok::<_, Infallible>(atoms.intern(atom.as_str()).unwrap()),
+                        |atom: erly_symbols::Atom| {
+                            Ok::<_, Infallible>(atoms.intern(atom.as_str()).unwrap())
+                        },
                         |admission| {
                             let mut roots = dreamvm_gc::Rootset::with_capacity(ordinal);
                             if ordinal == 1 {
