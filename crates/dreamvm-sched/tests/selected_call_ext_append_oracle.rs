@@ -66,7 +66,7 @@ fn expected_identity_cases_term() -> Term {
         atom("not_a_list"),
         Term::SmallInteger(31),
         Term::SmallInteger(32),
-        Term::SmallInteger(8_193),
+        Term::Integer(8_193),
         error,
     ])
 }
