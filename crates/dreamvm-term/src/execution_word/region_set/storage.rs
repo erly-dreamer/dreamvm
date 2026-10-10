@@ -57992,6 +57992,18 @@ fn persistent_root_from_detach_word(
 fn prepare_detach_hybrid_materializer(
     traversal: &RegionSetDetachTraversal,
 ) -> Result<RegionSetDetachHybridMaterializer, RegionSetFragmentDetachRejection> {
+    if traversal.hybrid_nodes.is_empty() {
+        let allocator = traversal.nodes.allocator();
+        return Ok(RegionSetDetachHybridMaterializer {
+            order: BuildVec::new_in(allocator.clone()),
+            cursor: 0,
+            current: None,
+            replacements: BuildVec::new_in(allocator.clone()),
+            detached_roots: DetachMap::with_hasher_in(Default::default(), allocator.clone()),
+            active_writable_slots: BuildVec::new_in(allocator.clone()),
+            replacements_applied: true,
+        });
+    }
     let order = detach_hybrid_postorder(traversal)?;
     let mut replacements = BuildVec::new_in(traversal.nodes.allocator().clone());
     replacements

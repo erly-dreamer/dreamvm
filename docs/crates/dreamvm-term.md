@@ -1116,3 +1116,10 @@ validating the exact weak publication receipt and canonical word. These opaque
 local storage owners expose no root or projection authority. Whole holder
 preflight precedes infallible conversion; source inverse restoration validates
 the same original publication and uses its original preadmitted storage.
+
+Bounded Fragment detach retains its original discovered traversal when
+that traversal contains no hybrid map nodes. Empty scratch owners retain the
+original allocator, and progress can seal the same traversal without a second
+graph walk. Root publication identity, collection refresh, cancellation-map
+admission, final manifest and attachment sealing, and writable-slot pins keep
+their existing owners. Hybrid map cohorts retain their materialization path.
