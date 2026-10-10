@@ -1096,3 +1096,16 @@ the preceding integrated result does not validate those new edits. External
 records are `message-native-arithmetic-gate.log`,
 `message-native-arithmetic-workspace-nextest.log` and
 `tcp-active-idle-quiet-rerun.log`.
+
+The unchanged TLS differential subsequently passes all shapes alone in
+100.53 seconds. This does not explain or repair its loaded-run failure.
+A temporary TCP fixture stage capture locates 16.341 seconds inside
+`gen_tcp:listen`, before active receive. Its diagnostic markers then exhaust
+the original outer cap before the remaining stages complete. The capture is
+attribution rather than acceptance evidence, but establishes that the
+whole-run upper assertion cannot attribute the observed setup cost to socket
+wakeup. The original fixture still returns the expected payload alone.
+Measure the actual active receive window while retaining its original bounds;
+keep cold socket setup CPU cost visible as a separate performance owner.
+External records are `ssl-close-recv-quiet-rerun.log` and
+`tcp-active-stage-diagnostic.log`. Temporary fixture substitution is restored.
