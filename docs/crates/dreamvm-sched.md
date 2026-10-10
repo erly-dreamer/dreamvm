@@ -6071,3 +6071,11 @@ physical close and uses the canonical shared delivery route and arrival ingress,
 including sibling schedulers. Prepublication refusal returns original payload
 custody for contained retirement under the existing best-effort report policy;
 accepted arrival publication is never replayed.
+
+Ordinary binary matching joins the existing withdrawn-slot construction path.
+The kernel lends its original term scope and State term lease to the original
+interpreter match evaluator and nonmoving tail writer. A fitting result or
+mismatch completes within that slot; capacity misses enter the same canonical
+stateless service before any moving installation. The source-free request
+carries the dispatcher's actual deferred opcode debit through fit or fallback.
+No new queue, root visitor, saved descriptor or execution owner participates.

@@ -2586,6 +2586,14 @@ pub enum InterpError {
         request: ResidentPutTupleRequest,
     },
 
+    /// Source-free ordinary binary matching at the same withdrawn slot.
+    #[doc(hidden)]
+    #[error("bs_match requires fitting resident construction")]
+    BinaryMatchConstructionRequested {
+        /// Original opcode coordinates and deferred exact opcode debit.
+        request: ResidentBinaryMatchRequest,
+    },
+
     /// One selected process BIF has completed its lexical invocation.
     ///
     /// The scheduler consumes the already validated terminal and optional
@@ -7599,6 +7607,15 @@ pub struct ResidentPutTupleRequest {
     resume_ip: usize,
     destination: Register,
     arity: usize,
+}
+
+/// Source-free original BsMatch coordinates for same-slot settlement.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ResidentBinaryMatchRequest {
+    generation: Option<core::num::NonZeroU64>,
+    resume_ip: usize,
+    opcode_debit: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -16392,22 +16409,49 @@ enum ResidentDataConstructionAnswer {
 
 enum ResidentBinaryMatchOperation {
     Start,
-    Match { instruction_ip: usize },
+    Match {
+        instruction_ip: usize,
+        opcode_debit: Option<u32>,
+    },
     Tail,
     Position,
     SetPosition,
-    Skip { unit: u32 },
-    TestTail { bits: u64 },
-    MatchString { bits: u32, bytes: Box<[u8]> },
-    GetBinary { unit: u32, all: bool },
-    GetInteger { unit: u32, flags: BsFieldFlags },
-    GetFloat { unit: u32, flags: BsFieldFlags },
+    Skip {
+        unit: u32,
+    },
+    TestTail {
+        bits: u64,
+    },
+    MatchString {
+        bits: u32,
+        bytes: Box<[u8]>,
+    },
+    GetBinary {
+        unit: u32,
+        all: bool,
+    },
+    GetInteger {
+        unit: u32,
+        flags: BsFieldFlags,
+    },
+    GetFloat {
+        unit: u32,
+        flags: BsFieldFlags,
+    },
     GetUtf8,
     SkipUtf8,
-    GetUtf16 { flags: BsFieldFlags },
-    SkipUtf16 { flags: BsFieldFlags },
-    GetUtf32 { flags: BsFieldFlags },
-    SkipUtf32 { flags: BsFieldFlags },
+    GetUtf16 {
+        flags: BsFieldFlags,
+    },
+    SkipUtf16 {
+        flags: BsFieldFlags,
+    },
+    GetUtf32 {
+        flags: BsFieldFlags,
+    },
+    SkipUtf32 {
+        flags: BsFieldFlags,
+    },
 }
 
 struct ResidentBinaryMatchAnswer {
@@ -17138,7 +17182,7 @@ impl ResidentBinaryMatchAnswer {
                 }
                 true
             }
-            ResidentBinaryMatchOperation::Match { instruction_ip } => {
+            ResidentBinaryMatchOperation::Match { instruction_ip, .. } => {
                 if *instruction_ip != resume_ip {
                     return Err(ResidentStatelessBifFailure::Dispatch);
                 }
@@ -31587,6 +31631,207 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         ) {
             Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(Some(request)),
             Err(error) => Err(error),
+            Ok(()) => Err(ResidentStatelessBifFailure::StaleRequest.into()),
+        }
+    }
+
+    /// Complete one fitting original match, or promote into its canonical holder.
+    ///
+    /// The original dispatch owner and registers retain the source throughout
+    /// evaluation. Every destination is reserved before the ordered input and
+    /// old-destination snapshots. A tail miss publishes nothing and retires its
+    /// provisional plan before admission consumes the same operation nonce.
+    ///
+    /// # Errors
+    /// Rejects stale coordinates, invalid sources, or canonical preparation.
+    #[doc(hidden)]
+    pub fn settle_running_bs_match(
+        &mut self,
+        request: ResidentBinaryMatchRequest,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        mut resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+        if self.next_resident_stateless_bif_generation != request.generation
+            || self.ip != request.resume_ip
+            || self.resident_stateless_bif.is_some()
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        }
+        let opcode_debit = request
+            .opcode_debit
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            .dispatch_borrow();
+        let Some(Instruction::BsMatch {
+            fail,
+            ctx,
+            commands,
+        }) = owner.module().instructions.get(request.resume_ip)
+        else {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        };
+        let (generation, answer, arguments, prepared_destinations) = match (|| {
+            let context = match ctx {
+                Operand::Register(register) => *register,
+                Operand::Literal(_) => {
+                    return Err(InterpError::UnsupportedInstruction {
+                        opcode: 182,
+                        name: "bs_match context operand was a literal",
+                    });
+                }
+            };
+            let output_count = commands.iter().fold(1usize, |count, command| {
+                count
+                    + usize::from(matches!(
+                        command,
+                        BsMatchCommand::Integer { .. }
+                            | BsMatchCommand::Binary { .. }
+                            | BsMatchCommand::GetTail { .. }
+                            | BsMatchCommand::Utf8 { .. }
+                            | BsMatchCommand::Utf16 { .. }
+                            | BsMatchCommand::Utf32 { .. }
+                    ))
+            });
+            let mut destinations = Vec::new();
+            destinations
+                .try_reserve_exact(output_count)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            destinations.push(context);
+            for command in commands {
+                match command {
+                    BsMatchCommand::Integer { dst, .. }
+                    | BsMatchCommand::Binary { dst, .. }
+                    | BsMatchCommand::GetTail { dst, .. }
+                    | BsMatchCommand::Utf8 { dst, .. }
+                    | BsMatchCommand::Utf16 { dst, .. }
+                    | BsMatchCommand::Utf32 { dst, .. } => destinations.push(*dst),
+                    BsMatchCommand::NeverMatches
+                    | BsMatchCommand::EnsureAtLeast { .. }
+                    | BsMatchCommand::EnsureExactly { .. }
+                    | BsMatchCommand::Eq { .. }
+                    | BsMatchCommand::Skip { .. } => {}
+                }
+            }
+            if destinations.capacity() != destinations.len() {
+                return Err(ResidentStatelessBifFailure::HolderAllocation.into());
+            }
+            // Preserve the canonical reservation pass before snapshot allocation.
+            for destination in &destinations {
+                self.reserve_operand_destination(*destination)
+                    .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+            }
+            let mut prepared_destinations =
+                smallvec::SmallVec::<[ResidentOperandDestination; 4]>::new();
+            prepared_destinations
+                .try_reserve_exact(destinations.len())
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            for destination in &destinations {
+                // The previous pass admitted every slot. No capacity or register
+                // value changes between these passes.
+                prepared_destinations.push(
+                    self.reserve_operand_destination(*destination)
+                        .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
+                );
+            }
+            let total = 1usize
+                .checked_add(destinations.len())
+                .ok_or(ResidentStatelessBifFailure::HolderAllocation)?;
+            let mut arguments = smallvec::SmallVec::<[ProcessWord; 4]>::new();
+            arguments
+                .try_reserve_exact(total)
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            arguments.push(self.resident_process_word(context)?);
+            for destination in &destinations {
+                arguments.push(self.resident_process_word(*destination)?);
+            }
+            let generation = request
+                .generation
+                .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
+            let answer = ResidentBinaryMatchAnswer {
+                operation: ResidentBinaryMatchOperation::Match {
+                    instruction_ip: request.resume_ip,
+                    opcode_debit: Some(opcode_debit),
+                },
+                input_count: 1,
+                destinations: destinations.into_boxed_slice(),
+            };
+            Ok::<_, InterpError>((generation, answer, arguments, prepared_destinations))
+        })() {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Canonical opcode preparation fails before its dispatch
+                // request refunds the charge. Preserve that terminal debit.
+                self.fcalls = self.fcalls.saturating_sub(opcode_debit as i32);
+                return Err(error);
+            }
+        };
+        let plan = match answer.prepare_plan(&arguments, &owner, request.resume_ip, heap)? {
+            PreparedResidentBinaryMatchPlan::Mismatch => {
+                self.next_resident_stateless_bif_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.fcalls = self.fcalls.saturating_sub(opcode_debit as i32);
+                if *fail == Label::NO_FAIL {
+                    return Err(InterpError::GuardFailedNoBranch);
+                }
+                self.ip = resolve_label(owner.module(), *fail)?;
+                return Ok(None);
+            }
+            PreparedResidentBinaryMatchPlan::Matched(plan) => plan.into_transaction_plan(),
+        };
+        let mut pins = Vec::new();
+        pins.try_reserve_exact(1)
+            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        pins.push(
+            heap.with_term_ref(arguments[0], |value| value.pin())
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+        );
+        match heap
+            .try_term_tail_build(lease, plan, pins, |atom| resolve_atom.resolve(atom))
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+        {
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
+                if built.cohort_len() != Some(prepared_destinations.len()) {
+                    return Err(ResidentStatelessBifFailure::TerminalInstall.into());
+                }
+                let outputs = built
+                    .into_cohort()
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                for (output, destination) in outputs.into_values().zip(prepared_destinations) {
+                    output.publish_into(self.prepared_operand_destination_slot(destination));
+                }
+                self.next_resident_stateless_bif_generation = generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.fcalls = self.fcalls.saturating_sub(opcode_debit as i32);
+                self.ip += 1;
+                return Ok(None);
+            }
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => drop(pending),
+        }
+        // The exact original opcode remains borrowed. Canonical preparation
+        // takes its ordinary snapshots again, before any destination publishes.
+        match self.prepare_resident_binary_match(
+            core::slice::from_ref(ctx),
+            answer.destinations.into_vec(),
+            *fail,
+            owner.shared_dispatch_borrow(),
+            answer.operation,
+        ) {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(Some(request)),
+            Err(error) => {
+                // Canonical preparation failed before installing its holder;
+                // the original dispatch would retain its opcode charge.
+                self.fcalls = self.fcalls.saturating_sub(opcode_debit as i32);
+                Err(error)
+            }
             Ok(()) => Err(ResidentStatelessBifFailure::StaleRequest.into()),
         }
     }
@@ -56038,10 +56283,27 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .process
                     .native_instruction_already_paid(ip, self.cur_module.owner());
 
+            let retained_binary_match_debit = self
+                .process
+                .resident_stateless_bif
+                .as_ref()
+                .filter(|holder| {
+                    holder.resume_ip == ip
+                        && holder.target == ResidentBifTarget::BinaryMatch
+                        && holder.owner.same_owner(self.cur_module.owner())
+                })
+                .and_then(|holder| holder.binary_match.as_ref())
+                .and_then(|answer| match answer.operation {
+                    ResidentBinaryMatchOperation::Match {
+                        instruction_ip,
+                        opcode_debit,
+                    } if instruction_ip == ip => opcode_debit,
+                    _ => None,
+                });
             let cost = if semantic_continuation {
                 0
             } else {
-                P::CostModel::cost(instr)
+                retained_binary_match_debit.unwrap_or_else(|| P::CostModel::cost(instr))
             };
             fcalls = fcalls.saturating_sub(cost as i32);
             steps = steps.saturating_add(1);
@@ -56249,6 +56511,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.fcalls = fcalls_before_instruction;
                     self.save_dispatch_module();
                     return Err(e);
+                }
+
+                Err(DispatchStop::Error(InterpError::BinaryMatchConstructionRequested {
+                    mut request,
+                })) => {
+                    request.opcode_debit = Some(cost);
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(InterpError::BinaryMatchConstructionRequested { request });
                 }
 
                 Err(DispatchStop::Error(
@@ -79862,6 +80133,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
+        if matches!(ctx, Operand::Literal(_)) {
+            return Err(InterpError::UnsupportedInstruction {
+                opcode: 182,
+                name: "bs_match context operand was a literal",
+            });
+        }
+        if self.process.resident_stateless_bif.is_none() {
+            let generation = self.process.next_resident_stateless_bif_generation;
+            return Err(InterpError::BinaryMatchConstructionRequested {
+                request: ResidentBinaryMatchRequest {
+                    generation,
+                    resume_ip: self.process.ip,
+                    opcode_debit: None,
+                },
+            });
+        }
 
         {
             let context = match ctx {
@@ -79912,6 +80199,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.cur_module.owner().dispatch_borrow(),
                 ResidentBinaryMatchOperation::Match {
                     instruction_ip: self.process.ip,
+                    opcode_debit: None,
                 },
             )?;
             self.finish_resident_stateless_bif_replay()
@@ -96839,6 +97127,9 @@ pub(crate) enum InterpErrorOwnerFlight {
     PutTupleConstructionRequested {
         request: ResidentPutTupleRequest,
     },
+    BinaryMatchConstructionRequested {
+        request: ResidentBinaryMatchRequest,
+    },
     ProcessBifSettlementReady {
         completion: crate::resident_owner_transfer::Flight<ResidentProcessBifCompletion>,
     },
@@ -96968,6 +97259,7 @@ pub(crate) enum InterpErrorOwnerForwardStorage {
     StatelessBifDispatchRequested {},
     PutListConstructionRequested {},
     PutTupleConstructionRequested {},
+    BinaryMatchConstructionRequested {},
     ProcessBifSettlementReady {
         completion: crate::resident_owner_transfer::Forward<ResidentProcessBifCompletion>,
     },
@@ -97075,6 +97367,7 @@ pub(crate) enum InterpErrorOwnerInverseStorage {
     StatelessBifDispatchRequested {},
     PutListConstructionRequested {},
     PutTupleConstructionRequested {},
+    BinaryMatchConstructionRequested {},
     ProcessBifSettlementReady {
         completion: crate::resident_owner_transfer::Inverse<ResidentProcessBifCompletion>,
     },
@@ -97432,6 +97725,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 InterpErrorOwnerForwardStorage::PutTupleConstructionRequested {},
                 InterpErrorOwnerInverseStorage::PutTupleConstructionRequested {},
             )),
+            InterpError::BinaryMatchConstructionRequested { .. } => Ok((
+                InterpErrorOwnerForwardStorage::BinaryMatchConstructionRequested {},
+                InterpErrorOwnerInverseStorage::BinaryMatchConstructionRequested {},
+            )),
             InterpError::ProcessBifSettlementReady { completion, .. } => {
                 let (completion_forward, completion_inverse) = <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::prepare(completion, scope, lease)?;
                 Ok((
@@ -97774,6 +98071,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpErrorOwnerFlight::PutTupleConstructionRequested { .. } => {
                 Ok(InterpErrorOwnerInverseStorage::PutTupleConstructionRequested {})
             }
+            InterpErrorOwnerFlight::BinaryMatchConstructionRequested { .. } => {
+                Ok(InterpErrorOwnerInverseStorage::BinaryMatchConstructionRequested {})
+            }
             InterpErrorOwnerFlight::ProcessBifSettlementReady { completion, .. } => {
                 let completion_storage = <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::prepare_restore(completion, scope, lease)?;
                 Ok(InterpErrorOwnerInverseStorage::ProcessBifSettlementReady {
@@ -97936,6 +98236,7 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpErrorOwnerFlight::StatelessBifDispatchRequested { .. } => Ok(()),
             InterpErrorOwnerFlight::PutListConstructionRequested { .. } => Ok(()),
             InterpErrorOwnerFlight::PutTupleConstructionRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::BinaryMatchConstructionRequested { .. } => Ok(()),
             InterpErrorOwnerFlight::ProcessBifSettlementReady { completion, .. } => {
                 <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::validate_restore(completion, scope, lease)?;
                 Ok(())
@@ -98176,6 +98477,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             }
             (InterpError::PutTupleConstructionRequested { request }, InterpErrorOwnerForwardStorage::PutTupleConstructionRequested {  }) => {
                 InterpErrorOwnerFlight::PutTupleConstructionRequested { request }
+            }
+            (InterpError::BinaryMatchConstructionRequested { request }, InterpErrorOwnerForwardStorage::BinaryMatchConstructionRequested {  }) => {
+                InterpErrorOwnerFlight::BinaryMatchConstructionRequested { request }
             }
             (InterpError::ProcessBifSettlementReady { completion }, InterpErrorOwnerForwardStorage::ProcessBifSettlementReady { completion: completion_storage }) => {
                 InterpErrorOwnerFlight::ProcessBifSettlementReady { completion: <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::withdraw(completion, completion_storage) }
@@ -98452,6 +98756,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             }
             (InterpErrorOwnerFlight::PutTupleConstructionRequested { request }, InterpErrorOwnerInverseStorage::PutTupleConstructionRequested {  }) => {
                 InterpError::PutTupleConstructionRequested { request }
+            }
+            (InterpErrorOwnerFlight::BinaryMatchConstructionRequested { request }, InterpErrorOwnerInverseStorage::BinaryMatchConstructionRequested {  }) => {
+                InterpError::BinaryMatchConstructionRequested { request }
             }
             (InterpErrorOwnerFlight::ProcessBifSettlementReady { completion }, InterpErrorOwnerInverseStorage::ProcessBifSettlementReady { completion: completion_storage }) => {
                 InterpError::ProcessBifSettlementReady { completion: <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::restore(completion, completion_storage) }

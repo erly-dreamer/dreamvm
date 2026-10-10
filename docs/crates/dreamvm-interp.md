@@ -9,11 +9,15 @@ unique receipt. Source rollback reuses its original inverse buffers. Scheduler
 seating, complete inventory and RunLease remain separate required authorities;
 this candidate does not enable production movement.
 
-Ordinary `bs_match` retains its instruction coordinate in the original
-stateless cohort. Command metadata is borrowed from that cohort's exact
-immutable execution-module owner after validating the stopped instruction
-coordinate and opcode. Replay retains the same owner; destination snapshots,
-alias ordering and fresh match-context publication remain unchanged.
+Ordinary `bs_match` nominates only its stopped instruction coordinate and
+operation nonce for same-slot settlement. The original dispatch owner retains
+its immutable command metadata. Destination reservation precedes the source
+and old-destination snapshots; evaluation uses the canonical match evaluator.
+A fitting tail transaction publishes the complete context-first result cohort
+and advances once. Mismatch changes no destination. Capacity misses retire
+only provisional plan and pin custody, then admit the original stateless holder
+with the same nonce and exact deferred opcode debit, including a zero native
+continuation debit. Its ordinary replay retains the original owner and snapshots.
 Bounded ephemeral value and result scratch uses inline storage; wider command
 groups retain fallible spill admission before extraction or construction.
 
