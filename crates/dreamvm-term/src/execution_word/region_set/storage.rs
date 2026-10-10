@@ -4127,6 +4127,92 @@ pub struct PreparedTermBuild {
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
+/// Inert custody of the exact destination-resolved recipe during whole-owner transfer.
+/// This carrier exposes no roots or publication and must rejoin the original heap.
+#[doc(hidden)]
+#[must_use = "a prepared build must restore or retire"]
+pub struct PreparedTermBuildTransfer {
+    cohort_outputs: Option<PreparedTermBuildCohortOutputScratch>,
+    values: BuildBox<PreparedTermBuildValue>,
+    nodes: BuildVec<TermBuildNode>,
+    root: usize,
+    node_placements: BuildBox<TermBuildNodePlacement>,
+    direct_starts: BuildBox<DirectStartShape>,
+    direct_words: usize,
+    allocation_words: usize,
+    cold_descriptors: usize,
+    young_binary_words: usize,
+    active_writable_alias: Option<PreparedActiveWritableAlias>,
+}
+
+impl PreparedTermBuild {
+    /// Move the original resolved recipe without allocating or changing its bindings.
+    /// The enclosing owner must qualify its complete pending receipt first.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(self) -> PreparedTermBuildTransfer {
+        let Self {
+            cohort_outputs,
+            values,
+            nodes,
+            root,
+            node_placements,
+            direct_starts,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+            active_writable_alias,
+            _thread_bound: _,
+        } = self;
+        PreparedTermBuildTransfer {
+            cohort_outputs,
+            values,
+            nodes,
+            root,
+            node_placements,
+            direct_starts,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+            active_writable_alias,
+        }
+    }
+}
+impl PreparedTermBuildTransfer {
+    /// Restore only after the enclosing receipt rejoins the exact original publication.
+    #[doc(hidden)]
+    pub fn restore(self) -> PreparedTermBuild {
+        let Self {
+            cohort_outputs,
+            values,
+            nodes,
+            root,
+            node_placements,
+            direct_starts,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+            active_writable_alias,
+        } = self;
+        PreparedTermBuild {
+            cohort_outputs,
+            values,
+            nodes,
+            root,
+            node_placements,
+            direct_starts,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+            active_writable_alias,
+            _thread_bound: PhantomData,
+        }
+    }
+}
+
 impl PreparedTermBuild {
     /// Rebind a bounded transient-root cohort behind a complete root prefix.
     ///

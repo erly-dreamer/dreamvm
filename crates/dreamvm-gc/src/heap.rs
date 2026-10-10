@@ -8051,6 +8051,105 @@ pub struct PreparedProcessRegionTermTailBuild {
     plan: PreparedTermBuild,
 }
 
+/// Inert custody of the original pending tail and its exact local inputs.
+/// It cannot publish or project words and retains no heap authority.
+#[doc(hidden)]
+#[must_use = "a pending tail must restore or retire"]
+pub struct PreparedProcessRegionTermTailBuildTransfer {
+    identity: RegionRootScanIdentity,
+    local_roots: RegionSetPinnedRootScratch,
+    plan: dreamvm_term::PreparedTermBuildTransfer,
+}
+
+impl PreparedProcessRegionTermTailBuild {
+    /// Qualify every original transient root before whole-owner withdrawal.
+    ///
+    /// # Errors
+    /// Rejects a foreign or stale publication without consuming the receipt.
+    #[doc(hidden)]
+    pub fn validate_owner_transfer(
+        &self,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        scope.validate_pending_term_tail_custody(lease, &self.identity, &self.local_roots)
+    }
+    /// Consume the exact receipt after complete-holder preflight.
+    #[doc(hidden)]
+    pub fn into_owner_transfer(self) -> PreparedProcessRegionTermTailBuildTransfer {
+        let Self {
+            identity,
+            local_roots,
+            plan,
+        } = self;
+        PreparedProcessRegionTermTailBuildTransfer {
+            identity,
+            local_roots,
+            plan: plan.into_owner_transfer(),
+        }
+    }
+}
+impl PreparedProcessRegionTermTailBuildTransfer {
+    /// Requalify the original publication before restoring any holder.
+    ///
+    /// # Errors
+    /// Rejects a foreign or stale publication with all flight custody intact.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        scope.validate_pending_term_tail_custody(lease, &self.identity, &self.local_roots)
+    }
+    /// Restore after all holders qualify, without intervening execution or collection.
+    #[doc(hidden)]
+    pub fn restore(self) -> PreparedProcessRegionTermTailBuild {
+        let Self {
+            identity,
+            local_roots,
+            plan,
+        } = self;
+        PreparedProcessRegionTermTailBuild {
+            identity,
+            local_roots,
+            plan: plan.restore(),
+        }
+    }
+}
+impl ProcessTermScope<'_> {
+    fn validate_pending_term_tail_custody(
+        &mut self,
+        lease: &SchedulerTermLease,
+        original: &RegionRootScanIdentity,
+        roots: &RegionSetPinnedRootScratch,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        use dreamvm_term::RegionSetSemanticWorkspaceTransferRejection as Refusal;
+        let observed = self
+            .heap
+            .region_set
+            .root_scan_identity(lease)
+            .map_err(Refusal::TermDomain)?;
+        for word in roots.iter().copied().chain(core::iter::once(self.nil())) {
+            self.heap
+                .region_set
+                .shallow_validate_root_word(original, word)
+                .map_err(Refusal::Root)?;
+        }
+        // The canonical root validator checks the original stamp against this
+        // owner. Compare the fresh lease-qualified publication as well.
+        if !original.same_publication(&observed) {
+            return Err(Refusal::Root(
+                dreamvm_term::RegionRootValidationRejection::ScopeEpochMismatch {
+                    owner: observed.scope_epoch(),
+                    admitted: original.scope_epoch(),
+                },
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A term-tail attempt refused before resident mutation.
 #[doc(hidden)]
 pub enum ProcessRegionTermTailBuildFailure<ResolveError> {

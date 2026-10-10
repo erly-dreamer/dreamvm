@@ -6126,3 +6126,15 @@ that move-only outcome at its original invocation join, retaining the same
 terminal, pin, build, trap and mailbox-await settlement paths. No completion
 is parked as unenumerated roots. A legitimate canonical preparation refusal
 continues through the original request retry and callback replay policy.
+
+Inline stateless ReturnBuild settlement consumes the canonical nonmoving tail
+attempt under the original dispatcher lender. A prepared miss enters the same
+complete-root kernel fallback after tail preparation, without another callback
+or source-plan conversion. The original interpreter holder retains the argument
+graphs from which all selected pins are projected; the pending recipe also
+joins its exact transient roots when moving fallback collects or installs. The
+completion is consumed before another dispatch or collection, and inventory
+refusal retires it before returning the original request Retry. Whole-owner
+custody requalifies the complete receipt. Bounded-cons and rootless-PID growth,
+BIF cost, replay debit, polling and terminal retirement keep their existing
+contracts.

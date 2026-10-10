@@ -2986,10 +2986,15 @@ inside the current process term lender after exact request qualification.
 Small and nil terminals use the same generation and immediate result sink;
 same-IP replay retains the original opcode debit and polling boundary. Literal,
 semantic-barrier and special-effect preparation remains on its existing path.
-Every other callback outcome moves intact into original scheduler settlement,
-including pins and asynchronous admission. The scheduler does not invoke that
-fresh completion again; a subsequent canonical build refusal preserves the
-existing stateless request retry policy.
+The same lender can select the original argument and pin roles and attempt
+canonical ReturnBuild tail settlement. A fitting result publishes into the
+original holder and replays under its sole dispatch owner. A miss carries the
+exact prepared recipe, publication identity and transient roots in the original
+invocation into complete-root kernel fallback. Bounded-cons and rootless-PID
+builders retain their existing paths. Other callback outcomes move intact into
+original scheduler settlement, including pins and asynchronous admission. The
+scheduler does not invoke that fresh completion again; a subsequent canonical
+build refusal preserves the existing stateless request retry policy.
 
 Successful ordinary user-module external calls can nominate their committed
 callee for the selected scalar consumer. The original callable owner and IP,

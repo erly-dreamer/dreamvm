@@ -676,3 +676,37 @@ impl Custody for dreamvm_term::RegionSetPinnedTerm {
         source.into_prepared_owner_restore(storage)
     }
 }
+
+impl Custody for dreamvm_gc::PreparedProcessRegionTermTailBuild {
+    type Flight = dreamvm_gc::PreparedProcessRegionTermTailBuildTransfer;
+    type Forward = ();
+    type Inverse = ();
+    fn prepare(
+        &self,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<((), ()), Refusal> {
+        self.validate_owner_transfer(scope, lease)?;
+        Ok(((), ()))
+    }
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), Refusal> {
+        source.validate_owner_restore(scope, lease)
+    }
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+    ) -> Result<(), Refusal> {
+        source.validate_owner_restore(scope, lease)
+    }
+    fn withdraw(self, (): ()) -> Self::Flight {
+        self.into_owner_transfer()
+    }
+    fn restore(source: Self::Flight, (): ()) -> Self {
+        source.restore()
+    }
+}

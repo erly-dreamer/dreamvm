@@ -1323,6 +1323,21 @@ impl<'a> CurrentResident<'a> {
 }
 
 trait CurrentProcessHeapBackend {
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original canonical plan or prepared receipt"
+    )]
+    fn try_stateless_term_tail_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionTermTailBuildAttempt,
+        dreamvm_gc::ProcessRegionTermTailBuildFailure<dreamvm_atom_table::AtomTableError>,
+    >;
+
     fn nil(&self) -> ExecutionWord;
     fn small_word(&self, value: i64) -> Result<ExecutionWord, dreamvm_term::ExecutionWordError>;
     fn atom_word(
@@ -1712,6 +1727,25 @@ trait CurrentProcessHeapBackend {
 }
 
 impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original canonical plan or prepared receipt"
+    )]
+    fn try_stateless_term_tail_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionTermTailBuildAttempt,
+        dreamvm_gc::ProcessRegionTermTailBuildFailure<dreamvm_atom_table::AtomTableError>,
+    > {
+        self.try_term_tail_build(lease, plan, pins, |atom: erly_symbols::Atom| {
+            atoms.intern(atom.as_str())
+        })
+    }
+
     fn nil(&self) -> ExecutionWord {
         self.nil()
     }
@@ -2461,6 +2495,31 @@ fn resident_hibernate3_list_arity(
 }
 
 impl<'scope> ProcessTermContext<'scope> {
+    /// Attempt the canonical nonmoving stateless result transaction through this
+    /// exact lender. A miss retains its original prepared plan and local roots.
+    ///
+    /// # Errors
+    /// Returns original qualification or construction refusal before mutation.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the original canonical plan or prepared receipt"
+    )]
+    pub fn try_stateless_term_tail_build(
+        &self,
+        lease: &SchedulerTermLease,
+        plan: dreamvm_term::PreparedTermBuildPlan,
+        pins: Vec<RegionSetPinnedTerm>,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<
+        dreamvm_gc::ProcessRegionTermTailBuildAttempt,
+        dreamvm_gc::ProcessRegionTermTailBuildFailure<dreamvm_atom_table::AtomTableError>,
+    > {
+        self.heap
+            .borrow_mut()
+            .try_stateless_term_tail_build(lease, plan, pins, atoms)
+    }
+
     /// Bind one exact process term scope for this run slice.
     #[must_use]
     pub fn new(scope: &'scope mut dreamvm_gc::ProcessTermScope<'_>) -> Self {

@@ -2550,3 +2550,9 @@ from the canonical directory route observation. The original resolved route
 feeds ingress preparation, which still validates its generation and epoch.
 Lifecycle delivery callers retain their existing foreign-as-missing behavior;
 standalone routing keeps its original owner-local fallback.
+
+The original ProcessTermContext lends canonical stateless tail construction
+through its private object-safe heap backend. The mutable lexical borrow ends
+before result publication or scheduler handoff. It returns the original GC
+prepared miss rather than a replacement plan, and grants no moving-root or
+collection authority.

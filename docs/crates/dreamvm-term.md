@@ -1234,3 +1234,10 @@ Tuple starts derive only from the validated word count (Boxed then Interior);
 other canonical tail writes retain their original explicit starts. No portable
 plan, pin cohort, field-index table or second resolved-field buffer is needed
 on this fitting path. Misses retain original complete-root construction.
+
+Destination-resolved term-build custody preserves the original recipe, local
+root ordinals, inline immediates, placement, backing and writable-alias facts
+without replacing the ordinary plan's thread marker. This inert carrier has no
+projection or publication API. The enclosing GC pending receipt retains and
+requalifies the actual transient roots and original publication; restoration is
+part of complete-owner installation before execution or collection.

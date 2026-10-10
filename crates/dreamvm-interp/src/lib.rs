@@ -8321,6 +8321,8 @@ pub enum ResidentStatelessBifStagedTerminal {
         /// Destination-scoped semantic build plan.
         plan: PreparedTermBuildPlan,
     },
+    /// Original tail miss with its resolved recipe and exact transient roots.
+    ReturnPreparedBuild(dreamvm_gc::PreparedProcessRegionTermTailBuild),
     /// Install one named resident exception terminal.
     Exception {
         /// Named selected exception shape.
@@ -44006,6 +44008,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
             | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
+            | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_)
             | ResidentStatelessBifStagedTerminal::Exception { value: Some(_), .. }
             | ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
@@ -44053,6 +44056,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             | ResidentStatelessBifStagedTerminal::ReturnNil
             | ResidentStatelessBifStagedTerminal::ReturnAtom(_)
             | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
+            | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_)
             | ResidentStatelessBifStagedTerminal::Exception { .. }
             | ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
                 return Err(ResidentStatelessBifFailure::Dispatch);
@@ -46682,6 +46686,104 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             Ok(self.ip)
         } else {
             self.advance_direct_process_bif_call(&call)
+        }
+    }
+
+    /// Try the canonical result writer under the original dispatcher lender.
+    /// A miss keeps the exact prepared receipt in the original invocation.
+    fn settle_inline_stateless_build(
+        &mut self,
+        target: PreparedResidentStatelessBifTarget,
+        invocation: ResidentStatelessBifInvocation,
+        context: &dreamvm_process::ProcessTermContext<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+        atoms: &dreamvm_atom_table::AtomTable,
+    ) -> Result<Option<ResidentStatelessBifInvocation>, ResidentStatelessBifFailure> {
+        let ResidentStatelessBifInvocation::Synchronous {
+            terminal:
+                ResidentStatelessBifStagedTerminal::ReturnBuild {
+                    arguments,
+                    pins,
+                    plan,
+                },
+            mut retained_pins,
+        } = invocation
+        else {
+            return Ok(Some(invocation));
+        };
+        // These original builders have distinct growth and charging contracts.
+        if plan.is_bounded_cons_build()
+            || (arguments.is_empty() && pins.is_empty() && plan.is_rootless_pid_build())
+        {
+            return Ok(Some(ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnBuild {
+                    arguments,
+                    pins,
+                    plan,
+                },
+                retained_pins,
+            }));
+        }
+        let mut selected = Vec::new();
+        selected
+            .try_reserve_exact(arguments.len().saturating_add(pins.len()))
+            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        for index in arguments.iter() {
+            let holder = self
+                .resident_stateless_bif
+                .as_ref()
+                .filter(|holder| {
+                    holder.generation == target.generation && holder.terminal.is_none()
+                })
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let word = self
+                .resident_bif_argument_word(holder, index)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let mut pin = None;
+            context
+                .with_term_ref(word, &mut |value| {
+                    pin = Some(dreamvm_gc::ProcessTermScope::pin_term_ref(&value));
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+            selected.push(
+                pin.ok_or(ResidentStatelessBifFailure::TerminalInstall)?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+            );
+        }
+        for ordinal in pins {
+            selected.push(
+                retained_pins
+                    .get_mut(ordinal)
+                    .and_then(Option::take)
+                    .ok_or(ResidentStatelessBifFailure::TerminalInstall)?,
+            );
+        }
+        let attempt = context
+            .try_stateless_term_tail_build(lease, plan, selected, atoms)
+            .map_err(|failure| {
+                if let Err(incident) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(failure)))
+                {
+                    contain_inline_owned_drop(incident);
+                    tracing::error!(
+                        target: "dreamvm_sched::resident_build",
+                        consumer = "term tail refusal",
+                        "selected resident build contained an owner retirement panic"
+                    );
+                }
+                ResidentStatelessBifFailure::TerminalInstall
+            })?;
+        match attempt {
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
+                self.finish_resident_stateless_bif_return_build(target, built)?;
+                Ok(None)
+            }
+            dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => {
+                Ok(Some(ResidentStatelessBifInvocation::Synchronous {
+                    terminal: ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending),
+                    retained_pins,
+                }))
+            }
         }
     }
 
@@ -56722,7 +56824,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                     let inline = (|| -> Result<InlineSettlement, InterpError> {
                         if !semantic_continuation
-                            && let Some(ctx) = self.proc_ctx.as_deref()
+                            && let Some(ctx) = self.proc_ctx.as_deref_mut()
                             && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
                                 semantic.workspace.is_clear()
                                     && !semantic.workspace.has_instruction_barrier()
@@ -56769,7 +56871,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         return Ok(InlineSettlement::Replay);
                                     }
                                     invocation => {
-                                        return Ok(InlineSettlement::Pending(invocation));
+                                        let atoms = ctx.atom_table;
+                                        let outcome = ctx
+                                            .resident_ops
+                                            .with_term_domain_lease(|lease| {
+                                                self.process.settle_inline_stateless_build(
+                                                    target, invocation, context, lease, atoms,
+                                                )
+                                            })
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        return Ok(match outcome {
+                                            None => InlineSettlement::Replay,
+                                            Some(invocation) => {
+                                                InlineSettlement::Pending(invocation)
+                                            }
+                                        });
                                     }
                                 }
                             }
@@ -87953,6 +88069,143 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn real_arithmetic_inline_build_fits_and_retains_exact_capacity_miss() {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+            Arc::clone(&atoms),
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+            dreamvm_process::ProcessLimit::DEFAULT,
+            domain.clone(),
+            activation._term_owner.acquire_scheduler_lease().unwrap(),
+        );
+        let providers = ProcessBifTable::new();
+        let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("arith"), &bifs);
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name: erly_symbols::Atom::known("arith"),
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        for (operand, fitting) in [(7, true), (dreamvm_term::fixnum::FIXNUM_MAX, false)] {
+            let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
+            let mut process = heap.with_term_scope(|scope| {
+                Process::new_in_term_scope(
+                    domain.mint_pid(if fitting { 1 } else { 2 }, 0).unwrap(),
+                    scope,
+                )
+            });
+            process.ip = module
+                .module()
+                .resolve_function(&erly_symbols::Atom::known("add"), 2)
+                .unwrap();
+            process.seed_activated_dispatch_module(Arc::clone(&module));
+            heap.with_term_scope(|mut scope| {
+                let mut prior = scope.nil();
+                if fitting {
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                        let value = builder.small(29)?;
+                        let tuple = builder.tuple(&[value])?;
+                        builder.select_result(tuple)
+                    })
+                    .unwrap();
+                    scope
+                        .prepare_term_build(
+                            &activation.lease,
+                            plan,
+                            dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                                0,
+                                Box::new([]),
+                            )
+                            .unwrap(),
+                            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                            |_| {
+                                Ok::<_, core::convert::Infallible>(
+                                    dreamvm_gc::Rootset::with_capacity(0),
+                                )
+                            },
+                        )
+                        .unwrap_or_else(|_| panic!("original tuple admission"))
+                        .build()
+                        .unwrap()
+                        .into_parts()
+                        .0
+                        .publish_into(&mut prior);
+                }
+                process.x_regs[0] = scope.small(operand).unwrap();
+                process.x_regs[1] = scope.small(operand).unwrap();
+                process.x_regs[3] = prior;
+                let before = process.x_regs[3];
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+                ctx.term_context = Some(&terms);
+                let result = run(&mut process, &module, &bifs, Some(&mut ctx));
+                assert_eq!(process.x_regs[3], before);
+                if fitting {
+                    assert_eq!(
+                        result.expect("small add fits without leaving dispatcher"),
+                        terms.small_word(14).unwrap()
+                    );
+                    let mut arity = None;
+                    terms
+                        .with_term_ref(prior, &mut |value| arity = Some(value.tuple_arity()))
+                        .unwrap();
+                    assert_eq!(arity.unwrap().unwrap(), Some(1));
+                } else {
+                    let Err(InterpError::StatelessBifSettlementReady {
+                        request,
+                        invocation,
+                    }) = result
+                    else {
+                        panic!("empty original heap retains the prepared arithmetic miss");
+                    };
+                    assert!(process.prepare_resident_stateless_bif(&request).is_ok());
+                    assert!(matches!(
+                        &invocation,
+                        ResidentStatelessBifInvocation::Synchronous {
+                            terminal: ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_),
+                            ..
+                        }
+                    ));
+                    drop(ctx);
+                    drop(terms);
+                    // The whole-owner adapter transports this exact receipt,
+                    // not a reconstructed callback or portable build plan.
+                    use crate::resident_owner_transfer::Custody;
+                    let (forward, inverse) =
+                        invocation.prepare(&mut scope, &activation.lease).unwrap();
+                    let flight = invocation.withdraw(forward);
+                    ResidentStatelessBifInvocation::validate_restore(
+                        &flight,
+                        &mut scope,
+                        &activation.lease,
+                    )
+                    .unwrap();
+                    let restored = ResidentStatelessBifInvocation::restore(flight, inverse);
+                    assert!(matches!(
+                        restored,
+                        ResidentStatelessBifInvocation::Synchronous {
+                            terminal: ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_),
+                            ..
+                        }
+                    ));
+                }
+            });
+        }
+    }
+
+    #[test]
     fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() {
         let atoms = Arc::new(make_atom_table());
         let bifs = BifTable::new();
@@ -88096,8 +88349,8 @@ mod tests {
                 }
             });
             if immediate {
-                // The real multi-BIF body replays its immediate band terminal
-                // under the same owner before handing the next build out.
+                // The real multi-BIF body settles its immediate and fitting
+                // build terminals under the same dispatcher owner.
                 let mut replay = heap.with_term_scope(|scope| {
                     Process::new_in_term_scope(domain.mint_pid(3, 0).unwrap(), scope)
                 });
@@ -88113,16 +88366,8 @@ mod tests {
                     let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
                     ctx.term_context = Some(&terms);
                     let result = run(&mut replay, &module, &bifs, Some(&mut ctx));
-                    assert!(matches!(
-                        result,
-                        Err(InterpError::StatelessBifSettlementReady {
-                            invocation: ResidentStatelessBifInvocation::Synchronous {
-                                terminal: ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
-                                ..
-                            },
-                            ..
-                        })
-                    ));
+                    let word = result.expect("original arithmetic build fits inline");
+                    assert_eq!(terms.small_word(9).unwrap(), word);
                     assert!(replay.dispatch_module.is_some());
                 });
             }
@@ -99552,6 +99797,9 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerFlight {
         pins: Box<[usize]>,
         plan: crate::resident_owner_transfer::Flight<PreparedTermBuildPlan>,
     },
+    ReturnPreparedBuild(
+        crate::resident_owner_transfer::Flight<dreamvm_gc::PreparedProcessRegionTermTailBuild>,
+    ),
     Exception {
         spec: ExceptionSpec,
         value: crate::resident_owner_transfer::Flight<Option<RegionSetPinnedTerm>>,
@@ -99576,6 +99824,10 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerForwardStorage {
     ReturnBuild {
         plan: crate::resident_owner_transfer::Forward<PreparedTermBuildPlan>,
     },
+    ReturnPreparedBuild {
+        pending:
+            crate::resident_owner_transfer::Forward<dreamvm_gc::PreparedProcessRegionTermTailBuild>,
+    },
     Exception {
         value: crate::resident_owner_transfer::Forward<Option<RegionSetPinnedTerm>>,
     },
@@ -99592,6 +99844,10 @@ pub(crate) enum ResidentStatelessBifStagedTerminalOwnerInverseStorage {
     ReturnNil {},
     ReturnBuild {
         plan: crate::resident_owner_transfer::Inverse<PreparedTermBuildPlan>,
+    },
+    ReturnPreparedBuild {
+        pending:
+            crate::resident_owner_transfer::Inverse<dreamvm_gc::PreparedProcessRegionTermTailBuild>,
     },
     Exception {
         value: crate::resident_owner_transfer::Inverse<Option<RegionSetPinnedTerm>>,
@@ -99659,6 +99915,17 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                     },
                 ))
             }
+            ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending) => {
+                let (forward, inverse) = <dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::prepare(pending, scope, lease)?;
+                Ok((
+                    ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnPreparedBuild {
+                        pending: forward,
+                    },
+                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnPreparedBuild {
+                        pending: inverse,
+                    },
+                ))
+            }
             ResidentStatelessBifStagedTerminal::Exception { value, .. } => {
                 let (value_forward, value_inverse) = <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::prepare(value, scope, lease)?;
                 Ok((
@@ -99709,6 +99976,14 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                 <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::prepare_restore(plan, scope, lease)?;
                 Ok(ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild { plan: () })
             }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(pending) => {
+                let inverse = <dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::prepare_restore(pending, scope, lease)?;
+                Ok(
+                    ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnPreparedBuild {
+                        pending: inverse,
+                    },
+                )
+            }
             ResidentStatelessBifStagedTerminalOwnerFlight::Exception { value, .. } => {
                 let value_storage = <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::prepare_restore(value, scope, lease)?;
                 Ok(
@@ -99743,6 +100018,8 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
                 <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::validate_restore(plan, scope, lease)?;
                 Ok(())
             }
+            ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(pending) =>
+                <dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::validate_restore(pending, scope, lease),
             ResidentStatelessBifStagedTerminalOwnerFlight::Exception { value, .. } => {
                 <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::validate_restore(value, scope, lease)?;
                 Ok(())
@@ -99772,6 +100049,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             }
             (ResidentStatelessBifStagedTerminal::ReturnBuild { arguments, pins, plan }, ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnBuild { plan: plan_storage }) => {
                 ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { arguments, pins, plan: <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::withdraw(plan, plan_storage) }
+            }
+            (ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending), ResidentStatelessBifStagedTerminalOwnerForwardStorage::ReturnPreparedBuild { pending: storage }) => {
+                ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(<dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::withdraw(pending, storage))
             }
             (ResidentStatelessBifStagedTerminal::Exception { spec, value }, ResidentStatelessBifStagedTerminalOwnerForwardStorage::Exception { value: value_storage }) => {
                 ResidentStatelessBifStagedTerminalOwnerFlight::Exception { spec, value: <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::withdraw(value, value_storage) }
@@ -99804,6 +100084,9 @@ impl crate::resident_owner_transfer::Custody for ResidentStatelessBifStagedTermi
             }
             (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnBuild { arguments, pins, plan }, ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnBuild { plan: plan_storage }) => {
                 ResidentStatelessBifStagedTerminal::ReturnBuild { arguments, pins, plan: <PreparedTermBuildPlan as crate::resident_owner_transfer::Custody>::restore(plan, plan_storage) }
+            }
+            (ResidentStatelessBifStagedTerminalOwnerFlight::ReturnPreparedBuild(pending), ResidentStatelessBifStagedTerminalOwnerInverseStorage::ReturnPreparedBuild { pending: storage }) => {
+                ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(<dreamvm_gc::PreparedProcessRegionTermTailBuild as crate::resident_owner_transfer::Custody>::restore(pending, storage))
             }
             (ResidentStatelessBifStagedTerminalOwnerFlight::Exception { spec, value }, ResidentStatelessBifStagedTerminalOwnerInverseStorage::Exception { value: value_storage }) => {
                 ResidentStatelessBifStagedTerminal::Exception { spec, value: <Option<RegionSetPinnedTerm> as crate::resident_owner_transfer::Custody>::restore(value, value_storage) }

@@ -835,3 +835,12 @@ tail writer before complete-root admission. Committed construction and binary
 usage settle through the same heap accounting as prepared tuple results.
 Capacity and callback refusal publish no result and preserve the original
 interpreter request for its existing fallback.
+
+A stateless fitting result may enter the existing term-tail transaction through
+the original process lender. A miss retains its publication identity, exact
+transient-root allocation and resolved recipe in the original invocation.
+Whole-owner custody qualifies every retained root against that original
+publication before withdrawal and restoration. Its inert carrier projects no
+word and cannot install a heap. The normal complete-root fallback still joins
+these transient inputs, preserves alias validation and contains retirement on
+refusal before the original request can retry.

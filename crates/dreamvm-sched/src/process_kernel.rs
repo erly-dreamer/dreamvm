@@ -35931,6 +35931,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => pending,
         };
+        self.build_running_prepared_stateless_term(task, heap_scope, pending)
+    }
+
+    /// Consume the exact inline tail miss under the original complete-root fallback.
+    fn build_running_prepared_stateless_term(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        pending: dreamvm_gc::PreparedProcessRegionTermTailBuild,
+    ) -> Result<RunningResidentStatelessBuild, dreamvm_interp::ResidentStatelessBifFailure> {
+        use dreamvm_gc::ProcessRegionTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_interp::ResidentStatelessBifFailure;
         let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
         let root_plan = RootCountPlan::running(self.process(), &task.interp, x_extent, y_extent);
         let mut pending = Some(pending);
@@ -38062,6 +38074,21 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         report_running_resident_stateless_build_retirement(
                             retirement_incident,
                             "ordinary-return-build",
+                        );
+                        terminal
+                    }
+                    ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending) => {
+                        let RunningResidentStatelessBuild {
+                            built,
+                            retirement_incident,
+                        } =
+                            self.build_running_prepared_stateless_term(task, heap_scope, pending)?;
+                        let terminal = task
+                            .interp
+                            .finish_resident_stateless_bif_return_build(target, built);
+                        report_running_resident_stateless_build_retirement(
+                            retirement_incident,
+                            "inline-return-build",
                         );
                         terminal
                     }
@@ -46616,7 +46643,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         | ResidentStatelessBifStagedTerminal::ReturnTerm(_)
                         | ResidentStatelessBifStagedTerminal::ReturnSmall(_)
                         | ResidentStatelessBifStagedTerminal::ReturnNil
-                        | ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
+                        | ResidentStatelessBifStagedTerminal::ReturnBuild { .. }
+                        | ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(_),
                     ..
                 }
             )
@@ -46884,6 +46912,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let built = self.build_running_resident_stateless_term(
                             task, heap_scope, plan, selected,
                         )?;
+                        PreparedDirectTerminal::ReturnBuild(built)
+                    }
+                    ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending) => {
+                        let built =
+                            self.build_running_prepared_stateless_term(task, heap_scope, pending)?;
                         PreparedDirectTerminal::ReturnBuild(built)
                     }
                     ResidentStatelessBifStagedTerminal::UserRaise { .. } => {
