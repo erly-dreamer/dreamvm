@@ -8,6 +8,7 @@
 -compile({no_inline, [literal_tuple/0, literal_child_map/0,
                       tail_map_put/3, tail_map_update/3]}).
 -export([tail_map_put/3, tail_map_update/3, tail_map_bif_replay/2]).
+-export([term_control/2, term_control_replay/2]).
 -export([
     literal_identity_across_gc/0,
     literal_identity_after_self_send/0,
@@ -1581,3 +1582,14 @@ tail_map_bif_replay(Map, Key) ->
     Updated = tail_map_update(Key, second, Put),
     {get_key(Put, Key), get_key(Updated, Key), get_key(Map, Key),
      Put =/= Updated}.
+
+%% Keep dynamic lookup, tuple dispatch and distinct map updates in one body.
+term_control(Map, Key) when is_map(Map) ->
+    case Map of
+        #{Key := {type, Value}} -> Map#{Key := {updated, Value}};
+        #{} -> Map#{Key => {inserted, none}}
+    end.
+
+term_control_replay(Map, Key) ->
+    Updated = term_control(Map, Key),
+    {get_key(Updated, Key), map_size(Updated), Map =/= Updated}.

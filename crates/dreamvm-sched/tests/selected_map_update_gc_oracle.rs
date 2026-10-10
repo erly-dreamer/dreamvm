@@ -97,7 +97,10 @@ fn run_pinned_otp() -> Option<String> {
              map_ops_test:flat_gc_replace(#{{Make()=>first}},Make()), \
              map_ops_test:gc_overlay(Make(),Make()), \
              map_ops_test:literal_compound_update(), \
-             map_ops_test:tail_map_bif_replay(#{{tail_key=>original}},tail_key) \
+             map_ops_test:tail_map_bif_replay(#{{tail_key=>original}},tail_key), \
+             {{map_ops_test:term_control_replay(#{{key=>{{type,41}}}},key), \
+               map_ops_test:term_control_replay(#{{}},key), \
+               map_ops_test:term_control_replay(#{{Make()=>{{type,47}}}},Make())}} \
          }}, \
          LoaderOrder = [ \
              Index(zz_map_loader_first), \
@@ -532,10 +535,56 @@ fn selected_map_update_flat_promotion_and_gc_match_pinned_otp() {
     };
     assert_eq!(
         otp,
-        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34},{literal_value,31,47},{first,second,original,true}},[11,15,16,17]}\n",
+        "{{{4,updated,2,3,4},{second,33},{second,1},{second,34},{literal_value,31,47},{first,second,original,true},{{{updated,41},1,true},{{inserted,none},1,true},{{updated,47},1,true}}},[11,15,16,17]}\n",
     );
 
     let (mut scheduler, owner) = configured_scheduler();
+    for (map, key, tag, value) in [
+        (
+            EtfTerm::Map(vec![(
+                atom("key"),
+                EtfTerm::Tuple(vec![atom("type"), integer(41)]),
+            )]),
+            atom("key"),
+            "updated",
+            Token::Small(41),
+        ),
+        (
+            EtfTerm::Map(vec![]),
+            atom("key"),
+            "inserted",
+            Token::Atom("none".to_owned()),
+        ),
+        (
+            EtfTerm::Map(vec![(
+                compound_key(),
+                EtfTerm::Tuple(vec![atom("type"), integer(47)]),
+            )]),
+            compound_key(),
+            "updated",
+            Token::Small(47),
+        ),
+    ] {
+        assert_eq!(
+            run_to_exit(
+                &mut scheduler,
+                &owner,
+                "term_control_replay",
+                vec![map, key]
+            ),
+            vec![
+                Token::BeginTuple(3),
+                Token::BeginTuple(2),
+                Token::Atom(tag.to_owned()),
+                value,
+                Token::End,
+                Token::Small(1),
+                Token::Atom("true".to_owned()),
+                Token::End,
+            ],
+            "combined map lookup, tuple dispatch and update must preserve the input alias",
+        );
+    }
     assert_eq!(
         run_to_exit(
             &mut scheduler,
