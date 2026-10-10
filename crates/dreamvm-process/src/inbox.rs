@@ -16143,10 +16143,10 @@ mod migration_tests {
             )
             .unwrap();
         let fence = ingress.prepare_owner_transfer(None).unwrap();
-        let (refusal, fence) = directory
-            .begin_owner_migration(route.clone(), 0, fence)
-            .err()
-            .expect("same-home refusal returns the unchanged source fence");
+        let (refusal, fence) = match directory.begin_owner_migration(route.clone(), 0, fence) {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("same-home refusal returns the unchanged source fence"),
+        };
         assert_eq!(refusal, crate::PidMigrationError::SameDestination);
         let mut migration = directory
             .begin_owner_migration(route.clone(), 1, fence)
