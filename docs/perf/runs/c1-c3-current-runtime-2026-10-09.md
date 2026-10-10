@@ -2215,3 +2215,36 @@ allocation or admission refusal. These probes require isolated reproduction;
 neither their oracles nor their deadlines change. Further checks run the
 failed stages and affected laws directly. Raw logs use
 `receive-native-import-` and `integrated-red-` outside Git.
+
+The failed gate stages now pass directly, including the supported SDK consumer
+compositions. The directory-routed relationship laws and forced-growth literal
+rewrite law pass. Isolated socket support passes, so its earlier startup
+`system_limit` is recorded as nonreproducing rather than proved fixed. Sort and
+calendar initially reproduce their original timeouts on an otherwise quiet host.
+
+A bounded sort capture attributes 94.77 percent of user-cycle samples to queue
+iterator folding, with no lost samples. Debug readiness queries reconcile the
+signal count by scanning every message; signal scanners also rewalk the full
+message prefix. The fixture's growing tick mailbox therefore makes diagnostic
+work quadratic. Constant-time bounds remain in ordinary debug execution, while
+one mixed mutation law reconciles the exact count and signal-free prefix across
+enqueue, take, restore and removal. Release algorithms are unchanged.
+
+The combined candidate also removes retained graph validation from fitting
+imports, completes eligible same-owner send disposition during the original
+peer withdrawal, and reuses empty stateless operation buffers. Incoming graph
+qualification, complete moving validation, trace and incident fallback, and
+original rollback allocation identity remain required. The selected term laws,
+BIF cancellation and yielding rollback laws, and mailbox, queue, send-order and
+receive-tracing laws pass. The existing send and Action oracles pass as well.
+The original sort now completes in 40.942 seconds instead of timing out at
+180 seconds; socket support completes in 21.069 seconds. Calendar still reaches
+its 60-second deadline before emitting output. These are affected optimized
+test-profile results, not a release performance claim or final acceptance.
+
+A live calendar-child capture has no lost samples and distributed copying,
+semantic term and dispatch work; the sort's queue iterator is not its hotspot.
+Further attribution must locate its actual execution phase. Normal release
+measurement of the combined structural cut remains pending. Raw affected logs
+and captures use `published-prefix-`, `peer-vacant-`, `inbox-peer-`,
+`structural-cut-` and `calendar-live-` outside Git.
