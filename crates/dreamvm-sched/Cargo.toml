@@ -211,6 +211,10 @@ name = "cross_sched_process_info_resume"
 required-features = ["test-observability"]
 
 [[test]]
+name = "cross_sched_system_profile"
+required-features = ["test-observability"]
+
+[[test]]
 name = "dreamvm_native_get_state_mailbox_oracle"
 required-features = ["test-observability"]
 
