@@ -64,6 +64,51 @@ message and term construction, binary matching and application execution.
 Correctness checks and structural deletion do not substitute for demonstrated
 recovery. The wider maintained basket below still needs current qualification.
 
+## Structural recovery assessment
+
+The accepted authority cut proves ownership and deletion, not that the new
+operation paths require less CPU work. Recent small improvements do not close
+the much larger messaging and application gaps. Further recovery work must
+distinguish three causes: costs required by the selected representation,
+repeated work introduced by its implementation, and lost execution coverage.
+
+The reconstructed pre-arc ring and gen_server controls change little with JIT
+disabled. Their regression cannot be explained by JIT restoration alone.
+Ordinary current BEAM sends detach into `ResidentOwnedSendPayload`, construct
+an Owned staged message, and install it through the Owned inbox lane. That lane
+already attempts nonmoving installation before complete receiver inventory.
+Nonmoving installation still prepares and copies the message into the receiver;
+it avoids relocation, not all copying. The separate ExactCurrent lane requests
+inventory first, but its public detachment constructors have no current runtime
+callers. Optimizing that lane cannot establish ordinary messaging recovery.
+
+The old refcounted term representation and current detached graph publication
+have different lifetime and copying costs. Eliminating intermediate plans and
+unnecessary receiver scans is implementation work. Eliminating the graph copy
+itself needs a qualified ownership and lifetime boundary; it cannot be claimed
+as a consequence of using one heap authority. Current evidence does not yet
+separate these costs sufficiently to conclude that the representation meets
+the performance objective.
+
+Native recovery has a distinct coverage problem. The selected default candidate
+executes bounded integer recursion. The scalar-leaf extension nominates a
+callee only after the ordinary interpreter external-call transition, leaving
+the external caller interpreted. It does not restore the previous generated
+external caller or heap-BIF coverage. A fast scalar body can still pay repeated
+interpreter, holder and native entry costs at each boundary. Coverage recovery
+must therefore address complete execution regions and their original root,
+debit, exception and return boundaries, rather than assume leaf nomination
+restores a workload.
+
+The next design decisions require complete live producer-to-consumer traces
+for these large gaps, matched against the existing caller profiles and frozen
+comparators. A candidate needs a current consumer and a reason its removed
+work is substantial. Required safety checks remain; repeated reconstruction
+and cold fallback admission on a qualified fitting operation are candidates
+for removal. If the representation itself requires the dominant cost, the
+design must be corrected within the sole-authority contract. The current
+structural acceptance does not waive that performance requirement.
+
 ## Historical baseline
 
 The following complete baseline compares the release defaults at capture with
