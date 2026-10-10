@@ -12516,6 +12516,9 @@ pub(crate) fn lower_execution_word_integer_body(
     crate::execution_word_lowering::RecursiveCallPublicationError,
 > {
     use crate::execution_word_lowering::{RecursiveCallPublicationError, lower_integer_body};
+    if !(1..=2).contains(&head.arity) {
+        return Err(RecursiveCallPublicationError::UnsupportedIntegerBody);
+    }
     let members = recursion_scc(module, head, bif_table)
         .ok_or(RecursiveCallPublicationError::NotRecursion)?;
     let selected = members

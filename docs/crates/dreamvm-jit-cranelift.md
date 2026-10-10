@@ -1854,3 +1854,9 @@ fingerprints before artifact dimensions and key construction. Rejected heads
 retain their original lowering or statepoint refusal without hashing the full
 ABI inventories. Supplied runtime fingerprints are still replaced by actual
 producer facts for every eligible product; no negative cache is introduced.
+
+Integer body preparation rejects a head outside the existing one-or-two
+argument bound before constructing its recursion SCC. Passing heads retain
+all original SCC, reachability, initialization and statepoint proofs. This
+refusal does not inspect unsupported instructions before reachability is
+known, so unreachable instructions retain their original treatment.
