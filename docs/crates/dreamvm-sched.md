@@ -5861,6 +5861,16 @@ its source inverse and target-local refusal custody between control turns.
 Construction of these lanes does not install the online request controller or
 admit movement; the complete source and destination drains must close first.
 
+Source withdrawal preadmits the original timer cancellations, inverse storage
+and offer/reply queue entries before changing ownership. The original arrival
+claim is fenced while the complete stopped inventory seals the heap custody.
+The source inverse is retained before offer publication. Refusal restores the
+original heap and body through that inverse, then releases its evolving source
+seat only after the original arrival fence restamps successfully. Destination
+acknowledgement retires the original source placeholder before its empty inverse
+storage is dropped. These consumers remain inactive until the worker join is
+complete.
+
 ### Original resident body allocation during owner transfer
 
 The Store migration carrier preserves either the original active BEAM Task or

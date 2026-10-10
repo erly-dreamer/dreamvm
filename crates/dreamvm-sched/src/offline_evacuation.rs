@@ -363,12 +363,16 @@ pub(crate) struct MigrationRoute {
 
 /// Source-thread-only rollback custody for the original empty Store seat.
 pub(crate) struct SourceMigration {
-    pub(crate) seat: crate::resident_store::ResidentMigrationSource,
+    pub(crate) seat: Option<crate::resident_store::ResidentMigrationSource>,
     pub(crate) phase: SourceMigrationPhase,
 }
 
 pub(crate) enum SourceMigrationPhase {
     Awaiting(crate::resident_store::ResidentBodyOwnerRollbackStorage),
+    CommitAck {
+        ack: crate::resident_store::ResidentMigrationDestinationAck,
+        inverse: crate::resident_store::ResidentBodyOwnerRollbackStorage,
+    },
     Restore {
         custody: crate::resident_store::ResidentBodyOwnerRefusedCustody,
         inverse: crate::resident_store::ResidentBodyOwnerRollbackStorage,
@@ -377,6 +381,10 @@ pub(crate) enum SourceMigrationPhase {
     Reseat {
         body: crate::resident_store::ResidentBodyOwner,
         proof: SourceReseatProof,
+    },
+    FinishArrival {
+        restoration: crate::resident_store::ResidentMigrationArrivalRestoration,
+        migration: dreamvm_process::PidMigration,
     },
 }
 
@@ -394,6 +402,11 @@ pub(crate) enum TargetMigration {
     Reply(MigrationReply),
     Undo {
         custody: crate::resident_store::ResidentBodyOwnerRefusedCustody,
+        migration: dreamvm_process::PidMigration,
+        reply: MigrationReply,
+    },
+    FinishArrival {
+        installation: crate::resident_store::ResidentMigrationArrivalInstallation,
         migration: dreamvm_process::PidMigration,
         reply: MigrationReply,
     },

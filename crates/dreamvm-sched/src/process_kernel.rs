@@ -71735,6 +71735,295 @@ impl ProcessKernel {
         })
     }
 
+    /// Withdraw one exact unbound ordinary BEAM owner after admitting all
+    /// source inverse and transport storage. No worker lease leaves this home.
+    #[cfg(feature = "beam")]
+    fn begin_offline_owner_transfer(
+        &mut self,
+        home: &mut crate::offline_evacuation::MigrationHome,
+        destination: usize,
+    ) -> Result<bool, ()> {
+        use crate::offline_evacuation::{
+            MigrationEnvelope, MigrationOffer, SourceMigration, SourceMigrationPhase,
+            SourceReseatProof,
+        };
+        if home.source.is_some() {
+            return Ok(false);
+        }
+        let Some(pid) = self.residents.migration_candidate().map_err(|_| ())? else {
+            return Ok(false);
+        };
+        let directory = self.state.pid_directory_handle();
+        let route = directory.resolve_route(&pid).map_err(|_| ())?;
+        let sender = home.routes.get(destination).ok_or(())?.sender.clone();
+        let wake = Arc::clone(&home.routes.get(destination).ok_or(())?.wake);
+        let mut batch = dreamvm_resources::cross_sched::PreparedOwnedBatch::try_with_capacity(1)
+            .map_err(|_| ())?;
+        let reply = home.prepare_reply()?;
+        let ingress = route.open_arrival_ingress().map_err(|_| ())?;
+        let fence = self
+            .residents
+            .with_resident_mut(&pid, |process| {
+                self.state
+                    .prepare_owner_transfer_timer_cancellations(process)?;
+                let claim = process.take_arrival_owner_claim();
+                let fence = ingress.prepare_owner_transfer(claim.as_ref());
+                if let Some(claim) = claim {
+                    process.restore_arrival_owner_claim(claim);
+                }
+                fence
+            })
+            .map_err(|_| ())?
+            .ok_or(())??;
+        let storage = self
+            .residents
+            .prepare_migration_body_owner_storage(&route, self.state.term_domain_lease())
+            .map_err(|_| ())?;
+        let (source, body) = self.residents.withdraw_migration(&route).map_err(|_| ())?;
+        // Withdrawal and this observation occur without any callback or Store
+        // mutation between them, so they name the same original placeholder.
+        let origin = self
+            .residents
+            .prepare_migration_pending_origin(&source)
+            .expect("an exact withdrawal retains its original pending origin");
+        let membership = source.membership();
+        let prepared = self.residents.prepare_migration_body_owner_transfer(
+            &source,
+            body,
+            storage,
+            self.state.term_domain_lease(),
+            |parts, admission| {
+                admit_beam_owner_transfer_inventory(
+                    &self.state,
+                    &self.host_attachments,
+                    &self.fibers,
+                    parts,
+                    admission,
+                )
+            },
+        );
+        let (flight, inverse) = match prepared {
+            Ok(prepared) => prepared,
+            Err((_error, body, storage)) => {
+                home.source = Some(SourceMigration {
+                    seat: Some(source),
+                    phase: SourceMigrationPhase::Reseat {
+                        body,
+                        proof: SourceReseatProof::Unstarted { route, fence },
+                    },
+                });
+                drop(storage);
+                return Err(());
+            }
+        };
+        let migration = match directory.begin_owner_migration(route.clone(), destination, fence) {
+            Ok(migration) => migration,
+            Err((_error, fence)) => {
+                home.source = Some(SourceMigration {
+                    seat: Some(source),
+                    phase: SourceMigrationPhase::Restore {
+                        custody: crate::resident_store::ResidentBodyOwnerRefusedCustody::Transfer(
+                            flight,
+                        ),
+                        inverse,
+                        proof: SourceReseatProof::Unstarted { route, fence },
+                    },
+                });
+                return Err(());
+            }
+        };
+        home.source = Some(SourceMigration {
+            seat: Some(source),
+            phase: SourceMigrationPhase::Awaiting(inverse),
+        });
+        batch.push_prepared(MigrationEnvelope::Offer(MigrationOffer {
+            flight,
+            migration,
+            membership,
+            origin,
+            reply,
+        }));
+        match sender.commit_prepared(batch) {
+            Ok(()) => {
+                wake.notify_one();
+                Ok(true)
+            }
+            Err(mut batch) => {
+                let Some(MigrationEnvelope::Offer(offer)) = batch.pop_prepared() else {
+                    unreachable!("the original offer batch retains exactly one offer")
+                };
+                let source = home
+                    .source
+                    .take()
+                    .expect("the offer retains source inverse custody");
+                let SourceMigrationPhase::Awaiting(inverse) = source.phase else {
+                    unreachable!("an unpublished offer retains its original inverse")
+                };
+                home.source = Some(SourceMigration {
+                    seat: source.seat,
+                    phase: SourceMigrationPhase::Restore {
+                        custody: crate::resident_store::ResidentBodyOwnerRefusedCustody::Transfer(
+                            offer.flight,
+                        ),
+                        inverse,
+                        proof: SourceReseatProof::Moving(offer.migration),
+                    },
+                });
+                Err(())
+            }
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn advance_offline_source_transfer(
+        &mut self,
+        home: &mut crate::offline_evacuation::MigrationHome,
+    ) -> bool {
+        use crate::offline_evacuation::{SourceMigrationPhase, SourceReseatProof};
+        let Some(mut source) = home.source.take() else {
+            return false;
+        };
+        match source.phase {
+            SourceMigrationPhase::Awaiting(inverse) => {
+                source.phase = SourceMigrationPhase::Awaiting(inverse);
+                home.source = Some(source);
+                false
+            }
+            SourceMigrationPhase::CommitAck { ack, inverse } => {
+                let seat = source
+                    .seat
+                    .take()
+                    .expect("an ACK retains its exact source placeholder");
+                match self.residents.commit_migration(seat, ack) {
+                    Ok(()) => {
+                        drop(inverse);
+                        true
+                    }
+                    Err((_error, seat, ack)) => {
+                        source.seat = Some(seat);
+                        source.phase = SourceMigrationPhase::CommitAck { ack, inverse };
+                        home.source = Some(source);
+                        false
+                    }
+                }
+            }
+            SourceMigrationPhase::Restore {
+                custody,
+                inverse,
+                proof,
+            } => match custody.into_original_transfer(self.state.term_domain_lease()) {
+                Ok(flight) => match flight
+                    .restore_owner_transfer_to_source(self.state.term_domain_lease(), inverse)
+                {
+                    Ok(body) => {
+                        source.phase = SourceMigrationPhase::Reseat { body, proof };
+                        home.source = Some(source);
+                        true
+                    }
+                    Err((_error, custody, inverse)) => {
+                        source.phase = SourceMigrationPhase::Restore {
+                            custody,
+                            inverse,
+                            proof,
+                        };
+                        home.source = Some(source);
+                        false
+                    }
+                },
+                Err((_error, custody)) => {
+                    source.phase = SourceMigrationPhase::Restore {
+                        custody,
+                        inverse,
+                        proof,
+                    };
+                    home.source = Some(source);
+                    false
+                }
+            },
+            SourceMigrationPhase::Reseat { body, proof } => {
+                let seat = source
+                    .seat
+                    .take()
+                    .expect("source refill retains its original placeholder");
+                match proof {
+                    SourceReseatProof::Unstarted { route, fence } => {
+                        match self.residents.abort_prepared_migration(seat, body, &route) {
+                            Ok(()) => {
+                                drop(fence);
+                                true
+                            }
+                            Err((_error, seat, body)) => {
+                                source.seat = Some(seat);
+                                source.phase = SourceMigrationPhase::Reseat {
+                                    body,
+                                    proof: SourceReseatProof::Unstarted { route, fence },
+                                };
+                                home.source = Some(source);
+                                false
+                            }
+                        }
+                    }
+                    SourceReseatProof::Moving(mut migration) => {
+                        let installed = match migration.prepare_source_restoration() {
+                            Ok(restoration) => {
+                                match self.residents.restore_migration_gated(
+                                    seat,
+                                    body,
+                                    &restoration,
+                                ) {
+                                    Ok(restored) => {
+                                        restoration.publish();
+                                        Ok(restored)
+                                    }
+                                    Err((_error, seat, body)) => Err((seat, body)),
+                                }
+                            }
+                            Err(_) => Err((seat, body)),
+                        };
+                        match installed {
+                            Ok(restoration) => {
+                                source.phase = SourceMigrationPhase::FinishArrival {
+                                    restoration,
+                                    migration,
+                                };
+                                home.source = Some(source);
+                                true
+                            }
+                            Err((seat, body)) => {
+                                source.seat = Some(seat);
+                                source.phase = SourceMigrationPhase::Reseat {
+                                    body,
+                                    proof: SourceReseatProof::Moving(migration),
+                                };
+                                home.source = Some(source);
+                                false
+                            }
+                        }
+                    }
+                }
+            }
+            SourceMigrationPhase::FinishArrival {
+                restoration,
+                mut migration,
+            } => {
+                match self
+                    .residents
+                    .finish_migration_restoration(restoration, &mut migration)
+                {
+                    Ok(()) => true,
+                    Err((_error, restoration)) => {
+                        source.phase = SourceMigrationPhase::FinishArrival {
+                            restoration,
+                            migration,
+                        };
+                        home.source = Some(source);
+                        false
+                    }
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn install_migration_home(
         &mut self,
