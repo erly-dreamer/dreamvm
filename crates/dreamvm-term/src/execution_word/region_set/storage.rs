@@ -2464,6 +2464,7 @@ impl ResidentBinaryMatchFlags {
 /// One source-relative extracted value retained until an atomic resident build.
 #[doc(hidden)]
 pub enum PreparedResidentBinaryMatchValue {
+    Small(i64),
     Integer(NumBigInt),
     Float(f64),
     Binary { bit_start: u64, bit_len: u64 },
@@ -3196,6 +3197,23 @@ impl PreparedResidentBinaryMatchSource {
     ) -> Option<PreparedResidentBinaryMatchValue> {
         if bit_len > self.bits_remaining() {
             return None;
+        }
+        // Only unsigned big-endian fields guaranteed to fit the canonical
+        // small range use this scalar path. All other shapes retain the
+        // original arbitrary-width and endian conversion below.
+        let small_bits = u64::from((super::super::SMALL_MAX as u64).ilog2() + 1);
+        if !flags.signed && !flags.resolved_little() && bit_len <= small_bits {
+            let mut magnitude = 0_u64;
+            let mut remaining = bit_len;
+            let mut cursor = self.bit_position;
+            while remaining != 0 {
+                let width = remaining.min(8);
+                magnitude = (magnitude << width) | u64::from(self.stream_byte(cursor, width));
+                cursor += width;
+                remaining -= width;
+            }
+            self.bit_position += bit_len;
+            return Some(PreparedResidentBinaryMatchValue::Small(magnitude as i64));
         }
         if bit_len == 0 {
             return Some(PreparedResidentBinaryMatchValue::Integer(NumBigInt::from(
@@ -18650,6 +18668,7 @@ impl<'build> TermBuilder<'build> {
         value: &PreparedResidentBinaryMatchValue,
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         match value {
+            PreparedResidentBinaryMatchValue::Small(value) => self.small(*value),
             PreparedResidentBinaryMatchValue::Integer(value) => self.stage_bigint(value),
             PreparedResidentBinaryMatchValue::Float(value) => self.float(*value),
             PreparedResidentBinaryMatchValue::Binary { bit_start, bit_len } => {
@@ -63352,6 +63371,62 @@ mod tests {
                 .expect("test native allocation")
                 .bytes
         })
+    }
+
+    #[test]
+    fn small_binary_match_extraction_preserves_unaligned_bounds_and_fallback() {
+        let make_source = || PreparedResidentBinaryMatchSource {
+            root_alias_eligible: false,
+            original_context_cursor: None,
+            backing: PreparedResidentBinaryMatchBacking::Inline(OwnedBinaryBytes::from_vec(vec![
+                0xff, 0x81, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
+            ])),
+            bit_len: 72,
+            bit_position: 3,
+            bit_end: 72,
+        };
+        for bits in [0, 1, 7, 8, 32, 60] {
+            let mut source = make_source();
+            let expected = source.unsigned_at(3, bits, ResidentBinaryMatchFlags::default());
+            let Some(PreparedResidentBinaryMatchValue::Small(value)) =
+                source.get_integer(bits, ResidentBinaryMatchFlags::default())
+            else {
+                panic!("guaranteed fitting unsigned field must retain a scalar");
+            };
+            assert_eq!(NumBigInt::from(value), expected);
+            assert_eq!(source.bit_position(), 3 + bits);
+        }
+        for (bits, flags) in [
+            (61, ResidentBinaryMatchFlags::default()),
+            (
+                32,
+                ResidentBinaryMatchFlags {
+                    signed: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                32,
+                ResidentBinaryMatchFlags {
+                    little: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let mut source = make_source();
+            assert!(matches!(
+                source.get_integer(bits, flags),
+                Some(PreparedResidentBinaryMatchValue::Integer(_))
+            ));
+            assert_eq!(source.bit_position(), 3 + bits);
+        }
+        let mut source = make_source();
+        assert!(
+            source
+                .get_integer(70, ResidentBinaryMatchFlags::default())
+                .is_none()
+        );
+        assert_eq!(source.bit_position(), 3);
     }
 
     #[test]

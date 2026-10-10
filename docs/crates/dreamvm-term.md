@@ -1202,3 +1202,11 @@ cold directory and aligned vacant typed-record reserve. Stopped-growth fixtures
 grow beyond the imported owner's actual capacities. The root-rewriting batch
 law starts with a full bounded word section so its next import necessarily
 moves; its stale-word rejection remains required.
+
+Resident binary matching retains unsigned resolved big-endian fields guaranteed
+to fit the canonical small range as scalar extracted values. The original
+cohort builder publishes them through its small constructor and the same tail
+writer. Signed, resolved little-endian and wider extraction retain the existing
+arbitrary-width path. Unaligned reads use the original source bit reader, and
+failed extent checks leave the cursor unchanged. No source qualification or
+cursor ownership changes accompany this arithmetic allocation reduction.

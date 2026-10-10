@@ -50560,13 +50560,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     if !source.set_bit_position(position) {
                         return Ok(None);
                     }
-                    let Some(dreamvm_term::PreparedResidentBinaryMatchValue::Integer(value)) =
-                        source.get_integer(
-                            u64::from(width),
-                            dreamvm_term::ResidentBinaryMatchFlags::default(),
-                        )
-                    else {
+                    let Some(value) = source.get_integer(
+                        u64::from(width),
+                        dreamvm_term::ResidentBinaryMatchFlags::default(),
+                    ) else {
                         return Ok(None);
+                    };
+                    let value = match value {
+                        dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) => {
+                            return Ok(u64::try_from(value).ok());
+                        }
+                        dreamvm_term::PreparedResidentBinaryMatchValue::Integer(value) => value,
+                        _ => return Ok(None),
                     };
                     let (_, digits) = value.to_u64_digits();
                     Ok((digits.len() <= 1).then(|| digits.first().copied().unwrap_or(0)))
