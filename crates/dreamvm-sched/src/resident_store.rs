@@ -1848,6 +1848,7 @@ impl ResidentBodyOwnerTransfer {
             }
         };
         task.apply_pending_reservations(&mut apply);
+        task.apply_nested_terminal_reservations(&mut apply);
         crate::process_kernel::apply_body_terminal_pending_reservations(
             &mut metadata.pending_owner_exit,
             &mut metadata.deferred_owner_exit,
@@ -13572,6 +13573,7 @@ impl ResidentBodyOwnerTransfer {
                 crate::process_kernel::PendingReservationProvenance::Active,
             )
         })?;
+        self.task.visit_nested_terminal_reservations(&mut visit)?;
         self.metadata
             .terminals
             .visit_pending_reservations(&mut visit)?;

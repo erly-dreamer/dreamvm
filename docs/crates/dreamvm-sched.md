@@ -5939,3 +5939,13 @@ retain original empty vectors in source-local inverse storage. Target restore
 admits every recipe inverse before consuming the heap receipt; source rollback
 uses the original vectors without allocation. All original materialization
 ordinals, phases, owned roles and pending effects survive this conversion.
+
+Preclaim direct-effect containment moves its complete original prepared
+terminal cleanup through the same opaque terminal custody as body-level
+pending exits. Materialization preadmission qualifies every retained code
+and materialization cancellation holder before withdrawal, retaining the
+original cleanup and send-admission vectors for allocation-free source
+restore. Destination restoration preadmits all nested holders before Task
+consumes the heap installation receipt. Retained pending tickets remain
+separate from their nested cancellation-only closing reservations throughout
+this conversion.

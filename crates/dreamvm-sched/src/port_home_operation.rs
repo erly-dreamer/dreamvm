@@ -123,16 +123,26 @@ impl PendingResidentPortHome {
     }
 }
 
+pub(crate) struct PortHomeBangCallerFlight {
+    request: Option<dreamvm_interp::SelectedSendRequest>,
+    containment: Option<crate::process_kernel::PreparedRunningProcessBifContainmentFlight>,
+    sources: [Option<dreamvm_term::OwnedTerm>; 2],
+    resume_ip: usize,
+}
 pub(crate) struct PendingResidentPortHomeFlight {
     port: dreamvm_term::Port,
     home: usize,
     request: Option<dreamvm_interp::ResidentPortSettlementRequestTransfer>,
-    bang: Option<PortHomeBangCaller>,
+    bang: Option<PortHomeBangCallerFlight>,
     phase: PortHomePhase,
     demonitor_ack: Option<PortHomeDemonitorQualifier>,
 }
 impl PendingResidentPortHome {
-    pub(crate) fn into_owner_transfer(self) -> PendingResidentPortHomeFlight {
+    pub(crate) fn into_owner_transfer(
+        self,
+        forward: Option<crate::process_kernel::MaterializationContainmentForward>,
+        inverse: &mut Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentPortHomeFlight {
         let Self {
             port,
             home,
@@ -143,6 +153,16 @@ impl PendingResidentPortHome {
         } = self;
         let request =
             request.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
+        let bang = bang.map(|original| PortHomeBangCallerFlight {
+            request: original.request,
+            containment: crate::process_kernel::transfer_single_containment(
+                original.containment,
+                forward,
+                inverse,
+            ),
+            sources: original.sources,
+            resume_ip: original.resume_ip,
+        });
         PendingResidentPortHomeFlight {
             port,
             home,
@@ -154,7 +174,10 @@ impl PendingResidentPortHome {
     }
 }
 impl PendingResidentPortHomeFlight {
-    pub(crate) fn restore(self) -> PendingResidentPortHome {
+    pub(crate) fn restore(
+        self,
+        inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentPortHome {
         let Self {
             port,
             home,
@@ -164,6 +187,15 @@ impl PendingResidentPortHomeFlight {
             demonitor_ack,
         } = self;
         let request = request.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
+        let bang = bang.map(|flight| PortHomeBangCaller {
+            request: flight.request,
+            containment: crate::process_kernel::restore_single_containment(
+                flight.containment,
+                inverse,
+            ),
+            sources: flight.sources,
+            resume_ip: flight.resume_ip,
+        });
         PendingResidentPortHome {
             port,
             home,
@@ -203,6 +235,89 @@ impl PendingResidentPortHome {
             .and_then(|bang| bang.containment.as_mut())
         {
             value.apply_pending_reservations(visitor);
+        }
+    }
+}
+
+impl PendingResidentPortHome {
+    pub(crate) fn prepare_containment_forward(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Option<crate::process_kernel::MaterializationContainmentForward>,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        crate::process_kernel::prepare_single_containment_transfer(
+            self.bang
+                .as_ref()
+                .and_then(|bang| bang.containment.as_ref()),
+            scope,
+            lease,
+        )
+    }
+}
+impl PendingResidentPortHomeFlight {
+    pub(crate) fn prepare_containment_inverse(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Option<crate::process_kernel::MaterializationContainmentInverse>,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        crate::process_kernel::prepare_single_containment_restore(
+            self.bang
+                .as_ref()
+                .and_then(|bang| bang.containment.as_ref()),
+            scope,
+            lease,
+        )
+    }
+    pub(crate) fn validate_containment_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        crate::process_kernel::validate_single_containment_restore(
+            self.bang
+                .as_ref()
+                .and_then(|bang| bang.containment.as_ref()),
+            scope,
+            lease,
+        )
+    }
+}
+
+impl PendingResidentPortHomeFlight {
+    pub(crate) fn visit_nested_terminal_reservations(
+        &self,
+        visitor: &mut impl FnMut(
+            crate::resident_store::PreparedPendingResident,
+            crate::process_kernel::PendingReservationProvenance<'_>,
+        ) -> Result<(), crate::resident_store::ResidentSeatError>,
+    ) -> Result<(), crate::resident_store::ResidentSeatError> {
+        if let Some(value) = self
+            .bang
+            .as_ref()
+            .and_then(|bang| bang.containment.as_ref())
+        {
+            value.visit_nested_terminal_reservations(visitor)?;
+        }
+        Ok(())
+    }
+}
+impl PendingResidentPortHome {
+    pub(crate) fn apply_nested_terminal_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
+    ) {
+        if let Some(value) = self
+            .bang
+            .as_mut()
+            .and_then(|bang| bang.containment.as_mut())
+        {
+            value.apply_nested_terminal_reservations(visitor);
         }
     }
 }

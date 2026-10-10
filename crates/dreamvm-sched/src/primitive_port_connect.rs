@@ -184,12 +184,16 @@ pub(crate) enum PrimitiveConnectCallFlight {
     Bif(Option<dreamvm_interp::ResidentPortSettlementRequestTransfer>),
     Bang {
         request: Option<dreamvm_interp::SelectedSendRequest>,
-        containment: Option<crate::process_kernel::PreparedRunningProcessBifContainment>,
+        containment: Option<crate::process_kernel::PreparedRunningProcessBifContainmentFlight>,
         sources: [Option<dreamvm_term::OwnedTerm>; 2],
     },
 }
 impl PrimitiveConnectCall {
-    fn into_owner_transfer(self) -> PrimitiveConnectCallFlight {
+    fn into_owner_transfer(
+        self,
+        forward: Option<crate::process_kernel::MaterializationContainmentForward>,
+        inverse: &mut Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PrimitiveConnectCallFlight {
         match self {
             Self::Bif(request) => PrimitiveConnectCallFlight::Bif(
                 request.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer),
@@ -200,14 +204,21 @@ impl PrimitiveConnectCall {
                 sources,
             } => PrimitiveConnectCallFlight::Bang {
                 request,
-                containment,
+                containment: crate::process_kernel::transfer_single_containment(
+                    containment,
+                    forward,
+                    inverse,
+                ),
                 sources,
             },
         }
     }
 }
 impl PrimitiveConnectCallFlight {
-    fn restore(self) -> PrimitiveConnectCall {
+    fn restore(
+        self,
+        inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PrimitiveConnectCall {
         match self {
             Self::Bif(request) => PrimitiveConnectCall::Bif(
                 request.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore),
@@ -218,7 +229,10 @@ impl PrimitiveConnectCallFlight {
                 sources,
             } => PrimitiveConnectCall::Bang {
                 request,
-                containment,
+                containment: crate::process_kernel::restore_single_containment(
+                    containment,
+                    inverse,
+                ),
                 sources,
             },
         }
@@ -235,7 +249,11 @@ pub(crate) struct PendingResidentPrimitivePortConnectFlight {
     incident: Option<Box<dyn std::any::Any + Send>>,
 }
 impl PendingResidentPrimitivePortConnect {
-    pub(crate) fn into_owner_transfer(self) -> PendingResidentPrimitivePortConnectFlight {
+    pub(crate) fn into_owner_transfer(
+        self,
+        forward: Option<crate::process_kernel::MaterializationContainmentForward>,
+        inverse: &mut Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentPrimitivePortConnectFlight {
         let Self {
             call,
             prepared,
@@ -245,7 +263,7 @@ impl PendingResidentPrimitivePortConnect {
             runtime,
             incident,
         } = self;
-        let call = call.into_owner_transfer();
+        let call = call.into_owner_transfer(forward, inverse);
         PendingResidentPrimitivePortConnectFlight {
             call,
             prepared,
@@ -258,7 +276,10 @@ impl PendingResidentPrimitivePortConnect {
     }
 }
 impl PendingResidentPrimitivePortConnectFlight {
-    pub(crate) fn restore(self) -> PendingResidentPrimitivePortConnect {
+    pub(crate) fn restore(
+        self,
+        inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentPrimitivePortConnect {
         let Self {
             call,
             prepared,
@@ -268,7 +289,7 @@ impl PendingResidentPrimitivePortConnectFlight {
             runtime,
             incident,
         } = self;
-        let call = call.restore();
+        let call = call.restore(inverse);
         PendingResidentPrimitivePortConnect {
             call,
             prepared,
@@ -309,6 +330,90 @@ impl PendingResidentPrimitivePortConnect {
         } = &mut self.call
         {
             value.apply_pending_reservations(visitor);
+        }
+    }
+}
+
+impl PendingResidentPrimitivePortConnect {
+    pub(crate) fn prepare_containment_forward(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Option<crate::process_kernel::MaterializationContainmentForward>,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        crate::process_kernel::prepare_single_containment_transfer(
+            match &self.call {
+                PrimitiveConnectCall::Bang { containment, .. } => containment.as_ref(),
+                _ => None,
+            },
+            scope,
+            lease,
+        )
+    }
+}
+impl PendingResidentPrimitivePortConnectFlight {
+    pub(crate) fn prepare_containment_inverse(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        Option<crate::process_kernel::MaterializationContainmentInverse>,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        crate::process_kernel::prepare_single_containment_restore(
+            match &self.call {
+                PrimitiveConnectCallFlight::Bang { containment, .. } => containment.as_ref(),
+                _ => None,
+            },
+            scope,
+            lease,
+        )
+    }
+    pub(crate) fn validate_containment_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        crate::process_kernel::validate_single_containment_restore(
+            match &self.call {
+                PrimitiveConnectCallFlight::Bang { containment, .. } => containment.as_ref(),
+                _ => None,
+            },
+            scope,
+            lease,
+        )
+    }
+}
+
+impl PendingResidentPrimitivePortConnectFlight {
+    pub(crate) fn visit_nested_terminal_reservations(
+        &self,
+        visitor: &mut impl FnMut(
+            crate::resident_store::PreparedPendingResident,
+            crate::process_kernel::PendingReservationProvenance<'_>,
+        ) -> Result<(), crate::resident_store::ResidentSeatError>,
+    ) -> Result<(), crate::resident_store::ResidentSeatError> {
+        if let Some(value) = match &self.call {
+            PrimitiveConnectCallFlight::Bang { containment, .. } => containment.as_ref(),
+            _ => None,
+        } {
+            value.visit_nested_terminal_reservations(visitor)?;
+        }
+        Ok(())
+    }
+}
+impl PendingResidentPrimitivePortConnect {
+    pub(crate) fn apply_nested_terminal_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
+    ) {
+        if let Some(value) = match &mut self.call {
+            PrimitiveConnectCall::Bang { containment, .. } => containment.as_mut(),
+            _ => None,
+        } {
+            value.apply_nested_terminal_reservations(visitor);
         }
     }
 }

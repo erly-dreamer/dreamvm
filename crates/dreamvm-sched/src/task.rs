@@ -5030,14 +5030,18 @@ pub(crate) struct PendingResidentLocalSpawnFlight {
     phase: PendingResidentLocalSpawnPhaseFlight,
 }
 impl PendingResidentLocalSpawn {
-    fn into_owner_transfer(self) -> PendingResidentLocalSpawnFlight {
+    fn into_owner_transfer(
+        self,
+        containment_forward: Option<crate::process_kernel::MaterializationContainmentForward>,
+        containment_inverse: &mut Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentLocalSpawnFlight {
         let Self {
             call,
             request,
             phase,
         } = self;
         let call = call.map(dreamvm_interp::ResidentProcessBifCall::into_owner_transfer);
-        let phase = phase.into_owner_transfer();
+        let phase = phase.into_owner_transfer(containment_forward, containment_inverse);
         PendingResidentLocalSpawnFlight {
             call,
             request,
@@ -5046,14 +5050,17 @@ impl PendingResidentLocalSpawn {
     }
 }
 impl PendingResidentLocalSpawnFlight {
-    fn restore(self) -> PendingResidentLocalSpawn {
+    fn restore(
+        self,
+        containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentLocalSpawn {
         let Self {
             call,
             request,
             phase,
         } = self;
         let call = call.map(dreamvm_interp::ResidentProcessBifCallTransfer::restore);
-        let phase = phase.restore();
+        let phase = phase.restore(containment_inverse);
         PendingResidentLocalSpawn {
             call,
             request,
@@ -5263,14 +5270,17 @@ impl PendingResidentMaterialization {
     fn into_owner_transfer(
         self,
         recipe_forward: Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>,
+        mut containment_forward: Option<crate::process_kernel::MaterializationContainmentForward>,
     ) -> (
         PendingResidentMaterializationFlight,
         Option<MailboxAwaitBoxInverse>,
         Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        Option<crate::process_kernel::MaterializationContainmentInverse>,
     ) {
         let mut mailbox = None;
         let mut recipe_forward = recipe_forward;
         let mut recipes = None;
+        let mut containment_inverse = None;
         let flight = match self {
             Self::Operand(value) => PendingResidentMaterializationFlight::Operand(value),
             Self::ListDeconstruction(value) => {
@@ -5303,9 +5313,9 @@ impl PendingResidentMaterialization {
                 )
             }
             Self::DistSpawn(value) => PendingResidentMaterializationFlight::DistSpawn(value),
-            Self::LocalSpawn(value) => {
-                PendingResidentMaterializationFlight::LocalSpawn(value.into_owner_transfer())
-            }
+            Self::LocalSpawn(value) => PendingResidentMaterializationFlight::LocalSpawn(
+                value.into_owner_transfer(containment_forward.take(), &mut containment_inverse),
+            ),
             Self::NativeSpawn(value) => {
                 PendingResidentMaterializationFlight::NativeSpawn(value.into_owner_transfer())
             }
@@ -5314,15 +5324,15 @@ impl PendingResidentMaterialization {
             }
             Self::PrimitivePortConnect(value) => {
                 PendingResidentMaterializationFlight::PrimitivePortConnect(
-                    value.into_owner_transfer(),
+                    value.into_owner_transfer(containment_forward.take(), &mut containment_inverse),
                 )
             }
             Self::ClassicDatagram(value) => {
                 PendingResidentMaterializationFlight::ClassicDatagram(value.into_owner_transfer())
             }
-            Self::PortHome(value) => {
-                PendingResidentMaterializationFlight::PortHome(value.into_owner_transfer())
-            }
+            Self::PortHome(value) => PendingResidentMaterializationFlight::PortHome(
+                value.into_owner_transfer(containment_forward.take(), &mut containment_inverse),
+            ),
             Self::TracePatternSource(value) => {
                 PendingResidentMaterializationFlight::TracePatternSource(value)
             }
@@ -5366,7 +5376,8 @@ impl PendingResidentMaterialization {
                 PendingResidentMaterializationFlight::MailboxAwaitStart(value.into_owner_transfer())
             }
             Self::Send(value) => {
-                let (value, inverse) = value.into_owner_transfer();
+                let (value, inverse) =
+                    value.into_owner_transfer(containment_forward.take(), &mut containment_inverse);
                 mailbox = inverse;
                 PendingResidentMaterializationFlight::Send(value)
             }
@@ -5379,7 +5390,8 @@ impl PendingResidentMaterialization {
             }
         };
         assert!(recipe_forward.is_none());
-        (flight, mailbox, recipes)
+        assert!(containment_forward.is_none());
+        (flight, mailbox, recipes, containment_inverse)
     }
 }
 
@@ -5388,6 +5400,7 @@ impl PendingResidentMaterializationFlight {
         self,
         mut mailbox: Option<MailboxAwaitBoxInverse>,
         mut recipes: Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
+        mut containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
     ) -> PendingResidentMaterialization {
         let restored = match self {
             Self::Operand(value) => PendingResidentMaterialization::Operand(value),
@@ -5413,7 +5426,9 @@ impl PendingResidentMaterializationFlight {
                 PendingResidentMaterialization::WritableInitialization(value.restore())
             }
             Self::DistSpawn(value) => PendingResidentMaterialization::DistSpawn(value),
-            Self::LocalSpawn(value) => PendingResidentMaterialization::LocalSpawn(value.restore()),
+            Self::LocalSpawn(value) => PendingResidentMaterialization::LocalSpawn(
+                value.restore(containment_inverse.take()),
+            ),
             Self::NativeSpawn(value) => {
                 PendingResidentMaterialization::NativeSpawn(value.restore())
             }
@@ -5421,12 +5436,16 @@ impl PendingResidentMaterializationFlight {
                 PendingResidentMaterialization::ClassicBirth(value.restore())
             }
             Self::PrimitivePortConnect(value) => {
-                PendingResidentMaterialization::PrimitivePortConnect(value.restore())
+                PendingResidentMaterialization::PrimitivePortConnect(
+                    value.restore(containment_inverse.take()),
+                )
             }
             Self::ClassicDatagram(value) => {
                 PendingResidentMaterialization::ClassicDatagram(value.restore())
             }
-            Self::PortHome(value) => PendingResidentMaterialization::PortHome(value.restore()),
+            Self::PortHome(value) => {
+                PendingResidentMaterialization::PortHome(value.restore(containment_inverse.take()))
+            }
             Self::TracePatternSource(value) => {
                 PendingResidentMaterialization::TracePatternSource(value)
             }
@@ -5459,15 +5478,16 @@ impl PendingResidentMaterializationFlight {
             Self::MailboxAwaitStart(value) => {
                 PendingResidentMaterialization::MailboxAwaitStart(value.restore())
             }
-            Self::Send(value) => {
-                PendingResidentMaterialization::Send(value.restore(mailbox.take()))
-            }
+            Self::Send(value) => PendingResidentMaterialization::Send(
+                value.restore(mailbox.take(), containment_inverse.take()),
+            ),
             Self::InetControl(value) => PendingResidentMaterialization::InetControl(value),
             Self::ReceiveRemoval(value) => PendingResidentMaterialization::ReceiveRemoval(value),
             Self::ExceptionFrom(value) => PendingResidentMaterialization::ExceptionFrom(value),
         };
         assert!(mailbox.is_none());
         assert!(recipes.is_none());
+        assert!(containment_inverse.is_none());
         restored
     }
 }
@@ -5487,12 +5507,15 @@ pub(crate) struct ResidentMaterializationSeatFlight(
     Vec<Option<PendingResidentMaterializationFlight>>,
 );
 pub(crate) struct ResidentMaterializationSeatForward {
+    forward_containments: Vec<Option<crate::process_kernel::MaterializationContainmentForward>>,
+    inverse_containments: Vec<Option<crate::process_kernel::MaterializationContainmentInverse>>,
     forward_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>>,
     values: Vec<Option<PendingResidentMaterializationFlight>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
     inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
 }
 pub(crate) struct ResidentMaterializationSeatInverse {
+    inverse_containments: Vec<Option<crate::process_kernel::MaterializationContainmentInverse>>,
     values: Vec<Option<PendingResidentMaterialization>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
     inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
@@ -5500,6 +5523,8 @@ pub(crate) struct ResidentMaterializationSeatInverse {
 impl ResidentMaterializationSeat {
     pub(crate) fn prepare_owner_transfer_storage(
         &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<ResidentMaterializationSeatForward, TaskHolderRefusal> {
         let mut values = Vec::new();
         values
@@ -5526,7 +5551,26 @@ impl ResidentMaterializationSeat {
         inverse_recipes
             .try_reserve_exact(self.0.len())
             .map_err(|_| TaskHolderRefusal::Allocation)?;
+        let mut forward_containments = Vec::new();
+        forward_containments
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        let mut inverse_containments = Vec::new();
+        inverse_containments
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        for value in &self.0 {
+            forward_containments.push(
+                value
+                    .as_ref()
+                    .map(|value| value.prepare_containment_forward(scope, lease))
+                    .transpose()?
+                    .flatten(),
+            );
+        }
         Ok(ResidentMaterializationSeatForward {
+            forward_containments,
+            inverse_containments,
             forward_recipes,
             inverse_recipes,
             values,
@@ -5542,6 +5586,8 @@ impl ResidentMaterializationSeat {
     ) {
         let Self(mut original) = self;
         let ResidentMaterializationSeatForward {
+            forward_containments,
+            mut inverse_containments,
             mut values,
             mut inverse_boxes,
             forward_recipes,
@@ -5550,25 +5596,36 @@ impl ResidentMaterializationSeat {
         assert!(values.is_empty() && inverse_boxes.is_empty());
         assert!(values.capacity() >= original.len() && inverse_boxes.capacity() >= original.len());
         assert_eq!(forward_recipes.len(), original.len());
+        assert_eq!(forward_containments.len(), original.len());
+        assert!(
+            inverse_containments.is_empty() && inverse_containments.capacity() >= original.len()
+        );
         assert!(inverse_recipes.is_empty() && inverse_recipes.capacity() >= original.len());
-        for (value, forward) in original.drain(..).zip(forward_recipes) {
-            let (value, inverse, recipe_inverse) = match value {
+        for ((value, forward), containment) in original
+            .drain(..)
+            .zip(forward_recipes)
+            .zip(forward_containments)
+        {
+            let (value, inverse, recipe_inverse, containment_inverse) = match value {
                 Some(value) => {
-                    let (value, inverse, recipe_inverse) = value.into_owner_transfer(forward);
-                    (Some(value), inverse, recipe_inverse)
+                    let (value, inverse, recipe_inverse, containment_inverse) =
+                        value.into_owner_transfer(forward, containment);
+                    (Some(value), inverse, recipe_inverse, containment_inverse)
                 }
                 None => {
-                    assert!(forward.is_none());
-                    (None, None, None)
+                    assert!(forward.is_none() && containment.is_none());
+                    (None, None, None, None)
                 }
             };
             values.push(value);
             inverse_boxes.push(inverse);
             inverse_recipes.push(recipe_inverse);
+            inverse_containments.push(containment_inverse);
         }
         (
             ResidentMaterializationSeatFlight(values),
             ResidentMaterializationSeatInverse {
+                inverse_containments,
                 values: original,
                 inverse_boxes,
                 inverse_recipes,
@@ -5579,6 +5636,8 @@ impl ResidentMaterializationSeat {
 impl ResidentMaterializationSeatFlight {
     pub(crate) fn prepare_owner_restore_storage(
         &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<ResidentMaterializationSeatInverse, TaskHolderRefusal> {
         let mut values = Vec::new();
         values
@@ -5609,7 +5668,21 @@ impl ResidentMaterializationSeatFlight {
                     .flatten(),
             );
         }
+        let mut inverse_containments = Vec::new();
+        inverse_containments
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        for value in &self.0 {
+            inverse_containments.push(
+                value
+                    .as_ref()
+                    .map(|value| value.prepare_containment_inverse(scope, lease))
+                    .transpose()?
+                    .flatten(),
+            );
+        }
         Ok(ResidentMaterializationSeatInverse {
+            inverse_containments,
             inverse_recipes,
             values,
             inverse_boxes,
@@ -5620,6 +5693,7 @@ impl ResidentMaterializationSeatFlight {
         storage: ResidentMaterializationSeatInverse,
     ) -> ResidentMaterializationSeat {
         let ResidentMaterializationSeatInverse {
+            inverse_containments,
             mut values,
             inverse_boxes,
             inverse_recipes,
@@ -5628,13 +5702,18 @@ impl ResidentMaterializationSeatFlight {
         assert!(values.capacity() >= self.0.len());
         assert_eq!(inverse_boxes.len(), self.0.len());
         assert_eq!(inverse_recipes.len(), self.0.len());
-        for ((value, inverse), recipes) in
-            self.0.into_iter().zip(inverse_boxes).zip(inverse_recipes)
+        assert_eq!(inverse_containments.len(), self.0.len());
+        for (((value, inverse), recipes), containment) in self
+            .0
+            .into_iter()
+            .zip(inverse_boxes)
+            .zip(inverse_recipes)
+            .zip(inverse_containments)
         {
             let value = match value {
-                Some(value) => Some(value.restore(inverse, recipes)),
+                Some(value) => Some(value.restore(inverse, recipes, containment)),
                 None => {
-                    assert!(inverse.is_none() && recipes.is_none());
+                    assert!(inverse.is_none() && recipes.is_none() && containment.is_none());
                     None
                 }
             };
@@ -5749,7 +5828,7 @@ impl<P: SchedulingPolicy> Task<P> {
             .transpose()?;
         let materialization = self
             .pending_resident_materialization
-            .prepare_owner_transfer_storage()?;
+            .prepare_owner_transfer_storage(scope, lease)?;
         let gc = self
             .pending_post_dispatch_gc
             .as_ref()
@@ -5929,7 +6008,7 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
         let materialization = match self
             .metadata
             .pending_resident_materialization
-            .prepare_owner_restore_storage()
+            .prepare_owner_restore_storage(scope, lease)
         {
             Ok(storage) => storage,
             Err(refusal) => return Err((TaskTransferRefusal::Holder(refusal), self, receipt)),
@@ -6013,6 +6092,13 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
                 return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
             }
         }
+        if let Err(refusal) = self
+            .metadata
+            .pending_resident_materialization
+            .validate_containment_restore(scope, lease)
+        {
+            return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
+        }
         let Self {
             interp,
             metadata,
@@ -6076,7 +6162,11 @@ pub(crate) enum PendingResidentLocalSpawnPhaseFlight {
     Ready,
 }
 impl PendingResidentLocalSpawnPhase {
-    fn into_owner_transfer(self) -> PendingResidentLocalSpawnPhaseFlight {
+    fn into_owner_transfer(
+        self,
+        containment_forward: Option<crate::process_kernel::MaterializationContainmentForward>,
+        containment_inverse: &mut Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentLocalSpawnPhaseFlight {
         match self {
             Self::LifecycleAdmission { home } => {
                 PendingResidentLocalSpawnPhaseFlight::LifecycleAdmission { home }
@@ -6097,7 +6187,7 @@ impl PendingResidentLocalSpawnPhase {
             }
             Self::Revoked { receipt, sources } => PendingResidentLocalSpawnPhaseFlight::Revoked {
                 receipt,
-                sources: sources.into_owner_transfer(),
+                sources: sources.into_owner_transfer(containment_forward, containment_inverse),
             },
             Self::CompletedRefusal(value) => {
                 PendingResidentLocalSpawnPhaseFlight::CompletedRefusal(value)
@@ -6107,7 +6197,10 @@ impl PendingResidentLocalSpawnPhase {
     }
 }
 impl PendingResidentLocalSpawnPhaseFlight {
-    fn restore(self) -> PendingResidentLocalSpawnPhase {
+    fn restore(
+        self,
+        containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentLocalSpawnPhase {
         match self {
             Self::LifecycleAdmission { home } => {
                 PendingResidentLocalSpawnPhase::LifecycleAdmission { home }
@@ -6125,7 +6218,7 @@ impl PendingResidentLocalSpawnPhaseFlight {
             },
             Self::Revoked { receipt, sources } => PendingResidentLocalSpawnPhase::Revoked {
                 receipt,
-                sources: sources.restore(),
+                sources: sources.restore(containment_inverse),
             },
             Self::CompletedRefusal(value) => {
                 PendingResidentLocalSpawnPhase::CompletedRefusal(value)
@@ -6434,7 +6527,7 @@ impl PendingResidentSendPreflightFlight {
 pub(crate) enum PendingResidentSendCompletionFlight {
     Beam(SelectedSendRequest),
     RuntimeDebugger(RuntimeDebuggerSendRequest),
-    NativeFiber(PendingNativeFiberSendContinuation),
+    NativeFiber(PendingNativeFiberSendContinuationFlight),
     RustHost,
     RustlerNif {
         reply: PendingRustlerNifReply,
@@ -6469,7 +6562,7 @@ impl PendingResidentSendCompletion {
             Self::NativeFiber(value) => {
                 let inverse = None;
                 (
-                    PendingResidentSendCompletionFlight::NativeFiber(value),
+                    PendingResidentSendCompletionFlight::NativeFiber(value.into_owner_transfer()),
                     inverse,
                 )
             }
@@ -6528,7 +6621,7 @@ impl PendingResidentSendCompletionFlight {
             }
             Self::NativeFiber(value) => {
                 assert!(inverse.is_none());
-                PendingResidentSendCompletion::NativeFiber(value)
+                PendingResidentSendCompletion::NativeFiber(value.restore())
             }
             Self::RustHost => {
                 assert!(inverse.is_none());
@@ -6619,15 +6712,15 @@ pub(crate) enum PendingResidentSendFlight {
         retirement_incident: bool,
     },
     RetiringNoProcess {
-        completion: PendingNativeFiberSendContinuation,
-        admission: Option<crate::process_kernel::PreparedSelectedSendAdmission>,
+        completion: PendingNativeFiberSendContinuationFlight,
+        admission: Option<crate::process_kernel::PreparedSelectedSendAdmissionFlight>,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         seq_trace: Option<PendingResidentSeqTraceSend>,
         payload: PendingResidentSendPayload,
     },
     Retired(PendingResidentSendOutcome),
     Prepared {
-        admission: Option<crate::process_kernel::PreparedSelectedSendAdmission>,
+        admission: Option<crate::process_kernel::PreparedSelectedSendAdmissionFlight>,
         completion: PendingResidentSendCompletionFlight,
         ordinary: Vec<PendingResidentOrdinarySendTrace>,
         seq_trace: Option<PendingResidentSeqTraceSend>,
@@ -6635,7 +6728,11 @@ pub(crate) enum PendingResidentSendFlight {
     },
 }
 impl PendingResidentSend {
-    fn into_owner_transfer(self) -> (PendingResidentSendFlight, Option<MailboxAwaitBoxInverse>) {
+    fn into_owner_transfer(
+        self,
+        mut containment_forward: Option<crate::process_kernel::MaterializationContainmentForward>,
+        containment_inverse: &mut Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> (PendingResidentSendFlight, Option<MailboxAwaitBoxInverse>) {
         match self {
             Self::ClassicDatagram(value) => {
                 let inverse = None;
@@ -6770,8 +6867,15 @@ impl PendingResidentSend {
                 let inverse = None;
                 (
                     PendingResidentSendFlight::RetiringNoProcess {
-                        completion,
-                        admission,
+                        completion: completion.into_owner_transfer(),
+                        admission: admission.map(|owner| {
+                            owner.into_prepared_owner_transfer(
+                                containment_forward
+                                    .take()
+                                    .expect("preadmitted send containment"),
+                                containment_inverse,
+                            )
+                        }),
                         ordinary,
                         seq_trace,
                         payload,
@@ -6793,7 +6897,14 @@ impl PendingResidentSend {
                 let (completion, inverse) = completion.into_owner_transfer();
                 (
                     PendingResidentSendFlight::Prepared {
-                        admission,
+                        admission: admission.map(|owner| {
+                            owner.into_prepared_owner_transfer(
+                                containment_forward
+                                    .take()
+                                    .expect("preadmitted send containment"),
+                                containment_inverse,
+                            )
+                        }),
                         completion,
                         ordinary,
                         seq_trace,
@@ -6806,7 +6917,11 @@ impl PendingResidentSend {
     }
 }
 impl PendingResidentSendFlight {
-    fn restore(self, inverse: Option<MailboxAwaitBoxInverse>) -> PendingResidentSend {
+    fn restore(
+        self,
+        inverse: Option<MailboxAwaitBoxInverse>,
+        mut containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
+    ) -> PendingResidentSend {
         match self {
             Self::ClassicDatagram(value) => {
                 assert!(inverse.is_none());
@@ -6919,8 +7034,14 @@ impl PendingResidentSendFlight {
             } => {
                 assert!(inverse.is_none());
                 PendingResidentSend::RetiringNoProcess {
-                    completion,
-                    admission,
+                    completion: completion.restore(),
+                    admission: admission.map(|owner| {
+                        owner.into_prepared_owner_restore(
+                            containment_inverse
+                                .take()
+                                .expect("preadmitted send containment inverse"),
+                        )
+                    }),
                     ordinary,
                     seq_trace,
                     payload,
@@ -6939,7 +7060,13 @@ impl PendingResidentSendFlight {
             } => {
                 let completion = completion.restore(inverse);
                 PendingResidentSend::Prepared {
-                    admission,
+                    admission: admission.map(|owner| {
+                        owner.into_prepared_owner_restore(
+                            containment_inverse
+                                .take()
+                                .expect("preadmitted send containment inverse"),
+                        )
+                    }),
                     completion,
                     ordinary,
                     seq_trace,
@@ -7988,5 +8115,239 @@ impl PendingResidentMaterializationFlight {
 impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
     pub(crate) fn matches_resident_pid(&self, pid: &Pid) -> bool {
         &self.metadata.pid == pid
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) enum PendingNativeFiberSendContinuationFlight {
+    EffectDone,
+    GenCall {
+        wait: PendingResidentFiberReceive,
+        park: dreamvm_process::FiberPark,
+    },
+    MultiCall {
+        scatter: PendingResidentFiberMultiCallScatterFlight,
+        current: PendingResidentFiberMultiCallMonitor,
+    },
+}
+#[cfg(feature = "beam")]
+impl PendingNativeFiberSendContinuation {
+    fn into_owner_transfer(self) -> PendingNativeFiberSendContinuationFlight {
+        match self {
+            Self::EffectDone => PendingNativeFiberSendContinuationFlight::EffectDone,
+            Self::GenCall { wait, park } => {
+                PendingNativeFiberSendContinuationFlight::GenCall { wait, park }
+            }
+            Self::MultiCall { scatter, current } => {
+                PendingNativeFiberSendContinuationFlight::MultiCall {
+                    scatter: scatter.into_owner_transfer(),
+                    current,
+                }
+            }
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingNativeFiberSendContinuationFlight {
+    fn restore(self) -> PendingNativeFiberSendContinuation {
+        match self {
+            Self::EffectDone => PendingNativeFiberSendContinuation::EffectDone,
+            Self::GenCall { wait, park } => {
+                PendingNativeFiberSendContinuation::GenCall { wait, park }
+            }
+            Self::MultiCall { scatter, current } => PendingNativeFiberSendContinuation::MultiCall {
+                scatter: scatter.restore(),
+                current,
+            },
+        }
+    }
+}
+
+impl PendingResidentMaterialization {
+    fn prepare_containment_forward(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Option<crate::process_kernel::MaterializationContainmentForward>, TaskHolderRefusal>
+    {
+        match self {
+            Self::PrimitivePortConnect(value) => value.prepare_containment_forward(scope, lease),
+            Self::PortHome(value) => value.prepare_containment_forward(scope, lease),
+            Self::LocalSpawn(value) => match &value.phase {
+                PendingResidentLocalSpawnPhase::Revoked { sources, .. } => {
+                    sources.prepare_containment_forward(scope, lease)
+                }
+                _ => Ok(None),
+            },
+            Self::Send(
+                PendingResidentSend::Prepared { admission, .. }
+                | PendingResidentSend::RetiringNoProcess { admission, .. },
+            ) => admission
+                .as_ref()
+                .map(|value| value.prepare_owner_transfer_storage(scope, lease))
+                .transpose(),
+            _ => Ok(None),
+        }
+    }
+}
+impl PendingResidentMaterializationFlight {
+    fn prepare_containment_inverse(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Option<crate::process_kernel::MaterializationContainmentInverse>, TaskHolderRefusal>
+    {
+        match self {
+            Self::PrimitivePortConnect(value) => value.prepare_containment_inverse(scope, lease),
+            Self::PortHome(value) => value.prepare_containment_inverse(scope, lease),
+            Self::LocalSpawn(value) => match &value.phase {
+                PendingResidentLocalSpawnPhaseFlight::Revoked { sources, .. } => {
+                    sources.prepare_containment_inverse(scope, lease)
+                }
+                _ => Ok(None),
+            },
+            Self::Send(
+                PendingResidentSendFlight::Prepared { admission, .. }
+                | PendingResidentSendFlight::RetiringNoProcess { admission, .. },
+            ) => admission
+                .as_ref()
+                .map(|value| value.prepare_owner_restore_storage(scope, lease))
+                .transpose(),
+            _ => Ok(None),
+        }
+    }
+    fn validate_containment_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), TaskHolderRefusal> {
+        match self {
+            Self::PrimitivePortConnect(value) => value.validate_containment_restore(scope, lease),
+            Self::PortHome(value) => value.validate_containment_restore(scope, lease),
+            Self::LocalSpawn(value) => match &value.phase {
+                PendingResidentLocalSpawnPhaseFlight::Revoked { sources, .. } => {
+                    sources.validate_containment_restore(scope, lease)
+                }
+                _ => Ok(()),
+            },
+            Self::Send(
+                PendingResidentSendFlight::Prepared { admission, .. }
+                | PendingResidentSendFlight::RetiringNoProcess { admission, .. },
+            ) => {
+                if let Some(value) = admission {
+                    value.validate_owner_restore(scope, lease)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+impl ResidentMaterializationSeatFlight {
+    pub(crate) fn validate_containment_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), TaskHolderRefusal> {
+        for value in self.0.iter().flatten() {
+            value.validate_containment_restore(scope, lease)?;
+        }
+        Ok(())
+    }
+}
+
+impl ResidentMaterializationSeatFlight {
+    pub(crate) fn visit_nested_terminal_reservations(
+        &self,
+        visitor: &mut impl FnMut(
+            crate::resident_store::PreparedPendingResident,
+            crate::process_kernel::PendingReservationProvenance<'_>,
+        ) -> Result<(), crate::resident_store::ResidentSeatError>,
+    ) -> Result<(), crate::resident_store::ResidentSeatError> {
+        for value in self.0.iter().flatten() {
+            match value {
+                PendingResidentMaterializationFlight::PrimitivePortConnect(value) => {
+                    value.visit_nested_terminal_reservations(visitor)?
+                }
+                PendingResidentMaterializationFlight::PortHome(value) => {
+                    value.visit_nested_terminal_reservations(visitor)?
+                }
+                PendingResidentMaterializationFlight::LocalSpawn(value) => {
+                    if let PendingResidentLocalSpawnPhaseFlight::Revoked { sources, .. } =
+                        &value.phase
+                    {
+                        sources.visit_nested_terminal_reservations(visitor)?;
+                    }
+                }
+                PendingResidentMaterializationFlight::Send(value) => match value {
+                    PendingResidentSendFlight::Prepared { admission, .. }
+                    | PendingResidentSendFlight::RetiringNoProcess { admission, .. } => {
+                        if let Some(admission) = admission {
+                            admission.visit_nested_terminal_reservations(visitor)?;
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+}
+impl ResidentMaterializationSeat {
+    pub(crate) fn apply_nested_terminal_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
+    ) {
+        for value in self.0.iter_mut().flatten() {
+            match value {
+                PendingResidentMaterialization::PrimitivePortConnect(value) => {
+                    value.apply_nested_terminal_reservations(visitor)
+                }
+                PendingResidentMaterialization::PortHome(value) => {
+                    value.apply_nested_terminal_reservations(visitor)
+                }
+                PendingResidentMaterialization::LocalSpawn(value) => {
+                    if let PendingResidentLocalSpawnPhase::Revoked { sources, .. } =
+                        &mut value.phase
+                    {
+                        sources.apply_nested_terminal_reservations(visitor);
+                    }
+                }
+                PendingResidentMaterialization::Send(value) => match value {
+                    PendingResidentSend::Prepared { admission, .. }
+                    | PendingResidentSend::RetiringNoProcess { admission, .. } => {
+                        if let Some(admission) = admission {
+                            admission.apply_nested_terminal_reservations(visitor);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+}
+
+impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
+    pub(crate) fn visit_nested_terminal_reservations(
+        &self,
+        visitor: &mut impl FnMut(
+            crate::resident_store::PreparedPendingResident,
+            crate::process_kernel::PendingReservationProvenance<'_>,
+        ) -> Result<(), crate::resident_store::ResidentSeatError>,
+    ) -> Result<(), crate::resident_store::ResidentSeatError> {
+        self.metadata
+            .pending_resident_materialization
+            .visit_nested_terminal_reservations(visitor)
+    }
+}
+impl<P: SchedulingPolicy> Task<P> {
+    pub(crate) fn apply_nested_terminal_reservations(
+        &mut self,
+        visitor: &mut impl FnMut(&mut crate::resident_store::PreparedPendingResident),
+    ) {
+        self.pending_resident_materialization
+            .apply_nested_terminal_reservations(visitor);
     }
 }
