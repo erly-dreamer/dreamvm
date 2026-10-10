@@ -1,5 +1,12 @@
 # dreamvm-sched
 
+Inbound PID link, monitor and demonitor events use the existing dist-event
+forwarding lane when installed. Without that lane, their typed relationship
+producers still prepare the original directory-qualified recipient ingress,
+including a sibling home. Absence of a forwarding transport is not absence of
+the process or permission to fold sibling state locally. Moving or refused
+ingress retains the event; dead recipients use the original noproc response.
+
 Ordinary BEAM slot entry lends the Scheduler's original VM runtime owner into
 the current resident scope and its stopped-peer operations. The capability is
 borrowed only for that lexical operation and is never cloned or stored in a

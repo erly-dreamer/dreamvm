@@ -11442,10 +11442,14 @@ impl Scheduler {
                 }
             }
             DistEvent::Link { to, from } => {
-                if match self.forward_dist_event_to_owner(&event, to) {
-                    Ok(forwarded) => forwarded,
-                    Err(()) => return Err(event),
-                } {
+                // The typed relationship producer can admit original sibling
+                // ingress directly when no dist-event forwarding lane exists.
+                if self.io.dist_inbox_routes.is_some()
+                    && match self.forward_dist_event_to_owner(&event, to) {
+                        Ok(forwarded) => forwarded,
+                        Err(()) => return Err(event),
+                    }
+                {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_link(to, from) {
@@ -11497,10 +11501,14 @@ impl Scheduler {
                 ref_,
                 by,
             } => {
-                if match self.forward_dist_event_to_owner(&event, to) {
-                    Ok(forwarded) => forwarded,
-                    Err(()) => return Err(event),
-                } {
+                // The typed relationship producer can admit original sibling
+                // ingress directly when no dist-event forwarding lane exists.
+                if self.io.dist_inbox_routes.is_some()
+                    && match self.forward_dist_event_to_owner(&event, to) {
+                        Ok(forwarded) => forwarded,
+                        Err(()) => return Err(event),
+                    }
+                {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_monitor(to, by, ref_) {
@@ -11522,10 +11530,14 @@ impl Scheduler {
                 }
             }
             DistEvent::DemonitorP { to, ref_ } => {
-                if match self.forward_dist_event_to_owner(&event, to) {
-                    Ok(forwarded) => forwarded,
-                    Err(()) => return Err(event),
-                } {
+                // The typed relationship producer can admit original sibling
+                // ingress directly when no dist-event forwarding lane exists.
+                if self.io.dist_inbox_routes.is_some()
+                    && match self.forward_dist_event_to_owner(&event, to) {
+                        Ok(forwarded) => forwarded,
+                        Err(()) => return Err(event),
+                    }
+                {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_demonitor(to, ref_) {
