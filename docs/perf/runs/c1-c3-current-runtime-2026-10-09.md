@@ -1741,3 +1741,24 @@ the original runtime owner into purpose-bound identity and directory projection,
 while retaining generic observer checks and independent fresh route, process
 death and term-publication validation. No global liveness flag or cached node
 snapshot supplies that proof.
+
+The runtime-owner borrow candidate compiles in the affected scheduler library.
+Its exact-domain identity law passes and retains terminal fallback for generic
+observers. Scheduler compilation reports an unused observer-only route wrapper;
+the pending physical-movement integration also consumes that wrapper. Affected
+real-BEAM send, current collection, root observation and resident Action retry
+checks pass, including their retained pinned-OTP probes. Release attribution
+remains pending, so the candidate has no performance claim. Raw records are
+`runtime-owner-sched-check.log`, `runtime-owner-identity-law.log` and
+`runtime-owner-affected-beam.log`.
+
+The repaired native admission path also passes the original binary, Unicode,
+address parsing, DST/large-year, time/calendar/OS and filename differentials
+under unchanged limits. The affected batch runs all failures rather than
+stopping early. Binary completes in 26.293 seconds, Unicode in 17.597,
+address parsing in 10.174, DST/large-year in 14.817, time/calendar/OS in
+51.707 and filename in 77.273. The earlier broad sweep still has unqualified
+Elixir protocol, flatbody memory, ETS advanced, IEx completion, Mnesia, xmerl
+and TLS receive failures; passing this batch does not accept those behaviors
+or replace final integrated checks. The external record is
+`native-refusal-compiler-failure-batch.log`.

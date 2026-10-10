@@ -82,6 +82,40 @@ the much larger messaging and application gaps. Further recovery work must
 distinguish three causes: costs required by the selected representation,
 repeated work introduced by its implementation, and lost execution coverage.
 
+The structural reassessment finds that several consumer interfaces discard
+facts held by their enclosing owner and rebuild general-purpose state for a
+local operation. One authority is therefore necessary but insufficient: the
+ordinary instruction, message claim and generated region must also preserve
+their original loans through the complete operation. Ownership transfer,
+portable materialization and moving-root preparation belong at actual
+suspension, movement or growth boundaries. Fresh process-death, route,
+publication and failure checks still belong at their real commit boundaries.
+
+This diagnosis does not explain the whole regression. Ring still needs about
+a ninety-percent time reduction to reach its qualified pre-arc reference.
+The exercised diagnostic attributes 16.58 percent of self samples to PID
+projection and terminal reads, and 8.34 percent of inclusive samples to graph
+preparation. Even treating both as removable and disjoint cannot account for
+that recovery. These are older diagnostic executable observations, not a
+cost partition of the latest release. Small boundary wins do not exonerate
+the remaining term, semantic-materialization and execution design. If the
+required copying and lifetime model dominate after incidental reconstruction
+is removed, that model needs reconsideration within the sole-authority and
+BEAM contracts.
+
+General semantic operations show the same interface pattern. A compound
+comparison enters instruction-barrier and capacity checks, retains operand
+root roles, joins the lease, executes bounded traversal and clears the
+continuation state. The pre-arc path compares its existing owned operands
+directly. Retained roots and continuation custody are necessary when work
+suspends; a synchronous comparison on original borrowed sources need not
+begin by constructing a suspended operation. This is a candidate design
+distinction, not an attributed dominant cost: workspace buffers are reused,
+the workspace lending callback only splits fields, and its inclusive profile
+share contains dispatch and semantic descendants. Those parent percentages
+must not be added or described as workspace allocation overhead. Current
+immediate shortcuts and targeted source validation also remain in place.
+
 The reconstructed pre-arc ring and gen_server controls change little with JIT
 disabled. Their regression cannot be explained by JIT restoration alone.
 Ordinary current BEAM sends detach into `ResidentOwnedSendPayload`, construct
@@ -115,6 +149,14 @@ interpreter, holder and native entry costs at each boundary. Coverage recovery
 must therefore address complete execution regions and their original root,
 debit, exception and return boundaries, rather than assume leaf nomination
 restores a workload.
+
+The native service also builds only the first admissible head of a source;
+other entries are usable only when present in that artifact's definition
+group. This is a product-selection restriction, not a canonical-root
+requirement. Recovery needs complete useful generated regions and multiple
+qualified heads where workload attribution establishes their value. Fused
+integer workloads already execute natively, so broader admission alone
+cannot explain their residual body and publication costs.
 
 The current external-caller candidate retains generated control across real
 canonical external dispatch and normal Return. Its real incoming-call,
