@@ -950,6 +950,62 @@ impl VmNativeTextReservation {
         })
     }
 
+    /// Reserve actual retained control payload for a binding owner or its fixed directory.
+    /// This reserves no text map, artifact entry, build permit or execution authority.
+    ///
+    /// # Errors
+    /// Returns the existing typed metadata/retained limit or arithmetic refusal.
+    pub fn reserve_binding_metadata(
+        self,
+        limits: VmNativeTextLimits,
+        bytes: u64,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        if bytes > limits.artifact.max_metadata_bytes.get() {
+            return Err(VmNativeTextReservationError::ArtifactLimitExceeded {
+                dimension: VmNativeTextBudgetDimension::MetadataBytes,
+                requested: bytes,
+                limit: limits.artifact.max_metadata_bytes.get(),
+            });
+        }
+        let next = Self {
+            metadata_bytes: checked_add_u64(
+                self.metadata_bytes,
+                bytes,
+                VmNativeTextBudgetDimension::MetadataBytes,
+            )?,
+            retained_requested_bytes: checked_add_u64(
+                self.retained_requested_bytes,
+                bytes,
+                VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            )?,
+            ..self
+        };
+        check_aggregate(limits, next)?;
+        Ok(next)
+    }
+    /// Release exactly the requested payload owned by a binding control reservation.
+    ///
+    /// # Errors
+    /// Returns the existing typed arithmetic underflow refusal.
+    pub fn release_binding_metadata(
+        self,
+        bytes: u64,
+    ) -> Result<Self, VmNativeTextReservationError> {
+        Ok(Self {
+            metadata_bytes: checked_sub_u64(
+                self.metadata_bytes,
+                bytes,
+                VmNativeTextBudgetDimension::MetadataBytes,
+            )?,
+            retained_requested_bytes: checked_sub_u64(
+                self.retained_requested_bytes,
+                bytes,
+                VmNativeTextBudgetDimension::RetainedRequestedBytes,
+            )?,
+            ..self
+        })
+    }
+
     /// Release one retained artifact entry and its exact physical extents.
     ///
     /// # Errors
@@ -1468,6 +1524,30 @@ mod tests {
             input.finalize(capabilities, helper_abi, bif_abi),
             Err(VmNativeTextPlanError::RuntimeMismatch { dimension })
         );
+    }
+
+    #[test]
+    fn binding_metadata_is_bounded_and_released_without_an_artifact_entry() {
+        let limits = VmNativeTextLimits::production();
+        let empty = VmNativeTextReservation::empty();
+        let reserved = empty
+            .reserve_binding_metadata(limits, 96)
+            .expect("exact control payload fits");
+        assert_eq!(reserved.entries(), 0);
+        assert_eq!(reserved.metadata_bytes(), 96);
+        assert_eq!(reserved.retained_requested_bytes(), 96);
+        assert_eq!(
+            reserved
+                .release_binding_metadata(96)
+                .expect("exact release"),
+            empty
+        );
+        assert!(
+            empty
+                .reserve_binding_metadata(limits, limits.artifact().max_metadata_bytes().get() + 1)
+                .is_err()
+        );
+        assert!(empty.release_binding_metadata(1).is_err());
     }
 
     #[test]

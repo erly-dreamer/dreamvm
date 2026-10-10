@@ -131,6 +131,8 @@ struct StorePhysicalSnapshot {
     entry_slot_payload_bytes_released: u64,
     outcome_slot_payload_bytes_created: u64,
     outcome_slot_payload_bytes_released: u64,
+    binding_directory_bytes_created: u64,
+    binding_directory_bytes_released: u64,
     entry_slot_capacity: usize,
     outcome_slot_capacity: usize,
     free_entry_slot_capacity: usize,
@@ -206,6 +208,12 @@ impl StorePhysicalAccounting {
         );
     }
 
+    fn record_binding_directory_creation(&self, bytes: u64) {
+        lock(&self.snapshot).binding_directory_bytes_created = bytes;
+    }
+    fn record_binding_directory_release(&self, bytes: u64) {
+        lock(&self.snapshot).binding_directory_bytes_released = bytes;
+    }
     fn record_state_release(&self) {
         let mut snapshot = lock(&self.snapshot);
         snapshot.entry_slot_payload_bytes_released = snapshot.entry_slot_payload_bytes_created;
@@ -220,6 +228,8 @@ impl StorePhysicalAccounting {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct BuildProductAccountingSnapshot {
+    binding_metadata_bytes_created: u64,
+    binding_metadata_bytes_released: u64,
     saturated: bool,
     products_created: u64,
     products_released: u64,
@@ -270,6 +280,23 @@ impl BuildProductAccounting {
             &mut snapshot,
             |state| &mut state.historical_transient_peak_bytes,
             actual.transient_build_bytes,
+        );
+    }
+
+    fn record_binding_creation(&self, bytes: u64) {
+        let mut snapshot = lock(&self.snapshot);
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.binding_metadata_bytes_created,
+            bytes,
+        );
+    }
+    fn record_binding_release(&self, bytes: u64) {
+        let mut snapshot = lock(&self.snapshot);
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.binding_metadata_bytes_released,
+            bytes,
         );
     }
 
@@ -379,11 +406,112 @@ enum EntryState {
     },
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SelectedBindingError {
+    #[error("selected native service has closed")]
+    Closed,
+    #[error("selected native artifact is not yet owned")]
+    Unavailable,
+    #[error("selected native binding control exceeds its configured capacity")]
+    Capacity,
+    #[error("selected packet does not bind the exact activated module")]
+    Source,
+    #[error("selected generation admission refused: {0}")]
+    Generation(dreamvm_code_server::NativeGenerationBindingRejection),
+}
+
+enum BindingSlot {
+    Free,
+    Opening,
+    Owned(Arc<SelectedBinding>),
+    Retiring,
+}
+struct SelectedBinding {
+    artifact: Option<Arc<SelectedArtifactOwner>>,
+    admission: Option<dreamvm_code_server::NativeGenerationAdmissionLease>,
+    slot: usize,
+    control_bytes: u64,
+    accounting: BuildProductAccounting,
+    retirement: Mutex<Option<Arc<ServiceInner>>>,
+}
+impl SelectedBinding {
+    fn arm_retirement(&self, inner: Arc<ServiceInner>) {
+        let mut retirement = lock(&self.retirement);
+        assert!(retirement.is_none(), "an admitted binding retires once");
+        *retirement = Some(inner);
+    }
+}
+impl Drop for SelectedBinding {
+    fn drop(&mut self) {
+        drop(self.admission.take());
+        drop(self.artifact.take());
+        self.accounting.record_binding_release(self.control_bytes);
+        if let Some(inner) = lock(&self.retirement).take() {
+            let mut state = lock(&inner.state);
+            state.release_binding_slot(self.slot, self.control_bytes);
+        }
+    }
+}
+/// Exact service-owned binding retained independently by an activation.
+/// This owner grants no machine entry or scheduled execution authority.
+pub(crate) struct CodeBindingLease {
+    binding: Arc<SelectedBinding>,
+}
+impl CodeBindingLease {
+    pub(crate) fn matches_activation(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+    ) -> bool {
+        self.binding
+            .admission
+            .as_ref()
+            .expect("live binding admission")
+            .matches_callable_activation(callable)
+    }
+}
+struct BindingOpen {
+    inner: Arc<ServiceInner>,
+    artifact: Arc<SelectedArtifactOwner>,
+    slot: usize,
+    bytes: u64,
+    committed: bool,
+}
+impl Drop for BindingOpen {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut state = lock(&self.inner.state);
+            state.release_binding_slot(self.slot, self.bytes);
+        }
+    }
+}
+
+struct SelectedArtifactOwner {
+    text: Option<Arc<TextArtifact>>,
+    statepoints: Option<OwnedIntegerRecursionStatepoints>,
+    actual: BuildActual,
+    accounting: BuildProductAccounting,
+    retirement: Mutex<Option<Arc<ServiceInner>>>,
+}
+impl SelectedArtifactOwner {
+    fn arm_retirement(&self, inner: Arc<ServiceInner>) {
+        let mut retirement = lock(&self.retirement);
+        assert!(retirement.is_none(), "an admitted artifact retires once");
+        *retirement = Some(inner);
+    }
+}
+impl Drop for SelectedArtifactOwner {
+    fn drop(&mut self) {
+        drop(self.statepoints.take());
+        drop(self.text.take());
+        self.accounting.record_release(self.actual);
+        if let Some(inner) = lock(&self.retirement).take() {
+            lock(&inner.state).release_retiring_product(self.actual.retained);
+        }
+    }
+}
+
 enum StoredArtifact {
-    Production {
-        artifact: Arc<TextArtifact>,
-        statepoints: OwnedIntegerRecursionStatepoints,
-    },
+    Production(Arc<SelectedArtifactOwner>),
     #[cfg(test)]
     Test(TestArtifact),
 }
@@ -391,13 +519,21 @@ enum StoredArtifact {
 impl fmt::Debug for StoredArtifact {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Production {
-                artifact,
-                statepoints,
-            } => formatter
+            Self::Production(owner) => formatter
                 .debug_struct("StoredArtifact::Production")
-                .field("artifact", &text_artifact_digest(artifact))
-                .field("statepoint_members", &statepoints.execution().len())
+                .field(
+                    "artifact",
+                    &text_artifact_digest(owner.text.as_ref().expect("live artifact")),
+                )
+                .field(
+                    "statepoint_members",
+                    &owner
+                        .statepoints
+                        .as_ref()
+                        .expect("live packet")
+                        .execution()
+                        .len(),
+                )
                 .finish(),
             #[cfg(test)]
             Self::Test(_) => formatter.write_str("StoredArtifact::Test(..)"),
@@ -419,6 +555,9 @@ struct StoreState {
     initial_artifact_index_capacity: usize,
     live_permits: usize,
     retiring_products: usize,
+    retiring_bindings: usize,
+    bindings: Box<[BindingSlot]>,
+    binding_directory_bytes: u64,
     reservation: VmNativeTextReservation,
     counters: NativeCodeServiceCounters,
     physical: StorePhysicalAccounting,
@@ -474,6 +613,9 @@ impl StoreState {
             initial_artifact_index_capacity,
             live_permits: 0,
             retiring_products: 0,
+            retiring_bindings: 0,
+            bindings: Box::new([]),
+            binding_directory_bytes: 0,
             reservation: VmNativeTextReservation::empty(),
             counters: NativeCodeServiceCounters::default(),
             physical,
@@ -832,6 +974,23 @@ impl StoreState {
         products
     }
 
+    fn release_binding_slot(&mut self, slot: usize, bytes: u64) {
+        let previous = std::mem::replace(&mut self.bindings[slot], BindingSlot::Free);
+        match previous {
+            BindingSlot::Opening => {}
+            BindingSlot::Retiring => {
+                assert!(self.retiring_bindings > 0, "retiring binding owns a count");
+                self.retiring_bindings -= 1;
+            }
+            _ => panic!("only an open or extracted binding releases its slot"),
+        }
+        self.reservation = self
+            .reservation
+            .release_binding_metadata(bytes)
+            .expect("binding control retains its exact payload reservation");
+        self.finish_close();
+    }
+
     fn release_retiring_product(&mut self, actual: VmNativeTextRetainedActual) {
         assert!(self.retiring_products > 0, "retiring product is accounted");
         self.retiring_products -= 1;
@@ -848,8 +1007,19 @@ impl StoreState {
             && self.artifact_index.is_empty()
             && self.live_permits == 0
             && self.retiring_products == 0
+            && self.retiring_bindings == 0
             && self.outcomes.iter().all(Option::is_none)
         {
+            if self.binding_directory_bytes != 0 {
+                let bytes = self.binding_directory_bytes;
+                self.bindings = Box::new([]);
+                self.binding_directory_bytes = 0;
+                self.reservation = self
+                    .reservation
+                    .release_binding_metadata(bytes)
+                    .expect("fixed directory retains exact requested payload");
+                self.physical.record_binding_directory_release(bytes);
+            }
             self.lifecycle = ServiceLifecycle::Closed;
         }
     }
@@ -957,14 +1127,40 @@ impl ServiceInner {
         NativeTextRequest::Bypass(NativeTextTerminal::InvalidSourceIdentity)
     }
 
-    fn close(&self) {
-        let products = lock(&self.state).begin_close();
+    fn close(self: &Arc<Self>) {
+        let (bindings, products) = {
+            let mut state = lock(&self.state);
+            let mut bindings = Vec::new();
+            for index in 0..state.bindings.len() {
+                let slot = std::mem::replace(&mut state.bindings[index], BindingSlot::Free);
+                match slot {
+                    BindingSlot::Owned(binding) => {
+                        state.bindings[index] = BindingSlot::Retiring;
+                        state.retiring_bindings += 1;
+                        bindings.push(binding);
+                    }
+                    BindingSlot::Opening => {
+                        state.bindings[index] = BindingSlot::Retiring;
+                        state.retiring_bindings += 1;
+                    }
+                    other => state.bindings[index] = other,
+                }
+            }
+            (bindings, state.begin_close())
+        };
+        for binding in bindings {
+            binding.arm_retirement(Arc::clone(self));
+            drop(binding);
+        }
         for product in products {
-            let actual = product.actual.retained;
-            // The product RAII owner releases its artifact and P3 physical
-            // actual-byte ledger before the admission reservation is retired.
-            drop(product);
-            lock(&self.state).release_retiring_product(actual);
+            if let Some(StoredArtifact::Production(owner)) = &product.artifact {
+                owner.arm_retirement(Arc::clone(self));
+                drop(product);
+            } else {
+                let actual = product.actual.retained;
+                drop(product);
+                lock(&self.state).release_retiring_product(actual);
+            }
         }
     }
 }
@@ -1074,7 +1270,9 @@ impl BuildProduct {
         actual: BuildActual,
         accounting: BuildProductAccounting,
     ) -> Self {
-        accounting.record_creation(actual);
+        if !matches!(&artifact, StoredArtifact::Production(_)) {
+            accounting.record_creation(actual);
+        }
         Self {
             source,
             artifact_key,
@@ -1089,8 +1287,11 @@ impl Drop for BuildProduct {
     fn drop(&mut self) {
         // Release the physical artifact first. The P3 retained-product ledger
         // remains live until map ownership has run its P2 terminal path.
+        let shared = matches!(&self.artifact, Some(StoredArtifact::Production(_)));
         drop(self.artifact.take());
-        self.accounting.record_release(self.actual);
+        if !shared {
+            self.accounting.record_release(self.actual);
+        }
     }
 }
 
@@ -1196,11 +1397,32 @@ impl NativeCodeService {
         pairing: Option<NativeCodeBackendWitness>,
     ) -> Self {
         let physical = StorePhysicalAccounting::default();
+        let mut state = StoreState::new(limits, physical);
+        if pairing.is_some() {
+            let capacity = limits.capacity().max_entries().get();
+            let mut slots = Vec::new();
+            if slots.try_reserve_exact(capacity).is_ok() {
+                slots.resize_with(capacity, || BindingSlot::Free);
+                let slots = slots.into_boxed_slice();
+                let bytes = allocation_bytes::<BindingSlot>(slots.len());
+                match state.reservation.reserve_binding_metadata(limits, bytes) {
+                    Ok(reservation) => {
+                        state.reservation = reservation;
+                        state.binding_directory_bytes = bytes;
+                        state.bindings = slots;
+                        state.physical.record_binding_directory_creation(bytes);
+                    }
+                    Err(_) => state.lifecycle = ServiceLifecycle::Closed,
+                }
+            } else {
+                state.lifecycle = ServiceLifecycle::Closed;
+            }
+        }
         let inner = Arc::new(ServiceInner {
             plan,
             accounting: ArtifactAccountingScope::new(),
             product_accounting: BuildProductAccounting::default(),
-            state: Mutex::new(StoreState::new(limits, physical)),
+            state: Mutex::new(state),
         });
         let (sender, receiver) = mpsc::sync_channel(limits.capacity().max_inflight_builds().get());
         let worker_inner = Arc::downgrade(&inner);
@@ -1310,6 +1532,121 @@ impl NativeCodeService {
     #[cfg(test)]
     fn disconnect_worker(&self) {
         lock(&self.sender).take();
+    }
+
+    /// Bind the retained original packet to this exact callable generation.
+    /// This does not admit a native invocation or retain an idle callable owner.
+    pub(crate) fn bind_callable(
+        &self,
+        code_server: &mut dreamvm_code_server::CodeServer,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+    ) -> Result<CodeBindingLease, SelectedBindingError> {
+        use SelectedBindingError as Error;
+        let source = match callable.module().module().metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            BeamSourceIdentity::Synthetic => return Err(Error::Source),
+        };
+        let pairing = self._pairing.as_ref().ok_or(Error::Unavailable)?;
+        let open = {
+            let mut state = lock(&self.inner.state);
+            if state.lifecycle != ServiceLifecycle::Open {
+                return Err(Error::Closed);
+            }
+            for slot in &state.bindings {
+                if let BindingSlot::Owned(binding) = slot {
+                    if binding
+                        .admission
+                        .as_ref()
+                        .expect("live exact admission")
+                        .matches_callable_activation(callable)
+                    {
+                        return Ok(CodeBindingLease {
+                            binding: Arc::clone(binding),
+                        });
+                    }
+                }
+            }
+            let index = state.find_entry(source).ok_or(Error::Unavailable)?;
+            let artifact = match &state.entry(index).state {
+                EntryState::Owned { product, .. } => match &product.artifact {
+                    Some(StoredArtifact::Production(artifact)) => Arc::clone(artifact),
+                    _ => return Err(Error::Unavailable),
+                },
+                EntryState::Building { .. } => return Err(Error::Unavailable),
+            };
+            let slot = state
+                .bindings
+                .iter()
+                .position(|slot| matches!(slot, BindingSlot::Free))
+                .ok_or(Error::Capacity)?;
+            let bytes = u64::try_from(size_of::<SelectedBinding>()).map_err(|_| Error::Capacity)?;
+            let reservation = state
+                .reservation
+                .reserve_binding_metadata(state.limits, bytes)
+                .map_err(|_| Error::Capacity)?;
+            state.reservation = reservation;
+            state.bindings[slot] = BindingSlot::Opening;
+            BindingOpen {
+                inner: Arc::clone(&self.inner),
+                artifact,
+                slot,
+                bytes,
+                committed: false,
+            }
+        };
+        let packet = open
+            .artifact
+            .statepoints
+            .as_ref()
+            .expect("retained original packet");
+        for member in packet.execution() {
+            member
+                .bind(callable.module().module())
+                .map_err(|_| Error::Source)?;
+        }
+        let reject = |refusal: dreamvm_code_server::NativeGenerationBindingRefusal| {
+            drop(refusal.request);
+            Error::Generation(refusal.reason)
+        };
+        let claim = code_server
+            .prepare_native_generation_binding(callable, pairing.prepare_generation_join())
+            .map_err(reject)?;
+        let admission = code_server
+            .finish_native_generation_binding(claim)
+            .map_err(reject)?;
+        if !admission.matches_callable_activation(callable) {
+            return Err(Error::Source);
+        }
+        let mut open = open;
+        let mut state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return Err(Error::Closed);
+        }
+        if !matches!(state.bindings[open.slot], BindingSlot::Opening) {
+            return Err(Error::Closed);
+        }
+        let index = state.find_entry(source).ok_or(Error::Unavailable)?;
+        let belongs = matches!(&state.entry(index).state,
+            EntryState::Owned { product, .. } if matches!(&product.artifact,
+                Some(StoredArtifact::Production(artifact)) if Arc::ptr_eq(artifact, &open.artifact)));
+        if !belongs {
+            return Err(Error::Unavailable);
+        }
+        let binding = Arc::new(SelectedBinding {
+            artifact: Some(Arc::clone(&open.artifact)),
+            admission: Some(admission),
+            slot: open.slot,
+            control_bytes: open.bytes,
+            accounting: self.inner.product_accounting.clone(),
+            retirement: Mutex::new(None),
+        });
+        self.inner
+            .product_accounting
+            .record_binding_creation(open.bytes);
+        state.bindings[open.slot] = BindingSlot::Owned(Arc::clone(&binding));
+        open.committed = true;
+        drop(state);
+        Ok(CodeBindingLease { binding })
     }
 
     #[cfg(test)]
@@ -1454,9 +1791,7 @@ fn build_product(
             let mut actual = build_actual(actuals)?;
             let packet_bytes = statepoints
                 .retained_heap_bytes()
-                .and_then(|bytes| {
-                    bytes.checked_add(size_of::<OwnedIntegerRecursionStatepoints>() as u64)
-                })
+                .and_then(|bytes| bytes.checked_add(size_of::<SelectedArtifactOwner>() as u64))
                 .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
             let metadata = actual
                 .retained
@@ -1473,14 +1808,19 @@ fn build_product(
                 .transient_build_bytes
                 .checked_add(packet_bytes)
                 .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
+            inner.product_accounting.record_creation(actual);
+            let owner = Arc::new(SelectedArtifactOwner {
+                text: Some(artifact),
+                statepoints: Some(statepoints),
+                actual,
+                accounting: inner.product_accounting.clone(),
+                retirement: Mutex::new(None),
+            });
             Ok((
                 BuildProduct::new(
                     request.source,
                     key.digest(),
-                    StoredArtifact::Production {
-                        artifact,
-                        statepoints,
-                    },
+                    StoredArtifact::Production(owner),
                     actual,
                     inner.product_accounting.clone(),
                 ),
@@ -2000,8 +2340,34 @@ mod tests {
             "the owned store index uses the worker-produced exact artifact digest"
         );
 
+        let retained = {
+            let state = lock(&service.inner.state);
+            let index = state.find_entry(match module.metadata.source_identity {
+                BeamSourceIdentity::RawBeam(source) => source,
+                BeamSourceIdentity::Synthetic => panic!("raw fixture"),
+            });
+            let index = index.expect("owned fixture entry");
+            match &state.entry(index).state {
+                EntryState::Owned { product, .. } => match &product.artifact {
+                    Some(StoredArtifact::Production(owner)) => Arc::clone(owner),
+                    _ => panic!("selected original packet owner"),
+                },
+                _ => panic!("owned fixture"),
+            }
+        };
         drop(waiter);
         service.close();
+        assert_eq!(service.snapshot().lifecycle, ServiceLifecycle::Closing);
+        assert_eq!(service.snapshot().product_accounting.products_released, 0);
+        assert!(
+            !retained
+                .statepoints
+                .as_ref()
+                .expect("original packet remains live")
+                .execution()
+                .is_empty()
+        );
+        drop(retained);
         let closed = service.snapshot();
         assert_eq!(closed.reservation, VmNativeTextReservation::empty());
         assert_eq!(closed.product_accounting.products_created, 1);

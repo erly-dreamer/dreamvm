@@ -1757,3 +1757,32 @@ required key commitments, exact actual adapter requirements and recomputed
 layout fingerprint. The manifest's selected graph and existing physical ELF
 and relocation checks remain required before mapping. This admission creates
 an owned sealed artifact; it grants no invocation or generation authority.
+
+### Shared selected artifacts and exact generation bindings
+
+A shared selected owner retains the original statepoint packet and sole safely
+loaded text owner. Its physical accounting ends only after its final holder
+releases both. Closing extracts all admitted bindings and products from the
+store, then arms their reservation retirement outside the store lock. Idle
+bindings retain exact native admission with a weak callable identity; only an
+actual activation holds an ordinary callable-generation lease.
+
+Paired services preallocate a bounded binding directory at the configured
+entry ceiling and charge its actual requested payload once. Each distinct
+exact generation can retain a separately charged binding control owner while
+sharing the same artifact and original packet. BindingOpen reserves a slot
+before the one-shot code-server claim, binds every original semantic member to
+the activated module, and commits only after late generation and service-open
+checks. Exact activation matching uses the code-server admission's matcher.
+There is no raw generation comparison or idle callable activation owner.
+
+Rejection and failed final insertion drop unadmitted owners with retirement
+unarmed, including rejection under the store lock. Building-entry rejection
+cannot remove admitted artifacts. Current admitted removal occurs only through
+close extraction; bindings removed while an artifact remains stored cannot be
+its final holder. Closing preserves slot and byte reservations until every
+extracted binding and artifact holder drops. Any future eviction must use the
+same extraction and outside-lock retirement path. Requested owned payloads
+are charged; allocator rounding and opaque standard-library Arc control
+layout remain explicitly unavailable. This does not certify a compiler-wide
+transient allocation peak or authorize invocation.

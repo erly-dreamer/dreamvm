@@ -537,3 +537,10 @@ closed required reconstruction and layout key fields. Its full manifest,
 placement, inventory and physical ledger validations remain required. A
 selected descriptor grants physical artifact ownership only, with generation
 binding and scheduled execution admitted separately by their owners.
+
+Binding directory and per-generation control payloads use checked retained
+metadata reservation and release operations. These operations add no map,
+artifact entry, build permit, generation identity or execution authority. They
+apply the existing metadata and total retained-byte ceilings and preserve typed
+limit and arithmetic refusal. The backend separately bounds binding slots and
+retains each actual control reservation through its final owner.
