@@ -3071,3 +3071,15 @@ batch; no action is recomputed to reach the scheduler. The original step bound
 and reduction budget also escape as produced progress. Nonfitting point roots
 stay inventoried with their original receipt. Other map BIF completion modes
 retain their original settlement.
+
+The scoped term-control consumer lends the original ProcessImpl and current
+ProcessTermScope through ProcessTermContext. Its typed site selects only the
+original instruction's primitive family; operands come from the retained
+executing owner. Map admission and fitting settlement, tuple projection and
+fitting tuple construction reuse their original consumers. Workspace barriers
+refuse before effects. A miss carries the original request and prepared
+progress; a completed partial map point repeats only the original retained
+opcode cursor. Heap-check misses retain the original live extent. Return
+continues through original native terminal and caller custody rather than
+popping a second frame. This consumer remains inactive until the sealed
+source, poll and debit packet and exact pending-result seating join it.
