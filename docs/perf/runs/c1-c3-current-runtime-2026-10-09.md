@@ -1239,3 +1239,52 @@ transition at 2.30 percent. Host-operation sender capture and sender drop have
 allocation work for source review; they are not inclusive caller attribution or
 proof that those contracts can be removed. Raw profile records are
 `single-cons-ring-profile.{data,log,txt}`.
+
+## Exact native small-interval membership
+
+Actual mutual native assembly keeps scalar banks, fuel and parent count in
+registers; it does not reveal repeated recursive stack spills. Required canonical
+parent loads, return coordinates and epoch polls remain. The two-bound arithmetic
+guard materializes two comparisons and combines their Boolean results. Exact
+wrapping interval translation replaces that guard with one unsigned comparison
+without omitting either bound or adding inferred facts. Original independently
+proved single-bound guards remain unchanged.
+
+The ordinary release executable SHA-256 is
+`5bbf20e209dde7bad3b5f79d19ab5679d4f634a6733863c53975c71022646e3c`.
+Affected native checks and all-target backend clippy pass, including real-BEAM
+overflow deopt, yield/resume, parent-capacity deopt and object emission.
+
+Three quiet CPU-2 interleaved rounds match answers against the adjacent lexical
+cons executable, pre-arc DREAM and pinned OTP.
+
+| Command | Current median ms | Preceding median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 243 | 243 | 101 | 140 |
+| Mutual recursion | 154 | 160 | 65 | 100 |
+| Tail chain | 275 | 281 | 157 | 190 |
+
+Current/preceding samples are fib 238/243/320 versus 231/243/290 ms, mutual
+142/154/156 versus 143/160/161 ms, and tail 272/275/276 versus
+280/281/282 ms. Fib and mutual samples overlap; tail's median decreases by
+2.14 percent. These command observations do not attribute gain to instruction
+count alone.
+
+The unchanged boot-subtracted counter harness uses mutual input 40 and tail
+input 100,000,000 with three repetitions.
+
+| Row | Current instructions | Preceding instructions | Current cycles | Preceding cycles | Current OTP cycles |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Mutual recursion | 28.710 B | 29.038 B | 7.353 B | 7.360 B | 2.611 B |
+| Tail chain | 3.078 B | 3.078 B | 0.836 B | 0.839 B | 0.518 B |
+
+Mutual instructions decrease by 1.13 percent with little cycle change. Tail
+instructions remain unchanged; its cycle change is also small. The preceding
+OTP cycle observations are 2.639 B and 0.516 B. Neither native row meets its
+recovery ceiling. Do not widen the modest arithmetic result into a claim of
+structural recovery.
+
+External records are `unsigned-interval-source-identity.txt`,
+`unsigned-interval-focused.log`, `unsigned-interval-clippy.log`,
+`*-unsigned-interval-wall.log`, `unsigned-interval-{current,previous}-counters.log`,
+their replay files, and `single-cons-mutual-native-body.log`.
