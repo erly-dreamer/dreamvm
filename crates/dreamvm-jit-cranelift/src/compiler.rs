@@ -16167,17 +16167,17 @@ mod tests {
             (
                 "plan",
                 digest(format!("{plan:#?}").as_bytes()).to_string(),
-                "2055e2efa35c54ea094a5905c11d9ad48ed8c91c3c2605ec31db1ac8f7c7541b",
+                "965abdb4f042ea11c896ab12f81131b387f14c43222782d3a2013e8d22d0fd75",
             ),
             (
                 "object",
                 digest(product.object()).to_string(),
-                "f536d25bb39c760a4cad28d01cc1df80f366e24febd7381b8b931c0c400a0151",
+                "91f29738a4db7e05f1c6bccc927f20ce9c95b39a04c91ec8d682c61de101c181",
             ),
             (
                 "manifest",
                 digest(&manifest).to_string(),
-                "e573b5353b2673676396670c0af550c43c8d4b2f799de64474cca5f6f83947cd",
+                "d4c78c92148f6799029a90a4dc97c0e02dcec23d7d54e23385ed2924c0e12d98",
             ),
         ]
         .into_iter()
@@ -16862,9 +16862,9 @@ mod tests {
             key_bytes: 328,
             key_sha256: "61eeac561fb599794ffeb60ca284d9e6a9b1b0bccc137c4f9f9f275537293de6",
             object_bytes: 2_392,
-            object_sha256: "06ae0d2d2b9926237b588579add2b85805e466d2156d1116e218facd4f5294fa",
+            object_sha256: "50c447230d2ad16dc2d212bca5299bd1caec88f84b65d09822602775c696b6b6",
             manifest_bytes: 668,
-            manifest_sha256: "8a2d9501b4ca4e85fdaaac91a325c8aad83c48124cf0e3e56354f9178a378ab7",
+            manifest_sha256: "f9c37131d1bb0210952b98911e69e43d8821590cdf4703da40870af827e87103",
             definition_descriptor_count: 5,
             definition_descriptor_sha256: "27f5b435e8a7b2eb40f9fb58cd5fdf4411679519e031c5ee1a9714cc887a6a58",
             relocation_count: 0,
@@ -16874,11 +16874,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "rec_mutual",
             key_bytes: 328,
-            key_sha256: "84f019712960af5dbb93b43fb46f77a95420064f0b096c6ce098a37ec37c553c",
+            key_sha256: "5de4b31f84bb0626a6b95ade98fd1b4109a6043db759d8b3f2be942aa470ef3b",
             object_bytes: 23_296,
-            object_sha256: "8321de623b1983ad72f020095fc06ca9c82a1df5c233548b76a3b23bf6a98533",
+            object_sha256: "1133be1daa9d63fe6c6f3467f59e9cc15d48196cfd141460dc0436ab0f272b54",
             manifest_bytes: 1_611,
-            manifest_sha256: "efa65e3a86d80b4183067b74cd1970f5fd9ec993e01741036f740b0e35ff4d13",
+            manifest_sha256: "fc11704ba64fb106d4f7867ddec698d6034602585f909d3c539bafe9e3297e08",
             definition_descriptor_count: 19,
             definition_descriptor_sha256: "8f61a9bdec8ba9f5a63f17865a557a588aedde31bc67d17a0d080e87c2d7b4ac",
             relocation_count: 13,
@@ -16888,11 +16888,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "sieve",
             key_bytes: 328,
-            key_sha256: "41afd97ed459c10c7b8ba8933fe417d629bc1b45d40459bb93e60fbe18168761",
+            key_sha256: "f84543ce2b10f9f8ba13537bfc7d110b2491f76eaf1d9287eecc80f96111c7ef",
             object_bytes: 2_040,
-            object_sha256: "81d7cd4e21bae4e2acee8612771a5acd33ad75d9236b082c40d06a42c1fbc415",
+            object_sha256: "f0f97547ad59a2f24eaf295644f3c0dc44d124ddf92e5a615bc3bb71d6f7baa5",
             manifest_bytes: 599,
-            manifest_sha256: "534d5b7f777cc5e7c1885d35f6cd3484d1f157131923654143b979f47896a378",
+            manifest_sha256: "e20948cc0937131504a09c49714c515254d04efc359c617c8ab3f0b52a3d18bb",
             definition_descriptor_count: 2,
             definition_descriptor_sha256: "147c4d98d9ec54809030e0de5a721d257cc7a45a5991311665ad9b22f8f697b7",
             relocation_count: 1,
@@ -16902,11 +16902,11 @@ mod tests {
         BaseArtifactGolden {
             fixture: "jit_shared_callout_literals",
             key_bytes: 328,
-            key_sha256: "5b08a0f77f8a57b9a6257d8c8a020eab4bd78c1fa56f1d420305d2b77f6c4edd",
+            key_sha256: "96fd6d117d68d722f6a5506a1c273cf1ade67192d68c5651c62928bb26c813f5",
             object_bytes: 6_440,
-            object_sha256: "f536d25bb39c760a4cad28d01cc1df80f366e24febd7381b8b931c0c400a0151",
+            object_sha256: "91f29738a4db7e05f1c6bccc927f20ce9c95b39a04c91ec8d682c61de101c181",
             manifest_bytes: 1_109,
-            manifest_sha256: "e573b5353b2673676396670c0af550c43c8d4b2f799de64474cca5f6f83947cd",
+            manifest_sha256: "d4c78c92148f6799029a90a4dc97c0e02dcec23d7d54e23385ed2924c0e12d98",
             definition_descriptor_count: 5,
             definition_descriptor_sha256: "4d414cc522a383ea5b0e6b1b0280db24e84cd32682c304047996a5d95548cd06",
             relocation_count: 3,
@@ -17328,7 +17328,7 @@ mod tests {
             material_payload_bytes: 0,
             relocation_field_bytes: 0,
             p1_build_scratch_peak_bytes: 1_336,
-            p2_seal_scratch_peak_bytes: 1_456,
+            p2_seal_scratch_peak_bytes: 1_536,
             transient_peak_bytes: 3_728,
         },
         TextArtifactBudgetGolden {
@@ -17360,7 +17360,7 @@ mod tests {
             material_payload_bytes: 0,
             relocation_field_bytes: 52,
             p1_build_scratch_peak_bytes: 5_550,
-            p2_seal_scratch_peak_bytes: 3_624,
+            p2_seal_scratch_peak_bytes: 3_704,
             transient_peak_bytes: 28_846,
         },
         TextArtifactBudgetGolden {
@@ -17392,7 +17392,7 @@ mod tests {
             material_payload_bytes: 0,
             relocation_field_bytes: 4,
             p1_build_scratch_peak_bytes: 804,
-            p2_seal_scratch_peak_bytes: 1_264,
+            p2_seal_scratch_peak_bytes: 1_344,
             transient_peak_bytes: 2_844,
         },
         TextArtifactBudgetGolden {
@@ -17431,7 +17431,7 @@ mod tests {
             material_payload_bytes: 254,
             relocation_field_bytes: 12,
             p1_build_scratch_peak_bytes: 3_064,
-            p2_seal_scratch_peak_bytes: 2_360,
+            p2_seal_scratch_peak_bytes: 2_440,
             transient_peak_bytes: 9_504,
         },
     ];
@@ -17523,7 +17523,12 @@ mod tests {
             assert_eq!(actuals.material_count == 0, golden.material.is_none());
             assert_eq!(actuals.relocation_count, golden.relocation_field_bytes / 4);
             assert_budget_map(actuals.text, golden.text, golden.fixture);
-            assert_eq!(actuals.material.is_some(), golden.material.is_some());
+            assert_eq!(
+                actuals.material.is_some(),
+                golden.material.is_some(),
+                "{} budget",
+                golden.fixture
+            );
             if let (Some(actual), Some(expected)) = (actuals.material, golden.material) {
                 assert_budget_map(actual, expected, golden.fixture);
             }
@@ -17533,66 +17538,122 @@ mod tests {
                 + golden.material.map_or(0, |material| material.mapped_bytes);
             let expected_content = golden.text.content_bytes
                 + golden.material.map_or(0, |material| material.content_bytes);
-            assert_eq!(actuals.logical_bytes, expected_logical);
-            assert_eq!(actuals.mapped_bytes, expected_mapped);
-            assert_eq!(actuals.padding_bytes, expected_mapped - expected_content);
             assert_eq!(
-                actuals.metadata.canonical_descriptor_bytes,
-                golden.canonical_descriptor_bytes
-            );
-            assert_eq!(actuals.metadata.canonical_key_bytes, 328);
-            assert_eq!(
-                actuals.metadata.section_inventory_bytes,
-                golden.section_inventory_bytes
+                actuals.logical_bytes, expected_logical,
+                "{} budget",
+                golden.fixture
             );
             assert_eq!(
-                actuals.metadata.definition_inventory_bytes,
-                golden.definition_inventory_bytes
+                actuals.mapped_bytes, expected_mapped,
+                "{} budget",
+                golden.fixture
             );
             assert_eq!(
-                actuals.metadata.material_inventory_bytes,
-                golden.material_inventory_bytes
+                actuals.padding_bytes,
+                expected_mapped - expected_content,
+                "{} budget",
+                golden.fixture
             );
             assert_eq!(
-                actuals.metadata.relocation_inventory_bytes,
-                golden.relocation_inventory_bytes
+                actuals.metadata.canonical_descriptor_bytes, golden.canonical_descriptor_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.metadata.canonical_key_bytes, 328,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.metadata.section_inventory_bytes, golden.section_inventory_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.metadata.definition_inventory_bytes, golden.definition_inventory_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.metadata.material_inventory_bytes, golden.material_inventory_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.metadata.relocation_inventory_bytes, golden.relocation_inventory_bytes,
+                "{} budget",
+                golden.fixture
             );
             // The closed product enum now has a discriminant. Its descriptor
             // field adds eight aligned bytes to the original schema owner.
-            assert_eq!(actuals.metadata.schema_owner_bytes, 520);
-            assert_eq!(actuals.metadata.concrete_owner_bytes, 104);
             assert_eq!(
-                actuals.metadata.retained_schema_bytes,
-                golden.retained_schema_bytes
+                actuals.metadata.schema_owner_bytes, 520,
+                "{} budget",
+                golden.fixture
             );
             assert_eq!(
-                actuals.metadata.retained_heap_bytes,
-                golden.retained_heap_bytes
-            );
-            assert_eq!(actuals.metadata.source_map_bytes, 0);
-            assert_eq!(actuals.metadata.platform_unwind_bytes, 0);
-            assert_eq!(
-                actuals.retained_requested_bytes,
-                golden.retained_requested_bytes
+                actuals.metadata.concrete_owner_bytes, 104,
+                "{} budget",
+                golden.fixture
             );
             assert_eq!(
-                actuals.material_payload_bytes,
-                golden.material_payload_bytes
+                actuals.metadata.retained_schema_bytes, golden.retained_schema_bytes,
+                "{} budget",
+                golden.fixture
             );
             assert_eq!(
-                actuals.relocation_field_bytes,
-                golden.relocation_field_bytes
+                actuals.metadata.retained_heap_bytes, golden.retained_heap_bytes,
+                "{} budget",
+                golden.fixture
             );
             assert_eq!(
-                actuals.p1_build_scratch_peak_bytes,
-                golden.p1_build_scratch_peak_bytes
+                actuals.metadata.source_map_bytes, 0,
+                "{} budget",
+                golden.fixture
             );
             assert_eq!(
-                actuals.p2_seal_scratch_peak_bytes,
-                golden.p2_seal_scratch_peak_bytes
+                actuals.metadata.platform_unwind_bytes, 0,
+                "{} budget",
+                golden.fixture
             );
-            assert_eq!(actuals.transient_peak_bytes, golden.transient_peak_bytes);
-            assert_eq!(actuals.unavailable_costs, TEXT_ARTIFACT_UNAVAILABLE_COSTS);
+            assert_eq!(
+                actuals.retained_requested_bytes, golden.retained_requested_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.material_payload_bytes, golden.material_payload_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.relocation_field_bytes, golden.relocation_field_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.p1_build_scratch_peak_bytes, golden.p1_build_scratch_peak_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            // The manifest owns its key, including the closed product-input
+            // enum and selected product discriminant. Their aligned owner
+            // growth adds 80 bytes to the exact P2 scratch inventory.
+            assert_eq!(
+                actuals.p2_seal_scratch_peak_bytes, golden.p2_seal_scratch_peak_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.transient_peak_bytes, golden.transient_peak_bytes,
+                "{} budget",
+                golden.fixture
+            );
+            assert_eq!(
+                actuals.unavailable_costs, TEXT_ARTIFACT_UNAVAILABLE_COSTS,
+                "{} budget",
+                golden.fixture
+            );
             assert_eq!(
                 observation.slack,
                 Some(TextArtifactBudgetSlack {
@@ -17602,7 +17663,9 @@ mod tests {
                     sealed_metadata_bytes: unavailable,
                     retained_requested_bytes: unavailable,
                     transient_build_bytes: unavailable,
-                })
+                }),
+                "{} budget",
+                golden.fixture
             );
 
             let map_count = if golden.material.is_some() { 2 } else { 1 };
