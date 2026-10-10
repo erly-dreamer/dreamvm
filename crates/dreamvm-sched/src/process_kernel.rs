@@ -24462,6 +24462,66 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
+        if let Some((target_pid, action, mut storage)) =
+            route.prepare_owner_local_message_copy(&mut self.context)
+        {
+            let from = dreamvm_resources::SelectedMessageFrom::Process(self.process().pid.clone());
+            let lease = self.context.state.term_domain_lease();
+            let mut published = false;
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let result = self.context.residents.with_stopped_peer_terms(
+                    &target_pid,
+                    |peer, mut target| {
+                        let Some((locator, batch)) = peer.inbox.prepare_same_owner_arrival(
+                            target.nil(), priority, from,
+                        ) else {
+                            return false;
+                        };
+                        let accepted = target.with_prepared_resident_graph_copy(
+                            source, lease, &[message], |copy| {
+                                let Some(copy) = copy else { return false; };
+                                peer.commit_owner_local_arrival_prepared_with_inbox(
+                                    route.owner_local_message_batch(batch),
+                                    &mut storage,
+                                    |inbox| {
+                                        let Some(slot) = inbox.prepare_same_owner_arrival_install(&locator) else {
+                                            return false;
+                                        };
+                                        let Ok(built) = copy.commit() else { return false; };
+                                        if slot.install(built).is_err() {
+                                            unreachable!("one prequalified copy fills its original receiver row");
+                                        }
+                                        true
+                                    },
+                                ).is_ok()
+                            },
+                        ).unwrap_or(false);
+                        if !accepted {
+                            peer.inbox.cancel_same_owner_arrival(&locator);
+                        }
+                        published = accepted;
+                        accepted
+                    },
+                );
+                if published {
+                    // The original receiver owns the arrival before restoration.
+                    // Never replay a send after that irreversible publication.
+                    self.context.residents.commit_pending(action);
+                    // As in the routed lane, a reported post-publication seat
+                    // refusal does not withdraw the accepted original arrival.
+                    drop(result);
+                }
+                published
+            }));
+            return match outcome {
+                Ok(true) => Err(()),
+                Ok(false) => Ok(route),
+                Err(incident) => {
+                    containment.terminal.holder_drop_panic = Some(incident);
+                    Err(())
+                }
+            };
+        }
         if route.same_owner_arrival_pid().is_none() {
             return Ok(route);
         }

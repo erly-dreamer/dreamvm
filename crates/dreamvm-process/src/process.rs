@@ -4996,6 +4996,31 @@ impl Process {
         prepared: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
         publish: impl FnOnce() -> bool,
     ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
+        self.commit_owner_local_arrival_prepared_with_inbox(batch, prepared, |_| publish())
+    }
+
+    /// Couple receiver-root publication to the original owner-local arrival.
+    /// The callback borrows the original Inbox after claim and frontier checks.
+    /// It must not allocate or unwind after publishing effects.
+    ///
+    /// # Errors
+    /// Returns the original batch when status, claim or frontier qualification
+    /// refuses, or when the callback declines before publication.
+    ///
+    /// # Panics
+    /// Panics if a fresh claim has no preadmitted storage, or the callback
+    /// invalidates the already qualified arrival contract.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the original unpublished arrival"
+    )]
+    pub fn commit_owner_local_arrival_prepared_with_inbox(
+        &mut self,
+        batch: crate::PreparedOwnerLocalArrivalBatch,
+        prepared: &mut Option<crate::PreparedOwnerLocalArrivalStorage>,
+        publish: impl FnOnce(&mut crate::Inbox) -> bool,
+    ) -> Result<bool, crate::PreparedOwnerLocalArrivalBatch> {
         if matches!(
             self.status,
             ProcessStatus::Exiting(_) | ProcessStatus::Exited
@@ -5012,7 +5037,7 @@ impl Process {
                 "a fresh local arrival retains prepared storage"
             );
         }
-        if !publish() {
+        if !publish(&mut self.inbox) {
             return Err(batch);
         }
         Ok(self

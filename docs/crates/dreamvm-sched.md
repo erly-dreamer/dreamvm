@@ -6180,3 +6180,14 @@ returns zero. This direct route starts only before any detach session exists
 and permits no collection or yield within the loans, so it preserves that
 zero additional work charge and the original send completion debit. Extending
 the graph families must retain their original charged progress protocol.
+
+An ordinary routes-disabled same-owner send can stage the selected fitting
+graph copy under one stopped-peer loan. Original local arrival storage and the
+receiver's Action ticket are admitted before that loan. The original arrival
+callback qualifies its claim and frontiers before committing the copied Inbox
+root and message batch. The peer is restored before the exact Action commits.
+A preparation or fitting miss cancels the empty Inbox row and retains the
+original route for detached fallback. An accepted arrival is never replayed
+following a seat incident. Self sends, unsupported graphs and active sequential
+trace propagation retain the existing fallback; this join does not enable
+shared routing or change the graph-copy ownership contract.

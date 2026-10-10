@@ -2585,3 +2585,10 @@ ingress guard before receiver writes, then fills the canonical Inbox root row
 and commits that same batch without allocation. Refusal recovers the original
 route and batch. Wake and claim qualification occur after the peer is restored;
 no heap word or independently reusable ingress receipt leaves this borrow.
+
+The routes-disabled owner-local graph-copy send uses the original local
+arrival storage and exact resident Action admission. Its publication callback
+borrows the original Inbox after the same status, claim and frontier checks as
+ordinary local delivery. Receiver-root installation and batch acceptance occur
+under that one receiver borrow. The old callback signature delegates to the
+same implementation, so no alternate arrival policy or ingress is introduced.
