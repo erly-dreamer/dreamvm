@@ -916,3 +916,10 @@ artifact and owned statepoint packet, complete the selected product and literal
 joins, and publish its own binding atomically. Existing admission leases keep
 their module owner alive through code-server retirement. New execution still
 requires the service's route admission and production scheduler RunLease.
+
+An original callable lease can mint a passive generation observer containing
+only a weak reference to its exact callable record. It compares an existing
+lease by allocation identity and observes record liveness without upgrading
+ownership. Retained observers add no activation, module, heap or execution
+permission and do not delay soft purge. Consumers own and account their
+observation metadata; compilation policy remains outside the code server.

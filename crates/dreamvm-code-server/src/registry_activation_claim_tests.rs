@@ -1692,3 +1692,43 @@ fn native_generation_binding_cutoff_revision_exhaustion_fails_closed() {
             .is_err()
     );
 }
+
+#[test]
+fn callable_generation_observer_does_not_pin_old_generation() {
+    let (mut harness, _backend, _service) = native_binding_harness();
+    let name = atom("callable_observer");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let callable = harness.server.admit_current_module(&name).unwrap();
+    let observer = callable.observe();
+    assert!(observer.matches(&callable));
+    assert!(observer.is_alive());
+    publish_native_binding_fixture(&mut harness, name.as_str(), "second");
+    let replacement = harness.server.admit_current_module(&name).unwrap();
+    assert!(!observer.matches(&replacement));
+    drop(callable);
+    assert_eq!(
+        harness
+            .server
+            .callable_generation_snapshot(&name, ModuleGeneration::Old)
+            .unwrap()
+            .live_leases,
+        0
+    );
+    let PrepareCallablePurge::Prepared(token) = prepare_fixture_purge(&mut harness.server, &name)
+    else {
+        panic!("passive observer permits old purge admission")
+    };
+    let crate::CodePermissionAdmission::Acquired(permission) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::Mutation)
+    else {
+        panic!("isolated observer law acquires purge permission")
+    };
+    harness
+        .server
+        .complete_old_callable_purge(&permission, &mut Some(token))
+        .expect("passive observer permits exact old purge completion");
+    permission.release().expect("release purge permission");
+    assert!(!harness.server.has_old_code(&name));
+    assert!(!observer.is_alive());
+}

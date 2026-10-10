@@ -1330,9 +1330,38 @@ pub struct CallableGenerationLease {
 }
 
 impl CallableGenerationLease {
+    /// Observe this exact generation without retaining an activation.
+    pub fn observe(&self) -> CallableGenerationObserver {
+        CallableGenerationObserver {
+            record: Arc::downgrade(&self.record),
+        }
+    }
+
     /// Borrow the exact module this activation may execute.
     pub fn module(&self) -> &ActivatedExecutionModule {
         &self.record.module
+    }
+}
+
+/// Passive identity and lifetime observation of an original callable generation.
+///
+/// This weak observation cannot recover a module or admit execution.
+#[doc(hidden)]
+pub struct CallableGenerationObserver {
+    record: Weak<CallableGenerationRecord>,
+}
+
+impl CallableGenerationObserver {
+    /// Compare with the exact allocation retained by an admitted activation.
+    pub fn matches(&self, lease: &CallableGenerationLease) -> bool {
+        Weak::ptr_eq(&self.record, &Arc::downgrade(&lease.record))
+    }
+
+    /// Observe whether the original generation still has a strong owner.
+    ///
+    /// This result may become stale immediately and grants no admission.
+    pub fn is_alive(&self) -> bool {
+        self.record.strong_count() != 0
     }
 }
 

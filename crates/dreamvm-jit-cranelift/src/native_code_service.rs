@@ -162,6 +162,10 @@ struct StorePhysicalSnapshot {
     outcome_slot_payload_bytes_released: u64,
     binding_directory_bytes_created: u64,
     binding_directory_bytes_released: u64,
+    #[cfg(feature = "execution-word-jit")]
+    cold_directory_bytes_created: u64,
+    #[cfg(feature = "execution-word-jit")]
+    cold_directory_bytes_released: u64,
     entry_slot_capacity: usize,
     outcome_slot_capacity: usize,
     free_entry_slot_capacity: usize,
@@ -247,6 +251,15 @@ impl StorePhysicalAccounting {
         let mut snapshot = lock(&self.snapshot);
         snapshot.entry_slot_payload_bytes_released = snapshot.entry_slot_payload_bytes_created;
         snapshot.outcome_slot_payload_bytes_released = snapshot.outcome_slot_payload_bytes_created;
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn record_cold_directory_creation(&self, bytes: u64) {
+        lock(&self.snapshot).cold_directory_bytes_created = bytes;
+    }
+    #[cfg(feature = "execution-word-jit")]
+    fn record_cold_directory_release(&self, bytes: u64) {
+        lock(&self.snapshot).cold_directory_bytes_released = bytes;
     }
 
     #[cfg(test)]
@@ -449,6 +462,16 @@ pub(crate) enum SelectedBindingError {
     Generation(dreamvm_code_server::NativeGenerationBindingRejection),
 }
 
+#[cfg(feature = "execution-word-jit")]
+const INTEGER_COLD_OBSERVATIONS: u8 = 8;
+#[cfg(feature = "execution-word-jit")]
+struct ColdEntryObservation {
+    generation: dreamvm_code_server::CallableGenerationObserver,
+    source: RawBeamSha256,
+    entry_ip: usize,
+    arity: u32,
+    count: u8,
+}
 enum BindingSlot {
     Free,
     Opening,
@@ -587,6 +610,10 @@ struct StoreState {
     retiring_bindings: usize,
     bindings: Box<[BindingSlot]>,
     binding_directory_bytes: u64,
+    #[cfg(feature = "execution-word-jit")]
+    cold_entries: Box<[Option<ColdEntryObservation>]>,
+    #[cfg(feature = "execution-word-jit")]
+    cold_directory_bytes: u64,
     reservation: VmNativeTextReservation,
     counters: NativeCodeServiceCounters,
     physical: StorePhysicalAccounting,
@@ -645,6 +672,10 @@ impl StoreState {
             retiring_bindings: 0,
             bindings: Box::new([]),
             binding_directory_bytes: 0,
+            #[cfg(feature = "execution-word-jit")]
+            cold_entries: Box::new([]),
+            #[cfg(feature = "execution-word-jit")]
+            cold_directory_bytes: 0,
             reservation: VmNativeTextReservation::empty(),
             counters: NativeCodeServiceCounters::default(),
             physical,
@@ -1049,6 +1080,17 @@ impl StoreState {
                     .expect("fixed directory retains exact requested payload");
                 self.physical.record_binding_directory_release(bytes);
             }
+            #[cfg(feature = "execution-word-jit")]
+            if self.cold_directory_bytes != 0 {
+                let bytes = self.cold_directory_bytes;
+                self.cold_entries = Box::new([]);
+                self.cold_directory_bytes = 0;
+                self.reservation = self
+                    .reservation
+                    .release_binding_metadata(bytes)
+                    .expect("fixed cold observations retain exact requested payload");
+                self.physical.record_cold_directory_release(bytes);
+            }
             self.lifecycle = ServiceLifecycle::Closed;
         }
     }
@@ -1442,20 +1484,42 @@ impl NativeCodeService {
         let mut state = StoreState::new(limits, physical);
         if pairing.is_some() {
             let capacity = limits.capacity().max_entries().get();
-            let mut slots = Vec::new();
-            if slots.try_reserve_exact(capacity).is_ok() {
+            let directories = (|| {
+                let mut slots = Vec::new();
+                slots.try_reserve_exact(capacity).ok()?;
                 slots.resize_with(capacity, || BindingSlot::Free);
                 let slots = slots.into_boxed_slice();
-                let bytes = allocation_bytes::<BindingSlot>(slots.len());
-                match state.reservation.reserve_binding_metadata(limits, bytes) {
-                    Ok(reservation) => {
-                        state.reservation = reservation;
-                        state.binding_directory_bytes = bytes;
-                        state.bindings = slots;
-                        state.physical.record_binding_directory_creation(bytes);
-                    }
-                    Err(_) => state.lifecycle = ServiceLifecycle::Closed,
+                let binding_bytes = allocation_bytes::<BindingSlot>(slots.len());
+                let bytes = binding_bytes;
+                #[cfg(feature = "execution-word-jit")]
+                let (cold, cold_bytes, bytes) = {
+                    let mut cold = Vec::new();
+                    cold.try_reserve_exact(capacity).ok()?;
+                    cold.resize_with(capacity, || None);
+                    let cold = cold.into_boxed_slice();
+                    let cold_bytes = allocation_bytes::<Option<ColdEntryObservation>>(cold.len());
+                    let total = bytes.checked_add(cold_bytes)?;
+                    (cold, cold_bytes, total)
+                };
+                let reservation = state
+                    .reservation
+                    .reserve_binding_metadata(limits, bytes)
+                    .ok()?;
+                #[cfg(feature = "execution-word-jit")]
+                {
+                    state.cold_entries = cold;
+                    state.cold_directory_bytes = cold_bytes;
+                    state.physical.record_cold_directory_creation(cold_bytes);
                 }
+                Some((slots, binding_bytes, reservation))
+            })();
+            if let Some((slots, binding_bytes, reservation)) = directories {
+                state.reservation = reservation;
+                state.bindings = slots;
+                state.binding_directory_bytes = binding_bytes;
+                state
+                    .physical
+                    .record_binding_directory_creation(binding_bytes);
             } else {
                 state.lifecycle = ServiceLifecycle::Closed;
             }
@@ -1585,6 +1649,52 @@ impl NativeCodeService {
     #[cfg(test)]
     fn disconnect_worker(&self) {
         lock(&self.sender).take();
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn observe_cold_integer_entry(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let BeamSourceIdentity::RawBeam(source) =
+            callable.module().module().metadata.source_identity
+        else {
+            return false;
+        };
+        let mut state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        for slot in &mut state.cold_entries {
+            if slot.as_ref().is_some_and(|row| !row.generation.is_alive()) {
+                *slot = None;
+            }
+        }
+        for slot in &mut state.cold_entries {
+            if let Some(row) = slot {
+                if row.generation.matches(callable)
+                    && row.source == source
+                    && row.entry_ip == entry_ip
+                    && row.arity == arity
+                {
+                    row.count = row.count.saturating_add(1).min(INTEGER_COLD_OBSERVATIONS);
+                    return row.count == INTEGER_COLD_OBSERVATIONS;
+                }
+            }
+        }
+        let Some(slot) = state.cold_entries.iter_mut().find(|slot| slot.is_none()) else {
+            return false;
+        };
+        *slot = Some(ColdEntryObservation {
+            generation: callable.observe(),
+            source,
+            entry_ip,
+            arity,
+            count: 1,
+        });
+        false
     }
 
     #[cfg(feature = "execution-word-jit")]
@@ -3015,6 +3125,7 @@ mod tests {
         bifs.extend_process_bif_resolver();
         let plan = production_plan(&bifs);
         let module = lowered_fixture_module("fib", &bifs);
+        let readback_module = lowered_fixture_module("apply_intercept_dispatch_test", &bifs);
         let source = match module.metadata.source_identity {
             BeamSourceIdentity::RawBeam(source) => source,
             _ => panic!("real fixture source"),
@@ -3146,20 +3257,32 @@ mod tests {
             counts.resumes > 0,
             "original yielded native control resumed: {counts:?}"
         );
+        // The pinned trace_info export is a NIF stub. The committed generic
+        // apply driver reaches the real process-BIF interception instead.
+        let readback_owner = scheduler
+            .activate_portable_module(readback_module)
+            .expect("original real apply driver publication");
         let info = scheduler
             .atom_table()
-            .intern("trace_info")
-            .expect("trace_info atom");
+            .intern("dynamic_apply")
+            .expect("generic apply atom");
         let entry = scheduler
             .prepare_selected_direct_entry(
                 info,
                 &[
-                    mfa,
-                    erly_etf::Term::Atom(erly_symbols::Atom::known("call_count")),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("erlang")),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("trace_info")),
+                    erly_etf::Term::List {
+                        elements: vec![
+                            mfa,
+                            erly_etf::Term::Atom(erly_symbols::Atom::known("call_count")),
+                        ],
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
                 ],
             )
-            .expect("actual trace readback cohort");
-        let driver = scheduler.spawn_activated_module(erlang, entry, Default::default());
+            .expect("actual trace readback apply cohort");
+        let driver = scheduler.spawn_activated_module(readback_owner, entry, Default::default());
         for _ in 0..5000 {
             match scheduler.run_one() {
                 RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == driver => {
@@ -3188,6 +3311,81 @@ mod tests {
             }
         }
         panic!("actual trace readback did not finish within bounded slots");
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn cold_integer_observations_are_exact_weak_and_budgeted() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let mut first = real_binding_harness(&plan);
+        let service = first.provider.upgrade().expect("original paired owner");
+        publish_real_binding_module(&mut first, Arc::clone(&module));
+        let callable = first
+            .server
+            .admit_current_module(module.module_name())
+            .expect("original callable");
+        let entry = module
+            .resolve_function(&erly_symbols::Atom::known("fib"), 1)
+            .expect("fib entry");
+        for _ in 0..7 {
+            assert!(!service.observe_cold_integer_entry(&callable, entry, 1));
+        }
+        assert!(service.observe_cold_integer_entry(&callable, entry, 1));
+        assert_eq!(
+            first
+                .server
+                .callable_generation_snapshot(
+                    module.module_name(),
+                    dreamvm_code_server::ModuleGeneration::Current
+                )
+                .unwrap()
+                .live_leases,
+            1
+        );
+        publish_real_binding_module(&mut first, Arc::clone(&module));
+        let replacement = first
+            .server
+            .admit_current_module(module.module_name())
+            .expect("replacement callable");
+        assert!(!service.observe_cold_integer_entry(&replacement, entry, 1));
+        assert_eq!(
+            lock(&service.inner.state)
+                .cold_entries
+                .iter()
+                .flatten()
+                .count(),
+            2
+        );
+        drop(callable);
+        drop(replacement);
+        drop(first.server);
+        let mut foreign = real_binding_harness(&plan);
+        publish_real_binding_module(&mut foreign, module);
+        let fresh = foreign
+            .server
+            .admit_current_module(&erly_symbols::Atom::known("fib"))
+            .expect("fresh exact callable");
+        assert!(!service.observe_cold_integer_entry(&fresh, entry, 1));
+        assert_eq!(
+            lock(&service.inner.state)
+                .cold_entries
+                .iter()
+                .flatten()
+                .count(),
+            1,
+            "expired passive identities are pruned"
+        );
+        let before = service.snapshot();
+        assert!(before.physical.cold_directory_bytes_created > 0);
+        service.close();
+        let after = service.snapshot();
+        assert_eq!(after.reservation, VmNativeTextReservation::empty());
+        assert_eq!(
+            after.physical.cold_directory_bytes_created,
+            after.physical.cold_directory_bytes_released
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]

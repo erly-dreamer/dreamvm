@@ -1877,3 +1877,17 @@ an actual generated interrupt exit followed by the exact bytecode Fibonacci
 result and positive original call-count readback. The count depends on the
 publication point; this law makes no deterministic midcall OTP count claim
 and does not replace the existing profile differential oracle.
+
+Cold local-call observation preserves the original compiler's eighth-call
+threshold. Its row types, directory storage and physical accounting compile
+only with the direct `execution-word-jit` feature; the default lifecycle
+composition allocates no observation directory. The paired service preadmits
+a fixed directory bounded by its existing entry ceiling; each row observes an
+exact callable generation weakly
+and records source, head, arity and a count saturated at eight. Ready sealed
+entries bypass this policy. Expired observations are pruned; directory
+capacity or storage refusal leaves execution in bytecode. These rows grant
+no eligibility, binding or invocation authority and cache no negative result.
+Their actual boxed payload is charged to the existing native control metadata
+gate and dropped before release. Unsupported arities are refused before
+observation or compiler work.

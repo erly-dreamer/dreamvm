@@ -72,11 +72,17 @@ impl NativeLocalCallEntryProbe for Executor {
         arity: u32,
         bifs: &BifTable,
     ) -> bool {
+        if !(1..=2).contains(&arity) {
+            return false;
+        }
         let Some(service) = self.service.upgrade() else {
             return false;
         };
         if service.integer_entry_ready(callable, entry_ip, arity) {
             return true;
+        }
+        if !service.observe_cold_integer_entry(callable, entry_ip, arity) {
+            return false;
         }
         let declaration = service
             .inner
