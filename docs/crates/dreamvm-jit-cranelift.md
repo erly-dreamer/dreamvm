@@ -1698,3 +1698,30 @@ inspection tests. The obsolete register-storage tournament is absent because its
 layout controls do not describe the selected runtime. Offline object emission
 and diagnostic inspection retain real fixture coverage. Scalar ABI
 layouts preserve historical artifact geometry without callable addresses.
+
+Private integer object emission includes an actual three-context entry adapter
+and its closed local call to the ten-argument body. Runtime, code and frame
+prefix headers are checked before body fields are loaded; incompatible or
+missing contexts refuse without reconstructing state. The physical draft uses
+fixed X/Y banks, a bounded two-word parent bank and the four-word exit output.
+These unpublished prefixes select no persistent product or runtime provider.
+The coordinated C5 product, real statepoint fingerprint, generation binding
+and consumed RunLease remain required before mapping can grant invocation.
+
+### Retaining integer statepoints through code generation
+
+The integer body draft's consuming `into_context_and_statepoints` seam validates
+actual original Cranelift publication, reload, parent and debit receipts before
+`ObjectModule::define_function` optimizes or legalizes their instruction IDs.
+It moves the existing semantic member vector into the native-statepoint owned
+packet, with canonical encoding checked on both sides of the ownership handoff.
+The returned Context is the exact function to emit; the packet is retained
+beside its resulting object. This avoids post-codegen validation against stale
+instruction IDs and avoids deep-cloning semantic IR for retention.
+
+The reconstruction digest includes complete ordered semantic members, current
+locations and frame extents, exact paid phase, source-derived resume coordinates
+and the parent return directory plus body-bank geometry. It does not identify
+machine bytes or entry-context geometry; the final product must bind those
+actual adapter and object facts separately. No product tag, invocation or
+runtime debit permit is selected by this compiler-local seam.

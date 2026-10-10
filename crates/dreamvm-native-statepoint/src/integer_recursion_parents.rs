@@ -58,8 +58,8 @@ pub enum IntegerRecursionParentRejection {
 pub struct IntegerRecursionParentSchema<'execution> {
     execution: &'execution [CompilerExecutionIr],
     actions: Vec<&'execution ExecutionAction>,
-    coordinate_directory: Vec<(u64, usize)>,
-    maximum_records: u32,
+    pub(super) coordinate_directory: Vec<(u64, usize)>,
+    pub(super) maximum_records: u32,
 }
 
 /// Verify the physical integer-recursion parent plan against exact semantic IR.

@@ -1,14 +1,13 @@
-//! First execution-word lowering operation for fused local recursion.
+//! Execution-word lowering for bounded fused local integer recursion.
 //!
-//! This draft emits a real cold publication path, independently of historical
-//! frame offsets and helpers. It is not an artifact product or a statepoint
-//! certificate. The enclosing emitter must supply an initialized X argument
-//! prefix and Y frame, charge its completed prefix, and later join these stores
-//! to exact semantic actions, reloads, runtime storage and binding authority.
-//! No executable address or invocation operation is provided here.
-//! The published inventory covers only the current member's arguments and
-//! initialized Y frame. Parent activations require their own process-owned
-//! spills and the later complete runtime root join; this draft supplies neither.
+//! The compiler checks real current-bank publications, reloads, reduction debits
+//! and repeated parked-parent records against exact semantic IR. The consuming
+//! integer-body seam retains that canonical packet before codegen rewrites the
+//! Context. A closed local entry adapter supplies the actual context fields.
+//!
+//! Runtime heap qualification, exact generation binding, consumed RunLease and
+//! executable-product admission still govern invocation. Compiler receipts and
+//! passive physical prefixes do not grant any of those authorities.
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -23,6 +22,7 @@ use dreamvm_ir::{
     InstructionReachability, Label, Register,
 };
 
+mod entry_adapter;
 mod integer_body;
 pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body};
 

@@ -322,3 +322,32 @@ this field as a complete compiler peak. Unavailable overhead is not fabricated.
   descriptor implementation.
 - `just gate` remains the commit checkpoint. Production generated execution is
   unchanged by this crate.
+
+### Owned integer recursion reconstruction
+
+The actual integer emitter seals its verified before-instruction descriptors
+before Cranelift mutates the original function during code generation. Sealing
+produces an opaque ownership handoff. Attaching the moved semantic member vector
+recomputes the canonical digest and rejects any difference without deep-cloning
+IR, actions or descriptor payloads. The resulting owned packet retains complete
+member IR, current-root descriptors, exact paid debit phases, resume selectors
+and the sorted repeated-parent return directory after the compiler context drops.
+Its current-bank and parent-record consumers preserve exact extent and active
+prefix checks. Raw words still require the term owner's qualified root loan.
+
+The packet digest uses SHA-256 over a versioned domain, explicit numeric variant
+tags, little-endian integers and length-prefixed byte strings and sequences.
+Member and node order, canonical MFA, raw source digest, all retained semantic
+uses/definitions/effects/statepoints/actions/transfers, current frame extent,
+root locations, paid phase, source-derived resume selector, bank widths, word
+size, metadata width, parent roles and bound are included. Synthetic source,
+missing semantic outcomes, handlers, internal subsites and unsupported semantic
+variants reject. Encoding has the same bounded member/instruction/site domain
+as the initial integer product. No Debug output or host-sized encoding enters
+the digest. Public ownership attachment has no descriptor or digest setter.
+
+This fingerprint is reconstruction identity, not executable generation
+identity. The compiler product must additionally bind the actual object,
+selected entry adapter and physical context geometry. Code binding and exact
+RunLease admission remain separate runtime authority joins. The existing whole
+operation schema certificate remains transient and its meaning is unchanged.

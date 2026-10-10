@@ -266,3 +266,609 @@ impl IntegerRecursionBeforeInstructionSchema<'_> {
             .ok_or(IntegerRecursionBeforeInstructionRejection::Binding)
     }
 }
+
+/// Owned reconstruction packet retained beside the generated machine object.
+///
+/// Exact semantic IR moves here without cloning. The fingerprint binds the
+/// versioned canonical source, frame, phase and parent layout; it grants no
+/// runtime generation or invocation authority.
+pub struct OwnedIntegerRecursionStatepoints {
+    execution: Vec<CompilerExecutionIr>,
+    sites: Vec<IntegerRecursionBeforeInstructionSite>,
+    parent_directory: Vec<(u64, usize)>,
+    maximum_records: u32,
+    fingerprint: [u8; 32],
+}
+
+/// Sealed owned descriptors awaiting the move of their exact semantic IR.
+/// Private construction computes the canonical digest before releasing its borrow.
+pub struct IntegerRecursionStatepointOwnership {
+    sites: Vec<IntegerRecursionBeforeInstructionSite>,
+    parent_directory: Vec<(u64, usize)>,
+    maximum_records: u32,
+    fingerprint: [u8; 32],
+}
+impl IntegerRecursionBeforeInstructionSchema<'_> {
+    /// Seal owned descriptor storage before releasing the original IR borrow.
+    ///
+    /// # Errors
+    /// Rejects facts outside the initial canonical semantic encoding.
+    pub fn seal_ownership(
+        self,
+    ) -> Result<IntegerRecursionStatepointOwnership, IntegerRecursionBeforeInstructionRejection>
+    {
+        let fingerprint = OwnedIntegerRecursionStatepoints::canonical_fingerprint(
+            self.execution,
+            &self.sites,
+            &self.parents.coordinate_directory,
+            self.parents.maximum_records,
+        )?;
+        Ok(IntegerRecursionStatepointOwnership {
+            sites: self.sites,
+            parent_directory: self.parents.coordinate_directory,
+            maximum_records: self.parents.maximum_records,
+            fingerprint,
+        })
+    }
+}
+impl IntegerRecursionStatepointOwnership {
+    /// Move exact semantic storage into the sealed packet without a deep clone.
+    ///
+    /// # Errors
+    /// Rejects any semantic difference from the sealed canonical digest.
+    pub fn attach_execution(
+        self,
+        execution: Vec<CompilerExecutionIr>,
+    ) -> Result<OwnedIntegerRecursionStatepoints, IntegerRecursionBeforeInstructionRejection> {
+        let actual = OwnedIntegerRecursionStatepoints::canonical_fingerprint(
+            &execution,
+            &self.sites,
+            &self.parent_directory,
+            self.maximum_records,
+        )?;
+        if actual != self.fingerprint {
+            return Err(IntegerRecursionBeforeInstructionRejection::Binding);
+        }
+        Ok(OwnedIntegerRecursionStatepoints {
+            execution,
+            sites: self.sites,
+            parent_directory: self.parent_directory,
+            maximum_records: self.maximum_records,
+            fingerprint: actual,
+        })
+    }
+}
+
+impl OwnedIntegerRecursionStatepoints {
+    /// Exact retained semantic members in compiler order.
+    pub fn execution(&self) -> &[CompilerExecutionIr] {
+        &self.execution
+    }
+    /// Canonical source, reconstruction, phase and parent digest.
+    pub const fn fingerprint(&self) -> &[u8; 32] {
+        &self.fingerprint
+    }
+    /// Exact cold-exit reconstruction descriptors in emitted order.
+    pub fn sites(&self) -> &[IntegerRecursionBeforeInstructionSite] {
+        &self.sites
+    }
+    /// Sorted parent return coordinates and canonical call-return ordinals.
+    pub fn parent_directory(&self) -> &[(u64, usize)] {
+        &self.parent_directory
+    }
+    /// Bound on repeated two-word parent records.
+    pub const fn maximum_parent_records(&self) -> u32 {
+        self.maximum_records
+    }
+    /// Compare complete original IR, independent of machine context lifetime.
+    ///
+    /// # Errors
+    /// Rejects any semantic member or ordering difference.
+    pub fn bind(
+        &self,
+        execution: &[CompilerExecutionIr],
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        if self.execution == execution {
+            Ok(())
+        } else {
+            Err(IntegerRecursionBeforeInstructionRejection::Binding)
+        }
+    }
+    /// Check the exact source and physical current-bank extents after codegen.
+    ///
+    /// # Errors
+    /// Rejects foreign sources or banks other than two X words and one Y word.
+    pub fn verify_current_frame(
+        &self,
+        source: InstructionSource,
+        running_x_words: usize,
+        spill_words: usize,
+    ) -> Result<&IntegerRecursionBeforeInstructionSite, IntegerRecursionBeforeInstructionRejection>
+    {
+        if running_x_words != 2 || spill_words != 1 {
+            return Err(IntegerRecursionBeforeInstructionRejection::Extent);
+        }
+        self.sites
+            .iter()
+            .find(|site| site.source == source)
+            .ok_or(IntegerRecursionBeforeInstructionRejection::Binding)
+    }
+    /// Verify active repeated records against the retained exact return directory.
+    ///
+    /// # Errors
+    /// Rejects capacity, full allocated extent or an unknown active coordinate.
+    pub fn verify_parent_records<'packet, 'words>(
+        &'packet self,
+        words: &'words [u64],
+        active: u32,
+        capacity: u32,
+    ) -> Result<
+        OwnedIntegerRecursionParentRecords<'packet, 'words>,
+        IntegerRecursionBeforeInstructionRejection,
+    > {
+        let extent = usize::try_from(capacity)
+            .ok()
+            .and_then(|n| n.checked_mul(2))
+            .ok_or(IntegerRecursionBeforeInstructionRejection::Extent)?;
+        if active > capacity || capacity > self.maximum_records || words.len() != extent {
+            return Err(IntegerRecursionBeforeInstructionRejection::Extent);
+        }
+        for record in words.chunks_exact(2).take(active as usize) {
+            if self
+                .parent_directory
+                .binary_search_by_key(&record[1], |(coordinate, _)| *coordinate)
+                .is_err()
+            {
+                return Err(IntegerRecursionBeforeInstructionRejection::Binding);
+            }
+        }
+        Ok(OwnedIntegerRecursionParentRecords {
+            packet: self,
+            words,
+            active,
+        })
+    }
+    fn canonical_fingerprint(
+        execution: &[CompilerExecutionIr],
+        sites: &[IntegerRecursionBeforeInstructionSite],
+        parent_directory: &[(u64, usize)],
+        maximum_records: u32,
+    ) -> Result<[u8; 32], IntegerRecursionBeforeInstructionRejection> {
+        if execution.len() > 4096
+            || sites.len() > 4096
+            || parent_directory.len() > 4096
+            || execution
+                .iter()
+                .try_fold(0usize, |sum, ir| sum.checked_add(ir.instructions().len()))
+                .is_none_or(|total| total > 4096)
+        {
+            return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+        }
+        use sha2::{Digest, Sha256};
+        let mut encoding = CanonicalIntegerEncoding(Sha256::new());
+        encoding
+            .0
+            .update(b"DREAM.integer-recursion.before-instruction.v1\0");
+        // Physical bank widths, word bytes, metadata width and parent roles.
+        for value in [2, 1, 8, 4, 2, 0, 1, u64::from(maximum_records)] {
+            encoding.word(value);
+        }
+        encoding.length(execution.len())?;
+        for execution in execution {
+            encoding.execution(execution)?;
+        }
+        encoding.length(sites.len())?;
+        for site in sites {
+            encoding.source(site.source)?;
+            encoding.word(u64::from(site.frame_words));
+            encoding.word(u64::from(site.debit.paid_reductions.is_some()));
+            encoding.word(u64::from(site.debit.paid_reductions.unwrap_or(0)));
+            // Resume selector and phase: zero denotes fresh entry, nonzero
+            // identifies this original source; paid sources resume after debit.
+            encoding.length(
+                site.source
+                    .offset
+                    .index()
+                    .checked_add(1)
+                    .ok_or(IntegerRecursionBeforeInstructionRejection::Phase)?,
+            )?;
+            encoding.length(site.roots.len())?;
+            for location in &site.roots {
+                let StatepointValue::TermRegister(register) = location.value else {
+                    return Err(IntegerRecursionBeforeInstructionRejection::Publication);
+                };
+                encoding.register(register);
+                let expected = match register {
+                    Register::X(index) => StatepointLocation::RunningXBank { index },
+                    Register::Y(_) => StatepointLocation::ActivationWordSpill {
+                        word: 0,
+                        representation: StatepointValueRepresentation::TermWord,
+                        mutability: StatepointLocationMutability::Writable,
+                    },
+                };
+                if location.location != expected {
+                    return Err(IntegerRecursionBeforeInstructionRejection::Publication);
+                }
+                // Fixed selected locations encode writable term roles, never
+                // caller-supplied arbitrary location representations.
+                encoding.word(match register {
+                    Register::X(_) => 1,
+                    Register::Y(_) => 2,
+                });
+                encoding.word(1);
+            }
+        }
+        encoding.length(parent_directory.len())?;
+        for (coordinate, ordinal) in parent_directory {
+            encoding.word(*coordinate);
+            encoding.length(*ordinal)?;
+        }
+        Ok(encoding.0.finalize().into())
+    }
+}
+
+struct CanonicalIntegerEncoding(sha2::Sha256);
+impl CanonicalIntegerEncoding {
+    fn word(&mut self, value: u64) {
+        use sha2::Digest;
+        self.0.update(value.to_le_bytes());
+    }
+    fn length(&mut self, value: usize) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        self.word(
+            u64::try_from(value)
+                .map_err(|_| IntegerRecursionBeforeInstructionRejection::Semantic)?,
+        );
+        Ok(())
+    }
+    fn bytes(&mut self, value: &[u8]) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        use sha2::Digest;
+        self.length(value.len())?;
+        self.0.update(value);
+        Ok(())
+    }
+    fn register(&mut self, value: Register) {
+        match value {
+            Register::X(n) => {
+                self.word(1);
+                self.word(u64::from(n));
+            }
+            Register::Y(n) => {
+                self.word(2);
+                self.word(u64::from(n));
+            }
+        }
+    }
+    fn source(
+        &mut self,
+        value: InstructionSource,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        use dreamvm_ir::BeamSourceIdentity;
+        if value.function.module.synthetic_generation().is_some() {
+            return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+        }
+        match value.function.module.source() {
+            BeamSourceIdentity::RawBeam(digest) => self.bytes(digest.as_bytes())?,
+            BeamSourceIdentity::Synthetic => {
+                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+            }
+        }
+        self.word(u64::from(value.function.entry.0));
+        self.length(value.offset.index())
+    }
+    fn execution(
+        &mut self,
+        execution: &CompilerExecutionIr,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        use dreamvm_ir::*;
+        self.source(InstructionSource {
+            function: execution.source,
+            offset: execution.instruction_range().start,
+        })?;
+        self.bytes(execution.function.module.as_str().as_bytes())?;
+        self.bytes(execution.function.function.as_str().as_bytes())?;
+        self.word(u64::from(execution.function.arity));
+        self.length(execution.instruction_range().end.index())?;
+        if !execution.unresolved_outcomes().is_empty() {
+            return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+        }
+        self.word(0);
+        self.length(execution.instructions().len())?;
+        for node in execution.instructions() {
+            self.source(node.source)?;
+            match &node.reachability {
+                InstructionReachability::Unreachable => self.word(0),
+                InstructionReachability::Reachable(state) => {
+                    self.word(1);
+                    self.frame(state.frame);
+                    if state.active_handler.is_some() {
+                        return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+                    }
+                    self.word(0);
+                }
+                InstructionReachability::ProofDependent { .. } => {
+                    return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+                }
+            }
+            for bank in [node.term_uses(), node.term_definitions()] {
+                self.registers(bank)?;
+            }
+            for bank in [node.float_uses(), node.float_definitions()] {
+                self.length(bank.len())?;
+                for register in bank {
+                    self.word(u64::from(register.0));
+                }
+            }
+            self.length(node.effects().len())?;
+            for effect in node.effects() {
+                self.subsite(effect.subsite)?;
+                self.effect(effect.kind)?;
+            }
+            self.length(node.statepoints().len())?;
+            for point in node.statepoints() {
+                self.source(point.source)?;
+                self.subsite(point.subsite)?;
+                self.word(match point.reason {
+                    StatepointReason::GarbageCollection => 1,
+                    StatepointReason::Call => 2,
+                    StatepointReason::OpaqueRuntime => 3,
+                    StatepointReason::Suspension => 4,
+                    StatepointReason::MailboxCommit => 5,
+                    StatepointReason::SendCommit => 6,
+                });
+                match &point.roots {
+                    StatepointRoots::BackendDataflow => self.word(1),
+                    StatepointRoots::LiveXPrefix(n) => {
+                        self.word(2);
+                        self.word(u64::from(*n));
+                    }
+                    StatepointRoots::Exact(registers) => {
+                        self.word(3);
+                        self.registers(registers)?;
+                    }
+                }
+            }
+            self.length(node.actions().len())?;
+            for action in node.actions() {
+                self.action(action)?;
+            }
+            if !node.internal_subsites().is_empty() {
+                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+            }
+            self.word(0);
+        }
+        Ok(())
+    }
+    fn registers(
+        &mut self,
+        registers: &[Register],
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        self.length(registers.len())?;
+        for register in registers {
+            self.register(*register);
+        }
+        Ok(())
+    }
+    fn frame(&mut self, frame: dreamvm_ir::FrameState) {
+        match frame {
+            dreamvm_ir::FrameState::NoFrame => self.word(0),
+            dreamvm_ir::FrameState::Open { slots } => {
+                self.word(1);
+                self.word(u64::from(slots));
+            }
+        }
+    }
+    fn subsite(
+        &mut self,
+        subsite: dreamvm_ir::InstructionSubsite,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        match subsite {
+            dreamvm_ir::InstructionSubsite::Instruction => {
+                self.word(0);
+                Ok(())
+            }
+            dreamvm_ir::InstructionSubsite::BsMatchCommand(_)
+            | dreamvm_ir::InstructionSubsite::CatchEndStacktrace
+            | dreamvm_ir::InstructionSubsite::CatchEndExitTuple => {
+                Err(IntegerRecursionBeforeInstructionRejection::Semantic)
+            }
+        }
+    }
+    fn effect(
+        &mut self,
+        effect: dreamvm_ir::SemanticEffectKind,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        use dreamvm_ir::*;
+        match effect {
+            SemanticEffectKind::Heap(HeapEffect::Ensure { words }) => {
+                self.word(1);
+                self.word(u64::from(words.is_some()));
+                self.word(u64::from(words.unwrap_or(0)));
+            }
+            SemanticEffectKind::Frame(FrameEffect::Open { slots }) => {
+                self.word(2);
+                self.word(u64::from(slots));
+            }
+            SemanticEffectKind::Frame(FrameEffect::Close { slots }) => {
+                self.word(3);
+                self.word(u64::from(slots));
+            }
+            SemanticEffectKind::RuntimeCall(kind) => {
+                self.word(4);
+                self.word(match kind {
+                    RuntimeCallKind::Local => 1,
+                    RuntimeCallKind::External => 2,
+                    RuntimeCallKind::Fun => 3,
+                    RuntimeCallKind::Apply => 4,
+                    RuntimeCallKind::Bif => 5,
+                    RuntimeCallKind::Send => 6,
+                    RuntimeCallKind::Binary => 7,
+                    RuntimeCallKind::Stacktrace => 8,
+                });
+            }
+            SemanticEffectKind::Raise(kind) => {
+                self.word(5);
+                self.word(match kind {
+                    RaiseEffect::May => 1,
+                    RaiseEffect::Always => 2,
+                });
+            }
+            SemanticEffectKind::Heap(HeapEffect::Consume(_))
+            | SemanticEffectKind::Frame(FrameEffect::Trim { .. })
+            | SemanticEffectKind::Handler(_)
+            | SemanticEffectKind::Mailbox(_)
+            | SemanticEffectKind::ReceiveMarker(_)
+            | SemanticEffectKind::SendCommit
+            | SemanticEffectKind::Suspend => {
+                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+            }
+        }
+        Ok(())
+    }
+    fn target(
+        &mut self,
+        target: &dreamvm_ir::CallTarget,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        use dreamvm_ir::CallTarget;
+        match target {
+            CallTarget::Local { label, arity } => {
+                self.word(1);
+                self.word(u64::from(label.0));
+                self.word(u64::from(*arity));
+            }
+            CallTarget::External { target } => {
+                self.word(2);
+                self.bytes(target.module.as_str().as_bytes())?;
+                self.bytes(target.function.as_str().as_bytes())?;
+                self.word(u64::from(target.arity));
+            }
+            CallTarget::Bif { target } => {
+                self.word(3);
+                self.bytes(target.module.as_str().as_bytes())?;
+                self.bytes(target.function.as_str().as_bytes())?;
+                self.word(u64::from(target.arity));
+            }
+            CallTarget::Fun { .. } | CallTarget::Apply { .. } => {
+                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+            }
+        }
+        Ok(())
+    }
+    fn action(
+        &mut self,
+        action: &dreamvm_ir::ExecutionAction,
+    ) -> Result<(), IntegerRecursionBeforeInstructionRejection> {
+        use dreamvm_ir::*;
+        self.source(action.source.source())?;
+        self.subsite(action.source.subsite())?;
+        self.word(u64::from(action.target.is_some()));
+        if let Some(target) = action.target {
+            self.source(target.source())?;
+            self.subsite(target.subsite())?;
+        }
+        match &action.kind {
+            ControlFlowEdgeKind::FallThrough => self.word(1),
+            ControlFlowEdgeKind::BranchFailure => self.word(2),
+            ControlFlowEdgeKind::Jump => self.word(3),
+            ControlFlowEdgeKind::Return => self.word(4),
+            ControlFlowEdgeKind::ExceptionEscape => self.word(5),
+            ControlFlowEdgeKind::CallReturn { target } => {
+                self.word(6);
+                self.target(target)?;
+            }
+            ControlFlowEdgeKind::TailTransfer { target } => {
+                self.word(7);
+                self.target(target)?;
+            }
+            ControlFlowEdgeKind::SelectCase { index } => {
+                self.word(8);
+                self.word(u64::from(*index));
+            }
+            ControlFlowEdgeKind::SelectDefault => self.word(9),
+            ControlFlowEdgeKind::Resume {
+                kind: ResumeKind::RuntimeCompletion,
+            } => {
+                self.word(10);
+                self.word(1);
+            }
+            ControlFlowEdgeKind::ExceptionToHandler { .. }
+            | ControlFlowEdgeKind::Resume {
+                kind: ResumeKind::Message | ResumeKind::Timeout,
+            } => {
+                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+            }
+        }
+        self.registers(action.transfer.term_definitions())?;
+        self.length(action.transfer.float_definitions().len())?;
+        for register in action.transfer.float_definitions() {
+            self.word(u64::from(register.0));
+        }
+        match action.transfer.x_clobber {
+            XRegisterClobber::Preserve => self.word(0),
+            XRegisterClobber::From(n) => {
+                self.word(1);
+                self.word(u64::from(n));
+            }
+        }
+        self.word(match action.transfer.float_clobber {
+            FloatRegisterClobber::Preserve => 0,
+            FloatRegisterClobber::All => 1,
+        });
+        match &action.transfer.frame {
+            FrameTransfer::Preserve => self.word(0),
+            FrameTransfer::Open { slots } => {
+                self.word(1);
+                self.word(u64::from(*slots));
+            }
+            FrameTransfer::Close { slots } => {
+                self.word(2);
+                self.word(u64::from(*slots));
+            }
+            FrameTransfer::Trim { .. }
+            | FrameTransfer::Restore(_)
+            | FrameTransfer::ProofDependent { .. } => {
+                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Verified active parent rows borrowing the independently owned exact packet.
+/// Term-owner qualification remains necessary before visiting their raw words.
+pub struct OwnedIntegerRecursionParentRecords<'packet, 'words> {
+    packet: &'packet OwnedIntegerRecursionStatepoints,
+    words: &'words [u64],
+    active: u32,
+}
+impl OwnedIntegerRecursionParentRecords<'_, '_> {
+    /// Writable term-role word ordinals; inactive capacity supplies no roots.
+    pub fn term_word_ordinals(&self) -> impl Iterator<Item = usize> {
+        (0..self.active as usize).map(|row| row * 2)
+    }
+    /// Exact retained semantic actions for active parent records in stack order.
+    pub fn actions(&self) -> impl Iterator<Item = &dreamvm_ir::ExecutionAction> {
+        self.words
+            .chunks_exact(2)
+            .take(self.active as usize)
+            .map(|record| {
+                let index = self
+                    .packet
+                    .parent_directory
+                    .binary_search_by_key(&record[1], |(coordinate, _)| *coordinate)
+                    .expect("verified parent coordinate");
+                let ordinal = self.packet.parent_directory[index].1;
+                self.packet
+                    .execution
+                    .iter()
+                    .flat_map(|ir| ir.actions())
+                    .filter(|action| {
+                        matches!(
+                            action.kind,
+                            dreamvm_ir::ControlFlowEdgeKind::CallReturn { .. }
+                        )
+                    })
+                    .nth(ordinal)
+                    .expect("sealed complete return inventory")
+            })
+    }
+}

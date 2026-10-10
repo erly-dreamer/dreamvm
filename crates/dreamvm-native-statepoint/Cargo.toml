@@ -9,6 +9,7 @@ description = "Backend-neutral native-statepoint schema and verification for DRE
 [dependencies]
 dreamvm-ir = { path = "../dreamvm-ir" }
 thiserror = { workspace = true }
+sha2 = { workspace = true }
 
 [dev-dependencies]
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }

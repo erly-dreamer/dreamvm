@@ -149,6 +149,28 @@ pub(crate) struct IntegerBodyDraft {
 }
 
 impl IntegerBodyDraft {
+    /// Validate original CLIF receipts before codegen mutates the Context, then
+    /// move semantic storage into the packet retained beside the machine object.
+    pub(crate) fn into_context_and_statepoints(
+        self,
+    ) -> Result<
+        (
+            Context,
+            dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+        ),
+        IntegerRecursionBeforeInstructionRejection,
+    > {
+        if self.running_x_words != 2
+            || self.current_y_words != 1
+            || self.parent_record_bytes != CONTINUATION_RECORD_BYTES
+            || self.max_parent_records != MAX_CONTINUATION_RECORDS
+        {
+            return Err(IntegerRecursionBeforeInstructionRejection::Extent);
+        }
+        let ownership = self.before_instruction_schema()?.seal_ownership()?;
+        let packet = ownership.attach_execution(self.execution)?;
+        Ok((self.context, packet))
+    }
     /// Exact source inventory for the emitted fact. Statepoints, actions and
     /// effects remain their owned IR meanings, including unresolved outcomes.
     pub(crate) fn semantic_site(&self, source: InstructionSource) -> Option<&ExecutionInstruction> {
@@ -1850,6 +1872,43 @@ mod tests {
     }
 
     #[test]
+    fn real_fib_owned_statepoints_survive_context_drop_and_repeat_exactly() {
+        let (context, packet) = draft("fib", "fib")
+            .into_context_and_statepoints()
+            .expect("actual receipts seal before codegen");
+        drop(context);
+        let (_, repeat) = draft("fib", "fib")
+            .into_context_and_statepoints()
+            .expect("independent same-source load seals");
+        assert_eq!(packet.fingerprint(), repeat.fingerprint());
+        packet
+            .bind(repeat.execution())
+            .expect("complete same-source IR binds");
+        assert!(!packet.sites().is_empty());
+        assert!(!packet.parent_directory().is_empty());
+        let (_, tail) = draft("jit_tailchain", "ping")
+            .into_context_and_statepoints()
+            .expect("real tail body seals");
+        assert_ne!(packet.fingerprint(), tail.fingerprint());
+    }
+
+    #[test]
+    fn real_fib_owned_statepoints_refuse_ir_changed_after_sealing() {
+        let draft = draft("fib", "fib");
+        let ownership = draft
+            .before_instruction_schema()
+            .expect("real emitted proof")
+            .seal_ownership()
+            .expect("canonical source seal");
+        let mut execution = draft.execution;
+        execution[0].function.arity += 1;
+        assert!(matches!(
+            ownership.attach_execution(execution),
+            Err(IntegerRecursionBeforeInstructionRejection::Binding)
+        ));
+    }
+
+    #[test]
     fn actual_fib_function_body_emits_machine_object() {
         let isa = cranelift_native::builder()
             .expect("supported host ISA")
@@ -1863,16 +1922,45 @@ mod tests {
         let mut object = ObjectModule::new(backend);
         let function = object
             .declare_function(
-                "word_integer_fib",
-                Linkage::Export,
+                "word_integer_fib_body",
+                Linkage::Local,
                 &draft.context.func.signature,
             )
             .expect("actual body declaration");
+        let mut adapter = super::super::entry_adapter::emit_integer_entry_adapter(
+            &mut object,
+            function,
+            "word_integer_fib",
+        )
+        .expect("actual three-context entry adapter");
+        assert_eq!(adapter.context.func.signature.params.len(), 3);
+        assert_eq!(
+            adapter.context.func.dfg.inst_args(adapter.body_call).len(),
+            10
+        );
+        for argument in adapter.context.func.dfg.inst_args(adapter.body_call) {
+            let ValueDef::Result(instruction, _) = adapter.context.func.dfg.value_def(*argument)
+            else {
+                panic!("each body argument is loaded from its actual context field");
+            };
+            assert!(matches!(
+                adapter.context.func.dfg.insts[instruction],
+                InstructionData::Load { .. }
+            ));
+        }
+        let (mut context, statepoints) = draft
+            .into_context_and_statepoints()
+            .expect("seal exact statepoints before codegen mutates instruction IDs");
+        let fingerprint = statepoints.fingerprint();
         object
-            .define_function(function, &mut draft.context)
+            .define_function(function, &mut context)
             .expect("actual body machine lowering");
+        object
+            .define_function(adapter.function, &mut adapter.context)
+            .expect("actual entry machine lowering");
         let bytes = object.finish().emit().expect("actual body object emission");
         assert!(!bytes.is_empty());
+        assert_eq!(statepoints.fingerprint(), fingerprint);
     }
 
     #[test]
