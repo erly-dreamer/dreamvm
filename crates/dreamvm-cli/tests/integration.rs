@@ -7059,7 +7059,7 @@ fn dream_monitor_custom_tag_drives_down_first_element() {
 
 /// An ETS table's heir `Data` (`ets:new(_, [{heir, Pid, Data}])`) is retained
 /// in the table config and read into the `{'ETS-TRANSFER', Tid, From, Data}`
-/// message on owner exit. It must be detached off-heap, not stored via a
+/// message on owner exit. It must be retained as an owned graph, not stored via a
 /// sharing `clone`: under the C4 flip a share would leave it pointing into the
 /// owner's young arena, dangling once the owner GCs -- so the transfer reads
 /// freed memory. This drives the full path: an owner spawns, sets a fresh-list
@@ -7109,7 +7109,7 @@ fn dream_ets_heir_data_survives_owner_gc_and_exit() {
     );
     assert!(
         dream.status.success(),
-        "ETS heir transfer after owner GC+exit must not crash (off-heap detach). \
+        "ETS heir transfer after owner GC+exit must not crash (owned graph capture). \
          DREAM exit {:?} stderr:\n{}",
         dream.status.code(),
         dream.stderr
@@ -7123,8 +7123,8 @@ fn dream_ets_heir_data_survives_owner_gc_and_exit() {
 }
 
 /// `ets:update_element` (and `update_counter`/`select_replace`) must store the
-/// new value DETACHED into the table's off-heap arena, not via a sharing
-/// `clone`. Under the C4 copying collector a shared store leaves the off-heap
+/// new value into the table-owned graph, not via a sharing
+/// `clone`. Under the C4 copying collector a shared store leaves the
 /// ETS row pointing into the updating process's young arena; the process's next
 /// GC frees those cells and a later `ets:lookup` reads freed memory (an
 /// ASan-confirmed use-after-free that crashed `mix test` of a GenServer using
@@ -7175,7 +7175,7 @@ fn dream_ets_update_element_survives_caller_gc() {
     assert_eq!(c_erl.stdout, "125250\n", "C BEAM oracle: sum(1..500)");
     assert!(
         dream.status.success(),
-        "ets:update_element + caller GC must not crash the VM (off-heap detach). \
+        "ets:update_element + caller GC must not crash the VM (owned graph capture). \
          DREAM exit {:?} stderr:\n{}",
         dream.status.code(),
         dream.stderr

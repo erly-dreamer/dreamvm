@@ -4359,12 +4359,10 @@ mod tests {
     #[test]
     fn selected_source_exposes_only_lexical_callbacks() {
         let source = include_str!("selected.rs");
-        let off_heap = ["OffHeap", "Term"].concat();
         let owning_slice = ["&[", "Term", "]"].concat();
         let term_path = ["dreamvm_term::", "Term"].concat();
         let pin_clone = ["impl Clone for Native", "Pinned"].concat();
 
-        assert!(!source.contains(&off_heap));
         assert!(!source.contains(&owning_slice));
         assert!(!source.contains(&term_path));
         let pin = source

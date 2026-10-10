@@ -9,24 +9,15 @@
 //! per-statement update ran the `put_map_assoc` / `put_map_exact` opcode on a
 //! large map.
 //!
-//! Those opcodes used to build their result with `Term::hamt_map`, which
-//! re-off-heaps EVERY key/value of the whole map (a HamtMap is structurally
-//! shared, so its interiors must be the heap-independent `Box`-RAII form -- but
-//! the source map's entries already are). Re-copying the whole map per update
-//! turned each `O(log n)` persistent insert into an `O(n)` deep copy: quadratic
-//! time and an `O(n)`-per-update allocation flood, all accumulating inside one
-//! un-yielding `erl_eval` slot. A ~150-statement escript body ballooned to
-//! several GB of Rust-heap churn (invisible to `erlang:memory/0`, since the
-//! cons/HAMT interiors live in arena/off-heap pools the BEAM accounting does not
-//! total) and was reaped by the OOM killer. The fix off-heaps only the
-//! newly-inserted pair and applies it via `Term::hamt_map_with_updates` (no
-//! whole-map copy), so the body runs near the runtime's constant baseline.
+//! A map update once reconstructed every key/value graph rather than retaining
+//! the unchanged map structure. Repeating that whole-map copy made a flat body
+//! quadratic and created an allocation flood. This law preserves the bounded
+//! memory outcome through the canonical resident map-update implementation.
 //!
 //! ## Why poll RSS
 //!
-//! The blowup is Rust-heap allocation that `erlang:memory/0` does not see and
-//! that a process-heap-size probe does not show (the driver process's BEAM heap
-//! stays small), so the only faithful signal is the OS resident set. We run the
+//! The bound covers runtime construction and execution, so this law observes
+//! the whole child process through its OS resident set. We run the
 //! escript as a child, poll `/proc/<pid>/status` for `VmRSS`, and assert the
 //! peak stays under a bound that is far above the runtime baseline (~0.5 GB) yet
 //! far below the pre-fix multi-GB footprint. The 5x+ gap between the two regimes

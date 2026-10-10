@@ -214,7 +214,7 @@ fn dream_recv_list_mode_does_not_leak_across_rounds() {
     assert!(
         list_growth < MAX_GROWTH_KB,
         "list-mode recv leaked: VmRSS grew {list_growth} kB from mid ({l_mid}) to end ({l_end}) \
-         over {} rounds -- above the {MAX_GROWTH_KB} kB bound. Off-slot / off-heap charlist cons \
+         over {} rounds -- above the {MAX_GROWTH_KB} kB bound. Detached charlist graph \
          cells are never reclaimed by the Cheney GC (task #47). Binary-mode control grew \
          {bin_growth} kB.",
         ROUNDS / 2

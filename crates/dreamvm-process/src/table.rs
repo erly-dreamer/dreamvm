@@ -12223,7 +12223,7 @@ impl ProcessState {
     /// on the resident directly. The wheel still needs a destination and a
     /// payload, so the pid goes in the destination slot and the payload is the
     /// placeholder every one of those expiry branches ignores. Both terms are
-    /// immediates, so the off-heap detach the wheel requires is a word copy.
+    /// immediates, so the owned snapshot the wheel requires is a word copy.
     ///
     /// Arming precedes retaining the ref on the resident, so a resident that
     /// vanished in between leaves a lazy wheel tombstone rather than a

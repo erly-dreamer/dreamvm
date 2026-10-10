@@ -19,9 +19,9 @@
 //!
 //! ## These now pass
 //!
-//! The cause was `maps:put/3`: DREAM keeps HAMT interiors off-heap, so a put
-//! into a map past the 32-entry flat-map boundary detached -- deep-copied --
-//! its value on every insert, and the copy carried no sharing memo, so a value
+//! The cause was `maps:put/3`: a map update past the flat-map boundary
+//! deep-copied its value on every insert. The copy carried no sharing memo,
+//! so a value
 //! that was a compact DAG was unfolded into a tree, once per put. The copy now
 //! memoises, and the tests stay as the regression gate: they run under an
 //! address-space rlimit and a wall clock, so a return of the blow-up fails

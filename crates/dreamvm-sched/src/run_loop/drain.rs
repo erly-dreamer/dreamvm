@@ -14053,7 +14053,7 @@ impl Scheduler {
             }
 
             // `{packet,http}` list-mode fields may be arbitrarily large. Keep
-            // their parsed bytes off-heap and reserve this delivery's exact
+            // their parsed bytes in an owned payload and reserve this delivery's exact
             // inbox position; the owner builds at most one bounded charlist
             // slice each time it is scheduled. `http_bin` remains the direct
             // binary path below.

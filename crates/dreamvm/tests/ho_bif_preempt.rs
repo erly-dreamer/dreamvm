@@ -271,7 +271,7 @@ fn filtermap_callback_raise_propagates_error_splat() {
 /// element out from under the continuation -- a use-after-free that, under the
 /// C4 flip, corrupted the customised header list (the `op_select_val` poison
 /// crash in `http_request:headers/3`). The fix detaches the continuation
-/// off-heap before that GC. This test drives the same shape with a deterministic
+/// into an owned continuation graph before that GC. This test drives the same shape with a deterministic
 /// answer so a regressed element surfaces as a wrong sum (or a hard crash under
 /// `DREAMVM_GC_LEAK_POISON`).
 ///

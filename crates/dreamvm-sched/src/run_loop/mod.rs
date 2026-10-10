@@ -10174,7 +10174,7 @@ impl Scheduler {
                         // task so callers (e.g. `Vm::run_scheduled`) can read the result.
                         // The return value escapes the dying process, but its
                         // cons cells are arena-resident in the heap `exit_process` drops
-                        // below, so detach it into the off-heap form first.
+                        // below, so capture it as an owned graph first.
 
                         let return_value = owned_return_value
                             .take()

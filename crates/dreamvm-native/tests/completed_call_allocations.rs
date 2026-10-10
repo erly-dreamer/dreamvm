@@ -74,7 +74,7 @@ fn completed_public_calls_do_not_retain_allocations_per_call() {
         first.0, first.1, second.0, second.1
     );
 
-    // The unsafe-arena off-heap cons fallback once retained the detached call
+    // The former detached cons fallback once retained the detached call
     // envelope and its full transitive graph: 16 allocations / 848 bytes per
     // call. A small fixed allowance avoids coupling this boundary test to an
     // unrelated one-time runtime cache while still rejecting linear growth.
