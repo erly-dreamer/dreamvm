@@ -56936,6 +56936,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.process.fcalls = fcalls;
                     match self.try_settle_lexical_get_map_elements(request) {
                         Ok(Ok(())) => {
+                            ip = self.process.ip;
                             fcalls = self.process.fcalls;
                             continue;
                         }
