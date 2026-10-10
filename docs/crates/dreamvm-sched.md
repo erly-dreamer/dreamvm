@@ -6313,3 +6313,13 @@ cross-scheduler activity before releasing halt admission. No user retirement,
 allocation or callback into halt occurs under that mutex. The controller
 is attached only together with the complete physical-owner drain and ordinary
 offline execution gate.
+
+## Dispatcher OwnerLocal send custody
+
+The slot callback borrows its original resident context, heap lender, host and
+fiber cleanup authorities. The same canonical OwnerLocal graph-copy transaction
+serves both Dispatcher fitting sends and owning settlement. It preadmits original
+arrival storage, Action and containment, publishes under one stopped-peer loan,
+restores that peer and commits the original Action. The run loop retains caught
+containment until the original slot terminal. No second mutable kernel owner or
+request/result carrier is created on a successful fitting send.

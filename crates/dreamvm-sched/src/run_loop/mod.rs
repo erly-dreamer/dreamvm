@@ -6753,6 +6753,7 @@ impl Scheduler {
                         }
                         let pre_iteration_fcalls = task.interp.fcalls;
                         let (
+                        let mut fitting_send_containment = None;
                             iteration_result,
                             iteration_wakeups,
                             iteration_signal_wakeups,
@@ -6788,8 +6789,17 @@ impl Scheduler {
                                         // capabilities, so constructing it outside this
                                         // callback would let the lexical workspace borrow
                                         // escape its one scheduler slot.
-                                        let mut resident_backend =
-                                            active_kernel.resident_callback_backend();
+                                        let (resident_context, hosts, fibers, send_vm) =
+                                            active_kernel.fitting_send_callback_parts();
+                                        let mut fitting_send = |context: &mut crate::process_kernel::ResidentCallbackContext<'_, '_>, source: &mut dreamvm_gc::ProcessTermScope<'_>, sender: &DreamPid, target: &DreamPid, message: dreamvm_term::ExecutionWord| {
+                                            crate::process_kernel::try_dispatcher_owner_local_send(
+                                                context, source, sender, target, message,
+                                                hosts, fibers, send_vm, &mut fitting_send_containment,
+                                            )
+                                        };
+                                        let mut resident_backend = dreamvm_process::ResidentCallbackBackend::with_fitting_send(
+                                            resident_context, &crate::process_kernel::ResidentCallbackContext::CALLBACKS, &mut fitting_send,
+                                        );
                                         let term_context = dreamvm_process::ProcessTermContext::new(
                                             &mut heap_scope,
                                         );
@@ -6930,6 +6940,14 @@ impl Scheduler {
                         };
 
                         if !matches!(
+                        if let Some(containment) = fitting_send_containment.take() {
+                            let _ = active_kernel.finish_selected_beam_send_postpublication(
+                                task,
+                                &mut heap_scope,
+                                containment,
+                            );
+                        }
+
                             &iteration_result,
                             Err(InterpError::LexicalSemanticWorkspaceRequested { .. })
                                 | Err(InterpError::LexicalSemanticService { .. })

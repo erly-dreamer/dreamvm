@@ -78360,6 +78360,56 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dispatch_trace::trace_selected_send(site, u64::from(self.process.pid.id()), args);
     }
 
+    fn finish_or_request_selected_send(
+        &mut self,
+        request: SelectedSendRequest,
+    ) -> Result<DispatchStep, InterpError> {
+        let target = {
+            let holder = self.process.validate_selected_send_request(&request)?;
+            if holder.site != SelectedSendSite::Opcode
+                || !holder.routes.is_empty()
+                || holder.detach.is_some()
+                || holder.badarg_prepared
+            {
+                return Err(InterpError::SelectedSendRequested { request });
+            }
+            match &holder.target {
+                SelectedSendTarget::Pid(pid) => pid.clone(),
+                _ => return Err(InterpError::SelectedSendRequested { request }),
+            }
+        };
+        self.process.validate_selected_send_completion(&request)?;
+        let outcome = {
+            let ctx = self
+                .proc_ctx
+                .as_deref_mut()
+                .ok_or(SelectedSendFailure::StaleRequest)?;
+            let terms = ctx.term_context.ok_or(SelectedSendFailure::StaleRequest)?;
+            let result =
+                self.process
+                    .prepare_selected_send_completion(&request, terms, ctx.atom_table)?;
+            let outcome = ctx
+                .resident_ops
+                .try_fitting_owner_local_send(&target, result);
+            (outcome, result)
+        };
+        match outcome {
+            (dreamvm_process::FittingOwnerLocalSend::Miss, _) => {
+                Err(InterpError::SelectedSendRequested { request })
+            }
+            (dreamvm_process::FittingOwnerLocalSend::Published, result) => {
+                self.process.complete_selected_send(request, result);
+                Ok(DispatchStep::Continue)
+            }
+            (dreamvm_process::FittingOwnerLocalSend::PublishedStop, result) => {
+                self.process.complete_selected_send(request, result);
+                Err(InterpError::Yielded {
+                    resume_ip: self.process.ip,
+                })
+            }
+        }
+    }
+
     fn selected_process_send_opcode(
         &mut self,
         target: Option<SelectedSendTarget>,
@@ -78376,13 +78426,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.process.selected_send = None;
                 return Err(SelectedSendFailure::StaleRequest.into());
             }
-            return Err(InterpError::SelectedSendRequested {
-                request: SelectedSendRequest {
-                    generation: holder.generation,
-                    resume_ip: holder.resume_ip,
-                    _thread_bound: core::marker::PhantomData,
-                },
-            });
+            let request = SelectedSendRequest {
+                generation: holder.generation,
+                resume_ip: holder.resume_ip,
+                _thread_bound: core::marker::PhantomData,
+            };
+            return self.finish_or_request_selected_send(request);
         }
 
         let Some(ctx) = self.proc_ctx.as_deref() else {
@@ -78438,12 +78487,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             _ => {}
         }
-        Err(InterpError::SelectedSendRequested {
-            request: SelectedSendRequest {
-                generation,
-                resume_ip: self.process.ip,
-                _thread_bound: core::marker::PhantomData,
-            },
+        self.finish_or_request_selected_send(SelectedSendRequest {
+            generation,
+            resume_ip: self.process.ip,
+            _thread_bound: core::marker::PhantomData,
         })
     }
 

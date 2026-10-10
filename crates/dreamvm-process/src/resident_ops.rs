@@ -411,6 +411,16 @@ impl<C> ResidentCallbacks<C> {
 }
 
 trait ResidentBackend: ResidentSemanticBackend {
+    fn try_fitting_owner_local_send(
+        &mut self,
+        _source: &mut dreamvm_gc::ProcessTermScope<'_>,
+        _sender: &Pid,
+        _target: &Pid,
+        _message: ExecutionWord,
+    ) -> FittingOwnerLocalSend {
+        FittingOwnerLocalSend::Miss
+    }
+
     fn visit_process(
         &self,
         pid: &Pid,
@@ -463,9 +473,32 @@ trait ResidentBackend: ResidentSemanticBackend {
     fn record_selective_receive_removal(&mut self);
 }
 
+/// Result of the original lexical OwnerLocal send transaction.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FittingOwnerLocalSend {
+    /// No publication occurred; preserve the original owning request.
+    Miss,
+    /// The original receiver owns the message and dispatch can continue.
+    Published,
+    /// Publication or containment requires the original slot terminal.
+    PublishedStop,
+}
+
+#[doc(hidden)]
+pub type FittingOwnerLocalSendCallback<'call, C> = dyn FnMut(
+        &mut C,
+        &mut dreamvm_gc::ProcessTermScope<'_>,
+        &Pid,
+        &Pid,
+        ExecutionWord,
+    ) -> FittingOwnerLocalSend
+    + 'call;
+
 struct CallbackBackend<'context, 'callbacks, C> {
     context: &'context mut C,
     callbacks: &'callbacks ResidentCallbacks<C>,
+    fitting_send: Option<&'context mut FittingOwnerLocalSendCallback<'context, C>>,
 }
 
 /// One caller-held callback backend, for a consumer that needs a
@@ -489,18 +522,51 @@ pub struct ResidentCallbackBackend<'context, 'callbacks, C> {
 }
 
 impl<'context, 'callbacks, C> ResidentCallbackBackend<'context, 'callbacks, C> {
+    /// Bind the original slot's send consumer beside its existing callbacks.
+    #[doc(hidden)]
+    pub fn with_fitting_send(
+        context: &'context mut C,
+        callbacks: &'callbacks ResidentCallbacks<C>,
+        send: &'context mut FittingOwnerLocalSendCallback<'context, C>,
+    ) -> Self {
+        Self {
+            inner: CallbackBackend {
+                context,
+                callbacks,
+                fitting_send: Some(send),
+            },
+        }
+    }
+
     /// Hold one context and its callback table for as long as the caller needs
     /// a facade over them.
     #[doc(hidden)]
     #[must_use]
     pub fn new(context: &'context mut C, callbacks: &'callbacks ResidentCallbacks<C>) -> Self {
         Self {
-            inner: CallbackBackend { context, callbacks },
+            inner: CallbackBackend {
+                context,
+                callbacks,
+                fitting_send: None,
+            },
         }
     }
 }
 
 impl<C> ResidentBackend for CallbackBackend<'_, '_, C> {
+    fn try_fitting_owner_local_send(
+        &mut self,
+        source: &mut dreamvm_gc::ProcessTermScope<'_>,
+        sender: &Pid,
+        target: &Pid,
+        message: ExecutionWord,
+    ) -> FittingOwnerLocalSend {
+        match self.fitting_send.as_deref_mut() {
+            Some(send) => send(self.context, source, sender, target, message),
+            None => FittingOwnerLocalSend::Miss,
+        }
+    }
+
     fn visit_process(
         &self,
         pid: &Pid,
@@ -1323,6 +1389,11 @@ impl<'a> CurrentResident<'a> {
 }
 
 trait CurrentProcessHeapBackend {
+    fn with_fitting_send_source(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
+    );
+
     fn try_rooted_cons_build(
         &mut self,
         lease: &SchedulerTermLease,
@@ -1747,6 +1818,13 @@ trait CurrentProcessHeapBackend {
 }
 
 impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
+    fn with_fitting_send_source(
+        &mut self,
+        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
+    ) {
+        visit(self);
+    }
+
     fn try_rooted_cons_build(
         &mut self,
         lease: &SchedulerTermLease,
@@ -3713,6 +3791,11 @@ impl<'scope> ProcessTermContext<'scope> {
 }
 
 trait ProcessTermLender {
+    fn with_fitting_send_source(
+        &self,
+        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
+    );
+
     fn nil(&self) -> ExecutionWord;
     fn observation(&self) -> ProcessHeapObservation;
     fn set_max_minor_gcs(&self, value: u16);
@@ -3783,6 +3866,13 @@ trait ProcessTermLender {
 }
 
 impl ProcessTermLender for ProcessTermContext<'_> {
+    fn with_fitting_send_source(
+        &self,
+        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
+    ) {
+        self.heap.borrow_mut().with_fitting_send_source(visit);
+    }
+
     fn nil(&self) -> ExecutionWord {
         ProcessTermContext::nil(self)
     }
@@ -6437,6 +6527,29 @@ fn take_native_mailbox_message_owned_from(
 }
 
 impl<'a> ResidentOps<'a> {
+    /// Try the original slot's non-suspending same-owner send consumer.
+    /// A miss publishes nothing and leaves owning settlement available.
+    #[doc(hidden)]
+    pub fn try_fitting_owner_local_send(
+        &mut self,
+        target: &Pid,
+        message: ExecutionWord,
+    ) -> FittingOwnerLocalSend {
+        let Some(current) = self.current else {
+            return FittingOwnerLocalSend::Miss;
+        };
+        let Some(source) = self.current_heap else {
+            return FittingOwnerLocalSend::Miss;
+        };
+        let mut result = FittingOwnerLocalSend::Miss;
+        source.with_fitting_send_source(&mut |scope| {
+            result = self
+                .backend
+                .try_fitting_owner_local_send(scope, current.pid, target, message);
+        });
+        result
+    }
+
     fn validate_current(backend: &dyn ResidentBackend, current: Option<CurrentResident<'_>>) {
         let Some(current) = current else {
             return;
@@ -6555,7 +6668,11 @@ impl<'a> ResidentOps<'a> {
         current: Option<CurrentResident<'_>>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
     ) -> R {
-        let mut backend = CallbackBackend { context, callbacks };
+        let mut backend = CallbackBackend {
+            context,
+            callbacks,
+            fitting_send: None,
+        };
         Self::with_backend(&mut backend, current, run)
     }
 
@@ -6572,7 +6689,11 @@ impl<'a> ResidentOps<'a> {
         current_heap: &ProcessTermContext<'_>,
         run: impl for<'scope> FnOnce(&mut ResidentOps<'scope>) -> R,
     ) -> R {
-        let mut backend = CallbackBackend { context, callbacks };
+        let mut backend = CallbackBackend {
+            context,
+            callbacks,
+            fitting_send: None,
+        };
         Self::with_backend_and_current_heap(&mut backend, current, current_heap, run)
     }
 

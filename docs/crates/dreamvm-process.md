@@ -2624,3 +2624,11 @@ owner with a borrower-provided directory. This passive identity check neither
 resolves a route nor lends process or arrival authority. Store arrival gate
 completion uses it before taking the original claim, so matching numeric PID,
 generation, epoch and home cannot substitute a foreign movement capability.
+
+## Borrowed fitting send consumer
+
+The original resident callback backend may bind one slot-local OwnerLocal send
+consumer beside its existing context. ResidentOps lends the same dynamically
+borrowed current heap to that consumer. A miss publishes nothing; it supplies
+no retained receipt or separate source, route, or heap authority. Standalone
+backends retain the owning send boundary.

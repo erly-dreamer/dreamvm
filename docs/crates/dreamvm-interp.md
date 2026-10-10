@@ -3011,3 +3011,12 @@ original current lexical lender before consulting the backend readiness probe
 or creating a scheduler request. Non-Small inputs retain ordinary bytecode
 without binding or caller-control admission. This applies the existing product
 input restriction, not a cached eligibility or alternate execution authority.
+
+## Fitting OwnerLocal opcode sends
+
+A trace-free opcode send with its original admitted holder may complete through
+the slot's borrowed OwnerLocal consumer. Completion prevalidates the original
+result and continuation before publication, charges the original send cost and
+continues the same Dispatcher. A prepublication miss returns the unchanged
+request. Containment stops dispatch after completion and cannot replay the send.
+Other send targets, sequential tokens and trace routes retain owning settlement.

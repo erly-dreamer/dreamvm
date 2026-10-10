@@ -158,8 +158,6 @@ use dreamvm_node_substrate::{
 use dreamvm_process::DirectoryGeneration;
 
 use dreamvm_process::ProcessStateRootAuthorities;
-#[cfg(feature = "beam")]
-use dreamvm_process::ResidentCallbackBackend;
 
 use dreamvm_process::StagedEntry;
 use dreamvm_process::signal_queue::Signal;
@@ -3877,6 +3875,108 @@ enum PreparedSelectedProcessFlag {
     },
 }
 
+#[cfg(feature = "beam")]
+fn prepare_send_postpublication_containment(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    sender: &DreamPid,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+) -> Result<PreparedRunningProcessBifContainment, dreamvm_interp::ResidentStatelessBifFailure> {
+    fn seat_failure(rejection: ResidentSeatError) -> dreamvm_interp::ResidentStatelessBifFailure {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        match rejection {
+            ResidentSeatError::Allocation
+            | ResidentSeatError::SlotCoordinateExhausted
+            | ResidentSeatError::SlotGenerationExhausted
+            | ResidentSeatError::ResidentGenerationExhausted
+            | ResidentSeatError::LeaseGenerationExhausted
+            | ResidentSeatError::AttachmentGenerationExhausted => Failure::HolderAllocation,
+            _ => Failure::TerminalInstall,
+        }
+    }
+    let pid = sender.clone();
+    let retry = context
+        .residents
+        .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
+        .map_err(seat_failure)?;
+    let terminal = {
+        let ResidentAccess::Current(resident) = &mut context.residents else {
+            return Err(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall);
+        };
+        prepare_active_resident_terminal(resident, hosts, fibers).map_err(|rejection| {
+            match rejection {
+                ResidentTerminalPrepareError::CleanupAllocation => {
+                    dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
+                }
+                ResidentTerminalPrepareError::Resident(rejection) => seat_failure(rejection),
+                _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
+            }
+        })?
+    };
+    Ok(PreparedRunningProcessBifContainment { retry, terminal })
+}
+
+#[cfg(feature = "beam")]
+pub(crate) fn try_dispatcher_owner_local_send(
+    context: &mut ResidentCallbackContext<'_, '_>,
+    source: &mut dreamvm_gc::ProcessTermScope<'_>,
+    sender: &DreamPid,
+    target: &DreamPid,
+    message: dreamvm_term::ExecutionWord,
+    hosts: &mut HostAttachmentStore,
+    fibers: &mut NativeFiberRegistry,
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    retained: &mut Option<PreparedRunningProcessBifContainment>,
+) -> dreamvm_process::FittingOwnerLocalSend {
+    use dreamvm_process::FittingOwnerLocalSend as Outcome;
+    if sender == target || retained.is_some() {
+        return Outcome::Miss;
+    }
+    let ResidentAccess::Current(resident) = &context.residents else {
+        return Outcome::Miss;
+    };
+    if resident.process().has_selected_seq_trace_token()
+        || resident.has_current_pending_action()
+    {
+        return Outcome::Miss;
+    }
+    if context.residents.take_self_signal_drain() {
+        context.residents.request_self_signal_drain();
+        return Outcome::Miss;
+    }
+    let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
+        return Outcome::Miss;
+    };
+    let Some((target, action, storage)) = route.prepare_owner_local_message_copy(context) else {
+        return Outcome::Miss;
+    };
+    let Ok(mut containment) =
+        prepare_send_postpublication_containment(context, sender, hosts, fibers)
+    else {
+        return Outcome::Miss;
+    };
+    match commit_owner_local_send_copy(
+        context,
+        &mut containment,
+        source,
+        route,
+        false,
+        message,
+        sender,
+        vm,
+        target,
+        action,
+        storage,
+    ) {
+        Ok(_) => Outcome::Miss,
+        Err(()) if containment.terminal.holder_drop_panic.is_none() => Outcome::Published,
+        Err(()) => {
+            *retained = Some(containment);
+            Outcome::PublishedStop
+        }
+    }
+}
+
 // Commit one original OwnerLocal send through disjoint borrowed owners.
 #[cfg(feature = "beam")]
 #[allow(
@@ -3965,14 +4065,14 @@ fn commit_owner_local_send_copy(
         }
         published
     }));
-    return match outcome {
+    match outcome {
         Ok(true) => Err(()),
         Ok(false) => Ok(route),
         Err(incident) => {
             containment.terminal.holder_drop_panic = Some(incident);
             Err(())
         }
-    };
+    }
 }
 
 /// Prevalidated owner-exit authority held across one visible direct-BIF effect.
@@ -5259,7 +5359,7 @@ enum ResidentDeliveryWake {
 }
 
 impl ResidentCallbackContext<'_, '_> {
-    const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
+    pub(crate) const CALLBACKS: ResidentCallbacks<Self> = Self::callbacks();
 
     fn with_term_domain_lease(
         &mut self,
@@ -17894,18 +17994,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
-    /// Lend the interpreter one callback backend for this exact lease.
-    ///
-    /// The backend is a local implementation detail of the BEAM slot driver.
-    /// Returning it by value lets the caller bind `ResidentOps` beside the
-    /// driver's disjoint IO borrows without a nested higher-ranked callback
-    /// extending those IO borrows beyond dispatch.
-    pub(crate) fn resident_callback_backend<'borrow>(
-        &'borrow mut self,
-    ) -> ResidentCallbackBackend<'borrow, 'borrow, ResidentCallbackContext<'scope, 'scope>> {
-        ResidentCallbackBackend::new(
+    pub(crate) fn fitting_send_callback_parts(
+        &mut self,
+    ) -> (
+        &mut ResidentCallbackContext<'scope, 'scope>,
+        &mut HostAttachmentStore,
+        &mut NativeFiberRegistry,
+        Option<&dreamvm_bif_erlang::VmRegistries>,
+    ) {
+        (
             &mut self.context,
-            &ResidentCallbackContext::<'scope, 'scope>::CALLBACKS,
+            self.hosts,
+            self.fibers,
+            self.vm_registries,
         )
     }
 
@@ -27167,7 +27268,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         self.finish_selected_beam_send_postpublication(task, heap_scope, containment)
     }
 
-    fn finish_selected_beam_send_postpublication(
+    pub(crate) fn finish_selected_beam_send_postpublication(
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -52723,41 +52824,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
     ) -> Result<PreparedRunningProcessBifContainment, dreamvm_interp::ResidentStatelessBifFailure>
     {
-        fn seat_failure(
-            rejection: ResidentSeatError,
-        ) -> dreamvm_interp::ResidentStatelessBifFailure {
-            use dreamvm_interp::ResidentStatelessBifFailure as Failure;
-            match rejection {
-                ResidentSeatError::Allocation
-                | ResidentSeatError::SlotCoordinateExhausted
-                | ResidentSeatError::SlotGenerationExhausted
-                | ResidentSeatError::ResidentGenerationExhausted
-                | ResidentSeatError::LeaseGenerationExhausted
-                | ResidentSeatError::AttachmentGenerationExhausted => Failure::HolderAllocation,
-                _ => Failure::TerminalInstall,
-            }
-        }
-        let pid = self.process().pid.clone();
-        let retry = self
-            .context
-            .residents
-            .prepare_pending_pid(&pid, PendingResidentKind::OwnerExit)
-            .map_err(seat_failure)?;
-        let terminal = {
-            let ResidentAccess::Current(resident) = &mut self.context.residents else {
-                return Err(dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall);
-            };
-            prepare_active_resident_terminal(resident, self.hosts, self.fibers).map_err(
-                |rejection| match rejection {
-                    ResidentTerminalPrepareError::CleanupAllocation => {
-                        dreamvm_interp::ResidentStatelessBifFailure::HolderAllocation
-                    }
-                    ResidentTerminalPrepareError::Resident(rejection) => seat_failure(rejection),
-                    _ => dreamvm_interp::ResidentStatelessBifFailure::TerminalInstall,
-                },
-            )?
-        };
-        Ok(PreparedRunningProcessBifContainment { retry, terminal })
+        let sender = self.process().pid.clone();
+        prepare_send_postpublication_containment(
+            &mut self.context,
+            &sender,
+            self.hosts,
+            self.fibers,
+        )
     }
 
     /// Freeze one name resolution and reserve every monitor publication before
