@@ -2296,6 +2296,230 @@ mod tests {
         );
     }
 
+    struct PairedFixtureFactory(Arc<Mutex<Option<Weak<NativeCodeService>>>>);
+    struct PairedFixtureLifecycle(Arc<NativeCodeService>);
+    impl NativeCodeServiceLifecycle for PairedFixtureLifecycle {
+        fn begin_close(&self) {
+            self.0.close();
+        }
+    }
+    impl NativeCodeServiceBackendFactory for PairedFixtureFactory {
+        fn build(
+            &self,
+            plan: Arc<VmNativeTextPlan>,
+            witness: NativeCodeBackendWitness,
+        ) -> Box<dyn NativeCodeServiceLifecycle> {
+            let service = Arc::new(NativeCodeService::new(plan, witness));
+            *lock(&self.0) = Some(Arc::downgrade(&service));
+            Box::new(PairedFixtureLifecycle(service))
+        }
+    }
+    struct BindingHarness {
+        server: dreamvm_code_server::CodeServer,
+        owner: dreamvm_native_code::NativeCodeServiceOwner,
+        provider: Weak<NativeCodeService>,
+        lease: dreamvm_term::SchedulerTermLease,
+        _term: dreamvm_term::TermDomainOwner,
+        _runtime: dreamvm_term::VmIdentityRuntimeOwner,
+    }
+    fn real_binding_harness(plan: &VmNativeTextPlan) -> BindingHarness {
+        let slot = Arc::new(Mutex::new(None));
+        let mut owner = NativeCodeServiceFactory::new(PairedFixtureFactory(Arc::clone(&slot)))
+            .build(plan.clone());
+        let vm = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(vm.clone());
+        let (term, lease) = runtime
+            .claim_term_domain_owner()
+            .expect("actual VM term domain");
+        let atoms = Arc::new(dreamvm_atom_table::AtomTable::default());
+        let server = dreamvm_code_server::CodeServer::new_with_native_code(
+            vm,
+            atoms,
+            owner
+                .take_code_server_grant()
+                .expect("same construction generation grant"),
+        );
+        let provider = lock(&slot).take().expect("fresh paired weak provider");
+        BindingHarness {
+            server,
+            owner,
+            provider,
+            lease,
+            _term: term,
+            _runtime: runtime,
+        }
+    }
+    fn publish_real_binding_module(harness: &mut BindingHarness, module: Arc<DreamModule>) {
+        use dreamvm_code_server::{
+            CodePermissionAdmission, CodePermissionPurpose, GenerationSealCompletion,
+        };
+        let info = module.loaded_info();
+        let mut claim = harness
+            .server
+            .reserve_module_activation(module, info, None)
+            .expect("actual module activation reservation");
+        claim
+            .prepare_activation(&harness.lease)
+            .expect("real fixture literal activation");
+        let token = harness
+            .server
+            .stage_activated(claim.into_prepared().expect("prepared real owner"))
+            .expect("stage exact generation");
+        let CodePermissionAdmission::Acquired(permission) = harness
+            .server
+            .try_code_permission(CodePermissionPurpose::Mutation)
+        else {
+            panic!("isolated mutation")
+        };
+        let mut tokens = vec![token];
+        let (_, completion) = harness
+            .server
+            .prepare_staged_modules_for_publication(&permission, &mut tokens)
+            .expect("exact publication preparation")
+            .commit_and_seal();
+        assert!(matches!(
+            completion,
+            GenerationSealCompletion::Sealed { .. }
+        ));
+        permission.release().expect("release publication authority");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[test]
+    fn real_fib_service_bindings_reuse_exact_generations_and_retire_after_last_activation() {
+        use dreamvm_code_server::{ModuleGeneration, NativeGenerationBindingRejection};
+        let bifs = Arc::new(BifTable::new());
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let name = module.module_name().clone();
+        let mut harness = real_binding_harness(&plan);
+        let service = harness
+            .provider
+            .upgrade()
+            .expect("sole owner keeps provider live");
+        let waiter = pending(service.request_module(
+            Arc::clone(&module),
+            Arc::clone(&bifs),
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let first_callable = harness
+            .server
+            .admit_current_module(&name)
+            .expect("ordinary callable activation");
+        let first = service
+            .bind_callable(&mut harness.server, &first_callable)
+            .expect("same service generation binding");
+        let repeat = service
+            .bind_callable(&mut harness.server, &first_callable)
+            .expect("exact generation reuses binding");
+        assert!(Arc::ptr_eq(&first.binding, &repeat.binding));
+        assert_eq!(
+            harness
+                .server
+                .callable_generation_snapshot(&name, ModuleGeneration::Current)
+                .unwrap()
+                .live_leases,
+            1
+        );
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let second_callable = harness
+            .server
+            .admit_current_module(&name)
+            .expect("reloaded ordinary activation");
+        let second = service
+            .bind_callable(&mut harness.server, &second_callable)
+            .expect("same-source reload gets exact binding");
+        assert!(!Arc::ptr_eq(&first.binding, &second.binding));
+        assert!(Arc::ptr_eq(
+            first.binding.artifact.as_ref().unwrap(),
+            second.binding.artifact.as_ref().unwrap()
+        ));
+        assert!(first.matches_activation(&first_callable));
+        assert!(!first.matches_activation(&second_callable));
+        assert!(second.matches_activation(&second_callable));
+        drop(first_callable);
+        drop(second_callable);
+        assert_eq!(
+            harness
+                .server
+                .callable_generation_snapshot(&name, ModuleGeneration::Old)
+                .unwrap()
+                .live_leases,
+            0
+        );
+        assert_eq!(
+            harness
+                .server
+                .callable_generation_snapshot(&name, ModuleGeneration::Current)
+                .unwrap()
+                .live_leases,
+            0
+        );
+        let mut foreign = real_binding_harness(&plan);
+        publish_real_binding_module(&mut foreign, Arc::clone(&module));
+        let foreign_callable = foreign
+            .server
+            .admit_current_module(&name)
+            .expect("foreign ordinary activation");
+        let before = service.snapshot();
+        assert!(matches!(
+            service.bind_callable(&mut foreign.server, &foreign_callable),
+            Err(SelectedBindingError::Generation(
+                NativeGenerationBindingRejection::ForeignService
+            ))
+        ));
+        let after = service.snapshot();
+        assert_eq!(after.reservation, before.reservation);
+        assert_eq!(after.owned_entries, before.owned_entries);
+        assert_eq!(after.live_outcomes, before.live_outcomes);
+        assert_eq!(after.product_accounting, before.product_accounting);
+        let activation = (
+            second,
+            harness
+                .server
+                .admit_current_module(&name)
+                .expect("actual activation retained"),
+        );
+        assert!(activation.0.matches_activation(&activation.1));
+        drop(first);
+        drop(repeat);
+        harness.owner.begin_close();
+        let closing = service.snapshot();
+        assert_eq!(closing.lifecycle, ServiceLifecycle::Closing);
+        assert_eq!(closing.product_accounting.products_released, 0);
+        assert!(
+            !activation
+                .0
+                .binding
+                .artifact
+                .as_ref()
+                .unwrap()
+                .statepoints
+                .as_ref()
+                .unwrap()
+                .execution()
+                .is_empty()
+        );
+        drop(activation);
+        let closed = service.snapshot();
+        assert_eq!(closed.lifecycle, ServiceLifecycle::Closed);
+        assert_eq!(closed.reservation, VmNativeTextReservation::empty());
+        assert_eq!(closed.product_accounting.products_created, 1);
+        assert_eq!(closed.product_accounting.products_released, 1);
+        assert_eq!(
+            closed.product_accounting.binding_metadata_bytes_created,
+            closed.product_accounting.binding_metadata_bytes_released
+        );
+        assert_eq!(
+            closed.physical.binding_directory_bytes_created,
+            closed.physical.binding_directory_bytes_released
+        );
+        assert!(closed.artifact_accounting.final_owner_terminals_conserve(0));
+    }
+
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[test]
     fn private_worker_owns_one_real_sealed_artifact_by_exact_digest() {
