@@ -57,6 +57,14 @@ impl TermControlDraft {
             return Err(TermControlRejection::Semantic);
         }
         let function = &self.context.func;
+        let entry = function
+            .layout
+            .entry_block()
+            .ok_or(TermControlRejection::Semantic)?;
+        let parameters = function.dfg.block_params(entry);
+        if parameters.len() != 5 || function.signature.call_conv != CallConv::SystemV {
+            return Err(TermControlRejection::Semantic);
+        }
         let actual_calls = function
             .layout
             .blocks()
@@ -94,9 +102,27 @@ impl TermControlDraft {
             {
                 return Err(TermControlRejection::Semantic);
             }
+            let InstructionData::CallIndirect { sig_ref, .. } = function.dfg.insts[receipt.call]
+            else {
+                return Err(TermControlRejection::Semantic);
+            };
+            let signature = &function.dfg.signatures[sig_ref];
+            if signature.call_conv != CallConv::SystemV
+                || signature.params.len() != 6
+                || signature.params[..3]
+                    .iter()
+                    .any(|param| param != &AbiParam::new(I64))
+                || signature.params[3..]
+                    .iter()
+                    .any(|param| param != &AbiParam::new(I32))
+                || signature.returns.as_slice() != [AbiParam::new(I32)]
+            {
+                return Err(TermControlRejection::Semantic);
+            }
             let args = function.dfg.inst_args(receipt.call);
             // First operand is the helper address, then three original handles.
             if args.len() != 7
+                || args[..4] != [parameters[3], parameters[0], parameters[1], parameters[2]]
                 || constant(args[4]) != Some(ordinal as i64)
                 || constant(args[5]) != Some(i64::from(receipt.debit))
                 || constant(args[6]) != Some(i64::from(receipt.poll))
@@ -113,6 +139,8 @@ const HELPER_SUCCESS: u32 = 0;
 const HELPER_FAILURE: u32 = 1;
 const HELPER_PENDING: u32 = 2;
 const HELPER_TERMINAL: u32 = 3;
+// A completed map point may retain the original opcode and advanced holder.
+const HELPER_REPEAT_ORIGINAL_OPCODE: u32 = 4;
 const BODY_RETURN: i64 = 0;
 const BODY_PENDING: i64 = 1;
 const BODY_TERMINAL: i64 = 2;
@@ -287,6 +315,17 @@ pub(crate) fn lower_term_control(
                 );
                 completion.set_entry(HELPER_PENDING.into(), pending);
                 completion.set_entry(HELPER_TERMINAL.into(), terminal);
+                completion.set_entry(
+                    HELPER_REPEAT_ORIGINAL_OPCODE.into(),
+                    if matches!(
+                        operation,
+                        TermControlOperation::MapLookup | TermControlOperation::MapUpdate
+                    ) {
+                        blocks[ordinal]
+                    } else {
+                        invalid
+                    },
+                );
                 completion.emit(&mut builder, outcome, invalid);
             }
         }
