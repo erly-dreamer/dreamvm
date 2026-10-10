@@ -16909,6 +16909,7 @@ impl<'scope> ActiveBeamKernelScope<'scope> {
 /// Callback-backed resident half of one exact BEAM production lease.
 #[cfg(feature = "beam")]
 pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
+    native_executor: Option<&'scope dyn crate::SelectedNativeExecutor>,
     tracer_scheduler_id: Option<u32>,
     dist_buf_busy_limit: Option<&'scope std::sync::atomic::AtomicU64>,
     query_router: Option<&'scope SubstrateQueryRouter>,
@@ -17660,6 +17661,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             services: _,
             hosts,
             fibers,
+            native_executor: _,
             vm_registries: _,
             persistent_term_table: _,
             terminal: _,
@@ -17851,6 +17853,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             hosts,
             fibers,
             vm_registries,
+            native_executor: _,
             persistent_term_table: _,
             terminal: _,
             query_router: _,
@@ -43819,7 +43822,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let capability = match query {
             Query::AuxWorkThreads => unreachable!("auxiliary count settles through its exact VM"),
             Query::BuildType | Query::EmulatorType => dreamvm_interp::compiled_emulator_type(),
-            Query::EmulatorFlavor => "emu",
+            Query::EmulatorFlavor => {
+                if self
+                    .native_executor
+                    .is_some_and(|executor| executor.execution_available())
+                {
+                    "jit"
+                } else {
+                    "emu"
+                }
+            }
             // OTP erl_bif_info.c reports compiled support, independent of
             // how many schedulers are currently online.
             Query::SmpSupport => "true",
@@ -54455,6 +54467,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             services: _,
             hosts,
             fibers,
+            native_executor: _,
             vm_registries: _,
             persistent_term_table: _,
             terminal: _,
@@ -60087,6 +60100,7 @@ impl ProcessKernel {
             false,
             &Cell::new(false),
             dist_buf_busy_limit,
+            None,
             run,
             |_, _, _| {},
         )
@@ -60174,6 +60188,7 @@ impl ProcessKernel {
         online_count: usize,
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        native_executor: Option<&dyn crate::SelectedNativeExecutor>,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
@@ -60183,6 +60198,7 @@ impl ProcessKernel {
             false,
             restore_origin,
             dist_buf_busy_limit,
+            native_executor,
             run,
             halt_cleanup,
         )
@@ -60195,6 +60211,7 @@ impl ProcessKernel {
         online_count: usize,
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        native_executor: Option<&dyn crate::SelectedNativeExecutor>,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
@@ -60204,6 +60221,7 @@ impl ProcessKernel {
             true,
             restore_origin,
             dist_buf_busy_limit,
+            native_executor,
             run,
             halt_cleanup,
         )
@@ -60220,6 +60238,7 @@ impl ProcessKernel {
         address: crate::resident_store::ResidentAddress,
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        native_executor: Option<&dyn crate::SelectedNativeExecutor>,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
@@ -60229,6 +60248,7 @@ impl ProcessKernel {
             false,
             restore_origin,
             dist_buf_busy_limit,
+            native_executor,
             run,
             halt_cleanup,
         )
@@ -60242,6 +60262,7 @@ impl ProcessKernel {
         trace_lifecycle_progress: bool,
         restore_origin: &Cell<bool>,
         dist_buf_busy_limit: &std::sync::atomic::AtomicU64,
+        native_executor: Option<&dyn crate::SelectedNativeExecutor>,
         run: impl for<'scope> FnOnce(ActiveBeamKernelScope<'scope>) -> R,
         halt_cleanup: impl FnOnce(&mut Self, &DreamPid, &mut SelectedResidentHalt),
     ) -> Result<Option<DrivenBeam<R>>, ResidentSeatError> {
@@ -60359,6 +60380,7 @@ impl ProcessKernel {
 
                     heap_scope,
                     resident: ActiveBeamKernelResidentScope {
+                        native_executor,
                         arrival_retirement: Some(&mut arrival_retirement),
                         port_birth_trace_head: Some(pending_selected_host_relationship),
                         tracer_scheduler_id: selected_tracer_runtime.as_ref().map(|(_, id)| *id),
@@ -78268,7 +78290,7 @@ impl ProcessKernel {
             .observe(caller)
             .unwrap()
             .expect("same original owner");
-        let driven = self.drive_selected_beam(usize::MAX, Some((caller, address)), false, &Cell::new(false), &limit, |scope| {
+        let driven = self.drive_selected_beam(usize::MAX, Some((caller, address)), false, &Cell::new(false), &limit, None, |scope| {
             let (task, mut heap, mut resident) = scope.into_parts();
             assert_eq!(&resident.process().pid, caller);
             let (x, y) = task.interp.suspended_execution_root_extents();
@@ -91663,6 +91685,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                native_executor: None,
                 arrival_retirement: None,
                 port_birth_trace_head: None,
                 tracer_scheduler_id: None,
@@ -91730,6 +91753,7 @@ impl ProcessKernel {
                 current_disposition: Cell::new(CurrentLeaseDisposition::Restore),
             };
             let mut resident = ActiveBeamKernelResidentScope {
+                native_executor: None,
                 arrival_retirement: None,
                 port_birth_trace_head: None,
                 tracer_scheduler_id: None,
@@ -96699,6 +96723,7 @@ mod tests {
                 2,
                 &Cell::new(true),
                 &environment.dist_buf_busy_limit,
+                None,
                 |_scope| (),
                 |_, _, _| {},
             )
@@ -96713,6 +96738,7 @@ mod tests {
                 address,
                 &Cell::new(true),
                 &environment.dist_buf_busy_limit,
+                None,
                 |_scope| true,
                 |_, _, _| {},
             )
@@ -96725,6 +96751,7 @@ mod tests {
                 1,
                 &Cell::new(false),
                 &environment.dist_buf_busy_limit,
+                None,
                 |_scope| panic!("an offline binding cannot start another slot"),
                 |_, _, _| {},
             )
@@ -96776,6 +96803,7 @@ mod tests {
                         usize::MAX,
                         &Cell::new(false),
                         &environment.dist_buf_busy_limit,
+                        None,
                         |scope| {
                             let (_task, _heap, mut active) = scope.into_parts();
                             active.remove_halted().expect("select transient Halt");

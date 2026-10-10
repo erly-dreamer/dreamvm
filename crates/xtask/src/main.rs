@@ -903,13 +903,15 @@ fn cmd_preflight() -> Result<(), String> {
             None,
         ),
         // Exercise the private audited object loader used by current object
-        // resource and seal consumers. Generated runtime invocation is retired.
+        // resource and seal consumers, independently of the selected invocation
+        // default exercised by workspace nextest.
         (
             "native object-loader clippy",
             &[
                 "clippy",
                 "-p",
                 "dreamvm-jit-cranelift",
+                "--no-default-features",
                 "--features",
                 "unsafe-jit",
                 "--all-targets",
@@ -925,6 +927,7 @@ fn cmd_preflight() -> Result<(), String> {
                 "test",
                 "-p",
                 "dreamvm-jit-cranelift",
+                "--no-default-features",
                 "--features",
                 "unsafe-jit",
             ],

@@ -156,6 +156,10 @@ pub enum SelectedNativeLoanRefusal {
 /// Native provider bound to one original VM service.
 #[doc(hidden)]
 pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
+    /// Whether the original installed service currently admits its execution tier.
+    /// This observation grants no entry, binding or lifecycle authority.
+    fn execution_available(&self) -> bool;
+
     /// Consume a committed local call boundary and return its lease once.
     fn enter<'store>(
         &self,

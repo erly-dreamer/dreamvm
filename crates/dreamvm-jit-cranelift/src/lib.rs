@@ -8,8 +8,9 @@
 //! The VM-local service builds the selected execution-word integer artifact
 //! and retains its reconstruction packet. Exact code-server generation bindings
 //! share that artifact without retaining idle callable activations. Runtime
-//! invocation is available only through the direct default-off
-//! `execution-word-jit` feature and its original scheduler execution loan.
+//! invocation uses the direct default `execution-word-jit` feature and its
+//! original scheduler execution loan. Disable default features to retain
+//! interpreter execution without the generated tier.
 //! Qualification is pending. The historical `LegacyOwningAbi12` tag remains
 //! recognizable for artifact inspection and typed stale-product rejection.
 //!

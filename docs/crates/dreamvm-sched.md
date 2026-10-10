@@ -6057,3 +6057,9 @@ classifying execution and performing the exhaustive detached-root authority
 checks. Those checks consume the immediately preceding qualification within
 the same borrower. Other root-scope entry points perform fresh validation;
 no qualification or borrowed descriptor is retained between projections.
+
+Emulator-flavor queries consult the original execution provider borrowed from
+the current Environment into the active resident scope. The provider reports
+its original service's current execution availability; absent, failed or
+lifecycle-only composition reports `emu`. This borrow retains no additional
+owner and grants no entry, root, binding or generation authority.

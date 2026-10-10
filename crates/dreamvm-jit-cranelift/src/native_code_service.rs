@@ -51,7 +51,7 @@ pub fn native_code_service_factory() -> NativeCodeServiceFactory {
 
 /// Construct the runtime service policy for the directly compiled backend.
 ///
-/// Generated execution is paired only when this crate's default-off
+/// Generated execution is paired when this crate's direct default
 /// `execution-word-jit` feature is compiled. Otherwise the existing owner
 /// supplies lifecycle and preparation without an execution provider.
 #[doc(hidden)]

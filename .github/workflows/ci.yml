@@ -250,9 +250,8 @@ jobs:
           done
         working-directory: ${{ github.workspace }}
 
-  # Private object inspection remains default-off under unsafe-jit. The CLI
-  # uses the ordinary interpreter and selected heap; generated runtime entry
-  # requires a separate accepted execution design.
+  # Private object inspection disables the selected invocation default. The
+  # default backend and ordinary CLI exercise the bounded integer native tier.
   unsafe-jit:
     name: private object inspection and ordinary CLI
     if: github.event_name != 'schedule'
@@ -286,8 +285,8 @@ jobs:
       # Cover the private inspection feature and its disabled composition.
       - name: private object checks and ordinary CLI build
         run: |
-          cargo clippy -p dreamvm-jit-cranelift --all-targets --features unsafe-jit -- -D warnings
-          cargo test -p dreamvm-jit-cranelift --features unsafe-jit
+          cargo clippy -p dreamvm-jit-cranelift --all-targets --no-default-features --features unsafe-jit -- -D warnings
+          cargo test -p dreamvm-jit-cranelift --no-default-features --features unsafe-jit
           cargo test -p dreamvm-jit-cranelift
           cargo build -p dreamvm-cli
         working-directory: ${{ github.workspace }}

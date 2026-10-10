@@ -34,8 +34,8 @@ claims and late admission qualification. A bounded per-generation service
 binding directory retains shared artifacts and weak callable identities;
 only active invocation retains an ordinary callable lease. The direct
 `execution-word-jit` feature compiles the private resident execution bridge and
-fresh paired factory. It remains off by default while the bounded candidate
-under ADR 0053 awaits same-source measurement and integrated acceptance.
+fresh paired factory. It is the bounded default candidate under ADR 0053;
+the same-source measurement is qualified and integrated acceptance is pending.
 `LegacyOwningAbi12` is ineligible for runtime binding.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
@@ -1793,8 +1793,8 @@ transient allocation peak or authorize invocation.
 
 ### Private resident execution bridge
 
-The direct `execution-word-jit` feature remains off by default while its
-bounded default candidate awaits the gates in ADR 0053. Disabling default
+The direct `execution-word-jit` feature is the bounded default candidate
+awaiting integrated acceptance under ADR 0053. Disabling default
 features retains the original lifecycle-only factory and interpreter. Its fresh
 per-VM factory constructs the original lifecycle owner and a weak executor
 paired with that same service. Owned artifact hits bind without rebuilding a
@@ -1923,3 +1923,10 @@ checks original weak generation only within its equal-key range. Admission
 misses compact surviving rows in place and insert in order; multiple live
 generations may retain the same key. Request outcomes use the same lookup.
 No allocation, capacity, accounting or eligibility authority changes.
+
+The owning default enables the selected execution bridge as the bounded
+candidate; integrated acceptance remains pending under ADR 0053. Its capability
+observation consults the original installed weak service, supported host target,
+reserved directories, construction pairing and worker sender. Failed, closed
+or absent services do not report an available execution tier. This observation
+grants no invocation or generation authority.

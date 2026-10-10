@@ -89,8 +89,10 @@ ordinary generated workload proves retained AOT, cold typed bytecode, and hot
 dynamic JIT produce the pinned OTP result with exact tier evidence. The
 quiet-host build, size, readiness, fault, RSS, and instruction inventory is
 complete. The admitted semantic matrix and product decision are complete. The
-selected C1 default disables generated execution; this earlier work remains a
-private inspection and historical evidence surface until C5. AOT is also the
+selected C1 runtime does not activate generated AOT artifacts; this earlier
+work remains a private inspection and historical evidence surface until C5.
+The bounded integer JIT default candidate is separately governed by ADR 0053.
+AOT is also the
 deterministic inspection surface for the shared AOT/JIT lowering
 pipeline, with per-definition BEAM source attribution, matched static and live
 capture, and a completed profile-attributed optimization loop. That first loop
@@ -141,8 +143,10 @@ Complete producer-holder-consumer cuts preserve unrestricted graphs, exact
 roots and manifests, source-preserving refusal, once-only retirement and
 pinned-OTP effects. The incompatible owning-term collector and carriers,
 migration selectors, replaced callback and fallback authorities and legacy
-generated product admission are deleted. Generated execution stays disabled;
-a rejection-only product tag does not retain an execution backend.
+generated product admission are deleted. The bounded integer JIT default
+candidate uses the selected C1/C3 owners under ADR 0053; its integrated
+acceptance and the broader performance recovery goal remain open.
+A rejection-only legacy product tag does not retain an execution backend.
 
 The selected allocation provider meets its hard CPU activation bound. Ordinary
 CLI run and daemon construction certify their original accounts after actual

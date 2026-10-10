@@ -99,6 +99,27 @@ impl NativeLocalCallEntryProbe for Executor {
     }
 }
 impl SelectedNativeExecutor for Executor {
+    fn execution_available(&self) -> bool {
+        if !cfg!(all(
+            target_arch = "x86_64",
+            target_os = "linux",
+            target_endian = "little"
+        )) {
+            return false;
+        }
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        let admitted = {
+            let state = lock(&service.inner.state);
+            state.lifecycle == ServiceLifecycle::Open
+                && !state.bindings.is_empty()
+                && !state.cold_entries.is_empty()
+                && service._pairing.is_some()
+        };
+        admitted && lock(&service.sender).is_some()
+    }
+
     fn enter<'store>(
         &self,
         mut lease: SelectedNativeRunLease<'store>,

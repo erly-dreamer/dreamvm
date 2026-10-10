@@ -468,8 +468,10 @@ baseline without measuring anything more.
   then runs
   `fmt --check`, `build`, `clippy -D warnings`, the nextest and doctest suites,
   the default/native-only/feature-unified external Rust consumers, the strict
-  launcher differential, the stock BEAM Rustler oracle, the JIT `unsafe-jit`
-  stages, and the full `just gate` integrity set. Canonical heap and root tests
+  launcher differential, the stock BEAM Rustler oracle, lifecycle-only native
+  object inspection with default features disabled, and the full `just gate`
+  integrity set. Selected native invocation runs in workspace nextest.
+  Canonical heap and root tests
   run in ordinary nextest; the temporary selector matrix is retired.
   The workspace nextest command gives libtest threads the interpreter's
   recommended 16 MiB stack through command-local `RUST_MIN_STACK`. Isolated

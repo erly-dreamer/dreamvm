@@ -1176,6 +1176,17 @@ fn namespaced_erl_version_identifies_dream_and_the_compatible_otp_release() {
 #[test]
 fn namespaced_erl_accepts_its_canonical_emulator_selection() {
     let emu_type = dreamvm_interp::compiled_emulator_type();
+    // The ordinary CLI installs the paired runtime factory and finalized plan.
+    let emu_flavor = if dreamvm_jit_cranelift::execution_word_jit_is_compiled()
+        && cfg!(all(
+            target_arch = "x86_64",
+            target_os = "linux",
+            target_endian = "little"
+        )) {
+        "jit"
+    } else {
+        "emu"
+    };
     dreamvm_cli()
         .args([
             "erl",
@@ -1211,7 +1222,7 @@ fn namespaced_erl_accepts_its_canonical_emulator_selection() {
         .assert()
         .success()
         .stdout(predicate::str::contains(format!(
-            "emu={{{emu_type},emu}}"
+            "emu={{{emu_type},{emu_flavor}}}"
         )))
         .stdout(predicate::str::contains(format!(
             "build={{{emu_type},{},false}}",

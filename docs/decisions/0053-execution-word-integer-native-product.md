@@ -124,8 +124,8 @@ reduction, refusal or invocation authority. Unsupported regions retain the
 canonical interpreter, and `--no-default-features` retains the original
 lifecycle-only service API and interpreter composition.
 
-The current source default remains disabled until qualification. Acceptance
-is pending. It requires same-current-source selected versus
+The owning source default enables the bounded candidate. Acceptance
+remains pending. It requires same-current-source selected versus
 interpreter measurements and green integrated gate and workspace nextest.
 Measure the existing maintained scheduled CLI Fibonacci workload on the same
 host with the feature enabled and disabled. Preserve exact results and the

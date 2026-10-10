@@ -61,7 +61,7 @@ required-features = ["code-lifetime-tournament"]
 # ADR 0053 selects the bounded integer native default candidate. Acceptance
 # still requires same-source measurement and integrated checks.
 # --no-default-features preserves the original interpreter composition.
-default = []
+default = ["execution-word-jit"]
 
 # ADR 0053: private generated invocation under the actual resident lease.
 # Default-candidate qualification remains pending under the owning ADR.
