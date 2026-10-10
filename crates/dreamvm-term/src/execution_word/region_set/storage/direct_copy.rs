@@ -1,0 +1,314 @@
+//! Lexical graph copy into the original canonical nonmoving tail writer.
+use super::*;
+
+/// One staged copy lent only while both original graph owners remain borrowed.
+/// Dropping this loan leaves the destination unchanged.
+#[doc(hidden)]
+pub struct RegionSetGraphCopyCommitLoan<'a> {
+    destination: &'a mut RegionSetOwner,
+    _source: &'a RegionSetOwner,
+    lease: &'a SchedulerTermLease,
+    plan: PreparedTermBuild,
+    stage: PreparedTermBuildTailStage,
+    binary_base: RegionSetFragmentInstallVHeapBase,
+}
+
+impl RegionSetGraphCopyCommitLoan<'_> {
+    /// Consume the original staged tail inside guarded arrival admission.
+    /// This operation allocates no storage.
+    /// # Errors
+    /// Returns a closed-domain or publication refusal before any write.
+    #[doc(hidden)]
+    pub fn commit(mut self) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+        self.destination
+            .validate_term_publication(self.lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        Ok(self.destination.finish_prepared_term_tail_stage(
+            &mut self.plan,
+            self.binary_base,
+            self.stage,
+        ))
+    }
+}
+
+fn graph_value(
+    source: &LiveB5Source<'_>,
+    traversal: &RegionSetDetachTraversal,
+    values: &mut BuildVec<PreparedTermBuildValue>,
+    word: ExecutionWord,
+) -> Result<usize, RegionSetTermBuildRejection> {
+    let invalid = || RegionSetTermBuildRejection::InvalidBuiltTerm;
+    let value = match word.decode().map_err(|_| invalid())? {
+        DecodedExecutionWord::Small(_)
+        | DecodedExecutionWord::Atom(_)
+        | DecodedExecutionWord::Nil => PreparedTermBuildValue::Inline(word),
+        DecodedExecutionWord::NonValue => return Err(invalid()),
+        DecodedExecutionWord::Direct(reference) => {
+            let (space, index, _) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| invalid())?;
+            PreparedTermBuildValue::Node(
+                *traversal
+                    .index
+                    .get(&RegionSetDetachCoordinate::Direct { space, index })
+                    .ok_or_else(invalid)?,
+            )
+        }
+        DecodedExecutionWord::External(reference) => {
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| invalid())?;
+            let slot_index = usize::try_from(reference.owner_slot() - 1).map_err(|_| invalid())?;
+            let (slot, _, _) = source.record_pointer(slot_index).map_err(|_| invalid())?;
+            PreparedTermBuildValue::Node(
+                *traversal
+                    .index
+                    .get(&RegionSetDetachCoordinate::Descriptor {
+                        slot_index,
+                        slot_generation: slot.generation,
+                    })
+                    .ok_or_else(invalid)?,
+            )
+        }
+    };
+    values
+        .try_reserve(1)
+        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+    let index = values.len();
+    values.push(value);
+    Ok(index)
+}
+
+impl RegionSetOwner {
+    /// Copy one complete lexical source cohort into this owner's vacant tail.
+    /// Unsupported graphs and capacity misses leave both owners unchanged.
+    /// The caller must retain each output in its original receiver root holder
+    /// before the enclosing distinct-body loan ends.
+    ///
+    /// # Errors
+    /// Returns original domain, graph, allocation or tail qualification refusal
+    /// before the first destination write.
+    /// # Panics
+    /// Panics only if a graph admitted by the canonical source trace violates
+    /// its internal object extent or family invariants.
+    #[doc(hidden)]
+    pub fn with_prepared_resident_graph_copy<R>(
+        &mut self,
+        source_owner: &Self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        binary_base: RegionSetFragmentInstallVHeapBase,
+        callback: impl for<'loan> FnOnce(Option<RegionSetGraphCopyCommitLoan<'loan>>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        let source_identity = source_owner
+            .root_scan_identity(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        self.validate_term_publication(lease)
+            .map_err(RegionSetTermBuildRejection::TermDomain)?;
+        if roots.is_empty() {
+            return Ok(callback(None));
+        }
+        for root in roots {
+            source_owner
+                .shallow_validate_root_word(&source_identity, *root)
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        }
+        let source = LiveB5Source::open_region_set_detach(source_owner)
+            .map_err(map_term_build_relocation_rejection)?;
+        let traversal = match trace_region_set_detach_cohort(
+            &source,
+            roots,
+            RegionSetFragmentDetachFaultSelector::default(),
+        ) {
+            Ok(traversal) => traversal,
+            Err(RegionSetFragmentDetachRejection::UnsupportedFamily(_)) => {
+                return Ok(callback(None));
+            }
+            Err(error) => {
+                return Err(match error {
+                    RegionSetFragmentDetachRejection::AllocationFailure => {
+                        RegionSetTermBuildRejection::Allocation
+                    }
+                    RegionSetFragmentDetachRejection::Capacity => {
+                        RegionSetTermBuildRejection::Capacity
+                    }
+                    RegionSetFragmentDetachRejection::TermDomain(error) => {
+                        RegionSetTermBuildRejection::TermDomain(error)
+                    }
+                    _ => RegionSetTermBuildRejection::InvalidBuiltTerm,
+                });
+            }
+        };
+        // The live graph trace is authoritative. Family eligibility only chooses
+        // a nonmoving attempt; every other graph retains detached delivery.
+        // These families have no hybrid materialization. Their original detach
+        // discovery and seal are synchronous; advance charges zero, and refresh
+        // charges zero without a collection. Extending this set must preserve
+        // that cost contract or carry the original charged work protocol.
+        if traversal.nodes.iter().any(|node| {
+            !matches!(
+                node.shape,
+                FragmentObjectShape::Cons
+                    | FragmentObjectShape::Tuple
+                    | FragmentObjectShape::Pid
+                    | FragmentObjectShape::Ref
+            ) || source
+                .literal_origins
+                .iter()
+                .any(|origin| origin.word == node.word)
+        }) {
+            return Ok(callback(None));
+        }
+        let allocator = capture_allocator();
+        let mut values = BuildVec::new_in(allocator.clone());
+        let mut nodes = BuildVec::new_in(allocator.clone());
+        let mut placements = BuildVec::new_in(allocator.clone());
+        let mut starts = BuildVec::new_in(allocator.clone());
+        nodes
+            .try_reserve_exact(traversal.nodes.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        placements
+            .try_reserve_exact(traversal.nodes.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let mut direct_words = 0;
+        let mut cold_descriptors = 0;
+        let mut young_binary_words = 0;
+        let mut allocation_words = 0usize;
+        for node in &traversal.nodes {
+            let prepared = match node.shape {
+                FragmentObjectShape::Cons | FragmentObjectShape::Tuple => {
+                    let (space, start) = node
+                        .direct_coordinate()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let first = start + usize::from(node.shape == FragmentObjectShape::Tuple);
+                    let mut fields = BuildVec::new_in(allocator.clone());
+                    let count =
+                        node.source_span - usize::from(node.shape == FragmentObjectShape::Tuple);
+                    fields
+                        .try_reserve_exact(count)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for index in first..start + node.source_span {
+                        let word = source
+                            .word(space, index)
+                            .map_err(map_term_build_relocation_rejection)?
+                            .decode_execution()
+                            .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                        fields.push(graph_value(&source, &traversal, &mut values, word)?);
+                    }
+                    if node.shape == FragmentObjectShape::Cons {
+                        TermBuildNode::Cons {
+                            head: fields[0],
+                            tail: fields[1],
+                        }
+                    } else {
+                        TermBuildNode::Tuple {
+                            fields: finish_exact_build_box(fields, count)
+                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                        }
+                    }
+                }
+                FragmentObjectShape::Pid => TermBuildNode::Pid {
+                    identity: source_owner
+                        .with_owner_term_ref(node.word, |term| term.with_pid(Clone::clone))
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                },
+                FragmentObjectShape::Ref => TermBuildNode::Ref {
+                    identity: source_owner
+                        .with_owner_term_ref(node.word, |term| term.with_ordinary_ref(Clone::clone))
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                },
+                _ => unreachable!("unsupported families miss before staging"),
+            };
+            allocation_words = allocation_words
+                .checked_add(prepared.allocation_words()?)
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            placements.push(prepared.selected_seal_placement(
+                &mut direct_words,
+                &mut cold_descriptors,
+                &mut young_binary_words,
+            )?);
+            if let Some((shape, words)) = prepared.selected_seal_direct_shape()? {
+                starts
+                    .try_reserve(words)
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                starts.push(shape);
+                starts.extend(core::iter::repeat_n(DirectStartShape::Interior, words - 1));
+            }
+            nodes.push(prepared);
+        }
+        let mut output_values = BuildVec::new_in(allocator);
+        output_values
+            .try_reserve_exact(roots.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        for root in roots {
+            output_values.push(graph_value(&source, &traversal, &mut values, *root)?);
+        }
+        let root = output_values[0];
+        let mut output_words = Vec::new();
+        output_words
+            .try_reserve_exact(roots.len())
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        output_words.resize(roots.len(), ExecutionWord::non_value());
+        let value_count = values.len();
+        let placement_count = placements.len();
+        let start_count = starts.len();
+        let mut plan = PreparedTermBuild {
+            cohort_outputs: Some(PreparedTermBuildCohortOutputScratch {
+                values: finish_exact_build_box(output_values, roots.len())
+                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+                words: Some(output_words.into_boxed_slice()),
+            }),
+            values: finish_exact_build_box(values, value_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            nodes,
+            root,
+            node_placements: finish_exact_build_box(placements, placement_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            direct_starts: finish_exact_build_box(starts, start_count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
+            direct_words,
+            allocation_words,
+            cold_descriptors,
+            young_binary_words,
+            active_writable_alias: None,
+            _thread_bound: PhantomData,
+        };
+        // Both immutable owners stay borrowed through complete staging. Only
+        // the original tail writer mutates the target after all checks pass.
+        let target = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_term_build_relocation_rejection)?;
+        let stage =
+            Self::prepare_term_tail_in_source(lease, &[], &mut plan, binary_base, &target, None)?;
+        drop(target);
+        drop(source);
+        Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
+            destination: self,
+            _source: source_owner,
+            lease,
+            plan,
+            stage,
+            binary_base,
+        })))
+    }
+
+    /// Copy a lexical cohort immediately using the same staged commit.
+    /// # Errors
+    /// Returns original qualification, allocation or publication refusal.
+    #[doc(hidden)]
+    #[cfg(test)]
+    pub fn try_copy_resident_graph_from(
+        &mut self,
+        source_owner: &Self,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> Result<Option<RegionSetTermBuildCommit>, RegionSetTermBuildRejection> {
+        self.with_prepared_resident_graph_copy(source_owner, lease, roots, binary_base, |loan| {
+            loan.map(RegionSetGraphCopyCommitLoan::commit).transpose()
+        })?
+    }
+}

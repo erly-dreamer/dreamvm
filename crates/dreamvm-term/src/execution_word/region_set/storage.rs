@@ -32,6 +32,8 @@
 #[cfg(test)]
 #[path = "storage/binary_match_range_evidence.rs"]
 mod binary_match_range_evidence;
+mod direct_copy;
+pub use direct_copy::RegionSetGraphCopyCommitLoan;
 mod fragment_copy;
 
 pub(in crate::execution_word) use fragment_copy::prepare_activated_module_literal_hamt_cohort;
@@ -87783,6 +87785,79 @@ mod tests {
         assert!(matches!(miss, Ok(Ok(None))));
         assert_eq!(owner_projection_state(&owner), full);
         owner.close();
+    }
+
+    #[test]
+    fn lexical_peer_graph_copy_preserves_aliases_and_miss_owners() {
+        let domain = Domain::new();
+        let build = || {
+            let mut young = FreshDirectInput::empty();
+            young.capacity = 4;
+            RegionSetOwner::build(
+                &domain.lease,
+                FreshB5Input {
+                    young,
+                    old: FreshDirectInput::empty(),
+                    resident_descriptors: Box::new([]),
+                    hamt_descriptors: Box::new([]),
+                    descriptor_capacity: 0,
+                },
+            )
+            .unwrap()
+        };
+        let mut sender = build();
+        let mut receiver = build();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 0,
+            old_binary_words: 0,
+        };
+        let root = sender
+            .try_rooted_tuple_build(&domain.lease, base, |loan| {
+                loan.begin(1)?;
+                let value = loan.inputs().small(7)?;
+                loan.push(value)?;
+                Ok::<_, RegionSetTermBuildRejection>(())
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .exported_root;
+        let source_before = owner_projection_state(&sender);
+        let target_before = owner_projection_state(&receiver);
+        let mut copied = receiver
+            .try_copy_resident_graph_from(&sender, &domain.lease, &[root, root], base)
+            .unwrap()
+            .expect("the original two-word graph fits");
+        let outputs = copied.take_cohort_outputs().unwrap();
+        assert_eq!(outputs[0], outputs[1]);
+        assert_ne!(outputs[0], root);
+        assert_eq!(owner_projection_state(&sender), source_before);
+        assert_eq!(
+            owner_projection_state(&receiver).base_address,
+            target_before.base_address
+        );
+        receiver
+            .try_copy_resident_graph_from(&sender, &domain.lease, &[root], base)
+            .unwrap()
+            .unwrap();
+        let full = owner_projection_state(&receiver);
+        assert!(
+            receiver
+                .try_copy_resident_graph_from(&sender, &domain.lease, &[root], base)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(owner_projection_state(&receiver), full);
+        assert_eq!(owner_projection_state(&sender), source_before);
+        let foreign = Domain::new();
+        assert!(
+            receiver
+                .try_copy_resident_graph_from(&sender, &foreign.lease, &[root], base)
+                .is_err()
+        );
+        assert_eq!(owner_projection_state(&receiver), full);
+        sender.close();
+        receiver.close();
     }
 
     #[test]

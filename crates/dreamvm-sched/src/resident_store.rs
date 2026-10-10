@@ -10414,6 +10414,23 @@ impl ActiveBeamResidentScope<'_> {
         self.with_peer_process_address_mut(peer, visit).map(Some)
     }
 
+    /// Borrow the stopped peer's original process and heap as one lexical owner.
+    /// No collection, execution or callback is performed by this boundary.
+    pub(crate) fn with_stopped_peer_terms<R>(
+        &mut self,
+        pid: &Pid,
+        visit: impl for<'heap> FnOnce(&mut Process, dreamvm_gc::ProcessTermScope<'heap>) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        self.with_peer_body_mut(pid, |_, peer| {
+            let ResidentBodyContents { process, heap, .. } = peer
+                .contents
+                .as_mut()
+                .expect("a withdrawn peer retains its original body");
+            let value = heap.with_term_scope(|scope| visit(process, scope));
+            (value, PeerDisposition::Restore)
+        })
+    }
+
     pub(crate) fn with_peer_body_mut<R>(
         &mut self,
         pid: &Pid,

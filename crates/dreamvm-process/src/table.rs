@@ -3563,7 +3563,125 @@ impl PreparedResidentSeqTraceReceiveFailure {
     }
 }
 
+/// Scoped commit of one original admitted local arrival batch.
+#[doc(hidden)]
+pub struct SameOwnerMessageArrivalCommitLoan<'a> {
+    producer: &'a Arc<crate::ArrivalIngress>,
+    message: &'a mut Option<crate::inbox::PreparedResidentMessageBatch>,
+    claim: &'a mut Option<crate::inbox::ArrivalWakeClaim>,
+}
+
+impl SameOwnerMessageArrivalCommitLoan<'_> {
+    /// Admit and publish after graph staging completes. The callback must be
+    /// allocation-free and cannot unwind after installing receiver roots.
+    pub fn commit_with(self, publish: impl FnOnce() -> bool) -> bool {
+        let Some(message) = self.message.take() else {
+            return false;
+        };
+        let commit = match self
+            .producer
+            .begin_prepared_resident_message_commit_recover(message)
+        {
+            Ok(commit) => commit,
+            Err(message) => {
+                *self.message = Some(message);
+                return false;
+            }
+        };
+        if !publish() {
+            *self.message = Some(commit.into_uncommitted_message());
+            return false;
+        }
+        *self.claim = commit.commit();
+        true
+    }
+}
+
 impl PreparedResidentDeliveryRoute {
+    /// Observe the exact original destination of a local routed arrival.
+    #[doc(hidden)]
+    pub fn same_owner_arrival_pid(&self) -> Option<&Pid> {
+        match &self.0 {
+            PreparedResidentDeliveryTarget::Routed(SelectedOwnerExitPublicationRoute {
+                wake: SelectedOwnerExitWake::Local { route, .. },
+                ..
+            }) => Some(route.key().pid()),
+            _ => None,
+        }
+    }
+
+    /// Lend the original local ingress admission while a stopped peer is borrowed.
+    /// The callback commits the queue only after installing receiver-owned roots.
+    /// Wake qualification follows restoration of that original peer body.
+    /// # Errors
+    /// Refusal preserves the original route and message batch.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains original route and batch"
+    )]
+    pub fn with_same_owner_message_arrival<O: ResidentOwner>(
+        self,
+        owner: &mut O,
+        message: crate::inbox::PreparedResidentMessageBatch,
+        visit: impl FnOnce(&mut O, &Pid, SameOwnerMessageArrivalCommitLoan<'_>) -> bool,
+    ) -> std::thread::Result<Result<bool, (Self, crate::inbox::PreparedResidentMessageBatch)>> {
+        let PreparedResidentDeliveryTarget::Routed(SelectedOwnerExitPublicationRoute {
+            producer,
+            wake:
+                SelectedOwnerExitWake::Local {
+                    route,
+                    action,
+                    storage,
+                },
+        }) = self.0
+        else {
+            return Ok(Err((self, message)));
+        };
+        let recover = |route, action, storage, message| {
+            (
+                Self(PreparedResidentDeliveryTarget::Routed(
+                    SelectedOwnerExitPublicationRoute {
+                        producer: Arc::clone(&producer),
+                        wake: SelectedOwnerExitWake::Local {
+                            route,
+                            action,
+                            storage,
+                        },
+                    },
+                )),
+                message,
+            )
+        };
+        let mut message = Some(message);
+        let mut claim = None;
+        let accepted = visit(
+            owner,
+            route.key().pid(),
+            SameOwnerMessageArrivalCommitLoan {
+                producer: &producer,
+                message: &mut message,
+                claim: &mut claim,
+            },
+        );
+        if !accepted {
+            return Ok(Err(recover(
+                route,
+                action,
+                storage,
+                message
+                    .take()
+                    .expect("refusal retains original ingress admission"),
+            )));
+        }
+        assert!(
+            message.is_none(),
+            "accepted copy commits its original arrival"
+        );
+        qualify_selected_local_arrival(owner, route, action, storage, claim)?;
+        Ok(Ok(true))
+    }
+
     /// Bind one root-free untrappable hard-purge kill to this stable route.
     ///
     /// The route is recovered unchanged if the signal batch reservation fails,

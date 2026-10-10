@@ -844,3 +844,13 @@ publication before withdrawal and restoration. Its inert carrier projects no
 word and cannot install a heap. The normal complete-root fallback still joins
 these transient inputs, preserves alias validation and contains retirement on
 refusal before the original request can retry.
+
+A same-owner lexical graph copy uses the original source ProcessTermScope and
+the receiver's distinct stopped scope. The canonical fitting tail transaction
+lends a staged commit only within its lexical callback. Consumption returns
+one ordered result cohort and advances only the receiver's original
+committed construction accounting. Unsupported graphs and capacity misses
+leave both heaps unchanged for detached delivery. The scheduler must install
+the copied payload and live label in the receiver's canonical inventoried
+arrival custody before either loan ends; no collection occurs inside this
+boundary and no source storage is attached to the receiver.

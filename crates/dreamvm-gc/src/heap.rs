@@ -5040,6 +5040,41 @@ impl ProcessTermScope<'_> {
         })))
     }
 
+    /// Copy an original stopped peer's complete lexical graph cohort without
+    /// intermediate Fragment backing or collection of either owner.
+    /// The receiver must root the returned cohort before its body loan ends.
+    /// # Errors
+    /// Returns domain, source graph, allocation or vacant-tail refusal.
+    #[doc(hidden)]
+    pub fn with_prepared_resident_graph_copy<R>(
+        &mut self,
+        source: &ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        roots: &[ExecutionWord],
+        callback: impl for<'loan> FnOnce(Option<ProcessGraphCopyCommitLoan<'loan>>) -> R,
+    ) -> Result<R, RegionSetTermBuildRejection> {
+        let base = self.heap.region_set_binary_vheap_base();
+        let ProcessHeap {
+            region_set,
+            committed_allocation_words,
+            binary_vheap_policy,
+            ..
+        } = self.heap;
+        region_set.with_prepared_resident_graph_copy(
+            &source.heap.region_set,
+            lease,
+            roots,
+            base,
+            |loan| {
+                callback(loan.map(|term| ProcessGraphCopyCommitLoan {
+                    term,
+                    committed_allocation_words,
+                    binary_vheap_policy,
+                }))
+            },
+        )
+    }
+
     /// Publish one original tuple using its single lexical field buffer.
     /// # Errors
     /// Qualification, preparation and capacity checks precede mutation.
@@ -9761,6 +9796,36 @@ pub struct ProcessHeap {
 
 #[cfg(target_pointer_width = "64")]
 const _: [(); 104] = [(); core::mem::size_of::<ProcessHeap>()];
+
+/// A preflighted receiver tail lent inside the original arrival transaction.
+/// No current words are available until the original staged commit is consumed.
+#[doc(hidden)]
+pub struct ProcessGraphCopyCommitLoan<'a> {
+    term: dreamvm_term::RegionSetGraphCopyCommitLoan<'a>,
+    committed_allocation_words: &'a mut u64,
+    binary_vheap_policy: &'a mut ProcessBinaryVHeapPolicy,
+}
+
+impl ProcessGraphCopyCommitLoan<'_> {
+    /// Commit and account the staged receiver graph without allocating.
+    /// # Errors
+    /// Returns original publication refusal before writing any destination word.
+    pub fn commit(self) -> Result<ProcessBuiltTerm, RegionSetTermBuildRejection> {
+        let commit = self.term.commit()?;
+        *self.committed_allocation_words = self
+            .committed_allocation_words
+            .saturating_add(u64::try_from(commit.allocation_words).unwrap_or(u64::MAX));
+        *self.binary_vheap_policy = self.binary_vheap_policy.with_imported_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok(ProcessBuiltTerm {
+            word: commit.exported_root,
+            cohort_outputs: commit.cohort_outputs,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+}
 
 /// Inert custody of the exact heap admitted for a complete resident handoff.
 ///

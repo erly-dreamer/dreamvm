@@ -2094,6 +2094,22 @@ impl ResidentAccess<'_> {
     }
 
     /// Mutate one noncurrent resident body and name its exact membership.
+    #[cfg(feature = "beam")]
+    fn with_stopped_peer_terms<R>(
+        &mut self,
+        pid: &DreamPid,
+        visit: impl for<'heap> FnOnce(
+            &mut dreamvm_process::Process,
+            dreamvm_gc::ProcessTermScope<'heap>,
+        ) -> R,
+    ) -> Result<Option<R>, ResidentSeatError> {
+        match self {
+            Self::Current(lease) => lease.with_stopped_peer_terms(pid, visit),
+            Self::Unleased(_) => Ok(None),
+        }
+    }
+
+    #[cfg(feature = "beam")]
     fn with_noncurrent_body_mut<R>(
         &mut self,
         pid: &DreamPid,
@@ -24432,6 +24448,105 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     }
 
     #[inline(never)]
+    /// Attempt the original untraced same-owner arrival before Fragment detach.
+    /// Every miss retains the exact route and the sender's rooted request.
+    #[allow(
+        clippy::result_large_err,
+        reason = "miss retains the original delivery route"
+    )]
+    fn try_running_same_owner_send_copy(
+        &mut self,
+        containment: &mut PreparedRunningProcessBifContainment,
+        source: &mut dreamvm_gc::ProcessTermScope<'_>,
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        priority: bool,
+        message: dreamvm_term::ExecutionWord,
+    ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
+        let Some(pid) = route.same_owner_arrival_pid().cloned() else {
+            return Ok(route);
+        };
+        let from = dreamvm_resources::SelectedMessageFrom::Process(self.process().pid.clone());
+        let prepared = self
+            .context
+            .residents
+            .with_stopped_peer_terms(&pid, |peer, terms| {
+                peer.inbox
+                    .prepare_same_owner_arrival(terms.nil(), priority, from)
+            });
+        let Ok(Some(Some((locator, batch)))) = prepared else {
+            return Ok(route);
+        };
+        let outcome = route.with_same_owner_message_arrival(
+            &mut self.context,
+            batch,
+            |owner, target_pid, arrival| {
+                let lease = owner.state.term_domain_lease();
+                let mut published = false;
+                let result =
+                    owner
+                        .residents
+                        .with_stopped_peer_terms(target_pid, |peer, mut target| {
+                            let Some(slot) =
+                                peer.inbox.prepare_same_owner_arrival_install(&locator)
+                            else {
+                                return false;
+                            };
+                            target
+                                .with_prepared_resident_graph_copy(
+                                    source,
+                                    lease,
+                                    &[message],
+                                    |copy| {
+                                        let Some(copy) = copy else {
+                                            return false;
+                                        };
+                                        let accepted = arrival.commit_with(|| {
+                                    let Ok(built) = copy.commit() else {
+                                        return false;
+                                    };
+                                    // Exactly one source root fills the prequalified row.
+                                    if slot.install(built).is_err() {
+                                        unreachable!(
+                                            "one prequalified copy fills its original receiver row"
+                                        );
+                                    }
+                                    true
+                                });
+                                        published = accepted;
+                                        accepted
+                                    },
+                                )
+                                .unwrap_or(false)
+                        });
+                // A post-publication seat refusal cannot turn an accepted
+                // queue entry into a retry of the original sender request.
+                published || result.ok().flatten().unwrap_or(false)
+            },
+        );
+        match outcome {
+            Ok(Ok(true)) => Err(()),
+            Ok(Ok(false)) => {
+                unreachable!("same-owner admission returns accepted or its original batch")
+            }
+            Ok(Err((route, batch))) => {
+                let _ = self
+                    .context
+                    .residents
+                    .with_stopped_peer_terms(&pid, |peer, _| {
+                        peer.inbox.cancel_same_owner_arrival(&locator)
+                    });
+                drop(batch);
+                Ok(route)
+            }
+            Err(incident) => {
+                // Queue publication already owns the rooted row. Contain the
+                // original wake incident without replaying the accepted send.
+                containment.terminal.holder_drop_panic = Some(incident);
+                Err(())
+            }
+        }
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "return the original move-only preparation carrier without allocation"
@@ -24460,6 +24575,71 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         } = pending
         else {
             unreachable!("the selected send dispatcher preserves its exact phase");
+        };
+        let destination = if routes.is_empty()
+            && seq_trace_receiver.is_none()
+            && ordinary.is_empty()
+            && matches!(
+                task.interp.selected_send_detach_installed(&request),
+                Ok(false)
+            ) {
+            match destination {
+                crate::task::PendingResidentSendDestination::LocalPid {
+                    route,
+                    priority,
+                    roots,
+                } if roots.is_empty() => {
+                    let message = match task.interp.selected_send_message_word(&request) {
+                        Ok(message) => message,
+                        Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
+                    };
+                    let result = {
+                        let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+                        match task.interp.prepare_selected_send_completion(
+                            &request,
+                            &terms,
+                            self.context.state.atom_table(),
+                        ) {
+                            Ok(result) => result,
+                            Err(failure) => {
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
+                            }
+                        }
+                    };
+                    match self.prepare_running_process_bif_postpublication_containment() {
+                        Ok(mut containment) => match self.try_running_same_owner_send_copy(
+                            &mut containment,
+                            heap_scope,
+                            route,
+                            priority,
+                            message,
+                        ) {
+                            Ok(route) => crate::task::PendingResidentSendDestination::LocalPid {
+                                route,
+                                priority,
+                                roots,
+                            },
+                            Err(()) => {
+                                return Err(self.finish_selected_beam_send_after_publication(
+                                    task,
+                                    heap_scope,
+                                    request,
+                                    result,
+                                    containment,
+                                ));
+                            }
+                        },
+                        Err(_) => crate::task::PendingResidentSendDestination::LocalPid {
+                            route,
+                            priority,
+                            roots,
+                        },
+                    }
+                }
+                destination => destination,
+            }
+        } else {
+            destination
         };
         let prepared = {
             let ordinary_trace_count = routes

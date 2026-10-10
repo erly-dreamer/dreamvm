@@ -1470,6 +1470,27 @@ A posted cross-scheduler notice that has not yet installed that claim is not
 part of the resident snapshot. `Inbox::message_len` remains the BEAM-visible
 inner mailbox depth.
 
+An ordinary same-owner send with original suppression and token reset can
+retain its copied payload in a preadmitted Inbox root slot while its original
+resident-message batch owns accepted FIFO ordering. The queue carries only the
+rootless locator: the original weak Inbox publication brand and a stable slot
+generation. Slot reuse never shifts another locator. Preadmission, cancellation,
+front preparation and publication qualify that exact owner and generation.
+The slot participates in the original mutable Inbox root visitor and complete
+root counts, but not visible mailbox depth or selective receive. Whole-owner
+custody moves the original Inbox and identity unchanged. A sealed close retains
+these roots with that Inbox until the original heap teardown.
+
+At the original FIFO front, preparation reads the current copied root after any
+intervening GC and reserves the actual mailbox publication. The existing
+message installer qualifies the word under its original heap scope without
+copying or collecting. Its mandatory Message postcommit transfers the pending
+root to the ordinary mailbox and retains the original bookmark, sender and
+receive-trace publication path. Receiver trace policy is observed at that front,
+not frozen at copy time. All sender live-label and traced states keep the
+original detached path; nonmoving-copy refusal cancels the empty root slot and
+returns the original uncommitted batch before fallback.
+
 ### Pending-work limits
 
 `PendingWorkLimit` is the checked finite domain for pending-message and
@@ -2556,3 +2577,11 @@ through its private object-safe heap backend. The mutable lexical borrow ends
 before result publication or scheduler handoff. It returns the original GC
 prepared miss rather than a replacement plan, and grants no moving-root or
 collection authority.
+
+The same-owner graph-copy arrival bridge retains the original local routed
+message batch while its receiver is borrowed as a stopped peer. Graph staging
+precedes ingress admission. The purpose-bound callback acquires the original
+ingress guard before receiver writes, then fills the canonical Inbox root row
+and commits that same batch without allocation. Refusal recovers the original
+route and batch. Wake and claim qualification occur after the peer is restored;
+no heap word or independently reusable ingress receipt leaves this borrow.

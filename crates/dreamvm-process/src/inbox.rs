@@ -1038,12 +1038,11 @@ pub(crate) enum ResidentMessageTokenIntent {
     User,
 }
 
-/// One detached mailbox payload, its optional live sequential-trace label, and
-/// the scalar token state that interprets that exact label.
+/// One staged mailbox payload with its exact token and priority intent.
 ///
-/// This move-only plan is the sole migration staging shape. Construction
-/// consumes the complete source batch and token together, so no caller can
-/// manufacture an independent live-label bit or retain the old label owner.
+/// Detached sources own their payload and optional live sequential-trace label
+/// together. A same-owner copied source carries only a locator for the original
+/// receiver Inbox root; it uses reset and owns no sender or receiver word.
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a staged resident message must stage, publish, or retire"]
@@ -1062,6 +1061,7 @@ pub struct ResidentStagedMessage {
 enum ResidentStagedMessageSource {
     ExactCurrent(dreamvm_term::RegionSetDetachedMailboxCohort),
     Owned(Vec<dreamvm_term::OwnedTerm>),
+    SameOwner(SameOwnerInboxArrival),
 }
 
 #[derive(Debug)]
@@ -6228,8 +6228,9 @@ impl ResidentIdentitySignalPublicationPreparationError {
 /// Allocation-complete, unpublished resident mailbox transaction.
 ///
 /// The destination owner mints both inert slots through [`crate::ResidentOps`].
-/// The only operation that can fill them consumes a prepared GC installer and
-/// the coupled detached source. No raw word or mutable slot is exposed.
+/// Detached sources fill them through their canonical heap installer. A copied
+/// arrival reads its original Inbox root at the front and keeps its coordinates
+/// unchanged. No raw word or mutable slot is exposed.
 #[derive(Debug)]
 #[doc(hidden)]
 #[must_use = "a prepared resident mailbox publication must install or retire"]
@@ -6296,6 +6297,7 @@ enum SchedulerResidentInboxPostcommitKind {
         priority: bool,
         from: Option<dreamvm_resources::SelectedMessageFrom>,
         event_generation: Option<crate::SeqTraceGenerationStamp>,
+        same_owner_arrival: Option<SameOwnerInboxArrival>,
     },
     Signal {
         credit: ResidentSignalPublicationCredit,
@@ -6876,7 +6878,19 @@ impl PrevalidatedResidentInboxPublication {
             from,
             _thread_bound: _,
         } = self;
+        let same_owner_arrival = match &source {
+            ResidentStagedMessageSource::SameOwner(arrival) => Some(arrival.clone()),
+            _ => None,
+        };
         let retirement_incident = match source {
+            ResidentStagedMessageSource::SameOwner(_) => {
+                if !matches!(token, ResidentInboxMsgToken::Nil)
+                    || heap.with_term_ref(payload, |_| ()).is_err()
+                {
+                    return Err(ResidentInboxPublicationInstallFailure::MessagePreparation);
+                }
+                false
+            }
             ResidentStagedMessageSource::ExactCurrent(cohort) => {
                 let live_label = token.live_label_mut();
                 let installer = match heap.prepare_fragment_root_install(lease, admit) {
@@ -7012,6 +7026,7 @@ impl PrevalidatedResidentInboxPublication {
                 priority,
                 from: Some(from),
                 event_generation: None,
+                same_owner_arrival,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -7131,6 +7146,7 @@ impl PrevalidatedResidentSystemTaskReplyPublication {
                 priority,
                 from: None,
                 event_generation: None,
+                same_owner_arrival: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -7253,6 +7269,7 @@ impl PrevalidatedResidentCallTracePublication {
                 priority,
                 from: None,
                 event_generation: None,
+                same_owner_arrival: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -7368,6 +7385,7 @@ impl PrevalidatedResidentExitTracePublication {
                 priority,
                 from: None,
                 event_generation: None,
+                same_owner_arrival: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -7484,6 +7502,7 @@ impl PrevalidatedResidentSendTracePublication {
                 priority,
                 from: None,
                 event_generation: None,
+                same_owner_arrival: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -7604,6 +7623,7 @@ impl PrevalidatedResidentSeqTraceSendPublication {
                 priority,
                 from: None,
                 event_generation: generation,
+                same_owner_arrival: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -7734,6 +7754,7 @@ impl PrevalidatedResidentSeqTraceReceivePublication {
                 priority,
                 from: None,
                 event_generation: generation,
+                same_owner_arrival: None,
             },
             retirement_incident,
             _thread_bound: std::marker::PhantomData,
@@ -8077,6 +8098,11 @@ pub enum ResidentInboxPublicationPreparationError {
         /// Unconsumed staged owner, available for retry or retirement.
         message: ResidentStagedMessage,
     },
+    /// The copied arrival no longer names this inbox's installed root slot.
+    StaleSameOwner {
+        /// Original rootless arrival locator, available for contained retirement.
+        message: ResidentStagedMessage,
+    },
 }
 
 impl ResidentInboxPublicationPreparationError {
@@ -8086,7 +8112,8 @@ impl ResidentInboxPublicationPreparationError {
         match self {
             Self::Reservation { message, .. }
             | Self::Allocation { message, .. }
-            | Self::CounterOverflow { message } => message,
+            | Self::CounterOverflow { message }
+            | Self::StaleSameOwner { message } => message,
         }
     }
 }
@@ -8150,7 +8177,7 @@ impl InboxMessageCounts {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum InboxRootKind {
-    /// The queued BEAM message.
+    /// A queued or accepted receiver-local BEAM message payload.
     Message,
     /// The arbitrary label carried by a live sequential-trace token.
     SeqTraceLabel,
@@ -9959,6 +9986,66 @@ impl ArrivalWakeNotice {
 impl Drop for ArrivalWakeNotice {
     fn drop(&mut self) {
         drop(self.retire_posted());
+    }
+}
+
+/// Exact receiver-local root slot carried by its original arrival batch.
+///
+/// The original weak Inbox brand and slot generation reject foreign owners
+/// and reused slots. The locator carries neither a term word nor execution
+/// authority; its original queue batch still owns arrival ordering and credit.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct SameOwnerInboxArrival {
+    inbox: std::sync::Weak<InboxPublicationBrand>,
+    slot: usize,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct SameOwnerInboxArrivalSlot {
+    generation: u64,
+    payload: Option<ExecutionWord>,
+    installed: bool,
+}
+
+/// Lexical mutable reborrow of one preadmitted receiver-local root slot.
+///
+/// Preparation qualifies the original Inbox brand and slot generation before
+/// the copy commit. The borrow prevents another Inbox operation from retiring
+/// or replacing that slot while the canonical nonmoving writer commits.
+#[doc(hidden)]
+#[must_use = "a copied arrival target must fill or return to its original preparation"]
+pub struct PreparedSameOwnerInboxArrival<'inbox> {
+    payload: &'inbox mut ExecutionWord,
+    installed: &'inbox mut bool,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl PreparedSameOwnerInboxArrival<'_> {
+    /// Consume exactly one opaque committed payload into its original root.
+    ///
+    /// Arity refusal retains the complete result without allocation or writes.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal preserves the original unpublished result"
+    )]
+    pub fn install(
+        self,
+        built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), dreamvm_gc::ProcessBuiltTerm> {
+        if built.cohort_len() != Some(1) {
+            return Err(built);
+        }
+        let cohort = built.into_cohort()?;
+        let value = cohort
+            .into_values()
+            .next()
+            .expect("one copied payload has one output");
+        value.publish_into(self.payload);
+        *self.installed = true;
+        Ok(())
     }
 }
 
@@ -12126,6 +12213,8 @@ pub struct Inbox {
     publication_identity: InboxPublicationIdentity,
     /// Messages and signals in true arrival order.
     entries: VecDeque<InboxEntry>,
+    /// Pending copied roots remain invisible until their original FIFO front.
+    same_owner_arrivals: Vec<SameOwnerInboxArrivalSlot>,
     /// Selected EEP-76 priority-message lane. It is scanned before `entries`
     /// and preserves FIFO within the priority class without positional deque
     /// insertion after the heap commit.
@@ -12602,6 +12691,7 @@ impl Inbox {
 
             publication_identity: InboxPublicationIdentity::new(),
             entries: VecDeque::new(),
+            same_owner_arrivals: Vec::new(),
 
             priority_messages: VecDeque::new(),
             save_ptr: 0,
@@ -12613,6 +12703,129 @@ impl Inbox {
             signal_floor: 0,
             removals: 0,
         }
+    }
+
+    /// Preadmit one invisible receiver root and its original arrival storage.
+    ///
+    /// Only an ordinary sender whose original token effect is suppression with
+    /// reset may use this path. Traced sends keep their detached staging path.
+    /// `placeholder` is the receiver's owner-qualified nil. The producer admits
+    /// the returned batch before copying, fills this exact slot, and commits
+    /// that original arrival without another allocation.
+    #[doc(hidden)]
+    pub fn prepare_same_owner_arrival(
+        &mut self,
+        placeholder: ExecutionWord,
+        priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
+    ) -> Option<(SameOwnerInboxArrival, PreparedResidentMessageBatch)> {
+        let batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
+        let vacant = self
+            .same_owner_arrivals
+            .iter()
+            .position(|slot| slot.payload.is_none());
+        let slot = match vacant {
+            Some(slot) => slot,
+            None => {
+                self.same_owner_arrivals.try_reserve(1).ok()?;
+                self.same_owner_arrivals.push(SameOwnerInboxArrivalSlot {
+                    generation: 0,
+                    payload: None,
+                    installed: false,
+                });
+                self.same_owner_arrivals.len() - 1
+            }
+        };
+        let row = &mut self.same_owner_arrivals[slot];
+        let generation = row.generation.checked_add(1)?;
+        let arrival = SameOwnerInboxArrival {
+            inbox: Arc::downgrade(&self.publication_identity.brand),
+            slot,
+            generation,
+        };
+        row.generation = generation;
+        row.payload = Some(placeholder);
+        row.installed = false;
+        Some((
+            arrival.clone(),
+            PreparedResidentMessageBatch {
+                entry: Some(StagedEntry::ResidentMessage(ResidentStagedMessage {
+                    source: ResidentStagedMessageSource::SameOwner(arrival),
+                    token: ResidentStagedSeqTrace::Reset,
+                    priority,
+                    from,
+                })),
+                batch,
+            },
+        ))
+    }
+
+    /// Qualify and lend the exact empty root slot before the copy commit.
+    #[doc(hidden)]
+    pub fn prepare_same_owner_arrival_install(
+        &mut self,
+        arrival: &SameOwnerInboxArrival,
+    ) -> Option<PreparedSameOwnerInboxArrival<'_>> {
+        if !self.owns_same_owner_arrival(arrival) {
+            return None;
+        }
+        let slot = self.same_owner_arrivals.get_mut(arrival.slot)?;
+        if slot.generation != arrival.generation || slot.installed {
+            return None;
+        }
+        Some(PreparedSameOwnerInboxArrival {
+            payload: slot.payload.as_mut()?,
+            installed: &mut slot.installed,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Remove an unqueued empty preparation before the detached fallback.
+    ///
+    /// The producer must first recover its original uncommitted arrival batch.
+    /// An installed root cannot be cancelled through this pre-copy operation.
+    #[doc(hidden)]
+    pub fn cancel_same_owner_arrival(&mut self, arrival: &SameOwnerInboxArrival) -> bool {
+        if !self.owns_same_owner_arrival(arrival) {
+            return false;
+        }
+        let Some(slot) = self.same_owner_arrivals.get_mut(arrival.slot) else {
+            return false;
+        };
+        if slot.generation != arrival.generation || slot.installed || slot.payload.is_none() {
+            return false;
+        }
+        slot.payload = None;
+        true
+    }
+
+    fn owns_same_owner_arrival(&self, arrival: &SameOwnerInboxArrival) -> bool {
+        std::ptr::eq(
+            arrival.inbox.as_ptr(),
+            Arc::as_ptr(&self.publication_identity.brand),
+        )
+    }
+
+    fn same_owner_arrival_payload(&self, arrival: &SameOwnerInboxArrival) -> Option<ExecutionWord> {
+        if !self.owns_same_owner_arrival(arrival) {
+            return None;
+        }
+        let slot = self.same_owner_arrivals.get(arrival.slot)?;
+        (slot.generation == arrival.generation && slot.installed)
+            .then_some(slot.payload)
+            .flatten()
+    }
+
+    fn retire_same_owner_arrival(&mut self, arrival: SameOwnerInboxArrival) {
+        assert!(self.owns_same_owner_arrival(&arrival));
+        let slot = self
+            .same_owner_arrivals
+            .get_mut(arrival.slot)
+            .expect("a copied publication retains its original receiver root slot");
+        assert_eq!(slot.generation, arrival.generation);
+        assert!(slot.installed && slot.payload.is_some());
+        slot.payload = None;
+        slot.installed = false;
     }
 
     /// Return the private resident entry's layout without exposing its word
@@ -12837,6 +13050,14 @@ impl Inbox {
         placeholder: ExecutionWord,
         message: ResidentStagedMessage,
     ) -> Result<PreparedResidentInboxPublication, ResidentInboxPublicationPreparationError> {
+        let placeholder = if let ResidentStagedMessageSource::SameOwner(arrival) = &message.source {
+            let Some(payload) = self.same_owner_arrival_payload(arrival) else {
+                return Err(ResidentInboxPublicationPreparationError::StaleSameOwner { message });
+            };
+            payload
+        } else {
+            placeholder
+        };
         let roots = message.root_count();
         let Some(after) = self.message_counts.checked_add(1, roots) else {
             return Err(ResidentInboxPublicationPreparationError::CounterOverflow { message });
@@ -13731,7 +13952,11 @@ impl Inbox {
                 priority,
                 from: _,
                 event_generation,
+                same_owner_arrival,
             } => {
+                if let Some(arrival) = same_owner_arrival {
+                    self.retire_same_owner_arrival(arrival);
+                }
                 if event_generation
                     .as_ref()
                     .is_some_and(|stamp| !stamp.is_current())
@@ -14245,8 +14470,21 @@ impl Inbox {
 
     /// Exact resident payload and live-label counts without exposing entries.
     pub(crate) fn resident_root_counts(&self) -> (usize, usize) {
-        let payloads = self.message_counts.message_len();
-        let roots = self.message_counts.gc_root_count();
+        let pending = self
+            .same_owner_arrivals
+            .iter()
+            .filter(|slot| slot.payload.is_some())
+            .count();
+        let payloads = self
+            .message_counts
+            .message_len()
+            .checked_add(pending)
+            .expect("resident inbox pending payload count overflowed");
+        let roots = self
+            .message_counts
+            .gc_root_count()
+            .checked_add(pending)
+            .expect("resident inbox pending root count overflowed");
         let labels = roots
             .checked_sub(payloads)
             .expect("resident inbox roots include every message payload");
@@ -14766,8 +15004,8 @@ impl Inbox {
 
     /// Visit every resident message word and live sequential-trace label.
     ///
-    /// Every resident message contributes one payload slot and a live token
-    /// contributes one additional label slot. Signals contribute their live
+    /// Every visible or pending copied message contributes one payload slot;
+    /// a live token contributes one additional label slot. Signals contribute their live
     /// execution roots. The callback is higher-ranked at the caller and no
     /// word reference can be retained beyond the enumeration.
     ///
@@ -14790,6 +15028,7 @@ impl Inbox {
             seq_trace_generation,
             publication_identity,
             entries,
+            same_owner_arrivals,
             priority_messages,
             save_ptr,
             priority_save_ptr,
@@ -14810,6 +15049,14 @@ impl Inbox {
         let _: &mut u64 = removals;
         let _: fn(&Signal) = Signal::assert_detached_root_contract;
         let mut visited_roots = 0usize;
+        let mut pending_roots = 0usize;
+        for slot in same_owner_arrivals {
+            if let Some(payload) = &mut slot.payload {
+                visit(InboxRootKind::Message, payload);
+                visited_roots += 1;
+                pending_roots += 1;
+            }
+        }
         for entry in priority_messages.iter_mut().chain(entries.iter_mut()) {
             match entry {
                 InboxEntry::Message { term, token, .. } => {
@@ -14832,6 +15079,7 @@ impl Inbox {
             message_counts
                 .gc_root_count()
                 .checked_add(expected_signal_roots)
+                .and_then(|roots| roots.checked_add(pending_roots))
                 .expect("resident inbox root count overflowed"),
             visited_roots,
             "resident inbox root census drifted from the complete execution-word visitor"
@@ -15990,6 +16238,62 @@ mod migration_tests {
     use crate::live_set::PublicationPhase;
 
     #[test]
+    fn same_owner_arrival_preparation_retains_invisible_roots_and_rejects_stale_slots() {
+        let proof = dreamvm_term::execution_word_proof();
+        let from =
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
+        let mut inbox = Inbox::new();
+        let (first, first_batch) = inbox
+            .prepare_same_owner_arrival(proof.nil(), false, from.clone())
+            .expect("the original root slot and queue batch preadmit together");
+        assert_eq!(inbox.message_len(), 0);
+        assert_eq!(inbox.resident_root_counts(), (1, 0));
+        let mut roots = 0;
+        inbox
+            .visit_roots_mut(|kind, word| {
+                assert_eq!(kind, InboxRootKind::Message);
+                assert_eq!(*word, proof.nil());
+                roots += 1;
+            })
+            .retain();
+        assert_eq!(roots, 1);
+        assert!(inbox.prepare_same_owner_arrival_install(&first).is_some());
+        assert!(inbox.cancel_same_owner_arrival(&first));
+        assert_eq!(inbox.resident_root_counts(), (0, 0));
+        drop(first_batch);
+
+        let (next, next_batch) = inbox
+            .prepare_same_owner_arrival(proof.nil(), false, from.clone())
+            .expect("the original vacant slot can be reused");
+        assert_eq!(first.slot, next.slot);
+        assert_ne!(first.generation, next.generation);
+        assert!(inbox.prepare_same_owner_arrival_install(&first).is_none());
+        assert!(!inbox.cancel_same_owner_arrival(&first));
+
+        let mut foreign = Inbox::new();
+        let (foreign_first, foreign_first_batch) = foreign
+            .prepare_same_owner_arrival(proof.nil(), false, from.clone())
+            .expect("another Inbox admits its own root slot");
+        assert!(foreign.cancel_same_owner_arrival(&foreign_first));
+        drop(foreign_first_batch);
+        let (foreign_id, foreign_batch) = foreign
+            .prepare_same_owner_arrival(proof.nil(), false, from)
+            .expect("the foreign Inbox reuses its own root slot");
+        assert_eq!(next.slot, foreign_id.slot);
+        assert_eq!(next.generation, foreign_id.generation);
+        assert!(foreign.prepare_same_owner_arrival_install(&next).is_none());
+        assert!(!foreign.cancel_same_owner_arrival(&next));
+        assert!(
+            inbox
+                .prepare_same_owner_arrival_install(&foreign_id)
+                .is_none()
+        );
+        assert!(inbox.cancel_same_owner_arrival(&next));
+        assert!(foreign.cancel_same_owner_arrival(&foreign_id));
+        drop((next_batch, foreign_batch));
+    }
+
+    #[test]
     fn selected_system_payload_preserves_the_destination_sequence_token() {
         let message = ResidentStagedMessage::try_from_selected_system_payload(
             OwnedTerm::portable_atom(erly_symbols::Atom::known("sigterm")),
@@ -17044,6 +17348,7 @@ mod migration_tests {
                 priority,
                 from: None,
                 event_generation: None,
+                same_owner_arrival: None,
             },
             retirement_incident: false,
             _thread_bound: std::marker::PhantomData,

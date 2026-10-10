@@ -1241,3 +1241,15 @@ without replacing the ordinary plan's thread marker. This inert carrier has no
 projection or publication API. The enclosing GC pending receipt retains and
 requalifies the actual transient roots and original publication; restoration is
 part of complete-owner installation before execution or collection.
+
+The same-owner lexical cohort copy primitive qualifies the original source
+publication and every source root, then reuses the existing B5 detach graph
+trace and canonical term-tail staging and writer. Tuple, cons, ordinary PID
+and reference graphs can fit without intermediate Fragment word storage or
+sealing. Reachable literal-origin nodes and other families retain the detached
+fallback. The destination's descriptor geometry, vacant extent, identity and
+publication admission remain checked before writes. Staging lends a move-only
+commit only to its lexical callback; the original guarded arrival admits before
+that allocation-free canonical tail write. All ordered outputs must
+enter the original receiver's inventoried arrival holder before its distinct
+body loan ends; the primitive grants no cross-owner word transport.

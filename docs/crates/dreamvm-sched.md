@@ -6158,3 +6158,23 @@ refusal retires it before returning the original request Retry. Whole-owner
 custody requalifies the complete receipt. Bounded-cons and rootless-PID growth,
 BIF cost, replay debit, polling and terminal retirement keep their existing
 contracts.
+
+An ordinary untraced local PID send can borrow the original distinct stopped
+receiver through the active C3 seat before Fragment detachment. Only an empty
+ordinary trace prefix and suppressed sequential-trace delivery use this route;
+traced sources, live labels, unsupported source graphs, nonlocal routes and
+capacity misses retain detached delivery. The receiver preadmits its canonical
+Inbox root row and original arrival batch, then the lexical graph transaction
+stages before guarded queue admission. Its allocation-free commit fills that
+row before committing the original queue batch. The stopped peer is restored
+before wake qualification. The send completes through the original paid
+completion and postpublication signal/containment consumer, with no opcode
+replay or new execution token. The receiver's ordinary front/postcommit path
+retains fresh receive tracing and arrival order, including older trace changes.
+The admitted tuple, cons, PID and ordinary reference subset has no charged
+hybrid-materialization steps. Original detach discovery and sealing are
+synchronous, its first advance returns zero work, and same-publication refresh
+returns zero. This direct route starts only before any detach session exists
+and permits no collection or yield within the loans, so it preserves that
+zero additional work charge and the original send completion debit. Extending
+the graph families must retain their original charged progress protocol.
