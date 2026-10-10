@@ -12726,10 +12726,10 @@ mod tests {
         // both live scheduler owners through delivery and teardown.
         let mut schedulers =
             SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2).into_schedulers();
-        let mut sched = &mut schedulers[0];
+        let sched = &mut schedulers[0];
         let directory = sched.kernel.state().pid_directory_handle();
-        let original = spawn_waiting_dist_beam(&mut sched);
-        let replacement = spawn_waiting_dist_beam(&mut sched);
+        let original = spawn_waiting_dist_beam(sched);
+        let replacement = spawn_waiting_dist_beam(sched);
         sched
             .test_with_resident_ops(|residents| {
                 residents.register_name(name.clone(), original.clone())
@@ -12739,7 +12739,7 @@ mod tests {
         let (source, body) = sched.kernel.residents.withdraw_migration(&route).unwrap();
         sched.dist_inbox_sender().push(DistEvent::RegSend {
             to_name: "retry_service".to_string(),
-            message: selected_dist_test_message(&sched, 77),
+            message: selected_dist_test_message(sched, 77),
         });
         let _ = sched.run_one();
         let retained = sched
@@ -12761,7 +12761,7 @@ mod tests {
         // Routed delivery crosses the original local PID inbox before its
         // accepted arrival reaches the mailbox. Settle those existing lanes
         // before observing either recipient.
-        settle_selected_dist_fixture_inputs(&mut sched);
+        settle_selected_dist_fixture_inputs(sched);
         assert_eq!(
             sched
                 .kernel
