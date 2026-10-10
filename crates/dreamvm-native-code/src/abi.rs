@@ -38,6 +38,18 @@ pub struct AbiVersion {
 }
 
 impl AbiVersion {
+    /// Byte offset of the original `major` field for ABI emission.
+    #[doc(hidden)]
+    pub const fn major_offset() -> usize {
+        core::mem::offset_of!(Self, major)
+    }
+
+    /// Byte offset of the original `minor` field for ABI emission.
+    #[doc(hidden)]
+    pub const fn minor_offset() -> usize {
+        core::mem::offset_of!(Self, minor)
+    }
+
     /// Construct a version.
     pub const fn new(major: u16, minor: u16) -> Self {
         Self { major, minor }
@@ -68,6 +80,18 @@ pub struct AbiLayout {
 }
 
 impl AbiLayout {
+    /// Byte offset of the original `size` field for ABI emission.
+    #[doc(hidden)]
+    pub const fn size_offset() -> usize {
+        core::mem::offset_of!(Self, size)
+    }
+
+    /// Byte offset of the original `align` field for ABI emission.
+    #[doc(hidden)]
+    pub const fn align_offset() -> usize {
+        core::mem::offset_of!(Self, align)
+    }
+
     /// Construct a layout description.
     pub const fn new(size: u32, align: u32) -> Self {
         Self { size, align }
@@ -103,6 +127,30 @@ pub struct AbiHeader {
 }
 
 impl AbiHeader {
+    /// Byte offset of the original `magic` field for ABI emission.
+    #[doc(hidden)]
+    pub const fn magic_offset() -> usize {
+        core::mem::offset_of!(Self, magic)
+    }
+
+    /// Byte offset of the original `kind` field for ABI emission.
+    #[doc(hidden)]
+    pub const fn kind_offset() -> usize {
+        core::mem::offset_of!(Self, kind)
+    }
+
+    /// Byte offset of the original `version` field for ABI emission.
+    #[doc(hidden)]
+    pub const fn version_offset() -> usize {
+        core::mem::offset_of!(Self, version)
+    }
+
+    /// Byte offset of the original `layout` field for ABI emission.
+    #[doc(hidden)]
+    pub const fn layout_offset() -> usize {
+        core::mem::offset_of!(Self, layout)
+    }
+
     /// Construct a header for a concrete provided layout.
     pub const fn new(kind: AbiKind, version: AbiVersion, layout: AbiLayout) -> Self {
         Self {
