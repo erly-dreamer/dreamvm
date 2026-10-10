@@ -88003,8 +88003,14 @@ mod tests {
                 process.x_regs[0] = scope.small(left).unwrap();
                 process.x_regs[1] = scope.small(right).unwrap();
             });
-            let request = {
-                let mut dispatcher = Dispatcher::new(&mut process, module.as_ref(), &bifs, None);
+            let request = heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let mut table = ProcessTable::new_in_domain(Arc::clone(&atoms), domain.clone());
+                let providers = ProcessBifTable::new();
+                let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+                ctx.term_context = Some(&terms);
+                let mut dispatcher =
+                    Dispatcher::new(&mut process, module.as_ref(), &bifs, Some(&mut ctx));
                 let image = dispatcher.cur_module.owner().dispatch_borrow();
                 let mut ip = dispatcher.process.ip;
                 let mut fcalls = dispatcher.process.fcalls;
@@ -88027,7 +88033,7 @@ mod tests {
                         }
                     }
                 }
-            };
+            });
             heap.with_term_scope(|mut scope| {
                 let context = dreamvm_process::ProcessTermContext::new(&mut scope);
                 let (target, invocation) = process
