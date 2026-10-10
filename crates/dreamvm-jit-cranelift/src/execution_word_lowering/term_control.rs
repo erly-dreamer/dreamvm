@@ -171,7 +171,8 @@ mod tests {
                         .is_some_and(|name| name.as_str() == "term_control")
             })
             .expect("real combined clause function");
-        let draft = lower_term_control(&module, function).expect("actual tuple/map CFG admission");
+        let mut draft =
+            lower_term_control(&module, function).expect("actual tuple/map CFG admission");
         draft
             .verify_operation_receipts(&module)
             .expect("actual original source/debit/poll join");
@@ -204,6 +205,23 @@ mod tests {
                 cranelift_codegen::ir::Opcode::CallIndirect
             );
         }
+        // Changing a real emitted debit while retaining the source receipt is refused.
+        use cranelift_codegen::ir::{InstructionData, ValueDef};
+        let debit_value = draft.context.func.dfg.inst_args(draft.calls[0].call)[5];
+        let ValueDef::Result(debit_instruction, _) = draft.context.func.dfg.value_def(debit_value)
+        else {
+            panic!("actual constant debit operand");
+        };
+        let InstructionData::UnaryImm { imm, .. } =
+            &mut draft.context.func.dfg.insts[debit_instruction]
+        else {
+            panic!("actual emitted debit constant");
+        };
+        *imm = cranelift_codegen::ir::immediates::Imm64::new(7);
+        assert_eq!(
+            draft.verify_operation_receipts(&module),
+            Err(TermControlRejection::Semantic)
+        );
     }
 }
 
@@ -343,9 +361,11 @@ pub(crate) fn lower_term_control(
     }
     builder.seal_all_blocks();
     builder.finalize();
-    Ok(TermControlDraft {
+    let draft = TermControlDraft {
         plan,
         context,
         calls,
-    })
+    };
+    draft.verify_operation_receipts(module)?;
+    Ok(draft)
 }
