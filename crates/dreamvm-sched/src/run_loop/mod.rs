@@ -4499,6 +4499,9 @@ impl Scheduler {
         if self.native_resource_domain.has_pending_finalizers() {
             return None;
         }
+        if self.kernel.has_pending_owner_transfer() {
+            return Some(RunResult::Drained);
+        }
         if let Some(drain) = self.io.halt_drain.take() {
             return Some(RunResult::HaltRequested(drain.code));
         }
@@ -4886,6 +4889,10 @@ impl Scheduler {
                 if let Some(slot) = self.pending_profile_events.take_completed_slot() {
                     return self.finish_selected_system_slot(slot);
                 }
+                self.kernel.service_offline_owner_transfers(
+                    self.env.trace_lifecycle.request().is_none()
+                        && !self.env.halt_cell.is_pending(),
+                );
                 // Once prior publication permits drain, pause before ordinary
                 // arrival service as well as before opcodes. Queued inheritance
                 // remains in its original seat until control releases this home.

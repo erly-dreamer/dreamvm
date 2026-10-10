@@ -72214,6 +72214,57 @@ impl ProcessKernel {
         }
     }
 
+    /// Drive original owner-transfer custody outside every execution lease.
+    #[cfg(feature = "beam")]
+    pub(crate) fn service_offline_owner_transfers(&mut self, allow_new_withdrawal: bool) {
+        let Some(mut home) = self.migration_home.take() else {
+            return;
+        };
+        for _ in 0..4 {
+            let progressed = self.drain_offline_migration_lane(&mut home)
+                | self.advance_offline_target_transfer(&mut home)
+                | self.advance_offline_source_transfer(&mut home);
+            if !progressed {
+                break;
+            }
+        }
+        let online = self
+            .vm_registries
+            .as_ref()
+            .map(|vm| vm.online_schedulers.load(Ordering::Acquire))
+            .unwrap_or(1);
+        if allow_new_withdrawal
+            && self.online_transitions.is_some()
+            && home.home >= online
+            && home.source.is_none()
+        {
+            let _ = self.begin_offline_owner_transfer(&mut home, 0);
+        }
+        if !home.has_pending_custody()
+            && let Some(transitions) = self.online_transitions.as_ref()
+            && let Some(request) = transitions.home_request(home.home)
+        {
+            let ready = home.home < request.target()
+                || matches!(self.residents.migration_candidate(), Ok(None));
+            if ready {
+                let _ = transitions.acknowledge_home(home.home, request);
+            }
+        }
+        self.migration_home = Some(home);
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_pending_owner_transfer(&self) -> bool {
+        self.migration_home
+            .as_ref()
+            .is_some_and(|home| home.has_pending_custody())
+            || self.retained_spawn_child_request.is_some()
+            || self
+                .online_transitions
+                .as_ref()
+                .is_some_and(|owner| owner.has_pending_request())
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn install_migration_home(
         &mut self,
@@ -83305,6 +83356,10 @@ impl ProcessKernel {
     /// Complete a stable applied-quiescence round, or start another round when
     /// a scheduler routed new sibling work during the one that just finished.
     pub(crate) fn finish_quiescence_fences(&mut self) {
+        #[cfg(feature = "beam")]
+        if self.has_pending_owner_transfer() {
+            return;
+        }
         for ack in std::mem::take(&mut self.pending_quiescence_acks) {
             let repeat = if let Some(router) = &self.host_op_router {
                 ack.finish_round_with_snapshot(|| router.activity.snapshot())
@@ -85355,10 +85410,10 @@ impl ProcessKernel {
                     self.retained_spawn_child_request = Some(request);
                     return None;
                 };
-                match route.sender.send(request) {
+                match route.sender.forward_admitted(request) {
                     Ok(()) => route.wake.notify_one(),
                     Err(error) => {
-                        self.retained_spawn_child_request = Some(error.into_request());
+                        self.retained_spawn_child_request = Some(error);
                         return None;
                     }
                 }

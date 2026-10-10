@@ -165,6 +165,11 @@ impl SchedulerOnlineTransitions {
         ))
     }
 
+    pub(crate) fn has_pending_request(&self) -> bool {
+        let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        requests.active.is_some() || !requests.queued.is_empty() || requests.reserved != 0
+    }
+
     /// Lend this home's exact request outside every active execution loan.
     pub(crate) fn home_request(&self, home: usize) -> Option<SchedulerOnlineHomeRequest> {
         let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -422,6 +427,10 @@ pub(crate) struct MigrationHome {
 }
 
 impl MigrationHome {
+    pub(crate) fn has_pending_custody(&self) -> bool {
+        self.source.is_some() || self.target.is_some() || !self.receiver.is_empty()
+    }
+
     /// Give each physical owner its sole movement consumer. The shared routes
     /// carry only the original complete flight and its exact response.
     pub(crate) fn topology(wakes: &[Arc<tokio::sync::Notify>]) -> Vec<Self> {

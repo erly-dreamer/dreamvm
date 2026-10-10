@@ -1642,6 +1642,16 @@ impl core::fmt::Display for ChildRequestEnqueueError {
 impl std::error::Error for ChildRequestEnqueueError {}
 
 impl ChildRequestSender {
+    /// Forward an original receiver-owned request without admitting a new
+    /// lifecycle operation after the shared shutdown gate seals.
+    #[cfg(feature = "beam")]
+    pub(crate) fn forward_admitted(
+        &self,
+        request: SpawnChildRequest,
+    ) -> Result<(), SpawnChildRequest> {
+        self.sender.send(request).map_err(|error| error.0)
+    }
+
     #[doc(hidden)]
     pub fn new(
         sender: std::sync::mpsc::Sender<SpawnChildRequest>,
