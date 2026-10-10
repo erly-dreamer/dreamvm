@@ -829,3 +829,9 @@ The ordinary single-cons loan forwards original register qualification and
 scalar preparation into the canonical nonmoving writer. Committed word and
 binary accounting remain the heap owner's responsibility. A capacity miss has
 no heap effect and returns to the interpreter's original admission path.
+
+The original tuple loan uses one canonical field buffer and the existing term
+tail writer before complete-root admission. Committed construction and binary
+usage settle through the same heap accounting as prepared tuple results.
+Capacity and callback refusal publish no result and preserve the original
+interpreter request for its existing fallback.

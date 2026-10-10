@@ -2971,4 +2971,12 @@ registers through one lexical heap loan. Register validation precedes
 destination reservation and literal preparation; destination domain admission
 precedes atom resolution. Successful publication alone advances the nonce, IP
 and reduction debit. A capacity miss promotes the unchanged original request
-into existing complete-root construction. PutTuple retains its current route.
+into existing complete-root construction.
+
+Fitting PutTuple construction retains its original opcode and registers through
+one lexical source loan. Sequential register qualification precedes destination
+reservation and scalar preparation. Domain admission precedes atom resolution;
+resolved atoms must preserve canonical identity, generation and reserved fields,
+as in portable plan sealing. All original fields remain unchanged until final
+publication. Capacity miss, nonce, IP, debit and complete-root fallback retain
+their existing contracts.

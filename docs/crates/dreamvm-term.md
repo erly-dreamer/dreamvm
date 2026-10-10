@@ -1226,3 +1226,11 @@ two-word append writer. Exact publication, root loci and vacant starts still
 qualify before publication. The fitting path allocates no semantic plan, pin
 cohort or pair vector. Capacity misses publish nothing and retain the ordinary
 complete-root construction route.
+
+Ordinary PutTuple preparation borrows the same exact source while qualifying
+register fields, then fills one final header/field buffer. The existing
+prepared single-tuple path shares its checked capacity and commit boundary.
+Tuple starts derive only from the validated word count (Boxed then Interior);
+other canonical tail writes retain their original explicit starts. No portable
+plan, pin cohort, field-index table or second resolved-field buffer is needed
+on this fitting path. Misses retain original complete-root construction.

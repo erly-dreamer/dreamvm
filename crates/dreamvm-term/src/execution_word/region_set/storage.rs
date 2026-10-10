@@ -2581,6 +2581,74 @@ impl RegionSetConsBuildLoan<'_> {
     }
 }
 
+/// Preparation of one tuple inside the original nonmoving source loan.
+#[doc(hidden)]
+pub struct RegionSetTupleBuildLoan<'owner> {
+    inputs: RegionSetConsBuildLoan<'owner>,
+    words: BuildVec<ObjectStorageWord>,
+    arity: Option<usize>,
+}
+
+impl<'owner> RegionSetTupleBuildLoan<'owner> {
+    /// Borrow original root qualification and scalar preparation.
+    pub fn inputs(&mut self) -> &mut RegionSetConsBuildLoan<'owner> {
+        &mut self.inputs
+    }
+    /// Reserve the final header and field buffer after destination reservation.
+    /// # Errors
+    /// Rejects repeated preparation, tuple extent overflow or allocation refusal.
+    pub fn begin(&mut self, arity: usize) -> Result<(), RegionSetTermBuildRejection> {
+        if self.arity.is_some() {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        let count = arity
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let header = ObjectStorageWord::header(
+            ObjectKind::Tuple,
+            u64::try_from(arity).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+        )
+        .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+        self.words
+            .try_reserve_exact(count)
+            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        self.words.push(header);
+        self.arity = Some(arity);
+        Ok(())
+    }
+    /// Fill one original field in source order.
+    /// # Errors
+    /// Rejects a field outside the preadmitted tuple extent.
+    pub fn push(&mut self, word: ExecutionWord) -> Result<(), RegionSetTermBuildRejection> {
+        let arity = self
+            .arity
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        if self.words.len() > arity {
+            return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+        }
+        self.words.push(ObjectStorageWord::execution(word));
+        Ok(())
+    }
+    /// Replace a prepared literal atom after original destination admission.
+    /// # Errors
+    /// Rejects a field that has not been prepared.
+    pub fn replace(
+        &mut self,
+        index: usize,
+        word: ExecutionWord,
+    ) -> Result<(), RegionSetTermBuildRejection> {
+        let index = index
+            .checked_add(1)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let field = self
+            .words
+            .get_mut(index)
+            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+        *field = ObjectStorageWord::execution(word);
+        Ok(())
+    }
+}
+
 /// Borrowed root validation for one unchanged resident owner.
 ///
 /// Compound roots share one lazily reconstructed direct layout. Each word
@@ -26518,6 +26586,39 @@ struct QualifiedBinaryMatchSource<'loan, 'owner> {
     cursor: Option<(u64, u64)>,
 }
 
+enum PreparedTermTailStarts<'plan> {
+    Borrowed(&'plan [DirectStartShape]),
+    Tuple(usize),
+}
+
+impl PreparedTermTailStarts<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Borrowed(starts) => starts.len(),
+            Self::Tuple(words) => *words,
+        }
+    }
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn at(&self, index: usize) -> DirectStartShape {
+        match self {
+            Self::Borrowed(starts) => starts[index],
+            Self::Tuple(_) if index == 0 => DirectStartShape::Boxed,
+            Self::Tuple(_) => DirectStartShape::Interior,
+        }
+    }
+}
+
+struct PreparedSingleTupleTail {
+    base: NonNull<u8>,
+    allocation: Layout,
+    direct: DirectLayout,
+    descriptor: CanonicalDescriptor,
+    end: usize,
+    result: ExecutionWord,
+}
+
 struct PreparedTermBuildTail<'plan> {
     base: NonNull<u8>,
     allocation: Layout,
@@ -26526,7 +26627,7 @@ struct PreparedTermBuildTail<'plan> {
     young_end: usize,
     cold_end: usize,
     words: BuildVec<ObjectStorageWord>,
-    starts: &'plan [DirectStartShape],
+    starts: PreparedTermTailStarts<'plan>,
     records: BuildVec<(
         DescriptorRecordPlan,
         Option<PreparedTermBuildTailRecord>,
@@ -27894,7 +27995,7 @@ impl RegionSetOwner {
                     young_end,
                     cold_end: descriptor.cold_len,
                     words,
-                    starts: &starts,
+                    starts: PreparedTermTailStarts::Borrowed(&starts),
                     records: BuildVec::new_in(capture_allocator()),
                 };
                 drop(source);
@@ -29134,7 +29235,7 @@ impl RegionSetOwner {
             young_end,
             cold_end,
             words,
-            starts: &plan.direct_starts,
+            starts: PreparedTermTailStarts::Borrowed(&plan.direct_starts),
             records,
         });
         let cohort_outputs = plan.cohort_outputs.take().and_then(|outputs| outputs.words);
@@ -29914,10 +30015,13 @@ impl RegionSetOwner {
         {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        let mut resolved = BuildVec::new_in(capture_allocator());
-        resolved
-            .try_reserve_exact(fields.len())
+        let mut initialized = BuildVec::new_in(capture_allocator());
+        initialized
+            .try_reserve_exact(words)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        // Field resolution retains its original precedence over header geometry.
+        initialized
+            .push(ObjectStorageWord::header(ObjectKind::Tuple, 0).expect("zero tuple header"));
         for value in fields.iter() {
             let word = match plan.values.get(*value) {
                 Some(PreparedTermBuildValue::Inline(word)) => *word,
@@ -29926,15 +30030,25 @@ impl RegionSetOwner {
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
             };
-            resolved.push(word);
+            initialized.push(ObjectStorageWord::execution(word));
         }
-        let header = ObjectStorageWord::header(
+        initialized[0] = ObjectStorageWord::header(
             ObjectKind::Tuple,
             u64::try_from(fields.len()).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
         )
         .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let source = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_term_build_relocation_rejection)?;
+        let stage = {
+            let source = LiveB5Source::open_region_set_detach(self)
+                .map_err(map_term_build_relocation_rejection)?;
+            Self::prepare_single_tuple_tail_in_source(&source, words)?
+        };
+        Ok(stage.map(|stage| self.commit_single_tuple_tail(stage, initialized, binary_base)))
+    }
+
+    fn prepare_single_tuple_tail_in_source(
+        source: &LiveB5Source<'_>,
+        words: usize,
+    ) -> Result<Option<PreparedSingleTupleTail>, RegionSetTermBuildRejection> {
         let descriptor = source.descriptor;
         let end = descriptor
             .young_len
@@ -29961,40 +30075,113 @@ impl RegionSetOwner {
         .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
         let result = ExecutionWord::direct(pointer, DirectKind::Boxed)
             .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-        let base = source.base;
-        let direct = source.direct;
-        drop(source);
-        let mut initialized = BuildVec::new_in(capture_allocator());
-        initialized
-            .try_reserve_exact(words)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        initialized.push(header);
-        initialized.extend(resolved.into_iter().map(ObjectStorageWord::execution));
-        self.commit_prepared_term_tail(PreparedTermBuildTail {
-            base,
-            allocation: self
-                .live_base_and_layout()
-                .expect("the checked owner remains live")
-                .1,
-            direct,
+        Ok(Some(PreparedSingleTupleTail {
+            base: source.base,
+            allocation: source.allocation,
+            direct: source.direct,
             descriptor,
-            young_end: end,
-            cold_end: descriptor.cold_len,
+            end,
+            result,
+        }))
+    }
+
+    fn commit_single_tuple_tail(
+        &mut self,
+        stage: PreparedSingleTupleTail,
+        initialized: BuildVec<ObjectStorageWord>,
+        binary_base: RegionSetFragmentInstallVHeapBase,
+    ) -> RegionSetTermBuildCommit {
+        let words = initialized.len();
+        self.commit_prepared_term_tail(PreparedTermBuildTail {
+            base: stage.base,
+            allocation: stage.allocation,
+            direct: stage.direct,
+            descriptor: stage.descriptor,
+            young_end: stage.end,
+            cold_end: stage.descriptor.cold_len,
             words: initialized,
-            starts: &plan.direct_starts,
+            starts: PreparedTermTailStarts::Tuple(words),
             records: BuildVec::new_in(capture_allocator()),
         });
-        Ok(Some(RegionSetTermBuildCommit {
+        RegionSetTermBuildCommit {
             cohort_outputs: None,
             rewritten_existing_roots: None,
-            exported_root: result,
+            exported_root: stage.result,
             constructed_objects: 1,
             constructed_words: words,
             allocation_words: words,
             replacement_young_binary_words: binary_base.young_binary_words,
             replacement_old_binary_words: binary_base.old_binary_words,
             retirement_incident: false,
-        }))
+        }
+    }
+
+    /// Prepare one ordinary tuple under its exact nonmoving source loan.
+    /// # Errors
+    /// Source, callback, publication, field or extent refusal precedes writes.
+    #[doc(hidden)]
+    pub fn try_rooted_tuple_build<E>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        base: RegionSetFragmentInstallVHeapBase,
+        prepare: impl FnOnce(&mut RegionSetTupleBuildLoan<'_>) -> Result<(), E>,
+    ) -> Result<Result<Option<RegionSetTermBuildCommit>, E>, RegionSetTermBuildRejection> {
+        let (words, stage) = {
+            let mut loan = RegionSetTupleBuildLoan {
+                inputs: RegionSetConsBuildLoan {
+                    owner: self,
+                    lease,
+                    source: None,
+                },
+                words: BuildVec::new_in(capture_allocator()),
+                arity: None,
+            };
+            if let Err(error) = prepare(&mut loan) {
+                return Ok(Err(error));
+            }
+            let count = loan
+                .arity
+                .and_then(|arity| arity.checked_add(1))
+                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if loan.words.len() != count {
+                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+            }
+            let identity = self
+                .root_scan_identity(lease)
+                .map_err(RegionSetTermBuildRejection::TermDomain)?;
+            let mut admission = RegionSetRootAdmissionView {
+                owner: self,
+                source: loan.inputs.source,
+            };
+            for (index, field) in loan.words.iter().skip(1).copied().enumerate() {
+                let word = field
+                    .decode_execution()
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                if word == ExecutionWord::non_value() {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                admission
+                    .admit(&identity, word)
+                    .map_err(|rejection| RegionSetTermBuildRejection::Root { index, rejection })?;
+            }
+            if admission.source.is_none() {
+                admission.source = Some(
+                    LiveB5Source::open_region_set_detach(self)
+                        .map_err(map_term_build_relocation_rejection)?,
+                );
+            }
+            let stage = Self::prepare_single_tuple_tail_in_source(
+                admission
+                    .source
+                    .as_ref()
+                    .expect("tuple capacity source is open"),
+                count,
+            )?;
+            (loan.words, stage)
+        };
+        Ok(Ok(stage.map(|stage| {
+            self.commit_single_tuple_tail(stage, words, base)
+        })))
     }
 
     fn reserve_selected_literal_origin_append(
@@ -30105,7 +30292,8 @@ impl RegionSetOwner {
             for (offset, word) in words.into_iter().enumerate() {
                 destination.add(descriptor.young_len + offset).write(word);
             }
-            for (offset, shape) in starts.iter().copied().enumerate() {
+            for offset in 0..starts.len() {
+                let shape = starts.at(offset);
                 let index = descriptor.young_len + offset;
                 let packed = base
                     .as_ptr()
@@ -32428,7 +32616,7 @@ impl RegionSetOwner {
                 if let Some((tail, starts, literal_origins)) = publication {
                     self.commit_prepared_term_tail_with_origin_append(
                         PreparedTermBuildTail {
-                            starts: &starts,
+                            starts: PreparedTermTailStarts::Borrowed(&starts),
                             ..tail
                         },
                         None,
@@ -32774,7 +32962,7 @@ impl RegionSetOwner {
                         .expect("a successful fit consumes the original batch"),
                 );
                 self.commit_prepared_term_tail(PreparedTermBuildTail {
-                    starts: &starts,
+                    starts: PreparedTermTailStarts::Borrowed(&starts),
                     ..tail
                 });
                 let mut retirement_incident = false;
@@ -33950,7 +34138,7 @@ impl RegionSetOwner {
             ))) => {
                 self.commit_prepared_term_tail_with_origin_append(
                     PreparedTermBuildTail {
-                        starts: &starts,
+                        starts: PreparedTermTailStarts::Borrowed(&starts),
                         ..tail
                     },
                     None,
@@ -34392,7 +34580,7 @@ impl RegionSetOwner {
             young_end,
             cold_end: descriptor.cold_len,
             words,
-            starts: &plan.direct_starts,
+            starts: PreparedTermTailStarts::Borrowed(&plan.direct_starts),
             records: BuildVec::new_in(capture_allocator()),
         };
         drop(source);
@@ -36278,7 +36466,7 @@ impl RegionSetOwner {
             }
             PreparedFragmentCopy::DirectGraphAppend(prepared) => {
                 let tail = PreparedTermBuildTail {
-                    starts: &prepared.starts,
+                    starts: PreparedTermTailStarts::Borrowed(&prepared.starts),
                     ..prepared.tail
                 };
                 self.commit_prepared_term_tail_with_literal_origins(tail, prepared.literal_origins);
@@ -38250,7 +38438,7 @@ impl RegionSetOwner {
                         young_end: source.descriptor.young_len,
                         cold_end: new_cold_len,
                         words: BuildVec::new_in(capture_allocator()),
-                        starts: &[],
+                        starts: PreparedTermTailStarts::Borrowed(&[]),
                         records,
                     },
                     result_word,
@@ -38839,7 +39027,7 @@ impl RegionSetOwner {
                         young_end: source.descriptor.young_len,
                         cold_end: new_cold_len,
                         words: BuildVec::new_in(capture_allocator()),
-                        starts: &[],
+                        starts: PreparedTermTailStarts::Borrowed(&[]),
                         records,
                     },
                     result_word,
@@ -46889,7 +47077,7 @@ impl RegionSetOwner {
                 young_end: next_direct,
                 cold_end: source.descriptor.cold_len,
                 words,
-                starts: &[],
+                starts: PreparedTermTailStarts::Borrowed(&[]),
                 records: BuildVec::new_in(capture_allocator()),
             },
             starts,
@@ -47419,7 +47607,7 @@ impl RegionSetOwner {
                     young_end: source.descriptor.young_len,
                     cold_end: descriptor.cold_len,
                     words: BuildVec::new_in(capture_allocator()),
-                    starts: &[],
+                    starts: PreparedTermTailStarts::Borrowed(&[]),
                     records,
                 };
                 // Only the typed payload is needed after preparation. Keep
@@ -87436,6 +87624,75 @@ mod tests {
             let tail = loan.qualify_register(second.exported_root).unwrap();
             loan.validate_publication().unwrap();
             Ok::<_, ()>([loan.small(9).unwrap(), tail])
+        });
+        assert!(matches!(miss, Ok(Ok(None))));
+        assert_eq!(owner_projection_state(&owner), full);
+        owner.close();
+    }
+
+    #[test]
+    fn rooted_tuple_loan_preserves_aliases_and_capacity_miss() {
+        let domain = Domain::new();
+        let mut young = FreshDirectInput::empty();
+        young.capacity = 4;
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let base = RegionSetFragmentInstallVHeapBase {
+            young_binary_words: 0,
+            old_binary_words: 0,
+        };
+        let before = owner_projection_state(&owner);
+        let first = owner
+            .try_rooted_tuple_build(&domain.lease, base, |loan| {
+                loan.begin(1).unwrap();
+                let value = loan.inputs().small(7).unwrap();
+                loan.push(value).unwrap();
+                loan.inputs().validate_publication().unwrap();
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let second = owner
+            .try_rooted_tuple_build(&domain.lease, base, |loan| {
+                let value = loan.inputs().qualify_register(first.exported_root).unwrap();
+                loan.begin(1).unwrap();
+                loan.push(value).unwrap();
+                loan.inputs().validate_publication().unwrap();
+                Ok::<_, ()>(())
+            })
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(second.rewritten_existing_roots.is_none());
+        assert_eq!(
+            owner_projection_state(&owner).base_address,
+            before.base_address
+        );
+        assert!(
+            owner
+                .with_owner_term_ref(first.exported_root, |_| ())
+                .is_ok()
+        );
+        let full = owner_projection_state(&owner);
+        let miss = owner.try_rooted_tuple_build(&domain.lease, base, |loan| {
+            let value = loan
+                .inputs()
+                .qualify_register(second.exported_root)
+                .unwrap();
+            loan.begin(1).unwrap();
+            loan.push(value).unwrap();
+            loan.inputs().validate_publication().unwrap();
+            Ok::<_, ()>(())
         });
         assert!(matches!(miss, Ok(Ok(None))));
         assert_eq!(owner_projection_state(&owner), full);

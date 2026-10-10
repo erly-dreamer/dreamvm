@@ -90,10 +90,11 @@ pub use storage::{
     RegionSetScalarOverlaySnapshotBatchCommit, RegionSetSemanticWorkspaceTransferRejection,
     RegionSetTermBuildCommit, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
     RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
-    RegionSetTermWalkEvent, RegionSetTermWalkVisit, ResidentBinaryMatchFlags, RetainedBinaryRange,
-    SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildSessionTransfer,
-    SelectedTermBuildStep, TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot,
-    TermBuildRootCohort, TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
+    RegionSetTermWalkEvent, RegionSetTermWalkVisit, RegionSetTupleBuildLoan,
+    ResidentBinaryMatchFlags, RetainedBinaryRange, SelectedTermBuildProgress,
+    SelectedTermBuildSession, SelectedTermBuildSessionTransfer, SelectedTermBuildStep,
+    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort,
+    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
 };
 pub use storage::{
     RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,

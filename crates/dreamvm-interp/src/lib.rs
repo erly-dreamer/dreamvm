@@ -31565,92 +31565,103 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             && !elements.iter().any(|operand| {
                 matches!(operand, Operand::Literal(value) if matches!(**value, ModuleValue::Image(_)))
             });
-        let mut pins = Vec::new();
-        for operand in elements.iter().filter(|_| fitting) {
-            if let Operand::Register(register) = operand {
-                let word = self.resident_process_word(*register)?;
-                pins.try_reserve(1)
-                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-                let pin = heap
-                    .with_term_ref(word, |value| value.pin())
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                pins.push(pin);
-            }
-        }
         if fitting {
-            // Preserve canonical register-source, destination, then literal
-            // preparation order, including a destination aliased with an input.
-            let destination = self
-                .reserve_operand_destination(request.destination)
-                .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
-            let owner = self
-                .dispatch_module
-                .as_ref()
-                .expect("validated original module");
-            let Instruction::PutTuple { elements, .. } =
-                &owner.module().instructions[request.resume_ip]
-            else {
-                unreachable!("validated PutTuple opcode");
-            };
-            let plan = PreparedTermBuildPlan::build(pins.len(), |builder, roots| {
-                let mut fields = Vec::new();
-                fields
-                    .try_reserve_exact(elements.len())
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                let mut pin_ordinal = 0;
-                for operand in elements {
-                    let field = match operand {
-                        Operand::Register(_) => {
-                            let root = roots
-                                .get(pin_ordinal)
-                                .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                            pin_ordinal += 1;
-                            builder.existing(root)?
-                        }
-                        Operand::Literal(value) => match **value {
-                            ModuleValue::Small(value) => builder.small(value)?,
-                            ModuleValue::Atom(index) => builder.atom(
-                                owner
-                                    .activated_module()
-                                    .atom(index)
-                                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
-                                    .atom()
-                                    .clone(),
-                            )?,
-                            ModuleValue::Nil => builder.nil()?,
-                            ModuleValue::Image(_) => {
-                                return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                            }
-                        },
+            let mut destination = None;
+            let built = heap
+                .try_rooted_tuple_build(lease, |loan| -> Result<(), InterpError> {
+                    let owner = self
+                        .dispatch_module
+                        .as_ref()
+                        .expect("validated original module");
+                    let Instruction::PutTuple { elements, .. } =
+                        &owner.module().instructions[request.resume_ip]
+                    else {
+                        unreachable!("validated PutTuple opcode");
                     };
-                    fields.push(field);
-                }
-                let value = builder.tuple(&fields)?;
-                builder.select_result(value)
-            })
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-            match heap
-                .try_term_tail_build(lease, plan, pins, |atom| resolve_atom.resolve(atom))
-                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-            {
-                dreamvm_gc::ProcessRegionTermTailBuildAttempt::Appended(built) => {
-                    built.publish_into(self.prepared_operand_destination_slot(destination));
-                    self.next_resident_stateless_bif_generation = request
-                        .generation
-                        .get()
-                        .checked_add(1)
-                        .and_then(core::num::NonZeroU64::new);
-                    self.fcalls = self.fcalls.saturating_sub(cost as i32);
-                    self.ip += 1;
-                    return Ok(None);
-                }
-                // This tuple plan has only original pinned words and scalar
-                // literals. The saved module lender spans its complete drop;
-                // no heap owner or moving effect is retired here.
-                dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => {
-                    drop(pending)
-                }
+                    for operand in elements {
+                        if let Operand::Register(register) = operand {
+                            let word = self.resident_process_word(*register)?;
+                            loan.inputs()
+                                .qualify_register(word)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        }
+                    }
+                    destination = Some(
+                        self.reserve_operand_destination(request.destination)
+                            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
+                    );
+                    let owner = self
+                        .dispatch_module
+                        .as_ref()
+                        .expect("validated original module");
+                    let Instruction::PutTuple { elements, .. } =
+                        &owner.module().instructions[request.resume_ip]
+                    else {
+                        unreachable!("validated PutTuple opcode");
+                    };
+                    loan.begin(elements.len())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    // Registers remain unchanged after reservation. Read each original
+                    // field into the sole final buffer before any atom callback.
+                    for operand in elements {
+                        let word = match operand {
+                            Operand::Register(register) => self.resident_process_word(*register)?,
+                            Operand::Literal(value) => match **value {
+                                ModuleValue::Small(value) => loan
+                                    .inputs()
+                                    .small(value)
+                                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                                ModuleValue::Nil => loan.inputs().nil(),
+                                ModuleValue::Atom(index) => {
+                                    owner
+                                        .activated_module()
+                                        .atom(index)
+                                        .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
+                                    loan.inputs().nil()
+                                }
+                                ModuleValue::Image(_) => {
+                                    return Err(ResidentStatelessBifFailure::TerminalInstall.into());
+                                }
+                            },
+                        };
+                        loan.push(word)
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    }
+                    loan.inputs()
+                        .validate_publication()
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    for (ordinal, operand) in elements.iter().enumerate() {
+                        if let Operand::Literal(value) = operand
+                            && let ModuleValue::Atom(index) = **value
+                        {
+                            let original = owner
+                                .activated_module()
+                                .atom(index)
+                                .expect("literal atom was validated before destination admission")
+                                .atom();
+                            let word = loan
+                                .inputs()
+                                .resolve_atom(original.clone(), &mut resolve_atom)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                            loan.replace(ordinal, word)
+                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+            if let Some(built) = built {
+                built.publish_into(self.prepared_operand_destination_slot(
+                    destination.expect("prepared tuple destination"),
+                ));
+                self.next_resident_stateless_bif_generation = request
+                    .generation
+                    .get()
+                    .checked_add(1)
+                    .and_then(core::num::NonZeroU64::new);
+                self.fcalls = self.fcalls.saturating_sub(cost as i32);
+                self.ip += 1;
+                return Ok(None);
             }
         }
         let owner = self

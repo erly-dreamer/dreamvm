@@ -5040,6 +5040,37 @@ impl ProcessTermScope<'_> {
         })))
     }
 
+    /// Publish one original tuple using its single lexical field buffer.
+    /// # Errors
+    /// Qualification, preparation and capacity checks precede mutation.
+    #[doc(hidden)]
+    pub fn try_rooted_tuple_build<E>(
+        &mut self,
+        lease: &SchedulerTermLease,
+        prepare: impl FnOnce(&mut dreamvm_term::RegionSetTupleBuildLoan<'_>) -> Result<(), E>,
+    ) -> Result<Result<Option<ProcessBuiltTerm>, E>, RegionSetTermBuildRejection> {
+        let base = self.heap.region_set_binary_vheap_base();
+        let commit = match self
+            .heap
+            .region_set
+            .try_rooted_tuple_build(lease, base, prepare)?
+        {
+            Ok(Some(commit)) => commit,
+            Ok(None) => return Ok(Ok(None)),
+            Err(error) => return Ok(Err(error)),
+        };
+        self.heap.account_constructed_words(commit.allocation_words);
+        self.heap.settle_region_set_binary_usage(
+            commit.replacement_young_binary_words,
+            commit.replacement_old_binary_words,
+        );
+        Ok(Ok(Some(ProcessBuiltTerm {
+            cohort_outputs: None,
+            word: commit.exported_root,
+            _thread_bound: core::marker::PhantomData,
+        })))
+    }
+
     /// Try a bounded rooted-cons plan before enumerating complete roots.
     ///
     /// Sources stay in the caller's selected slab. Transient pins validate the
