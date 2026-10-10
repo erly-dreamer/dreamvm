@@ -142,7 +142,6 @@ impl PreparedTermTextArtifactBuild {
     }
     pub(crate) fn emit(
         self,
-        module: &DreamModule,
         max_object_bytes: usize,
     ) -> Result<EmittedTermTextArtifact, TermTextProviderError> {
         use TermTextProviderError as Error;
@@ -154,14 +153,13 @@ impl PreparedTermTextArtifactBuild {
             body,
             thunk,
         } = self;
-        if module.metadata.source_identity != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam())
-            || key
-                .scoped_term_control_fingerprints()
-                .map_err(|_| Error::Key)?
-                != (
-                    Fingerprint::new(*draft.plan().fingerprint()),
-                    term_provider_layout_fingerprint(),
-                )
+        if key
+            .scoped_term_control_fingerprints()
+            .map_err(|_| Error::Key)?
+            != (
+                Fingerprint::new(*draft.plan().fingerprint()),
+                term_provider_layout_fingerprint(),
+            )
         {
             return Err(Error::Commitment);
         }
@@ -174,7 +172,6 @@ impl PreparedTermTextArtifactBuild {
             ArtifactModuleBindingArena::declare(&mut object, &plan).map_err(|_| Error::Key)?;
         let packet = emit_prepared_term_control_definitions(
             &mut object,
-            module,
             draft,
             &plan.definitions[&entry].symbol,
             &plan.definitions[&body].symbol,

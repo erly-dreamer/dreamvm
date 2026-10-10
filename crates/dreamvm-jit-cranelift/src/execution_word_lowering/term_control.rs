@@ -51,12 +51,26 @@ impl TermControlDraft {
         &self,
         module: &DreamModule,
     ) -> Result<(), TermControlRejection> {
-        use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
         let binding = self
             .plan
             .execution()
             .bind(module)
             .map_err(|_| TermControlRejection::Semantic)?;
+        for site in self.plan.sites() {
+            if matches!(site.flow, TermControlFlow::Operation { .. }) {
+                let instruction = binding
+                    .resolve_instruction(site.source)
+                    .ok_or(TermControlRejection::Semantic)?;
+                if site.opcode_debit != StandardCost::cost(instruction) {
+                    return Err(TermControlRejection::Semantic);
+                }
+            }
+        }
+        self.verify_sealed_operation_receipts()
+    }
+
+    fn verify_sealed_operation_receipts(&self) -> Result<(), TermControlRejection> {
+        use cranelift_codegen::ir::{InstructionData, Opcode, ValueDef};
         let operation_count = self
             .plan
             .sites()
@@ -149,11 +163,7 @@ impl TermControlDraft {
                 .enumerate()
                 .filter(|(_, site)| matches!(site.flow, TermControlFlow::Operation { .. })),
         ) {
-            let instruction = binding
-                .resolve_instruction(site.source)
-                .ok_or(TermControlRejection::Semantic)?;
             if receipt.ordinal as usize != ordinal
-                || receipt.debit != StandardCost::cost(instruction)
                 || receipt.debit != site.opcode_debit
                 || receipt.poll != u32::from(site.poll_before_operation)
                 || function.dfg.insts[receipt.call].opcode()
@@ -429,7 +439,7 @@ mod tests {
         .expect("exact prepared term artifact");
         let key = prepared.key().clone();
         let emitted = prepared
-            .emit(&module, 1024 * 1024)
+            .emit(1024 * 1024)
             .expect("closed inspected term artifact");
         assert_eq!(emitted.packet.fingerprint(), draft.plan.fingerprint());
         assert_eq!(
@@ -674,7 +684,6 @@ pub(crate) fn emit_term_control_definitions(
 ) -> Result<TermControlPlan, super::term_entry_adapter::TermEntryAdapterError> {
     emit_prepared_term_control_definitions(
         object,
-        module,
         lower_term_control(module, function)?,
         entry_name,
         &format!("{entry_name}_body"),
@@ -690,7 +699,6 @@ pub(crate) fn emit_term_control_definitions(
 )]
 pub(crate) fn emit_prepared_term_control_definitions(
     object: &mut cranelift_object::ObjectModule,
-    module: &DreamModule,
     mut draft: TermControlDraft,
     entry_name: &str,
     body_name: &str,
@@ -699,7 +707,7 @@ pub(crate) fn emit_prepared_term_control_definitions(
 ) -> Result<TermControlPlan, super::term_entry_adapter::TermEntryAdapterError> {
     use cranelift_codegen::ir::{InstructionData, Opcode};
     use cranelift_module::{Linkage, Module};
-    draft.verify_operation_receipts(module)?;
+    draft.verify_sealed_operation_receipts()?;
     let mut thunk_context = object.make_context();
     thunk_context.func.signature.call_conv = CallConv::SystemV;
     thunk_context
@@ -732,7 +740,7 @@ pub(crate) fn emit_prepared_term_control_definitions(
         };
     }
     draft.direct_thunk = Some(thunk_ref);
-    draft.verify_operation_receipts(module)?;
+    draft.verify_sealed_operation_receipts()?;
     let body = object.declare_function(body_name, Linkage::Local, &draft.context.func.signature)?;
     let mut adapter =
         super::term_entry_adapter::emit_term_entry_adapter(object, body, entry_name, version)?;
