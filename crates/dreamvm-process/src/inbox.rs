@@ -11487,8 +11487,7 @@ impl GuardedResidentStagedPublication<'_> {
         {
             return Err(());
         }
-        let PrevalidatedResidentStagedPublication::Message(message) =
-            self.take_publication()
+        let PrevalidatedResidentStagedPublication::Message(message) = self.take_publication()
         else {
             unreachable!("the qualified publication remains the original message");
         };

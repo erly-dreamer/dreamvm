@@ -72119,16 +72119,16 @@ mod tests {
         }
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
         let before = owner_projection_state(&owner);
-        let plan = owner
-            .try_install_prepared_term_tail_build(
-                &domain.lease,
-                &[],
-                make_plan(),
-                RegionSetFragmentInstallVHeapBase::default(),
-            )
-            .unwrap_or_else(|(_, rejection)| panic!("float append refusal: {rejection:?}"))
-            .err()
-            .expect("an empty owner cannot append the compound float");
+        let plan = match owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[],
+            make_plan(),
+            RegionSetFragmentInstallVHeapBase::default(),
+        ) {
+            Ok(Err(plan)) => plan,
+            Ok(Ok(_)) => panic!("an empty owner cannot append the compound float"),
+            Err((_, rejection)) => panic!("float append refusal: {rejection:?}"),
+        };
         assert_eq!(owner_projection_state(&owner), before);
         let grown = owner
             .grow_stopped_inner(
@@ -72144,16 +72144,16 @@ mod tests {
             .unwrap_or_else(|failure| panic!("float reserve: {:?}", failure.rejection));
         owner = grown.owner;
         let before = owner_projection_state(&owner);
-        let commit = owner
-            .try_install_prepared_term_tail_build(
-                &domain.lease,
-                &[],
-                plan,
-                RegionSetFragmentInstallVHeapBase::default(),
-            )
-            .unwrap_or_else(|(_, rejection)| panic!("reserved float refusal: {rejection:?}"))
-            .ok()
-            .expect("reserved float and tuple must append");
+        let commit = match owner.try_install_prepared_term_tail_build(
+            &domain.lease,
+            &[],
+            plan,
+            RegionSetFragmentInstallVHeapBase::default(),
+        ) {
+            Ok(Ok(commit)) => commit,
+            Ok(Err(_)) => panic!("reserved float and tuple must append"),
+            Err((_, rejection)) => panic!("reserved float refusal: {rejection:?}"),
+        };
         assert!(commit.rewritten_existing_roots.is_none());
         assert_eq!(
             owner_projection_state(&owner).base_address,

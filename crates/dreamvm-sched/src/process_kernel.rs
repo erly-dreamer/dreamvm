@@ -2108,7 +2108,6 @@ impl ResidentAccess<'_> {
         }
     }
 
-    #[cfg(feature = "beam")]
     fn with_noncurrent_body_mut<R>(
         &mut self,
         pid: &DreamPid,

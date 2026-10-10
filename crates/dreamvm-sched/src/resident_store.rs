@@ -11088,6 +11088,7 @@ impl ActiveBeamResidentScope<'_> {
     /// No collection or execution is performed by this boundary. The callback
     /// observes whether the original BEAM Task has no active receive candidate
     /// or terminal attachment before attempting front publication.
+    #[cfg(feature = "beam")]
     pub(crate) fn with_stopped_peer_terms<R>(
         &mut self,
         pid: &Pid,
@@ -11104,7 +11105,8 @@ impl ActiveBeamResidentScope<'_> {
                 .contents
                 .as_mut()
                 .expect("a withdrawn peer retains its original body");
-            let value = heap.with_term_scope(|scope| visit(process, scope, front_publication_ready));
+            let value =
+                heap.with_term_scope(|scope| visit(process, scope, front_publication_ready));
             (value, PeerDisposition::Restore)
         })
     }

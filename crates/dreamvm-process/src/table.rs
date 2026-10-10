@@ -12314,7 +12314,8 @@ impl ProcessState {
     > {
         let outbox = self.cross_sched.as_ref().ok_or(())?;
         let route = self.pid_directory.resolve_route(target).map_err(|_| ())?;
-        if !matches!(route.state(), crate::ResolvedPidRouteState::Active { home } if home == outbox.home) {
+        if !matches!(route.state(), crate::ResolvedPidRouteState::Active { home } if home == outbox.home)
+        {
             return Err(());
         }
         let sender = outbox.senders.get(outbox.home).ok_or(())?.clone();
