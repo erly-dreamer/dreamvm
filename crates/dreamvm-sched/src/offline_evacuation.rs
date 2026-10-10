@@ -1,0 +1,264 @@
+//! Original normal-scheduler online request and completion custody.
+//!
+//! The VM registry remains the sole reported online count. This owner retains
+//! only queued requests and their physical-home acknowledgements. Requesters
+//! must install their original call completion before publishing a request.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use tokio::sync::mpsc;
+
+/// One source-free completion, retained by the issuing original Task.
+pub(crate) struct SchedulerOnlineCompletion {
+    receiver: mpsc::UnboundedReceiver<usize>,
+}
+
+impl SchedulerOnlineCompletion {
+    pub(crate) fn poll(&mut self) -> Result<Option<usize>, mpsc::error::TryRecvError> {
+        match self.receiver.try_recv() {
+            Ok(previous) => Ok(Some(previous)),
+            Err(mpsc::error::TryRecvError::Empty) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+struct Request {
+    target: usize,
+    reply: mpsc::UnboundedSender<usize>,
+    acknowledged: Box<[bool]>,
+}
+
+struct ActiveRequest {
+    request: Request,
+    previous: usize,
+}
+
+struct Requests {
+    active: Option<ActiveRequest>,
+    queued: VecDeque<Request>,
+    reserved: usize,
+}
+
+/// The scheduler set's single normal-online transition owner.
+pub(crate) struct SchedulerOnlineTransitions {
+    requests: Mutex<Requests>,
+    wakes: Box<[Arc<tokio::sync::Notify>]>,
+}
+
+/// Exact currently active request observation; it owns no execution authority.
+pub(crate) struct SchedulerOnlineHomeRequest {
+    target: usize,
+    reply: mpsc::UnboundedSender<usize>,
+}
+
+impl SchedulerOnlineHomeRequest {
+    pub(crate) fn target(&self) -> usize {
+        self.target
+    }
+}
+
+/// Preadmitted original request, published only after caller custody is seated.
+pub(crate) struct PreparedSchedulerOnlineRequest {
+    owner: Arc<SchedulerOnlineTransitions>,
+    request: Option<Request>,
+}
+
+impl Drop for PreparedSchedulerOnlineRequest {
+    fn drop(&mut self) {
+        if self.request.is_some() {
+            let mut requests = self
+                .owner
+                .requests
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            requests.reserved -= 1;
+        }
+    }
+}
+
+impl SchedulerOnlineTransitions {
+    pub(crate) fn new(wakes: Box<[Arc<tokio::sync::Notify>]>) -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::new(Requests {
+                active: None,
+                queued: VecDeque::new(),
+                reserved: 0,
+            }),
+            wakes,
+        })
+    }
+
+    /// Reserve every physical ACK and queue slot before original call mutation.
+    pub(crate) fn prepare(
+        self: &Arc<Self>,
+        target: usize,
+    ) -> Result<(PreparedSchedulerOnlineRequest, SchedulerOnlineCompletion), ()> {
+        if target == 0 || target > self.wakes.len() {
+            return Err(());
+        }
+        let mut acknowledged = Vec::new();
+        acknowledged
+            .try_reserve_exact(self.wakes.len())
+            .map_err(|_| ())?;
+        acknowledged.resize(self.wakes.len(), false);
+        let (reply, receiver) = mpsc::unbounded_channel();
+        let request = Request {
+            target,
+            reply,
+            acknowledged: acknowledged.into_boxed_slice(),
+        };
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let needed = requests.reserved.checked_add(1).ok_or(())?;
+        requests.queued.try_reserve(needed).map_err(|_| ())?;
+        requests.reserved = needed;
+        drop(requests);
+        Ok((
+            PreparedSchedulerOnlineRequest {
+                owner: Arc::clone(self),
+                request: Some(request),
+            },
+            SchedulerOnlineCompletion { receiver },
+        ))
+    }
+
+    /// Lend this home's exact request outside every active execution loan.
+    pub(crate) fn home_request(&self, home: usize) -> Option<SchedulerOnlineHomeRequest> {
+        let requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let active = requests.active.as_ref()?;
+        if *active.request.acknowledged.get(home)? {
+            return None;
+        }
+        Some(SchedulerOnlineHomeRequest {
+            target: active.request.target,
+            reply: active.request.reply.clone(),
+        })
+    }
+
+    /// Join only the current original request after this home's real evacuation.
+    ///
+    /// The caller has finished its open slot, transferred every unbound owner,
+    /// and retained explicitly bound offline owners suspended. Queue admission
+    /// and transfer offers alone do not satisfy this acknowledgement.
+    pub(crate) fn acknowledge_home(
+        &self,
+        home: usize,
+        observation: SchedulerOnlineHomeRequest,
+        online: &AtomicUsize,
+    ) -> Result<(), SchedulerOnlineHomeRequest> {
+        let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(active) = requests.active.as_mut() else {
+            return Err(observation);
+        };
+        if active.request.target != observation.target
+            || !active.request.reply.same_channel(&observation.reply)
+        {
+            return Err(observation);
+        }
+        let Some(acknowledged) = active.request.acknowledged.get_mut(home) else {
+            return Err(observation);
+        };
+        *acknowledged = true;
+        if !active.request.acknowledged.iter().all(|ack| *ack) {
+            return Ok(());
+        }
+        let completed = requests
+            .active
+            .take()
+            .expect("all ACKs retain their request");
+        if let Some(next) = requests.queued.pop_front() {
+            let previous = online.swap(next.target, Ordering::AcqRel);
+            requests.active = Some(ActiveRequest {
+                request: next,
+                previous,
+            });
+        }
+        drop(requests);
+        // A dead requester does not roll back an already completed VM change.
+        let _ = completed.request.reply.send(completed.previous);
+        for wake in &self.wakes {
+            wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
+impl PreparedSchedulerOnlineRequest {
+    /// Publish the count as OTP does, then await actual physical completion.
+    pub(crate) fn publish(mut self, online: &AtomicUsize) {
+        let request = self.request.take().expect("one prepared online request");
+        let mut requests = self
+            .owner
+            .requests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        requests.reserved -= 1;
+        if requests.active.is_none() {
+            let previous = online.swap(request.target, Ordering::AcqRel);
+            requests.active = Some(ActiveRequest { request, previous });
+        } else {
+            requests.queued.push_back(request);
+        }
+        drop(requests);
+        for wake in &self.owner.wakes {
+            wake.notify_one();
+        }
+    }
+}
+
+/// The issuing Task retains the same original call until physical completion.
+/// An observed previous-count result remains here across result-build refusal.
+pub(crate) struct PendingSchedulerOnline {
+    pub(crate) call: Option<dreamvm_interp::ResidentProcessBifCall>,
+    completion: SchedulerOnlineCompletion,
+    previous: Option<usize>,
+}
+
+pub(crate) struct PendingSchedulerOnlineFlight {
+    call: Option<dreamvm_interp::ResidentProcessBifCallTransfer>,
+    completion: SchedulerOnlineCompletion,
+    previous: Option<usize>,
+}
+
+impl PendingSchedulerOnline {
+    pub(crate) fn new(
+        call: dreamvm_interp::ResidentProcessBifCall,
+        completion: SchedulerOnlineCompletion,
+    ) -> Self {
+        Self {
+            call: Some(call),
+            completion,
+            previous: None,
+        }
+    }
+
+    pub(crate) fn previous(&mut self) -> Result<Option<usize>, mpsc::error::TryRecvError> {
+        if self.previous.is_none() {
+            self.previous = self.completion.poll()?;
+        }
+        Ok(self.previous)
+    }
+
+    pub(crate) fn into_owner_transfer(self) -> PendingSchedulerOnlineFlight {
+        PendingSchedulerOnlineFlight {
+            call: self
+                .call
+                .map(dreamvm_interp::ResidentProcessBifCall::into_owner_transfer),
+            completion: self.completion,
+            previous: self.previous,
+        }
+    }
+}
+
+impl PendingSchedulerOnlineFlight {
+    pub(crate) fn restore(self) -> PendingSchedulerOnline {
+        PendingSchedulerOnline {
+            call: self
+                .call
+                .map(dreamvm_interp::ResidentProcessBifCallTransfer::restore),
+            completion: self.completion,
+            previous: self.previous,
+        }
+    }
+}
