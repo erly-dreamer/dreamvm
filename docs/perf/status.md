@@ -15,26 +15,30 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.229 s | 0.139 s | 1.65 |
-| Mutual recursion | 0.158 s | 0.100 s | 1.58 |
-| Tail chain | 0.253 s | 0.190 s | 1.33 |
-| Ring | 1.148 s | 0.160 s | 7.18 |
-| Gen_server | 1.286 s | 0.211 s | 6.09 |
-| Mix app rebuild | 43.939 s | 4.539 s | 9.68 |
-| Mix no-op | 4.742 s | 1.078 s | 4.40 |
+| Fib 35 | 0.225 s | 0.139 s | 1.62 |
+| Mutual recursion | 0.155 s | 0.100 s | 1.55 |
+| Tail chain | 0.251 s | 0.190 s | 1.32 |
+| Ring | 1.039 s | 0.160 s | 6.49 |
+| Gen_server | 1.254 s | 0.211 s | 5.94 |
+| Mix app rebuild | 43.923 s | 4.539 s | 9.68 |
+| Mix no-op | 4.897 s | 1.078 s | 4.54 |
 
 These candidate rows use the same frozen ordinary release in separate
 same-host command and Mix campaigns. Recovery ceilings retain the qualified
 reference measurements. The
 [current runtime evidence](runs/c1-c3-current-runtime-2026-10-09.md) records
 source identities, matched inputs, references, variation and attribution limits.
-The combined receive, retained native quantum and fitting imported result cut
-improves tail command time by about fifteen percent and ring by about nine
-percent against its adjacent normal control. Mix no-op improves by about
-twenty-two percent and rebuild by about four percent against the preceding
-qualified campaign. Mutual timing varies and establishes no gain; gen_server
-samples overlap. These results do not assign savings to individual edits or
-explain the remaining application gap.
+The latest combined fitting-import, same-owner send-completion and vacant
+BIF-storage cut improves ring by 10.3 percent and gen_server by 3.9 percent
+against the adjacent frozen normal control. Numeric rows establish no gain;
+a short fib repeat resolves its first campaign's variation. Mix rebuild is
+unchanged, and no-op is slightly slower than the preceding qualified campaign.
+These results do not assign savings to individual edits. The unchanged
+calendar fixture still times out during actual OTP compiler execution, before
+its first calendar result. Further structural work must address compiler
+execution and useful generated coverage rather than infer success from
+removing smaller leaves. The debug-only quadratic mailbox correction makes
+the original long-sort fixture pass without changing release algorithms.
 No measured recovery row meets its ceiling. The last maintained full binary-parser run reaches its unchanged 120-second
 correctness limit without an answer. That row remains unqualified after the
 latest arithmetic cut; its completed one-pass diagnostic does not accept it.

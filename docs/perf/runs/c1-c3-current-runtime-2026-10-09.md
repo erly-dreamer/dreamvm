@@ -2248,3 +2248,37 @@ Further attribution must locate its actual execution phase. Normal release
 measurement of the combined structural cut remains pending. Raw affected logs
 and captures use `published-prefix-`, `peer-vacant-`, `inbox-peer-`,
 `structural-cut-` and `calendar-live-` outside Git.
+
+### Structural cut release outcome
+
+The frozen ordinary release uses no diagnostic or PGO flags. Affected strict
+all-target clippy and formatting pass. Three CPU-2 interleaved command rounds
+compare it with the adjacent frozen receive/native/import control, pre-arc
+DREAM and pinned OTP. Ring medians are 1.039/1.158 seconds for candidate/control,
+a 10.3 percent gain; gen_server medians are 1.254/1.305 seconds, a 3.9 percent
+gain. Mutual recursion is 0.155/0.155 seconds and tail is 0.251/0.250 seconds.
+A short five-round fib repeat resolves initial variation: candidate/control
+medians are 0.225/0.228 seconds and minima 0.223/0.214 seconds. It establishes
+no useful fib gain. All compared answers match. Host idle remains at least
+95 percent during the command campaign.
+
+The existing paired Mix harness runs three CPU-2 rounds with one scheduler.
+Candidate rebuild samples are 43.890/43.958/43.923 seconds and no-op samples
+4.896/4.904/4.897. OTP rebuild samples are 0.357/0.372/0.360 seconds and no-op
+0.229/0.227/0.230. Rebuilds produce the exact reference artifact names and
+module set; no-ops compile zero sources and preserve their preceding hashes.
+DREAM and OTP BEAM hashes are not required to be identical. Host idle remains
+at least 96 percent. Rebuild is unchanged against the preceding qualified
+43.939-second campaign, while no-op is slightly slower than 4.742 seconds.
+No recovery row meets its ceiling. This combined cut improves messaging but
+does not remove the compiler bottleneck.
+
+The existing Return trace on the unchanged calendar driver confirms actual
+OTP compiler type analysis before the first user result. Its default escript
+mode compiles the source. The timeout therefore belongs with compiler
+execution rather than Gregorian arithmetic or later shell commands. One
+normal-release DWARF caller capture loses samples and fails to recover useful
+inclusive callers; it is rejected as caller attribution, without assigning
+its nested shares to a cause. Raw release identity, command and Mix records
+use `structural-cut-` outside Git. The bounded diagnostic remains external;
+no generated evidence enters repository history.
