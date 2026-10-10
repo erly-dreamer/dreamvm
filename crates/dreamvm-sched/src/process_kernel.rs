@@ -59268,8 +59268,10 @@ pub(crate) struct DrivenBeam<R> {
 }
 
 #[cfg(feature = "beam")]
+#[allow(clippy::large_enum_variant, reason = "forward original move-only pending requests without post-effect allocation")]
 pub(crate) enum NativeStepOutcome {
     ContinueBytecode,
+    Pending(dreamvm_interp::InterpError),
     Yield,
     ProtocolFailure,
 }
@@ -61349,6 +61351,13 @@ impl ProcessKernel {
                         );
                         task.parked_native_callers.push(control);
                         NativeStepOutcome::ContinueBytecode
+                    }
+                    crate::SelectedNativeOutcome::Pending(error) => NativeStepOutcome::Pending(error),
+                    crate::SelectedNativeOutcome::Return(request) => {
+                        match task.interp.install_native_term_return(request) {
+                            Ok(()) => NativeStepOutcome::ContinueBytecode,
+                            Err(_request) => NativeStepOutcome::ProtocolFailure,
+                        }
                     }
                     crate::SelectedNativeOutcome::ContinueBytecode => {
                         NativeStepOutcome::ContinueBytecode

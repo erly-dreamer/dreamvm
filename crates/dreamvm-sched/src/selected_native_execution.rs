@@ -363,9 +363,17 @@ pub struct SelectedNativeRunResult<'store> {
 
 /// Control outcome after original interpreter state is published.
 #[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "forward original move-only pending requests without post-effect allocation"
+)]
 pub enum SelectedNativeOutcome {
     /// Resume ordinary bytecode at the original installed continuation.
     ContinueBytecode,
+    /// Forward the original term-operation request to ordinary Task settlement.
+    Pending(dreamvm_interp::InterpError),
+    /// Consume the exact paid Return without copying the original result bank.
+    Return(dreamvm_interp::NativeTermReturnRequest),
     /// Execute original external dispatch with inert caller control on its frame.
     ParkExternal(NativeExternalCallerControl),
     /// Yield after publishing the complete current and parent roots.

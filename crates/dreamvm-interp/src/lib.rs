@@ -190,7 +190,7 @@ mod selected_native_entry;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlLoan, NativeTermControlResult,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlLoan, NativeTermControlResult, NativeTermReturnRequest,
 };
 
 mod selected_atomic_load;

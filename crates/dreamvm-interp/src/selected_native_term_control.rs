@@ -21,7 +21,7 @@ pub enum NativeTermControlResult {
     /// Original code epoch poll stops at the paid before-instruction source.
     EpochBeforeInstruction,
     /// Return continues through the original native terminal publication.
-    Return,
+    Return(NativeTermReturnRequest),
 }
 
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
@@ -39,7 +39,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         clippy::result_large_err,
         reason = "original site and lender inputs preserve move-only escape custody"
     )]
-    pub fn consume_term_control_site(
+    fn consume_term_control_site(
         &mut self,
         site: &dreamvm_native_statepoint::TermControlSite,
         workspace: &PreparedLexicalSemanticWorkspace,
@@ -107,7 +107,9 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         if operation == Operation::Return {
-            return Ok(NativeTermControlResult::Return);
+            return self
+                .prepare_paid_term_return()
+                .map(NativeTermControlResult::Return);
         }
         if let Instruction::TestHeap { heap_need, live } = instruction {
             self.process.record_gc_live(*live);
@@ -507,5 +509,90 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
                 .paid = None;
         }
         Ok(result)
+    }
+}
+
+/// Exact paid original Return, without copying its authoritative X0 result.
+#[doc(hidden)]
+pub struct NativeTermReturnRequest {
+    owner: ExecutionModuleDispatchBorrow,
+    generation: core::num::NonZeroU64,
+    source: InstructionSource,
+}
+impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
+    /// Transfer the paid original Return to its ordinary scheduler consumer.
+    ///
+    /// # Errors
+    /// Refuses a stale or unpaid Return before transferring control.
+    fn prepare_paid_term_return(
+        &mut self,
+    ) -> Result<NativeTermReturnRequest, NativeLocalCallEntryRefusal> {
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if self.published
+            || state.generation != self.request.generation
+            || !Arc::ptr_eq(&state.owner.0, &self.request.owner.0)
+            || state.source.offset.index() != self.process.ip
+            || !matches!(
+                self.request
+                    .owner
+                    .module()
+                    .instructions
+                    .get(state.source.offset.index()),
+                Some(Instruction::Return)
+            )
+            || state.paid != Some(P::CostModel::cost(&Instruction::Return))
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let request = NativeTermReturnRequest {
+            owner: self.request.owner.shared_dispatch_borrow(),
+            generation: state.generation,
+            source: state.source,
+        };
+        self.published = true;
+        Ok(request)
+    }
+}
+impl<P: SchedulingPolicy> ProcessImpl<P> {
+    /// Seat an exact native Return in the original ordinary return continuation.
+    ///
+    /// X0, other roots and call frames remain in their original banks. The
+    /// existing return prologue consumes the already paid instruction once.
+    ///
+    /// # Errors
+    /// Returns the original request on stale source or paid-phase mismatch.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains original move-only return custody"
+    )]
+    pub fn install_native_term_return(
+        &mut self,
+        request: NativeTermReturnRequest,
+    ) -> Result<(), NativeTermReturnRequest> {
+        let Some(state) = self.native_local_call.active.as_ref() else {
+            return Err(request);
+        };
+        if state.generation != request.generation
+            || state.source != request.source
+            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+            || self.ip != request.source.offset.index()
+            || self.direct_tail_return_pending
+            || !matches!(
+                request.owner.module().instructions.get(self.ip),
+                Some(Instruction::Return)
+            )
+            || state.paid != Some(P::CostModel::cost(&Instruction::Return))
+        {
+            return Err(request);
+        }
+        self.direct_tail_return_pending = true;
+        self.native_local_call.active = None;
+        Ok(())
     }
 }

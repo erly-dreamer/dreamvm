@@ -6397,3 +6397,11 @@ original complete-inventory installer using its prepared receipt. If an
 intervening collection changes publication, the consumer recovers the original
 promotion and prepares only that point again from current inventoried words;
 it does not repeat semantic comparison or reduction charges.
+
+Scoped term-control pending outcomes rejoin the original run-slice error
+handoff and Task materialization consumers. The exact same-slot receipt stays
+live until that handoff, and runtime control retirement still follows owner
+restoration. A paid native Return carries only its original source and owner;
+Task validates it and arms the existing ordinary return continuation. X0 and
+all other roots remain in their canonical banks. No term error bank or queue
+is added, and compound returns never use integer-result publication.

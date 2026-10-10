@@ -6748,6 +6748,13 @@ impl Scheduler {
                                     task.parked_native_callers.push(control);
                                     crate::process_kernel::NativeStepOutcome::ContinueBytecode
                                 }
+                                crate::SelectedNativeOutcome::Pending(error) => crate::process_kernel::NativeStepOutcome::Pending(error),
+                                crate::SelectedNativeOutcome::Return(request) => {
+                                    match task.interp.install_native_term_return(request) {
+                                        Ok(()) => crate::process_kernel::NativeStepOutcome::ContinueBytecode,
+                                        Err(_request) => crate::process_kernel::NativeStepOutcome::ProtocolFailure,
+                                    }
+                                }
                                 crate::SelectedNativeOutcome::ContinueBytecode => {
                                     crate::process_kernel::NativeStepOutcome::ContinueBytecode
                                 }
@@ -6789,6 +6796,18 @@ impl Scheduler {
                                 Err(InterpError::Yielded {
                                     resume_ip: task.interp.ip,
                                 }),
+                                slot.take_default_message_wakes(),
+                                slot.take_default_signal_wakes(),
+                                std::mem::take(slot.deleted_modules_scratch),
+                                Some(operand_materialization_elapsed),
+                            );
+                        }
+                        if matches!(native_settlement, Some(crate::process_kernel::NativeStepOutcome::Pending(_))) {
+                            let Some(crate::process_kernel::NativeStepOutcome::Pending(error)) = native_settlement.take() else {
+                                unreachable!("matched original native pending request");
+                            };
+                            break (
+                                Err(error),
                                 slot.take_default_message_wakes(),
                                 slot.take_default_signal_wakes(),
                                 std::mem::take(slot.deleted_modules_scratch),
