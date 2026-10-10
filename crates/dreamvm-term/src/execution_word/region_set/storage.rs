@@ -16387,6 +16387,52 @@ impl RegionSetTermRef<'_> {
         })
     }
 
+    /// Copy one tuple child into an unpublished slot under this exact read loan.
+    ///
+    /// The original published source qualifies the selected child's locus and
+    /// backing before the output changes. No child word or source borrow is
+    /// returned, and rejection leaves the output unchanged.
+    ///
+    /// # Errors
+    /// Returns the original tuple, index or child qualification rejection.
+    #[doc(hidden)]
+    pub fn project_tuple_element_into(
+        &self,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.with_tuple_element(index, |child| {
+            child.with_published_source(|source| {
+                match child
+                    .word
+                    .decode()
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                {
+                    DecodedExecutionWord::Small(_)
+                    | DecodedExecutionWord::Atom(_)
+                    | DecodedExecutionWord::Nil => {}
+                    DecodedExecutionWord::NonValue => {
+                        return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                    }
+                    DecodedExecutionWord::Direct(reference) => {
+                        source
+                            .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    }
+                    DecodedExecutionWord::External(reference) => {
+                        source
+                            .validate_external(reference, RelocationWordLocation::Root(0))
+                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    }
+                }
+                *output_slot = child.word;
+                Ok(())
+            })
+        })?
+        .transpose()
+        .map(|selected| selected.is_some())
+    }
+
     /// Hash a pair of atoms when its complete lexical work fits this slice.
     ///
     /// Returns the digest and the ordinary lexical hash work charge. Other

@@ -30085,7 +30085,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                 };
                 let mut output = self.nil_word;
-                match terms.project_tuple_element_into(source, index, &mut output) {
+                let mut projection = None;
+                terms
+                    .with_term_ref(source, &mut |term| {
+                        projection = Some(term.project_tuple_element_into(index, &mut output));
+                    })
+                    .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                match projection.expect("one qualified tuple projection reader") {
                     Ok(true) => {}
                     Ok(false) => return Err(Self::tuple_element_source_error(false)),
                     Err(

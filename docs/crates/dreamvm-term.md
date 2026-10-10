@@ -1308,3 +1308,11 @@ accounting remain in the original importer. Other generated nodes and capacity
 misses retain the complete-root replacement fallback, including retained-graph
 validation. Selected fault tests retain that original
 replacement transaction and its precommit and retirement observations.
+
+A qualified resident tuple view can copy a selected child directly into a
+pre-reserved unpublished slot under the same immutable published-source
+borrow. Tuple geometry and the selected child's direct locus or external
+backing qualify before the slot changes. The view exposes no child word,
+and rejection retains the prior output. Ordinary interpreter tuple
+projection uses this operation; ordered native read spans must end the view
+before any collection or heap mutation.
