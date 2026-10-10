@@ -1940,3 +1940,7 @@ parent capacity check and deopt publication stays in place. This consumes no
 facts across control-flow edges and grants no additional source admission.
 Guard-based subtraction elimination remains deferred because the current
 selected semantic facts do not carry merged scalar range proofs.
+
+Generated interrupt, yield and deopt publication blocks carry Cranelift cold
+layout metadata. The hot arithmetic and poll paths retain their original
+guards, debit and epoch observation; only block placement changes.

@@ -1607,6 +1607,7 @@ fn exit_block(
         .try_reserve(1)
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
     let stopped = builder.create_block();
+    builder.set_cold_block(stopped);
     pending.push((stopped, site, exit));
     Ok(stopped)
 }
