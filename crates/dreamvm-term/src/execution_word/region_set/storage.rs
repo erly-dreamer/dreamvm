@@ -28733,7 +28733,8 @@ impl RegionSetOwner {
         }))
     }
 
-    /// Append fitting cons, tuple, flat-map, binary, context, fun and identity graphs.
+    /// Append fitting cons, tuple, flat-map, native-record, binary, context,
+    /// fun and identity graphs.
     fn try_install_prepared_term_tail(
         &mut self,
         lease: &SchedulerTermLease,
@@ -28752,6 +28753,7 @@ impl RegionSetOwner {
                         | TermBuildNode::Tuple { .. }
                         | TermBuildNode::Fun { .. }
                         | TermBuildNode::FlatMap { .. }
+                        | TermBuildNode::NativeRecord { .. }
                         | TermBuildNode::Pid { .. }
                         | TermBuildNode::Ref { .. }
                         | TermBuildNode::MagicRef { .. }
@@ -28824,6 +28826,9 @@ impl RegionSetOwner {
                 }
                 TermBuildNode::Fun { .. } => Some(DescriptorRecordKind::ResidentFun),
                 TermBuildNode::FlatMap { .. } => Some(DescriptorRecordKind::ResidentFlatMap),
+                TermBuildNode::NativeRecord { .. } => {
+                    Some(DescriptorRecordKind::ResidentNativeRecord)
+                }
                 TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
@@ -29205,6 +29210,75 @@ impl RegionSetOwner {
                             children,
                         )
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    ))
+                }
+                TermBuildNode::NativeRecord {
+                    module,
+                    name,
+                    is_exported,
+                    field_names,
+                    fields,
+                } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                        || field_names.len() != fields.len()
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let slot = descriptor
+                        .cold_len
+                        .checked_add(records.len())
+                        .and_then(|n| n.checked_add(1))
+                        .and_then(|n| u32::try_from(n).ok())
+                        .and_then(NonZeroU32::new)
+                        .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                    let mut names = Vec::new();
+                    let mut children = Vec::new();
+                    names
+                        .try_reserve_exact(field_names.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    children
+                        .try_reserve_exact(fields.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    if !has_exact_capacity(&names, field_names.len())
+                        || !has_exact_capacity(&children, fields.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::Allocation);
+                    }
+                    for field_name in field_names.iter().copied() {
+                        names.push(resolve_term_build_atom(plan, field_name)?);
+                    }
+                    for (index, field) in fields.iter().copied().enumerate() {
+                        children.push(resolve_term_build_value(
+                            plan,
+                            roots,
+                            &[],
+                            field,
+                            &source,
+                            source.base,
+                            &source.direct,
+                            descriptor.young_len,
+                            descriptor.cold_len,
+                            RelocationWordLocation::DescriptorChild {
+                                one_based_slot: slot,
+                                index,
+                            },
+                            &mut work,
+                        )?);
+                    }
+                    let names = finish_exact_box(names, field_names.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    let children = finish_exact_box(children, fields.len())
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    Some(ResidentDescriptorInput::NativeRecord(
+                        ResidentNativeRecordDescriptor::new(
+                            resolve_term_build_atom(plan, *module)?,
+                            resolve_term_build_atom(plan, *name)?,
+                            *is_exported,
+                            names,
+                            children,
+                        )
+                        .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?,
                     ))
                 }
                 TermBuildNode::Fun {
@@ -45426,11 +45500,17 @@ impl RegionSetOwner {
         // completes the canonical replacement within this install call.
         let descriptor = CanonicalDescriptor {
             young_len,
-            young_capacity: source.descriptor.young_capacity.max(young_len),
+            young_capacity: if young_len > source.descriptor.young_capacity {
+                Self::term_build_growth_capacity(source.descriptor, plan.direct_words)
+                    .map_err(|_| FragmentHeapCopyRejection::Capacity)?
+            } else {
+                source.descriptor.young_capacity
+            },
             old_len: source.descriptor.old_len,
             old_capacity: source.descriptor.old_capacity,
             cold_len,
-            cold_capacity: source.descriptor.cold_capacity.max(cold_len),
+            cold_capacity: Self::term_build_cold_capacity(source.descriptor, cold_len)
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
         };
         validate_canonical_descriptor_for_build(descriptor)
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
@@ -45445,11 +45525,20 @@ impl RegionSetOwner {
                 .expect("planned descriptor is present")
                 .kind()
         }));
-        // Preserve existing resident record capacity without selecting new
-        // backing for vacant directory slots. Added records consume it first.
+        // Fitting replacements consume the existing typed-record reserve.
+        // Capacity growth or exhausted record bytes replenish vacant slots.
         let reserve = source
             .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
             .map_err(map_fragment_relocation_rejection)?;
+        let reserve = if descriptor.young_capacity > source.descriptor.young_capacity
+            || descriptor.cold_capacity > source.descriptor.cold_capacity
+            || (reserve == 0 && cold_len > source.descriptor.cold_len)
+        {
+            B5LayoutPlan::resident_record_reserve(descriptor, reserve)
+                .map_err(map_fragment_build_rejection)?
+        } else {
+            reserve
+        };
         let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
             Some(descriptor),
             &record_kinds,
@@ -46020,8 +46109,14 @@ impl RegionSetOwner {
                 })
                 .unwrap_or(next_direct)
                 .max(source.descriptor.young_capacity)
+        } else if next_direct > source.descriptor.young_capacity {
+            Self::term_build_growth_capacity(
+                source.descriptor,
+                next_direct - source.descriptor.young_len,
+            )
+            .map_err(|_| FragmentHeapCopyRejection::Capacity)?
         } else {
-            source.descriptor.young_capacity.max(next_direct)
+            source.descriptor.young_capacity
         };
         let descriptor = CanonicalDescriptor {
             young_len: next_direct,
@@ -46029,7 +46124,8 @@ impl RegionSetOwner {
             old_len: source.descriptor.old_len,
             old_capacity: source.descriptor.old_capacity,
             cold_len: next_descriptor,
-            cold_capacity: source.descriptor.cold_capacity.max(next_descriptor),
+            cold_capacity: Self::term_build_cold_capacity(source.descriptor, next_descriptor)
+                .map_err(|_| FragmentHeapCopyRejection::Capacity)?,
         };
         validate_canonical_descriptor_for_build(descriptor)
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
@@ -46169,11 +46265,20 @@ impl RegionSetOwner {
         if record_kinds.len() != descriptor.cold_len {
             return Err(FragmentHeapCopyRejection::Destination);
         }
-        // Preserve existing resident record capacity without selecting new
-        // backing for vacant directory slots. Added records consume it first.
+        // Fitting replacements consume the existing typed-record reserve.
+        // Capacity growth or exhausted record bytes replenish vacant slots.
         let reserve = source
             .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])
             .map_err(map_fragment_relocation_rejection)?;
+        let reserve = if descriptor.young_capacity > source.descriptor.young_capacity
+            || descriptor.cold_capacity > source.descriptor.cold_capacity
+            || (reserve == 0 && next_descriptor > source.descriptor.cold_len)
+        {
+            B5LayoutPlan::resident_record_reserve(descriptor, reserve)
+                .map_err(map_fragment_build_rejection)?
+        } else {
+            reserve
+        };
         let layout = B5LayoutPlan::prepare_descriptor_with_record_reserve(
             Some(descriptor),
             &record_kinds,
@@ -69346,6 +69451,128 @@ mod tests {
     }
 
     #[test]
+    fn fitting_native_record_term_tail_preserves_roots_and_field_aliases() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let seed = PreparedTermBuildPlan::build(0, |builder, _| {
+            let value = builder.small(29)?;
+            let tuple = builder.tuple(&[value])?;
+            builder.select_result(tuple)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let seed = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                seed,
+            )
+            .unwrap();
+        let mut roots = vec![seed.exported_root];
+        let make_plan = |mixed| {
+            PreparedTermBuildPlan::build(1, |builder, local| {
+                let module = builder.atom(Atom::known("record_builder_module"))?;
+                let name = builder.atom(Atom::known("record_builder_name"))?;
+                let field = builder.atom(Atom::known("record_builder_field"))?;
+                let nested_field = builder.atom(Atom::known("record_builder_nested"))?;
+                let alias = builder.existing(local.get(0).unwrap())?;
+                let nested = if mixed {
+                    builder.tuple(&[alias])?
+                } else {
+                    alias
+                };
+                let record = builder.native_record(
+                    module,
+                    name,
+                    true,
+                    &[(field, alias), (nested_field, nested)],
+                )?;
+                builder.select_result(record)
+            })
+            .unwrap()
+            .prepare_same_vm_process_term_build(
+                |atom: Atom| -> Result<AtomIndex, core::convert::Infallible> {
+                    Ok(crate::atom_registry::intern_atom(&atom))
+                },
+                TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+            )
+            .unwrap()
+        };
+        // The third ordinary record grows the exhausted directory to four
+        // slots and backs its remaining slot with typed record space.
+        for _ in 0..3 {
+            let commit = owner
+                .install_prepared_term_build(
+                    &domain.lease,
+                    roots.clone().into_boxed_slice(),
+                    RegionSetFragmentInstallVHeapBase::default(),
+                    make_plan(false),
+                )
+                .unwrap();
+            if let Some(rewritten) = commit.rewritten_existing_roots {
+                roots = rewritten.into_vec();
+            }
+            roots.push(commit.exported_root);
+        }
+        let before = owner_projection_state(&owner);
+        assert_eq!(before.descriptor.cold_len, 3);
+        assert_eq!(before.descriptor.cold_capacity, 4);
+        let original_roots = roots.clone();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                roots.into_boxed_slice(),
+                RegionSetFragmentInstallVHeapBase::default(),
+                make_plan(true),
+            )
+            .unwrap();
+        let after = owner_projection_state(&owner);
+        assert_eq!(after.base_address, before.base_address);
+        assert_eq!(after.requested_bytes, before.requested_bytes);
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(after.descriptor.cold_len, 4);
+        let DecodedExecutionWord::External(reference) = commit.exported_root.decode().unwrap()
+        else {
+            panic!("a native record retains its cold descriptor");
+        };
+        let descriptor = owner
+            .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+            .unwrap();
+        let ResidentDescriptorView::NativeRecord(record) =
+            owner.project_descriptor(descriptor).unwrap()
+        else {
+            panic!("the fitting build retains native-record metadata");
+        };
+        assert_eq!(record.module.atom().as_str(), "record_builder_module");
+        assert_eq!(record.name.atom().as_str(), "record_builder_name");
+        assert!(record.is_exported);
+        assert_eq!(
+            record.field_names[0].atom().as_str(),
+            "record_builder_field"
+        );
+        assert_eq!(
+            record.field_names[1].atom().as_str(),
+            "record_builder_nested"
+        );
+        assert_eq!(record.children.slots[0], original_roots[0]);
+        let nested = record.children.slots[1];
+        let mut alias = ExecutionWord::nil();
+        owner
+            .project_owner_tuple_element_into(nested, 0, &mut alias)
+            .unwrap();
+        assert_eq!(alias, original_roots[0]);
+        for root in original_roots {
+            owner.with_owner_term_ref(root, |_| ()).unwrap();
+        }
+        owner.close();
+    }
+
+    #[test]
     fn native_record_field_batch_projection_is_atomic_and_ordered() {
         let domain = Domain::new();
         let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
@@ -75595,6 +75822,41 @@ mod tests {
                 .unwrap();
         }
         success.owner.close();
+    }
+
+    #[test]
+    fn fragment_heap_copy_capacity_miss_reserves_fitting_direct_tail() {
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let (fragment, _) = fragments.sealed_tuple(&[77]);
+        let transit = owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let first = match owner.install_fragment_copy(&domain.lease, Box::new([]), transit) {
+            Ok(success) => success,
+            Err(_) => panic!("the first tuple must install"),
+        };
+        let source = LiveB5Source::open(&first.owner).unwrap();
+        let base = source.base;
+        assert!(source.descriptor.young_capacity > source.descriptor.young_len);
+        let (fragment, _) = fragments.sealed_tuple(&[88]);
+        let transit = first
+            .owner
+            .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
+            .unwrap();
+        let retained = first.exported_roots[0];
+        let second =
+            match first
+                .owner
+                .install_fragment_copy(&domain.lease, first.exported_roots, transit)
+            {
+                Ok(success) => success,
+                Err(_) => panic!("the second tuple must fit the reserved tail"),
+            };
+        assert_eq!(LiveB5Source::open(&second.owner).unwrap().base, base);
+        assert_eq!(second.existing_roots[0], retained);
+        second.owner.close();
     }
 
     #[test]

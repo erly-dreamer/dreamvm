@@ -443,9 +443,9 @@ local input cohort and exact owner publication; fallback rechecks that receipt,
 admits complete roots, and prepends their ordinals before the existing moving
 installer. No temporary empty inventory substitutes for complete moving roots.
 
-Fitting immutable binary windows, match contexts, tuples, resident funs, pids
-and ordinary or magic references append into vacant young words, descriptor
-slots and the already reserved typed-record tail. Mixed graphs can include
+Fitting immutable binary windows, match contexts, tuples, native records,
+resident funs, pids and ordinary or magic references append into vacant young
+words, descriptor slots and the already reserved typed-record tail. Mixed graphs can include
 cons cells sharing these values. Pure-cons graphs keep their existing bounded
 append and stopped growth path.
 Every result word and record is prepared before mutation; the initialized
@@ -483,8 +483,15 @@ Requested-byte accounting includes the retained reserve separately from
 shared binary backing. The collection-mode fixture proves these actual
 floors and balanced B5 allocations and shared leases after owner death.
 Resident single and batch imports preserve the unused record tail already
-allocated by their source, after consuming added records against it. They do
-not create backing for vacant directory slots or change detached layouts.
+allocated by their source, after consuming added records against it. Word and
+directory capacity misses reuse ordinary checked amortized growth. Actual
+capacity growth or an exhausted record tail replenishes typed backing for
+vacant slots through the same replacement planner and requested-byte
+accounting. Fitting shape replacements preserve their existing reserve, and
+detached layouts and full-collection reclamation remain unchanged. The reserve amortizes later
+imports only for families with an existing fitting writer, including direct
+graphs and selected immutable literal descriptors. Generic descriptor imports
+still require complete-root replacement.
 A qualified module-literal batch containing one empty map can fill one
 vacant descriptor slot when its record fits the existing native tail. Every
 exported alias names that fresh slot. Planning retains the exact module lineage
@@ -1135,3 +1142,9 @@ scratch. Complete source planning, destination descriptor validation, retained
 root reachability, literal attachment qualification and final destination
 binding remain required. The cumulative-layout fault checkpoint still runs
 before tail preparation; unused replacement allocation refusals disappear.
+
+Ordinary native-record construction prepares its original module, name, export
+flag, exact field-name storage and every field value before the existing
+nonmoving tail commit. Mixed graphs retain their original prepared placements
+and local roots. Slot or typed-record space misses retain the same plan for
+complete-root replacement; native-record updates keep their existing path.
