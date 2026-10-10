@@ -1796,7 +1796,12 @@ The direct `execution-word-jit` feature remains off by default. Its fresh
 per-VM factory constructs the original lifecycle owner and a weak executor
 paired with that same service. Owned artifact hits bind without rebuilding a
 compiler Context. Cold requests remain nonblocking and continue bytecode while
-the existing worker prepares the canonical eligible head.
+the existing worker prepares the canonical eligible head. Requests for an
+already admitted source join the original owned row or reserve an existing
+build waiter under the same store lock before compiler preparation. The
+canonical head was qualified at first admission; subsequent entry binding
+still checks the exact generation and sealed entry identity. Cold preparation
+still recomputes actual BIF and helper fingerprints.
 
 The private bridge consumes the scheduler's original run capsule and lends
 only the interpreter's typed small, nil and nonvalue slots. It keeps the exact

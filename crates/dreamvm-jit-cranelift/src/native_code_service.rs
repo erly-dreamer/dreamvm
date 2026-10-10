@@ -1068,25 +1068,25 @@ struct ServiceInner {
 }
 
 impl ServiceInner {
-    fn admit(
+    // Join only rows whose canonical selected producer was already admitted.
+    // The caller retains the same store lock through lookup and reservation.
+    fn join_existing_locked(
         self: &Arc<Self>,
+        state: &mut StoreState,
         source: RawBeamSha256,
-        declaration: VmNativeTextPrebuildDeclaration,
-    ) -> NativeTextRequest {
-        let mut state = lock(&self.state);
-        increment_counter!(state.counters, requests);
+    ) -> Option<NativeTextRequest> {
         if let Some(index) = state.find_entry(source) {
             let attempt = state.entry(index).attempt;
             match &state.entry(index).state {
                 EntryState::Owned { .. } => {
                     increment_counter!(state.counters, owned_hits);
-                    return NativeTextRequest::Owned;
+                    return Some(NativeTextRequest::Owned);
                 }
                 EntryState::Building { outcome_slot, .. } => {
                     let outcome_slot = *outcome_slot;
                     if let Err(error) = state.reserve_waiter(outcome_slot) {
                         increment_counter!(state.counters, capacity_refusals);
-                        return NativeTextRequest::Bypass(reservation_terminal(error));
+                        return Some(NativeTextRequest::Bypass(reservation_terminal(error)));
                     }
                     let receipt = Arc::clone(
                         &state.outcomes[outcome_slot]
@@ -1094,16 +1094,29 @@ impl ServiceInner {
                             .expect("building entry owns its outcome")
                             .receipt,
                     );
-                    return NativeTextRequest::Pending(BuildWaiter {
+                    return Some(NativeTextRequest::Pending(BuildWaiter {
                         inner: Arc::downgrade(self),
                         receipt,
                         outcome_slot,
                         attempt,
                         builder: false,
                         released: false,
-                    });
+                    }));
                 }
             }
+        }
+        None
+    }
+
+    fn admit(
+        self: &Arc<Self>,
+        source: RawBeamSha256,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let mut state = lock(&self.state);
+        increment_counter!(state.counters, requests);
+        if let Some(request) = self.join_existing_locked(&mut state, source) {
+            return request;
         }
         if state.lifecycle != ServiceLifecycle::Open {
             increment_counter!(state.counters, closed_refusals);
@@ -1499,6 +1512,18 @@ impl NativeCodeService {
             BeamSourceIdentity::RawBeam(source) => source,
             BeamSourceIdentity::Synthetic => return self.inner.reject_invalid_source(),
         };
+        {
+            let mut state = lock(&self.inner.state);
+            if let Some(request) = self.inner.join_existing_locked(&mut state, source) {
+                increment_counter!(state.counters, requests);
+                return request;
+            }
+            if state.lifecycle != ServiceLifecycle::Open {
+                increment_counter!(state.counters, requests);
+                increment_counter!(state.counters, closed_refusals);
+                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+            }
+        }
         let prepared = match canonical_integer_build(&module, &bif_table, self.inner.plan.runtime())
         {
             Some(prepared) => prepared,

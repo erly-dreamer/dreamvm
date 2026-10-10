@@ -6,11 +6,13 @@ divided by DREAM.
 
 ## Current C1/C3 product
 
-Selected native execution passes narrow real-BEAM laws, but the first directly
-enabled CLI candidate remains at 16.011 seconds on fib 35 versus a 0.138-second
-recovery ceiling. Its boot-driver candidate skips original callable admission;
-this consumer join is the next correction. It establishes no accepted recovery
-or default JIT activation. The [current evidence](runs/c1-c3-current-runtime-2026-10-09.md)
+Selected native execution now joins original callable admission on the CLI
+boot-driver path. Its matched fib 35 median falls from 16.011 to 1.254 seconds,
+but remains 9.02 times above the 0.139-second recovery ceiling. Narrow actual
+execution, yield/resume and deoptimization laws pass. The profile identifies
+repeated immutable module and ABI hashing as the next CPU owner. This does not
+accept performance recovery or default JIT activation. The
+[current evidence](runs/c1-c3-current-runtime-2026-10-09.md)
 retains the matched comparison and qualification.
 
 The [current-runtime measurement](runs/c1-c3-current-runtime-2026-10-09.md)

@@ -266,3 +266,35 @@ The measured executable SHA-256 is
 `928a87b90171ba2ad2384652c730feb05e05d8fe72a4553660198d216d26969f`.
 Build output, exact replay commands and raw samples remain outside Git under
 the external evidence directory's `selected-jit` names.
+
+## Original boot callable join
+
+The boot-driver producer now retains the original current callable lease
+before reserving and publishing its candidate. Exact original module identity
+is checked; hidden and unpublished activated entries keep their existing
+route. Actual boot-driver generated execution, yield/resume, capacity
+fallback and integer-overflow fallback laws pass. The complete worker movement
+law and direct-PID destination oracle also pass their affected checks.
+
+The unchanged quiet-host comparison uses three interleaved rounds on CPU 2:
+
+| Command time | Selected feature median | Pre-arc median | OTP median | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: |
+| Fib 35 | 1.254 s | 0.100 s | 0.139 s | 0.139 s |
+
+Selected samples are 1.245, 1.254 and 1.325 seconds. Every subject returns
+9227465. This is a 12.77-fold improvement over the failed native admission
+candidate, but remains 9.02 times over the recovery ceiling. Default native
+execution stays off; the recovery objective remains open.
+
+A cycles-user profile of this executable records 273 samples with no lost
+samples. SHA-256 block compression accounts for roughly 53% of self samples,
+with additional compression and BIF ABI lookup/hashing costs. Generated text
+is sampled, confirming actual native execution. The sample set identifies
+repeated immutable fingerprint construction as the next owner; its percentages
+are coarse attribution rather than a separate acceptance metric.
+
+The executable SHA-256 is
+`84af3c5ea47b874a8c148472ff8dbbcadccb95c3977e855b23739816bb481e72`.
+Replay commands, timing logs and the raw profile remain outside Git under the
+external evidence directory's `boot-selected` names.

@@ -1,6 +1,9 @@
 //! Accepted local-call handoff and the original interpreter's integer lender.
 use super::*;
-use dreamvm_ir::{ExecutionAction, FunctionSourceIdentity, InstructionOffset, InstructionSource};
+use dreamvm_ir::{
+    ExecutionAction, FunctionSourceIdentity, InstructionOffset, InstructionSource,
+    ModuleSemanticIdentity,
+};
 use dreamvm_native_statepoint::{
     IntegerRecursionBeforeInstructionSite, IntegerRecursionInstructionDebit, StatepointLocation,
 };
@@ -77,6 +80,7 @@ pub enum NativeLocalCallKind {
 #[doc(hidden)]
 pub struct NativeLocalCallEntryRequest {
     owner: ExecutionModuleDispatchBorrow,
+    source_namespace: ModuleSemanticIdentity,
     generation: core::num::NonZeroU64,
     entry_ip: usize,
     arity: u32,
@@ -266,9 +270,10 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             return Ok(DispatchStep::Continue);
         };
         self.process.native_local_call.next = Some(next);
+        let source_namespace = owner.module().semantic_identity();
         let source = InstructionSource {
             function: FunctionSourceIdentity {
-                module: owner.module().semantic_identity(),
+                module: source_namespace,
                 entry: function.entry,
             },
             offset: InstructionOffset::new(target_ip),
@@ -290,6 +295,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         Err(InterpError::NativeLocalCallEntryRequested(
             NativeLocalCallEntryRequest {
                 owner,
+                source_namespace,
                 generation,
                 entry_ip: target_ip,
                 arity,
@@ -481,7 +487,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         let module = self.request.owner.module();
         if frame.source != site.source()
             || debit != site.debit()
-            || frame.source.function.module != module.semantic_identity()
+            || frame.source.function.module != self.request.source_namespace
             || frame.source.offset.index() >= module.instructions.len()
             || frame.frame_words != site.frame_words()
             || frame.frame_words > 1
@@ -528,8 +534,8 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 .target
                 .ok_or(NativeLocalCallEntryRefusal::Publication)?;
             if parent.return_coordinate != target.offset().index() as u64 + 1
-                || target.source().function.module != module.semantic_identity()
-                || action.source.source().function.module != module.semantic_identity()
+                || target.source().function.module != self.request.source_namespace
+                || action.source.source().function.module != self.request.source_namespace
                 || !matches!(
                     action.kind,
                     dreamvm_ir::ControlFlowEdgeKind::CallReturn { .. }

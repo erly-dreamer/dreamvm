@@ -2922,3 +2922,9 @@ a mismatched owner returns the original lease. Hidden and unpublished direct
 entry owners retain their explicit activated route. Native nomination therefore
 uses a real callable generation on ordinary published entry, rather than
 requiring a synthetic external-call trampoline.
+
+Each native request retains the immutable source namespace computed at its
+original nomination. Publication compares current and parent coordinates to
+that same namespace without rehashing the retained module. The scoped loan
+still qualifies the original callable owner, dispatch record and operation
+nonce; the copied identity grants no independent execution authority.
