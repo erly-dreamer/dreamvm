@@ -534,7 +534,16 @@ fn install_resident_tuple(
 fn fused_module_literal_build_rewrites_complete_roots_and_publishes_once() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(79)]);
+    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    heap.with_term_scope(|mut scope| scope.set_min_bin_vheap_size(50_000));
+    let mut existing = install_resident_tuple(&mut heap, &lease);
+    // Bound the current physical word capacity by the entire backing extent.
+    // The incoming literal alone exceeds it, so this remains a moving law
+    // even when ordinary small imports use the canonical fitting tail.
+    let literal_fields = heap.observation().allocated_backing_bytes
+        / core::mem::size_of::<dreamvm_term::ExecutionWord>()
+        + 1;
+    let literal = EtfTerm::Tuple(vec![EtfTerm::SmallInteger(79); literal_fields]);
     let cohort = lease
         .activate_module_literal_image(
             &[ModuleLiteralInput::etf(&literal)],
@@ -551,9 +560,6 @@ fn fused_module_literal_build_rewrites_complete_roots_and_publishes_once() {
     })
     .unwrap();
 
-    let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
-    heap.with_term_scope(|mut scope| scope.set_min_bin_vheap_size(50_000));
-    let mut existing = install_resident_tuple(&mut heap, &lease);
     let stale = existing;
     let policy_before = heap.observation();
     let commit = heap
@@ -609,6 +615,11 @@ fn fused_module_literal_build_rewrites_complete_roots_and_publishes_once() {
                 .unwrap()
         );
         assert_eq!(left, right, "repeated activated roles retain one locus");
+        scope
+            .with_term_ref(left, |term| {
+                assert_eq!(term.tuple_arity().unwrap(), Some(literal_fields));
+            })
+            .unwrap();
         scope
             .with_term_ref(existing, |term| {
                 assert_eq!(term.tuple_arity().unwrap(), Some(1));
