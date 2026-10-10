@@ -473,6 +473,7 @@ enum ColdEntryPolicy {
     Observing,
     Pending,
     InterpreterOnly,
+    NoDefinitions,
 }
 #[cfg(feature = "execution-word-jit")]
 struct ColdEntryObservation {
@@ -1709,11 +1710,26 @@ impl NativeCodeService {
         let source_status = state
             .find_entry(source)
             .map(|index| matches!(state.entry(index).state, EntryState::Owned { .. }));
+        // A complete canonical preparation found no definition in this exact
+        // generation. Other heads cannot make that immutable source eligible.
+        let start = state
+            .cold_entries
+            .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source < source));
+        let end = start
+            + state.cold_entries[start..]
+                .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source == source));
+        if state.cold_entries[start..end].iter().flatten().any(|row| {
+            matches!(row.policy, ColdEntryPolicy::NoDefinitions) && row.generation.matches(callable)
+        }) {
+            return false;
+        }
         let range = cold_entry_range(&state.cold_entries, source, entry_ip, arity);
         for row in state.cold_entries[range].iter_mut().flatten() {
             if row.generation.matches(callable) {
                 match row.policy {
-                    ColdEntryPolicy::InterpreterOnly => return false,
+                    ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::NoDefinitions => {
+                        return false;
+                    }
                     ColdEntryPolicy::Pending => match source_status {
                         Some(false) => return false,
                         Some(true) => {
@@ -1766,9 +1782,9 @@ impl NativeCodeService {
         request: &NativeTextRequest,
     ) {
         let policy = match request {
-            NativeTextRequest::Owned
-            | NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions) => {
-                ColdEntryPolicy::InterpreterOnly
+            NativeTextRequest::Owned => ColdEntryPolicy::InterpreterOnly,
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions) => {
+                ColdEntryPolicy::NoDefinitions
             }
             NativeTextRequest::Pending(_) => ColdEntryPolicy::Pending,
             NativeTextRequest::Bypass(_) => ColdEntryPolicy::Observing,
@@ -1784,7 +1800,10 @@ impl NativeCodeService {
             .iter_mut()
             .flatten()
             .find(|row| row.generation.matches(callable))
-            && !matches!(row.policy, ColdEntryPolicy::InterpreterOnly)
+            && !matches!(
+                row.policy,
+                ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::NoDefinitions
+            )
         {
             row.policy = policy;
         }
@@ -3898,6 +3917,63 @@ mod tests {
             after.physical.cold_directory_bytes_created,
             after.physical.cold_directory_bytes_released
         );
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn cold_no_definitions_reuses_exact_generation_across_heads() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("jit_ytuple", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().expect("original paired owner");
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("original callable");
+        let first = module
+            .resolve_function(&erly_symbols::Atom::known("firstsum"), 1)
+            .expect("first real head");
+        let other = module
+            .resolve_function(&erly_symbols::Atom::known("pairbuild"), 1)
+            .expect("other real head");
+        for _ in 0..7 {
+            assert!(!service.observe_cold_integer_entry(&callable, first, 1));
+        }
+        assert!(service.observe_cold_integer_entry(&callable, first, 1));
+        let request = service.request_module(&module, &bifs, declaration(plan.limits()));
+        assert!(matches!(
+            request,
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+        ));
+        service.observe_cold_request_result(&callable, first, 1, &request);
+        for _ in 0..16 {
+            assert!(!service.observe_cold_integer_entry(&callable, other, 1));
+        }
+        service.observe_cold_request_result(
+            &callable,
+            first,
+            1,
+            &NativeTextRequest::Bypass(NativeTextTerminal::WorkerUnavailable),
+        );
+        assert!(!service.observe_cold_integer_entry(&callable, other, 1));
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let fresh = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("fresh exact generation");
+        for _ in 0..7 {
+            assert!(!service.observe_cold_integer_entry(&fresh, other, 1));
+        }
+        assert!(service.observe_cold_integer_entry(&fresh, other, 1));
+        service.observe_cold_request_result(
+            &fresh,
+            other,
+            1,
+            &NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
+        );
+        assert!(service.observe_cold_integer_entry(&fresh, other, 1));
     }
 
     #[cfg(feature = "execution-word-jit")]

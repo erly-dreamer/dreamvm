@@ -1978,3 +1978,10 @@ lender before backend work when inputs are not Small. External control storage
 is required only for packets whose sealed actions contain external obligations;
 local recurrence resumes read that immutable packet fact without a site scan.
 Return-value and publication qualification continue through their exact loans.
+
+A complete canonical integer preparation that finds no definitions records that
+negative observation in the existing bounded weak generation directory. Other
+heads of that exact callable generation reuse the observation. This grants no
+execution eligibility or callable ownership; reloads qualify independently.
+Allocation, preparation, capacity and worker refusals remain retryable. An owned
+product lacking one requested head remains an entry-specific observation.
