@@ -1974,3 +1974,37 @@ The frozen executable has SHA-256
 It uses the ordinary release profile without PGO or extra compiler flags.
 External source, build, command and host records use
 `borrowed-dispatcher-send-` under the existing scratch directory.
+
+## Bounded construction fallback attribution
+
+One existing Mix rebuild/no-op round observes the original prepared-build
+replacement decision through a private direct-crate diagnostic. Admission,
+writer selection and refusal are unchanged. The feature logs bounded initial
+detail and power-of-two snapshots, then is deleted. The normal release frozen
+above remains the performance control; diagnostic command times are not
+qualified measurements. The sampler passes its unchanged artifact-set and
+manifest-preservation checks.
+
+At the latest rebuild snapshot, 8,192 replacements include 7,718 physically
+fitting unsupported builds, 119 young-word misses and 355 cold-slot misses.
+There are no typed-byte misses, unexpected supported fits or tuple-update
+recipes in that snapshot. Float appears in 7,013 recipes. Between the 4,096
+and 8,192 snapshots, every added replacement contains Float, while word and
+slot misses do not increase. The unsupported-fitting prefix extent rises
+from 329,895,687 to 744,562,490 existing young/old words over that interval.
+These cumulative extents measure rewritten source size, not sampled CPU cost.
+Family flags can overlap; this does not establish that every Float-bearing
+recipe becomes eligible after admitting Float alone.
+
+The no-op's latest 512-replacement snapshot instead has 142 unsupported fits,
+83 word misses and 287 slot misses, with only six Float-bearing recipes. Its
+unsupported-fitting source extent is 1,425,922 words. No-op therefore needs
+separate attribution; a rebuild Float correction cannot be assumed to recover
+that control. These are bounded snapshots, not final process totals.
+
+Live source already seals Float as a cold descriptor and the canonical tail
+commit supports the float descriptor input. The missing eligibility, record
+layout and staging join force whole-owner replacement for physically fitting
+float results. The selected correction uses that original writer and retains
+all rejection and moving fallback rules. Raw diagnostic build, identity,
+sampler and stderr records use `term-build-replacement-diagnostic-` outside Git.
