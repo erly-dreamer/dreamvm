@@ -122,6 +122,7 @@ pub(crate) enum PendingResidentMaterialization {
     PutRecord(PutRecordMaterializationRequest),
     ModuleInfo(ModuleInfoMaterializationRequest),
     StatelessBif(ResidentStatelessBifRequest),
+    SchedulerOnline(crate::offline_evacuation::PendingSchedulerOnline),
     WritableConstruction(WritableConstructionSettlementRequest),
     WritableConstructionException(WritableConstructionSettlementRequest),
     WritableInitialization(WritableInitializationRequest),
@@ -5370,6 +5371,7 @@ pub(crate) enum PendingResidentMaterializationFlight {
     PutRecord(PutRecordMaterializationRequest),
     ModuleInfo(ModuleInfoMaterializationRequest),
     StatelessBif(ResidentStatelessBifRequest),
+    SchedulerOnline(crate::offline_evacuation::PendingSchedulerOnlineFlight),
     WritableConstruction(dreamvm_interp::WritableConstructionSettlementRequestTransfer),
     WritableConstructionException(dreamvm_interp::WritableConstructionSettlementRequestTransfer),
     WritableInitialization(dreamvm_interp::WritableInitializationRequestTransfer),
@@ -5433,6 +5435,9 @@ impl PendingResidentMaterialization {
             Self::PutRecord(value) => PendingResidentMaterializationFlight::PutRecord(value),
             Self::ModuleInfo(value) => PendingResidentMaterializationFlight::ModuleInfo(value),
             Self::StatelessBif(value) => PendingResidentMaterializationFlight::StatelessBif(value),
+            Self::SchedulerOnline(value) => {
+                PendingResidentMaterializationFlight::SchedulerOnline(value.into_owner_transfer())
+            }
             Self::WritableConstruction(value) => {
                 PendingResidentMaterializationFlight::WritableConstruction(
                     value.into_owner_transfer(),
@@ -5568,6 +5573,9 @@ impl PendingResidentMaterializationFlight {
             Self::PutRecord(value) => PendingResidentMaterialization::PutRecord(value),
             Self::ModuleInfo(value) => PendingResidentMaterialization::ModuleInfo(value),
             Self::StatelessBif(value) => PendingResidentMaterialization::StatelessBif(value),
+            Self::SchedulerOnline(value) => {
+                PendingResidentMaterialization::SchedulerOnline(value.restore())
+            }
             Self::WritableConstruction(value) => {
                 PendingResidentMaterialization::WritableConstruction(value.restore())
             }

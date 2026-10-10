@@ -5837,6 +5837,19 @@ before effects. Each original DOWN publishes through the retained monitor
 terminal before the matching pending source withdraws. Refusal retains both
 sources; no node-name scan retires replacement monitors.
 
+### Normal scheduler online completion custody
+
+The scheduler-owned online request draft references the original VM registry
+count. It reserves its queued request, physical-home acknowledgements and one
+reply slot before the original Task call changes. Activation publishes that
+same count and retains the exact previous value; concurrent requests activate
+in their original order. The issuing Task keeps its original call and reply
+through owner transfer and completes through the existing small-result sink.
+A home acknowledgement requires its open slot to finish and its unbound owners
+to be transferred, with bound offline owners suspended. Transfer offers and
+queue acceptance are insufficient. This request join remains inactive until
+the complete production evacuation drains consume that acknowledgement.
+
 ### Original resident body allocation during owner transfer
 
 The complete resident migration carrier, source withdrawal and target seating

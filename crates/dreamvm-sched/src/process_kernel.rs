@@ -43177,6 +43177,38 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok((port_batch, work_charged))
     }
 
+    /// Finish the original online setter only after physical-home completion.
+    pub(crate) fn publish_running_selected_scheduler_online(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        mut pending: crate::offline_evacuation::PendingSchedulerOnline,
+    ) -> RunningResidentMaterialization<
+        crate::offline_evacuation::PendingSchedulerOnline,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use dreamvm_interp::ResidentStatelessBifFailure as Failure;
+        let previous = match pending.previous() {
+            Ok(Some(previous)) => previous,
+            Ok(None) => return RunningResidentMaterialization::Retry(pending),
+            Err(_) => return RunningResidentMaterialization::Fatal(Failure::TerminalInstall),
+        };
+        let previous = match i64::try_from(previous) {
+            Ok(previous) => previous,
+            Err(_) => return RunningResidentMaterialization::Fatal(Failure::TerminalInstall),
+        };
+        let Some(call) = pending.call.take() else {
+            return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+        };
+        match task
+            .interp
+            .finish_direct_process_bif_return_small(heap_scope, call, previous)
+        {
+            Ok(()) => RunningResidentMaterialization::Installed,
+            Err(error) => RunningResidentMaterialization::Fatal(error),
+        }
+    }
+
     /// Revalidate prepared arguments before the sole name mutation, then
     /// resume frozen registration traces without replaying a durable event.
     pub(crate) fn publish_running_selected_name_registry(

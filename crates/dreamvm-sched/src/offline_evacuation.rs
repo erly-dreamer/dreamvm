@@ -5,13 +5,13 @@
 //! must install their original call completion before publishing a request.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 /// One source-free completion, retained by the issuing original Task.
 pub(crate) struct SchedulerOnlineCompletion {
-    receiver: mpsc::UnboundedReceiver<usize>,
+    receiver: mpsc::Receiver<usize>,
 }
 
 impl SchedulerOnlineCompletion {
@@ -26,7 +26,8 @@ impl SchedulerOnlineCompletion {
 
 struct Request {
     target: usize,
-    reply: mpsc::UnboundedSender<usize>,
+    reply: mpsc::OwnedPermit<usize>,
+    identity: mpsc::Sender<usize>,
     acknowledged: Box<[bool]>,
 }
 
@@ -44,13 +45,14 @@ struct Requests {
 /// The scheduler set's single normal-online transition owner.
 pub(crate) struct SchedulerOnlineTransitions {
     requests: Mutex<Requests>,
+    vm: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
     wakes: Box<[Arc<tokio::sync::Notify>]>,
 }
 
 /// Exact currently active request observation; it owns no execution authority.
 pub(crate) struct SchedulerOnlineHomeRequest {
     target: usize,
-    reply: mpsc::UnboundedSender<usize>,
+    reply: mpsc::Sender<usize>,
 }
 
 impl SchedulerOnlineHomeRequest {
@@ -79,15 +81,38 @@ impl Drop for PreparedSchedulerOnlineRequest {
 }
 
 impl SchedulerOnlineTransitions {
-    pub(crate) fn new(wakes: Box<[Arc<tokio::sync::Notify>]>) -> Arc<Self> {
+    pub(crate) fn new(
+        vm: Arc<dreamvm_bif_erlang::vm_registries::VmRegistries>,
+        wakes: Box<[Arc<tokio::sync::Notify>]>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             requests: Mutex::new(Requests {
                 active: None,
                 queued: VecDeque::new(),
                 reserved: 0,
             }),
+            vm,
             wakes,
         })
+    }
+
+    fn activate_count(&self, target: usize) -> usize {
+        let previous = self.vm.online_schedulers.load(Ordering::Relaxed);
+        let total = self.vm.total_schedulers.load(Ordering::Relaxed);
+        let dirty_total = self.vm.dirty_cpu_schedulers.load(Ordering::Relaxed);
+        let dirty_online = self.vm.dirty_cpu_schedulers_online.load(Ordering::Relaxed);
+        let total_pct = dirty_total * 100 / total;
+        let online_pct = target * total_pct / previous.max(1);
+        let adjusted = (dirty_online * online_pct / 100)
+            .max(1)
+            .min(dirty_total)
+            .min(target);
+        self.vm.online_schedulers.store(target, Ordering::Release);
+        self.vm
+            .dirty_cpu_schedulers_online
+            .store(adjusted, Ordering::Relaxed);
+        self.vm.runtime_metrics.set_dirty_cpu_online(adjusted);
+        previous
     }
 
     /// Reserve every physical ACK and queue slot before original call mutation.
@@ -103,10 +128,12 @@ impl SchedulerOnlineTransitions {
             .try_reserve_exact(self.wakes.len())
             .map_err(|_| ())?;
         acknowledged.resize(self.wakes.len(), false);
-        let (reply, receiver) = mpsc::unbounded_channel();
+        let (identity, receiver) = mpsc::channel(1);
+        let reply = identity.clone().try_reserve_owned().map_err(|_| ())?;
         let request = Request {
             target,
             reply,
+            identity,
             acknowledged: acknowledged.into_boxed_slice(),
         };
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
@@ -132,7 +159,7 @@ impl SchedulerOnlineTransitions {
         }
         Some(SchedulerOnlineHomeRequest {
             target: active.request.target,
-            reply: active.request.reply.clone(),
+            reply: active.request.identity.clone(),
         })
     }
 
@@ -145,14 +172,17 @@ impl SchedulerOnlineTransitions {
         &self,
         home: usize,
         observation: SchedulerOnlineHomeRequest,
-        online: &AtomicUsize,
     ) -> Result<(), SchedulerOnlineHomeRequest> {
+        let _setter = self.vm.system_flags.lock_selected_setter();
         let mut requests = self.requests.lock().unwrap_or_else(|e| e.into_inner());
         let Some(active) = requests.active.as_mut() else {
             return Err(observation);
         };
         if active.request.target != observation.target
-            || !active.request.reply.same_channel(&observation.reply)
+            || !active
+                .request
+                .reply
+                .same_channel_as_sender(&observation.reply)
         {
             return Err(observation);
         }
@@ -168,7 +198,7 @@ impl SchedulerOnlineTransitions {
             .take()
             .expect("all ACKs retain their request");
         if let Some(next) = requests.queued.pop_front() {
-            let previous = online.swap(next.target, Ordering::AcqRel);
+            let previous = self.activate_count(next.target);
             requests.active = Some(ActiveRequest {
                 request: next,
                 previous,
@@ -176,7 +206,7 @@ impl SchedulerOnlineTransitions {
         }
         drop(requests);
         // A dead requester does not roll back an already completed VM change.
-        let _ = completed.request.reply.send(completed.previous);
+        drop(completed.request.reply.send(completed.previous));
         for wake in &self.wakes {
             wake.notify_one();
         }
@@ -186,8 +216,9 @@ impl SchedulerOnlineTransitions {
 
 impl PreparedSchedulerOnlineRequest {
     /// Publish the count as OTP does, then await actual physical completion.
-    pub(crate) fn publish(mut self, online: &AtomicUsize) {
+    pub(crate) fn publish(mut self) {
         let request = self.request.take().expect("one prepared online request");
+        let _setter = self.owner.vm.system_flags.lock_selected_setter();
         let mut requests = self
             .owner
             .requests
@@ -195,7 +226,7 @@ impl PreparedSchedulerOnlineRequest {
             .unwrap_or_else(|e| e.into_inner());
         requests.reserved -= 1;
         if requests.active.is_none() {
-            let previous = online.swap(request.target, Ordering::AcqRel);
+            let previous = self.owner.activate_count(request.target);
             requests.active = Some(ActiveRequest { request, previous });
         } else {
             requests.queued.push_back(request);

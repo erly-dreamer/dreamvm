@@ -125,6 +125,8 @@ mod host_attachment;
 mod port_home_operation;
 #[cfg(feature = "beam")]
 mod primitive_port_connect;
+#[cfg(feature = "beam")]
+mod offline_evacuation;
 mod process_kernel;
 // The resident store is the scheduler's selected resident-ownership and
 // runnable-lane authority.

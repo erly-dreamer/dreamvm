@@ -2030,6 +2030,23 @@ fn settle_running_non_send_materialization<'scope>(
                 }
             }
         }
+        PendingResidentMaterialization::SchedulerOnline(pending) => {
+            match active_kernel.publish_running_selected_scheduler_online(task, heap_scope, pending) {
+                RunningResidentMaterialization::Installed => {
+                    PendingResidentMaterializationAttempt::Installed
+                }
+                RunningResidentMaterialization::Retry(pending) => {
+                    PendingResidentMaterializationAttempt::Retry(
+                        PendingResidentMaterialization::SchedulerOnline(pending),
+                    )
+                }
+                RunningResidentMaterialization::Fatal(failure) => {
+                    PendingResidentMaterializationAttempt::Fatal(
+                        InterpError::StatelessBifDispatchFailed(failure),
+                    )
+                }
+            }
+        }
         PendingResidentMaterialization::NameRegistry(pending) => {
             match active_kernel.publish_running_selected_name_registry(
                 task,
