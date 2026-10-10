@@ -1833,3 +1833,34 @@ FIFO front; an older accepted row retains the ordinary drain. Both outcomes
 retain original Action and receiver root custody. The external record is
 `integrated-front-physical-affected-recheck.log`. This establishes affected
 correctness, not useful scheduler scaling, a CPU gain or final acceptance.
+
+## Integrated front and physical-owner release comparison
+
+The ordinary-default release source is the integrated copied-front and
+physical-owner series with its affected correctness checks and dead lifecycle
+adapter deletion. Its SHA-256 is
+`ab79ff8bcbfeaf22d98faffa7ef408dc16686e0fc99bb33a5fe9733c12921109`.
+It has no extra Rust flags or PGO. The existing CPU-2 interleaved commands run
+without builds or profiles, with the host monitor reporting 96 to 97 percent
+idle in the final samples. All answers match.
+
+| Command | Current median ms | Owner-borrow median ms | Pre-arc median ms | OTP median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ring | 1,677 | 1,592 | 160 | 111 |
+| Gen_server | 1,347 | 1,302 | 211 | 98 |
+| Fib 35 | 254 | 240 | 97 | 139 |
+| Parser, one pass | 1,449 | 1,433 | 216 | 90 |
+
+Current/control samples are ring 1,667/1,677/1,853 versus
+1,562/1,592/1,622 ms; gen_server 1,338/1,347/1,350 versus
+1,295/1,302/1,309 ms; fib 253/254/257 versus 229/240/247 ms; and parser
+1,444/1,449/1,450 versus 1,422/1,433/1,438 ms. The ring median increases by
+5.34 percent and gen_server by 3.46 percent. Fib and parser also establish
+no gain. These results compare the integrated series, not an isolated front
+publication change. No recovery row reaches its ceiling and no performance
+acceptance follows. The complete borrowed Dispatcher send cut must remove
+its actual request/result transfers before claiming a structural benefit.
+
+The external records use `integrated-front-physical-`, with command logs
+ending in `-integrated-front-physical.log`. Strict scheduler library clippy
+also passes in `integrated-front-physical-lib-clippy.log`.

@@ -15,11 +15,11 @@ The latest qualified command-time observations are:
 
 | Command | Selected candidate | Recovery ceiling | Remaining ratio |
 | --- | ---: | ---: | ---: |
-| Fib 35 | 0.239 s | 0.138 s | 1.73 |
+| Fib 35 | 0.254 s | 0.139 s | 1.83 |
 | Mutual recursion | 0.154 s | 0.100 s | 1.54 |
 | Tail chain | 0.275 s | 0.190 s | 1.45 |
-| Ring | 1.568 s | 0.159 s | 9.86 |
-| Gen_server | 1.274 s | 0.204 s | 6.25 |
+| Ring | 1.677 s | 0.160 s | 10.48 |
+| Gen_server | 1.347 s | 0.211 s | 6.38 |
 | Mix app rebuild | 72.079 s | 4.539 s | 15.88 |
 | Mix no-op | 6.680 s | 1.078 s | 6.20 |
 
