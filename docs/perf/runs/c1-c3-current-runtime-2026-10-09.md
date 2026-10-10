@@ -2282,3 +2282,15 @@ inclusive callers; it is rejected as caller attribution, without assigning
 its nested shares to a cause. Raw release identity, command and Mix records
 use `structural-cut-` outside Git. The bounded diagnostic remains external;
 no generated evidence enters repository history.
+
+The existing frame-pointer diagnostic method recovers callers on the same
+source without lost samples. A bounded compiler capture records 6,724 samples
+in about one MiB. It uses a separate diagnostic executable and establishes no
+qualified wall-time result. Inclusive shares are 23.37 percent under
+`Dispatcher::run`, 14.16 percent under map-update semantic pairs, 7.49 percent
+under running map-element settlement, 7.10 percent under map-update settlement,
+and 3.56 percent under selected equality. Nested shares must not be added.
+This identifies complete map-operation and slot-transition boundaries as
+practical structural targets; it does not justify attributing the entire gap
+to one weak-owner check or copying leaf. Diagnostic identity and callers use
+`structural-cut-frame-` and `compiler-frame-` outside Git.
