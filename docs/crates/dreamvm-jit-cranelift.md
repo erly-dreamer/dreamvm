@@ -1891,3 +1891,11 @@ no eligibility, binding or invocation authority and cache no negative result.
 Their actual boxed payload is charged to the existing native control metadata
 gate and dropped before release. Unsupported arities are refused before
 observation or compiler work.
+
+The resident major-GC ancestor law uses the committed generic apply sequence
+so a heap-backed argument list remains live in ordinary caller Y slots across
+native integer recursion. It submits the original selected major collection,
+requires collection before the first post-request native resume, and checks
+that the second ordinary apply reuses those roots to return both exact results.
+The continuation contains scalar control and exact code owners; heap roots
+stay in the interpreter's original inventory below the native frame base.

@@ -41,6 +41,8 @@ sha2 = { workspace = true }
 loom = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Resident execution laws use the original scheduler system-task test seam.
+dreamvm-sched = { path = "../dreamvm-sched", features = ["test-observability"] }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }

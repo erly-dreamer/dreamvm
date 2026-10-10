@@ -1,9 +1,10 @@
-//! Unreachable P3 VM-local native-text ownership proof.
+//! VM-local ownership of sealed native text and exact generation bindings.
 //!
-//! The service owns and deduplicates sealed `TextArtifact` values. It exposes
-//! no lookup or invocation API outside this crate. Production composition
-//! constructs it once per VM behind `dreamvm-native-code`'s opaque owner, but
-//! no scheduler or legacy JIT hook can submit work to it yet.
+//! Each runtime factory builds one lifecycle service. The selected executor
+//! holds a weak handle to that same owner, submits bounded preparation and
+//! binds retained artifacts under the original CodeServer. Machine invocation
+//! stays private to the direct feature and original scheduler run capsule.
+//! Close retires directories while active owners retain their exact products.
 
 #[cfg(feature = "execution-word-jit")]
 mod execution_word_invocation;
@@ -3386,6 +3387,129 @@ mod tests {
             after.physical.cold_directory_bytes_created,
             after.physical.cold_directory_bytes_released
         );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_native_major_gc_preserves_ordinary_ancestor_roots() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let caller = lowered_fixture_module("fun_call_test", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider
+            .upgrade()
+            .expect("original construction retains service");
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original joined callable publication");
+        let caller = scheduler
+            .activate_portable_module(caller)
+            .expect("real ancestor wrapper");
+        let function = scheduler
+            .atom_table()
+            .intern("apply_sequence")
+            .expect("apply sequence atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                function,
+                &[
+                    erly_etf::Term::Export(erly_etf::Export {
+                        module: erly_symbols::Atom::known("fib"),
+                        function: erly_symbols::Atom::known("fib"),
+                        arity: 1,
+                    }),
+                    erly_etf::Term::List {
+                        elements: vec![erly_etf::Term::Integer(26)],
+                        tail: Box::new(erly_etf::Term::Nil),
+                    },
+                    erly_etf::Term::SmallInteger(2),
+                ],
+            )
+            .expect("original heap-backed ancestor argument cohort");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(caller, entry)
+            .expect("original boot-driver entry");
+        // The joined fib owner remains in the original dispatch registry.
+        drop(activated);
+        execution_word_invocation::observation::begin(source, 256);
+        for _ in 0..1000 {
+            scheduler.run_one();
+            if execution_word_invocation::observation::snapshot().exits[1] > 0 {
+                break;
+            }
+        }
+        let before = execution_word_invocation::observation::snapshot();
+        assert!(before.exits[1] > 0, "actual native control is suspended");
+        let collections = scheduler.vm_registries().gc_accounting.totals().0;
+        assert!(
+            scheduler.test_request_major_gc(&pid, &pid, 97002),
+            "original selected major-GC request"
+        );
+        let mut collected = false;
+        for _ in 0..1000 {
+            scheduler.run_one();
+            let after = execution_word_invocation::observation::snapshot();
+            assert_eq!(
+                after.resumes, before.resumes,
+                "requested collection precedes the first post-request native resume"
+            );
+            if scheduler.vm_registries().gc_accounting.totals().0 > collections {
+                collected = true;
+                break;
+            }
+        }
+        assert!(
+            collected,
+            "original running root inventory completes requested collection"
+        );
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("original ancestor result"),
+                        erly_etf::Term::List {
+                            elements: vec![
+                                erly_etf::Term::Integer(121393),
+                                erly_etf::Term::Integer(121393)
+                            ],
+                            tail: Box::new(erly_etf::Term::Nil),
+                        }
+                    );
+                    assert!(
+                        execution_word_invocation::observation::snapshot().resumes > before.resumes,
+                        "actual native control resumes after collection"
+                    );
+                    return;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("ancestor root GC law raised {error:?}")
+                }
+                _ => {}
+            }
+        }
+        panic!("collected native ancestor did not finish within bounded slots");
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
