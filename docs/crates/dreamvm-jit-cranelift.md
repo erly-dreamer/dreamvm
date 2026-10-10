@@ -5,29 +5,29 @@ boundary and the conditions for reopening public support. This scope remains
 authoritative for the JIT and artifact-planning contracts implemented here.
 The selected
 [native execution contract](../design/native/native-execution-contract.md)
-defines the later closed-product and VM-generation binding replacement. The
+defines the closed-product and VM-generation binding contracts. The
 [native publication and binding frontier inventory](../design/native/native-publication-frontier-inventory.md)
 applies that contract and
 [ADR 0042](../decisions/0042-native-execution-products-and-generation-bindings.md)
-to every current route that C4 must bind or make incapable of publication.
-Artifact-key-v2 and typed candidate fallback are active. The default selected
-runtime retains safe lowering and artifact inspection but has no generated
-execution entry. `LegacyOwningAbi12` remains recognizable as historical artifact metadata and
-a typed unavailable execution product. This work does not activate the
-sealed text request, binding open, or any generated execution route through
-the new service.
+to the publication and binding routes. Artifact-key-v2 and typed candidate
+fallback are active. The ordinary default candidate executes qualified
+small-integer recursion through `ExecutionWordIntegerAbi20` under ADR 0053;
+unsupported regions continue in the interpreter. `LegacyOwningAbi12` remains
+recognizable as historical artifact metadata and a typed unavailable execution
+product. It grants no runtime binding or invocation authority.
 [ADR 0044](../decisions/0044-per-artifact-native-text-ownership.md) now selects
 the safe closed-object loader, by-value `TextArtifact` maps, bounded VM-local
 store, and P1 through P4 ordering for that continuation. The private P1
 loader, reclaim evidence, owner-local accounting, P2 closed artifact seal, and
-P3 bounded VM-local store are implemented but unreachable from every runtime
-route. A private worker consumes one exact prepared build through object
+P3 bounded VM-local store supply the selected execution service. A private
+worker consumes one exact prepared build through object
 emission, P1 load, and P2 seal. The store owns the sealed result by exact
 artifact identity and deduplicates provisional same-source construction. A
 non-default, pointer-free tool diagnostic and the xtask corpus command supply
-the representative evidence behind the selected fixed envelope without
-making the service request seam runtime-reachable. Concurrency limits remain
-explicit conservative admission policy rather than measured corpus facts.
+the representative evidence behind the selected fixed envelope. Ordinary
+execution uses the paired service request and binding consumers. Concurrency
+limits remain explicit conservative admission policy rather than measured
+corpus facts.
 The backend retains the move-only half of one construction pairing while the
 same VM's code server retains its other half. P4 uses exact one-shot generation
 claims and late admission qualification. A bounded per-generation service
@@ -40,7 +40,7 @@ the same-source measurement is qualified and integrated acceptance is pending.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
-The execution-word compiler draft emits complete fused small-integer recursion
+The execution-word compiler emits complete fused small-integer recursion
 bodies and cold publication operations for the existing recursion selection.
 The shared native-statepoint must-initialized producer uses exact semantic CFG outcome transfers,
 rejects unproved argument or Y term roles, and excludes allocation's NonValue
@@ -76,7 +76,8 @@ before codegen rewrites the Context. Completed returns also qualify actual
 term and scalar store instructions, source selector, terminal status and
 reduction receipt. The private feature bridge joins these artifacts with exact
 generation bindings and the original RunLease and typed interpreter lender.
-Activation still requires the safety, BEAM and performance qualification.
+Integrated acceptance still requires the safety, BEAM and performance
+qualification.
 
 Pointer-free object lowering describes the historical owning-term ABI through
 private scalar layout records. Literal and select materials are external ETF
