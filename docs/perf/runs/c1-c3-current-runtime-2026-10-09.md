@@ -662,3 +662,24 @@ BEAM byte identity or application execution equivalence. The same-current-
 source interpreter Mix control remains pending, so the older interpreter
 snapshot alone cannot isolate remaining JIT overhead. Raw output remains
 outside Git as `cold-observation-selected-macro.log`.
+
+
+### Same-source interpreter Mix control
+
+The frozen same-source interpreter completes the same three-round Mix
+sampler on CPU 2 with one scheduler. Rebuild samples are 66.040, 65.987
+and 66.113 seconds; no-op samples are 6.159, 6.176 and 6.169 seconds.
+Its medians are 66.040 and 6.169 seconds, versus selected 70.571 and
+6.707 seconds. Selected overhead remains 6.86 percent for rebuild and
+8.72 percent for no-op. These are separate qualified runs from the same
+source and host, not an alternating selected/interpreter pair. Each run
+alternates with pinned OTP and satisfies the original artifact-set and
+no-op manifest checks. Interpreter OTP medians are 0.360 and 0.228
+seconds. Both DREAM compositions still miss the pre-arc recovery ceilings.
+
+The weak matching correction removes the large added cost, but this
+comparison does not justify opening the selected default. The next
+integrated cut removes linear known-hit cold-directory searches and
+measures checked amortized import growth. Heap-growth behavior was absent
+from both frozen executables in this comparison. Raw output remains
+outside Git as `cold-observation-interpreter-macro.log`.
