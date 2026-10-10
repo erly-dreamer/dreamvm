@@ -36814,6 +36814,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         dreamvm_interp::ResidentStatelessBifRequest,
         dreamvm_interp::ResidentStatelessBifFailure,
     > {
+        self.install_running_resident_stateless_bif_with_invocation(
+            task,
+            heap_scope,
+            environment,
+            table,
+            request,
+            None,
+        )
+    }
+
+    /// Settle either an original fresh callback outcome or the ordinary request.
+    /// Canonical build refusal retains the existing request retry policy.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the optional already-invoked outcome joins the existing exact materialization transaction"
+    )]
+    pub(crate) fn install_running_resident_stateless_bif_with_invocation(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        environment: &crate::Environment,
+        table: &dreamvm_bif_erlang::BifTable,
+        request: dreamvm_interp::ResidentStatelessBifRequest,
+        mut inline_invocation: Option<dreamvm_interp::ResidentStatelessBifInvocation>,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::ResidentStatelessBifRequest,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
         use dreamvm_error::{RESIDENT_EXCEPTION_TERM_CAPACITY, ResidentExceptionInstallMetadata};
         use dreamvm_gc::ProcessRegionModuleLiteralBatchInstallPreparationFailure as LiteralPreparationFailure;
         use dreamvm_interp::{
@@ -37738,26 +37766,29 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 }
                 None => {
-                    let invocation = task
-                        .interp
-                        .invoke_resident_stateless_bif(
-                            target,
-                            heap_scope,
-                            table,
-                            prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
-                        )
-                        .map_err(|failure| {
-                            if once_only_map_size_badmap {
-                                tracing::error!(
-                                    target: "dreamvm_sched::selected_bif",
-                                    ?failure,
-                                    guard = request.has_failure_branch(),
-                                    stage = "invoke",
-                                    "selected map_size terminal failed",
-                                );
-                            }
-                            failure
-                        })?;
+                    let invocation = match inline_invocation.take() {
+                        Some(invocation) => invocation,
+                        None => task
+                            .interp
+                            .invoke_resident_stateless_bif(
+                                target,
+                                heap_scope,
+                                table,
+                                prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                            )
+                            .map_err(|failure| {
+                                if once_only_map_size_badmap {
+                                    tracing::error!(
+                                        target: "dreamvm_sched::selected_bif",
+                                        ?failure,
+                                        guard = request.has_failure_branch(),
+                                        stage = "invoke",
+                                        "selected map_size terminal failed",
+                                    );
+                                }
+                                failure
+                            })?,
+                    };
                     if once_only_map_size_badmap
                         && let ResidentStatelessBifInvocation::Synchronous {
                             terminal:

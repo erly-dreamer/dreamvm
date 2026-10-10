@@ -2605,6 +2605,16 @@ pub enum InterpError {
         completion: ResidentProcessBifCompletion,
     },
 
+    /// One stateless callback already ran under the original lexical lender.
+    #[doc(hidden)]
+    #[error("stateless BIF requires original invocation settlement")]
+    StatelessBifSettlementReady {
+        /// Original validated request and argument cohort identity.
+        request: ResidentStatelessBifRequest,
+        /// Original callback outcome, including all transaction-local pins.
+        invocation: ResidentStatelessBifInvocation,
+    },
+
     /// One selected process BIF failed before any terminal or effect became
     /// visible.
     ///
@@ -8646,6 +8656,19 @@ pub enum ResidentStatelessBifInvocation {
     MailboxAwait(dreamvm_error::MailboxAwaitStart),
     /// Purpose-built process exception requiring the exact lexical arguments.
     ExitBuild(dreamvm_bif_traits::NativeExitBuild),
+}
+
+impl core::fmt::Debug for ResidentStatelessBifInvocation {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::NotHandled => "NotHandled",
+            Self::Synchronous { .. } => "Synchronous",
+            Self::Trap(_) => "Trap",
+            Self::Yielding(_) => "Yielding",
+            Self::MailboxAwait(_) => "MailboxAwait",
+            Self::ExitBuild(_) => "ExitBuild",
+        })
+    }
 }
 
 /// Owned result of exactly one lexical selected process-BIF invocation.
@@ -44506,10 +44529,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             arguments: &holder.arguments,
             scope: std::cell::RefCell::new(scope),
         };
+        Self::invoke_resident_stateless_body(
+            holder.target,
+            holder.site,
+            &mut holder.retirement_incident,
+            &mut holder.trace_session_retirement,
+            fcalls,
+            &term_backend,
+            table,
+            prepared_fixed_atom,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the shared body keeps disjoint original cohort fields and the exact term lender borrowed"
+    )]
+    fn invoke_resident_stateless_body(
+        target: ResidentBifTarget,
+        site: ResidentStatelessBifSite,
+        retirement_incident: &mut Option<Box<dyn core::any::Any + Send>>,
+        trace_session_retirement: &mut Vec<
+            dreamvm_trace::registry::SelectedTraceSessionRetirementSource,
+        >,
+        fcalls: &mut i32,
+        term_backend: &dyn TermScopeBackend,
+        table: &dreamvm_bif_erlang::BifTable,
+        prepared_fixed_atom: Option<erly_symbols::Atom>,
+    ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let brand = NativeCallBrand::new();
-        let term_scope = TermScope::from_backend(&brand, &term_backend);
+        let term_scope = TermScope::from_backend(&brand, term_backend);
         let args = BifArgs::from_scope(term_scope);
-        let ResidentBifTarget::Stateless(bif) = holder.target else {
+        let ResidentBifTarget::Stateless(bif) = target else {
             unreachable!("resident compatibility intercepts return before stateless BIF dispatch")
         };
         // Arithmetic Bif/GcBif instructions do not enter OTP's call dispatch
@@ -44517,7 +44568,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         // arithmetic instructions in emu/arith_instrs.tab). Keep dynamic models and
         // the body's separate proportional-work receipt unchanged.
         let opcode_arithmetic_baseline = matches!(
-            holder.site,
+            site,
             ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
         ) && table.entry_view(bif).is_some_and(|entry| {
             entry.module == "erlang"
@@ -44557,8 +44608,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
         let mut call_backend = ResidentStatelessBifCallBackend::with_prepared_fixed_atom(
             prepared_fixed_atom,
-            &mut holder.retirement_incident,
-            &mut holder.trace_session_retirement,
+            retirement_incident,
+            trace_session_retirement,
         );
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let dispatch = table.dispatch(bif, &mut call, args);
@@ -44605,6 +44656,68 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         Ok(invocation)
+    }
+
+    #[allow(
+        clippy::type_complexity,
+        reason = "an absent pre-invocation attempt differs from the exact original target and callback outcome"
+    )]
+    fn invoke_resident_stateless_bif_in_context(
+        &mut self,
+        request: &ResidentStatelessBifRequest,
+        context: &dreamvm_process::ProcessTermContext<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+    ) -> Result<
+        Option<(
+            PreparedResidentStatelessBifTarget,
+            ResidentStatelessBifInvocation,
+        )>,
+        ResidentStatelessBifFailure,
+    > {
+        let ResidentBifTarget::Stateless(bif) = request.target else {
+            return Ok(None);
+        };
+        if !matches!(
+            request.site,
+            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
+        ) || table.selected_once_only_resource_bif(bif)
+            || table
+                .selected_nonreplayable_fixed_return_atom(bif)
+                .is_some()
+            || table.entry_view(bif).is_none_or(|entry| {
+                entry.module == "erlang"
+                    && matches!(
+                        (entry.function, entry.arity),
+                        ("map_size", 1) | ("raise", 3)
+                    )
+            })
+        {
+            return Ok(None);
+        }
+        let target = self.prepare_resident_stateless_bif(request)?;
+        let holder = self
+            .resident_stateless_bif
+            .as_mut()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+        let holder: &mut ResidentStatelessBifCohort = holder;
+        if !holder.literals_ready || holder.terminal.is_some() || holder.once_terminal.is_some() {
+            return Ok(None);
+        }
+        let term_backend = DirectProcessBifTermBackend {
+            arguments: &holder.arguments,
+            context,
+        };
+        let invocation = Self::invoke_resident_stateless_body(
+            holder.target,
+            holder.site,
+            &mut holder.retirement_incident,
+            &mut holder.trace_session_retirement,
+            &mut self.fcalls,
+            &term_backend,
+            table,
+            None,
+        )?;
+        Ok(Some((target, invocation)))
     }
 
     /// Invoke one selected process BIF directly at its lexical instruction.
@@ -55675,6 +55788,7 @@ fn selected_dynamic_mfa_requires_register_restore(
             step,
             Err(InterpError::ModuleActivationPending { .. }
                 | InterpError::StatelessBifDispatchRequested { .. }
+                | InterpError::StatelessBifSettlementReady { .. }
                 | InterpError::GetMapElementsSettlementRequested { .. }
                 | InterpError::CallablePurgePending { .. }
                 | InterpError::SelectedCallTraceEmissionRequested { .. }
@@ -56596,12 +56710,72 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
                     request,
                 })) => {
+                    self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    if !semantic_continuation {
+                        if let Some(ctx) = self.proc_ctx.as_deref()
+                            && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
+                                semantic.workspace.is_clear()
+                                    && !semantic.workspace.has_instruction_barrier()
+                            })
+                            && let Some(context) = ctx.term_context
+                        {
+                            let invocation = self
+                                .process
+                                .invoke_resident_stateless_bif_in_context(
+                                    &request,
+                                    context,
+                                    self.bif_table,
+                                )
+                                .map_err(InterpError::StatelessBifDispatchFailed)?;
+                            if let Some((target, invocation)) = invocation {
+                                match invocation {
+                                    ResidentStatelessBifInvocation::Synchronous {
+                                        terminal:
+                                            ResidentStatelessBifStagedTerminal::ReturnSmall(value),
+                                        retained_pins,
+                                    } if retained_pins.is_empty() => {
+                                        let word = context.small_word(value).map_err(|_| {
+                                            InterpError::StatelessBifDispatchFailed(
+                                                ResidentStatelessBifFailure::TerminalInstall,
+                                            )
+                                        })?;
+                                        self.process
+                                            .finish_resident_stateless_bif_return_immediate(
+                                                target, word,
+                                            )
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        fcalls = self.process.fcalls;
+                                        continue;
+                                    }
+                                    ResidentStatelessBifInvocation::Synchronous {
+                                        terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
+                                        retained_pins,
+                                    } if retained_pins.is_empty() => {
+                                        self.process
+                                            .finish_resident_stateless_bif_return_immediate(
+                                                target,
+                                                self.process.nil_word,
+                                            )
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        fcalls = self.process.fcalls;
+                                        continue;
+                                    }
+                                    invocation => {
+                                        return Err(InterpError::StatelessBifSettlementReady {
+                                            request,
+                                            invocation,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // The holder is prepublication: no callback, retained BIF
                     // cost, destination, semantic effect, or IP advance has
                     // committed. Restore the lexical opcode cost so same-IP
                     // replay bears it exactly once after terminal settlement.
                     self.process.fcalls = fcalls_before_instruction;
-                    self.save_dispatch_module();
                     return Err(InterpError::StatelessBifDispatchRequested { request });
                 }
 
@@ -87742,6 +87916,129 @@ mod tests {
     // -----------------------------------------------------------------------
 
     #[test]
+    fn real_arithmetic_context_invocation_preserves_immediate_and_build_outcomes() {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("arith"), &bifs);
+        let name = portable.module_name().clone();
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name,
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        for (left, right, immediate) in [
+            (7, 5, true),
+            (
+                dreamvm_term::fixnum::FIXNUM_MAX,
+                dreamvm_term::fixnum::FIXNUM_MAX,
+                false,
+            ),
+        ] {
+            let pid = domain.mint_pid(if immediate { 1 } else { 2 }, 0).unwrap();
+            let mut heap =
+                dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128)
+                    .unwrap();
+            let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+            process.ip = module
+                .module()
+                .resolve_function(&erly_symbols::Atom::known("add"), 2)
+                .unwrap();
+            process.seed_activated_dispatch_module(Arc::clone(&module));
+            heap.with_term_scope(|scope| {
+                process.x_regs[0] = scope.small(left).unwrap();
+                process.x_regs[1] = scope.small(right).unwrap();
+            });
+            let request = {
+                let mut dispatcher = Dispatcher::new(&mut process, module.as_ref(), &bifs, None);
+                let image = dispatcher.cur_module.owner().dispatch_borrow();
+                let mut ip = dispatcher.process.ip;
+                let mut fcalls = dispatcher.process.fcalls;
+                loop {
+                    match dispatcher.dispatch_instr(
+                        &image.instructions[ip],
+                        &image,
+                        &mut ip,
+                        &mut fcalls,
+                    ) {
+                        Ok(()) => {}
+                        Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
+                            request,
+                        })) => break request,
+                        Err(DispatchStop::Error(error)) => {
+                            panic!("unexpected original arithmetic dispatch: {error:?}")
+                        }
+                        Err(DispatchStop::Step(_)) => {
+                            panic!("arithmetic must request its original BIF before return")
+                        }
+                    }
+                }
+            };
+            heap.with_term_scope(|mut scope| {
+                let context = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let (target, invocation) = process
+                    .invoke_resident_stateless_bif_in_context(&request, &context, &bifs)
+                    .unwrap()
+                    .unwrap();
+                if immediate {
+                    let ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnSmall(value),
+                        retained_pins,
+                    } = invocation
+                    else {
+                        panic!("fitting original add returns an immediate");
+                    };
+                    assert_eq!(value, 12);
+                    assert!(retained_pins.is_empty());
+                    let word = context.small_word(value).unwrap();
+                    process
+                        .finish_resident_stateless_bif_return_immediate(target, word)
+                        .unwrap();
+                    assert!(process.prepare_resident_stateless_bif(&request).is_err());
+                } else {
+                    let completion = InterpError::StatelessBifSettlementReady {
+                        request,
+                        invocation,
+                    };
+                    let InterpError::StatelessBifSettlementReady {
+                        request,
+                        invocation,
+                    } = completion
+                    else {
+                        unreachable!();
+                    };
+                    assert!(process.prepare_resident_stateless_bif(&request).is_ok());
+                    assert!(matches!(
+                        invocation,
+                        ResidentStatelessBifInvocation::Synchronous {
+                            terminal: ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
+                            ..
+                        }
+                    ));
+                    assert!(
+                        process
+                            .resident_stateless_bif
+                            .as_ref()
+                            .unwrap()
+                            .terminal
+                            .is_none()
+                    );
+                }
+            });
+        }
+    }
+
+    #[test]
     fn record_gc_live_clamps_above_x_reg_count() {
         let mut process = make_process();
         // A bogus live value well above 1024 must clamp; the GC must never
@@ -97219,6 +97516,10 @@ pub(crate) enum InterpErrorOwnerFlight {
     ProcessBifSettlementReady {
         completion: crate::resident_owner_transfer::Flight<ResidentProcessBifCompletion>,
     },
+    StatelessBifSettlementReady {
+        request: ResidentStatelessBifRequest,
+        invocation: crate::resident_owner_transfer::Flight<ResidentStatelessBifInvocation>,
+    },
     ProcessBifPrepublicationFailed {
         failure: ResidentStatelessBifFailure,
     },
@@ -97349,6 +97650,9 @@ pub(crate) enum InterpErrorOwnerForwardStorage {
     ProcessBifSettlementReady {
         completion: crate::resident_owner_transfer::Forward<ResidentProcessBifCompletion>,
     },
+    StatelessBifSettlementReady {
+        invocation: crate::resident_owner_transfer::Forward<ResidentStatelessBifInvocation>,
+    },
     ProcessBifPrepublicationFailed {},
     ProcessBifNotHandled {},
     ResidentPortSettlementRequested {
@@ -97456,6 +97760,9 @@ pub(crate) enum InterpErrorOwnerInverseStorage {
     BinaryMatchConstructionRequested {},
     ProcessBifSettlementReady {
         completion: crate::resident_owner_transfer::Inverse<ResidentProcessBifCompletion>,
+    },
+    StatelessBifSettlementReady {
+        invocation: crate::resident_owner_transfer::Inverse<ResidentStatelessBifInvocation>,
     },
     ProcessBifPrepublicationFailed {},
     ProcessBifNotHandled {},
@@ -97826,6 +98133,17 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                     },
                 ))
             }
+            InterpError::StatelessBifSettlementReady { invocation, .. } => {
+                let (invocation_forward, invocation_inverse) = <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::prepare(invocation, scope, lease)?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::StatelessBifSettlementReady {
+                        invocation: invocation_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::StatelessBifSettlementReady {
+                        invocation: invocation_inverse,
+                    },
+                ))
+            }
             InterpError::ProcessBifPrepublicationFailed { .. } => Ok((
                 InterpErrorOwnerForwardStorage::ProcessBifPrepublicationFailed {},
                 InterpErrorOwnerInverseStorage::ProcessBifPrepublicationFailed {},
@@ -98158,6 +98476,14 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                     completion: completion_storage,
                 })
             }
+            InterpErrorOwnerFlight::StatelessBifSettlementReady { invocation, .. } => {
+                let invocation_storage = <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::prepare_restore(invocation, scope, lease)?;
+                Ok(
+                    InterpErrorOwnerInverseStorage::StatelessBifSettlementReady {
+                        invocation: invocation_storage,
+                    },
+                )
+            }
             InterpErrorOwnerFlight::ProcessBifPrepublicationFailed { .. } => {
                 Ok(InterpErrorOwnerInverseStorage::ProcessBifPrepublicationFailed {})
             }
@@ -98313,6 +98639,10 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpErrorOwnerFlight::BinaryMatchConstructionRequested { .. } => Ok(()),
             InterpErrorOwnerFlight::ProcessBifSettlementReady { completion, .. } => {
                 <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::validate_restore(completion, scope, lease)?;
+                Ok(())
+            }
+            InterpErrorOwnerFlight::StatelessBifSettlementReady { invocation, .. } => {
+                <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::validate_restore(invocation, scope, lease)?;
                 Ok(())
             }
             InterpErrorOwnerFlight::ProcessBifPrepublicationFailed { .. } => Ok(()),
@@ -98557,6 +98887,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             }
             (InterpError::ProcessBifSettlementReady { completion }, InterpErrorOwnerForwardStorage::ProcessBifSettlementReady { completion: completion_storage }) => {
                 InterpErrorOwnerFlight::ProcessBifSettlementReady { completion: <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::withdraw(completion, completion_storage) }
+            }
+            (InterpError::StatelessBifSettlementReady { request, invocation }, InterpErrorOwnerForwardStorage::StatelessBifSettlementReady { invocation: invocation_storage }) => {
+                InterpErrorOwnerFlight::StatelessBifSettlementReady { request, invocation: <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::withdraw(invocation, invocation_storage) }
             }
             (InterpError::ProcessBifPrepublicationFailed { failure }, InterpErrorOwnerForwardStorage::ProcessBifPrepublicationFailed {  }) => {
                 InterpErrorOwnerFlight::ProcessBifPrepublicationFailed { failure }
@@ -98836,6 +99169,9 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             }
             (InterpErrorOwnerFlight::ProcessBifSettlementReady { completion }, InterpErrorOwnerInverseStorage::ProcessBifSettlementReady { completion: completion_storage }) => {
                 InterpError::ProcessBifSettlementReady { completion: <ResidentProcessBifCompletion as crate::resident_owner_transfer::Custody>::restore(completion, completion_storage) }
+            }
+            (InterpErrorOwnerFlight::StatelessBifSettlementReady { request, invocation }, InterpErrorOwnerInverseStorage::StatelessBifSettlementReady { invocation: invocation_storage }) => {
+                InterpError::StatelessBifSettlementReady { request, invocation: <ResidentStatelessBifInvocation as crate::resident_owner_transfer::Custody>::restore(invocation, invocation_storage) }
             }
             (InterpErrorOwnerFlight::ProcessBifPrepublicationFailed { failure }, InterpErrorOwnerInverseStorage::ProcessBifPrepublicationFailed {  }) => {
                 InterpError::ProcessBifPrepublicationFailed { failure }

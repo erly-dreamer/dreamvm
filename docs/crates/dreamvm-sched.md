@@ -6118,3 +6118,10 @@ root or execution permission: selected consumers retain their current lease,
 source qualification and original order. Channel nomination records the payload
 family rather than readiness; mixed Port and custom traces retain their original
 prefix progression and retry behavior.
+
+A callback-complete ordinary stateless invocation may arrive from the original
+lexical process term lender. The existing materialization consumer accepts
+that move-only outcome at its original invocation join, retaining the same
+terminal, pin, build, trap and mailbox-await settlement paths. No completion
+is parked as unenumerated roots. A legitimate canonical preparation refusal
+continues through the original request retry and callback replay policy.

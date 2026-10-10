@@ -7946,6 +7946,7 @@ impl Scheduler {
                             }
                             Err(
                                 error @ (InterpError::StatelessBifDispatchRequested { .. }
+                                | InterpError::StatelessBifSettlementReady { .. }
                                 | InterpError::PutListConstructionRequested { .. }
                                 | InterpError::PutTupleConstructionRequested { .. }
                                 | InterpError::BinaryMatchConstructionRequested { .. }),
@@ -7956,7 +7957,15 @@ impl Scheduler {
                                 if let Some(elapsed) = iteration_elapsed {
                                     operand_materialization_elapsed += elapsed;
                                 }
+                                let mut inline_invocation = None;
                                 let request = match error {
+                                    InterpError::StatelessBifSettlementReady {
+                                        request,
+                                        invocation,
+                                    } => {
+                                        inline_invocation = Some(invocation);
+                                        request
+                                    }
                                     InterpError::StatelessBifDispatchRequested { request } => {
                                         request
                                     }
@@ -8027,13 +8036,15 @@ impl Scheduler {
                                         slot.async_bif_vm_state,
                                         erl_pid.clone(),
                                     );
-                                    active_kernel.install_running_resident_stateless_bif(
-                                        task,
-                                        &mut heap_scope,
-                                        slot.env.as_ref(),
-                                        &slot.env.bifs.bif_table,
-                                        request,
-                                    )
+                                    active_kernel
+                                        .install_running_resident_stateless_bif_with_invocation(
+                                            task,
+                                            &mut heap_scope,
+                                            slot.env.as_ref(),
+                                            &slot.env.bifs.bif_table,
+                                            request,
+                                            inline_invocation,
+                                        )
                                 };
                                 match materialization {
                                     RunningResidentMaterialization::Installed => continue,

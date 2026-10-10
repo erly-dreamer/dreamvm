@@ -2980,3 +2980,13 @@ resolved atoms must preserve canonical identity, generation and reserved fields,
 as in portable plan sealing. All original fields remain unchanged until final
 publication. Capacity miss, nonce, IP, debit and complete-root fallback retain
 their existing contracts.
+
+Ordinary inline Bif and GcBif sites can invoke their original stateless body
+inside the current process term lender after exact request qualification.
+Small and nil terminals use the same generation and immediate result sink;
+same-IP replay retains the original opcode debit and polling boundary. Literal,
+semantic-barrier and special-effect preparation remains on its existing path.
+Every other callback outcome moves intact into original scheduler settlement,
+including pins and asynchronous admission. The scheduler does not invoke that
+fresh completion again; a subsequent canonical build refusal preserves the
+existing stateless request retry policy.
