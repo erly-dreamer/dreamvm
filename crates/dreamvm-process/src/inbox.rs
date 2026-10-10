@@ -12333,8 +12333,8 @@ pub struct Inbox {
     /// bound; message removals below the floor shift it down by one (the same
     /// adjustment `save_ptr` makes); the signal scanners reset it to the index
     /// they removed from; the in-place conversion advances it past the message
-    /// it inserted. A debug reconciliation (`debug_assert_signal_floor`) runs
-    /// in every scanner, mirroring the `signal_count` oracle.
+    /// it inserted. Scanners check the scalar bound; the mixed mutation law
+    /// reconciles the complete prefix and signal count without hot-path scans.
     signal_floor: usize,
     /// Monotone count of entries removed via [`Inbox::remove_entry`].
     ///
@@ -15390,10 +15390,9 @@ impl Inbox {
         entry
     }
 
-    /// Debug reconciliation for [`Self::signal_floor`]: the prefix below the
-    /// floor must contain no signal. Runs in every signal scanner (debug builds
-    /// only), mirroring the `signal_count` oracle -- a missed floor adjustment
-    /// trips here, at the site, instead of surfacing as a stranded signal.
+    /// Constant-time bound check for [`Self::signal_floor`]. The mixed mutation
+    /// law reconciles the signal-free prefix. Rewalking that entire prefix on
+    /// each scanner would make debug execution quadratic in mailbox size.
     #[inline]
     fn debug_assert_signal_floor(&self) {
         debug_assert!(
@@ -15401,14 +15400,6 @@ impl Inbox {
             "signal_floor {} exceeds entries len {}",
             self.signal_floor,
             self.entries.len()
-        );
-        debug_assert!(
-            self.entries
-                .iter()
-                .take(self.signal_floor)
-                .all(|e| matches!(e, InboxEntry::Message { .. })),
-            "a Signal exists below signal_floor {}",
-            self.signal_floor
         );
     }
 
@@ -15977,13 +15968,13 @@ impl Inbox {
 
     /// Whether any signal is pending (either queue).
     pub fn signal_is_empty(&self) -> bool {
-        debug_assert_eq!(self.signal_count, self.scan_signal_len());
+        debug_assert!(self.signal_count <= self.entries.len());
         self.signal_count == 0
     }
 
     /// Total number of pending signals across both queues.
     pub fn signal_len(&self) -> usize {
-        debug_assert_eq!(self.signal_count, self.scan_signal_len());
+        debug_assert!(self.signal_count <= self.entries.len());
         self.signal_count
     }
 
@@ -15997,9 +15988,9 @@ impl Inbox {
     }
 
     /// O(n) ground-truth signal count over the arrival queue, the definition
-    /// `signal_count` mirrors. Retained as the debug-build reconciliation oracle
-    /// (a missed counter update trips the `debug_assert_eq!` above) and as the
-    /// backing for the dedicated drift test.
+    /// `signal_count` mirrors. Used by the mixed mutation reconciliation law,
+    /// rather than rewalking the mailbox on each debug readiness query.
+    #[cfg(test)]
     fn scan_signal_len(&self) -> usize {
         self.entries
             .iter()
@@ -17887,6 +17878,74 @@ mod migration_tests {
         );
         assert_eq!(inbox.priority_messages.len(), 2);
         assert_eq!(inbox.entries.len(), 2);
+    }
+
+    #[test]
+    fn mixed_signal_mutations_preserve_count_and_signal_free_prefix() {
+        let reconcile = |inbox: &Inbox| {
+            assert_eq!(inbox.signal_count, inbox.scan_signal_len());
+            assert!(inbox.signal_floor <= inbox.entries.len());
+            assert!(
+                inbox
+                    .entries
+                    .iter()
+                    .take(inbox.signal_floor)
+                    .all(|entry| matches!(entry, InboxEntry::Message { .. }))
+            );
+            assert_eq!(inbox.signal_is_empty(), inbox.signal_count == 0);
+            assert_eq!(inbox.signal_len(), inbox.scan_signal_len());
+        };
+        let mut inbox = Inbox::new();
+        publish_reserved_message(&mut inbox, 10, false);
+        inbox.push_signal(Signal::DeferredMessage { id: 1 });
+        publish_reserved_message(&mut inbox, 20, false);
+        inbox.push_signal(Signal::DeferredMessage { id: 2 });
+        publish_reserved_message(&mut inbox, 5, true);
+        reconcile(&inbox);
+
+        let (index, signal) = inbox.take_next_queued_signal().expect("first signal");
+        assert_eq!(index, 1);
+        assert!(matches!(signal, Signal::DeferredMessage { id: 1 }));
+        reconcile(&inbox);
+        inbox.restore_signal_in_place(index, signal);
+        reconcile(&inbox);
+
+        assert!(matches!(inbox.remove_entry(0), InboxEntry::Message { .. }));
+        assert_eq!(inbox.signal_floor, 0, "removal shifts the original floor");
+        reconcile(&inbox);
+        assert!(matches!(
+            inbox.next_signal(),
+            Some(Signal::DeferredMessage { id: 1 })
+        ));
+        reconcile(&inbox);
+
+        let (index, id) = inbox
+            .take_next_deferred_message_signal()
+            .expect("second signal");
+        assert_eq!((index, id), (1, 2));
+        reconcile(&inbox);
+        inbox.restore_signal_in_place(index, Signal::DeferredMessage { id });
+        reconcile(&inbox);
+        assert!(matches!(
+            inbox.next_signal(),
+            Some(Signal::DeferredMessage { id: 2 })
+        ));
+        reconcile(&inbox);
+        publish_reserved_message(&mut inbox, 30, false);
+        inbox.push_signal(Signal::DeferredMessage { id: 3 });
+        reconcile(&inbox);
+        assert!(matches!(
+            inbox.next_signal(),
+            Some(Signal::DeferredMessage { id: 3 })
+        ));
+        reconcile(&inbox);
+        assert!(inbox.next_signal().is_none());
+        reconcile(&inbox);
+        assert_eq!(
+            inbox.message_len(),
+            3,
+            "signal mutation preserves both message lanes"
+        );
     }
 
     #[test]

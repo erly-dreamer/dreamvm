@@ -1,5 +1,12 @@
 # dreamvm-process
 
+Inbox readiness and signal scanners retain constant-time debug counter and
+floor bounds. Complete count and signal-free-prefix reconciliation belongs to
+the mixed enqueue, take, restore and removal law. Repeated full reconciliation
+in the optimized debug test profile turns a growing marker mailbox into
+quadratic work during higher-order BIF preemption tests; this correction does
+not change release execution or the original signal ordering contract.
+
 Runtime-owner-qualified directory reads use the original borrowed VM runtime
 owner only to qualify canonical local PID provenance. They share the ordinary
 fresh publication-directory generation and route reads, including death,
