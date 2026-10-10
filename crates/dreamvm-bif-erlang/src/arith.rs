@@ -194,6 +194,11 @@ enum SelectedBinaryArithmetic {
     Multiply,
 }
 
+enum SelectedBinaryArithmeticOperands {
+    Small(i64),
+    Numbers(Option<TermNumber>, Option<TermNumber>),
+}
+
 fn apply_selected_binary_arithmetic(
     left: Option<TermNumber>,
     right: Option<TermNumber>,
@@ -273,10 +278,36 @@ fn selected_binary_arithmetic<'call>(
     operation: SelectedBinaryArithmetic,
 ) -> NativeOutcome<'call> {
     let operands = args.with_term_ref_pair(0, 1, |left, right| {
-        Ok::<_, RegionSetTermProjectionRejection>((left.as_number()?, right.as_number()?))
+        if let (Some(left), Some(right)) = (left.as_small(), right.as_small()) {
+            let result = match operation {
+                SelectedBinaryArithmetic::Add => left.checked_add(right),
+                SelectedBinaryArithmetic::Subtract => left.checked_sub(right),
+                SelectedBinaryArithmetic::Multiply => left.checked_mul(right),
+            };
+            if let Some(result) = result.filter(|result| {
+                (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX)
+                    .contains(result)
+            }) {
+                return Ok(SelectedBinaryArithmeticOperands::Small(result));
+            }
+        }
+        Ok::<_, RegionSetTermProjectionRejection>(SelectedBinaryArithmeticOperands::Numbers(
+            left.as_number()?,
+            right.as_number()?,
+        ))
     });
     let result = match operands {
-        Ok(Ok((left, right))) => apply_selected_binary_arithmetic(left, right, operation),
+        Ok(Ok(SelectedBinaryArithmeticOperands::Small(result))) => {
+            return match call.return_small(args, result) {
+                Ok(outcome) => outcome,
+                Err(rejection) => call
+                    .raise(selected_install_exception(rejection))
+                    .expect("a rejected arithmetic return leaves the exception terminal available"),
+            };
+        }
+        Ok(Ok(SelectedBinaryArithmeticOperands::Numbers(left, right))) => {
+            apply_selected_binary_arithmetic(left, right, operation)
+        }
         Ok(Err(rejection)) => Err(selected_projection_exception(rejection)),
         Err(rejection) => Err(selected_access_exception(rejection)),
     };
@@ -462,6 +493,8 @@ mod selected_test_support {
         build_disposition: BuildDisposition,
         build_attempts: usize,
         exception: Option<ExceptionSpec>,
+        accept_small: bool,
+        small: Option<i64>,
     }
 
     impl NativeCallBackend for RecordingCall {
@@ -478,6 +511,15 @@ mod selected_test_support {
 
         fn install_return_term(&mut self, _value: RegionSetPinnedTerm) -> bool {
             false
+        }
+
+        fn install_return_small(&mut self, value: i64) -> bool {
+            if self.accept_small {
+                self.small = Some(value);
+                true
+            } else {
+                false
+            }
         }
 
         fn install_return_build(
@@ -520,6 +562,20 @@ mod selected_test_support {
         arguments: &dyn TermScopeBackend,
         build_disposition: BuildDisposition,
     ) -> (bool, RecordingCall) {
+        run_selected_binary(
+            arguments,
+            build_disposition,
+            SelectedBinaryArithmetic::Add,
+            false,
+        )
+    }
+
+    fn run_selected_binary(
+        arguments: &dyn TermScopeBackend,
+        build_disposition: BuildDisposition,
+        operation: SelectedBinaryArithmetic,
+        accept_small: bool,
+    ) -> (bool, RecordingCall) {
         let brand = NativeCallBrand::new();
         let scope = TermScope::from_backend(&brand, arguments);
         let args = BifArgs::from_scope(scope);
@@ -527,11 +583,17 @@ mod selected_test_support {
             build_disposition,
             build_attempts: 0,
             exception: None,
+            accept_small,
+            small: None,
         };
         let returned = {
             let mut call = NativeCall::from_backend(&brand, &mut backend);
             matches!(
-                bif_add_selected_inner(&mut call, args),
+                match operation {
+                    SelectedBinaryArithmetic::Add => bif_add_selected_inner(&mut call, args),
+                    SelectedBinaryArithmetic::Subtract => bif_sub_selected_inner(&mut call, args),
+                    SelectedBinaryArithmetic::Multiply => bif_mul_selected_inner(&mut call, args),
+                },
                 NativeOutcome::Return(_)
             )
         };
@@ -588,6 +650,57 @@ mod selected_test_support {
             ),
             Err(ExceptionSpec::Badarith),
         );
+
+        for (left, right, operation, expected) in [
+            (40, 2, SelectedBinaryArithmetic::Add, 42),
+            (40, 2, SelectedBinaryArithmetic::Subtract, 38),
+            (-7, 6, SelectedBinaryArithmetic::Multiply, -42),
+            (
+                dreamvm_term::fixnum::FIXNUM_MIN,
+                1,
+                SelectedBinaryArithmetic::Add,
+                dreamvm_term::fixnum::FIXNUM_MIN + 1,
+            ),
+            (
+                dreamvm_term::fixnum::FIXNUM_MAX,
+                0,
+                SelectedBinaryArithmetic::Multiply,
+                0,
+            ),
+        ] {
+            let arguments = resident_small_args(left, right);
+            let (returned, backend) =
+                run_selected_binary(&arguments, BuildDisposition::Allocation, operation, true);
+            assert!(returned);
+            assert_eq!(backend.small, Some(expected));
+            assert_eq!(backend.build_attempts, 0);
+            assert_eq!(backend.exception, None);
+        }
+        for (left, right, operation) in [
+            (
+                dreamvm_term::fixnum::FIXNUM_MAX,
+                1,
+                SelectedBinaryArithmetic::Add,
+            ),
+            (
+                dreamvm_term::fixnum::FIXNUM_MIN,
+                1,
+                SelectedBinaryArithmetic::Subtract,
+            ),
+            (
+                dreamvm_term::fixnum::FIXNUM_MAX,
+                dreamvm_term::fixnum::FIXNUM_MAX,
+                SelectedBinaryArithmetic::Multiply,
+            ),
+        ] {
+            let arguments = resident_small_args(left, right);
+            let (returned, backend) =
+                run_selected_binary(&arguments, BuildDisposition::Accept, operation, true);
+            assert!(returned);
+            assert_eq!(backend.small, None);
+            assert_eq!(backend.build_attempts, 1);
+            assert_eq!(backend.exception, None);
+        }
 
         let allocation = RejectingArgs(BifArgAccessRejection::Projection(
             RegionSetTermProjectionRejection::Allocation,

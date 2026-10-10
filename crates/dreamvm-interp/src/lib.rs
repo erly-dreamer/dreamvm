@@ -88145,7 +88145,7 @@ mod tests {
             Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
             dreamvm_process::ProcessLimit::DEFAULT,
             domain.clone(),
-            activation._term_owner.acquire_scheduler_lease().unwrap(),
+            activation.lease.clone(),
         );
         let providers = ProcessBifTable::new();
         let portable = lower_test_module(dreamvm_test_fixtures::fixture_bytes("arith"), &bifs);
@@ -88158,8 +88158,10 @@ mod tests {
             },
             None,
         );
-        for (operand, fitting) in [(7, true), (dreamvm_term::fixnum::FIXNUM_MAX, false)] {
-            let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&activation.lease).unwrap();
+        for fitting in [true, false] {
+            let mut heap =
+                dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128)
+                    .unwrap();
             let mut process = heap.with_term_scope(|scope| {
                 Process::new_in_term_scope(
                     domain.mint_pid(if fitting { 1 } else { 2 }, 0).unwrap(),
@@ -88203,9 +88205,76 @@ mod tests {
                         .0
                         .publish_into(&mut prior);
                 }
-                process.x_regs[0] = scope.small(operand).unwrap();
-                process.x_regs[1] = scope.small(operand).unwrap();
                 process.x_regs[3] = prior;
+                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                    let value = builder.float(7.0)?;
+                    builder.select_result(value)
+                })
+                .unwrap();
+                scope
+                    .prepare_term_build(
+                        &activation.lease,
+                        plan,
+                        dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                            process.x_regs.len(),
+                            Box::new([]),
+                        )
+                        .unwrap(),
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        |_| {
+                            let mut roots =
+                                dreamvm_gc::Rootset::with_capacity(process.x_regs.len());
+                            for root in &mut process.x_regs {
+                                roots.push(root);
+                            }
+                            Ok::<_, core::convert::Infallible>(roots)
+                        },
+                    )
+                    .unwrap_or_else(|_| panic!("original float argument admission"))
+                    .build()
+                    .unwrap()
+                    .into_parts()
+                    .0
+                    .publish_into(&mut process.x_regs[0]);
+                process.x_regs[1] = process.x_regs[0];
+                if !fitting {
+                    let (limit, occupied) = scope.young_allocation_pressure_base();
+                    let remaining = limit - occupied;
+                    assert!(remaining > 0);
+                    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                        let value = builder.small(29)?;
+                        let tuple = builder.tuple(&vec![value; remaining - 1])?;
+                        builder.select_result(tuple)
+                    })
+                    .unwrap();
+                    scope
+                        .prepare_term_build(
+                            &activation.lease,
+                            plan,
+                            dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                                process.x_regs.len(),
+                                Box::new([]),
+                            )
+                            .unwrap(),
+                            |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                            |_| {
+                                let mut roots =
+                                    dreamvm_gc::Rootset::with_capacity(process.x_regs.len());
+                                for root in &mut process.x_regs {
+                                    roots.push(root);
+                                }
+                                Ok::<_, core::convert::Infallible>(roots)
+                            },
+                        )
+                        .unwrap_or_else(|_| panic!("original tuple exhausts the young tail"))
+                        .build()
+                        .unwrap()
+                        .into_parts()
+                        .0
+                        .publish_into(&mut process.x_regs[3]);
+                    let (limit, occupied) = scope.young_allocation_pressure_base();
+                    assert_eq!(occupied, limit);
+                }
                 let before = process.x_regs[3];
                 let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
                 let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
@@ -88213,10 +88282,15 @@ mod tests {
                 let result = run(&mut process, &module, &bifs, Some(&mut ctx));
                 assert_eq!(process.x_regs[3], before);
                 if fitting {
-                    assert_eq!(
-                        result.expect("small add fits without leaving dispatcher"),
-                        terms.small_word(14).unwrap()
-                    );
+                    let result = result.expect("float add fits without leaving dispatcher");
+                    let mut number = None;
+                    terms
+                        .with_term_ref(result, &mut |value| number = Some(value.as_number()))
+                        .unwrap();
+                    assert!(matches!(
+                        number.unwrap().unwrap(),
+                        Some(dreamvm_term::RegionSetNumber::Float(value)) if value == 14.0
+                    ));
                     let mut arity = None;
                     terms
                         .with_term_ref(prior, &mut |value| arity = Some(value.tuple_arity()))
@@ -88229,7 +88303,7 @@ mod tests {
                         invocation,
                     }) = result
                     else {
-                        panic!("empty original heap retains the prepared arithmetic miss");
+                        panic!("full original young tail retains the prepared arithmetic miss");
                     };
                     assert!(process.prepare_resident_stateless_bif(&request).is_ok());
                     assert!(matches!(

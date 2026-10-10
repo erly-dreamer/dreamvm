@@ -284,6 +284,13 @@ violations return `StatelessDispatchFault`. Process-aware Rustler callbacks
 use the retained `RustlerCall` purpose rather than stateless worker binding.
 Arithmetic and comparisons use lexical providers and destination-owned results;
 the owning-term dirty VM companion and integer direct-call table are absent.
+The canonical binary addition, subtraction and multiplication bodies project
+both small operands through that same lexical loan and use checked arithmetic
+within the canonical fixnum bounds. Fitting results use the original immediate
+return terminal. Overflow, mixed numbers and all other operands retain the
+original left-to-right number projection and arbitrary-precision result build;
+an immediate backend refusal retains its existing build fallback. No operand
+BigInt or result plan is constructed for an accepted fitting immediate result.
 Selected unary `is_port`, `is_function`, `is_bitstring`, and OTP 29
 `is_record` inspect only the resident lexical class. The bitstring test
 accepts both aligned and partial-byte binary classes; unary `is_record`
