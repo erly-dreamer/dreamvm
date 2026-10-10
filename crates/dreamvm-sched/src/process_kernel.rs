@@ -12499,6 +12499,388 @@ pub(crate) struct PreparedSelectedResidentCloseState {
     schedule_close_handed_off: bool,
 }
 
+/// Borrowed authority for the original detached terminal and trace holders.
+///
+/// Live terminal reasons remain in Process and enter its existing inventory.
+/// Prepared fanout, callback sources and lower retirement custody are detached
+/// or cancellation-only. This proof grants no lifecycle, route, seat, execution
+/// or heap installation permission. In particular, a Closing claim remains a
+/// Closing claim and its source Store address still requires exact rebind.
+#[cfg(feature = "beam")]
+pub(crate) struct BeamResidentTerminalDetachedRootAuthority<'roots> {
+    pending: &'roots mut Option<PendingSelectedResidentTerminal>,
+    deferred: &'roots mut Option<PreparedSelectedResidentTerminal>,
+    trace: &'roots mut Option<PreparedSelectedRelationshipTrace>,
+}
+
+#[cfg(feature = "beam")]
+impl BeamResidentTerminalDetachedRootAuthority<'_> {
+    pub(crate) fn retain(&self) {
+        let Self {
+            pending,
+            deferred,
+            trace,
+        } = self;
+        let _ = (pending, deferred, trace);
+    }
+}
+
+/// Retain the exact original holders without traversing residents or roots.
+#[cfg(feature = "beam")]
+pub(crate) fn retain_beam_terminal_detached_roots<'roots>(
+    pending: &'roots mut Option<PendingSelectedResidentTerminal>,
+    deferred: &'roots mut Option<PreparedSelectedResidentTerminal>,
+    trace: &'roots mut Option<PreparedSelectedRelationshipTrace>,
+) -> BeamResidentTerminalDetachedRootAuthority<'roots> {
+    let _: fn(&PendingSelectedResidentTerminal) =
+        PendingSelectedResidentTerminal::assert_detached_terminal_field_contract;
+    let _: fn(&PreparedSelectedResidentTerminal) =
+        PreparedSelectedResidentTerminal::assert_detached_terminal_field_contract;
+    let _: fn(&PreparedSelectedRelationshipTrace) =
+        PreparedSelectedRelationshipTrace::assert_detached_terminal_field_contract;
+    BeamResidentTerminalDetachedRootAuthority {
+        pending,
+        deferred,
+        trace,
+    }
+}
+
+#[cfg(feature = "beam")]
+impl TerminalCleanupAdmission {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self {
+            directory,
+            incident,
+            force_immediate,
+            containment,
+            pending_work_overflow,
+            #[cfg(feature = "beam")]
+            port_signal_terminal,
+            #[cfg(feature = "beam")]
+            schedule_exit_entry_published,
+            attempt,
+            retry_not_before_ms,
+        } = self;
+        let _: &dreamvm_process::DirectoryGeneration = directory;
+        let _: &Option<crate::host_attachment::HostPanic> = incident;
+        let _: &bool = force_immediate;
+        let _: &bool = containment;
+        let _: &Option<PendingWorkOverflowReason> = pending_work_overflow;
+        #[cfg(feature = "beam")]
+        let _: &bool = port_signal_terminal;
+        #[cfg(feature = "beam")]
+        let _: &bool = schedule_exit_entry_published;
+        let _: &u8 = attempt;
+        let _: &u64 = retry_not_before_ms;
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PendingSelectedResidentTerminal {
+    fn assert_detached_terminal_field_contract(&self) {
+        match self {
+            Self::Admission(admission) => {
+                let _: &TerminalCleanupAdmission = admission;
+            }
+            Self::Prepare {
+                prepared,
+                halted,
+                containment,
+                pending_work_overflow,
+                attempt,
+                retry_not_before_ms,
+            } => {
+                let _: &PreparedResidentTerminal = prepared;
+                let _: &bool = halted;
+                let _: &bool = containment;
+                let _: &Option<PendingWorkOverflowReason> = pending_work_overflow;
+                let _: &u8 = attempt;
+                let _: &u64 = retry_not_before_ms;
+            }
+            Self::DeferredOverride {
+                prepared,
+                payload,
+                attempt,
+                retry_not_before_ms,
+            } => {
+                let _: &PreparedSelectedResidentTerminal = prepared;
+                let _: &DeferredOwnerExitOverride = payload;
+                let _: &u8 = attempt;
+                let _: &u64 = retry_not_before_ms;
+            }
+            Self::LivePanic {
+                prepared,
+                payload,
+                attempt,
+                retry_not_before_ms,
+            } => {
+                let _: &PreparedResidentTerminal = prepared;
+                let _: &LivePanicOwnerExitPayload = payload;
+                let _: &u8 = attempt;
+                let _: &u64 = retry_not_before_ms;
+            }
+            Self::PreparedContainment {
+                prepared,
+                retry_not_before_ms,
+            } => {
+                let _: &PreparedSelectedResidentTerminal = prepared;
+                let _: &u64 = retry_not_before_ms;
+            }
+        }
+        let _: fn(&TerminalCleanupAdmission) =
+            TerminalCleanupAdmission::assert_detached_terminal_field_contract;
+        let _: fn(&PreparedResidentTerminal) =
+            PreparedResidentTerminal::assert_detached_terminal_field_contract;
+        let _: fn(&PreparedSelectedResidentTerminal) =
+            PreparedSelectedResidentTerminal::assert_detached_terminal_field_contract;
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedSelectedRelationshipTraceEvent {
+    fn assert_detached_terminal_field_contract(&self) {
+        match self {
+            Self::Complete => {}
+            Self::Module(event) => {
+                let _: &crate::selected_tracer_event::SelectedTracerEvent = event;
+            }
+            Self::Process(delivery) => {
+                let _: &dreamvm_process::PreparedResidentSignalDelivery = delivery;
+            }
+            Self::Port(event) => {
+                let _: &crate::task::PendingSelectedPortTrace = event;
+            }
+            Self::RoutedPort { sender, frame } => {
+                let _: &dreamvm_node_substrate::HostOpSender = sender;
+                let _: &Option<
+                    dreamvm_node_substrate::selected_port_trace::SelectedPortTraceFrame,
+                > = frame;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedResidentTerminal {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self { cleanup } = self;
+        let _: &PreparedResidentTerminalCleanupOwner = cleanup;
+        let _: fn(&PreparedResidentTerminalCleanupOwner) =
+            PreparedResidentTerminalCleanupOwner::assert_detached_terminal_field_contract;
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedResidentTerminalRecord {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self {
+            pid,
+            directory,
+            attachment,
+            startup_selected,
+            #[cfg(feature = "beam")]
+            birth_seq_trace_installed,
+            force_immediate,
+            host_exit_policy,
+            absorb_holder_drop_panic,
+            #[cfg(feature = "beam")]
+            port_signal_terminal,
+            #[cfg(feature = "beam")]
+            exit_trace_snapshot_pending,
+            #[cfg(feature = "beam")]
+            selected_prefix_drained,
+            #[cfg(feature = "beam")]
+            schedule_exit_entry_published,
+            holder_drop_panic,
+        } = self;
+        let _: &DreamPid = pid;
+        let _: &dreamvm_process::DirectoryGeneration = directory;
+        let _: &PreparedTerminalAttachment = attachment;
+        let _: &bool = startup_selected;
+        #[cfg(feature = "beam")]
+        let _: &bool = birth_seq_trace_installed;
+        let _: &bool = force_immediate;
+        let _: &crate::host_attachment::HostTerminalExitPolicy = host_exit_policy;
+        let _: &bool = absorb_holder_drop_panic;
+        #[cfg(feature = "beam")]
+        let _: &bool = port_signal_terminal;
+        #[cfg(feature = "beam")]
+        let _: &bool = exit_trace_snapshot_pending;
+        #[cfg(feature = "beam")]
+        let _: &bool = selected_prefix_drained;
+        #[cfg(feature = "beam")]
+        let _: &bool = schedule_exit_entry_published;
+        let _: &Option<crate::host_attachment::HostPanic> = holder_drop_panic;
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedResidentTerminalCleanupOwner {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self { storage } = self;
+        let _: &Vec<PreparedResidentTerminalCleanup> = storage;
+        let _: fn(&PreparedResidentTerminalCleanup) =
+            PreparedResidentTerminalCleanup::assert_detached_terminal_field_contract;
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedResidentTerminalCleanup {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self {
+            #[cfg(feature = "beam")]
+            classic_exit,
+            trace_lifecycle,
+            record,
+            halted_reason_retirement,
+            close_state,
+            owner_exit,
+            live_panic_retirement,
+            #[cfg(feature = "beam")]
+            nif_init_retirement,
+            #[cfg(feature = "beam")]
+            birth_plan_retirement,
+            #[cfg(feature = "beam")]
+            ets_clear_retirement,
+            #[cfg(feature = "beam")]
+            ets_fixation_exit,
+            #[cfg(feature = "beam")]
+            trace_callback_retirement,
+            #[cfg(feature = "beam")]
+            active_completion,
+            #[cfg(feature = "beam")]
+            active_reason_replacement,
+            #[cfg(feature = "beam")]
+            active_reason_retirement,
+            #[cfg(feature = "beam")]
+            active_status_replacement,
+            #[cfg(feature = "beam")]
+            exit_traces,
+        } = self;
+        #[cfg(feature = "beam")]
+        let _: &PreparedClassicPortExitProgress = classic_exit;
+        let _: &Option<dreamvm_resources::trace_lifecycle::TraceLifecyclePermit> = trace_lifecycle;
+        let _: &Option<PreparedResidentTerminalRecord> = record;
+        let _: &Option<ExitReason> = halted_reason_retirement;
+        let _: &Option<PreparedSelectedResidentCloseState> = close_state;
+        let _: &Option<dreamvm_process::PreparedSelectedOwnerExit> = owner_exit;
+        let _: &Option<LivePanicOwnerExitPayload> = live_panic_retirement;
+        #[cfg(feature = "beam")]
+        let _: &Option<dreamvm_interp::ResidentCodeMutationRetirement> = nif_init_retirement;
+        #[cfg(feature = "beam")]
+        let _: &Option<crate::resident_store::ColdPendingPlan> = birth_plan_retirement;
+        #[cfg(feature = "beam")]
+        let _: &Option<dreamvm_interp::ResidentEtsClearRetirementOwner> = ets_clear_retirement;
+        #[cfg(feature = "beam")]
+        let _: &Vec<PreparedEtsFixationExit> = ets_fixation_exit;
+        #[cfg(feature = "beam")]
+        let _: &Option<crate::task::ResidentMaterializationSeat> = trace_callback_retirement;
+        #[cfg(feature = "beam")]
+        let _: &Option<crate::run_loop::PendingActiveBeamCompletion> = active_completion;
+        #[cfg(feature = "beam")]
+        let _: &Option<OwnedTerm> = active_reason_replacement;
+        #[cfg(feature = "beam")]
+        let _: &Option<OwnedTerm> = active_reason_retirement;
+        #[cfg(feature = "beam")]
+        let _: &Option<ExitStatusReason> = active_status_replacement;
+        #[cfg(feature = "beam")]
+        let _: &Vec<dreamvm_process::SelectedExitTraceRequest> = exit_traces;
+        let _: fn(&PreparedResidentTerminalRecord) =
+            PreparedResidentTerminalRecord::assert_detached_terminal_field_contract;
+        let _: fn(&PreparedSelectedResidentCloseState) =
+            PreparedSelectedResidentCloseState::assert_detached_terminal_field_contract;
+        // The Process retains live owner-exit reasons in its ordinary root
+        // inventory. These original cleanup fields own detached fanout values
+        // or cancellation-only lower retirement custody, not resumable roots.
+        // Code/ETS retirement owners expose no execution-word projection;
+        // active completion and exit traces own detached canonical values.
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedSelectedResidentTerminal {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self { prepared } = self;
+        let _: &PreparedResidentTerminal = prepared;
+        let _: fn(&PreparedResidentTerminal) =
+            PreparedResidentTerminal::assert_detached_terminal_field_contract;
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedSelectedResidentCloseState {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self {
+            closing,
+            #[cfg(any(feature = "beam", test))]
+            was_application_controller,
+            containment,
+            retry,
+            retry_attempt,
+            #[cfg(feature = "beam")]
+            exit_routes,
+            #[cfg(feature = "beam")]
+            exit_prepare_cursor,
+            #[cfg(feature = "beam")]
+            exit_publish_cursor,
+            #[cfg(feature = "beam")]
+            exit_port_batch,
+            #[cfg(feature = "beam")]
+            scheduler_cleanup_complete,
+            #[cfg(feature = "beam")]
+            schedule_close_handed_off,
+        } = self;
+        let _: &PreparedClosingResident = closing;
+        #[cfg(any(feature = "beam", test))]
+        let _: &bool = was_application_controller;
+        let _: &bool = containment;
+        let _: &Option<PreparedPendingResident> = retry;
+        let _: &u8 = retry_attempt;
+        #[cfg(feature = "beam")]
+        let _: &Option<Vec<SelectedScheduledExitTrace>> = exit_routes;
+        #[cfg(feature = "beam")]
+        let _: &usize = exit_prepare_cursor;
+        #[cfg(feature = "beam")]
+        let _: &usize = exit_publish_cursor;
+        #[cfg(feature = "beam")]
+        let _: &Option<dreamvm_port::PreparedSelectedTracePortBatch> = exit_port_batch;
+        #[cfg(feature = "beam")]
+        let _: &bool = scheduler_cleanup_complete;
+        #[cfg(feature = "beam")]
+        let _: &bool = schedule_close_handed_off;
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedSelectedRelationshipTrace {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self { storage } = self;
+        let _: &Vec<PreparedSelectedRelationshipTraceState> = storage;
+        let _: fn(&PreparedSelectedRelationshipTraceState) =
+            PreparedSelectedRelationshipTraceState::assert_detached_terminal_field_contract;
+    }
+}
+
+#[cfg(feature = "beam")]
+impl PreparedSelectedRelationshipTraceState {
+    fn assert_detached_terminal_field_contract(&self) {
+        let Self {
+            cursor,
+            events,
+            ports,
+            work_charged,
+            clock_modes,
+        } = self;
+        let _: &usize = cursor;
+        let _: &Vec<PreparedSelectedRelationshipTraceEvent> = events;
+        let _: &Option<dreamvm_port::PreparedSelectedTracePortBatch> = ports;
+        let _: &usize = work_charged;
+        let _: &Vec<u32> = clock_modes;
+        let _: fn(&PreparedSelectedRelationshipTraceEvent) =
+            PreparedSelectedRelationshipTraceEvent::assert_detached_terminal_field_contract;
+    }
+}
+
 impl std::ops::Deref for PreparedSelectedResidentTerminal {
     type Target = PreparedSelectedResidentCloseState;
 
@@ -15089,9 +15471,10 @@ pub(crate) fn admit_beam_owner_transfer_inventory(
             TasklessGcBlock::NativeFiber,
         ));
     }
-    // These original detached terminal/trace holders stay borrowed through
-    // admission under the same Store field contract used by ordinary GC.
-    let detached = (
+    // The kernel retains its original detached holders through admission.
+    // This proof classifies their owned roots without granting movement of a
+    // canonical closing route or changing the ordinary resident inventory.
+    let detached = retain_beam_terminal_detached_roots(
         pending_owner_exit,
         deferred_owner_exit,
         pending_relationship_trace,
@@ -15125,13 +15508,7 @@ pub(crate) fn admit_beam_owner_transfer_inventory(
             plan,
         ),
         crate::task::TaskOwnerTransferRootPlan::Hibernate { continuation, plan } => (
-            RootScope::split_hibernate(
-                process,
-                &mut task,
-                native_owner,
-                continuation,
-                authorities,
-            ),
+            RootScope::split_hibernate(process, &mut task, native_owner, continuation, authorities),
             plan,
         ),
     };
@@ -15139,7 +15516,7 @@ pub(crate) fn admit_beam_owner_transfer_inventory(
         .admit(admission)
         .map(drop)
         .map_err(BeamOwnerTransferInventoryRefusal::Inventory);
-    let _ = detached;
+    detached.retain();
     result
 }
 
@@ -95921,9 +96298,9 @@ mod tests {
             })
             .expect("the relationship fixture initializes under its resident heap");
         lease.replace_execution_for_test(crate::resident_store::ResidentExecution::Active(
-            crate::resident_store::ActiveExecution::Beam(crate::resident_store::BeamTaskOwner::new(crate::Task::new(
-                pid, interp, module,
-            ))),
+            crate::resident_store::ActiveExecution::Beam(
+                crate::resident_store::BeamTaskOwner::new(crate::Task::new(pid, interp, module)),
+            ),
         ));
     }
 
@@ -98049,9 +98426,9 @@ mod tests {
             InterpreterProcess::new_in_term_scope(pid.clone(), heap)
         });
         lease.replace_execution_for_test(crate::resident_store::ResidentExecution::Active(
-            crate::resident_store::ActiveExecution::Beam(crate::resident_store::BeamTaskOwner::new(crate::Task::new(
-                pid, interp, activated,
-            ))),
+            crate::resident_store::ActiveExecution::Beam(
+                crate::resident_store::BeamTaskOwner::new(crate::Task::new(pid, interp, activated)),
+            ),
         ));
     }
 
@@ -102432,7 +102809,8 @@ impl PendingSelectedRootlessTrace {
         } = self;
         let relationship_call =
             relationship_call.map(dreamvm_interp::ResidentProcessBifCall::into_owner_transfer);
-        let port_call = port_call.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
+        let port_call =
+            port_call.map(dreamvm_interp::ResidentPortSettlementRequest::into_owner_transfer);
         let port_start = port_start.map(PendingSelectedPortStart::into_owner_transfer);
         PendingSelectedRootlessTraceFlight {
             lifecycle,
@@ -102479,7 +102857,8 @@ impl PendingSelectedRootlessTraceFlight {
         } = self;
         let relationship_call =
             relationship_call.map(dreamvm_interp::ResidentProcessBifCallTransfer::restore);
-        let port_call = port_call.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
+        let port_call =
+            port_call.map(dreamvm_interp::ResidentPortSettlementRequestTransfer::restore);
         let port_start = port_start.map(PendingSelectedPortStartFlight::restore);
         PendingSelectedRootlessTrace {
             lifecycle,
@@ -102520,16 +102899,144 @@ pub(crate) struct PendingSelectedPortStartFlight {
 #[cfg(feature = "beam")]
 impl PendingSelectedPortStart {
     pub(crate) fn into_owner_transfer(self) -> PendingSelectedPortStartFlight {
-        let Self { identity, handle, armed, caller, resume_ip, out, linked, routes, error, host_panicked, incident } = self;
-        let armed = armed.map(dreamvm_interp::ArmedResidentPortSettlementRequest::into_owner_transfer);
-        PendingSelectedPortStartFlight { identity, handle, armed, caller, resume_ip, out, linked, routes, error, host_panicked, incident }
+        let Self {
+            identity,
+            handle,
+            armed,
+            caller,
+            resume_ip,
+            out,
+            linked,
+            routes,
+            error,
+            host_panicked,
+            incident,
+        } = self;
+        let armed =
+            armed.map(dreamvm_interp::ArmedResidentPortSettlementRequest::into_owner_transfer);
+        PendingSelectedPortStartFlight {
+            identity,
+            handle,
+            armed,
+            caller,
+            resume_ip,
+            out,
+            linked,
+            routes,
+            error,
+            host_panicked,
+            incident,
+        }
     }
 }
 #[cfg(feature = "beam")]
 impl PendingSelectedPortStartFlight {
     pub(crate) fn restore(self) -> PendingSelectedPortStart {
-        let Self { identity, handle, armed, caller, resume_ip, out, linked, routes, error, host_panicked, incident } = self;
+        let Self {
+            identity,
+            handle,
+            armed,
+            caller,
+            resume_ip,
+            out,
+            linked,
+            routes,
+            error,
+            host_panicked,
+            incident,
+        } = self;
         let armed = armed.map(dreamvm_interp::ArmedResidentPortSettlementRequestTransfer::restore);
-        PendingSelectedPortStart { identity, handle, armed, caller, resume_ip, out, linked, routes, error, host_panicked, incident }
+        PendingSelectedPortStart {
+            identity,
+            handle,
+            armed,
+            caller,
+            resume_ip,
+            out,
+            linked,
+            routes,
+            error,
+            host_panicked,
+            incident,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+pub(crate) struct PendingSelectedRevokedSpawnFlight {
+    trace: PendingSelectedRootlessTraceFlight,
+    trace_arguments: Option<dreamvm_term::OwnedTerm>,
+    reply_tag: Option<dreamvm_term::OwnedTerm>,
+    monitor_tag: Option<dreamvm_term::OwnedTerm>,
+    routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    target_routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    ordinary_routes: Vec<dreamvm_trace::registry::SelectedProcTraceRoute>,
+    inheritance: Option<dreamvm_trace::registry::SelectedLinkTraceInheritance>,
+    child_trace: Option<dreamvm_trace::registry::PreparedSelectedLinkTraceTarget>,
+    unused_intent: Option<dreamvm_process::SpawnIntent>,
+    containment: Option<PreparedRunningProcessBifContainment>,
+}
+#[cfg(feature = "beam")]
+impl PendingSelectedRevokedSpawn {
+    pub(crate) fn into_owner_transfer(self) -> PendingSelectedRevokedSpawnFlight {
+        let Self {
+            trace,
+            trace_arguments,
+            reply_tag,
+            monitor_tag,
+            routes,
+            target_routes,
+            ordinary_routes,
+            inheritance,
+            child_trace,
+            unused_intent,
+            containment,
+        } = self;
+        let trace = trace.into_owner_transfer();
+        PendingSelectedRevokedSpawnFlight {
+            trace,
+            trace_arguments,
+            reply_tag,
+            monitor_tag,
+            routes,
+            target_routes,
+            ordinary_routes,
+            inheritance,
+            child_trace,
+            unused_intent,
+            containment,
+        }
+    }
+}
+#[cfg(feature = "beam")]
+impl PendingSelectedRevokedSpawnFlight {
+    pub(crate) fn restore(self) -> PendingSelectedRevokedSpawn {
+        let Self {
+            trace,
+            trace_arguments,
+            reply_tag,
+            monitor_tag,
+            routes,
+            target_routes,
+            ordinary_routes,
+            inheritance,
+            child_trace,
+            unused_intent,
+            containment,
+        } = self;
+        let trace = trace.restore();
+        PendingSelectedRevokedSpawn {
+            trace,
+            trace_arguments,
+            reply_tag,
+            monitor_tag,
+            routes,
+            target_routes,
+            ordinary_routes,
+            inheritance,
+            child_trace,
+            unused_intent,
+            containment,
+        }
     }
 }

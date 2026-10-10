@@ -5874,3 +5874,24 @@ detached-field classification. It borrows only metadata and performs no root
 visitor, resident scan or alternate inventory. Pending terminal and trace
 owners additionally require their owning kernel's detached authority before
 complete migration admission can treat those holders as root-free.
+
+The kernel mints a borrowed detached-root authority for the exact original
+pending terminal, deferred terminal and relationship-trace holders. Its
+exhaustive field contract preserves the Process-owned live reason root and
+classifies fanout values and lower cancellation-only retirement owners as
+detached. The token retains the original exclusive borrows through inventory
+admission; it grants no route, seat, lifecycle or execution permission.
+Postclaim terminal close state still carries canonical Closing authority and
+original Store reservations. Marked code-retirement and materialization
+owners separately require their opaque whole transfer and source inverse;
+the detached proof neither grants Send nor replaces those custody joins.
+
+Nested mailbox-await completion custody moves the original call, reply alias,
+monitor and timeout progress without a lexical execution capability. Its
+singleton owner retains the original empty allocation in source-local inverse
+storage. Target admission prepares the corresponding empty allocation before
+consuming the heap receipt, and restoration rejoins each original holder at its
+original materialization ordinal. Revoked local-spawn custody similarly
+preserves the original relationship trace, retirement sources and containment
+receipt without replaying their effects. Destination seat rebinding remains
+the responsibility of the complete Store handoff.
