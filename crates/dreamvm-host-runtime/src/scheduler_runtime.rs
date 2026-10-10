@@ -160,8 +160,10 @@ pub trait SchedulerRuntimeService: Send + 'static {
     /// Create the service instance driven by one sibling scheduler worker.
     ///
     /// The runtime calls this once per sibling after the primary service has
-    /// booted and before that worker begins running scheduler slots. Returning
-    /// `None` keeps the service primary-only, which is the default. A service
+    /// booted and before the worker service receives its first drive call.
+    /// Sibling scheduler slots already run during primary boot to serve ordinary
+    /// boot descendants. Returning `None` keeps the service primary-only,
+    /// which is the default. A service
     /// that coordinates scheduler-owned work across a topology can return a
     /// lightweight worker instance sharing only the state that coordinator
     /// needs.
@@ -817,10 +819,14 @@ impl SchedulerRuntime {
                 let mut service = match boot {
                     Ok(Ok(service)) => service,
                     Ok(Err(source)) => {
+                        #[cfg(feature = "beam")]
+                        scheduler.begin_vm_shutdown();
                         let _ = boot_tx.send(Err(SchedulerRuntimeStartError::Service { source }));
                         return;
                     }
                     Err(_) => {
+                        #[cfg(feature = "beam")]
+                        scheduler.begin_vm_shutdown();
                         let _ = boot_tx.send(Err(SchedulerRuntimeStartError::Runtime(
                             SchedulerRuntimeError::SchedulerBootPanicked,
                         )));
@@ -836,6 +842,8 @@ impl SchedulerRuntime {
                     let worker = match worker {
                         Ok(worker) => worker,
                         Err(_) => {
+                            #[cfg(feature = "beam")]
+                            scheduler.begin_vm_shutdown();
                             if let Some(service) = service.take() {
                                 service.abort(&mut scheduler, &drive_handle);
                             }
@@ -846,6 +854,8 @@ impl SchedulerRuntime {
                         }
                     };
                     if start.send(worker).is_err() {
+                        #[cfg(feature = "beam")]
+                        scheduler.begin_vm_shutdown();
                         if let Some(service) = service.take() {
                             service.abort(&mut scheduler, &drive_handle);
                         }
