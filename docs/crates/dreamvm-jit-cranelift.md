@@ -1842,8 +1842,11 @@ publishes the same BEAM source as a distinct callable generation, and uses
 the committed purge driver through the scheduler's ordinary purge protocol.
 It checks the retained old generation, soft-purge refusal while its invocation
 lives, resumed exact Fibonacci result, and soft-purge success after return.
-Hard-purge interruption of a suspended native control remains separate
-qualification; binding-only purge laws do not establish that runtime path.
+The companion hard-purge law keeps the actual service live while the real
+purger retires the original old-code resident. It then closes the original
+binding directory and checks that the exact binding has no surviving
+continuation owner. Neither law claims physical text unmapping while another
+same-source owner may retain the shared artifact.
 
 Integer artifact preparation first completes canonical lowering and seals its
 statepoints. Only eligible products compute the actual helper and BIF ABI

@@ -299,12 +299,13 @@ The executable SHA-256 is
 Replay commands, timing logs and the raw profile remain outside Git under the
 external evidence directory's `boot-selected` names.
 
-## Retained native identity cut
+## Existing native admission cut
 
-Native requests retain their original immutable source namespace for parent
-publication, and existing build rows join before canonical preparation. The
-original owner checks, close mutex, waiter reservations and cold ABI
-qualification remain unchanged. Focused actual execution, overflow, capacity
+Existing build rows join before canonical preparation. The original owner
+checks, close mutex, waiter reservations and cold ABI qualification remain
+unchanged. A simultaneous request-local namespace snapshot establishes no
+benefit: source inspection confirms the existing semantic identity accessor
+copies scalar facts rather than hashing, so the extra snapshot is removed. Focused actual execution, overflow, capacity
 fallback, deduplication and reservation laws pass.
 
 The same interleaved fib 35 comparison returns 9227465 for all subjects.
@@ -320,3 +321,41 @@ The executable SHA-256 is
 `c72045bad7dfa36c98b0918f891195ebae6cd0b7aa3904021ab561fe9e3241dc`.
 Raw samples and profiles remain outside Git under `hash-cut` names. No native
 default activation or full preflight acceptance is claimed.
+
+## Eligible-product ABI qualification
+
+Integer preparation now lowers and seals a source before qualifying the actual
+helper and BIF ABI inventories. Rejected heads no longer pay that hashing cost;
+eligible artifact keys still use actual producer facts. Store validation also
+consumes its first exact fresh route instead of resolving it again. Affected
+Store and artifact laws pass, including actual native yield/resume, overflow,
+capacity fallback and suspended-native reload with ordinary soft purge.
+
+Three matched interleaved rounds retain unchanged workloads and answers:
+
+| Command time | Previous selected candidate | New candidate | Pre-arc | OTP | Recovery ceiling |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Fib 35 | 1.245 s | 0.300 s | 0.099 s | 0.138 s | 0.138 s |
+| Ring, processes 1000, hops 100000 | 4.469 s | 3.162 s | 0.163 s | 0.111 s | 0.163 s |
+| Gen_server, requests 10000 | 5.239 s | 1.948 s | 0.204 s | 0.097 s | 0.204 s |
+
+Fib samples are 0.295, 0.300 and 0.366 seconds. Ring samples are 3.162,
+3.162 and 3.163 seconds; gen_server samples are 1.936, 1.948 and 1.966
+seconds. Fib improves 4.15-fold over the preceding selected candidate but
+remains 2.17 times above its ceiling. The rejected-head change removes much
+of the newly introduced native-tier message cost. Ring is near the accepted
+interpreter baseline measured alongside it (3.194 seconds); gen_server still
+regresses against its paired 1.770-second interpreter baseline. Neither message
+row meets the recovery ceiling. The two changes are measured together, so no
+independent route-validation speedup is claimed.
+
+A follow-up user-cycle profile records 342 samples with none lost. Entry-thread
+ABI hashing no longer dominates. Main-thread SHA-256, scheduler identity and
+route work, hash-map insertion and generated text remain visible. These are
+coarse attribution to guide the next cut, not individual acceptance metrics.
+
+The executable SHA-256 is
+`424d41bf8e305e8b350ef4297e0fb42e93e50afa8d2253e6a716780d2c15a945`.
+Raw measurements and profiles remain outside Git under `rejection-cut` names.
+The ordinary product default remains interpreter-only. Full recovery and
+native default qualification remain open.

@@ -2802,6 +2802,170 @@ mod tests {
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_native_reload_hard_purge() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let reload = lowered_fixture_module("fib", &bifs);
+        let purge_module = lowered_fixture_module("purge_live_frame", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider
+            .upgrade()
+            .expect("original construction retains service");
+        let waiter = pending(service.request_module(
+            &module,
+            Arc::new(bifs.clone()),
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        for name in ["otp/erlang", "otp/erts_internal"] {
+            let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+                .expect("parse pinned purge wrapper");
+            let module =
+                dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower pinned purge wrapper");
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .expect("activate pinned purge wrapper");
+        }
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original joined callable publication");
+        let function = scheduler.atom_table().intern("fib").expect("fib atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[erly_etf::Term::Integer(26)])
+            .expect("original direct entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original CLI boot-driver entry");
+        execution_word_invocation::observation::begin(source, 256);
+        for _ in 0..1000 {
+            scheduler.run_one();
+            if execution_word_invocation::observation::snapshot().exits[1] > 0 {
+                break;
+            }
+        }
+        assert!(execution_word_invocation::observation::snapshot().exits[1] > 0);
+        let old_identity = scheduler
+            .code_server()
+            .callable_generation_snapshot(
+                &erly_symbols::Atom::known("fib"),
+                dreamvm_code_server::ModuleGeneration::Current,
+            )
+            .expect("original current callable");
+        scheduler
+            .activate_portable_module(reload)
+            .expect("same-source joined reload");
+        let old = scheduler
+            .code_server()
+            .callable_generation_snapshot(
+                &erly_symbols::Atom::known("fib"),
+                dreamvm_code_server::ModuleGeneration::Old,
+            )
+            .expect("original callable becomes old");
+        assert!(
+            old.live_leases > 0,
+            "original suspended invocation retains old callable"
+        );
+        assert_eq!(old.code_server, old_identity.code_server);
+        assert_eq!(old.generation, old_identity.generation);
+        let purge_owner = scheduler
+            .activate_portable_module(purge_module)
+            .expect("real purge driver");
+        let service = provider.upgrade().expect("original lifecycle owner");
+        let continuation_binding = {
+            let state = lock(&service.inner.state);
+            state
+                .bindings
+                .iter()
+                .find_map(|slot| match slot {
+                    BindingSlot::Owned(binding) => Some(Arc::downgrade(binding)),
+                    _ => None,
+                })
+                .expect("actual native continuation binding")
+        };
+        assert!(
+            continuation_binding.upgrade().is_some(),
+            "exact original binding is live before purge"
+        );
+        let purge = scheduler
+            .atom_table()
+            .intern("do_purge")
+            .expect("purge atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                purge,
+                &[erly_etf::Term::Atom(erly_symbols::Atom::known("fib"))],
+            )
+            .expect("real hard purge argument");
+        let driver = scheduler.spawn_activated_module(purge_owner, entry, Default::default());
+        let mut driver_finished = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, _) if owner == pid => {
+                    panic!("old native invocation completed normally before hard purge");
+                }
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == driver => {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("hard purge verdict"),
+                        erly_etf::Term::Atom(erly_symbols::Atom::known("true"))
+                    );
+                    driver_finished = true;
+                }
+                RunResult::Exception(owner, error) if owner == driver => {
+                    panic!("hard purge driver raised {error:?}")
+                }
+                _ => {}
+            }
+            if driver_finished && !scheduler.test_contains_resident(&pid) {
+                assert!(
+                    continuation_binding.upgrade().is_some(),
+                    "live service still owns exact original binding directory entry"
+                );
+                service.close();
+                drop(service);
+                assert!(
+                    continuation_binding.upgrade().is_none(),
+                    "retired invocation retains no binding after original directory close"
+                );
+                assert!(
+                    scheduler
+                        .code_server()
+                        .callable_generation_snapshot(
+                            &erly_symbols::Atom::known("fib"),
+                            dreamvm_code_server::ModuleGeneration::Old
+                        )
+                        .is_none()
+                );
+                return;
+            }
+        }
+        panic!(
+            "actual hard purge did not retire original native invocation within bounded scheduler steps"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[test]
     fn real_fib_service_bindings_reuse_exact_generations_and_retire_after_last_activation() {
         use dreamvm_code_server::{ModuleGeneration, NativeGenerationBindingRejection};

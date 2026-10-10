@@ -6,13 +6,14 @@ divided by DREAM.
 
 ## Current C1/C3 product
 
-Selected native execution now joins original callable admission on the CLI
-boot-driver path. Its matched fib 35 median falls from 16.011 to 1.254 seconds,
-but remains 9.02 times above the 0.139-second recovery ceiling. Narrow actual
-execution, yield/resume and deoptimization laws pass. The profile identifies
-repeated immutable module and ABI hashing as the next CPU owner. This does not
-accept performance recovery or default JIT activation. The
-[current evidence](runs/c1-c3-current-runtime-2026-10-09.md)
+Selected native execution joins original callable admission on the CLI
+boot-driver path. Qualifying ABI fingerprints only after successful lowering
+reduces matched fib 35 time from 1.245 to 0.300 seconds, still 2.17 times above
+the 0.138-second recovery ceiling. Actual native execution, yield/resume,
+deoptimization and reload/soft-purge checks pass. Selected ring is near its
+paired interpreter baseline; gen_server still regresses. Neither meets its
+recovery ceiling. These results do not accept recovery or default JIT
+activation. The [current evidence](runs/c1-c3-current-runtime-2026-10-09.md)
 retains the matched comparison and qualification.
 
 The [current-runtime measurement](runs/c1-c3-current-runtime-2026-10-09.md)
