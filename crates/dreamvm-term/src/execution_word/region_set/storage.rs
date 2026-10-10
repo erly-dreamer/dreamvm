@@ -45290,112 +45290,6 @@ impl RegionSetOwner {
         })
     }
 
-    // Observation only at the original replacement fallback. This performs no
-    // admission and does not choose or change the writer.
-    #[cfg(feature = "term-build-replacement-diagnostic")]
-    fn record_term_build_replacement_diagnostic(
-        source: &LiveB5Source<'_>,
-        roots: &[ExecutionWord],
-        plan: &PreparedTermBuild,
-        record_kinds: &[DescriptorRecordKind],
-    ) {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        static TOTAL: AtomicU64 = AtomicU64::new(0);
-        // Exclusive reasons: tuple-update unsupported, other unsupported,
-        // young capacity, cold capacity, typed bytes, unexpected fitting,
-        // diagnostic layout unavailable. Families are overlapping observations.
-        static REASONS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-        static FAMILIES: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
-        static PREFIX_WORDS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
-        let tuple_update = plan
-            .nodes
-            .iter()
-            .any(|node| matches!(node, TermBuildNode::TupleUpdate { .. }));
-        let families = [
-            tuple_update,
-            plan.nodes
-                .iter()
-                .any(|node| matches!(node, TermBuildNode::NativeRecordUpdate { .. })),
-            plan.nodes
-                .iter()
-                .any(|node| matches!(node, TermBuildNode::Float { .. })),
-            plan.nodes.iter().any(|node| {
-                matches!(
-                    node,
-                    TermBuildNode::Port { .. } | TermBuildNode::Resource { .. }
-                )
-            }),
-            plan.active_writable_alias.is_some(),
-        ];
-        let descriptor = source.descriptor;
-        let young_needed = descriptor.young_len.checked_add(plan.direct_words);
-        let cold_needed = descriptor.cold_len.checked_add(plan.cold_descriptors);
-        // Reuse the already prepared record-kind prefix. Only calculate the
-        // physical append extent; no second plan or record inventory is built.
-        let byte_needed = (|| {
-            let end = if descriptor.cold_len == 0 {
-                source.direct.through_cold_slots.size()
-            } else {
-                let last = source.record_pointer(descriptor.cold_len - 1).ok()?.1;
-                last.offset.checked_add(last.kind.layout().size())?
-            };
-            let mut layout = Layout::from_size_align(end, source.allocation.align()).ok()?;
-            for kind in record_kinds.get(descriptor.cold_len..)? {
-                layout = layout.extend(kind.layout()).ok()?.0;
-            }
-            Some(layout.pad_to_align().size())
-        })();
-        let supported = Self::term_tail_plan_supported(roots, plan);
-        // Capacity refusal takes precedence in the diagnostic classification:
-        // an unsupported family counts as a forced rewrite only if it fits.
-        let reason = if young_needed.is_none_or(|needed| needed > descriptor.young_capacity) {
-            2
-        } else if cold_needed.is_none_or(|needed| needed > descriptor.cold_capacity) {
-            3
-        } else {
-            match byte_needed {
-                Some(needed) if needed > source.allocation.size() => 4,
-                Some(_) if !supported => usize::from(!tuple_update),
-                Some(_) => 5,
-                None => 6,
-            }
-        };
-        REASONS[reason].fetch_add(1, Ordering::Relaxed);
-        let prefix_words = descriptor.young_len.saturating_add(descriptor.old_len);
-        PREFIX_WORDS[reason].fetch_add(
-            u64::try_from(prefix_words).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        for (counter, present) in FAMILIES.iter().zip(families) {
-            if present {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let n = TOTAL.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= 32 {
-            eprintln!(
-                "term-build-replacement n={n} reason={reason} families={families:?} supported={supported} young_needed={young_needed:?} young_capacity={} cold_needed={cold_needed:?} cold_capacity={} bytes_needed={byte_needed:?} bytes_capacity={}",
-                descriptor.young_capacity,
-                descriptor.cold_capacity,
-                source.allocation.size()
-            );
-        }
-        if n.is_power_of_two() {
-            let reasons = REASONS
-                .each_ref()
-                .map(|counter| counter.load(Ordering::Relaxed));
-            let family_counts = FAMILIES
-                .each_ref()
-                .map(|counter| counter.load(Ordering::Relaxed));
-            let prefix_words = PREFIX_WORDS
-                .each_ref()
-                .map(|counter| counter.load(Ordering::Relaxed));
-            eprintln!(
-                "term-build-replacement-summary n={n} reasons={reasons:?} families={family_counts:?} prefix_words={prefix_words:?}"
-            );
-        }
-    }
-
     fn prepare_term_build_candidate(
         &self,
         lease: &SchedulerTermLease,
@@ -45512,13 +45406,6 @@ impl RegionSetOwner {
         if record_kinds.len() != cold_len {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
-        #[cfg(feature = "term-build-replacement-diagnostic")]
-        Self::record_term_build_replacement_diagnostic(
-            &source,
-            existing_roots,
-            &plan,
-            &record_kinds,
-        );
         // New records consume the source's existing typed-record reserve.
         let record_reserve = source
             .remaining_record_reserve_after(&record_kinds[source.descriptor.cold_len..])

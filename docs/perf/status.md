@@ -144,6 +144,21 @@ unchanged moving fallback. The current profile does not identify how much of
 its replacement cost comes from this recipe; that observation precedes
 implementation selection.
 
+The bounded Mix replacement diagnostic rejects tuple updates as this rebuild's
+next explanation: its latest snapshot contains none. At the 8,192-replacement
+snapshot, 7,718 builds are physically fitting but unsupported, and 7,013 contain
+Float recipes. Every replacement added between the 4,096 and 8,192 snapshots
+contains Float. Unsupported fitting replacements account for about 744 million
+existing prefix words, compared with about 1.54 million at word/slot misses.
+These are observed source extents, not CPU costs or final run totals. The
+current term-tail writer excludes Float despite the existing canonical typed
+float descriptor. The selected next cut admits those results through that
+original writer, retaining nonfinite rejection, slot/byte limits, accounting
+and complete-root moving fallback. No-op has few Float recipes and still
+needs separate attribution of its unsupported fitting imports and builds.
+The diagnostic is deleted after the unchanged Mix correctness checks pass;
+raw bounded observations remain external.
+
 The current ring evidence challenges the uniform request/result protocol on
 ordinary operations. Disassembly proves kilobyte-sized control-carrier moves
 around a message containing only three heap words. Keeping the RunLease alive
