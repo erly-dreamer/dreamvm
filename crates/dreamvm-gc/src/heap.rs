@@ -7872,7 +7872,10 @@ impl PreparedProcessRegionMapUpdatePoint {
     /// slots, but installing the receipt still requires fresh publication
     /// qualification; a stale receipt must return its original promotion.
     #[doc(hidden)]
-    pub fn visit_roots_mut(&mut self, mut visit: impl FnMut(&mut ExecutionWord)) {
+    pub fn visit_roots_mut<'roots>(
+        &'roots mut self,
+        mut visit: impl FnMut(&'roots mut ExecutionWord),
+    ) {
         for root in &mut self.local_roots {
             visit(root);
         }
