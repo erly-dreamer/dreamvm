@@ -213,8 +213,10 @@ mod transfer_tests {
         let module = Atom::known("cohort_registry");
         let mut original = Vec::with_capacity(7);
         original.push(Dest::Name(name.clone()));
-        original.push(Dest::global(13_i64).unwrap());
-        original.push(Dest::via(module.clone(), 29_i64).unwrap());
+        original.push(Dest::global(13_i64).unwrap_or_else(|_| panic!("integer global recipe")));
+        original.push(
+            Dest::via(module.clone(), 29_i64).unwrap_or_else(|_| panic!("integer via recipe")),
+        );
         let original_pointer = original.as_ptr();
         let original_capacity = original.capacity();
         let forward = DestCohortForward::prepare(&original).unwrap();

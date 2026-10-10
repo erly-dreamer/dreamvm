@@ -95952,13 +95952,16 @@ mod tests {
                             PendingResidentSendOutcome,
                         };
                         let mut servers = Vec::with_capacity(7);
-                        servers.push(dreamvm_messaging::Dest::global(17_i64).unwrap());
+                        servers.push(
+                            dreamvm_messaging::Dest::global(17_i64)
+                                .unwrap_or_else(|_| panic!("integer global recipe")),
+                        );
                         servers.push(
                             dreamvm_messaging::Dest::via(
                                 erly_symbols::Atom::known("flight_registry"),
                                 23_i64,
                             )
-                            .unwrap(),
+                            .unwrap_or_else(|_| panic!("integer via recipe")),
                         );
                         let pointer = (servers.as_ptr() as usize, servers.capacity());
                         let plan = dreamvm_term::PreparedTermBuildPlan::build(0, |builder, _| {

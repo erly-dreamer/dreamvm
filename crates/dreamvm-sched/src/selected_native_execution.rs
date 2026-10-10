@@ -129,8 +129,8 @@ impl<'store> SelectedNativeRunLease<'store> {
     pub fn with_native_local_call_entry<R>(
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
-        callback: impl for<'loan> FnOnce(
-            dreamvm_interp::NativeLocalCallLoan<'loan, crate::LatencyPolicy>,
+        callback: impl for<'loan, 'heap> FnOnce(
+            dreamvm_interp::NativeLocalCallLoan<'loan, 'heap, crate::LatencyPolicy>,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
         self.lease
