@@ -1645,6 +1645,10 @@ impl ChildRequestSender {
     /// Forward an original receiver-owned request without admitting a new
     /// lifecycle operation after the shared shutdown gate seals.
     #[cfg(feature = "beam")]
+    #[allow(
+        clippy::result_large_err,
+        reason = "failed forwarding returns the original admitted request without a new allocation or lifecycle admission"
+    )]
     pub(crate) fn forward_admitted(
         &self,
         request: SpawnChildRequest,

@@ -1498,12 +1498,20 @@ pub(crate) enum ResidentBodyTransferStoreRootAuthority<'roots> {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "cold forward preparation retains original Task storage inline before withdrawal"
+)]
 pub(crate) enum ResidentBodyExecutionForward {
     ActiveTask(crate::task::TaskOwnerTransferStorage<crate::LatencyPolicy>),
     PendingBeam,
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "source rollback retains preadmitted original Task storage inline for allocation-free restoration"
+)]
 pub(crate) enum ResidentBodyExecutionInverse {
     ActiveTask {
         outer: Vec<Task<crate::LatencyPolicy>>,
@@ -1519,6 +1527,10 @@ enum ResidentBodyExecutionSeatStorage {
 }
 
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "cold flight retains the complete original Task inline without allocating after withdrawal"
+)]
 pub(crate) enum ResidentBodyExecutionTransfer {
     ActiveTask(crate::task::TaskOwnerTransfer<crate::LatencyPolicy>),
     PendingBeam(SpawnIntent, Option<PendingBeamSeqTrace>),

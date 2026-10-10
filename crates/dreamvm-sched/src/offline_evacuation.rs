@@ -372,6 +372,10 @@ pub(crate) struct SourceMigration {
     pub(crate) phase: SourceMigrationPhase,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "cold migration phases retain original refused custody and preadmitted inverse storage without allocating during rollback"
+)]
 pub(crate) enum SourceMigrationPhase {
     Awaiting(crate::resident_store::ResidentBodyOwnerRollbackStorage),
     CommitAck {
