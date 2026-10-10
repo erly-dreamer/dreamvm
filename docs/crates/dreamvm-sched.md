@@ -5885,6 +5885,14 @@ shared birth sender for the current physical home. The drive gate, cleanup
 ticket and acknowledgement move unchanged; a stale generation retains its
 original terminal disposition rather than addressing a replacement child.
 
+Original distribution receiver fronts remain retained while the canonical PID
+route is Moving or its local arrival installation is gated. They re-resolve the
+same event after release instead of treating the temporarily absent body as a
+dead recipient. Accepted native timer arm, settlement, commit and access use
+the original canonical live generation, which includes Moving and a sibling
+home. Their payload is detached, and their original wheel remains the sole
+arming and cancellation owner; process movement does not transfer that wheel.
+
 ### Original resident body allocation during owner transfer
 
 The Store migration carrier preserves either the original active BEAM Task or

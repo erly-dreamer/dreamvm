@@ -76984,12 +76984,14 @@ impl ProcessKernel {
                 return;
             }
         };
+        // The canonical live generation includes a moving or sibling owner.
+        // This accepted source owns only detached payloads; its original wheel
+        // remains the arming and cancellation authority after process movement.
         if self
             .state()
             .pid_directory_handle()
             .directory_generation(&owner)
             != Some(generation)
-            || !self.contains_resident(&owner)
             || timer_ref
                 .local_parts(self.state().identity_domain())
                 .is_none()
@@ -77425,7 +77427,6 @@ impl ProcessKernel {
             .pid_directory_handle()
             .directory_generation(&owner)
             != Some(generation)
-            || !self.contains_resident(&owner)
         {
             if let Some(ack) = ack {
                 ack.complete(Err(ProcessEffectError::ProcessGone));
@@ -77533,7 +77534,6 @@ impl ProcessKernel {
             .pid_directory_handle()
             .directory_generation(&owner)
             != Some(generation)
-            || !self.contains_resident(&owner)
         {
             return;
         }
@@ -77582,7 +77582,6 @@ impl ProcessKernel {
             .pid_directory_handle()
             .directory_generation(&owner)
             != Some(generation)
-            || !self.contains_resident(&owner)
         {
             if let Some(ack) = ack {
                 ack.complete(Err(ProcessEffectError::ProcessGone));

@@ -11231,7 +11231,10 @@ impl Scheduler {
                 self.apply_selected_nodedown_event(event, primary)
             }
             DistEvent::Send { to, message } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 self.publish_selected_dist_message(to, message.clone())
@@ -11244,7 +11247,10 @@ impl Scheduler {
                 let Some(RegName::Pid(target)) = self.kernel.services.whereis_name(&name) else {
                     return Ok(());
                 };
-                if self.forward_dist_event_to_owner(&event, &target) {
+                if match self.forward_dist_event_to_owner(&event, &target) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 self.publish_selected_dist_message(&target, message.clone())
@@ -11289,7 +11295,10 @@ impl Scheduler {
                         }
                     };
                 };
-                if self.forward_dist_event_to_owner(&event, &target) {
+                if match self.forward_dist_event_to_owner(&event, &target) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 let priority = self.kernel.state().is_priority_alias(alias);
@@ -11302,7 +11311,10 @@ impl Scheduler {
                 envelope,
                 link_exit,
             } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_exit(
@@ -11359,7 +11371,10 @@ impl Scheduler {
                 let Some(RegName::Pid(target)) = self.kernel.services.whereis_name(&name) else {
                     return Ok(());
                 };
-                if self.forward_dist_event_to_owner(&event, &target) {
+                if match self.forward_dist_event_to_owner(&event, &target) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_exit(
@@ -11415,7 +11430,10 @@ impl Scheduler {
                     return Ok(());
                 };
                 let (target, priority) = target.into_parts();
-                if self.forward_dist_event_to_owner(&event, &target) {
+                if match self.forward_dist_event_to_owner(&event, &target) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_exit(
@@ -11461,7 +11479,10 @@ impl Scheduler {
                 }
             }
             DistEvent::Link { to, from } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_link(to, from) {
@@ -11483,7 +11504,10 @@ impl Scheduler {
                 }
             }
             DistEvent::SetGroupLeader { to, leader } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_group_leader(to, leader) {
@@ -11510,7 +11534,10 @@ impl Scheduler {
                 ref_,
                 by,
             } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_monitor(to, by, ref_) {
@@ -11532,7 +11559,10 @@ impl Scheduler {
                 }
             }
             DistEvent::DemonitorP { to, ref_ } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_demonitor(to, ref_) {
@@ -11622,7 +11652,10 @@ impl Scheduler {
             } => {
                 let outcome = match recipient {
                     DistMonitorRecipient::Process(target) => {
-                        if self.forward_dist_event_to_owner(&event, target) {
+                        if match self.forward_dist_event_to_owner(&event, target) {
+                            Ok(forwarded) => forwarded,
+                            Err(()) => return Err(event),
+                        } {
                             return Ok(());
                         }
                         self.kernel.publish_selected_dist_monitor_exit(
@@ -11864,7 +11897,10 @@ impl Scheduler {
                 link,
                 monitor,
             } => {
-                if self.forward_dist_event_to_owner(&event, child) {
+                if match self.forward_dist_event_to_owner(&event, child) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 self.kernel.rollback_selected_dist_spawn_reply(
@@ -11885,7 +11921,10 @@ impl Scheduler {
                 link,
                 monitor,
             } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 let result = if *ok {
@@ -11930,7 +11969,10 @@ impl Scheduler {
                 }
             }
             DistEvent::Unlink { to, from, id } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_unlink(to, from, *id) {
@@ -11952,7 +11994,10 @@ impl Scheduler {
                 }
             }
             DistEvent::UnlinkAck { to, from, id } => {
-                if self.forward_dist_event_to_owner(&event, to) {
+                if match self.forward_dist_event_to_owner(&event, to) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 match self.kernel.publish_selected_dist_unlink_ack(to, from, *id) {
@@ -12022,7 +12067,10 @@ impl Scheduler {
                 {
                     return Ok(());
                 }
-                if self.forward_dist_event_to_owner(&event, sender) {
+                if match self.forward_dist_event_to_owner(&event, sender) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 if !self.kernel.resident_is_alive(sender) {
@@ -12054,7 +12102,10 @@ impl Scheduler {
                 if self.local_pid_key(sus_pid).is_none() || !self.is_local_port(dist_port) {
                     return Ok(());
                 }
-                if self.forward_dist_event_to_owner(&event, sus_pid) {
+                if match self.forward_dist_event_to_owner(&event, sus_pid) {
+                    Ok(forwarded) => forwarded,
+                    Err(()) => return Err(event),
+                } {
                     return Ok(());
                 }
                 self.kernel
@@ -13100,31 +13151,44 @@ impl Scheduler {
     }
 
     /// Re-resolve one known target after registered-name or alias lookup.
-    fn forward_dist_event_to_owner(&self, event: &DistEvent, target: &DreamPid) -> bool {
+    fn forward_dist_event_to_owner(&self, event: &DistEvent, target: &DreamPid) -> Result<bool, ()> {
         if target
             .local_parts(self.kernel.state().identity_domain())
             .is_none()
         {
-            return false;
+            return Ok(false);
         }
-        if self.kernel.with_resident(target, |_| ()).is_some() {
-            return false;
-        }
-        let Some(home) = self.kernel.state().inbox_owner(target) else {
-            return false;
+        let route = match self
+            .kernel
+            .state()
+            .pid_directory_handle()
+            .resolve_route(target)
+        {
+            Ok(route) => route,
+            Err(dreamvm_process::PidMigrationError::RoutesDisabled)
+            | Err(dreamvm_process::PidMigrationError::NotLive) => return Ok(false),
+            Err(_) => return Err(()),
+        };
+        let home = match route.state() {
+            dreamvm_process::ResolvedPidRouteState::Moving { .. } => return Err(()),
+            dreamvm_process::ResolvedPidRouteState::Active { home }
+            | dreamvm_process::ResolvedPidRouteState::PendingSpawn { home } => home,
         };
         if self.kernel.state().scheduler_home() == Some(home) {
-            return false;
+            // A visible route can precede original arrival-fence release. The
+            // original event remains at its receiver front until the body can
+            // consume its owned payload; absence is not process death.
+            return if self.kernel.contains_resident(target) {
+                Ok(false)
+            } else {
+                Err(())
+            };
         }
-        let Some(routes) = self.io.dist_inbox_routes.as_ref() else {
-            return false;
-        };
-        let Some((destination, notify)) = routes.get(home) else {
-            return false;
-        };
+        let routes = self.io.dist_inbox_routes.as_ref().ok_or(())?;
+        let (destination, notify) = routes.get(home).ok_or(())?;
         destination.push(event.clone());
         notify.notify_one();
-        true
+        Ok(true)
     }
 
     /// Deliver asynchronous socket and port messages into owner mailboxes, then
