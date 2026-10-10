@@ -1128,3 +1128,10 @@ Detach dependency planning allocates its node-to-hybrid inverse table only
 when discovery contains hybrid map nodes. Ordinary cohorts retain the same
 complete nodes, edges, identity and root validation, without initializing an
 unused temporary table. Hybrid dependency and cycle checks remain unchanged.
+
+Fitting multi-source Fragment tuple and cons imports select the existing
+nonmoving tail writer before preparing replacement record layouts or output
+scratch. Complete source planning, destination descriptor validation, retained
+root reachability, literal attachment qualification and final destination
+binding remain required. The cumulative-layout fault checkpoint still runs
+before tail preparation; unused replacement allocation refusals disappear.

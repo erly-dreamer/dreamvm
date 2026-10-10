@@ -46033,6 +46033,50 @@ impl RegionSetOwner {
         };
         validate_canonical_descriptor_for_build(descriptor)
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
+        // The same admitted descriptor-free Fragment graph can use the sole
+        // nonmoving writer for ordinary messages and activated literals alike.
+        if matches!(
+            output_plan,
+            MultiFragmentOutputPlan::ExportSelectedRoots { .. }
+        ) && next_direct <= source.descriptor.young_capacity
+            && next_descriptor == source.descriptor.cold_len
+            && plans.iter().all(Self::is_direct_fragment_graph)
+        {
+            import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
+            trace_b5_reachability(&source, existing_roots)
+                .map_err(map_fragment_import_scan_rejection)?;
+            let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
+                &source,
+                fragments,
+                &plans,
+                next_direct,
+                exported_root_count,
+                copy_faults,
+            )?;
+            let mut retained_roots = Vec::new();
+            retained_roots
+                .try_reserve_exact(existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            retained_roots.extend_from_slice(existing_roots);
+            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            let source_root_counts = finish_exact_box(root_counts, source_count)
+                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+            return Ok((
+                PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
+                    imported_allocation_words,
+                    literal_origins: source
+                        .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
+                    tail,
+                    starts,
+                    existing_roots: retained_roots,
+                    exported_roots,
+                    binary_vheap_base,
+                }),
+                source_root_counts,
+            ));
+        }
+
         let mut record_kinds = Vec::new();
         record_kinds
             .try_reserve_exact(descriptor.cold_len)
@@ -46287,49 +46331,6 @@ impl RegionSetOwner {
                 ));
             }
         }
-        // The same admitted descriptor-free Fragment graph can use the sole
-        // nonmoving writer for ordinary messages and activated literals alike.
-        if matches!(
-            output_plan,
-            MultiFragmentOutputPlan::ExportSelectedRoots { .. }
-        ) && next_direct <= source.descriptor.young_capacity
-            && next_descriptor == source.descriptor.cold_len
-            && plans.iter().all(Self::is_direct_fragment_graph)
-        {
-            trace_b5_reachability(&source, existing_roots)
-                .map_err(map_fragment_import_scan_rejection)?;
-            let (tail, starts, exported_roots) = Self::prepare_direct_fragment_tail(
-                &source,
-                fragments,
-                &plans,
-                next_direct,
-                output_root_count,
-                copy_faults,
-            )?;
-            let mut retained_roots = Vec::new();
-            retained_roots
-                .try_reserve_exact(existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            retained_roots.extend_from_slice(existing_roots);
-            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            let source_root_counts = finish_exact_box(root_counts, source_count)
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            return Ok((
-                PreparedFragmentCopy::DirectGraphAppend(PreparedDirectFragmentAppend {
-                    imported_allocation_words,
-                    literal_origins: source
-                        .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
-                    tail,
-                    starts,
-                    existing_roots: retained_roots,
-                    exported_roots,
-                    binary_vheap_base,
-                }),
-                source_root_counts,
-            ));
-        }
-
         let faults = copy_faults.relocation();
         let (mut draft, direct) = begin_stopped_replacement(
             Some(lease),
