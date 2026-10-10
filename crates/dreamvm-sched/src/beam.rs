@@ -12722,12 +12722,12 @@ mod tests {
     fn apply_reg_send_retry_preserves_selected_pid_after_rename() {
         let atom_table = AtomTable::default();
         let name = atom_table.intern("retry_service").unwrap();
-        let mut sched = make_scheduler_with_atom_table(atom_table);
+        // Routed ingress requires the complete original sibling wiring and
+        // both live scheduler owners through delivery and teardown.
+        let mut schedulers =
+            SchedulerSet::build(make_scheduler_with_atom_table(atom_table), 2).into_schedulers();
+        let mut sched = &mut schedulers[0];
         let directory = sched.kernel.state().pid_directory_handle();
-        sched
-            .kernel
-            .state_mut()
-            .install_inbox_directory(directory.enable_inbox_routes());
         let original = spawn_waiting_dist_beam(&mut sched);
         let replacement = spawn_waiting_dist_beam(&mut sched);
         sched
@@ -12758,7 +12758,10 @@ mod tests {
             .abort_prepared_migration(source, body, &route)
             .unwrap_or_else(|_| panic!("original unchanged seat restores"));
         sched.io.dist_inbox_rx.restore_front(retained);
-        let _ = sched.run_one();
+        // Routed delivery crosses the original local PID inbox before its
+        // accepted arrival reaches the mailbox. Settle those existing lanes
+        // before observing either recipient.
+        settle_selected_dist_fixture_inputs(&mut sched);
         assert_eq!(
             sched
                 .kernel
