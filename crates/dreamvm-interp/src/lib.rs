@@ -34826,6 +34826,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
         };
         let progress = progress.map_err(|failure| {
+            tracing::error!(
+                ip = self.ip,
+                ?failure,
+                "GetMapElements candidate semantics rejected"
+            );
             charge_lexical_semantic_work(&mut self.fcalls, failure.work_charged);
             GetMapElementsSettlementFailure::StaleRequest
         })?;
@@ -35116,7 +35121,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
         }
-        .map_err(|_| GetMapElementsSettlementFailure::StaleRequest)?;
+        .map_err(|failure| {
+            tracing::error!(
+                ip = self.ip,
+                ?failure,
+                "GetMapElements selection preparation rejected"
+            );
+            GetMapElementsSettlementFailure::StaleRequest
+        })?;
         let holder = self
             .resident_get_map_elements
             .as_mut()
@@ -35792,6 +35804,18 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             || !holder.semantic_roots.is_empty()
             || !holder.candidate_semantics.is_clear()
         {
+            tracing::error!(
+                ip = self.ip,
+                request_ip = request.resume_ip,
+                holder_ip = holder.resume_ip,
+                selection = holder.selection.is_some(),
+                missing = holder.missing,
+                initialized = holder.result_initialized,
+                complete = holder.result_complete,
+                semantic_roots = holder.semantic_roots.len(),
+                semantics_clear = holder.candidate_semantics.is_clear(),
+                "GetMapElements final publication qualification rejected"
+            );
             self.resident_get_map_elements = Some(holder);
             return Err(GetMapElementsSettlementFailure::StaleRequest);
         }
@@ -60595,6 +60619,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             || holder.selection.is_some()
         {
+            tracing::error!(
+                ip,
+                holder_ip = holder.resume_ip,
+                next_pair = holder.next_pair,
+                selection = holder.selection.is_some(),
+                "GetMapElements opcode nomination qualification rejected"
+            );
             return Err(GetMapElementsSettlementFailure::StaleRequest.into());
         }
         Err(InterpError::GetMapElementsSettlementRequested {
