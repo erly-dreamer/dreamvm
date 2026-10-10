@@ -88209,14 +88209,15 @@ mod tests {
                 // Canonical descriptor growth rounds three live floats to four
                 // slots. Four live floats leave no descriptor slot for the sum.
                 let float_count = if fitting { 3 } else { 4 };
-                let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(0, |builder, _| {
                     let mut values = Vec::with_capacity(float_count);
                     for index in 0..float_count {
                         values.push(builder.float(7.0 + index as f64)?);
                     }
                     builder.select_cohort_results(&values)
                 })
-                .unwrap();
+                .unwrap()
+                .into_transaction_plan();
                 let built = scope
                     .prepare_term_build(
                         &activation.lease,
