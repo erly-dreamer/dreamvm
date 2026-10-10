@@ -2473,3 +2473,14 @@ OTP. The existing full map-semantics differential, affected strict all-target
 clippy and formatting pass. Rows and scratch contain only original root
 coordinates; the original slab, comparator, deduplication and publication
 remain authoritative. Normal release CPU measurement remains pending.
+
+The frozen stable-merge normal release completes all existing Mix artifact
+and no-op checks. Rebuild samples are 42.776, 42.833 and 42.821 seconds;
+no-op samples are 4.803, 4.812 and 4.807. OTP medians are 0.359 and
+0.227 seconds. This establishes no useful improvement against the preceding
+42.938/4.830 campaign, and the DREAM campaigns are not interleaved. Removing
+the proven quadratic construction topology does not explain the current
+compiler gap or qualify a recovery row. Arithmetic and messaging evidence
+is reused while iterating; those fixture bodies do not invoke map construction.
+Final performance acceptance still requires a coherent current candidate.
+External records use `yielding-map-stable-merge-`.

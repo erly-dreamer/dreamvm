@@ -20,11 +20,12 @@ The latest command-time observations are:
 | Tail chain | 0.241 s | 0.190 s | 1.27 |
 | Ring | 1.000 s | 0.160 s | 6.25 |
 | Gen_server | 1.262 s | 0.211 s | 5.98 |
-| Mix app rebuild | 42.938 s | 4.539 s | 9.46 |
-| Mix no-op | 4.830 s | 1.078 s | 4.48 |
+| Mix app rebuild | 42.821 s | 4.539 s | 9.43 |
+| Mix no-op | 4.807 s | 1.078 s | 4.46 |
 
-These candidate rows use the same frozen ordinary release in separate
-same-host command and Mix campaigns. Recovery ceilings retain the qualified
+These rows use frozen ordinary releases with matched inputs. Arithmetic and
+messaging retain the corrected opcode candidate; Mix uses the subsequent
+stable-merge construction candidate. Recovery ceilings retain the qualified
 reference measurements. The
 [current runtime evidence](runs/c1-c3-current-runtime-2026-10-09.md) records
 source identities, matched inputs, references, variation and attribution limits.
@@ -41,9 +42,11 @@ activated opcode: map BIFs share a completion variant and tail calls require
 the original return boundary. Correcting that eligibility clears the reproduced
 Mix compiler failure. Command samples overlap their adjacent control; mutual
 recursion varies enough that its median does not establish an improvement.
-The next structural candidate replaces quadratic coordinate shifting in
-yielding map construction, used by actual pinned compiler callers. Its current
-dynamic share and runtime gain remain unmeasured. The unchanged
+Stable-merge construction eliminates quadratic coordinate shifting in a
+family used by actual pinned compiler callers, but establishes no useful
+compiler gain. Its real duplicate-key and numeric-order laws pass. Current CPU
+attribution and broader native execution must guide the next structural choice;
+an earlier inclusive profile does not prove that a named producer dominates. The unchanged
 calendar differential now passes in 54.179 seconds under its original
 60-second deadline. Its frozen normal-release driver also completes in
 39.838 seconds; neither observation isolates the lookup change from earlier
