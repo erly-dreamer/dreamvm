@@ -6040,3 +6040,8 @@ The selected executor supplies the interpreter's explicit readiness probe.
 The ordinary slot context borrows that same VM-owned executor; absent providers
 leave nomination disabled. Readiness is only a tentative observation, while
 the existing actual RunLease consumer still qualifies binding and invocation.
+
+Selected ordinary sends install their original source detach holder and
+perform the first bounded advance within the same running root scope. Actual
+work, capacity, semantic-root, and entry-allocation needs retain the original
+retry paths and debit; preparation alone does not force a zero-work retry.

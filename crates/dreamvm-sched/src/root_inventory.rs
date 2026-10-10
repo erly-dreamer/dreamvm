@@ -3798,9 +3798,6 @@ impl<'roots> RunningRootInventory<'roots> {
             interp
                 .install_selected_send_detach(request, detach)
                 .map_err(RunningResidentSendPreparationFailure::Request)?;
-            // Consume the lexical proofs before resuming access to their owners.
-            let _ = (zero, table);
-            return Ok(RunningResidentSendDetachOutcome::Retry { work_charged: 0 });
         }
 
         let refresh_work = interp
