@@ -530,3 +530,10 @@ exact selected prefixes and one entry-to-body local 32-bit x86 relocation.
 Historical manifests refuse these new roles. The concrete producer recomputes
 layout identity from the actual prefix types and emitted signature/exit
 contract; manifest declarations remain subject to the safe physical loader.
+
+
+The sealed text descriptor admits the selected integer manifest with its
+closed required reconstruction and layout key fields. Its full manifest,
+placement, inventory and physical ledger validations remain required. A
+selected descriptor grants physical artifact ownership only, with generation
+binding and scheduled execution admitted separately by their owners.

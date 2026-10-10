@@ -1969,6 +1969,18 @@ mod tests {
             .key()
             .digest();
 
+        let diagnostic = canonical_integer_build(&module, &bif_table, plan.runtime())
+            .expect("canonical selected region prepares")
+            .emit(usize::try_from(declaration(limits).object_bytes().get()).expect("object limit"))
+            .expect("canonical selected object emits");
+        let loaded = load_static_module_artifact_for_store(
+            diagnostic.artifact,
+            &ArtifactAccountingScope::new(),
+        )
+        .expect("real selected object passes exact physical load and seal");
+        drop(loaded);
+        drop(diagnostic.statepoints);
+
         let waiter = pending(service.request_module(
             Arc::clone(&module),
             Arc::clone(&bif_table),

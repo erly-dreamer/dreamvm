@@ -4032,11 +4032,19 @@ fn load_static_module_artifact(
     seal_artifact_draft(draft)
 }
 
+/// Concrete internal physical loading refusal, retaining the original typed cause.
+#[derive(Debug, thiserror::Error)]
+#[error("{error}")]
+pub(super) struct StoreArtifactLoadError {
+    error: SafeArtifactLoadError,
+}
+
 pub(super) fn load_static_module_artifact_for_store(
     artifact: StaticModuleArtifact,
     accounting: &ArtifactAccountingScope,
-) -> Result<Arc<TextArtifact>, ()> {
-    load_static_module_artifact(artifact, accounting).map_err(|_| ())
+) -> Result<Arc<TextArtifact>, StoreArtifactLoadError> {
+    load_static_module_artifact(artifact, accounting)
+        .map_err(|error| StoreArtifactLoadError { error })
 }
 
 fn budget_accounting_observation(

@@ -892,8 +892,14 @@ impl TextArtifactDescriptor {
             canonical_key,
         } = input;
         let product = manifest.key().dimensions().product;
-        if product != NativeExecutionProduct::LegacyOwningAbi12 {
-            return Err(TextArtifactDescriptorError::UnsupportedProduct(product));
+        match product {
+            NativeExecutionProduct::LegacyOwningAbi12 => {}
+            NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                manifest
+                    .key()
+                    .execution_word_integer_fingerprints()
+                    .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
+            }
         }
         if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {
             return Err(TextArtifactDescriptorError::UnsupportedTarget);
