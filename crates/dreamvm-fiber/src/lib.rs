@@ -44,9 +44,9 @@
 //! as `Rc`. That is sound only because a fiber is permanently pinned to the
 //! scheduler thread that first polls it; it never migrates.
 //!
-//! Messages delivered to a body are detached values, so a parked fiber does
-//! not retain a borrow into a movable process heap. Fiber processes also use
-//! off-heap message queues for the same ownership reason.
+//! Messages lent to a body follow the canonical mailbox and term ownership
+//! contract. A parked fiber retains no lexical term borrow into a movable
+//! process heap; any value retained across suspension must have owned custody.
 //!
 //! # Main entry points
 //!

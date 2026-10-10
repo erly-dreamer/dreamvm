@@ -1,7 +1,8 @@
 //! VM-owned state behind `erlang:prepare_loading/2` handles.
 //!
 //! OTP exposes prepared code as an opaque reference. DREAM likewise mints a
-//! canonical reference and stores the validated module image off-heap. The
+//! canonical reference and retains the validated module image in its VM-owned
+//! code registry. The
 //! reference generator remains process-wide identity infrastructure; the state
 //! named by that reference belongs to one VM through [`PreparedCodeRegistry`].
 //!
