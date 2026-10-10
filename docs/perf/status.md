@@ -166,6 +166,27 @@ seat, root, arrival and containment contracts. The real send, receive,
 mailbox-cap and collection checks pass. The combined corrected candidate establishes no additional messaging win;
 its measurement does not isolate the direct-copy contribution.
 
+A further concrete projection mismatch is the identity adapter's source
+reconstruction. The original owner lender already supplies a qualified,
+immutable B5 view. PID and reference callbacks reopen the complete cold
+descriptor directory, allocate its record plan, and repeat projection through
+standalone helpers. Work for one field therefore grows with unrelated live
+descriptors. The reviewed correction reuses the original lexical view and
+checked selected descriptor, while retaining standalone refusal order and
+the original identity lifecycle consumers. This is an implementation cost,
+not required by receiver-owned graph copying. Affected runtime checks and
+workload measurement remain pending; no performance gain is claimed.
+
+The maintained mutual-recursion and tail-chain fixtures already execute
+complete fused native regions. Retained resume performs no compilation.
+Their execution gaps cannot be attributed to cold compiler admission alone.
+Existing mutual CPU counters use argument 40, while the short wall row uses
+32; their ratios must not be transferred between inputs. Native publication
+reconstructs canonical parent frames on yields, but its current CPU share is
+unmeasured and the zero-parent tail-chain needs separate body/bridge
+attribution. Those source facts do not justify another arithmetic tweak or
+parent-frame optimization without current evidence.
+
 ## Historical baseline
 
 The following complete baseline compares the release defaults at capture with
