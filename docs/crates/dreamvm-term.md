@@ -1253,3 +1253,13 @@ commit only to its lexical callback; the original guarded arrival admits before
 that allocation-free canonical tail write. All ordered outputs must
 enter the original receiver's inventoried arrival holder before its distinct
 body loan ends; the primitive grants no cross-owner word transport.
+
+PID, ordinary-reference and magic-reference callbacks share the canonical
+external-descriptor projection. A term view carrying its original opened B5
+source reuses that lexical source for exact external, slot, record, owner
+generation, scope epoch and payload checks. It does not rebuild an unrelated
+cold descriptor directory per identity field. The original lender already
+qualifies the selected published source; no source projection or receipt is
+retained beyond its borrow. Standalone views without an opened source retain
+the original complete-source opening and refusal order. VM lifecycle and wire
+identity checks remain in their original payload and semantic consumers.

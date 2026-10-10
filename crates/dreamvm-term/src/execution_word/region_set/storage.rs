@@ -16751,29 +16751,10 @@ impl RegionSetTermRef<'_> {
         &self,
         read: impl for<'identity> FnOnce(&'identity Ref) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
-        let DecodedExecutionWord::External(reference) = self
-            .word
-            .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        else {
+        let Some(descriptor) = self.external_descriptor()? else {
             return Ok(None);
         };
-        let source = LiveB5Source::open(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        source
-            .validate_external(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let qualified = self
-            .owner
-            .descriptor_reference(one_based_slot)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        match self
-            .owner
-            .project_descriptor(qualified)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        {
+        match descriptor {
             ResidentDescriptorView::Ref(descriptor) => Ok(Some(read(&descriptor.identity))),
             ResidentDescriptorView::MagicRef(_)
             | ResidentDescriptorView::BigInt(_)
@@ -16802,29 +16783,10 @@ impl RegionSetTermRef<'_> {
         &self,
         read: impl for<'reference> FnOnce(&'reference Ref, &'reference MagicPayload) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
-        let DecodedExecutionWord::External(reference) = self
-            .word
-            .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        else {
+        let Some(descriptor) = self.external_descriptor()? else {
             return Ok(None);
         };
-        let source = LiveB5Source::open(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        source
-            .validate_external(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let qualified = self
-            .owner
-            .descriptor_reference(one_based_slot)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        match self
-            .owner
-            .project_descriptor(qualified)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        {
+        match descriptor {
             ResidentDescriptorView::MagicRef(descriptor) => {
                 Ok(Some(read(&descriptor.identity, &descriptor.payload)))
             }
@@ -16855,29 +16817,10 @@ impl RegionSetTermRef<'_> {
         &self,
         read: impl for<'identity> FnOnce(&'identity Pid) -> R,
     ) -> Result<Option<R>, RegionSetTermProjectionRejection> {
-        let DecodedExecutionWord::External(reference) = self
-            .word
-            .decode()
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        else {
+        let Some(descriptor) = self.external_descriptor()? else {
             return Ok(None);
         };
-        let source = LiveB5Source::open(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        source
-            .validate_external(reference, RelocationWordLocation::Root(0))
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let one_based_slot = NonZeroU32::new(reference.owner_slot())
-            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let qualified = self
-            .owner
-            .descriptor_reference(one_based_slot)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        match self
-            .owner
-            .project_descriptor(qualified)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
-        {
+        match descriptor {
             ResidentDescriptorView::Pid(descriptor) => Ok(Some(read(&descriptor.identity))),
             ResidentDescriptorView::Ref(_)
             | ResidentDescriptorView::MagicRef(_)
@@ -16902,8 +16845,17 @@ impl RegionSetTermRef<'_> {
         else {
             return Ok(None);
         };
-        let source = LiveB5Source::open(self.owner)
-            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let opened;
+        let source = match self.source {
+            Some(source) => source,
+            None => {
+                // Standalone views retain their original complete-source
+                // opening and its refusal precedence.
+                opened = LiveB5Source::open(self.owner)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                &opened
+            }
+        };
         source
             .validate_external(reference, RelocationWordLocation::Root(0))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -16911,10 +16863,10 @@ impl RegionSetTermRef<'_> {
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let qualified = self
             .owner
-            .descriptor_reference(one_based_slot)
+            .descriptor_reference_in_source(one_based_slot, self.source)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         self.owner
-            .project_descriptor(qualified)
+            .project_descriptor_in_source(qualified, self.source)
             .map(Some)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
     }
