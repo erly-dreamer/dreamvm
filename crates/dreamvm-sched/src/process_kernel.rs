@@ -7888,7 +7888,7 @@ fn drop_native_fiber_result(fiber: NativeFiber) -> std::thread::Result<()> {
 }
 
 /// VM-scoped fiber registry keyed only after local provenance validation.
-struct NativeFiberRegistry {
+pub(crate) struct NativeFiberRegistry {
     identity_domain: dreamvm_term::VmIdentityDomain,
     entries: HashMap<(u32, u32), NativeFiberEntry>,
     next_attachment: FiberAttachmentGeneration,
