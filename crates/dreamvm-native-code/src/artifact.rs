@@ -523,6 +523,10 @@ impl ArtifactDimensions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PersistentProductInputs {
     Legacy,
+    ScopedTermControl {
+        plan: Fingerprint,
+        layout: Fingerprint,
+    },
     ExecutionWordInteger {
         reconstruction: Fingerprint,
         layout: Fingerprint,
@@ -599,9 +603,48 @@ impl PersistentArtifactKey {
                 reconstruction,
                 layout,
             } => Ok((reconstruction, layout)),
-            PersistentProductInputs::Legacy => Err(PersistentArtifactError::WrongProduct),
+            PersistentProductInputs::Legacy | PersistentProductInputs::ScopedTermControl { .. } => {
+                Err(PersistentArtifactError::WrongProduct)
+            }
         }
     }
+    /// Construct a scoped term key with actual plan and provider commitments.
+    /// The producer recomputes both from the original plan and emitted layout.
+    ///
+    /// # Errors
+    /// Rejects synthetic source or a different execution product.
+    pub fn try_new_scoped_term_control(
+        source: BeamSourceIdentity,
+        dimensions: ArtifactDimensions,
+        plan: Fingerprint,
+        layout: Fingerprint,
+    ) -> Result<Self, PersistentArtifactError> {
+        if dimensions.product != NativeExecutionProduct::ScopedTermControlAbi30 {
+            return Err(PersistentArtifactError::WrongProduct);
+        }
+        match source {
+            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
+                beam,
+                dimensions,
+                inputs: PersistentProductInputs::ScopedTermControl { plan, layout },
+            }),
+            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
+        }
+    }
+
+    /// Return the scoped term product's mandatory plan and layout commitments.
+    ///
+    /// # Errors
+    /// Rejects every other execution product.
+    pub fn scoped_term_control_fingerprints(
+        &self,
+    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
+        match self.inputs {
+            PersistentProductInputs::ScopedTermControl { plan, layout } => Ok((plan, layout)),
+            _ => Err(PersistentArtifactError::WrongProduct),
+        }
+    }
+
     /// Return the exact raw BEAM identity.
     pub const fn beam(&self) -> RawBeamSha256 {
         self.beam
@@ -623,6 +666,10 @@ impl PersistentArtifactKey {
         out.fixed(self.beam.as_bytes());
         out.u8(self.dimensions.product.artifact_discriminant());
         match self.inputs {
+            PersistentProductInputs::ScopedTermControl { plan, layout } => {
+                out.fixed(plan.as_bytes());
+                out.fixed(layout.as_bytes());
+            }
             PersistentProductInputs::Legacy => {}
             PersistentProductInputs::ExecutionWordInteger {
                 reconstruction,
@@ -732,6 +779,12 @@ impl PersistentArtifactKey {
             })?;
 
         let inputs = match product {
+            NativeExecutionProduct::ScopedTermControlAbi30 => {
+                PersistentProductInputs::ScopedTermControl {
+                    plan: Fingerprint::new(decoder.array()?),
+                    layout: Fingerprint::new(decoder.array()?),
+                }
+            }
             NativeExecutionProduct::LegacyOwningAbi12 => PersistentProductInputs::Legacy,
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                 PersistentProductInputs::ExecutionWordInteger {
@@ -1248,6 +1301,43 @@ mod tests {
     fn key(dimensions: ArtifactDimensions) -> PersistentArtifactKey {
         PersistentArtifactKey::try_new(fixture_source(), dimensions)
             .expect("raw BEAM source has persistent identity")
+    }
+
+    #[test]
+    fn scoped_term_key_keeps_product_commitments_distinct() {
+        let mut selected = dimensions(false);
+        selected.product = NativeExecutionProduct::ScopedTermControlAbi30;
+        let plan = Fingerprint::new([0x71; 32]);
+        let layout = Fingerprint::new([0x72; 32]);
+        assert_eq!(
+            PersistentArtifactKey::try_new(fixture_source(), selected.clone()),
+            Err(PersistentArtifactError::RequiredProductFingerprints)
+        );
+        assert_eq!(
+            PersistentArtifactKey::try_new_execution_word_integer(
+                fixture_source(),
+                selected.clone(),
+                plan,
+                layout
+            ),
+            Err(PersistentArtifactError::WrongProduct)
+        );
+        let key = PersistentArtifactKey::try_new_scoped_term_control(
+            fixture_source(),
+            selected,
+            plan,
+            layout,
+        )
+        .unwrap();
+        assert_eq!(key.scoped_term_control_fingerprints(), Ok((plan, layout)));
+        assert_eq!(
+            key.execution_word_integer_fingerprints(),
+            Err(PersistentArtifactError::WrongProduct)
+        );
+        assert_eq!(
+            PersistentArtifactKey::decode_canonical(&key.canonical_bytes()),
+            Ok(key)
+        );
     }
 
     #[test]

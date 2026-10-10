@@ -39,6 +39,18 @@ or retagged legacy inputs. Selection does not open runtime execution: the
 complete service binding and production RunLease invocation remain gated.
 Canonical key and manifest inspection remain passive validation surfaces.
 
+[ADR 0054](../decisions/0054-scoped-term-control-native-product.md) selects a
+separate `ScopedTermControlAbi30` inspection branch. Its mandatory plan and
+layout commitments cannot be read through integer accessors. The manifest
+requires the exact same-source entry, body and operation thunk, one entry
+call and the complete body-to-thunk call inventory, without material or
+external targets. Its runtime, code and frame prefixes require the actual
+40, 32 and 40 byte layouts with eight-byte alignment. Passive decoding cannot
+prove fingerprint provenance; the actual producer must join its emitted
+plan, layout and complete object before service admission. This metadata
+boundary grants no invocation or default feature forwarding. The scoped
+bridge and its publication qualification remain separate activation gates.
+
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

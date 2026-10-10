@@ -769,6 +769,7 @@ impl ArtifactManifest {
         }
         self.validate_abi()?;
         self.validate_integer_product()?;
+        self.validate_scoped_term_product()?;
         if self.definitions.is_empty() {
             return Err(ArtifactManifestError::EmptyDefinitions);
         }
@@ -918,6 +919,7 @@ impl ArtifactManifest {
             )
         };
         match self.key.dimensions().product {
+            NativeExecutionProduct::ScopedTermControlAbi30 => {}
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -986,6 +988,93 @@ impl ArtifactManifest {
         Ok(())
     }
 
+    fn validate_scoped_term_product(&self) -> Result<(), ArtifactManifestError> {
+        let term_role = |role| {
+            matches!(
+                role,
+                NativeFunctionRole::ScopedTermControlEntry
+                    | NativeFunctionRole::ScopedTermControlBody
+                    | NativeFunctionRole::ScopedTermControlOperationThunk
+            )
+        };
+        if self.key.dimensions().product != crate::NativeExecutionProduct::ScopedTermControlAbi30 {
+            if self
+                .definitions
+                .iter()
+                .any(|definition| term_role(definition.identity.role()))
+            {
+                return Err(ArtifactManifestError::ScopedTermProductGraph);
+            }
+            return Ok(());
+        }
+        self.key
+            .scoped_term_control_fingerprints()
+            .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?;
+        if self.definitions.len() != 3 || self.relocations.len() < 2 {
+            return Err(ArtifactManifestError::ScopedTermProductGraph);
+        }
+        let find = |role| {
+            self.definitions
+                .iter()
+                .find(|definition| definition.identity.role() == role)
+                .ok_or(ArtifactManifestError::ScopedTermProductGraph)
+        };
+        let entry = find(NativeFunctionRole::ScopedTermControlEntry)?;
+        let body = find(NativeFunctionRole::ScopedTermControlBody)?;
+        let thunk = find(NativeFunctionRole::ScopedTermControlOperationThunk)?;
+        if entry.linkage != ArtifactDefinitionLinkage::CatalogEntry
+            || body.linkage != ArtifactDefinitionLinkage::InternalBody
+            || thunk.linkage != ArtifactDefinitionLinkage::InternalBody
+            || entry.identity.entry_label() != body.identity.entry_label()
+            || entry.identity.entry_label() != thunk.identity.entry_label()
+            || entry.local_contexts != [body.identity]
+            || body.local_contexts != [thunk.identity]
+            || !thunk.local_contexts.is_empty()
+            || self.definitions.iter().any(|definition| {
+                definition.calling_convention != ArtifactCallConvention::SystemV
+                    || !definition.materials.is_empty()
+            })
+        {
+            return Err(ArtifactManifestError::ScopedTermProductGraph);
+        }
+        let mut entry_calls = 0;
+        let mut body_calls = 0;
+        for relocation in &self.relocations {
+            if relocation.size_bits != 32
+                || !matches!(
+                    relocation.kind,
+                    ArtifactRelocationKind::Relative | ArtifactRelocationKind::PltRelative
+                )
+                || !matches!(
+                    relocation.encoding,
+                    ArtifactRelocationEncoding::Generic | ArtifactRelocationEncoding::X86Branch
+                )
+            {
+                return Err(ArtifactManifestError::ScopedTermProductGraph);
+            }
+            if relocation.source == entry.identity && relocation.target == body.identity {
+                entry_calls += 1;
+            } else if relocation.source == body.identity && relocation.target == thunk.identity {
+                body_calls += 1;
+            } else {
+                return Err(ArtifactManifestError::ScopedTermProductGraph);
+            }
+        }
+        if entry_calls != 1 || body_calls == 0 {
+            return Err(ArtifactManifestError::ScopedTermProductGraph);
+        }
+        for (actual, expected) in [
+            (self.abi.runtime_ctx.minimum_layout, AbiLayout::new(40, 8)),
+            (self.abi.code_ctx.minimum_layout, AbiLayout::new(32, 8)),
+            (self.abi.native_frame.minimum_layout, AbiLayout::new(40, 8)),
+        ] {
+            if actual != expected {
+                return Err(ArtifactManifestError::ScopedTermProductGraph);
+            }
+        }
+        Ok(())
+    }
+
     fn validate_abi(&self) -> Result<(), ArtifactManifestError> {
         let version = self.key.dimensions().product.abi_version();
         for (what, requirement, expected_kind) in [
@@ -1040,6 +1129,8 @@ impl ArtifactManifest {
 pub enum ArtifactManifestError {
     /// The selected integer product lacks its exact entry/body/relocation graph.
     IntegerProductGraph,
+    /// The scoped term product lacks its exact entry/body/thunk graph.
+    ScopedTermProductGraph,
     /// The fixed manifest prefix did not match.
     InvalidMagic,
     /// Only the exact current pre-1.0 schema is accepted.
@@ -1457,6 +1548,9 @@ impl<'a> ManifestDecoder<'a> {
             6 => NativeFunctionRole::FusedTail,
             7 => NativeFunctionRole::ExecutionWordIntegerEntry,
             8 => NativeFunctionRole::ExecutionWordIntegerBody,
+            9 => NativeFunctionRole::ScopedTermControlEntry,
+            10 => NativeFunctionRole::ScopedTermControlBody,
+            11 => NativeFunctionRole::ScopedTermControlOperationThunk,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",

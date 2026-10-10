@@ -893,6 +893,12 @@ impl TextArtifactDescriptor {
         } = input;
         let product = manifest.key().dimensions().product;
         match product {
+            NativeExecutionProduct::ScopedTermControlAbi30 => {
+                manifest
+                    .key()
+                    .scoped_term_control_fingerprints()
+                    .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
+            }
             NativeExecutionProduct::LegacyOwningAbi12 => {}
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                 manifest

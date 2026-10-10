@@ -32,6 +32,12 @@ pub enum NativeFunctionRole {
     ExecutionWordIntegerEntry = 7,
     /// Closed ten-word body reached only from its selected integer entry.
     ExecutionWordIntegerBody = 8,
+    /// Three-context entry of the scoped term-control product.
+    ScopedTermControlEntry = 9,
+    /// Source-bound clause body using the canonical scoped lender.
+    ScopedTermControlBody = 10,
+    /// Sole local thunk calling the runtime-installed operation pointer.
+    ScopedTermControlOperationThunk = 11,
 }
 
 impl NativeFunctionRole {

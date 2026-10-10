@@ -14,6 +14,9 @@ pub enum NativeExecutionProduct {
     /// Selected execution-word integer product with native ABI 2.0.
     /// Invocation remains gated independently from artifact inspection.
     ExecutionWordIntegerAbi20,
+    /// Scoped canonical term-control product with native ABI 3.0.
+    /// Invocation remains gated independently from artifact inspection.
+    ScopedTermControlAbi30,
 }
 
 impl NativeExecutionProduct {
@@ -24,6 +27,7 @@ impl NativeExecutionProduct {
         match self {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
             Self::ExecutionWordIntegerAbi20 => AbiVersion::new(2, 0),
+            Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
         }
     }
 
@@ -31,6 +35,7 @@ impl NativeExecutionProduct {
         match self {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
             Self::ExecutionWordIntegerAbi20 => 2,
+            Self::ScopedTermControlAbi30 => 3,
         }
     }
 
@@ -38,6 +43,7 @@ impl NativeExecutionProduct {
         match discriminant {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
             2 => Some(Self::ExecutionWordIntegerAbi20),
+            3 => Some(Self::ScopedTermControlAbi30),
             _ => None,
         }
     }
@@ -52,7 +58,8 @@ mod tests {
         let product = NativeExecutionProduct::LegacyOwningAbi12;
         match product {
             NativeExecutionProduct::LegacyOwningAbi12 => {}
-            NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+            NativeExecutionProduct::ExecutionWordIntegerAbi20
+            | NativeExecutionProduct::ScopedTermControlAbi30 => {
                 panic!("historical identity changed")
             }
         }
