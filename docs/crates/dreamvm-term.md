@@ -889,8 +889,10 @@ objects are distinct and not already resident. Each need keeps its own parent
 role and exact field, including the common field index used by matching tuple
 positions. Hybrid entries, hash values, aliases, and insufficient identity
 capacity keep the singular path. The pair receipt binds both task sides only
-after the caller has reserved and resolved both roots; its charged work and
-root roles remain in the same workspace across collection.
+after the caller has reserved and resolved both roots. If the caller cannot
+reserve both root slots, it may downgrade the unchanged pair receipt to the
+left need; the right child is rediscovered after the left role binds. The
+charged work and root roles remain in the same workspace across collection.
 
 External semantic words lend one checked cold descriptor locus through
 reference qualification and payload projection. Envelope, marker, VM, private

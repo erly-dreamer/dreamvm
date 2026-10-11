@@ -10808,6 +10808,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         update_generation: u64,
         capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
         target: PreparedMapUpdateSemanticTaskTarget,
+        allow_root_pair: bool,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
         let mut source = None;
         let mut wire_identity = None;
@@ -10817,6 +10818,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             update_generation,
             capability,
             target,
+            allow_root_pair,
             &mut source,
             &mut wire_identity,
             None,
@@ -10834,6 +10836,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         update_generation: u64,
         capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
         target: PreparedMapUpdateSemanticTaskTarget,
+        allow_root_pair: bool,
         source: &mut Option<LiveB5Source<'owner>>,
         wire_identity: &mut Option<(Atom, u32)>,
         mut parent_projection_cache: Option<&mut RootedSemanticParentProjectionCache>,
@@ -11178,12 +11181,9 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     rebound = true;
                     break;
                 }
-                if target == PreparedMapUpdateSemanticTaskTarget::Main
+                if allow_root_pair
+                    && target == PreparedMapUpdateSemanticTaskTarget::Main
                     && task == PreparedMapUpdateResidentSemanticTaskSide::PairLeft
-                    && work_budget
-                        >= work_charged
-                            .max(1)
-                            .saturating_add(1)
                     && matches!(object, LiveSemanticObject::Resident(_))
                     && self.resident_identity_has_spare_for(2)
                     && children[2].is_none()
@@ -11353,6 +11353,25 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 right_field,
                 PreparedMapUpdateResidentSemanticTaskSide::PairRight,
             )
+    }
+
+    /// Downgrade one exact, unadvanced root pair to its left root need.
+    ///
+    /// The semantic Values task is unchanged. This lets the existing singular
+    /// admission make progress when the root holder can reserve one slot but
+    /// cannot reserve both slots atomically. The right child is rediscovered
+    /// after the left root is bound.
+    pub fn downgrade_resident_semantic_root_pair_to_single(
+        &mut self,
+        needs: &[PreparedMapUpdateResidentSemanticRootNeed; 2],
+    ) -> Result<PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanRejection>
+    {
+        if !self.expects_resident_semantic_root_pair(needs) {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        let need = needs[0].clone();
+        self.pending_resident_root = Some(need.clone());
+        Ok(need)
     }
 
     /// Bind both children of one exact Values task after paired root admission.
@@ -40399,6 +40418,7 @@ impl RegionSetOwner {
                     update_generation,
                     capability,
                     PreparedMapUpdateSemanticTaskTarget::Main,
+                    work_budget >= work_charged.max(1).saturating_add(1),
                 ) {
                     Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                     Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
@@ -40450,6 +40470,14 @@ impl RegionSetOwner {
                             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                                 work_charged,
                                 need,
+                            },
+                        );
+                    }
+                    Ok(PreparedRootedSemanticChildPreflight::NeedResidentRootPair(needs)) => {
+                        return Ok(
+                            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                                work_charged,
+                                needs,
                             },
                         );
                     }
@@ -40987,6 +41015,7 @@ impl RegionSetOwner {
                 update_generation,
                 capability,
                 PreparedMapUpdateSemanticTaskTarget::Main,
+                work_budget >= work_charged.max(1).saturating_add(1),
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                 Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
@@ -41560,6 +41589,13 @@ impl RegionSetOwner {
                                 need,
                             },
                         );
+                    }
+                    Ok(PreparedRootedSemanticChildPreflight::NeedResidentRootPair(_)) => {
+                        workspace.clear();
+                        return Err(fail(
+                            PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            work_charged,
+                        ));
                     }
                     Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
                         return Ok(
@@ -42819,6 +42855,7 @@ impl RegionSetOwner {
                 update_generation,
                 capability,
                 PreparedMapUpdateSemanticTaskTarget::Main,
+                work_budget >= work_charged.max(1).saturating_add(1),
                 &mut open_source,
                 &mut wire_identity,
                 Some(&mut parent_projection_cache),
@@ -42873,6 +42910,14 @@ impl RegionSetOwner {
                         PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                             work_charged,
                             need,
+                        },
+                    );
+                }
+                Ok(PreparedRootedSemanticChildPreflight::NeedResidentRootPair(needs)) => {
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                            work_charged,
+                            needs,
                         },
                     );
                 }

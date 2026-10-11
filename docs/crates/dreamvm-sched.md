@@ -4744,10 +4744,13 @@ When one Values task needs both corresponding resident children, the adapter
 reserves two adjacent nil tail slots before resolving either child through the
 same heap authority. It resolves left then right and binds both roles in one
 term transition. Any resolver refusal restores both slots before cancellation,
-so a retry cannot retain a half-admitted pair. The existing semantic receipt
-covers the first root attempt; the second attempt adds its own minimum
-reduction, and a refusal charges only the root attempts already made. Other
-shapes and insufficient slice budget keep the single-root path.
+so a retry cannot retain a half-admitted pair. If the holder cannot reserve
+both slots, the exact pair receipt downgrades to its left need and the existing
+single-root path admits that child; the right child is rediscovered after the
+left role is bound. The existing semantic receipt covers the first root
+attempt; the second attempt adds its own minimum reduction, and a refusal
+charges only the root attempts already made. Other shapes and insufficient
+slice budget keep the single-root path.
 
 Portable-hash descendants use the session's existing nonmoving fill-and-bind
 operation under its exact yielding root and algorithm identity. The pending

@@ -57628,63 +57628,127 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     work_charged,
                     needs,
                 } => {
-                    let mut admission = self
+                    let admission = self
                         .task
                         .interp
                         .prepare_resident_yielding_semantic_pair_roots(needs)?;
-                    let term_lease = self.resident.context.state.term_domain_lease();
-                    let mut attempted_resolutions = 0usize;
-                    let fulfilled = self
-                        .task
-                        .interp
-                        .with_resident_yielding_semantic_pair_root_pair_slots(
-                            &mut admission,
-                            |generation, source_role, need, source, target| {
-                                attempted_resolutions = attempted_resolutions.saturating_add(1);
-                                self.heap_scope
-                                    .fulfill_nonmoving_map_update_resident_semantic_root(
-                                        term_lease,
-                                        source,
-                                        generation,
-                                        source_role,
-                                        need,
-                                        target,
-                                    )
-                            },
-                        );
-                    match fulfilled {
-                        Ok(Ok(())) if attempted_resolutions == 2 => self
-                            .task
-                            .interp
-                            .finish_resident_yielding_semantic_pair_roots(admission)?,
-                        Ok(Ok(())) => {
-                            self.task
+                    match admission {
+                        dreamvm_interp::YieldingSemanticPairRootAdmissionOutcome::Single(
+                            mut admission,
+                        ) => {
+                            let term_lease = self.resident.context.state.term_domain_lease();
+                            let fulfilled = self
+                                .task
                                 .interp
-                                .cancel_resident_yielding_semantic_pair_roots(admission)?;
-                            return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                                .with_resident_yielding_semantic_pair_root_slots(
+                                    &mut admission,
+                                    |generation, source_role, need, source, target| {
+                                        self.heap_scope
+                                            .fulfill_nonmoving_map_update_resident_semantic_root(
+                                                term_lease,
+                                                source,
+                                                generation,
+                                                source_role,
+                                                need,
+                                                target,
+                                            )
+                                    },
+                                );
+                            match fulfilled {
+                                Ok(Ok(())) => self
+                                    .task
+                                    .interp
+                                    .finish_resident_yielding_semantic_pair_root(admission)?,
+                                Ok(Err(
+                                    dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                                    ),
+                                )) => {
+                                    self.task
+                                        .interp
+                                        .cancel_resident_yielding_semantic_pair_root(admission)?;
+                                    return pending(
+                                        cumulative_reductions
+                                            .saturating_add(step_receipt(work_charged)),
+                                    );
+                                }
+                                Ok(Err(_)) | Err(_) => {
+                                    self.task
+                                        .interp
+                                        .cancel_resident_yielding_semantic_pair_root(admission)?;
+                                    return Err(
+                                        dreamvm_error::YieldingResumeFailure::RootInventory,
+                                    );
+                                }
+                            }
+                            cumulative_reductions =
+                                cumulative_reductions.saturating_add(step_receipt(work_charged));
                         }
-                        Ok(Err(
-                            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
-                                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
-                            ),
-                        )) => {
-                            self.task
+                        dreamvm_interp::YieldingSemanticPairRootAdmissionOutcome::Pair(
+                            mut admission,
+                        ) => {
+                            let term_lease = self.resident.context.state.term_domain_lease();
+                            let mut attempted_resolutions = 0usize;
+                            let fulfilled = self
+                                .task
                                 .interp
-                                .cancel_resident_yielding_semantic_pair_roots(admission)?;
-                            let receipts = step_receipt(work_charged)
-                                .saturating_add(attempted_resolutions.saturating_sub(1));
-                            return pending(cumulative_reductions.saturating_add(receipts));
-                        }
-                        Ok(Err(_)) | Err(_) => {
-                            self.task
-                                .interp
-                                .cancel_resident_yielding_semantic_pair_roots(admission)?;
-                            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                                .with_resident_yielding_semantic_pair_root_pair_slots(
+                                    &mut admission,
+                                    |generation, source_role, need, source, target| {
+                                        attempted_resolutions =
+                                            attempted_resolutions.saturating_add(1);
+                                        self.heap_scope
+                                            .fulfill_nonmoving_map_update_resident_semantic_root(
+                                                term_lease,
+                                                source,
+                                                generation,
+                                                source_role,
+                                                need,
+                                                target,
+                                            )
+                                    },
+                                );
+                            match fulfilled {
+                                Ok(Ok(())) if attempted_resolutions == 2 => self
+                                    .task
+                                    .interp
+                                    .finish_resident_yielding_semantic_pair_roots(admission)?,
+                                Ok(Ok(())) => {
+                                    self.task
+                                        .interp
+                                        .cancel_resident_yielding_semantic_pair_roots(admission)?;
+                                    return Err(
+                                        dreamvm_error::YieldingResumeFailure::BackendInvariant,
+                                    );
+                                }
+                                Ok(Err(
+                                    dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                                    ),
+                                )) => {
+                                    self.task
+                                        .interp
+                                        .cancel_resident_yielding_semantic_pair_roots(admission)?;
+                                    let receipts = step_receipt(work_charged)
+                                        .saturating_add(
+                                            attempted_resolutions.saturating_sub(1),
+                                        );
+                                    return pending(cumulative_reductions.saturating_add(receipts));
+                                }
+                                Ok(Err(_)) | Err(_) => {
+                                    self.task
+                                        .interp
+                                        .cancel_resident_yielding_semantic_pair_roots(admission)?;
+                                    return Err(
+                                        dreamvm_error::YieldingResumeFailure::RootInventory,
+                                    );
+                                }
+                            }
+                            cumulative_reductions = cumulative_reductions
+                                .saturating_add(step_receipt(work_charged))
+                                .saturating_add(1);
                         }
                     }
-                    cumulative_reductions = cumulative_reductions
-                        .saturating_add(step_receipt(work_charged))
-                        .saturating_add(1);
                     if cumulative_reductions >= slice_limit {
                         return pending(cumulative_reductions);
                     }
