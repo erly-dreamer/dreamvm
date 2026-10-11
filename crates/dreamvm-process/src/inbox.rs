@@ -9385,7 +9385,9 @@ pub struct PreparedOwnerLocalArrivalStorage {
 }
 
 impl PreparedOwnerLocalArrivalStorage {
-    pub(crate) fn try_new() -> Result<Self, ()> {
+    /// Admit the bounded storage for one owner-local arrival before publication.
+    #[doc(hidden)]
+    pub fn try_new() -> Result<Self, ()> {
         Ok(Self {
             storage: PreparedArrivalOwnerClaimStorage::try_new()?,
             state: OwnerLocalArrivalState::try_new()?,

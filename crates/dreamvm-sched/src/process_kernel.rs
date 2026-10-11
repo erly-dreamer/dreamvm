@@ -4030,8 +4030,8 @@ fn commit_owner_local_send_copy(
             action,
             |peer, mut target, front_publication_ready| {
                 let placeholder = target.nil();
-                if let Some(completed) = peer.with_empty_owner_local_arrival_frontier(|peer| {
-                    try_commit_owner_local_direct_message(
+                let direct = peer.with_empty_owner_local_arrival_frontier(|peer| {
+                    match try_commit_owner_local_direct_message(
                         peer,
                         &mut target,
                         source,
@@ -4043,16 +4043,21 @@ fn commit_owner_local_send_copy(
                         &from,
                         receive_vm,
                         &mut published,
-                    )
-                }) {
+                    ) {
+                        OwnerLocalDirectMessageAttempt::Ineligible => None,
+                        OwnerLocalDirectMessageAttempt::CopyDeclined => Some(false),
+                        OwnerLocalDirectMessageAttempt::Published(completed) => Some(completed),
+                    }
+                });
+                if let Some(completed) = direct {
                     return (true, completed);
                 }
                 if storage.is_none() {
                     storage = dreamvm_process::PreparedOwnerLocalArrivalStorage::try_new().ok();
                 }
-                let Some(storage) = storage.as_mut() else {
+                if storage.is_none() {
                     return (false, false);
-                };
+                }
                 let Some((locator, batch)) =
                     peer.inbox
                         .prepare_owner_local_same_owner_arrival(target.nil(), priority, from)
@@ -4066,7 +4071,7 @@ fn commit_owner_local_send_copy(
                         };
                         peer.commit_owner_local_arrival_prepared_with_inbox(
                             batch,
-                            storage,
+                            &mut storage,
                             |inbox| {
                                 let Some(slot) = inbox.prepare_same_owner_arrival_install(&locator)
                                 else {
@@ -4130,6 +4135,18 @@ fn commit_owner_local_send_copy(
     }
 }
 
+#[cfg(feature = "beam")]
+enum OwnerLocalDirectMessageAttempt {
+    /// A readiness, Inbox admission, or trace admission gate declined before
+    /// graph-copy work, so the existing staged owner-local path may try.
+    Ineligible,
+    /// Graph-copy preflight or commit declined without changing either owner.
+    /// Let the ordinary selected-send fallback handle this source once.
+    CopyDeclined,
+    /// The direct Inbox publication accepted the message.
+    Published(bool),
+}
+
 /// Preadmit the final Inbox operation, then publish one copied root directly
 /// while the exact routes-disabled owner remains exclusively stopped.
 #[cfg(feature = "beam")]
@@ -4145,7 +4162,7 @@ fn try_commit_owner_local_direct_message(
     from: &dreamvm_resources::SelectedMessageFrom,
     vm: Option<&dreamvm_bif_erlang::VmRegistries>,
     published: &mut bool,
-) -> Option<bool> {
+) -> OwnerLocalDirectMessageAttempt {
     if !front_publication_ready
         || process.has_selected_receive_trace_holder()
         || process.has_pending_signals()
@@ -4156,14 +4173,20 @@ fn try_commit_owner_local_direct_message(
             ProcessStatus::Waiting | ProcessStatus::Runnable
         )
     {
-        return None;
+        return OwnerLocalDirectMessageAttempt::Ineligible;
     }
-    let mut prepared = process
+    let mut prepared = match process
         .inbox
         .prepare_owner_local_direct_message(placeholder, priority)
-        .ok()?;
+    {
+        Ok(prepared) => prepared,
+        Err(_) => return OwnerLocalDirectMessageAttempt::Ineligible,
+    };
     let bookmark = prepared.selected_message_bookmark();
-    let routes = prepare_selected_receive_trace_routes(vm, process).ok()?;
+    let routes = match prepare_selected_receive_trace_routes(vm, process) {
+        Ok(routes) => routes,
+        Err(()) => return OwnerLocalDirectMessageAttempt::Ineligible,
+    };
     let receive_trace = if routes.is_empty() {
         None
     } else {
@@ -4176,32 +4199,32 @@ fn try_commit_owner_local_direct_message(
         })
     };
     let completes_without_trace = receive_trace.is_none();
-    target
-        .with_prepared_resident_graph_copy(source, lease, &[message], |copy| {
-            let Some(copy) = copy else {
-                return None;
-            };
-            let Ok(built) = copy.commit() else {
-                return None;
-            };
-            // The graph-copy commit has consumed the original source. If an
-            // invariant fails in the sealed publication tail, contain it
-            // without retrying the sender's accepted effect.
-            *published = true;
-            if prepared.install(built).is_err() {
-                unreachable!("one prequalified graph copy fills its direct Inbox root");
-            }
-            // All fallible reservation, trace, and copy work has completed.
-            // The following publication tail allocates no new storage.
-            process.inbox.publish_owner_local_direct_message(prepared);
-            if let Some(receive_trace) = receive_trace {
-                process.install_selected_receive_trace_holder(receive_trace);
-            }
-            process.status = ProcessStatus::Runnable;
-            Some(completes_without_trace)
-        })
-        .ok()
-        .flatten()
+    match target.with_prepared_resident_graph_copy(source, lease, &[message], |copy| {
+        let Some(copy) = copy else {
+            return None;
+        };
+        let Ok(built) = copy.commit() else {
+            return None;
+        };
+        // The copied root is committed and the send is now accepted. If
+        // an invariant fails in the sealed publication tail, contain it
+        // without retrying the sender's accepted effect.
+        *published = true;
+        if prepared.install(built).is_err() {
+            unreachable!("one prequalified graph copy fills its direct Inbox root");
+        }
+        // All fallible reservation, trace, and copy work has completed.
+        // The following publication tail allocates no new storage.
+        process.inbox.publish_owner_local_direct_message(prepared);
+        if let Some(receive_trace) = receive_trace {
+            process.install_selected_receive_trace_holder(receive_trace);
+        }
+        process.status = ProcessStatus::Runnable;
+        Some(completes_without_trace)
+    }) {
+        Ok(Some(completed)) => OwnerLocalDirectMessageAttempt::Published(completed),
+        Ok(None) | Err(_) => OwnerLocalDirectMessageAttempt::CopyDeclined,
+    }
 }
 
 /// Prevalidated owner-exit authority held across one visible direct-BIF effect.
