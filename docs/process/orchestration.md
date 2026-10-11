@@ -71,6 +71,12 @@ Keep resource retirement review bounded to the changed custody boundary.
 For source-derived native qualifiers, ask the operator to run the real fixture
 acceptance law early. Source inspection alone misses register ordering and
 instruction-shape assumptions, even after review.
+Before writing a new-route law, verify the pinned BEAM opcode and the
+production selector's chosen BIF body and outcome, then execute through the
+fixture's real slot context with its matching module owner, process heap and
+explicitly installed VM registries. This catches a tail-only opcode, a
+yielding body on a synchronous path, or a context missing the registry needed
+for trace selection.
 For generated runtime laws, reuse the fixture's scheduler bootstrap, including
 its pinned OTP wrapper dependencies. Require actual native effects and a
 backedge, not merely artifact binding or generated entry. Inspect typed lender
