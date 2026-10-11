@@ -1381,9 +1381,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         ));
                     }
                     Err(error) => {
-                        self.process
+                        if let Err(failure) = self
+                            .process
                             .publish_resident_stateless_bif_inline_admission(&mut request)
-                            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                        {
+                            return Ok(NativeCallExtDispatchOutcome::Pending(
+                                InterpError::StatelessBifDispatchFailed(failure),
+                            ));
+                        }
                         return Ok(NativeCallExtDispatchOutcome::Pending(error));
                     }
                 }
