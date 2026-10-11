@@ -52282,6 +52282,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         needs: [PreparedMapUpdateResidentSemanticRootNeed; 2],
     ) -> Result<YieldingSemanticPairRootAdmissionOutcome, dreamvm_error::YieldingResumeFailure>
     {
+        self.prepare_resident_yielding_semantic_pair_roots_with_reservation(needs, |roots| {
+            roots.try_reserve(2).is_ok()
+        })
+    }
+
+    fn prepare_resident_yielding_semantic_pair_roots_with_reservation(
+        &mut self,
+        needs: [PreparedMapUpdateResidentSemanticRootNeed; 2],
+        reserve_pair: impl FnOnce(&mut Vec<ProcessWord>) -> bool,
+    ) -> Result<YieldingSemanticPairRootAdmissionOutcome, dreamvm_error::YieldingResumeFailure>
+    {
         let nil_word = self.nil_word;
         let pair_admission = {
             let wrapper = self
@@ -52326,7 +52337,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if source_roles.iter().any(|role| *role >= first_child_role) {
                 return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
             }
-            if wrapper.semantic_pair.semantic_roots.try_reserve(2).is_err() {
+            if !reserve_pair(&mut wrapper.semantic_pair.semantic_roots) {
                 None
             } else {
                 wrapper.semantic_pair.semantic_roots.push(nil_word);
@@ -86166,6 +86177,333 @@ mod tests {
 
     fn make_process() -> Process {
         test_process(test_pid())
+    }
+
+    #[test]
+    fn yielding_semantic_pair_holder_rolls_back_and_downgrades_on_capacity() {
+        use core::convert::Infallible;
+        use dreamvm_term::{
+            PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose,
+            PreparedMapUpdateCandidateSemanticProgress as Progress,
+            PreparedMapUpdateResidentRootSet, PreparedTermBuildPlan, TermBuildRootMap,
+            atom_registry,
+        };
+
+        let domain = dreamvm_term::VmIdentityDomain::new();
+        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let proof = dreamvm_term::execution_word_proof();
+        let mut left = proof.nil();
+        let mut right = proof.nil();
+
+        heap.with_term_scope(|mut scope| {
+            let left_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let one = builder.small(1)?;
+                let two = builder.small(2)?;
+                let leaf = builder.tuple(&[one, two])?;
+                let eight = builder.small(8)?;
+                let child = builder.tuple(&[leaf, eight])?;
+                let seven = builder.small(7)?;
+                let parent = builder.tuple(&[child, seven])?;
+                builder.select_result(parent)
+            })
+            .unwrap();
+            let left_built = scope
+                .prepare_term_build(
+                    &lease,
+                    left_plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0;
+            left_built.publish_into(&mut left);
+
+            let right_plan = PreparedTermBuildPlan::build(0, |builder, _| {
+                let one = builder.small(1)?;
+                let two = builder.small(2)?;
+                let leaf = builder.tuple(&[one, two])?;
+                let eight = builder.small(8)?;
+                let child = builder.tuple(&[leaf, eight])?;
+                let seven = builder.small(7)?;
+                let parent = builder.tuple(&[child, seven])?;
+                builder.select_result(parent)
+            })
+            .unwrap();
+            let right_built = scope
+                .prepare_term_build(
+                    &lease,
+                    right_plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |admission| {
+                        admission.admit(left).unwrap();
+                        let mut roots = dreamvm_gc::Rootset::with_capacity(1);
+                        roots.push(&mut left);
+                        Ok::<_, Infallible>(roots)
+                    },
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+                .into_parts()
+                .0;
+            right_built.publish_into(&mut right);
+        });
+
+        let literals = lease
+            .activate_module_literal_image(
+                &[dreamvm_term::ModuleLiteralInput::etf(&erly_etf::Term::Nil)],
+                dreamvm_term::ModuleLiteralActivationIdentity::new(
+                    NonZeroU64::MIN,
+                    NonZeroU64::MIN,
+                ),
+                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let capability = literals.lexical_semantic_capability();
+        let mut process = make_process();
+        let wrapper_generation = NonZeroU64::new(9).unwrap();
+        let slot_generation = NonZeroU64::MIN;
+        let roots = ResidentYieldingRootSlab::from_slots(
+            wrapper_generation,
+            vec![
+                ResidentYieldingRootSlot {
+                    generation: slot_generation,
+                    value: Some(left),
+                    previous_free: None,
+                    next_free: None,
+                },
+                ResidentYieldingRootSlot {
+                    generation: slot_generation,
+                    value: Some(right),
+                    previous_free: None,
+                    next_free: None,
+                },
+            ],
+        )
+        .unwrap();
+        process.yielding_bif = Some(ResidentYieldingBif {
+            continuation: None,
+            roots,
+            origin: None,
+            trace_origin: None,
+            match_spec_origin: None,
+            match_spec_diagnostic_origin: None,
+            map_snapshots: ResidentYieldingMapSnapshotSlab {
+                wrapper_generation,
+                slots: Vec::new(),
+            },
+            semantic_pair: ResidentYieldingSemanticPair::new(),
+            portable_hash: ResidentYieldingPortableHash::new(),
+            trace_change: None,
+            trace_admission: None,
+            trace_admission_retry: None,
+            parked_purpose: None,
+            _thread_bound: core::marker::PhantomData,
+        });
+        let left_id = dreamvm_error::YieldingRootId::from_resident_parts(
+            wrapper_generation,
+            0,
+            slot_generation,
+        );
+        let right_id = dreamvm_error::YieldingRootId::from_resident_parts(
+            wrapper_generation,
+            1,
+            slot_generation,
+        );
+        process
+            .yielding_bif
+            .as_mut()
+            .unwrap()
+            .semantic_pair
+            .identity = Some((
+            left_id,
+            right_id,
+            dreamvm_error::YieldingSemanticPurpose::ExactEquality,
+        ));
+
+        heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let resolve_root = |generation, role, need, source, target| {
+                terms
+                    .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
+                        &lease,
+                        &capability,
+                        source,
+                        generation,
+                        role,
+                        need,
+                        target,
+                    )
+                    .map_err(|_| "resident root projection refused")
+            };
+            let start_pair = |process: &mut Process| {
+                let pair = &mut process.yielding_bif.as_mut().unwrap().semantic_pair;
+                terms
+                    .start_or_resume_yielding_map_update_semantic_pair(
+                        &lease,
+                        9,
+                        &mut pair.semantics,
+                        PreparedMapUpdateResidentRootSet::new(&[left, right], &pair.semantic_roots),
+                        &capability,
+                        PreparedLexicalSemanticPurpose::ExactEquality,
+                        PreparedLexicalSemanticOperandRef::Resident(left),
+                        Some(0),
+                        None,
+                        PreparedLexicalSemanticOperandRef::Resident(right),
+                        Some(1),
+                        None,
+                        64,
+                    )
+                    .unwrap()
+            };
+            let mut singleton_source_roles = Vec::new();
+            let mut pair_needs = None;
+            for _ in 0..32 {
+                match start_pair(&mut process) {
+                    Progress::NeedResidentSemanticRootPair { needs, .. } => {
+                        pair_needs = Some(needs);
+                        break;
+                    }
+                    Progress::NeedResidentSemanticRoot { need, .. } => {
+                        singleton_source_roles.push(need.source_role());
+                        let mut admission = process
+                            .prepare_resident_yielding_semantic_pair_root(need)
+                            .unwrap();
+                        let outcome = process
+                            .with_resident_yielding_semantic_pair_root_slots(
+                                &mut admission,
+                                resolve_root,
+                            )
+                            .unwrap();
+                        assert_eq!(outcome, Ok(()));
+                        process
+                            .finish_resident_yielding_semantic_pair_root(admission)
+                            .unwrap();
+                    }
+                    Progress::Pending { .. } => {}
+                    Progress::NeedPairCapacity { .. } => process
+                        .reserve_resident_yielding_semantic_pair_roots(
+                            super::YieldingSemanticPairReservation::Pair,
+                        )
+                        .unwrap(),
+                    Progress::NeedHashCapacity { .. } => process
+                        .reserve_resident_yielding_semantic_pair_roots(
+                            super::YieldingSemanticPairReservation::Hash,
+                        )
+                        .unwrap(),
+                    Progress::NeedBindingCapacity { .. } => process
+                        .reserve_resident_yielding_semantic_pair_roots(
+                            super::YieldingSemanticPairReservation::Binding,
+                        )
+                        .unwrap(),
+                    Progress::NeedResidentIdentityCapacity { .. } => process
+                        .reserve_resident_yielding_semantic_pair_roots(
+                            super::YieldingSemanticPairReservation::ResidentIdentity,
+                        )
+                        .unwrap(),
+                    Progress::NeedHybridScheduleCapacity { .. } => process
+                        .reserve_resident_yielding_semantic_pair_roots(
+                            super::YieldingSemanticPairReservation::Schedule,
+                        )
+                        .unwrap(),
+                    Progress::RetireDuplicateResidentRoot {
+                        duplicate_role,
+                        canonical_role,
+                        ..
+                    } => process
+                        .retire_resident_yielding_semantic_pair_duplicate_root(
+                            duplicate_role,
+                            canonical_role,
+                        )
+                        .unwrap(),
+                    other => panic!(
+                        "the deeper equality fixture requests a resident root pair: {other:?}"
+                    ),
+                }
+            }
+            assert_eq!(singleton_source_roles, [0, 1]);
+            let pair_needs = pair_needs.expect("deeper resident children request a root pair");
+            assert_eq!(pair_needs[0].source_role(), 2);
+            assert_eq!(pair_needs[1].source_role(), 3);
+            let second_source_role = pair_needs[1].source_role();
+
+            let mut pair = match process
+                .prepare_resident_yielding_semantic_pair_roots(pair_needs.clone())
+                .unwrap()
+            {
+                YieldingSemanticPairRootAdmissionOutcome::Pair(admission) => admission,
+                YieldingSemanticPairRootAdmissionOutcome::Single(_) => {
+                    panic!("ordinary reservation admits both root slots")
+                }
+            };
+            let mut attempts = 0;
+            let failed = process
+                .with_resident_yielding_semantic_pair_root_pair_slots(
+                    &mut pair,
+                    |generation, role, need, source, target| {
+                        attempts += 1;
+                        if attempts == 2 {
+                            return Err("forced second projection refusal");
+                        }
+                        resolve_root(generation, role, need, source, target)
+                    },
+                )
+                .unwrap();
+            assert_eq!(attempts, 2, "the second resolver is reached in order");
+            assert_eq!(failed, Err("forced second projection refusal"));
+            process
+                .cancel_resident_yielding_semantic_pair_roots(pair)
+                .expect("both unpublished slots are nil after resolver refusal");
+
+            let fallback = process
+                .prepare_resident_yielding_semantic_pair_roots_with_reservation(pair_needs, |_| {
+                    false
+                })
+                .unwrap();
+            let mut first = match fallback {
+                YieldingSemanticPairRootAdmissionOutcome::Single(admission) => admission,
+                YieldingSemanticPairRootAdmissionOutcome::Pair(_) => {
+                    panic!("injected pair-slot refusal selects the existing single-root path")
+                }
+            };
+            let first_result = process
+                .with_resident_yielding_semantic_pair_root_slots(&mut first, resolve_root)
+                .unwrap();
+            assert_eq!(first_result, Ok(()));
+            process
+                .finish_resident_yielding_semantic_pair_root(first)
+                .unwrap();
+
+            let second_need = match start_pair(&mut process) {
+                Progress::NeedResidentSemanticRoot { need, .. } => need,
+                other => panic!("single-root fallback retains the second need: {other:?}"),
+            };
+            assert_eq!(second_need.source_role(), second_source_role);
+            let mut second = process
+                .prepare_resident_yielding_semantic_pair_root(second_need)
+                .unwrap();
+            let second_result = process
+                .with_resident_yielding_semantic_pair_root_slots(&mut second, resolve_root)
+                .unwrap();
+            assert_eq!(second_result, Ok(()));
+            process
+                .finish_resident_yielding_semantic_pair_root(second)
+                .unwrap();
+
+            let equal = match start_pair(&mut process) {
+                Progress::Ready { equal, .. } => equal,
+                other => panic!("resolved equal children produce a final result: {other:?}"),
+            };
+            assert!(equal);
+            process.finish_resident_yielding_semantic_pair().unwrap();
+        });
     }
 
     #[cfg(target_pointer_width = "64")]

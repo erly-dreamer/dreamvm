@@ -103328,7 +103328,7 @@ mod tests {
                             task,
                             target: PreparedMapUpdateSemanticTaskTarget::Main,
                         } => (*task, *parent_role),
-                        other => panic!("expected immediate tuple child, got {other:?}"),
+                        _ => panic!("expected immediate tuple child root need"),
                     };
                     assert_eq!(parent_role, need.source_role());
                     let child_index = match side {
