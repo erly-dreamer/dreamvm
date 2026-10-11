@@ -2,8 +2,6 @@
 use super::term_entry_adapter::*;
 use dreamvm_interp::{NativeTermControlInvocationEscape, NativeTermControlStep};
 use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
-#[cfg(test)]
-use dreamvm_native_statepoint::TermControlOperation;
 use dreamvm_native_statepoint::{TermControlFlow, TermControlPlan};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -52,29 +50,6 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
     }));
     #[cfg(test)]
     if let TermControlFlow::Operation { operation, .. } = site.flow {
-        let (result, target) = match &invoked {
-            Ok(Ok(NativeTermControlStep::Success { ordinal })) => ("success", Some(*ordinal)),
-            Ok(Ok(NativeTermControlStep::BranchFailure { ordinal })) => {
-                ("branch_failure", Some(*ordinal))
-            }
-            Ok(Ok(NativeTermControlStep::Pending)) => ("pending", None),
-            Ok(Ok(NativeTermControlStep::Terminal)) => ("terminal", None),
-            Ok(Ok(NativeTermControlStep::RepeatOriginalOpcode)) => ("repeat", None),
-            Ok(Ok(NativeTermControlStep::Return)) => ("return", None),
-            Ok(Ok(NativeTermControlStep::Yield)) => ("yield", None),
-            Ok(Ok(NativeTermControlStep::Interrupt)) => ("interrupt", None),
-            Ok(Ok(NativeTermControlStep::BeforeInstructionDeopt)) => ("before_deopt", None),
-            Ok(Ok(NativeTermControlStep::AfterEffectHandoff)) => ("after_effect_handoff", None),
-            Ok(Err(_)) => ("refusal", None),
-            Err(_) => ("panic", None),
-        };
-        test_observation::record_last_operation(
-            ordinal,
-            site.source.offset.index(),
-            operation,
-            result,
-            target,
-        );
         match operation {
             dreamvm_native_statepoint::TermControlOperation::CallExt => match &invoked {
                 Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(*ordinal) == success => {
@@ -127,7 +102,6 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
 
 #[cfg(test)]
 pub(crate) mod test_observation {
-    use super::TermControlOperation;
     use std::cell::Cell;
 
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -138,17 +112,6 @@ pub(crate) mod test_observation {
         pub(crate) dispatcher_operations_completed: u64,
         pub(crate) dispatcher_operation_handoffs: u64,
         pub(crate) dispatcher_operation_opcode_debits: u64,
-        pub(crate) last_operation: Option<LastOperation>,
-        pub(crate) first_stop_operation: Option<LastOperation>,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) struct LastOperation {
-        pub(crate) ordinal: u32,
-        pub(crate) source_ip: usize,
-        pub(crate) operation: TermControlOperation,
-        pub(crate) result: &'static str,
-        pub(crate) target: Option<u32>,
     }
 
     std::thread_local! {
@@ -159,8 +122,6 @@ pub(crate) mod test_observation {
             dispatcher_operations_completed: 0,
             dispatcher_operation_handoffs: 0,
             dispatcher_operation_opcode_debits: 0,
-            last_operation: None,
-            first_stop_operation: None,
         }) };
     }
 
@@ -170,31 +131,6 @@ pub(crate) mod test_observation {
 
     pub(crate) fn snapshot() -> Counts {
         COUNTS.get()
-    }
-
-    pub(super) fn record_last_operation(
-        ordinal: u32,
-        source_ip: usize,
-        operation: TermControlOperation,
-        result: &'static str,
-        target: Option<u32>,
-    ) {
-        let current = COUNTS.get();
-        let last_operation = LastOperation {
-            ordinal,
-            source_ip,
-            operation,
-            result,
-            target,
-        };
-        let first_stop_operation = current.first_stop_operation.or_else(|| {
-            (!matches!(result, "success" | "branch_failure")).then_some(last_operation)
-        });
-        COUNTS.set(Counts {
-            last_operation: Some(last_operation),
-            first_stop_operation,
-            ..current
-        });
     }
 
     pub(super) fn record_call_ext_completed(debit: u32) {

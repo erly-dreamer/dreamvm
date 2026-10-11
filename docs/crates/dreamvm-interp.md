@@ -3207,9 +3207,12 @@ dispatcher and successful-instruction postlude. A backward edge is admitted
 only for the plan-proven adjacent deallocation and tail call to the same
 function entry with matching arity and frame state. Each `CallOnly` still runs
 the canonical trace and local-intercept gates; a transfer or pending outcome
-leaves the generated suffix with the original paid phase and custody. Build,
-real-fixture correctness, and whole-operation performance validation for this
-loop cut remain pending.
+leaves the generated suffix with the original paid phase and custody. The
+bounded real-fixture law enters `run/2` through `call_run/2`, executes three
+append calls in one generated invocation, checks the exact accumulator and
+the three `CallExt` source debits, and verifies a native guard failure reaches
+`function_clause`. It does not qualify collection or suspension while Y0 is
+live, or whole-operation performance.
 
 The ordered resident tuple read span keeps one qualified immutable source
 through the original tagged-tuple guard, a fitting heap check, and the

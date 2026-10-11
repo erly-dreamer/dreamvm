@@ -505,13 +505,20 @@ Dispatcher. Its focused zero-slot real-fixture law returns `complete` with one
 term invocation, one completed `CallExt`, one user `CallExt` handoff and two
 `CallExt` opcode debits. The law does not assert zero-frame counters. This
 qualifies bounded completion and after-effect handoff for this fixture.
-`scoped-term-control-jit` remains default-off; generic loop coverage and
-performance remain unqualified, and the fixture does not prove a current
-repeated-append route.
+`scoped-term-control-jit` remains default-off.
 
-The remaining structural boundary is term-rooted complete-loop admission.
-The generic `CallExt` operation runs through the original scoped term-control
-plan, emitter, interpreter lender, and Dispatcher. Its demonstrated target is
+The bounded native loop law now enters `run/2` through `call_run/2`, executes
+three append calls in one generated invocation, checks the exact accumulator
+and each `CallExt` source debit, and verifies a native guard failure reaches
+`function_clause`. It qualifies this bounded no-collection, no-suspension run
+and its guard-failure handoff, but does not qualify the maintained long-running
+CPU row.
+
+The remaining acceptance questions are live-root movement and long-running
+CPU. Per-loan call qualification and setup are possible optimization targets,
+but no reduction is measured. The generic `CallExt` operation runs through the
+original scoped term-control plan, emitter, interpreter lender, and Dispatcher.
+Its demonstrated target is
 generated source control replacing repeated interpreter instruction decode
 and dispatch. A future per-loan qualification could bind the exact CallExt
 site and selected BIF row once, with the loaded table and generation checked
@@ -533,9 +540,9 @@ borrows the process heap and `ResidentOps` for each term operation, then
 releases those borrows before BIF services run. Dispatcher ownership, ordered
 preflight, callback attribution, and scheduler settlement remain on their
 existing paths. This makes the generic `CallExt` operation reachable; the
-focused law above qualifies one bounded `CallExt` completion and handoff
-through this route. It does not qualify a repeated loop or product
-performance.
+focused laws above qualify one bounded `CallExt` completion and handoff and a
+three-iteration generated loop through this route. They do not qualify
+collection or suspension, or product performance.
 
 Keep trace, interception, breakpoint, epoch and admission checks before the
 callback. Bind the source debit to `StandardCost::cost(CallExt)` and charge it
@@ -551,32 +558,31 @@ committed effect is never replayed; if a route cannot provide that exit, it
 must decline before callback entry. No term words cross the native ABI, and
 no heap loan survives suspension.
 
-The next complete native region is the pinned `callext_bif_loop:run/2` shape:
+The implemented bounded native region is the pinned `callext_bif_loop:run/2` shape:
 `IsInteger`, `IsGe`, `GcBif2` decrement, `Allocate 1`, moves through Y0,
 non-tail `CallExt erlang:'++'/2`, and the lowered atomic `Deallocate 1` plus
 `CallOnly` self-tail edge. The source plan now admits these operations,
 frames of at most one slot, and only the provenance-qualified same-function
-backedge. The focused real-fixture check exposes a missing `GcBif2`
-runtime-completion successor; its correction awaits execution evidence,
-and runtime integration remains unqualified. Complete these as one loop cut;
-an isolated frame or backedge opcode cannot execute this fixture. Reuse the
+backedge. This loop is exercised by the bounded real-fixture law above. Reuse the
 [existing `IntegerRecursionInitialization` proof](../../crates/dreamvm-native-statepoint/src/integer_recursion_initialization.rs)
 and the [lowered `call_last` provenance law](../../crates/dreamvm-ir/tests/lower_tests.rs)
 rather than adding parallel initialization or lowering authorities.
 
-The loop must keep Y0 as a moving root through the BIF, collection, and any
-suspension; preserve the original guard-failure and decrement-error paths; and
-charge and poll each source operation and selected BIF cost exactly once.
+Further qualification must show Y0 remains a moving root through collection
+and suspension, preserve the decrement-error path, and charge and poll each
+source operation and selected BIF cost exactly once. The real guard-failure
+case is covered by the current law.
 Bind immutable source and selected-BIF qualification once per original loan,
 while retaining dynamic trace, intercept, breakpoint, and epoch checks on
 every `CallExt`. The self-tail edge must preserve lowered deallocate/call
 provenance and return to the same loan without per-iteration Task entry or
-rebinding. Use the real fixture to prove repeated execution, exact result,
-callback/debit counts, roots, and no replay. Only then measure the maintained
-200-million-iteration row against ADR 0054's performance gate. The bounded
-zero-slot completion and handoff law now passes; the generic loop cut and its
-performance remain unqualified. Historical loss identifies missing
-capability, not recoverable CPU share.
+rebinding. The current law proves three repeated executions, exact result,
+CallExt debit count, one generated invocation and guard-failure handoff. It
+does not prove root movement or no replay across collection and suspension.
+Measure the maintained 200-million-iteration row against ADR 0054's
+performance gate before making a product performance claim. The bounded
+zero-slot completion and handoff law also passes. Historical loss identifies
+missing capability, not recoverable CPU share.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
