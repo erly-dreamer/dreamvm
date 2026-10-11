@@ -515,6 +515,54 @@ invocation logs, build manifest and paired screen manifest remain outside Git
 under
 `/home/devuser/dream-main-disk/tmp/luna-graphtrace-tail-a29a9ed8d/`.
 
+## Current generic ring caller capture
+
+After deleting the direct-tail candidate, one frame-pointer capture used the
+restored generic runtime at checkpoint `2d37e5d97399fd89c8349e07aa6dfbc3c23deaad`.
+The build checkout was `9858897951e20ee74c2fc2f6477c22b24bb27d91`, a docs-only
+descendant. It was a default-feature release with only
+`RUSTFLAGS='-C force-frame-pointers=yes'`; the preserved binary SHA-256 is
+`7b0cc4aeb562ab25e6caef76d63becf6d6173c4a9458008e9fa8d8ab9fcaf0fc`. A single
+CPU 2 run used `perf record -F 999 -e cycles:u --call-graph fp` on
+`ring:run(1000,750000)`. DREAM and pinned OTP 29.0.5 both returned `750`; the
+fixture SHA-256 is
+`5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60`.
+The capture has 6,169 samples, zero lost samples and approximately
+30,987,926,754 event cycles. Its recorded DREAM build ID matches the preserved
+binary. The raw data, reports, build manifest and answer log remain outside Git
+under `/home/devuser/dream-main-disk/tmp/luna-graphtrace-tail-current-profile-985889795/`.
+
+The sampled libc vector-copy body accounts for 833 samples and 4,181,989,136
+period cycles, about 13.5 percent of the full recording's sampled period. In
+that vector-copy subset, caller-chain ancestry includes
+`commit_owner_local_send_copy` for 44.1 percent of its period,
+`RegionSetOwner::with_prepared_resident_graph_copy` for 11.9 percent,
+`Process::prepare_running_resident_inbox` for 12.0 percent, and
+`settle_running_pending_send` for 0.11 percent. These inclusive ancestry
+shares overlap and must not be added. The sampled libc DSO build ID matches
+the recorded DSO, and disassembly identifies the sampled addresses as an
+unexported AVX-512 vector-copy body. Since libc is stripped, the exact exported
+copy API is unresolved.
+
+For the 367 vector-copy samples (1,845,963,714 period cycles) whose stack
+contains the direct owner-local send commit, the largest immediate Rust return
+frames are `Inbox::prepare_selected_guarded_staged_publication+0x86`
+(301.8 million period cycles),
+`ActiveBeamResidentScope::with_stopped_send_peer_terms+0x58e` (236.4 million),
+`Process::prepare_running_resident_inbox+0x4e2` (201.2 million), and
+`PreparedResidentDeliveryBatch::into_owner_local+0x71` (125.7 million). These
+frame offsets mark return boundaries in the call chain; they do not assign
+sampled cycles to one specific copy instruction. The Inbox path includes a
+`memcpy` of `0x4b0` bytes into a stack temporary while preparing the selected
+staged entry, and the guarded wrapper copies a `0x4a8`-byte payload. These are
+large inline staging and preparation carriers; the message term payload is an
+8-byte `ExecutionWord`. The Process frame is after the Inbox preparation
+call. The `into_owner_local+0x71` frame is after `try_into_batch`; its separate
+visible `0x4e8`-byte copy occurs earlier in that function and is not tied to
+these samples by the return-frame data. This capture identifies copy-heavy
+preparation and conversion boundaries for follow-up, but estimates no savings
+from changing them. It is maintainer performance evidence only.
+
 ## Full boot is a separate expensive subject
 
 The current `erl +S 1 -noshell -eval 'halt(0).'` baseline uses 7.464 B
