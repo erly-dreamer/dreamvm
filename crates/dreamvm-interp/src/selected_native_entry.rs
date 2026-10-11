@@ -302,7 +302,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     fn validate_native_local_call_context(
         request: &NativeLocalCallEntryRequest,
-        pid: &DreamPid,
+        pid: &dreamvm_term::Pid,
         process_bif_ctx: &ProcessBifCtx<'_>,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         let identity_domain = process_bif_ctx.services.identity_domain();
@@ -1279,7 +1279,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// or unwind therefore crosses the same owner-save boundary before the
     /// scheduler settles the native continuation.
     #[doc(hidden)]
-    pub(crate) fn with_native_resume<R>(&mut self, resume: impl FnOnce(&mut Self) -> R) -> R {
+    pub fn with_native_resume<R>(&mut self, resume: impl FnOnce(&mut Self) -> R) -> R {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resume(self)));
         self.save_dispatch_module();
         match result {
@@ -1295,7 +1295,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// moves the original owner out of `ProcessImpl::dispatch_module`. This
     /// method creates no replacement owner or process context.
     #[doc(hidden)]
-    pub(crate) fn with_native_local_call_context<'loan, R>(
+    pub fn with_native_local_call_context<'loan, R>(
         &'loan mut self,
         request: &'loan NativeLocalCallEntryRequest,
         callback: impl FnOnce(NativeLocalCallLoan<'loan, 'ctx, P>) -> R,
