@@ -94735,7 +94735,7 @@ mod tests {
         let active_index = append_direct_object(
             &mut young,
             active_writable_binary_words(
-                ObjectKind::BitBinary,
+                ObjectKind::Binary,
                 0,
                 520,
                 descriptor.writable_epoch,
@@ -94746,7 +94746,7 @@ mod tests {
         let leased_index = append_direct_object(
             &mut young,
             leased_binary_words(
-                ObjectKind::BitBinary,
+                ObjectKind::Binary,
                 0,
                 520,
                 1,
