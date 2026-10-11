@@ -235,7 +235,8 @@ pub(super) struct NativeLocalCallState {
 #[doc(hidden)]
 pub struct NativeLocalCallLoan<'loan, 'heap, P: SchedulingPolicy> {
     process: &'loan mut ProcessImpl<P>,
-    scope: &'loan mut dreamvm_gc::ProcessTermScope<'heap>,
+    scope: Option<&'loan mut dreamvm_gc::ProcessTermScope<'heap>>,
+    process_bif_ctx: Option<&'loan mut ProcessBifCtx<'_>>,
     request: &'loan NativeLocalCallEntryRequest,
     published: bool,
 }
@@ -251,7 +252,40 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.validate_native_local_call_entry(request)?;
         Ok(callback(NativeLocalCallLoan {
             process: self,
-            scope,
+            scope: Some(scope),
+            process_bif_ctx: None,
+            request,
+            published: false,
+        }))
+    }
+
+    /// Lend the accepted original call with its scheduler slot BIF context.
+    ///
+    /// The context carries the same ProcessTermContext used by ResidentOps and
+    /// the scheduler's one lexical workspace. Term-control consumers borrow
+    /// it only for individual operations, so resident callbacks and BIF
+    /// services cannot overlap its dynamic heap borrow.
+    #[doc(hidden)]
+    pub fn with_native_local_call_process_bif_context<R>(
+        &mut self,
+        request: &NativeLocalCallEntryRequest,
+        process_bif_ctx: &mut ProcessBifCtx<'_>,
+        callback: impl FnOnce(NativeLocalCallLoan<'_, '_, P>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.validate_native_local_call_entry(request)?;
+        if !process_bif_ctx
+            .current_process
+            .as_ref()
+            .is_some_and(|current| current.pid == &self.pid)
+            || process_bif_ctx.term_context.is_none()
+            || process_bif_ctx.lexical_semantics.is_none()
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(callback(NativeLocalCallLoan {
+            process: self,
+            scope: None,
+            process_bif_ctx: Some(process_bif_ctx),
             request,
             published: false,
         }))
@@ -594,6 +628,44 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
     }
 }
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
+    /// Run one term operation through this loan's current heap context.
+    ///
+    /// The slot-backed form reuses ProcessBifCtx's ProcessTermContext and
+    /// therefore the same heap lender as ResidentOps. The direct form remains
+    /// the integer ABI path and creates only its operation-local view.
+    #[doc(hidden)]
+    pub(super) fn with_term_context<R>(
+        &mut self,
+        operation: impl FnOnce(&mut ProcessImpl<P>, &dreamvm_process::ProcessTermContext<'_>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        let process = &mut *self.process;
+        if let Some(context) = self.process_bif_ctx.as_deref_mut() {
+            let terms = context
+                .term_context
+                .as_deref()
+                .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+            return Ok(operation(process, terms));
+        }
+        let scope = self
+            .scope
+            .as_deref_mut()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let terms = dreamvm_process::ProcessTermContext::new(scope);
+        Ok(operation(process, &terms))
+    }
+
+    /// Borrow the exact scheduler BIF context only for one service operation.
+    #[doc(hidden)]
+    pub(super) fn with_process_bif_context<R>(
+        &mut self,
+        operation: impl FnOnce(&mut ProcessBifCtx<'_>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.process_bif_ctx
+            .as_deref_mut()
+            .map(operation)
+            .ok_or(NativeLocalCallEntryRefusal::Stale)
+    }
+
     /// Park control after exact ordinary before-instruction publication.
     ///
     /// # Errors
@@ -667,10 +739,14 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         &mut self,
         word: ProcessWord,
     ) -> Result<NativeIntegerSlot, NativeLocalCallEntryRefusal> {
-        if word == self.scope.non_value() {
+        let scope = self
+            .scope
+            .as_deref_mut()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if word == scope.non_value() {
             return Ok(NativeIntegerSlot::NonValue);
         }
-        self.scope
+        scope
             .with_term_ref(word, |value| {
                 if let Some(small) = value.as_small() {
                     Some(NativeIntegerSlot::Small(small))
@@ -684,13 +760,16 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .ok_or(NativeLocalCallEntryRefusal::Slot)
     }
     fn word(&self, slot: NativeIntegerSlot) -> Result<ProcessWord, NativeLocalCallEntryRefusal> {
+        let scope = self
+            .scope
+            .as_deref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         match slot {
-            NativeIntegerSlot::Small(value) => self
-                .scope
+            NativeIntegerSlot::Small(value) => scope
                 .small(value)
                 .map_err(|_| NativeLocalCallEntryRefusal::Slot),
-            NativeIntegerSlot::Nil => Ok(self.scope.nil()),
-            NativeIntegerSlot::NonValue => Ok(self.scope.non_value()),
+            NativeIntegerSlot::Nil => Ok(scope.nil()),
+            NativeIntegerSlot::NonValue => Ok(scope.non_value()),
         }
     }
     /// Project canonical current integer slots without exporting words.

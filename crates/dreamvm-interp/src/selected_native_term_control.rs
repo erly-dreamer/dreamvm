@@ -171,7 +171,11 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 next_ip: self.process.ip,
             });
         }
-        let terms = dreamvm_process::ProcessTermContext::new(self.scope);
+        let scope = self
+            .scope
+            .as_deref_mut()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let terms = dreamvm_process::ProcessTermContext::new(scope);
         let mut unrepresented_guard_failure = false;
         let result: Result<(), InterpError> = (|| {
             match instruction {
