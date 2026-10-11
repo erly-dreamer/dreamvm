@@ -16585,7 +16585,7 @@ enum ResidentBinaryMatchOperation {
 struct ResidentBinaryMatchAnswer {
     operation: ResidentBinaryMatchOperation,
     input_count: usize,
-    destinations: Box<[Register]>,
+    destinations: smallvec::SmallVec<[Register; 2]>,
 }
 
 #[derive(Clone)]
@@ -32075,7 +32075,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             | BsMatchCommand::Utf32 { .. }
                     ))
             });
-            let mut destinations = Vec::new();
+            let mut destinations = smallvec::SmallVec::<[Register; 2]>::new();
             destinations
                 .try_reserve_exact(output_count)
                 .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
@@ -32095,7 +32095,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     | BsMatchCommand::Skip { .. } => {}
                 }
             }
-            if destinations.capacity() != destinations.len() {
+            // Inline capacity is intentional for the common one- and two-
+            // destination matches. Keep exact capacity for heap-backed lists.
+            if destinations.spilled() && destinations.capacity() != destinations.len() {
                 return Err(ResidentStatelessBifFailure::HolderAllocation.into());
             }
             // Preserve the canonical reservation pass before snapshot allocation.
@@ -32136,7 +32138,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     opcode_debit: Some(opcode_debit),
                 },
                 input_count: 1,
-                destinations: destinations.into_boxed_slice(),
+                destinations,
             };
             Ok::<_, InterpError>((generation, answer, arguments, prepared_destinations))
         })() {
@@ -32202,12 +32204,39 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
         // The exact original opcode remains borrowed. Canonical preparation
         // takes its ordinary snapshots again, before any destination publishes.
+        let ResidentBinaryMatchAnswer {
+            operation,
+            destinations,
+            ..
+        } = answer;
+        let destinations = match (|| {
+            if destinations.spilled() {
+                return Ok(destinations.into_vec());
+            }
+            let mut destinations_vec = Vec::new();
+            destinations_vec
+                .try_reserve_exact(destinations.len())
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            destinations_vec.extend(destinations.iter().copied());
+            if destinations_vec.capacity() != destinations_vec.len() {
+                return Err(ResidentStatelessBifFailure::HolderAllocation);
+            }
+            Ok(destinations_vec)
+        })() {
+            Ok(destinations) => destinations,
+            Err(error) => {
+                // Canonical preparation failed before installing its holder;
+                // the original dispatch would retain its opcode charge.
+                self.fcalls = self.fcalls.saturating_sub(opcode_debit as i32);
+                return Err(error.into());
+            }
+        };
         match self.prepare_resident_binary_match(
             core::slice::from_ref(ctx),
-            answer.destinations.into_vec(),
+            destinations,
             *fail,
             owner.shared_dispatch_borrow(),
-            answer.operation,
+            operation,
         ) {
             Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(Some(request)),
             Err(error) => {
@@ -32281,7 +32310,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let answer = ResidentBinaryMatchAnswer {
             operation,
             input_count: inputs.len(),
-            destinations: destinations.into_boxed_slice(),
+            destinations: smallvec::SmallVec::from_vec(destinations),
         };
         let operands = (0..total).map(|ordinal| {
             if ordinal < inputs.len() {
