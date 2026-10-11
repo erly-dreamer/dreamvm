@@ -919,22 +919,6 @@ impl StoreState {
         })
     }
 
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn find_counter_loop_head(
-        &self,
-        source: RawBeamSha256,
-        entry_ip: usize,
-        arity: u32,
-    ) -> Option<usize> {
-        self.entries.iter().position(|slot| {
-            slot.as_ref().is_some_and(|entry| {
-                entry.identity.source == source
-                    && entry.identity.canonical.is_some()
-                    && entry.identity.counter_loop_head == Some((entry_ip, arity))
-            })
-        })
-    }
-
     fn find_attempt(&self, source: RawBeamSha256, attempt: BuildAttempt) -> Option<usize> {
         self.entries.iter().position(|slot| {
             slot.as_ref()
@@ -2357,19 +2341,28 @@ impl NativeCodeService {
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
-        self.bind_callable_head_with(code_server, callable, head, false)
+        self.bind_callable_head_with(code_server, callable, head, None)
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
-    #[allow(dead_code, reason = "ABI 3.1 binding remains closed pending runtime admission")]
+    #[allow(
+        dead_code,
+        reason = "ABI 3.1 binding remains closed pending runtime admission"
+    )]
     fn bind_counter_loop_callable_head(
         &self,
         code_server: &mut dreamvm_code_server::CodeServer,
         callable: &dreamvm_code_server::CallableGenerationLease,
         entry_ip: usize,
         arity: u32,
+        expected_key: ArtifactKeyDigest,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
-        self.bind_callable_head_with(code_server, callable, Some((entry_ip, arity)), true)
+        self.bind_callable_head_with(
+            code_server,
+            callable,
+            Some((entry_ip, arity)),
+            Some(expected_key),
+        )
     }
 
     fn bind_callable_head_with(
@@ -2377,7 +2370,7 @@ impl NativeCodeService {
         code_server: &mut dreamvm_code_server::CodeServer,
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
-        counter_loop: bool,
+        counter_loop_key: Option<ArtifactKeyDigest>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
         use SelectedBindingError as Error;
         let source = match callable.module().module().metadata.source_identity {
@@ -2391,8 +2384,15 @@ impl NativeCodeService {
                 return Err(Error::Closed);
             }
             #[cfg(feature = "scoped-term-control-jit")]
-            let index = if counter_loop {
-                head.and_then(|(ip, arity)| state.find_counter_loop_head(source, ip, arity))
+            let index = if let Some(canonical) = counter_loop_key {
+                let (entry_ip, arity) = head.ok_or(Error::Unavailable)?;
+                state
+                    .find_identity(AdmissionIdentity {
+                        source,
+                        canonical: Some(canonical),
+                        term_head: None,
+                        counter_loop_head: Some((entry_ip, arity)),
+                    })
                     .ok_or(Error::Unavailable)?
             } else {
                 head.and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
@@ -2402,7 +2402,7 @@ impl NativeCodeService {
             #[cfg(not(feature = "scoped-term-control-jit"))]
             let index = {
                 let _ = head;
-                let _ = counter_loop;
+                let _ = counter_loop_key;
                 state.find_entry(source).ok_or(Error::Unavailable)?
             };
             let identity = state.entry(index).identity;
@@ -2414,7 +2414,7 @@ impl NativeCodeService {
                 EntryState::Building { .. } => return Err(Error::Unavailable),
             };
             #[cfg(feature = "scoped-term-control-jit")]
-            if counter_loop && artifact.counter_loop_packet().is_none() {
+            if counter_loop_key.is_some() && artifact.counter_loop_packet().is_none() {
                 return Err(Error::Unavailable);
             }
             for slot in &state.bindings {
@@ -3692,13 +3692,26 @@ mod tests {
         ));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
-        {
+        let counter_identity = {
             let state = lock(&service.inner.state);
-            let counter_slot = state
-                .find_counter_loop_head(source, entry_ip, head.arity)
+            let counter_identity = state
+                .entries
+                .iter()
+                .flatten()
+                .find(|entry| {
+                    entry.identity.source == source
+                        && entry.identity.counter_loop_head == Some((entry_ip, head.arity))
+                })
+                .map(|entry| entry.identity)
                 .expect("ABI 3.1 head retains its exact source identity");
             assert!(matches!(
-                &state.entry(counter_slot).state,
+                &state
+                    .entry(
+                        state
+                            .find_identity(counter_identity)
+                            .expect("indexed ABI 3.1 row")
+                    )
+                    .state,
                 EntryState::Owned { .. }
             ));
             assert_eq!(
@@ -3706,7 +3719,8 @@ mod tests {
                 include_integer_entry,
                 "the ordinary integer identity remains independent"
             );
-        }
+            counter_identity
+        };
 
         publish_real_binding_module(&mut harness, Arc::clone(&module));
         let module_name = module.module_name().clone();
@@ -3720,6 +3734,9 @@ mod tests {
                 &callable,
                 entry_ip,
                 head.arity,
+                counter_identity
+                    .canonical
+                    .expect("ABI 3.1 identity has a canonical product key"),
             )
             .expect("ABI 3.1 lookup selects its own source head");
         assert!(binding.matches_activation(&callable));
@@ -3738,6 +3755,9 @@ mod tests {
                 &callable,
                 entry_ip.saturating_add(1),
                 head.arity,
+                counter_identity
+                    .canonical
+                    .expect("ABI 3.1 identity has a canonical product key"),
             ),
             Err(SelectedBindingError::Unavailable)
         ));
@@ -3760,6 +3780,155 @@ mod tests {
     #[test]
     fn abi31_counter_loop_binding_selects_its_head_without_integer_identity() {
         assert_counter_loop_head_binding(false);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn abi31_counter_loop_binding_selects_exact_key_for_duplicate_source_head() {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let mut alternate_bifs = BifTable::with_capabilities(&["clock"]);
+        alternate_bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("subsys_counters", &bifs);
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                module
+                    .atom_image
+                    .get(head.name)
+                    .is_some_and(|atom| atom.as_str() == "add_loop")
+            })
+            .expect("real counter-loop fixture head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("counter-loop head has an exact entry IP");
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            BeamSourceIdentity::Synthetic => panic!("real counter-loop fixture source"),
+        };
+        let mut harness = real_binding_harness(&plan);
+        let service = harness
+            .provider
+            .upgrade()
+            .expect("original lifecycle retains the selected service");
+
+        for table in [&bifs, &alternate_bifs] {
+            let waiter = pending(service.request_counter_loop_head(
+                &module,
+                entry_ip,
+                head.arity,
+                table,
+                declaration(plan.limits()),
+            ));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+        }
+
+        let selections = {
+            let state = lock(&service.inner.state);
+            let selections: Vec<_> = state
+                .entries
+                .iter()
+                .flatten()
+                .filter(|entry| {
+                    entry.identity.source == source
+                        && entry.identity.counter_loop_head == Some((entry_ip, head.arity))
+                })
+                .map(|entry| {
+                    let EntryState::Owned { product, .. } = &entry.state else {
+                        panic!("both exact ABI 3.1 products are owned");
+                    };
+                    let Some(StoredArtifact::Production(artifact)) = product.artifact.as_ref()
+                    else {
+                        panic!("ABI 3.1 product retains its production owner");
+                    };
+                    let packet = artifact
+                        .counter_loop_packet()
+                        .expect("ABI 3.1 product retains its exact packet");
+                    (entry.identity, packet.commitment)
+                })
+                .collect();
+            assert_eq!(selections.len(), 2, "both canonical BIF identities coexist");
+            assert_ne!(
+                selections[0].0.canonical, selections[1].0.canonical,
+                "different loaded BIF tables produce distinct artifact keys"
+            );
+            assert_ne!(
+                selections[0].1, selections[1].1,
+                "the retained packet commitment includes its selected BIF table"
+            );
+            selections
+        };
+
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let module_name = module.module_name().clone();
+        let callable = harness
+            .server
+            .admit_current_module(&module_name)
+            .expect("ordinary exact-generation callable admission");
+        for (identity, commitment) in selections {
+            let key = identity
+                .canonical
+                .expect("ABI 3.1 identity has its canonical artifact key");
+            let binding = service
+                .bind_counter_loop_callable_head(
+                    &mut harness.server,
+                    &callable,
+                    entry_ip,
+                    head.arity,
+                    key,
+                )
+                .expect("exact canonical identity selects its own ABI 3.1 product");
+            assert!(binding.matches_activation(&callable));
+            let artifact = binding
+                .binding
+                .artifact
+                .as_ref()
+                .expect("binding retains its selected artifact owner");
+            assert_eq!(
+                text_artifact_digest(artifact.text.as_deref().expect("selected text")),
+                key,
+                "binding resolves through the exact canonical product identity"
+            );
+            assert_eq!(
+                artifact
+                    .counter_loop_packet()
+                    .expect("exact ABI 3.1 packet")
+                    .commitment,
+                commitment
+            );
+            drop(binding);
+            let mut mismatched_digest = *key.as_bytes();
+            mismatched_digest[0] ^= 0x80;
+            assert!(matches!(
+                service.bind_counter_loop_callable_head(
+                    &mut harness.server,
+                    &callable,
+                    entry_ip,
+                    head.arity,
+                    ArtifactKeyDigest::new(mismatched_digest),
+                ),
+                Err(SelectedBindingError::Unavailable)
+            ));
+            assert!(matches!(
+                service.bind_counter_loop_callable_head(
+                    &mut harness.server,
+                    &callable,
+                    entry_ip.saturating_add(1),
+                    head.arity,
+                    key,
+                ),
+                Err(SelectedBindingError::Unavailable)
+            ));
+        }
+
+        drop(callable);
+        harness.owner.begin_close();
+        await_closed(&service);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
