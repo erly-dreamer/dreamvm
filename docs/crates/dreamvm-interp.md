@@ -2846,11 +2846,13 @@ charge; it does not enter or replace a retained semantic-pair operation.
 
 When one semantic task exposes both resident children, the interpreter
 reserves their adjacent semantic-root placeholders together before either
-projection. The scheduler resolves them in source order through the original
-GC authority. If either resolution refuses, both placeholders return to nil and
-the pair is canceled together; successful children bind to the semantic task
-in one operation. The original charged work and one-receipt-per-root fairness
-remain in the scheduler continuation.
+projection. If pair capacity is unavailable, the pending task downgrades to
+its first child and uses the existing single-root path with the original work
+receipt. The scheduler resolves a reserved pair in source order through the
+original GC authority. If either resolution refuses, both placeholders return
+to nil and the pair is canceled together; successful children bind to the
+semantic task in one operation. The original charged work and
+one-receipt-per-root fairness remain in the scheduler continuation.
 
 Accepted `erl_debugger:breakpoint/3` calls retain the qualified module, line,
 and install flag in the original stateless result holder. Once its result and
