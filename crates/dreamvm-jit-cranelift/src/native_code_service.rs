@@ -3755,7 +3755,7 @@ mod tests {
             .try_spawn_activated_boot_driver(activated_caller, entry)
             .expect("ordinary boot entry");
 
-        execution_word_invocation::observation::begin_term(source, entry_ip, 0);
+        execution_word_invocation::observation::begin_term(source, entry_ip, 2);
         crate::execution_word_lowering::term_invocation::test_observation::begin();
         let mut finished = false;
         for _ in 0..10000 {
