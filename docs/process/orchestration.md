@@ -55,6 +55,12 @@ not repeat it by default. One integrator owns design and acceptance. A
 designated operator holds the exclusive shared-cache lease and executes
 requested builds, tests and comparative measurements serially.
 
+The C1/C3 recovery calibration followed this sequence. Luna xhigh found an
+effectful trace-destroy retry bug and a missing scheduler-adapter accounting
+proof; Sol medium found no additional defect in those bounded cuts. Carry the
+observed retry and accounting risks into similar briefs, and add constraints
+when a concrete review or test result exposes a miss.
+
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
 adjudicates conflicting findings, and verifies the combined result.

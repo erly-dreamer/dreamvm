@@ -72,6 +72,40 @@ Measured 2-cell and 32-cell fallbacks use 1.1% and 0.43% more cycles, while
 the 31-cell case changes by -0.2%; one paired Mix round shows no application
 improvement. The broader performance objective remains open.
 
+### Frozen BIF and subsystem recovery slice
+
+A frozen pre-publication normal-release snapshot includes the singleton append
+and selected BIF and scheduler fixes. These whole-command CPU task-clock medians
+include startup. The previous product rows are from separate campaigns, so the
+local changes are not paired or attributable to one edit.
+
+| Subject | Snapshot s | Previous campaign s | Pre-arc s |
+| --- | ---: | ---: | ---: |
+| `callext_bif`, five million calls | 7.155 | 9.661 | 0.029 |
+| ETF, 500 passes | 21.070 | 46.049 | 0.811 |
+| Shared counters, S1 | 20.523 | 27.479 | 0.723 |
+| Shared counters, S4 | 25.949 | 35.433 | 0.877 |
+
+All answers match OTP. The five-million-call append diagnostic remains about
+247 times its pre-arc row and is not the maintained 200M BIF workload. ETF and
+counters also remain far above their pre-arc rows. The S4 counters row uses
+about 26% more task time than S1, so it does not show useful counter scaling.
+The OTP side of the append hardware-counter comparison has about 51% startup
+instructions and does not establish isolated BIF cost. Shared counter updates
+still have a large useful-work gap after startup subtraction.
+
+The same snapshot's three-round Mix run produced 43.119 s rebuild and 4.878 s
+no-op medians, compared with 43.246 s and 4.807 s. Artifact sets matched, and
+each no-op compiled no source files while preserving its manifest. This shows
+no Mix gain; both rows remain above their recovery ceilings of 4.539 s and
+1.078 s. The CPU rows replay the frozen `perf-counters.sh` and
+`perf-subsystems.sh` selections; Mix replays `perf-macro.sh` with three rounds
+and one scheduler. Frozen commands, binary and fixture identities, and raw
+outputs remain outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`. Only executable and
+fixture paths were pinned to those preserved inputs. The broader objective
+remains open.
+
 ETF and counters have material useful-work gaps after same-subject boot
 subtraction. Smaller append/parser diagnostics retain boot qualifications;
 they do not qualify their larger authored rows. Full `erl halt` startup uses
