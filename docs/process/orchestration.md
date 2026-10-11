@@ -91,6 +91,14 @@ the join; targeted Sol medium finds no additional debit or custody defect.
 Keep the supplied-invocation and same-IP replay boundary in similar briefs,
 while leaving routine test-data and exhaustive enum repairs to Luna.
 
+For the direct synchronous counter cut, fresh Luna review catches a missing
+opcode debit when exception settlement bypasses same-IP replay. Targeted
+Sol medium finds no additional custody defect after that correction. Require
+the narrow forced-allocation-retry law before accepting the result; source
+review and a compiled consumer do not establish exercised retry behavior.
+Keep routine admission lookup review with Luna when exact generation,
+product and Pending/refusal laws cover the changed boundary.
+
 Use the production work budget in an integration law before designing a
 semantic cache. A helper-only cache law can pass while the real operation has
 no reuse. Ask the worker to demonstrate the hit within one original loan and
