@@ -617,11 +617,18 @@ term storage and scheduler import code matched the checkout; a later
 accounted for 3.93 percent self and
 `RegionSetOwner::prepare_multi_fragment_heap_copy` for 1.47 percent self.
 `start_or_resume_lexical_semantic_sources_inner` accounted for 1.32 percent,
-and `with_owner_term_ref` for 1.16 percent. The report recovered no caller
-stacks or line-level locations, so it cannot assign these costs to an exact
-caller or establish an inclusive import share. The raw-address libc rows and
-unknown kernel rows are unresolved symbols, not evidence of allocation or
-copying. Capture details and raw data remain outside Git.
+and `with_owner_term_ref` for 1.16 percent. A repeat with
+`--user-callchains` still recovered no caller frames. A raw
+`rewrite_execution_word` sample contains user registers and an 8 KiB user-stack
+payload. The executable's `.eh_frame` has FDEs spanning the full ranges of the
+sampled `Dispatcher::dispatch_instr`, `rewrite_execution_word`,
+`prepare_multi_fragment_heap_copy` and
+`start_or_resume_lexical_semantic_sources_inner` functions. The absent caller
+attribution therefore remains unexplained: the recordings cannot assign these
+costs to an exact caller or establish an inclusive import share. The
+raw-address libc rows and unknown kernel rows are unresolved symbols, not
+evidence of allocation or copying. Capture details and raw data remain outside
+Git.
 
 A bounded three-round Mix comparison also rejected the lazy full-plan term
 storage cut as a useful complete-operation optimization. On CPU 2, rebuild
