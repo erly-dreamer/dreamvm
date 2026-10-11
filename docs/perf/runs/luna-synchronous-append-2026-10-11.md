@@ -54,6 +54,22 @@ disjoint code and fixture tasks. Root architecture and scope review, compiler
 and test gates, and fresh review remain useful; fresh review alone missed a
 compile error. Evidence here says nothing about agent speed or cost.
 
+### Later xhigh handoffs
+
+For the ETS reuse review, the outcome, file ownership, canonical invariants,
+and no overlapping Cargo runs were enough for Luna to locate the exact
+compiler and matcher APIs. When an initial scout rejects ownership reuse, ask
+for evidence covering the complete producer and consumer boundary before
+implementation begins. Fresh Luna independently traced ETS result lifetime,
+reset and alias handling, and shared-Arc fallback; Sol medium found no
+additional custody blocker. Compilation caught a test accessor typo, so review
+does not replace compilation. Treat per-operation API limits such as the
+current `CallOnly` callback path as implementation boundaries, not BEAM
+semantics; check existing native precedent. This supports Luna xhigh owning
+bounded safe implementation and review. Keep Sol for risky custody work and
+new ABI design. This is a handoff fit observation, not a performance or general
+reliability claim.
+
 ## Evidence
 
 The final singleton candidate passes all three focused nextest tests across
