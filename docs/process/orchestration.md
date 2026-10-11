@@ -84,6 +84,13 @@ requires a larger root handoff. A short outcome brief is sufficient for
 this review; no integrator-designed fix or extra Sol review is needed to
 accept a concrete rejection.
 
+Run the real boundary laws before treating a clean source review as proof.
+Counter source reviews miss a stale successor coordinate that the real
+callback-error law exposes in canonical replay. Luna diagnoses and repairs
+the join; targeted Sol medium finds no additional debit or custody defect.
+Keep the supplied-invocation and same-IP replay boundary in similar briefs,
+while leaving routine test-data and exhaustive enum repairs to Luna.
+
 Use the production work budget in an integration law before designing a
 semantic cache. A helper-only cache law can pass while the real operation has
 no reuse. Ask the worker to demonstrate the hit within one original loan and
