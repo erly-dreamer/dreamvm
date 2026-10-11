@@ -1,16 +1,16 @@
-%% Real CallExt effects for the scoped term-control scheduler path.
-%% The returned old values make an accidental callback or suffix replay visible.
+%% A synchronous append CallExt plus effectful cross-module CallExt for the
+%% scoped term-control scheduler path. Old values expose target or suffix replay.
 -module(term_call_ext_effect_probe).
--export([start/0, run/0]).
+-export([start/0, run/2]).
 
 %% Enter through bytecode so the scheduler's ordinary local-call nomination
-%% path can select run/0 after its exact artifact has been prepared.
+%% path can select run/2 after its exact artifact has been prepared.
 start() ->
-    run().
+    run([0], []).
 
-run() ->
-    case erlang:put(term_call_ext_effect_before, stored) of
-        undefined ->
+run(Left, Right) ->
+    case Left ++ Right of
+        [0] ->
             case term_call_ext_effect_target:once() of
                 undefined ->
                     case erlang:put(term_call_ext_effect_after, stored) of
@@ -19,5 +19,5 @@ run() ->
                     end;
                 _ -> target_replayed
             end;
-        _ -> first_effect_replayed
+        _ -> unexpected_append
     end.

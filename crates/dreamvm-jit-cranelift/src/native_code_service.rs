@@ -3706,7 +3706,7 @@ mod tests {
             .functions
             .iter()
             .find(|head| {
-                head.arity == 0
+                head.arity == 2
                     && caller
                         .atom_image
                         .get(head.name)
@@ -3787,7 +3787,7 @@ mod tests {
             crate::execution_word_lowering::term_invocation::test_observation::snapshot();
         assert_eq!(
             operations.call_ext_completed, 1,
-            "put/2 completed in generated control"
+            "++/2 completed in generated control"
         );
         assert_eq!(
             operations.call_ext_handoffs, 1,
