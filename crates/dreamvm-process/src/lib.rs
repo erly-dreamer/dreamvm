@@ -201,8 +201,8 @@ pub use inbox::{
     ArrivalWakeNotice, GuardedResidentRootlessStagedPublication, GuardedResidentStagedDrain,
     GuardedResidentStagedFront, GuardedResidentStagedPublication, OwnerLocalArrivalCommit,
     PreparedArrivalOwnerAction, PreparedOwnerLocalArrivalBatch, PreparedOwnerLocalArrivalStorage,
-    ResidentRootlessStagedFrontPreparation, ResidentStagedFrontPreparation,
-    RoutedArrivalOwnerClaim,
+    PreparedOwnerLocalArrivalStorageError, ResidentRootlessStagedFrontPreparation,
+    ResidentStagedFrontPreparation, RoutedArrivalOwnerClaim,
 };
 pub use inbox::{Inbox, StagedEntry, StagedSignal};
 #[doc(hidden)]

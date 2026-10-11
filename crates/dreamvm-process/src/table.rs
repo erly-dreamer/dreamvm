@@ -7651,7 +7651,7 @@ pub fn prepare_time_offset_delivery<O: ResidentOwner>(
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
             let storage = match crate::PreparedOwnerLocalArrivalStorage::try_new() {
                 Ok(storage) => storage,
-                Err(()) => return Err((route, recipe)),
+                Err(_) => return Err((route, recipe)),
             };
             let local = match owner.prepare_owner_local_arrival(target) {
                 Ok(Some(local)) => local,
@@ -7965,7 +7965,7 @@ pub fn commit_prepared_resident_message_delivery_with(
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
             let mut storage = match crate::PreparedOwnerLocalArrivalStorage::try_new() {
                 Ok(storage) => Some(storage),
-                Err(()) => {
+                Err(_) => {
                     return Ok(Err(rejected(
                         PreparedResidentDeliveryTarget::OwnerLocal(target),
                         message,
@@ -8188,7 +8188,7 @@ pub fn commit_prepared_resident_link_delivery_with<O: ResidentOwner>(
         PreparedResidentDeliveryTarget::OwnerLocal(target) => {
             let mut storage = match crate::PreparedOwnerLocalArrivalStorage::try_new() {
                 Ok(storage) => Some(storage),
-                Err(()) => {
+                Err(_) => {
                     return Ok(Outcome::Retry(PreparedResidentSignalDelivery {
                         route: PreparedResidentDeliveryTarget::OwnerLocal(target),
                         batch,

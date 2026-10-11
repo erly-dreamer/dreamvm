@@ -9384,13 +9384,23 @@ pub struct PreparedOwnerLocalArrivalStorage {
     state: OwnerLocalArrivalState,
 }
 
+/// The bounded storage for an owner-local arrival could not be admitted.
+#[derive(Debug)]
+#[doc(hidden)]
+pub struct PreparedOwnerLocalArrivalStorageError;
+
 impl PreparedOwnerLocalArrivalStorage {
     /// Admit the bounded storage for one owner-local arrival before publication.
+    ///
+    /// # Errors
+    /// Returns when either bounded backing allocation is refused.
     #[doc(hidden)]
-    pub fn try_new() -> Result<Self, ()> {
+    pub fn try_new() -> Result<Self, PreparedOwnerLocalArrivalStorageError> {
         Ok(Self {
-            storage: PreparedArrivalOwnerClaimStorage::try_new()?,
-            state: OwnerLocalArrivalState::try_new()?,
+            storage: PreparedArrivalOwnerClaimStorage::try_new()
+                .map_err(|()| PreparedOwnerLocalArrivalStorageError)?,
+            state: OwnerLocalArrivalState::try_new()
+                .map_err(|()| PreparedOwnerLocalArrivalStorageError)?,
         })
     }
 }
@@ -9632,7 +9642,7 @@ impl ArrivalOwnerClaim {
     ) -> Result<Self, PreparedOwnerLocalArrivalBatch> {
         let prepared = match PreparedOwnerLocalArrivalStorage::try_new() {
             Ok(prepared) => prepared,
-            Err(()) => return Err(batch),
+            Err(_) => return Err(batch),
         };
         Ok(Self::new_owner_local_prepared(target, batch, prepared))
     }
