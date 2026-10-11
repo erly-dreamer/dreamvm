@@ -952,6 +952,16 @@ has little current cost to remove. Reconsider the selected copying model when
 its required work is the leading residual; do not restore the old owner as a
 parallel runtime authority.
 
+The [restored-runtime ring capture](runs/c1-c3-broader-runtime-2026-10-11.md#current-generic-ring-caller-capture)
+narrows the copying question. The sampled vector-copy body accounts for about
+13.5% of the recording's period. Its ancestry mostly implicates direct
+successful send preparation; pending-send settlement accounts for only 0.11%
+of that copy-body period. Matching assembly shows kilobyte-sized arrival
+carriers around the eight-byte term word. Frame return boundaries do not
+identify the cost of each individual copy or predict savings. Inspect complete
+arrival conversions before changing fallback carriers, and preserve the FIFO
+source and publication custody that those carriers currently provide.
+
 #### Prepared-address integrated-product check
 
 Three interleaved pairs compared the current ordinary release with the
