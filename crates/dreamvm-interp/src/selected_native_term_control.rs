@@ -1,6 +1,111 @@
 //! Original tuple and map consumers under the selected native heap loan.
 use super::*;
 
+/// Runtime binding for the selected BIF row used by a counter-loop artifact.
+///
+/// The dense handle is runtime-local. Artifacts retain only its value as one
+/// component of the ABI 3.1 commitment; the invocation scope resolves the
+/// source `CallExt` handle again and verifies it against the same loaded table.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeCounterLoopBifBinding {
+    bif_index: u32,
+    table_abi: dreamvm_bif_erlang::BifAbiFingerprint,
+    row_commitment: [u8; 32],
+}
+
+impl NativeCounterLoopBifBinding {
+    /// Derive the bounded selected-row commitment used by an ABI 3.1 artifact.
+    ///
+    /// Returns `None` unless the dense row is the exact loaded DREAM
+    /// `counters:add/3` callback with the selected explicit constant-cost
+    /// contract. The callback address is checked here but is not serialized.
+    #[must_use]
+    pub fn from_table(
+        table: &dreamvm_bif_erlang::BifTable,
+        bif: dreamvm_term::BifRef,
+    ) -> Option<Self> {
+        use dreamvm_bif_traits::{
+            BifCostModel, BifSchedule, BifVisibility, DeclaredBifCostKind,
+            DeclaredBifCostProvenance, NativeAuthoringSurface, ReductionChargeOwner,
+            ResolvedBifCostProvenance,
+        };
+
+        let entry = table.entry_view(bif)?;
+        if entry.module != "counters"
+            || entry.function != "add"
+            || entry.arity != 3
+            || entry.cost_model.constant() != Some(1)
+            || entry.cost_metadata.declared_provenance != DeclaredBifCostProvenance::Explicit
+            || entry.cost_metadata.charge_owner != ReductionChargeOwner::DispatchDescriptor
+            || entry.cost_metadata.schedule != BifSchedule::Normal
+            || entry.cost_metadata.authoring_surface != NativeAuthoringSurface::DreamBif
+            || entry.cost_metadata.declared_cost_kind != DeclaredBifCostKind::Literal
+            || entry.cost_metadata.declared_cost != Some("1")
+            || entry.resolved_cost_provenance != ResolvedBifCostProvenance::SourceExplicit
+            || entry.visibility != BifVisibility::Public
+            || entry.capability.is_some()
+            || entry.native_impl != "dreamvm-bif-erlang"
+            || entry.origin != "dreamvm_bif_erlang::counters"
+            || !matches!(entry.cost_model, BifCostModel::Constant(1))
+            || !std::ptr::fn_addr_eq(
+                entry.func,
+                dreamvm_bif_erlang::counters::bif_counters_add_selected,
+            )
+        {
+            return None;
+        }
+
+        use sha2::{Digest, Sha256};
+        let mut digest = Sha256::new();
+        digest.update(b"DREAM.abi31.counter-loop-bif-row.v1\0");
+        digest.update(bif.index().to_le_bytes());
+        fn string(digest: &mut Sha256, value: &str) {
+            digest.update(u32::try_from(value.len()).unwrap_or(u32::MAX).to_le_bytes());
+            digest.update(value.as_bytes());
+        }
+        string(&mut digest, entry.module);
+        string(&mut digest, entry.function);
+        digest.update(entry.arity.to_le_bytes());
+        string(&mut digest, entry.native_impl);
+        string(&mut digest, entry.origin);
+        digest.update([0]); // Constant cost model.
+        digest.update(1u32.to_le_bytes());
+        digest.update([0]); // Explicit declaration.
+        digest.update([0]); // Dispatch descriptor owns the fixed charge.
+        digest.update([0]); // Normal scheduler class.
+        digest.update([0]); // Canonical DREAM BIF authoring surface.
+        digest.update([1]); // Literal source spelling.
+        string(&mut digest, entry.cost_metadata.declared_cost?);
+        digest.update([0]); // Source explicit cost provenance.
+        let row_commitment = digest.finalize().into();
+        let table_abi = table.abi_fingerprint().ok()?;
+        Some(Self {
+            bif_index: bif.index(),
+            table_abi,
+            row_commitment,
+        })
+    }
+
+    /// Runtime-local dense index for the selected CallExt row.
+    #[must_use]
+    pub const fn bif_index(self) -> u32 {
+        self.bif_index
+    }
+
+    /// Full loaded-table ABI identity committed by the artifact.
+    #[must_use]
+    pub const fn table_abi(self) -> dreamvm_bif_erlang::BifAbiFingerprint {
+        self.table_abi
+    }
+
+    /// Selected constant-cost row identity committed by the artifact.
+    #[must_use]
+    pub const fn row_commitment(self) -> [u8; 32] {
+        self.row_commitment
+    }
+}
+
 /// Result of one original scoped term operation, without a second term bank.
 #[doc(hidden)]
 #[allow(
