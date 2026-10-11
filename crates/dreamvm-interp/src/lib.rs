@@ -90985,12 +90985,15 @@ mod tests {
                         },
                         |_, _, _, _, _| {},
                         |_, _, _, _| {},
+                        |_, _, _, _| {},
                         |_, _, _, _, _| {},
                         |_, _, _, _, _, _| {},
                     );
                     Ok::<_, core::convert::Infallible>(roots)
                 })
-                .expect("the original pending recipe rebinds to the complete root prefix");
+                .unwrap_or_else(|_| {
+                    panic!("the original pending recipe rebinds to the complete root prefix")
+                });
             prepared
                 .build()
                 .expect("owner replacement rewrites roots before publishing the tuple")
@@ -91036,6 +91039,7 @@ mod tests {
         );
         let (outer_arity, tuple_arity, first, last) = heap.with_term_scope(|mut scope| {
             let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut observed = None;
             terms
                 .with_term_ref(final_word, &mut |outer| {
                     let outer_arity = outer.tuple_arity().unwrap();
@@ -91058,9 +91062,10 @@ mod tests {
                                 .unwrap()
                         })
                         .unwrap();
-                    (outer_arity, tuple_arity, first, last)
+                    observed = Some((outer_arity, tuple_arity, first, last));
                 })
-                .unwrap()
+                .unwrap();
+            observed.unwrap()
         });
         assert_eq!(outer_arity, Some(2));
         assert_eq!(tuple_arity, Some(INPUT_LENGTH));
