@@ -601,12 +601,27 @@ Float/send/trace correction reduced rebuild by 30.94 percent against its
 preceding campaign; it did not isolate Float's contribution. The recent
 stable-merge correction established no useful compiler gain.
 
-The frame-pointer capture reproduces material rewriting, at 6.72 percent self,
-and supplies current parents: writable construction, completed file-return
-imports and ETS result materialization. Multi-import installation is 6.75
-percent inclusive and preparation 6.05 percent inside it. These parent/child
-shares overlap. They select complete writable/result-publication operations;
-they do not restore the historical 26.97-percent diagnosis.
+An earlier frame-pointer profile reported rewriting at 6.72 percent self,
+multi-import installation at 6.75 percent inclusive, and preparation at 6.05
+percent within it. Its executable and source identity were not retained with
+the result, so those caller shares are historical leads, not current-source
+attribution.
+
+A one-shot profile of the ordinary direct CallExt completion binary rebuilt
+the existing Plug+Bandit fixture on CPU 2 with one scheduler. It compiled the
+expected two application modules and produced the same artifact-name set as
+the pinned-OTP build. The
+term storage and scheduler import code matched the checkout; a later
+`ProcessTermContext` helper addition was outside this importer route. Across
+40,664 cycle samples with no lost samples, `LiveB5Source::rewrite_execution_word`
+accounted for 3.93 percent self and
+`RegionSetOwner::prepare_multi_fragment_heap_copy` for 1.47 percent self.
+`start_or_resume_lexical_semantic_sources_inner` accounted for 1.32 percent,
+and `with_owner_term_ref` for 1.16 percent. The report recovered no caller
+stacks or line-level locations, so it cannot assign these costs to an exact
+caller or establish an inclusive import share. The raw-address libc rows and
+unknown kernel rows are unresolved symbols, not evidence of allocation or
+copying. Capture details and raw data remain outside Git.
 
 A bounded three-round Mix comparison also rejected the lazy full-plan term
 storage cut as a useful complete-operation optimization. On CPU 2, rebuild
