@@ -936,6 +936,12 @@ The screen stops early without further candidate runs or profiling. This
 rejects the cut; it does not establish a precise regression estimate, qualify
 the full maintained basket or restore the overall performance ceiling.
 
+An already-running third parent run also completes with a correct answer;
+it has no candidate counterpart and is excluded from paired comparisons.
+Copied binaries, exact source manifests, hashes and logs remain externally
+under `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/row-pin-screen/`.
+The dedicated source worktrees and build targets are removed after measurement.
+
 Sources: [ordinary Dispatcher send](../../crates/dreamvm-interp/src/lib.rs),
 [complete local transaction](../../crates/dreamvm-sched/src/process_kernel.rs),
 [graph-copy staging](../../crates/dreamvm-term/src/execution_word/region_set/storage/direct_copy.rs),
