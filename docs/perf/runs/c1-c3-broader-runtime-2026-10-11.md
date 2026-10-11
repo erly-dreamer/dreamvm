@@ -320,6 +320,97 @@ span yield/resume or change the failed CPU gate. The run used the same nextest
 selection above; its output remains outside Git at
 `/home/devuser/dream-main-disk/tmp/luna-loop-98b38059a-focused3.log`.
 
+### Generic scoped term-control caller profile, 2026-10-11
+
+One diagnostic profile used the current generic ABI 3 path at source
+`836bcb6b037cfe807334248949d07cffe6115a72`. The release build enabled only
+the direct default-off
+`dreamvm-jit-cranelift/scoped-term-control-jit` feature and used
+`RUSTFLAGS='-C force-frame-pointers=yes'`:
+
+```console
+env CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp RUSTFLAGS='-C force-frame-pointers=yes' mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/scoped-term-control-jit
+```
+
+The preserved profile binary is
+`/home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/dreamvm`,
+SHA-256 `77a44abc3fa0a7fe81cfd8526e0b686375bebb7ee49e998837bb859986a8146c`.
+The single run used 99 Hz user cycles, frame-pointer call graphs and CPU 2:
+
+```console
+taskset -c 2 perf record -F 99 -e cycles:u --call-graph fp -o /home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/profile.data -- /home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/dreamvm run /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures/callext_bif_loop.beam callext_bif_loop:run/2 5000000 '[0]' --pa /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures
+```
+
+The exact result was `[0]`. The fixture SHA-256 was
+`b58b464958df29151758a0b83cdab7d85346e6ea07053d6bf91c8af70439ed04`, matching
+the saved pinned OTP 29.0.5 oracle in the earlier screen manifest. `perf`
+recorded 1,787 samples, approximately 91.26 billion user cycles and zero lost
+samples. The main Rust caller chain was recovered. JIT frames remain
+address-only because their temporary perf map was unavailable after the run;
+this does not identify source instruction offsets. This is one diagnostic
+profile, not a timing comparison.
+
+The existing real fixture law
+`real_scheduler_term_loop_keeps_canonical_call_ext_in_one_invocation` at
+`native_code_service.rs:3805` exercises the same producer path. Its three
+iteration case records one generated term invocation, three completed
+CallExt operations, no CallExt handoffs and positive canonical dispatcher
+operations. Those are test-only counters, not release profile counters. The
+profile's repeated stack path through the Rust `operation` callback,
+`invoke_call_ext_site`, native CallExt dispatch and append BIF shows that this
+5-million-operation row used that path; it does not establish an invocation
+count for the profile.
+
+| Sample path | Inclusive share | Self share |
+| --- | ---: | ---: |
+| `term_invocation::operation` | 96.18% | 3.32% |
+| `invoke_dispatcher_operation_site` | 44.39% | 0.00% |
+| `advance_original_direct_sources` | 24.70% | 0.06% |
+| `with_native_local_call_parts` | 22.15% | 0.06% |
+| `with_term_lexical_context` | 22.09% | 0.00% |
+| `dispatch_native_term_operation` | 18.22% | 10.17% |
+| `invoke_call_ext_site` | 12.88% | 0.00% |
+| `dispatch_native_call_ext` | 10.52% | 0.90% |
+| `try_inline_stateless_bif_request` | 5.01% | 0.11% |
+| `invoke_resident_stateless_body` | 3.49% | 0.43% |
+| `BifTable::dispatch` | 3.05% | 0.23% |
+| `bif_append_op_selected_shim` | 2.77% | 0.45% |
+
+These inclusive shares overlap. The largest self samples inside the operation
+subtree point to repeated PID/source qualification and original dispatcher
+work, alongside the JIT body itself:
+
+| Self sample | Share | Resolved caller path |
+| --- | ---: | --- |
+| `arc_swap::debt::list::LocalNode::with` | 18.44% | 7.64 points on `Pid::local_parts` to `LocalPidKey::matches` to `with_native_local_call_parts` to `advance_original_direct_sources`; 4.52 points on lexical-context dispatcher service; smaller branches include both paths |
+| JIT address `0x189c53` | 15.40% | `with_native_local_call_parts` to `with_term_lexical_context` to `invoke_dispatcher_operation_site` |
+| `LocalPidKey::matches` | 11.50% | 4.31 points on the direct-source advance path; 3.37 points on the lexical-context dispatcher path |
+| `dispatch_native_term_operation` | 10.17% | `invoke_dispatcher_operation_site` |
+| `Pid::local_parts` | 7.22% | 2.92 points on the direct-source advance path; 1.98 points on the lexical-context dispatcher path |
+| `CompilerExecutionBinding::resolve_instruction` | 5.26% | Dispatcher-operation qualification closure |
+| JIT address `0x189e46` | 4.51% | Generated operation body |
+| `term_invocation::operation` | 3.32% | Rust callback called by the generated operation thunk |
+| `RegionSetOwner::with_owner_term_ref` | 2.26% | Append BIF argument access |
+| JIT address `0x189e97` | 1.98% | Generated operation body |
+
+The overlapping operation parents show both the original direct-source walk
+and dispatcher-operation service in the hot loop. Within the PID identity
+samples, call chains distinguish work under `advance_original_direct_sources`
+from work under `with_term_lexical_context` and
+`invoke_dispatcher_operation_site`; the full identity-function self shares
+must not be attributed to only one branch. No named sample landed in one-time
+term admission functions such as
+`should_nominate_term_control` or `selected_term_control_entry_ready`.
+`with_term_control_plan` has 99.80% inclusive share because it encloses the
+whole invocation; that is not an admission-only cost. A single 99 Hz profile
+does not provide a reliable estimate for one-time admission work. The profile
+is consistent with much of the remaining operation share coming from repeated
+PID/source checks and dispatcher work, rather than from term admission alone.
+
+The raw profile, saved binary, build output, command, stdout, stderr and
+`perf` reports remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/`.
+
 ### Current append callers
 
 A separate same-source release with `RUSTFLAGS='-C force-frame-pointers=yes'`
