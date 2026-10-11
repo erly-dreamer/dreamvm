@@ -6807,38 +6807,20 @@ impl Scheduler {
                             }
                         }
                         if native_settlement.is_none()
-                            && let Some(continuation) = task.pending_native_execution.take()
+                            && task
+                                .pending_native_execution
+                                .as_ref()
+                                .is_some_and(|continuation| {
+                                    !continuation.requires_process_term_context()
+                                })
                         {
+                            let continuation = task
+                                .pending_native_execution
+                                .take()
+                                .expect("the admitted integer continuation remains pending");
                             let native_started = std::time::Instant::now();
-                            let (outcome, retirement) = if continuation
-                                .requires_process_term_context()
-                            {
-                                let term_context =
-                                    dreamvm_process::ProcessTermContext::new(&mut heap_scope);
-                                let result = task.with_optional_lexical_semantic_workspace(
-                                    |process, workspace, _home| {
-                                        continuation
-                                            .resume_in_scope(
-                                                crate::SelectedNativeRunScope::with_process_term_context(
-                                                    process,
-                                                    &term_context,
-                                                    workspace,
-                                                    &mut lexical_semantic_read_used,
-                                                    active_kernel.native_term_lease(),
-                                                    active_kernel.identity_domain(),
-                                                    &slot.env.atom_table,
-                                                    &slot.env.bifs.bif_table,
-                                                    &slot.env.vm_registries,
-                                                    slot.env.code_load_epoch.as_atomic(),
-                                                ),
-                                            )
-                                            .into_parts()
-                                    },
-                                );
-                                drop(term_context);
-                                result
-                            } else {
-                                task.with_optional_lexical_semantic_workspace(
+                            let (outcome, retirement) = task
+                                .with_optional_lexical_semantic_workspace(
                                     |process, workspace, _home| {
                                         continuation
                                             .resume_in_scope(crate::SelectedNativeRunScope::new(
@@ -6849,53 +6831,13 @@ impl Scheduler {
                                                 active_kernel.native_term_lease(),
                                                 active_kernel.identity_domain(),
                                                 &slot.env.atom_table,
-                                                &slot.env.bifs.bif_table,
-                                                &slot.env.vm_registries,
                                                 slot.env.code_load_epoch.as_atomic(),
                                             ))
                                             .into_parts()
                                     },
-                                )
-                            };
+                                );
                             operand_materialization_elapsed += native_started.elapsed();
-                            let step = match outcome {
-                                crate::SelectedNativeOutcome::Yield(continuation) => {
-                                    task.pending_native_execution = Some(continuation);
-                                    crate::process_kernel::NativeStepOutcome::Yield
-                                }
-                                crate::SelectedNativeOutcome::ParkExternal(control) => {
-                                    assert!(
-                                        task.parked_native_callers.len()
-                                            < task.parked_native_callers.capacity()
-                                    );
-                                    task.parked_native_callers.push(control);
-                                    crate::process_kernel::NativeStepOutcome::ContinueBytecode
-                                }
-                                crate::SelectedNativeOutcome::Pending(error) => {
-                                    crate::process_kernel::NativeStepOutcome::Pending(error)
-                                }
-                                crate::SelectedNativeOutcome::FrameworkPanic {
-                                    payload,
-                                    displaced,
-                                } => crate::process_kernel::NativeStepOutcome::FrameworkPanic {
-                                    payload,
-                                    displaced,
-                                },
-                                crate::SelectedNativeOutcome::Return(request) => {
-                                    match task.interp.install_native_term_return(request) {
-                                        Ok(()) => crate::process_kernel::NativeStepOutcome::ContinueBytecode,
-                                        Err(_request) => crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: None },
-                                    }
-                                }
-                                crate::SelectedNativeOutcome::ContinueBytecode => {
-                                    crate::process_kernel::NativeStepOutcome::ContinueBytecode
-                                }
-                                crate::SelectedNativeOutcome::ProtocolFailure { displaced } => {
-                                    crate::process_kernel::NativeStepOutcome::ProtocolFailure {
-                                        displaced,
-                                    }
-                                }
-                            };
+                            let step = selected_native_step_from_outcome(task, outcome);
                             native_settlement = Some(step);
                             if retirement.is_some() || matches!(native_settlement,
                                 Some(crate::process_kernel::NativeStepOutcome::FrameworkPanic { .. } | crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: Some(_) })) {
@@ -6914,6 +6856,17 @@ impl Scheduler {
                                 );
                             }
                         }
+                        let mut context_native_continuation =
+                            if native_settlement.is_none()
+                                && task.pending_native_execution.as_ref().is_some_and(
+                                    |continuation| continuation.requires_process_term_context(),
+                                )
+                            {
+                                task.pending_native_execution.take()
+                            } else {
+                                None
+                            };
+                        let mut context_native_result = None;
                         if matches!(
                             native_settlement,
                             Some(crate::process_kernel::NativeStepOutcome::ProtocolFailure { .. })
@@ -7091,6 +7044,61 @@ impl Scheduler {
                                                     .load(std::sync::atomic::Ordering::Relaxed),
                                             }),
                                         };
+                                        if let Some(continuation) =
+                                            context_native_continuation.take()
+                                        {
+                                            // Resume before dispatch-module seeding so the
+                                            // continuation validates its original owner. This
+                                            // branch returns through the existing outer native
+                                            // retirement boundary without entering Dispatcher.
+                                            let native_started = std::time::Instant::now();
+                                            let result = match workspace {
+                                                Some(workspace) => proc_ctx.with_lexical_semantics(
+                                                    workspace,
+                                                    &mut lexical_semantic_read_used,
+                                                    |proc_ctx| {
+                                                        let _attribution =
+                                                            ProcessSlotAttributionGuard::install(
+                                                                slot.async_bif_vm_state,
+                                                                erl_pid.clone(),
+                                                            );
+                                                        continuation.resume_in_scope(
+                                                            crate::SelectedNativeRunScope::with_process_bif_context(
+                                                                interp,
+                                                                proc_ctx,
+                                                                active_kernel.native_term_lease(),
+                                                                active_kernel.identity_domain(),
+                                                                &slot.env.atom_table,
+                                                                slot.env.code_load_epoch.as_atomic(),
+                                                            ),
+                                                        )
+                                                    },
+                                                ),
+                                                None => continuation.resume_in_scope(
+                                                    crate::SelectedNativeRunScope::with_process_bif_context(
+                                                        interp,
+                                                        &mut proc_ctx,
+                                                        active_kernel.native_term_lease(),
+                                                        active_kernel.identity_domain(),
+                                                        &slot.env.atom_table,
+                                                        slot.env.code_load_epoch.as_atomic(),
+                                                    ),
+                                                ),
+                                            };
+                                            context_native_result =
+                                                Some((result, native_started.elapsed()));
+                                            let deleted_modules =
+                                                std::mem::take(&mut proc_ctx.deleted_modules);
+                                            return (
+                                                Err(InterpError::Yielded {
+                                                    resume_ip: interp.ip,
+                                                }),
+                                                Vec::new(),
+                                                Vec::new(),
+                                                deleted_modules,
+                                                None,
+                                            );
+                                        }
                                         let slot_start =
                                             slot_timing_on.then(std::time::Instant::now);
                                         let current_pid = erl_pid.clone();
@@ -7156,6 +7164,63 @@ impl Scheduler {
                                 &mut heap_scope,
                                 containment,
                             );
+                        }
+
+                        if let Some((result, native_elapsed)) = context_native_result.take() {
+                            operand_materialization_elapsed += native_elapsed;
+                            let (outcome, retirement) = result.into_parts();
+                            let step = selected_native_step_from_outcome(task, outcome);
+                            debug_assert!(
+                                retirement.is_some()
+                                    || matches!(
+                                        step,
+                                        crate::process_kernel::NativeStepOutcome::Yield
+                                    ),
+                                "term-context continuation either retains a yield or retires"
+                            );
+                            native_settlement = Some(step);
+                            if retirement.is_some()
+                                || matches!(
+                                    native_settlement,
+                                    Some(
+                                        crate::process_kernel::NativeStepOutcome::FrameworkPanic {
+                                            ..
+                                        } | crate::process_kernel::NativeStepOutcome::ProtocolFailure {
+                                            displaced: Some(_)
+                                        }
+                                    )
+                                )
+                            {
+                                native_retirement.replace(Some((
+                                    retirement,
+                                    native_settlement
+                                        .take()
+                                        .expect("published native context outcome"),
+                                )));
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    Some(operand_materialization_elapsed),
+                                );
+                            }
+                            if matches!(
+                                native_settlement,
+                                Some(crate::process_kernel::NativeStepOutcome::Yield)
+                            ) {
+                                break (
+                                    Err(InterpError::Yielded {
+                                        resume_ip: task.interp.ip,
+                                    }),
+                                    slot.take_default_message_wakes(),
+                                    slot.take_default_signal_wakes(),
+                                    std::mem::take(slot.deleted_modules_scratch),
+                                    Some(operand_materialization_elapsed),
+                                );
+                            }
                         }
 
                         if !matches!(
