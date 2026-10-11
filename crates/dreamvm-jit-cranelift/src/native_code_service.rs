@@ -4098,13 +4098,13 @@ mod tests {
             return Err("native-code service dropped".to_owned());
         };
         let state = lock(&service.inner.state);
-        let cold_row = cold_product_range(
+        let cold_row = state.cold_entries[cold_product_range(
             &state.cold_entries,
             fixture.source,
             fixture.counter_entry_ip,
             2,
             dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31,
-        )
+        )]
         .iter()
         .flatten()
         .next()
