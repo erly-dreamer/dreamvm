@@ -3916,7 +3916,7 @@ mod tests {
     struct CounterLoopFixture {
         scheduler: dreamvm_sched::Scheduler,
         activated: Arc<dreamvm_code_server::ActivatedExecutionModule>,
-        add_loop: dreamvm_term::AtomIndex,
+        add_loop_entry: dreamvm_term::AtomIndex,
         run: dreamvm_term::AtomIndex,
     }
 
@@ -3992,10 +3992,10 @@ mod tests {
         let activated = scheduler
             .activate_portable_module(module)
             .expect("original joined callable publication");
-        let add_loop = scheduler
+        let add_loop_entry = scheduler
             .atom_table()
-            .intern("add_loop")
-            .expect("fixture counter-loop atom");
+            .intern("add_loop_entry")
+            .expect("fixture counter-loop wrapper atom");
         let run = scheduler
             .atom_table()
             .intern("run")
@@ -4003,7 +4003,7 @@ mod tests {
         CounterLoopFixture {
             scheduler,
             activated,
-            add_loop,
+            add_loop_entry,
             run,
         }
     }
@@ -4012,8 +4012,9 @@ mod tests {
     #[cfg(feature = "scoped-term-control-jit")]
     #[derive(Debug)]
     enum CounterLoopTestTerminal {
-        Exited(dreamvm_sched::SchedulerExitReason, erly_etf::Term),
-        Exception(erly_etf::Term),
+        ExitedNormally(erly_etf::Term),
+        ExitedAbnormally(erly_etf::Term),
+        Exception(dreamvm_error::Class, erly_etf::Term),
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
@@ -4038,15 +4039,14 @@ mod tests {
                 RunResult::Exited(owner, reason, value) if owner == pid => {
                     match reason {
                         SchedulerExitReason::Abnormal(reason) => {
-                            return CounterLoopTestTerminal::Exception(
+                            return CounterLoopTestTerminal::ExitedAbnormally(
                                 dreamvm_etf::owned_to_etf(reason)
                                     .expect("abnormal reason projects to ETF"),
                             );
                         }
                         SchedulerExitReason::Normal => {}
                     }
-                    return CounterLoopTestTerminal::Exited(
-                        SchedulerExitReason::Normal,
+                    return CounterLoopTestTerminal::ExitedNormally(
                         dreamvm_etf::owned_to_etf(value).expect("original selected result"),
                     );
                 }
@@ -4055,8 +4055,9 @@ mod tests {
                     else {
                         panic!("original owned exception: {error:?}")
                     };
-                    let (_, _, reason, _) = exception.into_parts();
+                    let (class, _, reason, _) = exception.into_parts();
                     return CounterLoopTestTerminal::Exception(
+                        class,
                         dreamvm_etf::owned_to_etf(reason)
                             .expect("original exception reason projects to ETF"),
                     );
@@ -4085,9 +4086,7 @@ mod tests {
                 erly_etf::Term::SmallInteger(7),
             ],
         );
-        let CounterLoopTestTerminal::Exited(dreamvm_sched::SchedulerExitReason::Normal, actual) =
-            result
-        else {
+        let CounterLoopTestTerminal::ExitedNormally(actual) = result else {
             panic!("real generated counter fixture did not return normally");
         };
         assert_eq!(
@@ -4121,8 +4120,6 @@ mod tests {
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
     fn real_scheduler_counter_loop_zero_and_unsupported_counts_fall_back_before_bif() {
-        use dreamvm_sched::SchedulerExitReason;
-
         let mut fixture = real_scheduler_counter_loop_fixture();
         let invalid_reference = erly_etf::Term::SmallInteger(17);
         let below_fixnum_min = erly_etf::Term::BigInt(erly_etf::BigInt {
@@ -4150,18 +4147,16 @@ mod tests {
         execution_word_invocation::reset_counter_loop_test_observation();
         crate::execution_word_lowering::counter_loop_invocation::
             reset_generated_counter_loop_entries();
-        let add_loop = fixture.add_loop.clone();
+        let add_loop_entry = fixture.add_loop_entry.clone();
         let zero = run_counter_loop_entry(
             &mut fixture,
-            add_loop,
+            add_loop_entry,
             &[invalid_reference.clone(), erly_etf::Term::SmallInteger(0)],
         );
         assert!(matches!(
             &zero,
-            CounterLoopTestTerminal::Exited(
-                SchedulerExitReason::Normal,
-                erly_etf::Term::Atom(atom),
-            ) if atom.as_str() == "ok"
+            CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Atom(atom))
+                if atom.as_str() == "ok"
         ));
         assert!(
             crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
@@ -4178,14 +4173,19 @@ mod tests {
             execution_word_invocation::reset_counter_loop_test_observation();
             crate::execution_word_lowering::counter_loop_invocation::
                 reset_generated_counter_loop_entries();
-            let add_loop = fixture.add_loop.clone();
-            let result =
-                run_counter_loop_entry(&mut fixture, add_loop, &[invalid_reference.clone(), count]);
+            let add_loop_entry = fixture.add_loop_entry.clone();
+            let result = run_counter_loop_entry(
+                &mut fixture,
+                add_loop_entry,
+                &[invalid_reference.clone(), count],
+            );
             assert!(
                 matches!(
                     &result,
-                    CounterLoopTestTerminal::Exception(erly_etf::Term::Atom(atom))
-                        if atom.as_str() == "badarg"
+                    CounterLoopTestTerminal::Exception(
+                        dreamvm_error::Class::Error,
+                        erly_etf::Term::Atom(atom),
+                    ) if atom.as_str() == "badarg"
                 ),
                 "ordinary bytecode preserves the badarg for {name}: {result:?}"
             );
@@ -4208,6 +4208,41 @@ mod tests {
                 "{name} has no generated counter effect"
             );
         }
+
+        execution_word_invocation::reset_counter_loop_test_observation();
+        crate::execution_word_lowering::counter_loop_invocation::
+            reset_generated_counter_loop_entries();
+        let add_loop_entry = fixture.add_loop_entry.clone();
+        let result = run_counter_loop_entry(
+            &mut fixture,
+            add_loop_entry,
+            &[invalid_reference, erly_etf::Term::SmallInteger(1)],
+        );
+        assert!(
+            matches!(
+                &result,
+                CounterLoopTestTerminal::Exception(
+                    dreamvm_error::Class::Error,
+                    erly_etf::Term::Atom(atom),
+                ) if atom.as_str() == "badarg"
+            ),
+            "a selected callback error retains the Error class and badarg reason: {result:?}"
+        );
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
+            ) > 0,
+            "positive count enters the generated graph before the callback error"
+        );
+        assert_eq!(
+            crate::execution_word_lowering::counter_loop_invocation::counter_loop_call_attempts(),
+            1,
+            "the selected counters:add/3 callback is invoked once"
+        );
+        assert_eq!(
+            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls(),
+            0,
+            "invalid reference fails before a counter update commits"
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
@@ -4231,10 +4266,8 @@ mod tests {
         );
         assert!(matches!(
             &result,
-            CounterLoopTestTerminal::Exited(
-                dreamvm_sched::SchedulerExitReason::Normal,
-                erly_etf::Term::Tuple(fields),
-            ) if fields == &vec![
+            CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Tuple(fields))
+                if fields == &vec![
                 erly_etf::Term::SmallInteger(1),
                 erly_etf::Term::Integer(UPDATES as i32),
                 erly_etf::Term::Integer(UPDATES as i32),

@@ -10,7 +10,7 @@
 %% Sum = Workers * PerWorker exactly, so the answer {Workers, PerWorker, Sum}
 %% is a deterministic differential and a lost-update check in one.
 -module(subsys_counters).
--export([run/2]).
+-export([run/2, add_loop_entry/2]).
 
 run(Workers, PerWorker) ->
     Ref = counters:new(1, [write_concurrency]),
@@ -28,3 +28,8 @@ add_loop(_Ref, 0) ->
 add_loop(Ref, K) ->
     counters:add(Ref, 1, 1),
     add_loop(Ref, K - 1).
+
+%% Enter this helper from the scheduler fixture so the local CallOnly reaches
+%% the same selected add_loop/2 probe used by ordinary interpreted dispatch.
+add_loop_entry(Ref, K) ->
+    add_loop(Ref, K).
