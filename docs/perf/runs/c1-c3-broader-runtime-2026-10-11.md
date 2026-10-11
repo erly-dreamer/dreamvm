@@ -802,4 +802,82 @@ shared DAG child, capacity rollback, and distinct-child postcollection laws.
 The external log is
 `/home/devuser/dream-main-disk/tmp/scoped-semantic-pair-focused-nextest-20261011.log`.
 The scheduler library check also passes. These are behavior qualifications;
-no performance result for this candidate is established yet.
+the bounded paired ETF screen below is the only performance evidence for this
+candidate, and it does not establish broader recovery.
+
+### Ordinary ETF paired screen, 2026-10-11
+
+Three interleaved ordinary-release pairs compare the default runtime built
+from baseline source `e8773f53d65f410bcb887cd31779f8f571d4ee7c` with the
+source-loan runtime at `1a24ba04dc1c443329b3126dd5270f14d1048386`. The
+candidate build checkout was the documentation-only descendant
+`e98cea6bd22b1f88a141b99683a5ac2b62b6c190`; the later fitting-import source
+cut `d571db012` is not in either measured binary. Both builds used default
+features, release mode, no `RUSTFLAGS`, and `cargo build --release -p
+dreamvm-cli`. The binary SHA-256 values are
+`b428dbdf6147ce86c68efe50f4b5bc4ff9542547fc93b28884c93b960b6b762d`
+(baseline) and
+`563dc00e1762f3b7431e90daab8c64230d03cde02e8df2baa8073b04fd79c9d3`
+(candidate).
+
+The unchanged `scripts/perf-subsystems.sh` harness has SHA-256
+`3101c3760264c0e915a8fbd69cc7d3245eee1e76abf17b0e3f25e4214e9a6341`; the
+unchanged `subsys_etf.beam` fixture has SHA-256
+`a861ba008bc490ad6b32f0e757ffe092a7294ec663adaa0ab7cfde1ce380d631`. Each
+invocation set `SUBSYSTEM_ROWS=etf_roundtrip`, `ETF_ITERS=500`, `REPEAT=1`,
+`CPU_SET_S1=2` and `CPU_SET_S4=0-3`, with the corresponding saved binary and a
+separate raw-output directory. Pair order was baseline/candidate,
+candidate/baseline, baseline/candidate. The harness compared each plain-run
+answer with pinned OTP 29.0.5 before measurement; all six checks matched the
+exact answer `{85316,2588744882,true}`. The paired workload is its `+S1` row,
+pinned to CPU 2. `CPU_SET_S4=0-3` applies only to the script's `+S4` boot
+controls; no `+S4` workload row was measured.
+
+The table shows the raw whole-row DREAM `task-clock:u`, `cycles:u` and
+`instructions:u` events, including boot. Positive task-clock change would
+mean candidate regression. The task-clock column is CPU time, not wall time.
+
+| Pair | Baseline task-clock ms | Candidate task-clock ms | Change | Baseline raw cycles / instructions | Candidate raw cycles / instructions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 20,600.41 | 20,273.71 | -1.59% | 104,334,997,529 / 280,144,221,425 | 102,722,477,313 / 275,228,921,638 |
+| 2 | 20,628.26 | 20,497.88 | -0.63% | 104,535,233,476 / 280,139,292,586 | 103,857,245,671 / 275,231,633,926 |
+| 3 | 20,547.42 | 20,138.17 | -1.99% | 104,119,962,002 / 280,132,179,039 | 102,078,356,770 / 275,223,057,669 |
+
+Median whole-row task-clock was 20,600.41 ms for baseline and 20,273.71 ms
+for candidate. The paired task-clock changes ranged from -0.63% to -1.99%,
+with sample standard deviation 0.70 percentage points. The median paired
+changes were -1.55% for raw cycles and -1.75% for raw instructions. Their
+paired ranges were -0.65% to -1.96% for cycles and -1.75% to -1.75% for
+instructions. Across the three runs, baseline task-clock ranged from
+20,547.42 to 20,628.26 ms; candidate ranged from 20,138.17 to 20,497.88 ms.
+
+The harness's printed instruction and cycle ratios use boot-subtracted
+counters, not the raw values in the table. Its rounded net instruction/cycle
+values in baseline/candidate order were 272.985/101.252 B and 268.075/99.631 B
+in pair 1, 272.980/101.441 B and 268.084/100.785 B in pair 2, and
+272.967/101.048 B and 268.069/99.011 B in pair 3. The median CPU change is
+below 5%, so this screen establishes no material speedup. It shows a modest
+repeated improvement without material regression; the source loan is retained
+for its explicit lifetime and shared-service cleanup, not as a broad runtime
+recovery claim. No rescue repetitions followed.
+
+Build logs, preserved binaries, six invocation logs and raw perf records remain
+outside Git under
+`/home/devuser/dream-main-disk/tmp/semantic-pair-etf-screen-20261011/`.
+
+### Fitting-import focused behavior qualification, 2026-10-11
+
+After the ETF screen, six narrow laws passed against the fitting-import source
+cut `d571db012`, with the whole-file formatting checkpoint `5dde13a3a` as the
+current source. The five `dreamvm-term` laws cover fitting imported builds,
+flat-map PID/resource tail sharing, successful fragment copies, byte-tail
+replacement, and existing B5 replacement faults. The sixth scheduler law,
+`selected_persistent_term_detaches_one_hybrid_cohort_across_major_gc`, covers
+Hybrid detach across major collection. The first five passed together; the
+scheduler law passed in a separate exact-name invocation. Logs remain outside
+Git at
+`/home/devuser/dream-main-disk/tmp/scoped-term-import-focused-nextest-20261011.log`
+and
+`/home/devuser/dream-main-disk/tmp/scoped-term-import-persistent-detach-nextest-20261011.log`.
+This qualifies those bounded behaviors only. The import cut was not present in
+the paired ETF binaries and has no performance result here.
