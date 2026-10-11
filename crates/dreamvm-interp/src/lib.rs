@@ -90714,7 +90714,7 @@ mod tests {
         });
         process.ip = module
             .module()
-            .resolve_function(&erly_symbols::Atom::known("append_tail"), 2)
+            .resolve_function(&erly_symbols::Atom::known("append"), 2)
             .unwrap();
         process.seed_activated_dispatch_module(Arc::clone(&module));
         process.fcalls = 100;
@@ -90724,6 +90724,22 @@ mod tests {
             .unwrap();
         process.x_regs[0] = process.nil_word;
         process.x_regs[1] = right;
+        struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for RegistryRestore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        let vm = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+                Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                domain,
+            )
+            .expect("qualified test VM registry in the fixture identity domain"),
+        );
+        dreamvm_bif_erlang::set_current_vm(vm);
 
         let (final_fcalls, inline_invocations, direct_completions) =
             heap.with_term_scope(|mut scope| {
@@ -90756,8 +90772,8 @@ mod tests {
         );
         assert_eq!(
             100 - final_fcalls,
-            2,
-            "CallExt and Return debit one reduction each; ++/2 owns continuation cost"
+            3,
+            "CallExt, lowered CallOnly, and identity Return debit once; ++/2 owns continuation cost"
         );
     }
 
