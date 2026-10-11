@@ -1123,12 +1123,12 @@ fn run_counter_loop<'store>(
         Ok(_) => {
             COUNTER_LOOP_SCOPE_SUCCESSES.set(COUNTER_LOOP_SCOPE_SUCCESSES.get().saturating_add(1))
         }
-        Err(SelectedNativeLoanRefusal::NotBeam) => {
+        Err(dreamvm_sched::SelectedNativeLoanRefusal::NotBeam) => {
             COUNTER_LOOP_SCOPE_REFUSAL.with(|slot| {
                 slot.replace(Some("NotBeam".to_owned()));
             });
         }
-        Err(SelectedNativeLoanRefusal::Entry(refusal)) => {
+        Err(dreamvm_sched::SelectedNativeLoanRefusal::Entry(refusal)) => {
             COUNTER_LOOP_SCOPE_REFUSAL.with(|slot| {
                 slot.replace(Some(format!("Entry({refusal:?})")));
             });
