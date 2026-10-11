@@ -133,6 +133,13 @@ atomic admission of two resident child roots. Other pair callers retain the
 generic singleton-only preflight, so paired progress is produced only by the
 yielding owner path.
 
+The yielding comparison adapter can hold one process-heap backend borrow for
+one bounded semantic slice, including advances and nonmoving descendant-root
+fulfillment. Its callback receives a scoped RegionSet loan and performs those
+operations through that loan; it cannot retain root views or reenter the term
+context while the backend borrow is active. ExactHash keeps the existing
+rooted path. Both paths retain their current root admissions and receipts.
+
 ADR 0049 selects the C1 resident-message target in this scope. Slice 5b stores
 only `Heap(ExecutionWord)` and has no dormant attachment arm. Slice 5c may
 later select and introduce a heap-or-attached schema after its independent

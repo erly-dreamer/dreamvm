@@ -5,7 +5,7 @@
 %% The direct erts_internal call also pins the observable list-mode
 %% continuation shape used by maps:to_list/1.
 -module(map_large_iteration).
--export([run/0]).
+-export([run/0, compound_hash_iteration/0]).
 
 run() ->
     %% Larger than DREAM's one-turn snapshot bound so the same fixture also
@@ -55,3 +55,17 @@ drain_list_mode(Path, Map, Acc) ->
         Result ->
             Result
     end.
+
+%% The selected large unordered maps:next/1 producer collects every key hash
+%% before emitting its first association. Forty nested-compound keys force
+%% the scheduler's exact-hash producer to admit descendant roots during that
+%% collection, rather than taking the immediate-key path.
+compound_hash_iteration() ->
+    Pairs = [{{compound_key, I, [I, {nested, I}]}, {value, I}}
+             || I <- lists:seq(1, 40)],
+    Map = maps:from_list(Pairs),
+    Rows = walk(maps:iterator(Map), []),
+    Indexed = [{I, Key, Value}
+               || {Key = {compound_key, I, [I, {nested, I}]},
+                   Value = {value, I}} <- Rows],
+    lists:keysort(1, Indexed).

@@ -289,13 +289,17 @@ cold record without scanning unrelated entries. It validates the exact output
 length and all children before copying any root, then drops the reader at the
 call boundary.
 
-A bounded rooted semantic pair qualifies its two canonical root roles once per
-invocation. Its targeted HAMT and Flat descriptor probes and generic fallback
-share the same immutable reader while preserving exact slot and payload checks.
-The immutable owner and role slices remain borrowed while tasks advance.
+A bounded rooted semantic pair requalifies its canonical roots on each advance.
+Comparison advances within one scheduler slice may share a scoped loan over the
+same immutable owner source, including descendant projection and nonmoving root
+fulfillment. The loan retains no root slices: each advance or fulfillment
+rebuilds and checks its current roles, slots, payloads, generation, and VM wire
+identity, then drops those views before the holder root vector can change.
 Descendant admission does not replace either canonical root; a required holder
-rebind returns first. The memo is lexical only, and the next
-invocation rechecks role receipts and publication before requalification.
+rebind returns first. The lazy reader and private projection cache are lexical
+to one bounded slice and drop before it returns Pending, Ready, or error, so
+they cannot survive owner movement, collection, or a scheduler yield. Exact
+hash keeps its separate rooted producer and does not use the comparison loan.
 
 A Store snapshot key or value can classify its selected root through the
 borrowed representation selector before importing any immutable graph. Only
@@ -873,15 +877,18 @@ live domain marker, direct coordinate and selected header. Unrelated callers
 use the same qualification core with a fresh local reader; no reader survives
 an admission, capacity refusal or yield.
 
-A rooted semantic pair invocation lazily borrows one opened reader and one
-VM wire-identity snapshot across child preflight and the following lexical
-step. The first child role is checked before capture, and capacity-only
-returns do not open the reader. Hybrid order uses the same local borrow for
-its child preflight and comparison. The snapshot belongs only to that
-invocation and is re-read after any return. Each step borrows the
-current role identities and schedules;
-every return drops the reader before root admission or owner movement. The
-workspace retains rooted operation state and never retains a reader.
+A rooted comparison slice lazily borrows one opened reader and private parent
+projection cache across its bounded advances and nonmoving descendant-root
+fulfillment. The first child role is checked before source capture, and
+capacity-only returns do not open the reader. Hybrid order uses the same loan
+for child preflight and comparison. VM wire identity is recaptured at each
+advance and fulfillment because the loan does not freeze VM lifecycle state.
+Each operation rebuilds and checks its current role identities and schedules;
+no borrowed role view crosses root-vector mutation. The loan drops before the
+slice returns to its caller, including Pending, Ready, and error, so it never
+survives collection or a scheduler yield. The workspace retains rooted
+operation state and never retains a reader. ExactHash continues through its
+separate rooted producer.
 
 When one resident `Values` task needs both corresponding compound children,
 the workspace may request those two roots together only when both source

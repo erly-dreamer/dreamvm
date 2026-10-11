@@ -4740,14 +4740,18 @@ pending need are requalified before projection. Fulfillment assigns only that
 tail and retains the existing bind, duplicate retirement and charged retry
 protocol. Base-fragment materialization keeps its separate moving transaction.
 
-The semantic-pair adapter may service a completed resident-root admission or
-duplicate-role retirement within the same continuation slice after the
-lexical reader has dropped. Each logical service retains its existing minimum
+The semantic-pair adapter services resident-root admissions and duplicate-role
+retirement inside the original continuation slice. Comparison advances and
+nonmoving root fulfillment use one scoped source loan for that slice, while
+each operation requalifies the current root identities, holder slots,
+publication generation, lease, and VM wire identity. Role views end before
+root-vector mutation; the loan itself ends before the slice returns Pending,
+Ready, or error. Each logical root service retains its existing minimum
 one-reduction receipt, accumulated against the original at-most-64-unit slice;
-zero-charge root plumbing therefore cannot renew without bound. Every lower
-semantic invocation requalifies the current roots, publication and source
-under a fresh term context and lease. Allocation and capacity requests keep
-their existing pending retry boundary, and terminal work is charged after any
+zero-charge root plumbing therefore cannot renew without bound. ExactHash
+retains its existing rooted producer and uses the same scheduler capacity and
+root-service receipt handling. Allocation and capacity requests keep their
+existing pending retry boundary, and terminal work is charged after any
 root-service receipts.
 
 When one Values task needs both corresponding resident children, the adapter

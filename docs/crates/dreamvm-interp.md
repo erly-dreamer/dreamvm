@@ -2420,6 +2420,12 @@ nonmoving resolver. Wrapper generation, purpose, root slot generations and
 pending need are requalified before projection. Fulfillment assigns only that
 tail and retains the existing bind, duplicate retirement and charged retry
 protocol. Base-fragment materialization keeps its separate moving transaction.
+Comparison advances and their root fulfillment share one scoped RegionSet
+source loan for the current bounded scheduler slice. The interpreter rebuilds
+the holder root view for each advance and fulfillment, and the loan retains no
+root slice across a holder-vector mutation. It ends before the slice returns
+Pending, Ready, or error. ExactHash continues through its separate rooted
+producer, including its existing root-service outcomes.
 
 Portable-hash descendants use the session's existing nonmoving fill-and-bind
 operation under its exact yielding root and algorithm identity. The pending
