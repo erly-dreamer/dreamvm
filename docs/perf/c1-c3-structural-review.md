@@ -522,11 +522,29 @@ matter? Attribute that existing path and its logical map sizes in the bounded
 compiler investigation. This is a sharper question than treating every map
 operation as equivalent or tuning individual projection checks first.
 
-**Likely design consequence:** amortize stable ordered schedules within the
-original immutable map owner or change their ordering algorithm. Exact
-dynamic identity ordering, owner/publication qualification and suspension
-must remain valid. The predecessor explicitly declines its cache when order
-is unstable; adding an unconditional cache would lose that contract.
+The bounded Plug+Bandit rebuild compiles two fixture modules. Its diagnostic
+frame-pointer profile puts 5.22 percent inclusive under `selected_equality`,
+but does not isolate Hybrid schedule construction or report logical map sizes.
+The map-update and GetMapElements shares combine multiple purposes. In the
+resident path, ordinary outer HAMT membership/GetMapElements uses
+`UnorderedHash`; only nested compound keys can require an ordered child
+schedule. Pinned OTP 29.0.5 compiler source has a plausible caller in
+`beam_ssa_type:simplify/3`: its `=:=` case calls `beam_types:meet/2`, whose
+`meet(T, T)` clause compares the complete type term. `#t_map` holds only
+super-key and super-value types, while `#t_tuple.elements` is capped at twelve
+entries; only a wide `#t_record.type` map could cross the Hybrid threshold in
+these type shapes. The two fixture modules contain no wide record. This
+candidate path does not establish repeated large Hybrid ordering in the
+maintained compiler row, and the profile gives no FlatMap size attribution.
+Keep broader semantic costs unresolved; these rows do not support an ordering
+rewrite or a general cache.
+
+**Conditional design consequence:** if later evidence finds the path material,
+amortize stable ordered schedules within the original immutable map owner or
+change their ordering algorithm. Exact dynamic identity ordering,
+owner/publication qualification and suspension must remain valid. The
+predecessor explicitly declines its cache when order is unstable; adding an
+unconditional cache would lose that contract.
 
 **Stop condition:** if the relevant comparisons are rare or small, stop this
 hypothesis. Do not rewrite HAMT point lookup or add a general cache on the
