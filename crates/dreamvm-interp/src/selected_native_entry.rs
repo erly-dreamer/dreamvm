@@ -1784,7 +1784,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 resolve_label(module.module(), fail).ok() == Some(ip)
                     && matches!(
                         module.module().instructions.get(ip),
-                        Some(Instruction::Label { n }) if *n == fail
+                        Some(Instruction::Label { n }) if *n == fail.0
                     )
                     && ip
                         .checked_add(1)
