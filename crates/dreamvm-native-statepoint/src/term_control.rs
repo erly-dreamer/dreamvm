@@ -217,9 +217,7 @@ impl CounterLoopPlan {
     /// owned execution IR's requested boxed payload and returns `None` on
     /// checked geometry overflow.
     pub fn retained_heap_bytes(&self) -> Option<u64> {
-        crate::integer_recursion_before_instruction::execution_retained_heap_bytes(
-            &self.execution,
-        )
+        crate::integer_recursion_before_instruction::execution_retained_heap_bytes(&self.execution)
     }
 
     /// Canonical counter-loop source and role commitment.
@@ -267,6 +265,12 @@ pub fn prepare_counter_loop_plan(
     if function.arity != 2 {
         return Err(CounterLoopRejection::Unsupported);
     }
+    let instruction_range = module
+        .function_instruction_range(function)
+        .ok_or(CounterLoopRejection::Semantic)?;
+    if instruction_range.len() > 4096 {
+        return Err(CounterLoopRejection::Bound);
+    }
     let facts = module
         .analyze_function(function)
         .map_err(|_| CounterLoopRejection::Semantic)?;
@@ -274,23 +278,19 @@ pub fn prepare_counter_loop_plan(
     let binding = execution
         .bind(module)
         .map_err(|_| CounterLoopRejection::Semantic)?;
-    if execution.instructions().len() > 4096 {
-        return Err(CounterLoopRejection::Bound);
-    }
     if !execution.unresolved_outcomes().is_empty() {
         return Err(CounterLoopRejection::Unsupported);
     }
 
-    let initialization = prove_integer_recursion_initialization(module, function).map_err(
-        |error| match error {
+    let initialization =
+        prove_integer_recursion_initialization(module, function).map_err(|error| match error {
             IntegerRecursionInitializationRejection::Semantic => CounterLoopRejection::Semantic,
             IntegerRecursionInitializationRejection::Storage => CounterLoopRejection::Storage,
             IntegerRecursionInitializationRejection::ProofLimit => CounterLoopRejection::Bound,
             IntegerRecursionInitializationRejection::UnsupportedInitialization => {
                 CounterLoopRejection::Unsupported
             }
-        },
-    )?;
+        })?;
 
     let entry_offset = *module
         .label_offsets
@@ -317,9 +317,11 @@ pub fn prepare_counter_loop_plan(
                 matches!(kind, ControlFlowEdgeKind::BranchFailure)
             })?;
             if normalized_counter_target(&execution, module, body)
-                != module.label_offsets.get(fail).copied().and_then(|offset| {
-                    next_counter_instruction(&execution, module, offset)
-                })
+                != module
+                    .label_offsets
+                    .get(fail)
+                    .copied()
+                    .and_then(|offset| next_counter_instruction(&execution, module, offset))
             {
                 return Err(CounterLoopRejection::Semantic);
             }
@@ -339,13 +341,17 @@ pub fn prepare_counter_loop_plan(
                 matches!(kind, ControlFlowEdgeKind::SelectDefault)
             })?;
             if normalized_counter_target(&execution, module, zero)
-                != module.label_offsets.get(&cases[0].1).copied().and_then(|offset| {
-                    next_counter_instruction(&execution, module, offset)
-                })
+                != module
+                    .label_offsets
+                    .get(&cases[0].1)
+                    .copied()
+                    .and_then(|offset| next_counter_instruction(&execution, module, offset))
                 || normalized_counter_target(&execution, module, body)
-                    != module.label_offsets.get(fail).copied().and_then(|offset| {
-                        next_counter_instruction(&execution, module, offset)
-                    })
+                    != module
+                        .label_offsets
+                        .get(fail)
+                        .copied()
+                        .and_then(|offset| next_counter_instruction(&execution, module, offset))
             {
                 return Err(CounterLoopRejection::Semantic);
             }
@@ -372,7 +378,8 @@ pub fn prepare_counter_loop_plan(
         Instruction::Move {
             src: Operand::Literal(value),
             dst: Register::X(0),
-        } if matches!(value.as_ref(), ModuleValue::Atom(atom) if module.atom(*atom).is_some_and(|name| name.as_str() == "ok")) => {}
+        } if matches!(value.as_ref(), ModuleValue::Atom(atom) if module.atom(*atom).is_some_and(|name| name.as_str() == "ok")) =>
+            {}
         _ => return Err(CounterLoopRejection::Unsupported),
     }
     let zero_return = next_counter_instruction(&execution, module, zero_result + 1)
@@ -409,19 +416,7 @@ pub fn prepare_counter_loop_plan(
     ) {
         return Err(CounterLoopRejection::Unsupported);
     }
-    let save_reference = next_counter_instruction(&execution, module, frame_allocate + 1)
-        .ok_or(CounterLoopRejection::Semantic)?;
-    let save_reference_node = counter_node(&execution, save_reference)?;
-    require_frame(save_reference_node, FrameState::Open { slots: 2 })?;
-    require_effects(save_reference_node, &[])?;
-    require_move(
-        binding
-            .resolve_node(save_reference_node)
-            .ok_or(CounterLoopRejection::Semantic)?,
-        Operand::Register(Register::X(0)),
-        Register::Y(1),
-    )?;
-    let save_count = next_counter_instruction(&execution, module, save_reference + 1)
+    let save_count = next_counter_instruction(&execution, module, frame_allocate + 1)
         .ok_or(CounterLoopRejection::Semantic)?;
     let save_count_node = counter_node(&execution, save_count)?;
     require_frame(save_count_node, FrameState::Open { slots: 2 })?;
@@ -433,7 +428,19 @@ pub fn prepare_counter_loop_plan(
         Operand::Register(Register::X(1)),
         Register::Y(0),
     )?;
-    let set_counter_index = next_counter_instruction(&execution, module, save_count + 1)
+    let save_reference = next_counter_instruction(&execution, module, save_count + 1)
+        .ok_or(CounterLoopRejection::Semantic)?;
+    let save_reference_node = counter_node(&execution, save_reference)?;
+    require_frame(save_reference_node, FrameState::Open { slots: 2 })?;
+    require_effects(save_reference_node, &[])?;
+    require_move(
+        binding
+            .resolve_node(save_reference_node)
+            .ok_or(CounterLoopRejection::Semantic)?,
+        Operand::Register(Register::X(0)),
+        Register::Y(1),
+    )?;
+    let set_counter_index = next_counter_instruction(&execution, module, save_reference + 1)
         .ok_or(CounterLoopRejection::Semantic)?;
     let set_counter_index_node = counter_node(&execution, set_counter_index)?;
     require_frame(set_counter_index_node, FrameState::Open { slots: 2 })?;
@@ -565,9 +572,9 @@ pub fn prepare_counter_loop_plan(
         }
     }
 
-    require_fallthrough_to(&execution, module, allocate_node, save_reference)?;
-    require_fallthrough_to(&execution, module, save_reference_node, save_count)?;
-    require_fallthrough_to(&execution, module, save_count_node, set_counter_index)?;
+    require_fallthrough_to(&execution, module, allocate_node, save_count)?;
+    require_fallthrough_to(&execution, module, save_count_node, save_reference)?;
+    require_fallthrough_to(&execution, module, save_reference_node, set_counter_index)?;
     require_fallthrough_to(&execution, module, set_counter_index_node, set_delta)?;
     require_fallthrough_to(&execution, module, set_delta_node, counter_call)?;
     require_fallthrough_to(&execution, module, restore_reference_node, frame_deallocate)?;
@@ -588,14 +595,18 @@ pub fn prepare_counter_loop_plan(
         frame_deallocate,
         tail_call,
     ];
-    for node in execution.instructions().iter().filter(|node| node.is_reachable()) {
+    for node in execution
+        .instructions()
+        .iter()
+        .filter(|node| node.is_reachable())
+    {
         let offset = node.source.offset.index();
         if role_sources.contains(&offset) {
-            if !node
-                .term_uses()
-                .iter()
-                .all(|register| initialization.at(node.source).is_some_and(|state| state.contains(*register)))
-            {
+            if !node.term_uses().iter().all(|register| {
+                initialization
+                    .at(node.source)
+                    .is_some_and(|state| state.contains(*register))
+            }) {
                 return Err(CounterLoopRejection::Initialization);
             }
             continue;
@@ -612,14 +623,15 @@ pub fn prepare_counter_loop_plan(
         {
             return Err(CounterLoopRejection::Unsupported);
         }
+        let next = next_counter_instruction(&execution, module, offset + 1)
+            .ok_or(CounterLoopRejection::Semantic)?;
+        require_fallthrough_to(&execution, module, node, next)?;
     }
 
     use sha2::{Digest, Sha256};
     let execution_digest =
-        crate::integer_recursion_before_instruction::term_control_execution_fingerprint(
-            &execution,
-        )
-        .map_err(|_| CounterLoopRejection::Unsupported)?;
+        crate::integer_recursion_before_instruction::term_control_execution_fingerprint(&execution)
+            .map_err(|_| CounterLoopRejection::Unsupported)?;
     let mut digest = Sha256::new();
     digest.update(b"DREAM.term-control.counter-loop.plan.v1\0");
     digest.update(execution_digest);
@@ -738,7 +750,10 @@ fn require_frame(
 ) -> Result<(), CounterLoopRejection> {
     match &node.reachability {
         InstructionReachability::Reachable(state)
-            if state.frame == expected && state.active_handler.is_none() => Ok(()),
+            if state.frame == expected && state.active_handler.is_none() =>
+        {
+            Ok(())
+        }
         InstructionReachability::Reachable(_) => Err(CounterLoopRejection::Unsupported),
         InstructionReachability::Unreachable | InstructionReachability::ProofDependent { .. } => {
             Err(CounterLoopRejection::Semantic)
@@ -780,15 +795,18 @@ fn unique_action_target(
     node: &dreamvm_ir::ExecutionInstruction,
     predicate: impl Fn(&ControlFlowEdgeKind) -> bool,
 ) -> Result<Option<usize>, CounterLoopRejection> {
-    if node
-        .actions()
-        .iter()
-        .any(|action| action.source.source() != node.source || action.source.subsite() != InstructionSubsite::Instruction)
-    {
+    if node.actions().iter().any(|action| {
+        action.source.source() != node.source
+            || action.source.subsite() != InstructionSubsite::Instruction
+    }) {
         return Err(CounterLoopRejection::Semantic);
     }
     let mut found = None;
-    for action in node.actions().iter().filter(|action| predicate(&action.kind)) {
+    for action in node
+        .actions()
+        .iter()
+        .filter(|action| predicate(&action.kind))
+    {
         if found.is_some() {
             return Err(CounterLoopRejection::Semantic);
         }
@@ -799,7 +817,10 @@ fn unique_action_target(
                 .map(|target| target.offset().index()),
         );
     }
-    found.flatten().map(Some).ok_or(CounterLoopRejection::Semantic)
+    found
+        .flatten()
+        .map(Some)
+        .ok_or(CounterLoopRejection::Semantic)
 }
 
 fn require_fallthrough_to(
@@ -829,7 +850,10 @@ fn require_move(
 ) -> Result<(), CounterLoopRejection> {
     match instruction {
         Instruction::Move { src, dst }
-            if *src == expected_source && *dst == expected_destination => Ok(()),
+            if *src == expected_source && *dst == expected_destination =>
+        {
+            Ok(())
+        }
         _ => Err(CounterLoopRejection::Unsupported),
     }
 }
@@ -856,13 +880,10 @@ fn require_external_call_actions(
     expected_return: usize,
 ) -> Result<(), CounterLoopRejection> {
     if node.actions().len() != 2
-        || node
-            .actions()
-            .iter()
-            .any(|action| {
-                action.source.source() != node.source
-                    || action.source.subsite() != InstructionSubsite::Instruction
-            })
+        || node.actions().iter().any(|action| {
+            action.source.source() != node.source
+                || action.source.subsite() != InstructionSubsite::Instruction
+        })
     {
         return Err(CounterLoopRejection::Semantic);
     }
@@ -880,11 +901,10 @@ fn require_external_call_actions(
                     .target
                     .is_none_or(|target| target.subsite() != InstructionSubsite::Instruction)
                     || normalized_counter_target(
-                    execution,
-                    module,
-                    action.target.map(|target| target.offset().index()),
-                )
-                        != Some(expected_return)
+                        execution,
+                        module,
+                        action.target.map(|target| target.offset().index()),
+                    ) != Some(expected_return)
                 {
                     return Err(CounterLoopRejection::Semantic);
                 }
@@ -908,13 +928,10 @@ fn require_arithmetic_actions(
     expected_completion: usize,
 ) -> Result<(), CounterLoopRejection> {
     if node.actions().len() != 2
-        || node
-            .actions()
-            .iter()
-            .any(|action| {
-                action.source.source() != node.source
-                    || action.source.subsite() != InstructionSubsite::Instruction
-            })
+        || node.actions().iter().any(|action| {
+            action.source.source() != node.source
+                || action.source.subsite() != InstructionSubsite::Instruction
+        })
     {
         return Err(CounterLoopRejection::Semantic);
     }
@@ -929,11 +946,10 @@ fn require_arithmetic_actions(
                     .target
                     .is_none_or(|target| target.subsite() != InstructionSubsite::Instruction)
                     || normalized_counter_target(
-                    execution,
-                    module,
-                    action.target.map(|target| target.offset().index()),
-                )
-                        != Some(expected_completion)
+                        execution,
+                        module,
+                        action.target.map(|target| target.offset().index()),
+                    ) != Some(expected_completion)
                 {
                     return Err(CounterLoopRejection::Semantic);
                 }
