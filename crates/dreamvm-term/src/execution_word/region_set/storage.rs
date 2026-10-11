@@ -26982,6 +26982,7 @@ struct QualifiedBinaryMatchSource<'loan, 'owner> {
 
 enum PreparedTermTailStarts<'plan> {
     Borrowed(&'plan [DirectStartShape]),
+    Owned(BuildVec<DirectStartShape>),
     Tuple(usize),
 }
 
@@ -26989,6 +26990,7 @@ impl PreparedTermTailStarts<'_> {
     fn len(&self) -> usize {
         match self {
             Self::Borrowed(starts) => starts.len(),
+            Self::Owned(starts) => starts.len(),
             Self::Tuple(words) => *words,
         }
     }
@@ -26998,6 +27000,7 @@ impl PreparedTermTailStarts<'_> {
     fn at(&self, index: usize) -> DirectStartShape {
         match self {
             Self::Borrowed(starts) => starts[index],
+            Self::Owned(starts) => starts[index],
             Self::Tuple(_) if index == 0 => DirectStartShape::Boxed,
             Self::Tuple(_) => DirectStartShape::Interior,
         }
