@@ -369,8 +369,19 @@ medians were 6.780350 and 5.307620 seconds. Net instructions fell from
 but not isolated; each displayed row is the `perf stat` average of three
 repetitions. OTP task-clock was 75% to 95% boot time for this diagnostic row,
 so it is not a reliable CPU denominator here. This repeated complete-operation
-gain supports continuing the fallback proof. The maintained 200M row and
-overall recovery goal remain unqualified.
+gain supports retaining the local cut with its focused settlement proof;
+the overall recovery goal remains open.
+
+The maintained 200M `callext_bif` row also passed the exact pinned OTP answer
+check in one matched pair. DREAM total/net task-clock was 274.149610/274.059040
+seconds for baseline and 215.715410/215.623440 seconds for candidate, a
+21.31%/21.32% reduction. The contemporaneous OTP total/net task-clock was
+1.374660/1.272560 seconds for baseline and 1.375630/1.277590 seconds for
+candidate, with a 7% boot share on both rows. DREAM/OTP total/net CPU ratios
+fell from 199.43/215.36 to 156.81/168.77. This one-repeat pair agrees with
+the diagnostic direction but does not estimate run variance. It supports the
+local CallExt cut only; the remaining basket and overall recovery goal remain
+open.
 
 ### P0: semantic safety is expressed at too many possible boundaries
 
