@@ -215,6 +215,13 @@ answers were `{85316,2588744882,true}` for ETF and
 No elapsed-time or before-and-after performance conclusion follows from these
 counter rows.
 
+A separate focused scoped-feature test exercises the same counter loop through
+the scheduler's original lender and generated ABI 3.1 entry. The real
+`subsys_counters:run(1,7)` fixture returns `{1,7,7}`, commits exactly seven
+generated `counters:add/3` calls, and completes a generated backedge. This is
+a narrow invocation proof on a test build, not a performance result or an
+integrated acceptance gate.
+
 The copied binary, fixtures, scripts, toolchain resolution, and raw outputs
 remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/shared-generation-2f1f826d7/`.
