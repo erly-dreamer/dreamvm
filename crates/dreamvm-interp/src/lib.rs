@@ -7665,7 +7665,21 @@ pub struct ResidentStatelessBifRequest {
     owner: ExecutionModuleDispatchBorrow,
     activated: Box<[ResidentActivatedOperandCoordinate]>,
     literal_slots: Box<[usize]>,
+    inline_admission: Option<ResidentStatelessBifInlineAdmission>,
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
+}
+
+/// Pre-effect resources for an ordinary non-tail CallExt callback.
+///
+/// Its argument words remain nil placeholders while the request is local to
+/// the withdrawn instruction. The process X prefix remains the sole moving
+/// root source until the admission is either published or discarded.
+struct ResidentStatelessBifInlineAdmission {
+    owner: ResidentStatelessBifOwner,
+    retirement: StatelessRetirement,
+    arguments: Box<[ProcessWord]>,
+    trace_session_retirement: Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
+    retirement_incident: Option<Box<dyn core::any::Any + Send>>,
 }
 
 impl core::fmt::Debug for ResidentStatelessBifRequest {
@@ -31167,6 +31181,71 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
     }
 
+    fn publish_resident_stateless_bif_inline_admission(
+        &mut self,
+        request: &mut ResidentStatelessBifRequest,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        let Some(mut admission) = request.inline_admission.take() else {
+            return Ok(());
+        };
+        if self.resident_stateless_bif.is_some()
+            || request.site != ResidentStatelessBifSite::CallExt
+            || request.tail
+            || request.resume_ip != self.ip
+            || admission.arguments.len() > self.x_regs.len()
+            || admission
+                .arguments
+                .iter()
+                .any(|word| *word != self.nil_word)
+        {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        admission
+            .arguments
+            .copy_from_slice(&self.x_regs[..admission.arguments.len()]);
+        let ResidentStatelessBifInlineAdmission {
+            mut owner,
+            retirement,
+            arguments,
+            trace_session_retirement,
+            retirement_incident,
+        } = admission;
+        owner.install(ResidentStatelessBifCohort {
+            trace_session_retirement,
+            retirement_incident,
+            retirement: Some(retirement),
+            generation: request.generation,
+            resume_ip: request.resume_ip,
+            target: request.target,
+            site: request.site,
+            destination: request.destination,
+            fail: request.fail,
+            tail: request.tail,
+            owner: request.owner.shared(),
+            arguments,
+            literals_ready: request.literal_slots.is_empty(),
+            init_get_argument: None,
+            config_fd: None,
+            code_atomic_load: None,
+            system_info_sequential_tracer: None,
+            system_logger_next: None,
+            net_kernel_result: None,
+            compatibility_build: None,
+            init_notification: None,
+            runtime_debugger_notify: None,
+            make_fun3: None,
+            data_construction: None,
+            binary_match: None,
+            erl_debugger_breakpoint: None,
+            result: self.nil_word,
+            exception: None,
+            terminal: None,
+            once_terminal: None,
+        });
+        self.resident_stateless_bif = Some(owner);
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reserve_resident_stateless_bif(
         &mut self,
@@ -31257,6 +31336,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 owner,
                 activated: activated.into_boxed_slice(),
                 literal_slots: literal_slots.into_boxed_slice(),
+                inline_admission: None,
                 _thread_bound: core::marker::PhantomData,
             },
         })
@@ -32226,6 +32306,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: ExecutionModuleDispatchBorrow,
         argument_count: usize,
     ) -> Result<(), InterpError> {
+        if site == ResidentStatelessBifSite::CallExt
+            && !tail
+            && self.resident_stateless_bif.is_none()
+        {
+            return self.prepare_resident_stateless_bif_inline_x_prefix(
+                bif,
+                site,
+                destination,
+                fail,
+                owner,
+                argument_count,
+            );
+        }
         self.prepare_resident_bif_x_prefix(
             ResidentBifTarget::Stateless(bif),
             site,
@@ -32235,6 +32328,70 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             owner,
             argument_count,
         )
+    }
+
+    fn prepare_resident_stateless_bif_inline_x_prefix(
+        &mut self,
+        bif: BifRef,
+        site: ResidentStatelessBifSite,
+        destination: Register,
+        fail: Label,
+        owner: ExecutionModuleDispatchBorrow,
+        argument_count: usize,
+    ) -> Result<(), InterpError> {
+        if argument_count > self.x_regs.len() {
+            return Err(ResidentStatelessBifFailure::ForeignOperand.into());
+        }
+
+        let mut vacant = self.stateless_vacant.take();
+        let mut arguments = vacant
+            .as_mut()
+            .and_then(|storage| storage.take_arguments(argument_count))
+            .unwrap_or_default();
+        if arguments.capacity() < argument_count {
+            arguments
+                .try_reserve_exact(argument_count - arguments.len())
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+        }
+        arguments.resize(argument_count, self.nil_word);
+        let arguments = arguments.into_boxed_slice();
+
+        let (admitted, retirement) = match vacant {
+            Some(storage) => storage.into_admission()?,
+            None => ResidentStatelessBifOwner::try_admit()?,
+        };
+        self.reserve_operand_destination(destination)
+            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+        let generation = self
+            .next_resident_stateless_bif_generation
+            .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
+        self.next_resident_stateless_bif_generation = generation
+            .get()
+            .checked_add(1)
+            .and_then(core::num::NonZeroU64::new);
+
+        Err(InterpError::StatelessBifDispatchRequested {
+            request: ResidentStatelessBifRequest {
+                generation,
+                resume_ip: self.ip,
+                target: ResidentBifTarget::Stateless(bif),
+                site,
+                destination,
+                fail,
+                tail: false,
+                owner,
+                activated: Box::default(),
+                literal_slots: Box::default(),
+                inline_admission: Some(ResidentStatelessBifInlineAdmission {
+                    owner: admitted,
+                    retirement,
+                    arguments,
+                    trace_session_retirement: Vec::new(),
+                    retirement_incident: None,
+                }),
+                _thread_bound: core::marker::PhantomData,
+            },
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -32673,6 +32830,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     owner,
                     activated: Box::default(),
                     literal_slots: Box::default(),
+                    inline_admission: None,
                     _thread_bound: core::marker::PhantomData,
                 },
             });
@@ -32944,6 +33102,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     owner,
                     activated: Box::default(),
                     literal_slots: Box::default(),
+                    inline_admission: None,
                     _thread_bound: core::marker::PhantomData,
                 },
             });
@@ -59066,9 +59225,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 }
 
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
-                    request,
+                    mut request,
                 })) => {
                     self.process.fcalls = fcalls_before_instruction;
+                    self.process
+                        .publish_resident_stateless_bif_inline_admission(&mut request)
+                        .map_err(InterpError::StatelessBifDispatchFailed)?;
                     #[allow(
                         clippy::large_enum_variant,
                         reason = "completed move-only invocation must leave the lender without allocating"
