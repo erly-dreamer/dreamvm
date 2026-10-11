@@ -1,11 +1,35 @@
 //! Private ABI 3.1 invocation under one original counter-loop lender.
 
 use super::counter_loop_entry_adapter::*;
-use dreamvm_interp::{
-    NativeCounterLoopOutcome, NativeCounterLoopStep,
-};
+use dreamvm_interp::{NativeCounterLoopOutcome, NativeCounterLoopStep};
 use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+
+#[cfg(test)]
+std::thread_local! {
+    static GENERATED_COUNTER_LOOP_ENTRIES: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COMMITTED_COUNTER_CALLS: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_generated_counter_loop_entries() {
+    GENERATED_COUNTER_LOOP_ENTRIES.set(0);
+    COMMITTED_COUNTER_CALLS.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn generated_counter_loop_entries() -> u64 {
+    GENERATED_COUNTER_LOOP_ENTRIES.get()
+}
+
+#[cfg(test)]
+pub(crate) fn committed_counter_loop_calls() -> u64 {
+    COMMITTED_COUNTER_CALLS.get()
+}
 
 pub(crate) struct CounterLoopInvocationResult {
     pub(crate) status: u32,
@@ -13,26 +37,10 @@ pub(crate) struct CounterLoopInvocationResult {
     pub(crate) panic: Option<Box<dyn core::any::Any + Send>>,
 }
 
-extern "C" fn operation<
-    'outer,
-    'services,
-    'scope,
-    'loan,
-    'heap,
-    'plan,
-    'table,
->(
+extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan, 'table>(
     runtime: *mut CounterLoopRuntimePrefix<'outer>,
     code: *const CounterLoopCodePrefix<'plan>,
-    frame: *mut CounterLoopFramePrefix<
-        'outer,
-        'services,
-        'scope,
-        'loan,
-        'heap,
-        'plan,
-        'table,
-    >,
+    frame: *mut CounterLoopFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan, 'table>,
     ordinal: u32,
 ) -> u32 {
     if runtime.is_null() || code.is_null() || frame.is_null() {
@@ -43,7 +51,9 @@ extern "C" fn operation<
     // loaded BIF table, and epoch remain borrowed throughout this call.
     let (runtime, code, frame) = unsafe { (&mut *runtime, &*code, &mut *frame) };
     if !core::ptr::eq(runtime.interrupt, frame.lender.code_epoch())
-        || !frame.lender.matches_plan(code.packet.plan, *code.packet.bif)
+        || !frame
+            .lender
+            .matches_plan(code.packet.plan, *code.packet.bif)
     {
         return NativeCounterLoopStep::Invalid as u32;
     }
@@ -55,7 +65,14 @@ extern "C" fn operation<
         2 => Some(frame.lender.finish_iteration()),
         _ => None,
     })) {
-        Ok(Some(Ok(step))) => step as u32,
+        Ok(Some(Ok(step))) => {
+            #[cfg(test)]
+            if ordinal == 1 && step == NativeCounterLoopStep::Continue {
+                COMMITTED_COUNTER_CALLS
+                    .set(COMMITTED_COUNTER_CALLS.get().saturating_add(1));
+            }
+            step as u32
+        }
         Ok(Some(Err(_))) | Ok(None) => NativeCounterLoopStep::Invalid as u32,
         Err(payload) => {
             frame.lender.capture_panic(payload);
@@ -78,7 +95,7 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan, 'table>(
         'table,
         dreamvm_interp::LatencyPolicy,
     >,
-    ) -> u32 {
+) -> u32 {
     let entry = text.and_then(|text| text.qualified_counter_loop_entry(packet));
     if entry.is_none() || !scope.matches_plan(&packet.plan, packet.bif) {
         return NativeCounterLoopStep::Invalid as u32;
@@ -126,6 +143,8 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan, 'table>(
         ) -> u32 = core::mem::transmute(entry.as_ptr());
         entry(&mut runtime, &code, &mut frame)
     };
+    #[cfg(test)]
+    GENERATED_COUNTER_LOOP_ENTRIES.set(GENERATED_COUNTER_LOOP_ENTRIES.get().saturating_add(1));
     drop(frame);
     status
 }

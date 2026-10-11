@@ -3914,6 +3914,121 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
+    fn real_scheduler_counter_loop_generated_invocation() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("subsys_counters", &bifs);
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                module
+                    .atom_image
+                    .get(head.name)
+                    .is_some_and(|atom| atom.as_str() == "add_loop")
+                    && head.arity == 2
+            })
+            .expect("real counter-loop fixture head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("counter-loop head has an exact entry IP");
+        let (construction, provider) =
+            execution_word_invocation::build_selected_counter_loop_test((*plan).clone());
+        let service = provider
+            .upgrade()
+            .expect("original construction retains service");
+        let waiter = pending(service.request_counter_loop_head(
+            &module,
+            entry_ip,
+            head.arity,
+            &bifs,
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original joined callable publication");
+        let function = scheduler
+            .atom_table()
+            .intern("run")
+            .expect("fixture run atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                function,
+                &[
+                    erly_etf::Term::SmallInteger(1),
+                    erly_etf::Term::SmallInteger(7),
+                ],
+            )
+            .expect("original direct entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original CLI boot-driver entry");
+
+        crate::execution_word_lowering::counter_loop_invocation::
+            reset_generated_counter_loop_entries();
+        for _ in 0..10_000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    let actual =
+                        dreamvm_etf::owned_to_etf(value).expect("original selected result");
+                    assert_eq!(
+                        actual,
+                        erly_etf::Term::Tuple(vec![
+                            erly_etf::Term::SmallInteger(1),
+                            erly_etf::Term::SmallInteger(7),
+                            erly_etf::Term::SmallInteger(7),
+                        ])
+                    );
+                    assert!(
+                        crate::execution_word_lowering::counter_loop_invocation::
+                            generated_counter_loop_entries()
+                            > 0,
+                        "the scheduler entered the sealed generated ABI 3.1 graph"
+                    );
+                    assert!(
+                        crate::execution_word_lowering::counter_loop_invocation::
+                            committed_counter_loop_calls()
+                            > 0,
+                        "the generated counter call committed at least one update"
+                    );
+                    return;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!(
+                        "real generated counter fixture raised {error:?}; generated entries {}, committed calls {}",
+                        crate::execution_word_lowering::counter_loop_invocation::
+                            generated_counter_loop_entries(),
+                        crate::execution_word_lowering::counter_loop_invocation::
+                            committed_counter_loop_calls(),
+                    )
+                }
+                _ => {}
+            }
+        }
+        panic!("real generated counter fixture did not finish within its bounded scheduler steps");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
     fn abi31_counter_loop_binding_selects_exact_key_for_duplicate_source_head() {
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();

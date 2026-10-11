@@ -62,6 +62,159 @@ pub(super) fn build_selected(
     (construction, service)
 }
 
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+pub(super) fn build_selected_counter_loop_test(
+    plan: VmNativeTextPlan,
+) -> (SelectedNativeServiceConstruction, Weak<NativeCodeService>) {
+    let handoff = Arc::new(Mutex::new(None));
+    let owner = NativeCodeServiceFactory::new(LifecycleFactory(Arc::clone(&handoff))).build(plan);
+    let service = lock(&handoff)
+        .take()
+        .expect("original lifecycle issues its weak provider");
+    let construction = SelectedNativeServiceConstruction::new(
+        owner,
+        Arc::new(CounterLoopTestExecutor {
+            service: service.clone(),
+        }),
+    );
+    (construction, service)
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+struct CounterLoopTestExecutor {
+    service: Weak<NativeCodeService>,
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+impl NativeLocalCallEntryProbe for CounterLoopTestExecutor {
+    fn should_nominate(
+        &self,
+        _callable: &dreamvm_code_server::CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+        _bifs: &BifTable,
+    ) -> bool {
+        false
+    }
+
+    fn should_nominate_term_control(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        _bifs: &BifTable,
+    ) -> bool {
+        self.service
+            .upgrade()
+            .and_then(|service| counter_loop_artifact_key(&service, callable, entry_ip, arity))
+            .is_some()
+    }
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+impl SelectedNativeExecutor for CounterLoopTestExecutor {
+    fn execution_available(&self) -> bool {
+        if !cfg!(all(
+            target_arch = "x86_64",
+            target_os = "linux",
+            target_endian = "little"
+        )) {
+            return false;
+        }
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        let admitted = {
+            let state = lock(&service.inner.state);
+            state.lifecycle == ServiceLifecycle::Open
+                && !state.bindings.is_empty()
+                && !state.cold_entries.is_empty()
+                && service._pairing.is_some()
+        };
+        admitted && lock(&service.sender).is_some()
+    }
+
+    fn enter<'store>(
+        &self,
+        mut lease: SelectedNativeRunLease<'store>,
+        request: NativeLocalCallEntryRequest,
+    ) -> SelectedNativeRunResult<'store> {
+        let Some(service) = self.service.upgrade() else {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        };
+        let key = counter_loop_artifact_key(
+            &service,
+            request.callable(),
+            request.entry_ip(),
+            request.arity(),
+        );
+        let binding = key.and_then(|key| {
+            lease.with_native_binding(|server, _bifs| {
+                service
+                    .bind_counter_loop_callable_head(
+                        server,
+                        request.callable(),
+                        request.entry_ip(),
+                        request.arity(),
+                        key,
+                    )
+                    .ok()
+            })
+        });
+        drop(service);
+        let Some(binding) = binding else {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        };
+        run_counter_loop(lease, request, binding)
+    }
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+fn counter_loop_artifact_key(
+    service: &NativeCodeService,
+    callable: &dreamvm_code_server::CallableGenerationLease,
+    entry_ip: usize,
+    arity: u32,
+) -> Option<ArtifactKeyDigest> {
+    let module = callable.module().module();
+    let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+        return None;
+    };
+    let state = lock(&service.inner.state);
+    if state.lifecycle != ServiceLifecycle::Open {
+        return None;
+    }
+    let index = state.find_counter_loop_head(source, entry_ip, arity)?;
+    let entry = state.entry(index);
+    let key = entry.identity.canonical?;
+    let EntryState::Owned {
+        artifact_key,
+        product,
+    } = &entry.state
+    else {
+        return None;
+    };
+    if *artifact_key != key {
+        return None;
+    }
+    let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+        return None;
+    };
+    let (Some(packet), Some(text)) = (artifact.counter_loop_packet(), artifact.text.as_ref())
+    else {
+        return None;
+    };
+    let head = module.function_at_ip(entry_ip)?;
+    if head.arity != arity
+        || module.label_offsets.get(&head.entry) != Some(&entry_ip)
+        || packet.plan.execution().source.entry != head.entry
+        || text.qualified_counter_loop_entry(packet).is_none()
+    {
+        return None;
+    }
+    Some(key)
+}
+
 struct Executor {
     service: Weak<NativeCodeService>,
 }
