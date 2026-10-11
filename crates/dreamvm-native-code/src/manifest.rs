@@ -919,8 +919,7 @@ impl ArtifactManifest {
             )
         };
         match self.key.dimensions().product {
-            NativeExecutionProduct::ScopedTermControlAbi30
-            | NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {}
+            NativeExecutionProduct::ScopedTermControlAbi30 => {}
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -996,14 +995,9 @@ impl ArtifactManifest {
                 NativeFunctionRole::ScopedTermControlEntry
                     | NativeFunctionRole::ScopedTermControlBody
                     | NativeFunctionRole::ScopedTermControlOperationThunk
-                    | NativeFunctionRole::ScopedTermCounterLoopEntry
-                    | NativeFunctionRole::ScopedTermCounterLoopBody
-                    | NativeFunctionRole::ScopedTermCounterLoopOperationThunk
             )
         };
-        let (entry_role, body_role, thunk_role, exact_body_calls) = match
-            self.key.dimensions().product
-        {
+        let (entry_role, body_role, thunk_role) = match self.key.dimensions().product {
             crate::NativeExecutionProduct::ScopedTermControlAbi30 => {
                 self.key
                     .scoped_term_control_fingerprints()
@@ -1012,18 +1006,6 @@ impl ArtifactManifest {
                     NativeFunctionRole::ScopedTermControlEntry,
                     NativeFunctionRole::ScopedTermControlBody,
                     NativeFunctionRole::ScopedTermControlOperationThunk,
-                    None,
-                )
-            }
-            crate::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-                self.key
-                    .scoped_term_counter_loop_fingerprints()
-                    .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?;
-                (
-                    NativeFunctionRole::ScopedTermCounterLoopEntry,
-                    NativeFunctionRole::ScopedTermCounterLoopBody,
-                    NativeFunctionRole::ScopedTermCounterLoopOperationThunk,
-                    Some(3),
                 )
             }
             crate::NativeExecutionProduct::LegacyOwningAbi12
@@ -1088,26 +1070,13 @@ impl ArtifactManifest {
                 return Err(ArtifactManifestError::ScopedTermProductGraph);
             }
         }
-        if entry_calls != 1
-            || body_calls == 0
-            || exact_body_calls.is_some_and(|expected| body_calls != expected)
-        {
+        if entry_calls != 1 || body_calls == 0 {
             return Err(ArtifactManifestError::ScopedTermProductGraph);
         }
-        let frame_layout = if self.key.dimensions().product
-            == crate::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31
-        {
-            // ABI 3.1 carries only the original loop lender in its frame.
-            // Unlike ABI 3.0, source-role ordinals are fixed by the generated
-            // body protocol and are not copied into a second frame field.
-            AbiLayout::new(32, 8)
-        } else {
-            AbiLayout::new(40, 8)
-        };
         for (actual, expected) in [
             (self.abi.runtime_ctx.minimum_layout, AbiLayout::new(40, 8)),
             (self.abi.code_ctx.minimum_layout, AbiLayout::new(32, 8)),
-            (self.abi.native_frame.minimum_layout, frame_layout),
+            (self.abi.native_frame.minimum_layout, AbiLayout::new(40, 8)),
         ] {
             if actual != expected {
                 return Err(ArtifactManifestError::ScopedTermProductGraph);
@@ -1594,9 +1563,6 @@ impl<'a> ManifestDecoder<'a> {
             9 => NativeFunctionRole::ScopedTermControlEntry,
             10 => NativeFunctionRole::ScopedTermControlBody,
             11 => NativeFunctionRole::ScopedTermControlOperationThunk,
-            12 => NativeFunctionRole::ScopedTermCounterLoopEntry,
-            13 => NativeFunctionRole::ScopedTermCounterLoopBody,
-            14 => NativeFunctionRole::ScopedTermCounterLoopOperationThunk,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",
@@ -2246,12 +2212,12 @@ mod tests {
         let definition_start = 24 + key_len + 40 + (3 * 16) + 8 + 8;
 
         let mut unknown_role = bytes.clone();
-        unknown_role[definition_start + 4] = 0xff;
+        unknown_role[definition_start + 4] = 12;
         assert!(matches!(
             ArtifactManifest::decode(&unknown_role, ArtifactManifestDecodeLimits::default()),
             Err(ArtifactManifestError::UnknownTag {
                 kind: "native function role",
-                ..
+                tag: 12,
             })
         ));
 

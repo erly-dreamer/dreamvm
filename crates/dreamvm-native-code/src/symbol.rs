@@ -38,12 +38,6 @@ pub enum NativeFunctionRole {
     ScopedTermControlBody = 10,
     /// Sole local thunk calling the runtime-installed operation pointer.
     ScopedTermControlOperationThunk = 11,
-    /// Entry for the source-qualified counter-loop product.
-    ScopedTermCounterLoopEntry = 12,
-    /// Generated counter-loop body with an emitted backedge.
-    ScopedTermCounterLoopBody = 13,
-    /// Sole local thunk calling the source-qualified counter-loop operation.
-    ScopedTermCounterLoopOperationThunk = 14,
 }
 
 impl NativeFunctionRole {

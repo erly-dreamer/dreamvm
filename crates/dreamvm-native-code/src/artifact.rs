@@ -527,10 +527,6 @@ enum PersistentProductInputs {
         plan: Fingerprint,
         layout: Fingerprint,
     },
-    ScopedTermControlCounterLoop {
-        plan: Fingerprint,
-        layout: Fingerprint,
-    },
     ExecutionWordInteger {
         reconstruction: Fingerprint,
         layout: Fingerprint,
@@ -608,8 +604,7 @@ impl PersistentArtifactKey {
                 layout,
             } => Ok((reconstruction, layout)),
             PersistentProductInputs::Legacy
-            | PersistentProductInputs::ScopedTermControl { .. }
-            | PersistentProductInputs::ScopedTermControlCounterLoop { .. } => {
+            | PersistentProductInputs::ScopedTermControl { .. } => {
                 Err(PersistentArtifactError::WrongProduct)
             }
         }
@@ -651,45 +646,6 @@ impl PersistentArtifactKey {
         }
     }
 
-    /// Construct the selected counter-loop key with its exact plan and layout.
-    /// These commitments belong only to ABI 3.1 and cannot retag ABI 3.0.
-    ///
-    /// # Errors
-    /// Rejects synthetic source or a different execution product.
-    pub fn try_new_scoped_term_counter_loop(
-        source: BeamSourceIdentity,
-        dimensions: ArtifactDimensions,
-        plan: Fingerprint,
-        layout: Fingerprint,
-    ) -> Result<Self, PersistentArtifactError> {
-        if dimensions.product != NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 {
-            return Err(PersistentArtifactError::WrongProduct);
-        }
-        match source {
-            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
-                beam,
-                dimensions,
-                inputs: PersistentProductInputs::ScopedTermControlCounterLoop { plan, layout },
-            }),
-            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
-        }
-    }
-
-    /// Return the ABI 3.1 counter-loop plan and layout commitments.
-    ///
-    /// # Errors
-    /// Rejects every other execution product.
-    pub fn scoped_term_counter_loop_fingerprints(
-        &self,
-    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
-        match self.inputs {
-            PersistentProductInputs::ScopedTermControlCounterLoop { plan, layout } => {
-                Ok((plan, layout))
-            }
-            _ => Err(PersistentArtifactError::WrongProduct),
-        }
-    }
-
     /// Return the exact raw BEAM identity.
     pub const fn beam(&self) -> RawBeamSha256 {
         self.beam
@@ -712,10 +668,6 @@ impl PersistentArtifactKey {
         out.u8(self.dimensions.product.artifact_discriminant());
         match self.inputs {
             PersistentProductInputs::ScopedTermControl { plan, layout } => {
-                out.fixed(plan.as_bytes());
-                out.fixed(layout.as_bytes());
-            }
-            PersistentProductInputs::ScopedTermControlCounterLoop { plan, layout } => {
                 out.fixed(plan.as_bytes());
                 out.fixed(layout.as_bytes());
             }
@@ -830,12 +782,6 @@ impl PersistentArtifactKey {
         let inputs = match product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {
                 PersistentProductInputs::ScopedTermControl {
-                    plan: Fingerprint::new(decoder.array()?),
-                    layout: Fingerprint::new(decoder.array()?),
-                }
-            }
-            NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-                PersistentProductInputs::ScopedTermControlCounterLoop {
                     plan: Fingerprint::new(decoder.array()?),
                     layout: Fingerprint::new(decoder.array()?),
                 }
@@ -1391,38 +1337,6 @@ mod tests {
         );
         assert_eq!(
             PersistentArtifactKey::decode_canonical(&key.canonical_bytes()),
-            Ok(key)
-        );
-    }
-
-    #[test]
-    fn counter_loop_key_has_its_own_product_and_commitments() {
-        let mut selected = dimensions(false);
-        selected.product = NativeExecutionProduct::ScopedTermControlCounterLoopAbi31;
-        let plan = Fingerprint::new([0x81; 32]);
-        let layout = Fingerprint::new([0x82; 32]);
-        assert_eq!(
-            PersistentArtifactKey::try_new(fixture_source(), selected.clone()),
-            Err(PersistentArtifactError::RequiredProductFingerprints)
-        );
-        let key = PersistentArtifactKey::try_new_scoped_term_counter_loop(
-            fixture_source(),
-            selected,
-            plan,
-            layout,
-        )
-        .expect("ABI 3.1 requires its own exact commitments");
-        let bytes = key.canonical_bytes();
-        assert_eq!(bytes[42], 4);
-        assert_eq!(&bytes[43..75], plan.as_bytes());
-        assert_eq!(&bytes[75..107], layout.as_bytes());
-        assert_eq!(key.scoped_term_counter_loop_fingerprints(), Ok((plan, layout)));
-        assert_eq!(
-            key.scoped_term_control_fingerprints(),
-            Err(PersistentArtifactError::WrongProduct)
-        );
-        assert_eq!(
-            PersistentArtifactKey::decode_canonical(&bytes),
             Ok(key)
         );
     }
