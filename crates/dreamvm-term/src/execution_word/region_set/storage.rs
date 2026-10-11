@@ -40419,7 +40419,7 @@ impl RegionSetOwner {
                     update_generation,
                     capability,
                     PreparedMapUpdateSemanticTaskTarget::Main,
-                    work_budget >= work_charged.max(1).saturating_add(1),
+                    false,
                 ) {
                     Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                     Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
@@ -41016,7 +41016,7 @@ impl RegionSetOwner {
                 update_generation,
                 capability,
                 PreparedMapUpdateSemanticTaskTarget::Main,
-                work_budget >= work_charged.max(1).saturating_add(1),
+                false,
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                 Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
@@ -42013,6 +42013,82 @@ impl RegionSetOwner {
         work_budget: usize,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
+        self.start_or_resume_map_update_semantic_pair_inner(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            purpose,
+            left,
+            left_resident_role,
+            left_activated_ordinal,
+            right,
+            right_resident_role,
+            right_activated_ordinal,
+            work_budget,
+            false,
+        )
+    }
+
+    /// Compare a yielding semantic pair that may admit both resident children
+    /// together when its exact task and slice budget permit it.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_yielding_map_update_semantic_pair(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+    ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
+    {
+        self.start_or_resume_map_update_semantic_pair_inner(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            purpose,
+            left,
+            left_resident_role,
+            left_activated_ordinal,
+            right,
+            right_resident_role,
+            right_activated_ordinal,
+            work_budget,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_or_resume_map_update_semantic_pair_inner(
+        &self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        capability: &super::super::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+        allow_root_pair: bool,
+    ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
+    {
         if matches!(
             purpose,
             PreparedLexicalSemanticPurpose::MapMembership
@@ -42856,7 +42932,8 @@ impl RegionSetOwner {
                 update_generation,
                 capability,
                 PreparedMapUpdateSemanticTaskTarget::Main,
-                work_budget >= work_charged.max(1).saturating_add(1),
+                allow_root_pair
+                    && work_budget >= work_charged.max(1).saturating_add(1),
                 &mut open_source,
                 &mut wire_identity,
                 Some(&mut parent_projection_cache),
