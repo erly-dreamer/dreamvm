@@ -573,7 +573,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         state.entry_mode == NativeLocalCallEntryMode::TermControl
             && state.entry_ip == entry_ip
             && state.arity == arity
-            && function.entry == entry_ip
+            && self.cur_module.label_offsets.get(&function.entry).copied() == Some(entry_ip)
             && function.arity == arity
             && state.source.offset.index() == source
             && state.paid == Some(debit)
