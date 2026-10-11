@@ -6505,7 +6505,7 @@ mod tests {
         shared_compiler
             .prepare_next_ets_object(OwnedTerm::portable_nil())
             .unwrap();
-        assert!(resume_object_compile(&mut shared_compiler).is_ets_object());
+        assert!(resume_object_compile(&mut shared_compiler).ets_object);
     }
 
     fn compile_real(
