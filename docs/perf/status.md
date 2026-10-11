@@ -475,6 +475,13 @@ separate request-PID delivery from alias-reply handling, and its resolved-MFA
 self share is small. These captures do not establish that a remaining
 lifecycle step is redundant.
 
+The owner-local arrival inline-state trial was rejected. Seven interleaved
+normal-release ring runs returned the fixture's exact result, `50`, for both
+the trial and the retained queue-skip baseline. Median time moved from 608 ms
+to 604 ms, but the candidate spread was 37 ms versus 8 ms for the baseline.
+This is not a useful repeatable whole-row gain. The trial was deleted; the
+resident `Process` layout and prior arrival representation remain unchanged.
+
 ETF and counters have material useful-work gaps after same-subject boot
 subtraction. Smaller append/parser diagnostics retain boot qualifications;
 they do not qualify their larger authored rows. Full `erl halt` startup uses
@@ -490,10 +497,30 @@ the same loan, yet argument/handle qualification and generic call settlement
 are material; atomic-update code is not the leading visible cost. Historical
 native counter/append loop coverage is separately source-proven lost.
 
-Current Mix callers identify compound semantics, writable construction and
-file-return/import publication. No-op and full boot expose successor code
-snapshots that copy existing collections before each publication. These are
-workload-specific findings, not additive percentages or predicted savings.
+One full ETF frame-pointer capture on the existing `14dff12f8` diagnostic
+binary returned the exact `{85316,2588744882,true}` result. It sampled the
+existing ETF workload at CPU 2 and `+S 1:1`, at nominal 99 Hz. It shows material
+map-update semantic work: `start_or_resume_lexical_semantic_sources_inner`
+has 8.93 percent self and 19.65 percent inclusive samples;
+`preflight_rooted_pair_child_in_source` has 5.26 percent self and 9.61 percent
+inclusive. Resident-root fulfillment is 5.50 percent inclusive, with
+`fulfill_map_update_resident_semantic_root_with_identity` at 4.40 percent.
+These inclusive paths overlap and must not be added together. The code keeps
+its source and wire workspace through the internal loop; source reopening
+occurs when the semantic pair asks for another resident root. This sampled
+profile does not establish how often that boundary occurs, and it is not a
+timed performance result. The older storage-heavy decode attribution predates
+the current-source decoder capture recorded above and does not qualify
+current GC or construction attribution. Raw
+data and reports remain external under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
+
+Earlier Mix callers identify compound semantics, writable construction and
+file-return/import publication. Historical no-op and full-boot profiles
+expose full-collection successor copying; current publication shares unchanged
+buckets, so that mechanism is addressed without an isolated measured gain.
+The remaining Mix gap is unresolved. These are workload-specific findings,
+not additive percentages or predicted savings.
 The structural review now prioritizes complete ordinary-operation contracts,
 then result/code publication and useful generated regions. The inactive term
 experiment's admission cost remains a promotion blocker.

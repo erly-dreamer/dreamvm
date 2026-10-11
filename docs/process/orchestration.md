@@ -140,6 +140,13 @@ adjudicates conflicting findings, and verifies the combined result.
 - Collect concrete findings before releasing the worker. Route them through the
   [working loop](loop.md) so they do not remain only in an agent transcript.
 
+For shared-checkout work, read fresh `git status --short` before reporting
+whether files are dirty. `git diff --name-status BASE..HEAD` describes the
+historical range, not the current worktree. Resolve workload answers from the
+fixture or its recorded oracle rather than inferring them from a numeric
+parameter; for example, the ring fixture returns `50` for
+`ring:run/2 1000 50000`.
+
 ## Integrate
 
 - Inspect the worker's diff and commits before applying them.
