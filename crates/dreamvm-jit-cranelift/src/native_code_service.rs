@@ -3952,6 +3952,10 @@ mod tests {
         drop(waiter);
         drop(service);
 
+        let erlang_bytes = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+            .expect("pinned OTP erlang module is committed");
+        let erlang_repr = parse_beam(erlang_bytes).expect("parse pinned OTP erlang module");
+        let erlang = Arc::new(lower(&erlang_repr, &bifs).expect("lower pinned OTP erlang"));
         let lists_bytes = dreamvm_test_fixtures::otp_fixture_bytes("lists")
             .expect("pinned OTP lists module is committed");
         let lists_repr = parse_beam(lists_bytes).expect("parse pinned OTP lists module");
@@ -3966,6 +3970,9 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
+        scheduler
+            .activate_portable_module(erlang)
+            .expect("activate the real erlang:spawn_link/1 wrapper");
         scheduler
             .activate_portable_module(lists)
             .expect("activate the real lists:seq/2 implementation");
