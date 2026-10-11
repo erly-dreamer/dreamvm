@@ -6394,6 +6394,13 @@ scalar. A foreign or nonlocal route returns the original request before any
 publication, so distribution noconnect/nosuspend policy remains at its existing
 owning consumer. Alias replies still require canonical ordered signal custody.
 
+The prepared delivery route carries its exact resident address into the
+stopped-peer claim, avoiding a second PID-directory lookup. Selected-close
+refusal is checked against that address before withdrawal, and `PeerWithdrawal`
+still validates the current route, directory generation, slot, membership,
+and queue position before exposing the peer. A stale prepared address refuses
+before the send callback and does not weaken the ordinary claim checks.
+
 ## Untimed tokenless receive boundary
 
 The running Dispatcher consumes ordinary untimed tokenless removal through its

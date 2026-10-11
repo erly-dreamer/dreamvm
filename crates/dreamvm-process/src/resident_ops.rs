@@ -1392,11 +1392,6 @@ impl<'a> CurrentResident<'a> {
 }
 
 trait CurrentProcessHeapBackend {
-    fn with_process_term_scope(
-        &mut self,
-        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
-    );
-
     fn with_fitting_send_source(
         &mut self,
         visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
@@ -1887,13 +1882,6 @@ trait CurrentProcessHeapBackend {
 }
 
 impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
-    fn with_process_term_scope(
-        &mut self,
-        visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
-    ) {
-        visit(self);
-    }
-
     fn with_fitting_send_source(
         &mut self,
         visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
@@ -2962,28 +2950,6 @@ impl<'scope> ProcessTermContext<'scope> {
             heap: RefCell::new(scope),
             _thread_bound: PhantomData,
         }
-    }
-
-    /// Reborrow this context's sole process term scope for one nested consumer.
-    ///
-    /// The callback cannot return a borrow of the scope. Its invocation also
-    /// takes the same dynamic mutable borrow used by `ResidentOps`, so the
-    /// two consumers cannot access the heap at once.
-    #[doc(hidden)]
-    pub fn with_process_term_scope<R>(
-        &self,
-        visit: impl for<'borrowed_scope> FnOnce(&mut dreamvm_gc::ProcessTermScope<'borrowed_scope>) -> R,
-    ) -> R {
-        let mut visit = Some(visit);
-        let mut result = None;
-        self.heap
-            .borrow_mut()
-            .with_process_term_scope(&mut |scope| {
-                result = Some(visit.take().expect("one process term scope reborrow")(
-                    scope,
-                ));
-            });
-        result.expect("process term backend lends its exact scope")
     }
 
     fn nil(&self) -> ExecutionWord {
