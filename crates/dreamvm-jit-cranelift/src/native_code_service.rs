@@ -4093,6 +4093,75 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
+    fn counter_loop_product_state(fixture: &CounterLoopFixture) -> Result<(), String> {
+        let Some(service) = fixture.service.upgrade() else {
+            return Err("native-code service dropped".to_owned());
+        };
+        let state = lock(&service.inner.state);
+        let cold_row = cold_product_range(
+            &state.cold_entries,
+            fixture.source,
+            fixture.counter_entry_ip,
+            2,
+            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31,
+        )
+        .iter()
+        .flatten()
+        .next()
+        .map(|row| {
+            let policy = match row.policy {
+                ColdEntryPolicy::Observing => "Observing",
+                ColdEntryPolicy::Pending => "Pending",
+                ColdEntryPolicy::InterpreterOnly => "InterpreterOnly",
+                ColdEntryPolicy::NoDefinitions => "NoDefinitions",
+            };
+            format!("{policy}/{}", row.count)
+        })
+        .unwrap_or_else(|| "absent".to_owned());
+        let Some(index) = state.find_counter_loop_head(fixture.source, fixture.counter_entry_ip, 2)
+        else {
+            return Err(format!("ABI31 admission absent; cold={cold_row}"));
+        };
+        match &state.entry(index).state {
+            EntryState::Building { .. } => Err(format!("ABI31 build pending; cold={cold_row}")),
+            EntryState::Owned { product, .. } => {
+                let ready = product
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|artifact| match artifact {
+                        StoredArtifact::Production(artifact) => {
+                            artifact.counter_loop_packet().is_some()
+                        }
+                        #[cfg(test)]
+                        StoredArtifact::Test(_) => false,
+                    });
+                if ready {
+                    Ok(())
+                } else {
+                    Err(format!("ABI31 packet unavailable; cold={cold_row}"))
+                }
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn wait_for_counter_loop_product(fixture: &CounterLoopFixture) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            match counter_loop_product_state(fixture) {
+                Ok(()) => return,
+                Err(state) => assert!(
+                    std::time::Instant::now() < deadline,
+                    "normal Executor did not finish its naturally submitted ABI31 build: {state}"
+                ),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
     #[test]
     fn real_scheduler_counter_loop_generated_invocation() {
         let mut fixture = real_scheduler_counter_loop_fixture();
@@ -4167,68 +4236,48 @@ mod tests {
                     erly_etf::Term::Integer(UPDATES),
                 ]
         ));
-        let cold_state = fixture
-            .service
-            .upgrade()
-            .map(|service| {
-                let state = lock(&service.inner.state);
-                let rows = state
-                    .cold_entries
-                    .iter()
-                    .flatten()
-                    .filter(|row| {
-                        row.source == fixture.source
-                            && row.entry_ip == fixture.counter_entry_ip
-                            && row.arity == 2
-                    })
-                    .map(|row| {
-                        let product = match row.product() {
-                            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-                                "ABI20"
-                            }
-                            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
-                                "ABI30"
-                            }
-                            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-                                "ABI31"
-                            }
-                            dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => {
-                                "ABI12"
-                            }
-                        };
-                        let policy = match row.policy {
-                            ColdEntryPolicy::Observing => "Observing",
-                            ColdEntryPolicy::Pending => "Pending",
-                            ColdEntryPolicy::InterpreterOnly => "InterpreterOnly",
-                            ColdEntryPolicy::NoDefinitions => "NoDefinitions",
-                        };
-                        format!("{product} count={} policy={policy}", row.count)
-                    })
-                    .collect::<Vec<_>>();
-                format!(
-                    "rows={rows:?}, requests={}, admitted={}, successes={}, rejections={}",
-                    state.counters.requests,
-                    state.counters.builders_admitted,
-                    state.counters.build_successes,
-                    state.counters.build_rejections
-                )
-            })
-            .unwrap_or_else(|| "service dropped".to_owned());
+        wait_for_counter_loop_product(&fixture);
+        execution_word_invocation::reset_counter_loop_test_observation();
+        crate::execution_word_lowering::counter_loop_invocation::
+            reset_generated_counter_loop_entries();
+        let run = fixture.run.clone();
+        let result = run_counter_loop_entry(
+            &mut fixture,
+            run,
+            &[
+                erly_etf::Term::SmallInteger(1),
+                erly_etf::Term::Integer(UPDATES),
+            ],
+        );
+        assert!(matches!(
+            &result,
+            CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Tuple(fields))
+                if fields == &vec![
+                    erly_etf::Term::SmallInteger(1),
+                    erly_etf::Term::Integer(UPDATES),
+                    erly_etf::Term::Integer(UPDATES),
+                ]
+        ));
         assert!(
             crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
             ) > 0,
-            "the production Executor nominates and enters the exact ABI 3.1 artifact; {cold_state}"
+            "the production Executor nominates and enters the exact ABI 3.1 artifact"
         );
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls()
-                > 0,
-            "the production route commits counter updates in generated execution"
+        assert_eq!(
+            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls(),
+            u64::try_from(UPDATES).expect("positive fixture update count"),
+            "the warm production route commits every counter update in generated execution"
         );
         assert!(
             crate::execution_word_lowering::counter_loop_invocation::
                 completed_counter_loop_backedges()
                 > 0,
             "the production route completes a generated native backedge"
+        );
+        assert_eq!(
+            execution_word_invocation::counter_loop_test_observation().native_returns,
+            1,
+            "the warm production route returns through the generated source guard"
         );
     }
 
