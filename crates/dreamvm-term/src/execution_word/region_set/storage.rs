@@ -9833,6 +9833,13 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         roots: PreparedMapUpdateResidentRootSet<'_>,
         observed: &RegionRootScanIdentity,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        // Resident cons-span cursors are owner-relative coordinates from the
+        // publication that admitted them. Root roles remain live across GC,
+        // but these derived loci do not. Drop only the semantic continuation
+        // so its next invocation starts again from the original holder roots.
+        if self.semantic.has_unrooted_resident_loci() {
+            self.semantic.clear();
+        }
         if self.resident_identities.capacity() < self.resident_roles.len() {
             return Err(PreparedMapUpdateSemanticPlanRejection::Allocation);
         }
@@ -12158,6 +12165,30 @@ enum PreparedLexicalSemanticPairTask {
         exact_prefix: usize,
         relation: PreparedLexicalSemanticRelation,
     },
+    ConsSpan {
+        left: PreparedLexicalSemanticObjectLocus,
+        right: PreparedLexicalSemanticObjectLocus,
+        left_value: PreparedLexicalSemanticValueLocus,
+        right_value: PreparedLexicalSemanticValueLocus,
+        relation: PreparedLexicalSemanticRelation,
+        stage: PreparedLexicalSemanticConsSpanStage,
+        mismatch: bool,
+        head_equal: bool,
+    },
+    ConsSpanResult {
+        mismatch: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PreparedLexicalSemanticConsSpanStage {
+    ExpandTail,
+    ExpandHead,
+    ExpandComplete,
+    CompareHead,
+    Tail,
+    NextHeader,
+    NextInstall,
 }
 
 /// Semantic relation carried by every pair task.
@@ -12333,6 +12364,58 @@ impl PreparedLexicalSemanticWorkspace {
             && self.pending_pair_capacity.is_none()
             && self.pending_hash_capacity.is_none()
             && self.get_map_elements.is_none()
+    }
+
+    fn has_unrooted_resident_loci(&self) -> bool {
+        let object = |locus: PreparedLexicalSemanticObjectLocus| {
+            matches!(locus, PreparedLexicalSemanticObjectLocus::Resident(_))
+        };
+        let value = |locus: PreparedLexicalSemanticValueLocus| match locus {
+            PreparedLexicalSemanticValueLocus::Child { object: parent, .. } => object(parent),
+            PreparedLexicalSemanticValueLocus::Root
+            | PreparedLexicalSemanticValueLocus::RootedRole(_)
+            | PreparedLexicalSemanticValueLocus::HybridBaseRoot { .. } => false,
+        };
+        self.pair_tasks.iter().any(|task| match *task {
+            PreparedLexicalSemanticPairTask::Values { left, right, .. } => {
+                value(left) || value(right)
+            }
+            PreparedLexicalSemanticPairTask::Finish(left, right, _)
+            | PreparedLexicalSemanticPairTask::Expand { left, right, .. }
+            | PreparedLexicalSemanticPairTask::Install { left, right, .. } => {
+                object(left) || object(right)
+            }
+            PreparedLexicalSemanticPairTask::ConsSpan { left, right, .. } => {
+                object(left) || object(right)
+            }
+            PreparedLexicalSemanticPairTask::ConsSpanResult { .. } => false,
+        }) || self
+            .pair_seen
+            .keys()
+            .any(|(left, right, _)| object(*left) || object(*right))
+            || self.hash_tasks.iter().any(|task| match *task {
+                PreparedLexicalSemanticHashTask::Value(locus) => value(locus),
+                PreparedLexicalSemanticHashTask::Object { object: locus, .. } => object(locus),
+            })
+            || self.hash_seen.keys().any(|locus| object(*locus))
+            || match self.scalar_cursor {
+                Some(PreparedLexicalSemanticScalarCursor::Pair { left, right, .. }) => {
+                    value(left) || value(right)
+                }
+                Some(PreparedLexicalSemanticScalarCursor::HeaderPair { left, right, .. }) => {
+                    object(left) || object(right)
+                }
+                Some(PreparedLexicalSemanticScalarCursor::Hash { value: locus, .. }) => {
+                    value(locus)
+                }
+                Some(PreparedLexicalSemanticScalarCursor::HeaderHash { object: locus, .. }) => {
+                    object(locus)
+                }
+                None => false,
+            }
+            || self
+                .map_membership
+                .is_some_and(|membership| object(membership.map))
     }
 
     fn pending_candidate_child(&self) -> Option<(PreparedSemanticObject, usize)> {
@@ -29461,8 +29544,7 @@ impl RegionSetOwner {
         if young_end > descriptor.young_capacity || cold_end > descriptor.cold_capacity {
             return Ok(None);
         }
-        let has_imported_records =
-            imported.is_some_and(|(_, _, _, records)| !records.is_empty());
+        let has_imported_records = imported.is_some_and(|(_, _, _, records)| !records.is_empty());
         let record_end = if plan.cold_descriptors == 0 && !has_imported_records {
             // Preserve the exact extent when neither side appends typed
             // records. A header-only owner's virtual direct layout is larger
@@ -51231,6 +51313,18 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 self.wrap_child_value(role, self.source.rooted_object_field_value(word, index)?)
             }
             PreparedLexicalSemanticValueLocus::Child {
+                object: PreparedLexicalSemanticObjectLocus::Resident(object),
+                index,
+            } => self
+                .source
+                .object_field_value(object, index)
+                .map(|value| match value {
+                    SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+                    SemanticValue::Object(object) => {
+                        SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Resident(object))
+                    }
+                }),
+            PreparedLexicalSemanticValueLocus::Child {
                 object: PreparedLexicalSemanticObjectLocus::RootedStore { role, object },
                 index,
             } => self.wrap_child_value(
@@ -51253,6 +51347,26 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
                 .map(|value| Self::wrap_hybrid_base_value(role, pair, side, value)),
             _ => Err(PersistentMapRejection::InvalidFragmentProjection),
         }
+    }
+
+    fn span_child_value(
+        &self,
+        object: PreparedLexicalSemanticObjectLocus,
+        index: usize,
+    ) -> Result<SemanticValue<'_, PreparedLexicalSemanticObjectLocus>, PersistentMapRejection> {
+        let live_object = match object {
+            PreparedLexicalSemanticObjectLocus::Resident(object) => object,
+            PreparedLexicalSemanticObjectLocus::RootedResident(role) => {
+                self.live_root_object(role)?
+            }
+            _ => return Err(PersistentMapRejection::InvalidFragmentProjection),
+        };
+        Ok(match self.source.object_field_value(live_object, index)? {
+            SemanticValue::Scalar(scalar) => SemanticValue::Scalar(scalar),
+            SemanticValue::Object(object) => {
+                SemanticValue::Object(PreparedLexicalSemanticObjectLocus::Resident(object))
+            }
+        })
     }
 
     fn loader_value(
@@ -51300,6 +51414,9 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         object: PreparedLexicalSemanticObjectLocus,
     ) -> Result<SemanticObjectHeader<'_>, PersistentMapRejection> {
         match object {
+            PreparedLexicalSemanticObjectLocus::Resident(object) => {
+                self.source.object_header(object)
+            }
             PreparedLexicalSemanticObjectLocus::RootedResident(role) => {
                 self.source.object_header(self.live_root_object(role)?)
             }
@@ -51324,6 +51441,9 @@ impl<'source> RootedLiveRegionSemanticSource<'source> {
         index: usize,
     ) -> Result<&str, PersistentMapRejection> {
         match object {
+            PreparedLexicalSemanticObjectLocus::Resident(object) => {
+                self.source.native_record_field_name(object, index)
+            }
             PreparedLexicalSemanticObjectLocus::RootedResident(role) => self
                 .source
                 .native_record_field_name(self.live_root_object(role)?, index),
@@ -51494,6 +51614,48 @@ enum PreparedLexicalSemanticSource<'source> {
 }
 
 impl PreparedLexicalSemanticSource<'_> {
+    fn rooted_small_cons_heads_equal(
+        &self,
+        right_source: &Self,
+        left: PreparedLexicalSemanticObjectLocus,
+        right: PreparedLexicalSemanticObjectLocus,
+    ) -> Result<Option<bool>, PersistentMapRejection> {
+        let (Self::RootedResident(left_source), Self::RootedResident(right_source)) =
+            (self, right_source)
+        else {
+            return Ok(None);
+        };
+        if !core::ptr::eq(left_source.source.owner, right_source.source.owner)
+            || !matches!(self.object_header(left)?, SemanticObjectHeader::Cons)
+            || !matches!(
+                right_source.object_header(right)?,
+                SemanticObjectHeader::Cons
+            )
+        {
+            return Ok(None);
+        }
+        let left_head = self.span_child_value(left, 0)?;
+        let right_head = right_source.span_child_value(right, 0)?;
+        Ok(match (left_head, right_head) {
+            (
+                SemanticValue::Scalar(SemanticScalar::Small(left)),
+                SemanticValue::Scalar(SemanticScalar::Small(right)),
+            ) => Some(left.value() == right.value()),
+            _ => None,
+        })
+    }
+
+    fn span_child_value(
+        &self,
+        object: PreparedLexicalSemanticObjectLocus,
+        index: usize,
+    ) -> Result<SemanticValue<'_, PreparedLexicalSemanticObjectLocus>, PersistentMapRejection> {
+        match self {
+            Self::RootedResident(source) => source.span_child_value(object, index),
+            _ => Err(PersistentMapRejection::InvalidFragmentProjection),
+        }
+    }
+
     fn loader_root_atom_registry_index(&self) -> Option<u32> {
         match self {
             Self::Resident(_) => None,
@@ -52861,6 +53023,70 @@ fn install_no_growth_lexical_pair_object(
     Ok(())
 }
 
+fn lexical_cons_span_task(
+    left: PreparedLexicalSemanticObjectLocus,
+    right: PreparedLexicalSemanticObjectLocus,
+    left_value: PreparedLexicalSemanticValueLocus,
+    right_value: PreparedLexicalSemanticValueLocus,
+    relation: PreparedLexicalSemanticRelation,
+    stage: PreparedLexicalSemanticConsSpanStage,
+    mismatch: bool,
+    head_equal: bool,
+) -> PreparedLexicalSemanticPairTask {
+    PreparedLexicalSemanticPairTask::ConsSpan {
+        left,
+        right,
+        left_value,
+        right_value,
+        relation,
+        stage,
+        mismatch,
+        head_equal,
+    }
+}
+
+fn fallback_lexical_cons_span_to_generic(
+    workspace: &mut PreparedLexicalSemanticWorkspace,
+    left: PreparedLexicalSemanticValueLocus,
+    right: PreparedLexicalSemanticValueLocus,
+    relation: PreparedLexicalSemanticRelation,
+    mismatch: bool,
+    work_charged: usize,
+) -> Result<
+    Option<PreparedLexicalSemanticWorkspaceProgress>,
+    PreparedLexicalSemanticWorkspaceRejection,
+> {
+    let required_tasks = workspace
+        .pair_tasks
+        .len()
+        .checked_add(usize::from(mismatch))
+        .ok_or(PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
+    if required_tasks > workspace.pair_tasks.capacity() {
+        workspace.pending_pair_capacity = Some((required_tasks, workspace.pair_seen.len()));
+        return Ok(Some(
+            PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                work_charged,
+                required_tasks,
+                required_seen: workspace.pair_seen.len(),
+            },
+        ));
+    }
+    workspace.pair_tasks.pop();
+    if mismatch {
+        workspace
+            .pair_tasks
+            .push(PreparedLexicalSemanticPairTask::ConsSpanResult { mismatch });
+    }
+    workspace
+        .pair_tasks
+        .push(PreparedLexicalSemanticPairTask::Values {
+            left,
+            right,
+            relation,
+        });
+    Ok(None)
+}
+
 impl RegionSetOwner {
     fn lexical_semantic_source<'source>(
         &'source self,
@@ -53833,7 +54059,42 @@ impl RegionSetOwner {
                                     );
                                 }
                             }
-                            if let Err(rejection) = install_no_growth_lexical_pair_object(
+                            let span_head_equal = if purpose
+                                == PreparedLexicalSemanticPurpose::ExactEquality
+                                && relation == PreparedLexicalSemanticRelation::ExactEquality
+                                && arity == 2
+                                && !workspace.pair_seen.contains_key(&(left, right, relation))
+                            {
+                                left_source
+                                    .rooted_small_cons_heads_equal(&right_source, left, right)
+                                    .map_err(map_lexical_semantic_rejection)?
+                            } else {
+                                None
+                            };
+                            if let Some(head_equal) = span_head_equal {
+                                workspace.pair_seen.insert(
+                                    (left, right, relation),
+                                    PreparedLexicalSemanticPairVisit::Active,
+                                );
+                                workspace.pair_tasks.pop();
+                                workspace
+                                    .pair_tasks
+                                    .push(PreparedLexicalSemanticPairTask::Finish(
+                                        left, right, relation,
+                                    ));
+                                workspace.pair_tasks.push(
+                                    PreparedLexicalSemanticPairTask::ConsSpan {
+                                        left,
+                                        right,
+                                        left_value: PreparedLexicalSemanticValueLocus::Root,
+                                        right_value: PreparedLexicalSemanticValueLocus::Root,
+                                        relation,
+                                        stage: PreparedLexicalSemanticConsSpanStage::ExpandTail,
+                                        mismatch: false,
+                                        head_equal,
+                                    },
+                                );
+                            } else if let Err(rejection) = install_no_growth_lexical_pair_object(
                                 workspace,
                                 left,
                                 right,
@@ -53846,6 +54107,324 @@ impl RegionSetOwner {
                             }
                             work_charged += 1;
                             *failure_work_charged = work_charged;
+                        }
+                        PreparedLexicalSemanticPairTask::ConsSpanResult { mismatch } => {
+                            if mismatch {
+                                if let Some(progress) =
+                                    reject_lexical_semantic_pair(workspace, work_charged)?
+                                {
+                                    return Ok(progress);
+                                }
+                            } else {
+                                workspace.pair_tasks.pop();
+                            }
+                        }
+                        PreparedLexicalSemanticPairTask::ConsSpan {
+                            left,
+                            right,
+                            left_value,
+                            right_value,
+                            relation,
+                            stage,
+                            mismatch,
+                            head_equal,
+                        } => {
+                            use PreparedLexicalSemanticConsSpanStage as SpanStage;
+                            match stage {
+                                SpanStage::ExpandTail => {
+                                    *workspace
+                                        .pair_tasks
+                                        .last_mut()
+                                        .expect("the span task remains present") =
+                                        lexical_cons_span_task(
+                                            left,
+                                            right,
+                                            left_value,
+                                            right_value,
+                                            relation,
+                                            SpanStage::ExpandHead,
+                                            mismatch,
+                                            head_equal,
+                                        );
+                                    work_charged += 1;
+                                    *failure_work_charged = work_charged;
+                                }
+                                SpanStage::ExpandHead => {
+                                    *workspace
+                                        .pair_tasks
+                                        .last_mut()
+                                        .expect("the span task remains present") =
+                                        lexical_cons_span_task(
+                                            left,
+                                            right,
+                                            left_value,
+                                            right_value,
+                                            relation,
+                                            SpanStage::ExpandComplete,
+                                            mismatch,
+                                            head_equal,
+                                        );
+                                    work_charged += 1;
+                                    *failure_work_charged = work_charged;
+                                }
+                                SpanStage::ExpandComplete => {
+                                    *workspace
+                                        .pair_tasks
+                                        .last_mut()
+                                        .expect("the span task remains present") =
+                                        lexical_cons_span_task(
+                                            left,
+                                            right,
+                                            left_value,
+                                            right_value,
+                                            relation,
+                                            SpanStage::CompareHead,
+                                            mismatch,
+                                            head_equal,
+                                        );
+                                    work_charged += 1;
+                                    *failure_work_charged = work_charged;
+                                }
+                                SpanStage::CompareHead => {
+                                    *workspace
+                                        .pair_tasks
+                                        .last_mut()
+                                        .expect("the span task remains present") =
+                                        lexical_cons_span_task(
+                                            left,
+                                            right,
+                                            left_value,
+                                            right_value,
+                                            relation,
+                                            SpanStage::Tail,
+                                            mismatch || !head_equal,
+                                            head_equal,
+                                        );
+                                    work_charged += 1;
+                                    *failure_work_charged = work_charged;
+                                }
+                                SpanStage::Tail => {
+                                    let left_tail = left_source
+                                        .span_child_value(left, 1)
+                                        .map_err(map_lexical_semantic_rejection)?;
+                                    let right_tail = right_source
+                                        .span_child_value(right, 1)
+                                        .map_err(map_lexical_semantic_rejection)?;
+                                    match (left_tail, right_tail) {
+                                        (
+                                            SemanticValue::Scalar(SemanticScalar::Nil),
+                                            SemanticValue::Scalar(SemanticScalar::Nil),
+                                        ) => {
+                                            workspace.pair_tasks.pop();
+                                            work_charged += 1;
+                                            *failure_work_charged = work_charged;
+                                            if mismatch
+                                                && let Some(progress) =
+                                                    reject_lexical_semantic_pair(
+                                                        workspace,
+                                                        work_charged,
+                                                    )?
+                                            {
+                                                return Ok(progress);
+                                            }
+                                        }
+                                        (
+                                            SemanticValue::Object(next_left),
+                                            SemanticValue::Object(next_right),
+                                        ) => {
+                                            *workspace
+                                                .pair_tasks
+                                                .last_mut()
+                                                .expect("the span task remains present") =
+                                                PreparedLexicalSemanticPairTask::ConsSpan {
+                                                    left: next_left,
+                                                    right: next_right,
+                                                    left_value:
+                                                        PreparedLexicalSemanticValueLocus::Child {
+                                                            object: left,
+                                                            index: 1,
+                                                        },
+                                                    right_value:
+                                                        PreparedLexicalSemanticValueLocus::Child {
+                                                            object: right,
+                                                            index: 1,
+                                                        },
+                                                    relation,
+                                                    stage: SpanStage::NextHeader,
+                                                    mismatch,
+                                                    head_equal: false,
+                                                };
+                                        }
+                                        _ => {
+                                            if let Some(progress) =
+                                                fallback_lexical_cons_span_to_generic(
+                                                    workspace,
+                                                    PreparedLexicalSemanticValueLocus::Child {
+                                                        object: left,
+                                                        index: 1,
+                                                    },
+                                                    PreparedLexicalSemanticValueLocus::Child {
+                                                        object: right,
+                                                        index: 1,
+                                                    },
+                                                    relation,
+                                                    mismatch,
+                                                    work_charged,
+                                                )?
+                                            {
+                                                return Ok(progress);
+                                            }
+                                        }
+                                    }
+                                }
+                                SpanStage::NextHeader => {
+                                    let left_header = left_source
+                                        .object_header(left)
+                                        .map_err(map_lexical_semantic_rejection)?;
+                                    let right_header = right_source
+                                        .object_header(right)
+                                        .map_err(map_lexical_semantic_rejection)?;
+                                    if !matches!(left_header, SemanticObjectHeader::Cons)
+                                        || !matches!(right_header, SemanticObjectHeader::Cons)
+                                    {
+                                        if let Some(progress) =
+                                            fallback_lexical_cons_span_to_generic(
+                                                workspace,
+                                                left_value,
+                                                right_value,
+                                                relation,
+                                                mismatch,
+                                                work_charged,
+                                            )?
+                                        {
+                                            return Ok(progress);
+                                        }
+                                        continue;
+                                    }
+                                    let left_head = left_source
+                                        .span_child_value(left, 0)
+                                        .map_err(map_lexical_semantic_rejection)?;
+                                    let right_head = right_source
+                                        .span_child_value(right, 0)
+                                        .map_err(map_lexical_semantic_rejection)?;
+                                    let head_equal = match (left_head, right_head) {
+                                        (
+                                            SemanticValue::Scalar(SemanticScalar::Small(left)),
+                                            SemanticValue::Scalar(SemanticScalar::Small(right)),
+                                        ) => left.value() == right.value(),
+                                        _ => {
+                                            if let Some(progress) =
+                                                fallback_lexical_cons_span_to_generic(
+                                                    workspace,
+                                                    left_value,
+                                                    right_value,
+                                                    relation,
+                                                    mismatch,
+                                                    work_charged,
+                                                )?
+                                            {
+                                                return Ok(progress);
+                                            }
+                                            continue;
+                                        }
+                                    };
+                                    *workspace
+                                        .pair_tasks
+                                        .last_mut()
+                                        .expect("the span task remains present") =
+                                        lexical_cons_span_task(
+                                            left,
+                                            right,
+                                            left_value,
+                                            right_value,
+                                            relation,
+                                            SpanStage::NextInstall,
+                                            mismatch,
+                                            head_equal,
+                                        );
+                                    work_charged += 1;
+                                    *failure_work_charged = work_charged;
+                                }
+                                SpanStage::NextInstall => {
+                                    match workspace.pair_seen.get(&(left, right, relation)) {
+                                        Some(PreparedLexicalSemanticPairVisit::Active) => {
+                                            work_charged += 1;
+                                            *failure_work_charged = work_charged;
+                                            workspace.clear();
+                                            return Err(
+                                                PreparedLexicalSemanticWorkspaceRejection::CyclicSemanticSource,
+                                            );
+                                        }
+                                        Some(PreparedLexicalSemanticPairVisit::Done) => {
+                                            workspace.pair_tasks.pop();
+                                            work_charged += 1;
+                                            *failure_work_charged = work_charged;
+                                            if mismatch
+                                                && let Some(progress) =
+                                                    reject_lexical_semantic_pair(
+                                                        workspace,
+                                                        work_charged,
+                                                    )?
+                                            {
+                                                return Ok(progress);
+                                            }
+                                        }
+                                        None => {
+                                            let required_tasks = workspace
+                                                .pair_tasks
+                                                .len()
+                                                .checked_add(1)
+                                                .ok_or(
+                                                    PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                                                )?;
+                                            let required_seen = workspace
+                                                .pair_seen
+                                                .len()
+                                                .checked_add(1)
+                                                .ok_or(
+                                                    PreparedLexicalSemanticWorkspaceRejection::Capacity,
+                                                )?;
+                                            if required_tasks > workspace.pair_tasks.capacity()
+                                                || required_seen > workspace.pair_seen.capacity()
+                                            {
+                                                workspace.pending_pair_capacity =
+                                                    Some((required_tasks, required_seen));
+                                                return Ok(
+                                                    PreparedLexicalSemanticWorkspaceProgress::NeedCapacity {
+                                                        work_charged,
+                                                        required_tasks,
+                                                        required_seen,
+                                                    },
+                                                );
+                                            }
+                                            workspace.pair_seen.insert(
+                                                (left, right, relation),
+                                                PreparedLexicalSemanticPairVisit::Active,
+                                            );
+                                            workspace.pair_tasks.pop();
+                                            workspace.pair_tasks.push(
+                                                PreparedLexicalSemanticPairTask::Finish(
+                                                    left, right, relation,
+                                                ),
+                                            );
+                                            workspace.pair_tasks.push(
+                                                PreparedLexicalSemanticPairTask::ConsSpan {
+                                                    left,
+                                                    right,
+                                                    left_value,
+                                                    right_value,
+                                                    relation,
+                                                    stage: SpanStage::ExpandTail,
+                                                    mismatch: mismatch || !head_equal,
+                                                    head_equal,
+                                                },
+                                            );
+                                            work_charged += 1;
+                                            *failure_work_charged = work_charged;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         PreparedLexicalSemanticPairTask::Expand {
                             left,
