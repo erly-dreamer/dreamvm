@@ -697,6 +697,91 @@ mod tests {
     use dreamvm_loader::parse_beam;
 
     #[test]
+    fn maintained_call_ext_loop_seals_its_source_atomic_self_tail_edge() {
+        let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("callext_bif_loop"))
+            .expect("committed pinned BEAM fixture");
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module = lower(&representation, &bifs).expect("real fixture lowering");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 2
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "run")
+            })
+            .expect("maintained loop function");
+        let mut draft =
+            lower_term_control(&module, function).expect("actual one-slot CallExt loop admission");
+        draft
+            .verify_operation_receipts(&module)
+            .expect("source operations, debit, poll and branches agree");
+        cranelift_codegen::verify_function(
+            &draft.context.func,
+            &cranelift_codegen::settings::Flags::new(cranelift_codegen::settings::builder()),
+        )
+        .expect("actual generated loop CFG verifies");
+
+        let entry = draft.plan.entry();
+        let tail_sites: Vec<_> = draft
+            .plan
+            .sites()
+            .iter()
+            .enumerate()
+            .filter_map(|(ordinal, site)| match site.flow {
+                TermControlFlow::Operation {
+                    operation: TermControlOperation::CallOnly,
+                    success: Some(target),
+                    failure: None,
+                } => Some((ordinal, site, target)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tail_sites.len(), 1, "one admitted self-tail operation");
+        let (ordinal, site, target) = tail_sites[0];
+        assert_eq!(target, entry, "tail call returns to this loan's entry");
+        assert!(
+            (target as usize) < ordinal,
+            "the edge is a backward loop edge"
+        );
+        assert_eq!(site.opcode_debit, 1, "CallOnly owns its source debit");
+        assert!(site.poll_before_operation);
+        let call_ip = site.source.offset.index();
+        let deallocate_ip = call_ip.checked_sub(1).expect("paired deallocate");
+        assert!(module.is_source_atomic_tail_call_deallocation(deallocate_ip));
+        assert!(matches!(
+            module.instructions.get(deallocate_ip),
+            Some(dreamvm_ir::Instruction::Deallocate { n: 1 })
+        ));
+
+        for (ordinal, site) in draft.plan.sites().iter().enumerate() {
+            for target in match site.flow {
+                TermControlFlow::Direct(target) => [Some(target), None],
+                TermControlFlow::Operation {
+                    success, failure, ..
+                } => [success, failure],
+                TermControlFlow::BeforeInstructionEscape => [None, None],
+            }
+            .into_iter()
+            .flatten()
+            {
+                if target as usize <= ordinal {
+                    assert_eq!(target, entry, "only the sealed self-tail edge is backward");
+                    assert!(matches!(
+                        site.flow,
+                        TermControlFlow::Operation {
+                            operation: TermControlOperation::CallOnly,
+                            ..
+                        }
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn actual_term_control_fixture_emits_source_bound_helper_calls_and_branches() {
         let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("map_ops_test"))
             .expect("committed pinned BEAM fixture");

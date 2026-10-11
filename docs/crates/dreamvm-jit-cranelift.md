@@ -2,9 +2,9 @@
 
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
-from the native-statepoint owner's exact tuple/map source plan. Generated
-code reads or writes no termword bank. The original interpreter lender owns
-canonical operations, grouped tuple reads, debit and poll receipts, and
+from the native-statepoint owner's exact tuple/map and bounded loop plans.
+Generated code reads or writes no termword bank. The original interpreter lender
+owns canonical operations, grouped tuple reads, debit and poll receipts, and
 move-only pending and Return requests. The scheduler lends its existing
 workspace, term lease, identity, atoms and epoch through that same scope.
 The combined real map fixture qualifies source and physical emission;
@@ -2065,10 +2065,11 @@ The private term-control emitter carries exact source ordinal, original
 StandardCost debit, and pre-effect poll operands into each scoped operation
 call. Before codegen, its receipt check independently joins actual call
 constants to bound source instructions and the owned plan. The branch seal
-joins original source successors and ordered tuple read-span terminal edges.
-Its helper borrows the original interpreter scope. Generated Pending returns
-the original request to the scheduler's ordinary Task settlement match without
-another Dispatcher invocation.
+joins original source successors, ordered tuple read-span terminal edges, and
+the plan-validated self-tail edge to the same function entry. Its helper borrows
+the original interpreter scope. Generated Pending returns the original request
+to the scheduler's ordinary Task settlement match without another Dispatcher
+invocation.
 
 The private general-term object emits a closed entry, clause body, and
 operation thunk. Only the thunk calls the installed scoped operation pointer.

@@ -49,15 +49,17 @@ carry no statepoint certificate and do not open this crate's production path.
 
 ## Shared integer term initialization
 
-The inactive term-control compiler consumes a source-bound plan of real
-tuple/map clause instructions and exact success/failure actions. Its plan owns
-the original CompilerExecutionIr, not runtime words or a reconstruction
-certificate. The existing must-initialized engine supplies its operand proof
-through a separate closed tuple/map admission set; integer admission remains
-unchanged. Calls, handlers, frames and backward body edges remain unsupported
-in this first source checkpoint. Function-clause failure retains original
-before-instruction deopt. Runtime operation receipts, paid-phase publication,
-helper layout and a governed product remain required before activation.
+The scoped term-control compiler consumes source-bound tuple/map clauses and
+the maintained CallExt loop shape. Its plan owns the original
+CompilerExecutionIr, not runtime words or a reconstruction certificate. The
+existing must-initialized engine supplies operand proofs through the separate
+tuple/map and integer admission sets. Loop admission allows at most one Y slot
+and a backward CallOnly only when its exact arity, function entry, frame state,
+and source-atomic Deallocate/CallOnly pair agree. Other tail calls remain
+unpaid before-instruction escapes; handlers, larger frames, and other backward
+edges refuse. Function-clause failure retains original before-instruction
+deopt. Runtime operation receipts, paid-phase publication, helper layout and
+measured product qualification remain required.
 
 The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact
@@ -387,15 +389,16 @@ bound by the canonical fingerprint at ownership attachment, with no caller
 setter. Runtime invocation reads it directly instead of rescanning every
 publication source. Exact external-site lookup still qualifies actual exits.
 
-The inactive term-control plan owns an explicit canonical fingerprint of the
-complete ordered semantic IR and exact source flow, opcode debit, and pre-effect
-poll obligations. Its tuple/map consumption encoding is separate from the
+The term-control plan owns an explicit canonical fingerprint of the complete
+ordered semantic IR and exact source flow, opcode debit, and pre-effect poll
+obligations. Its tuple/map and bounded loop encoding is separate from the
 integer packet domain; it does not broaden the integer product. Unsupported
 semantic effects or instruction subsites still refuse. The digest grants no
 generation, helper, or invocation authority.
 
 The clause plan admits exact equality guards and register swaps using the
-original initialization proof. An actual local tail call is a terminal
-before-instruction escape, with no executed call debit or invented callee
-continuation. Its source commitment still retains the original call effects.
-Frames and backward control edges remain refused.
+original initialization proof. A local tail call outside the sealed
+same-function loop contract remains a before-instruction escape, with no
+executed call debit or invented callee continuation. Its source commitment
+still retains the original call effects. Other backward control edges remain
+refused.
