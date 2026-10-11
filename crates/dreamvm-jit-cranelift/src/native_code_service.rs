@@ -42,6 +42,23 @@ use crate::safe_artifact_loader::{
 use crate::text_artifact_observation::TextArtifactAccountingObservation;
 use crate::text_artifact_observation::TextArtifactBudgetActuals;
 
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+std::thread_local! {
+    static TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+fn reset_term_control_head_directory_lookups() {
+    TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS.set(0);
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+fn term_control_head_directory_lookups() -> u64 {
+    TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS.get()
+}
+
 /// Build a reusable composition factory which creates one fresh service per
 /// finalized VM plan.
 #[doc(hidden)]
@@ -959,6 +976,9 @@ impl StoreState {
 
     #[cfg(feature = "scoped-term-control-jit")]
     fn find_term_head(&self, source: RawBeamSha256, entry_ip: usize, arity: u32) -> Option<usize> {
+        #[cfg(test)]
+        TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS
+            .set(TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS.get().saturating_add(1));
         if self.occupied_term_entries == 0 {
             return None;
         }
@@ -978,6 +998,9 @@ impl StoreState {
         entry_ip: usize,
         arity: u32,
     ) -> Option<usize> {
+        #[cfg(test)]
+        TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS
+            .set(TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS.get().saturating_add(1));
         self.entries.iter().position(|slot| {
             slot.as_ref().is_some_and(|entry| {
                 entry.identity.source == source
@@ -985,6 +1008,125 @@ impl StoreState {
                     && entry.identity.counter_loop_head == Some((entry_ip, arity))
             })
         })
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn find_term_control_heads(
+        &self,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) -> (Option<usize>, Option<usize>) {
+        #[cfg(test)]
+        TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS
+            .set(TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS.get().saturating_add(1));
+        let mut term = None;
+        let mut counter_loop = None;
+        for (index, slot) in self.entries.iter().enumerate() {
+            let Some(entry) = slot.as_ref() else {
+                continue;
+            };
+            if entry.identity.source != source || entry.identity.canonical.is_none() {
+                continue;
+            }
+            if term.is_none() && entry.identity.term_head == Some((entry_ip, arity)) {
+                term = Some(index);
+            }
+            if counter_loop.is_none() && entry.identity.counter_loop_head == Some((entry_ip, arity))
+            {
+                counter_loop = Some(index);
+            }
+            if term.is_some() && counter_loop.is_some() {
+                break;
+            }
+        }
+        (term, counter_loop)
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn counter_loop_artifact_key(
+        &self,
+        index: usize,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<ArtifactKeyDigest> {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return None;
+        };
+        let entry = self.entry(index);
+        if entry.identity.source != source
+            || entry.identity.counter_loop_head != Some((entry_ip, arity))
+        {
+            return None;
+        }
+        let key = entry.identity.canonical?;
+        let EntryState::Owned {
+            artifact_key,
+            product,
+        } = &entry.state
+        else {
+            return None;
+        };
+        if *artifact_key != key {
+            return None;
+        }
+        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+            return None;
+        };
+        let (Some(packet), Some(text)) = (artifact.counter_loop_packet(), artifact.text.as_ref())
+        else {
+            return None;
+        };
+        let head = module.function_at_ip(entry_ip)?;
+        if head.arity != arity
+            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
+            || packet.plan.execution().source.entry != head.entry
+            || text.qualified_counter_loop_entry(packet).is_none()
+        {
+            return None;
+        }
+        Some(key)
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn term_entry_ready(
+        &self,
+        index: usize,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let entry = self.entry(index);
+        if entry.identity.source != source || entry.identity.term_head != Some((entry_ip, arity)) {
+            return false;
+        }
+        let EntryState::Owned { product, .. } = &entry.state else {
+            return false;
+        };
+        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+            return false;
+        };
+        let (Some(packet), Some(text)) = (artifact.term_packet(), artifact.text.as_ref()) else {
+            return false;
+        };
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        if head.arity != arity
+            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
+            || packet.execution().source.entry != head.entry
+        {
+            return false;
+        }
+        text.term_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
+            head.entry.0,
+            dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
+        ))
+        .is_some()
     }
 
     fn find_attempt(&self, source: RawBeamSha256, attempt: BuildAttempt) -> Option<usize> {
@@ -2081,6 +2223,68 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
+    fn selected_term_control_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+
+        let abi30 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
+        let abi31 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31;
+        let has_no_definitions = |product| {
+            let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
+            state.cold_entries[range].iter().flatten().any(|row| {
+                row.generation.matches(callable)
+                    && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
+            })
+        };
+        // A complete refusal for both products in this exact generation
+        // proves that directory discovery cannot make either route ready.
+        if has_no_definitions(abi30) && has_no_definitions(abi31) {
+            return false;
+        }
+
+        let (term_index, counter_loop_index) =
+            state.find_term_control_heads(source, entry_ip, arity);
+        if counter_loop_index.is_some_and(|index| {
+            state
+                .counter_loop_artifact_key(index, module, entry_ip, arity)
+                .is_some()
+        }) {
+            return true;
+        }
+        term_index.is_some_and(|index| state.term_entry_ready(index, module, entry_ip, arity))
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn counter_loop_artifact_key(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<ArtifactKeyDigest> {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return None;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return None;
+        }
+        let index = state.find_counter_loop_head(source, entry_ip, arity)?;
+        state.counter_loop_artifact_key(index, module, entry_ip, arity)
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
     fn term_entry_ready(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -2098,29 +2302,7 @@ impl NativeCodeService {
         let Some(index) = state.find_term_head(source, entry_ip, arity) else {
             return false;
         };
-        let EntryState::Owned { product, .. } = &state.entry(index).state else {
-            return false;
-        };
-        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
-            return false;
-        };
-        let (Some(packet), Some(text)) = (artifact.term_packet(), artifact.text.as_ref()) else {
-            return false;
-        };
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return false;
-        };
-        if head.arity != arity
-            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
-            || packet.execution().source.entry != head.entry
-        {
-            return false;
-        }
-        text.term_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
-            head.entry.0,
-            dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
-        ))
-        .is_some()
+        state.term_entry_ready(index, module, entry_ip, arity)
     }
 
     fn submit(
@@ -2232,23 +2414,6 @@ impl NativeCodeService {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
-        #[cfg(feature = "scoped-term-control-jit")]
-        let source_slot = match product {
-            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-                state.find_entry(source)
-            }
-            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
-                state.find_term_head(source, entry_ip, arity)
-            }
-            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-                state.find_counter_loop_head(source, entry_ip, arity)
-            }
-            dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
-        };
-        #[cfg(not(feature = "scoped-term-control-jit"))]
-        let source_slot = state.find_entry(source);
-        let source_status =
-            source_slot.map(|index| matches!(state.entry(index).state, EntryState::Owned { .. }));
         // A complete canonical preparation found no definition in this exact
         // generation. Other heads cannot make that immutable source eligible.
         let start = state
@@ -2266,26 +2431,64 @@ impl NativeCodeService {
             return false;
         }
         let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
-        for row in state.cold_entries[range].iter_mut().flatten() {
-            if row.generation.matches(callable) {
-                match row.policy {
-                    ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::NoDefinitions => {
+        let row_index = state.cold_entries[range.clone()]
+            .iter()
+            .enumerate()
+            .find_map(|(offset, row)| {
+                row.as_ref()
+                    .is_some_and(|row| row.generation.matches(callable))
+                    .then_some(range.start + offset)
+            });
+        if let Some(index) = row_index {
+            let pending = matches!(
+                state.cold_entries[index]
+                    .as_ref()
+                    .expect("matched cold row remains present")
+                    .policy,
+                ColdEntryPolicy::Pending
+            );
+            let source_status = if pending {
+                #[cfg(feature = "scoped-term-control-jit")]
+                let source_slot = match product {
+                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                        state.find_entry(source)
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
+                        state.find_term_head(source, entry_ip, arity)
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::
+                        ScopedTermControlCounterLoopAbi31 =>
+                    {
+                        state.find_counter_loop_head(source, entry_ip, arity)
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
+                };
+                #[cfg(not(feature = "scoped-term-control-jit"))]
+                let source_slot = state.find_entry(source);
+                source_slot.map(|slot| matches!(state.entry(slot).state, EntryState::Owned { .. }))
+            } else {
+                None
+            };
+            let row = state.cold_entries[index]
+                .as_mut()
+                .expect("matched cold row remains present");
+            match row.policy {
+                ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::NoDefinitions => {
+                    return false;
+                }
+                ColdEntryPolicy::Pending => match source_status {
+                    Some(false) => return false,
+                    Some(true) => {
+                        // Positive readiness was checked separately against actual text.
+                        row.policy = ColdEntryPolicy::InterpreterOnly;
                         return false;
                     }
-                    ColdEntryPolicy::Pending => match source_status {
-                        Some(false) => return false,
-                        Some(true) => {
-                            // Positive readiness was checked separately against actual text.
-                            row.policy = ColdEntryPolicy::InterpreterOnly;
-                            return false;
-                        }
-                        None => row.policy = ColdEntryPolicy::Observing,
-                    },
-                    ColdEntryPolicy::Observing => {}
-                }
-                row.count = row.count.saturating_add(1).min(INTEGER_COLD_OBSERVATIONS);
-                return row.count == INTEGER_COLD_OBSERVATIONS;
+                    None => row.policy = ColdEntryPolicy::Observing,
+                },
+                ColdEntryPolicy::Observing => {}
             }
+            row.count = row.count.saturating_add(1).min(INTEGER_COLD_OBSERVATIONS);
+            return row.count == INTEGER_COLD_OBSERVATIONS;
         }
         // A miss checks a bounded portion of the weak directory. If every row
         // remains live at capacity, repeated misses advance the cursor instead
@@ -6103,6 +6306,70 @@ mod tests {
                     && row.count == INTEGER_COLD_OBSERVATIONS
             }));
         }
+        drop(callable);
+        drop(harness.server);
+        service.close();
+        await_closed(&service);
+    }
+
+    #[cfg(all(feature = "execution-word-jit", feature = "scoped-term-control-jit"))]
+    #[test]
+    fn cached_term_control_refusals_skip_head_directory_discovery() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("subsys_counters", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().expect("original paired owner");
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("original callable");
+        let entry_ip = module
+            .resolve_function(&erly_symbols::Atom::known("run"), 2)
+            .expect("real fixture runner head");
+        let abi30 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
+        let abi31 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31;
+
+        for (product, request) in [
+            (
+                abi30,
+                service.request_term_head(&module, entry_ip, 2, &bifs, declaration(plan.limits())),
+            ),
+            (
+                abi31,
+                service.request_counter_loop_head(
+                    &module,
+                    entry_ip,
+                    2,
+                    &bifs,
+                    declaration(plan.limits()),
+                ),
+            ),
+        ] {
+            assert!(matches!(
+                &request,
+                NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+            ));
+            for _ in 0..7 {
+                assert!(!service.observe_cold_product_entry(&callable, entry_ip, 2, product));
+            }
+            assert!(service.observe_cold_product_entry(&callable, entry_ip, 2, product));
+            service.observe_cold_product_result(&callable, entry_ip, 2, &request, product);
+        }
+
+        reset_term_control_head_directory_lookups();
+        for _ in 0..8 {
+            assert!(!service.selected_term_control_entry_ready(&callable, entry_ip, 2));
+            assert!(!service.observe_cold_product_entry(&callable, entry_ip, 2, abi30));
+            assert!(!service.observe_cold_product_entry(&callable, entry_ip, 2, abi31));
+        }
+        assert_eq!(
+            term_control_head_directory_lookups(),
+            0,
+            "both exact product refusals avoid repeated head-directory scans"
+        );
+
         drop(callable);
         drop(harness.server);
         service.close();

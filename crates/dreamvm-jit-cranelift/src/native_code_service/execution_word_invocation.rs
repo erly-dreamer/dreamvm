@@ -296,43 +296,7 @@ fn counter_loop_artifact_key(
     entry_ip: usize,
     arity: u32,
 ) -> Option<ArtifactKeyDigest> {
-    let module = callable.module().module();
-    let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-        return None;
-    };
-    let state = lock(&service.inner.state);
-    if state.lifecycle != ServiceLifecycle::Open {
-        return None;
-    }
-    let index = state.find_counter_loop_head(source, entry_ip, arity)?;
-    let entry = state.entry(index);
-    let key = entry.identity.canonical?;
-    let EntryState::Owned {
-        artifact_key,
-        product,
-    } = &entry.state
-    else {
-        return None;
-    };
-    if *artifact_key != key {
-        return None;
-    }
-    let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
-        return None;
-    };
-    let (Some(packet), Some(text)) = (artifact.counter_loop_packet(), artifact.text.as_ref())
-    else {
-        return None;
-    };
-    let head = module.function_at_ip(entry_ip)?;
-    if head.arity != arity
-        || module.label_offsets.get(&head.entry) != Some(&entry_ip)
-        || packet.plan.execution().source.entry != head.entry
-        || text.qualified_counter_loop_entry(packet).is_none()
-    {
-        return None;
-    }
-    Some(key)
+    service.counter_loop_artifact_key(callable, entry_ip, arity)
 }
 
 struct Executor {
@@ -350,12 +314,9 @@ impl NativeLocalCallEntryProbe for Executor {
         let Some(service) = self.service.upgrade() else {
             return false;
         };
-        // ABI 3.1 readiness is joined to this exact callable generation,
-        // source head, and sealed artifact key. It never selects by MFA.
-        if counter_loop_artifact_key(&service, callable, entry_ip, arity).is_some() {
-            return true;
-        }
-        if service.term_entry_ready(callable, entry_ip, arity) {
+        // Both products are checked against the same exact source/head and
+        // service snapshot. ABI 3.1 keeps precedence over ABI 3.0.
+        if service.selected_term_control_entry_ready(callable, entry_ip, arity) {
             return true;
         }
 
