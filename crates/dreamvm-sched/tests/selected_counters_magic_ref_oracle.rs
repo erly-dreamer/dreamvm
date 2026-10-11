@@ -599,7 +599,10 @@ fn all_six_counters_mfas_match_pinned_otp_locally() {
     let expected = [2, 3, 3, 2, 2, 1];
     let (costs, bodies, _, _) = test_take_selected_counters_observation();
     assert_eq!(costs, expected, "ordinary counters calls charge once each");
-    assert_eq!(bodies, expected, "ordinary counters callbacks run once each");
+    assert_eq!(
+        bodies, expected,
+        "ordinary counters callbacks run once each"
+    );
 }
 
 #[test]

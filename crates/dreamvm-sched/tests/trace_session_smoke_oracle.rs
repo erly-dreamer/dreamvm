@@ -140,7 +140,10 @@ fn run_entry_with_retry_observation(
     for _ in 0..1_000_000 {
         let run_result = sched.run_one();
         #[cfg(feature = "test-observability")]
-        if sched.test_selected_once_terminal_observation(&entry).is_some() {
+        if sched
+            .test_selected_once_terminal_observation(&entry)
+            .is_some()
+        {
             saw_once_terminal = true;
         }
         match run_result {
@@ -357,7 +360,10 @@ fn trace_session_smoke_matches_otp_29() {
 #[test]
 fn trace_session_destroy_true_survives_destination_refusal() {
     let (result, saw_once_terminal) = run_entry_with_once_terminal_refusal("run");
-    assert!(saw_once_terminal, "destroy result was not retained for retry");
+    assert!(
+        saw_once_terminal,
+        "destroy result was not retained for retry"
+    );
     let top = tuple_elems(&result);
     assert_eq!(top.len(), 4);
     assert_atom(&top[2], "true");
@@ -369,9 +375,11 @@ fn trace_session_destroy_true_survives_destination_refusal() {
 #[cfg(feature = "test-observability")]
 #[test]
 fn trace_session_destroy_badarg_survives_destination_refusal() {
-    let (result, saw_once_terminal) =
-        run_entry_with_once_terminal_refusal("session_handle_errors");
-    assert!(saw_once_terminal, "destroy error was not retained for retry");
+    let (result, saw_once_terminal) = run_entry_with_once_terminal_refusal("session_handle_errors");
+    assert!(
+        saw_once_terminal,
+        "destroy error was not retained for retry"
+    );
     let outcomes = term_list_to_vec(&result);
     assert_eq!(outcomes.len(), 14, "fixture result shape: {result:?}");
     for (index, outcome) in outcomes[..13].iter().enumerate() {

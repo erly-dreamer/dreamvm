@@ -603,8 +603,7 @@ impl PersistentArtifactKey {
                 reconstruction,
                 layout,
             } => Ok((reconstruction, layout)),
-            PersistentProductInputs::Legacy
-            | PersistentProductInputs::ScopedTermControl { .. } => {
+            PersistentProductInputs::Legacy | PersistentProductInputs::ScopedTermControl { .. } => {
                 Err(PersistentArtifactError::WrongProduct)
             }
         }

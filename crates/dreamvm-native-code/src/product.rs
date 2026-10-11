@@ -74,7 +74,10 @@ mod tests {
             Some(NativeExecutionProduct::ExecutionWordIntegerAbi20),
             "selected integer product has its own exact persistent identity"
         );
-        assert_eq!(NativeExecutionProduct::ScopedTermControlAbi30.artifact_discriminant(), 3);
+        assert_eq!(
+            NativeExecutionProduct::ScopedTermControlAbi30.artifact_discriminant(),
+            3
+        );
         assert_eq!(
             NativeExecutionProduct::from_artifact_discriminant(3),
             Some(NativeExecutionProduct::ScopedTermControlAbi30)
