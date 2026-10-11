@@ -245,6 +245,14 @@ enum NativeLocalCallHeap<'loan, 'heap> {
     Context(&'loan mut ProcessBifCtx<'heap>),
 }
 
+pub(super) enum NativeLocalCallLexical<'loan> {
+    Direct {
+        workspace: &'loan mut PreparedLexicalSemanticWorkspace,
+        read_used_this_lease: &'loan mut bool,
+    },
+    Context,
+}
+
 impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Lend only the accepted original call under the scheduler's current scope.
     #[doc(hidden)]
@@ -672,11 +680,85 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     #[doc(hidden)]
     pub(super) fn with_process_bif_context<R>(
         &mut self,
-        operation: impl FnOnce(&mut ProcessBifCtx<'_>) -> R,
+        operation: impl FnOnce(
+            &mut ProcessImpl<P>,
+            &mut ProcessBifCtx<'_>,
+            &NativeLocalCallEntryRequest,
+            &mut bool,
+        ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
-        match &mut self.heap {
+        let NativeLocalCallLoan {
+            process,
+            heap,
+            request,
+            published,
+        } = self;
+        match heap {
             NativeLocalCallHeap::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
-            NativeLocalCallHeap::Context(context) => Ok(operation(context)),
+            NativeLocalCallHeap::Context(context) => {
+                Ok(operation(process, context, request, published))
+            }
+        }
+    }
+
+    pub(super) fn with_term_lexical_context<R>(
+        &mut self,
+        lexical: &mut NativeLocalCallLexical<'_>,
+        operation: impl FnOnce(
+            &mut ProcessImpl<P>,
+            &dreamvm_process::ProcessTermContext<'_>,
+            &mut PreparedLexicalSemanticWorkspace,
+            &mut bool,
+            &NativeLocalCallEntryRequest,
+            &mut bool,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        match lexical {
+            NativeLocalCallLexical::Direct {
+                workspace,
+                read_used_this_lease,
+            } => {
+                let NativeLocalCallLoan {
+                    process,
+                    heap,
+                    request,
+                    published,
+                } = self;
+                match heap {
+                    NativeLocalCallHeap::Direct(scope) => {
+                        let terms = dreamvm_process::ProcessTermContext::new(scope);
+                        Ok(operation(
+                            process,
+                            &terms,
+                            workspace,
+                            read_used_this_lease,
+                            request,
+                            published,
+                        ))
+                    }
+                    NativeLocalCallHeap::Context(_) => Err(NativeLocalCallEntryRefusal::Stale),
+                }
+            }
+            NativeLocalCallLexical::Context => {
+                self.with_process_bif_context(|process, context, request, published| {
+                    let terms = context
+                        .term_context
+                        .as_deref()
+                        .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+                    let lexical = context
+                        .lexical_semantics
+                        .as_mut()
+                        .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+                    Ok(operation(
+                        process,
+                        terms,
+                        lexical.workspace,
+                        lexical.read_used_this_lease,
+                        request,
+                        published,
+                    ))
+                })?
+            }
         }
     }
 
