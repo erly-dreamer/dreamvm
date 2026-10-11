@@ -29377,6 +29377,7 @@ impl RegionSetOwner {
                         | TermBuildNode::NativeRecord { .. }
                         | TermBuildNode::Pid { .. }
                         | TermBuildNode::Ref { .. }
+                        | TermBuildNode::Resource { .. }
                         | TermBuildNode::MagicRef { .. }
                         | TermBuildNode::BigInt { .. }
                         | TermBuildNode::Float { .. }
@@ -29408,12 +29409,11 @@ impl RegionSetOwner {
         binary_base: RegionSetFragmentInstallVHeapBase,
         source: &LiveB5Source<'_>,
         qualified: Option<&QualifiedBinaryMatchSource<'_, '_>>,
-        imported: Option<(&[ExecutionWord], usize, usize)>,
+        imported: Option<(&[ExecutionWord], usize, usize, &[DescriptorRecordPlan])>,
     ) -> Result<Option<PreparedTermBuildTailStage>, RegionSetTermBuildRejection> {
         let mut descriptor = source.descriptor;
-        let imported_roots = if let Some((roots, first_direct, first_descriptor)) = imported {
+        let imported_roots = if let Some((roots, first_direct, first_descriptor, _)) = imported {
             // These coordinates name staged inputs, not published current roots.
-            // Only source-independent generated tuple/cons nodes use this join.
             descriptor.young_len = first_direct;
             descriptor.cold_len = first_descriptor;
             roots
@@ -29431,20 +29431,37 @@ impl RegionSetOwner {
         if young_end > descriptor.young_capacity || cold_end > descriptor.cold_capacity {
             return Ok(None);
         }
-        let record_end = if plan.nodes.is_empty() {
+        let record_end = if imported.is_none() && plan.nodes.is_empty() {
             // A header-only owner has no physical descriptor layout. No-op
             // publication reserves no record tail and never enters its writer.
             source.allocation.size()
-        } else if source.descriptor.cold_len == 0 {
-            source.direct.through_cold_slots.size()
         } else {
-            let last = source
-                .record_pointer(source.descriptor.cold_len - 1)
-                .map_err(map_term_build_relocation_rejection)?
-                .1;
-            last.offset
-                .checked_add(last.kind.layout().size())
-                .ok_or(RegionSetTermBuildRejection::Capacity)?
+            let source_record_end = if source.descriptor.cold_len == 0 {
+                source.direct.through_cold_slots.size()
+            } else {
+                let last = source
+                    .record_pointer(source.descriptor.cold_len - 1)
+                    .map_err(map_term_build_relocation_rejection)?
+                    .1;
+                last.offset
+                    .checked_add(last.kind.layout().size())
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?
+                    .max(source.direct.through_cold_slots.size())
+            };
+            if let Some((_, _, _, imported_records)) = imported {
+                imported_records
+                    .last()
+                    .map(|record| {
+                        record
+                            .offset
+                            .checked_add(record.kind.layout().size())
+                            .ok_or(RegionSetTermBuildRejection::Capacity)
+                    })
+                    .transpose()?
+                    .unwrap_or(source_record_end)
+            } else {
+                source_record_end
+            }
         };
         let mut layout = Layout::from_size_align(record_end, source.allocation.align())
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
@@ -29468,6 +29485,7 @@ impl RegionSetOwner {
                 }
                 TermBuildNode::Pid { .. } => Some(DescriptorRecordKind::ResidentPid),
                 TermBuildNode::Ref { .. } => Some(DescriptorRecordKind::ResidentRef),
+                TermBuildNode::Resource { .. } => Some(DescriptorRecordKind::ResidentResource),
                 TermBuildNode::MagicRef { .. } => Some(DescriptorRecordKind::ResidentMagicRef),
                 TermBuildNode::BigInt { .. } => Some(DescriptorRecordKind::ResidentBigInt),
                 TermBuildNode::Float { .. } => Some(DescriptorRecordKind::ResidentFloat),
@@ -29481,6 +29499,9 @@ impl RegionSetOwner {
                 _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
             };
             if let Some(kind) = kind {
+                if source.allocation.align() < kind.layout().align() {
+                    return Ok(None);
+                }
                 let (next, offset) = layout
                     .extend(kind.layout())
                     .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
@@ -29730,6 +29751,24 @@ impl RegionSetOwner {
                     Some(ResidentDescriptorInput::Ref(ResidentRefDescriptor {
                         identity: identity.clone(),
                     }))
+                }
+                TermBuildNode::Resource {
+                    descriptor: resource,
+                } => {
+                    if !matches!(*placement, TermBuildNodePlacement::Cold { ordinal }
+                        if ordinal == records.len())
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let resource = resource
+                        .as_ref()
+                        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    // Keep the plan's guarded original for any later refusal.
+                    // The staged clone carries the same ResourceRef allocation
+                    // and is itself contained until the canonical writer owns it.
+                    Some(ResidentDescriptorInput::Resource(
+                        ContainedResourceDescriptor::new(resource.get().resource.clone()),
+                    ))
                 }
                 TermBuildNode::Cons { head, tail } => {
                     if !matches!(*placement, TermBuildNodePlacement::Direct {
@@ -34353,6 +34392,9 @@ impl RegionSetOwner {
                 .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
             layout = next;
             record_plans.push(DescriptorRecordPlan { kind, offset });
+        }
+        if record_plans.len() != record_count {
+            return Err(FragmentHeapCopyRejection::InvalidReference);
         }
         if record_count != 0
             && (layout.pad_to_align().size() > source.allocation.size()
@@ -47403,8 +47445,8 @@ impl RegionSetOwner {
         validate_canonical_descriptor_for_build(descriptor)
             .map_err(|_| FragmentHeapCopyRejection::Capacity)?;
         // Imported roles stay unpublished until this single canonical tail
-        // commit. Generated tuple/cons nodes need only their staged coordinates,
-        // never a semantic projection of an uninstalled imported object.
+        // commit. Supported generated nodes use staged coordinates and do not
+        // semantically project an uninstalled imported object.
         let imported_append_allowed = {
             #[cfg(test)]
             {
@@ -47422,7 +47464,11 @@ impl RegionSetOwner {
             && plan.nodes.iter().all(|node| {
                 matches!(
                     node,
-                    TermBuildNode::Tuple { .. } | TermBuildNode::Cons { .. }
+                    TermBuildNode::Tuple { .. }
+                        | TermBuildNode::Cons { .. }
+                        | TermBuildNode::FlatMap { .. }
+                        | TermBuildNode::Pid { .. }
+                        | TermBuildNode::Resource { .. }
                 )
             })
             && next_direct <= source.descriptor.young_capacity
@@ -47431,7 +47477,10 @@ impl RegionSetOwner {
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
                 &plans,
-                next_descriptor - source.descriptor.cold_len,
+                next_descriptor
+                    .checked_sub(plan.cold_descriptors)
+                    .and_then(|end| end.checked_sub(source.descriptor.cold_len))
+                    .ok_or(FragmentHeapCopyRejection::Capacity)?,
             )?
         {
             import_faults.check(OwnedTermImportBatchFaultPoint::AfterCumulativeLayout)?;
@@ -47440,7 +47489,9 @@ impl RegionSetOwner {
             let fragment_direct_end = next_direct
                 .checked_sub(plan.direct_words)
                 .ok_or(FragmentHeapCopyRejection::Capacity)?;
-            let fragment_descriptor_end = next_descriptor;
+            let fragment_descriptor_end = next_descriptor
+                .checked_sub(plan.cold_descriptors)
+                .ok_or(FragmentHeapCopyRejection::Capacity)?;
             let mut imported_roots = Vec::new();
             imported_roots
                 .try_reserve_exact(roles.len())
@@ -47486,10 +47537,12 @@ impl RegionSetOwner {
                     &imported_roots,
                     fragment_direct_end,
                     fragment_descriptor_end,
+                    record_plans.as_slice(),
                 )),
             )
             .map_err(map_term_build_fragment_rejection)?
             {
+                let generated_records = stage.records;
                 let records = Self::prepare_fragment_tail_records(
                     &source,
                     fragments,
@@ -47497,6 +47550,11 @@ impl RegionSetOwner {
                     &record_plans,
                     copy_faults,
                 )?;
+                let mut records = records;
+                records
+                    .try_reserve_exact(generated_records.len())
+                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
+                records.extend(generated_records);
                 let (mut tail, starts, _imported_exports) = Self::prepare_direct_fragment_tail(
                     &source,
                     fragments,
@@ -73139,6 +73197,171 @@ mod tests {
                     .unwrap();
             })
             .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn fitting_imported_flat_map_pid_and_resource_share_one_record_tail() {
+        use core::convert::Infallible;
+
+        let domain = Domain::new();
+        let fragments = HamtFragmentDomain::new(&domain.vm);
+        let (fragment, _probe) = fragments.sealed_flat_map(&[(11, 17)]);
+        let imported = fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let pid = domain.vm.mint_pid(131, 17).unwrap();
+        let (resource, close_calls, drops) = resource_fixture(None);
+        let resource_survivor = resource.clone();
+        let build_plan = |imported: crate::OwnedTerm, resource: ResourceRef| {
+            PreparedTermBuildPlan::build(1, |builder, roots| {
+                let imported = builder.existing(roots.get(0).unwrap())?;
+                let key = builder.atom(Atom::known("owner"))?;
+                let map = builder.singleton_map(key, imported)?;
+                let pid = builder.pid(pid.clone())?;
+                let resource = builder.resource(resource)?;
+                let result = builder.tuple(&[map, pid, resource])?;
+                builder.select_result(result)
+            })
+            .unwrap()
+            .prepare_same_vm_owned_term_term_build(vec![imported], |atom| {
+                Ok::<_, Infallible>(atom_registry::intern_atom(&atom))
+            })
+            .unwrap()
+        };
+        let reserve_owner = || {
+            let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+            let retained = owner
+                .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
+                .unwrap();
+            let grown = owner
+                .grow_stopped_inner(
+                    Some(&domain.lease),
+                    Box::new([retained]),
+                    B5Growth {
+                        young_capacity: 128,
+                        old_capacity: 128,
+                        cold_capacity: 16,
+                    },
+                    RelocationFaultSelector::default(),
+                )
+                .unwrap_or_else(|failure| panic!("import reserve: {:?}", failure.rejection));
+            (grown.owner, grown.roots[0])
+        };
+        let prepared = build_plan(imported, resource);
+        let (mut owner, retained) = reserve_owner();
+        let before = owner_projection_state(&owner);
+        let commit = owner
+            .install_prepared_same_vm_owned_term_term_build(
+                &domain.lease,
+                Box::new([retained]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let after = owner_projection_state(&owner);
+        assert_eq!(after.base_address, before.base_address);
+        assert_eq!(after.descriptor.young_len, before.descriptor.young_len + 4);
+        assert_eq!(after.descriptor.cold_len, before.descriptor.cold_len + 4);
+        assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner
+            .shallow_validate_root_word(&identity, retained)
+            .unwrap();
+
+        let first_new_slot = before.descriptor.cold_len + 1;
+        let kinds: Vec<_> = (first_new_slot..=first_new_slot + 3)
+            .map(|slot| {
+                owner
+                    .descriptor_reference(NonZeroU32::new(slot as u32).unwrap())
+                    .unwrap()
+                    .kind
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                DescriptorRecordKind::ResidentFlatMap,
+                DescriptorRecordKind::ResidentFlatMap,
+                DescriptorRecordKind::ResidentPid,
+                DescriptorRecordKind::ResidentResource,
+            ]
+        );
+
+        let mut generated_map = ExecutionWord::nil();
+        let mut built_pid = ExecutionWord::nil();
+        let mut built_resource = ExecutionWord::nil();
+        for (index, output) in [&mut generated_map, &mut built_pid, &mut built_resource]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                owner
+                    .project_owner_tuple_element_into(commit.exported_root, index, output)
+                    .unwrap()
+            );
+        }
+        owner
+            .with_owner_term_ref(generated_map, |term| {
+                assert_eq!(term.class().unwrap(), LexicalTermClass::Map { pairs: 1 });
+                assert_eq!(
+                    term.bounded_map_pairs(2, 2).unwrap(),
+                    RegionSetBoundedMapProjection::Pairs(vec![(
+                        crate::LexicalBoundedMapField::Atom(Atom::known("owner")),
+                        crate::LexicalBoundedMapField::Other,
+                    )])
+                );
+            })
+            .unwrap();
+        assert_resident_pid(&owner, built_pid, &pid);
+        assert_resident_resource(&owner, built_resource, &resource_survivor);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        owner.close();
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(resource_survivor);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+
+        let panic_payload_drops = Arc::new(AtomicUsize::new(0));
+        let (resource, close_calls, drops) =
+            resource_fixture(Some(Arc::clone(&panic_payload_drops)));
+        let (fragment, _probe) = fragments.sealed_flat_map(&[(19, 23)]);
+        let imported = fragment
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let prepared = build_plan(imported, resource);
+        let (mut owner, retained) = reserve_owner();
+        let before = owner_projection_state(&owner);
+        reset_test_lifecycle();
+        let failure = owner
+            .install_prepared_same_vm_owned_term_term_build_with_fault(
+                &domain.lease,
+                Box::new([retained]),
+                prepared,
+                RegionSetFragmentInstallVHeapBase::default(),
+                OwnedTermImportBatchFaultPoint::Copy(FragmentHeapCopyFaultPoint::BeforeSwap),
+            )
+            .unwrap_err();
+        assert_eq!(
+            failure.rejection,
+            RegionSetFragmentInstallRejection::Injected(FragmentHeapCopyFaultPoint::BeforeSwap)
+        );
+        assert_eq!(owner_projection_state(&owner), before);
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        owner
+            .shallow_validate_root_word(&identity, retained)
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(close_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(test_lifecycle().contained_resource_retirement_incidents, 1);
         owner.close();
     }
 

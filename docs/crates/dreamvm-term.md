@@ -1289,25 +1289,36 @@ retained beyond its borrow. Standalone views without an opened source retain
 the original complete-source opening and refusal order. VM lifecycle and wire
 identity checks remain in their original payload and semantic consumers.
 
-Finite Float build nodes use the existing nonmoving canonical term-tail
-writer alongside compound nodes. Their original typed Float descriptor is
-validated and staged before publication. Fitting cold slots, aligned record
-bytes and direct words preserve the original owner and aliases; any capacity
-miss retains the original plan for the complete-root replacement fallback.
-Non-finite inputs retain the original builder and descriptor refusals. This
-closes a result-family gap rather than changing growth or accounting policy.
+Finite Float and Resource build nodes use the existing nonmoving canonical
+term-tail writer alongside compound nodes. Their original typed descriptors
+are validated and staged before publication. Resource staging keeps the
+original guarded reference in its plan and holds a clone of the same
+`ResourceRef` allocation behind a second contained guard until the canonical
+writer takes it. Fitting cold slots, aligned record bytes and direct words
+preserve the original owner and aliases; any capacity miss retains the
+original plan for the complete-root replacement fallback. Non-finite inputs
+retain the original builder and descriptor refusals. This closes result-family
+gaps rather than changing growth or accounting policy.
 
-Fused owned-role builds can append imported tuple, cons, ordinary PID and
-reference graphs together with generated tuple or cons output in one fitting
-canonical tail transaction. Their original shared-root alias mapping selects
-unpublished staging coordinates; those coordinates are never admitted as
-published current roots. Fitting append qualifies retained root loci and
-preserves their published descendants; complete incoming-graph validation,
-literal-origin admission, word/slot/typed-byte capacity and allocation
-accounting remain in the original importer. Other generated nodes and capacity
-misses retain the complete-root replacement fallback, including retained-graph
-validation. Selected fault tests retain that original
-replacement transaction and its precommit and retirement observations.
+Fused owned-role builds can append imported tuple, cons, FlatMap, ordinary PID
+and reference graphs together with generated tuple, cons, FlatMap, PID and
+Resource output in one fitting canonical tail transaction. Imported record
+layouts precede generated records in the same aligned typed-byte tail, and
+their descriptor ordinals follow that same order. A staged Resource clones
+the exact `ResourceRef` allocation behind a contained guard while the original
+guard stays in the plan for refusal or replacement fallback. The canonical
+writer takes the staged guard only when it publishes the single complete tail;
+explicit Resource close remains a separate operation.
+
+The original shared-root alias mapping selects unpublished staging
+coordinates; those coordinates are never admitted as published current roots.
+Fitting append qualifies retained root loci and preserves their published
+descendants; complete incoming-graph validation, literal-origin admission,
+word/slot/typed-byte capacity and allocation accounting remain in the original
+importer. Other generated nodes and capacity misses retain the complete-root
+replacement fallback, including retained-graph validation. Selected fault
+tests retain that original replacement transaction and its precommit and
+retirement observations.
 
 A qualified resident tuple view can copy a selected child directly into a
 pre-reserved unpublished slot under the same immutable published-source
