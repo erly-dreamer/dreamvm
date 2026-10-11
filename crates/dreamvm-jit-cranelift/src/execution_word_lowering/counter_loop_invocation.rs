@@ -13,12 +13,16 @@ std::thread_local! {
     static COMMITTED_COUNTER_CALLS: std::cell::Cell<u64> = const {
         std::cell::Cell::new(0)
     };
+    static COMPLETED_COUNTER_BACKEDGES: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
 }
 
 #[cfg(test)]
 pub(crate) fn reset_generated_counter_loop_entries() {
     GENERATED_COUNTER_LOOP_ENTRIES.set(0);
     COMMITTED_COUNTER_CALLS.set(0);
+    COMPLETED_COUNTER_BACKEDGES.set(0);
 }
 
 #[cfg(test)]
@@ -29,6 +33,11 @@ pub(crate) fn generated_counter_loop_entries() -> u64 {
 #[cfg(test)]
 pub(crate) fn committed_counter_loop_calls() -> u64 {
     COMMITTED_COUNTER_CALLS.get()
+}
+
+#[cfg(test)]
+pub(crate) fn completed_counter_loop_backedges() -> u64 {
+    COMPLETED_COUNTER_BACKEDGES.get()
 }
 
 pub(crate) struct CounterLoopInvocationResult {
@@ -68,8 +77,12 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan, 'table>(
         Ok(Some(Ok(step))) => {
             #[cfg(test)]
             if ordinal == 1 && step == NativeCounterLoopStep::Continue {
-                COMMITTED_COUNTER_CALLS
-                    .set(COMMITTED_COUNTER_CALLS.get().saturating_add(1));
+                COMMITTED_COUNTER_CALLS.set(COMMITTED_COUNTER_CALLS.get().saturating_add(1));
+            }
+            #[cfg(test)]
+            if ordinal == 2 && step == NativeCounterLoopStep::Continue {
+                COMPLETED_COUNTER_BACKEDGES
+                    .set(COMPLETED_COUNTER_BACKEDGES.get().saturating_add(1));
             }
             step as u32
         }

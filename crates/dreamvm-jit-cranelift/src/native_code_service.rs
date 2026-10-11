@@ -3952,6 +3952,10 @@ mod tests {
         drop(waiter);
         drop(service);
 
+        let lists_bytes = dreamvm_test_fixtures::otp_fixture_bytes("lists")
+            .expect("pinned OTP lists module is committed");
+        let lists_repr = parse_beam(lists_bytes).expect("parse pinned OTP lists module");
+        let lists = Arc::new(lower(&lists_repr, &bifs).expect("lower pinned OTP lists"));
         let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(String, String)>(),
         ));
@@ -3962,6 +3966,9 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
+        scheduler
+            .activate_portable_module(lists)
+            .expect("activate the real lists:seq/2 implementation");
         let activated = scheduler
             .activate_portable_module(module)
             .expect("original joined callable publication");
@@ -4003,21 +4010,42 @@ mod tests {
                             > 0,
                         "the scheduler entered the sealed generated ABI 3.1 graph"
                     );
+                    assert_eq!(
+                        crate::execution_word_lowering::counter_loop_invocation::
+                            committed_counter_loop_calls(),
+                        7,
+                        "all fixture counter updates commit in the generated graph"
+                    );
                     assert!(
                         crate::execution_word_lowering::counter_loop_invocation::
-                            committed_counter_loop_calls()
+                            completed_counter_loop_backedges()
                             > 0,
-                        "the generated counter call committed at least one update"
+                        "the generated graph completes a native loop backedge"
                     );
                     return;
                 }
                 RunResult::Exception(owner, error) if owner == pid => {
+                    let terminal = match error {
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                            let (class, flags, reason, stacktrace) = exception.into_parts();
+                            format!(
+                                "class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
+                                dreamvm_etf::owned_to_etf(reason)
+                                    .expect("owned exception reason projects to ETF"),
+                                dreamvm_etf::owned_to_etf(stacktrace)
+                                    .expect("owned exception stacktrace projects to ETF"),
+                            )
+                        }
+                        other => format!("{other:?}"),
+                    };
                     panic!(
-                        "real generated counter fixture raised {error:?}; generated entries {}, committed calls {}",
+                        "real generated counter fixture raised {terminal}; generated entries {}, committed calls {}, backedges {}",
                         crate::execution_word_lowering::counter_loop_invocation::
                             generated_counter_loop_entries(),
                         crate::execution_word_lowering::counter_loop_invocation::
                             committed_counter_loop_calls(),
+                        crate::execution_word_lowering::counter_loop_invocation::
+                            completed_counter_loop_backedges(),
                     )
                 }
                 _ => {}
