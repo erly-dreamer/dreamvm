@@ -3856,14 +3856,20 @@ mod tests {
         let activated = scheduler
             .activate_portable_module(module)
             .expect("original loop publication");
-        let run = scheduler.atom_table().intern("run").expect("run atom");
+        let call_run = scheduler
+            .atom_table()
+            .intern("call_run")
+            .expect("call_run atom");
         let accumulator = Term::List {
             elements: vec![Term::Atom(Atom::known("seed"))],
             tail: Box::new(Term::Nil),
         };
         let entry = scheduler
-            .prepare_selected_direct_entry(run.clone(), &[Term::Integer(3), accumulator.clone()])
-            .expect("real self-tail loop entry");
+            .prepare_selected_direct_entry(
+                call_run.clone(),
+                &[Term::Integer(3), accumulator.clone()],
+            )
+            .expect("real local wrapper entry");
         let pid = scheduler
             .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
             .expect("ordinary boot entry");
@@ -3920,7 +3926,7 @@ mod tests {
 
         let bad_entry = scheduler
             .prepare_selected_direct_entry(
-                run,
+                call_run,
                 &[Term::Atom(Atom::known("not_an_integer")), accumulator],
             )
             .expect("real guard-failure entry");
