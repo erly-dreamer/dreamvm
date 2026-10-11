@@ -291,6 +291,46 @@ the complete transaction becomes inexpensive, then check a real compiler or
 message consumer. Do not add a bespoke fast result variant that leaves the
 ordinary operation path unchanged or predict the gain from summed samples.
 
+**Bounded candidate:** initially limit the cut to non-tail `CallExt`
+stateless BIFs. Keep `CallExtOnly` on its existing tail-return and frame
+retirement path. Retain the existing pre-effect admission and original
+`ProcessTermContext`, but defer copying X-prefix arguments into persistent
+cohort storage. Before callback entry, reserve the owner and cleanup seat,
+destination, and exact-arity argument buffer. During the callback, the current
+X registers remain the moving roots: `BifArgs` exposes read-only lexical
+visitors, `NativeCall` stages effects and outcomes, and collection or
+scheduling cannot run until dispatch returns. Finish only rootless synchronous
+terminals with no retained pins or pending retirement directly in that loan.
+For every other outcome, copy the then-current X prefix into the reserved
+buffer and promote the already-admitted owner before any scheduler or
+collection boundary. This keeps one callback and one custody owner while
+avoiding persistent argument roots for the simple result. Reuse the existing
+vacant argument storage; do not add a second pool or runtime selector.
+
+The cut is valid only if promotion cannot allocate or fail after callback
+effects, and if all later consumers resolve promoted arguments through the
+same GC-rewritable cohort. Preserve trace, ordered interception and breakpoint
+checks before effect selection; preserve the selected BIF table debit and
+`NativeCall` extra reductions exactly once. A pre-effect refusal leaves the
+original source and debit phase for ordinary dispatch. Direct completion must
+commit the `CallExt` source debit exactly once. Accepted line-breakpoint
+registry admission can still refuse after callback: promote the once-only
+terminal, leave the source opcode debit unpaid, and retry settlement at the
+same instruction without invoking the callback again. Exception, trap,
+yielding, build, pin-bearing, and other retained outcomes keep canonical
+settlement and finalizer ordering.
+
+**Proof and stop condition:** add a real `CallExt` law for one callback and a
+rootless synchronous result, plus a promoted escaping result whose operands
+are rewritten by collection before canonical settlement. Exercise every
+fallible admission before callback and show post-callback promotion uses only
+reserved storage. Check exact source debit, BIF cost, extra reductions,
+breakpoint retry, and no callback replay. Compare complete append/counter
+rows and a representative compiler or message workload against the nearest
+normal product. Reject the cut if the debit/retry join cannot be made exact,
+promotion can fail after effect, or the complete workload does not improve
+materially.
+
 ### P0: semantic safety is expressed at too many possible boundaries
 
 The predecessor compares existing borrowed terms directly. Current compound
