@@ -1522,7 +1522,7 @@ fn native_generation_admission_revalidation_tracks_exact_live_route() {
             .reason,
         NativeGenerationBindingRejection::ForeignGeneration
     );
-    let refusal = harness
+    let refusal = foreign
         .server
         .revalidate_native_generation_admission(
             &old_callable,

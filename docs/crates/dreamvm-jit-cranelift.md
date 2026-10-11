@@ -39,19 +39,29 @@ execution uses the paired service request and binding consumers. Concurrency
 limits remain explicit conservative admission policy rather than measured
 corpus facts.
 The backend retains the move-only half of one construction pairing while the
-same VM's code server retains its other half. P4 uses exact one-shot generation
-claims and late admission qualification. A bounded service binding directory
-retains one weak-callable generation owner and multiple exact artifact views
-when needed. The owner consumes the sole generation admission; each later
-view reserves its own metadata and revalidates that admission against the
-paired service and live route. Only active invocation retains an ordinary
-callable lease. The direct
+same VM's code server retains its other half. P4 selects exact one-shot
+generation claims and late admission qualification. The selected design has a
+bounded service directory with one weak-callable generation owner and multiple
+exact artifact views when needed. The owner consumes the sole generation
+admission; each later view reserves its own metadata and revalidates that
+admission against the paired service and live route. Only active invocation
+retains an ordinary callable lease. This owner/view recovery is not yet
+implemented: current `NativeCodeService` stores one `SelectedBinding` per
+admission, so distinct artifacts cannot share one generation admission. The
+code-server revalidation API is available for the later-view path. The direct
 `execution-word-jit` feature compiles the private resident execution bridge and
 fresh paired factory. It is the bounded default candidate under ADR 0053;
 the same-source measurement is qualified and integrated acceptance is pending.
 `LegacyOwningAbi12` is ineligible for runtime binding.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
+
+ABI 3.1 remains closed for runtime binding. The current cold-product lookup
+groups ABI 3.0 and ABI 3.1 by major version, and its entry lookup treats every
+non-ABI-3.0 product as the integer product. Exact product identity and the
+original range bounds must be retained before any future route can open. The
+default scalar external-caller park and re-entry path exists, but its
+qualification remains open under ADR 0053.
 
 The execution-word compiler emits complete fused small-integer recursion
 bodies and cold publication operations for the existing recursion selection.
@@ -1793,7 +1803,11 @@ layout fingerprint. The manifest's selected graph and existing physical ELF
 and relocation checks remain required before mapping. This admission creates
 an owned sealed artifact; it grants no invocation or generation authority.
 
-### Shared selected artifacts and exact generation bindings
+### Selected shared artifacts and exact generation binding contract
+
+The following is the selected owner/view contract. The current service
+implementation still creates one admission owner per artifact binding, so
+multi-artifact recovery remains pending.
 
 A shared selected owner retains the original statepoint packet and sole safely
 loaded text owner. Its physical accounting ends only after its final holder

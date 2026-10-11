@@ -7,8 +7,15 @@ VM-local P3 store and exact-generation P4 binding directory supply the
 execution-word integer default candidate selected by ADR 0053. Ordinary
 scheduled execution consumes the production C3 `RunLease` and selected C1
 heap and roots. Integrated native acceptance and performance recovery remain
-open. ADR 0054 separately selects the scoped term-control product; its source
-plan and physical producer are implemented, with actual invocation pending.
+open. The selected P4 contract gives each generation one service-owned
+admission owner with exact artifact views beneath it. Current service code
+still consumes one generation admission for each artifact binding, so the
+shared owner and view recovery is not implemented yet. ABI 3.1 remains closed,
+and the ABI 3.0/3.1 cold policy still groups products by major version. The
+default scalar external-caller park and re-entry route exists, but its
+qualification remains open under ADR 0053.
+ADR 0054 separately selects the scoped term-control product; its source plan
+and physical producer are implemented, with actual invocation pending.
 The [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md)
 owns the broader convergence gates.
 
@@ -18,11 +25,16 @@ inherits the replaced bridge's execution or safety evidence.
 
 The code server owns current and old generation lifecycle and each exact
 module/literal owner. The VM-local service owns a binding directory keyed by
-exact capabilities received after the code-server commit. Its bindings lease
-the code-server literal owner and compatible text. Activations and
-continuations own every outstanding `CodeBindingLease` minted from those
-entries. Broader route conversion remains subject to its own source, statepoint
-and lifecycle qualification; it cannot restore legacy admission.
+exact capabilities received after the code-server commit. The selected
+recovery contract retains one admission owner per exact generation and lets
+that owner back multiple artifact-specific views. The first view consumes the
+sole generation grant; each later view revalidates the retained admission
+against the exact callable, paired service and current or open-old route.
+Every view leases the code-server literal owner and its exact compatible text,
+packet and definition. Activations and continuations own every outstanding
+`CodeBindingLease` minted from those entries. Broader route conversion remains
+subject to its own source, statepoint and lifecycle qualification; it cannot
+restore legacy admission.
 
 [ADR 0042](../../decisions/0042-native-execution-products-and-generation-bindings.md)
 closes the compatibility and lifetime rules that native producers, artifact
@@ -39,8 +51,8 @@ VM-neutral source and closed graph plan
   -> read-execute text and read-only material seal
   -> sealed closed-graph artifact in one VM-local store
   -> complete committed VM generation
-  -> one-shot binding open
-  -> unpublished exact-generation binding
+  -> one-shot generation admission owner
+  -> exact-artifact binding open and view
   -> atomic native publication
   -> production RunLease consumption
   -> activation-owned binding lease and purge
@@ -63,16 +75,18 @@ the distinct scoped term-control product and its pending activation gates.
 | `TextArtifactDescriptor` | VM-neutral declaration | Canonical descriptor and key bytes plus arithmetically closed placements and memory ledger | Physical map existence, bytes, protection, ownership, or lifetime |
 | `TextArtifact` | VM-neutral | By-value ownership of immutable text and optional material maps, its closed direct-relocation graph, exact ledger, and typed platform-unwind disposition | Literals, imports, dispatch, epochs, purge state, or a platform registration it does not own |
 | `CommittedGenerationSeal` | Code server, one VM load transaction | The complete coordinated load publication committed and the exact code-server-owned generation capability exists | Native text compatibility, a second generation owner, or permission to publish twice |
-| `BindingOpen` | Service binding directory, exact code-server capability, and route | One late attempt may construct and publish a binding keyed by that capability | Generation lifecycle, reuse after publication, replacement, or purge |
-| `CodeBinding` | One service entry keyed by an exact VM generation capability | Imports, helpers, dispatch, epochs, and leases on the code-server-owned literal owner and compatible text for that generation | Ownership of current or old generation status, literal storage, source equality with another generation, or host-global state |
+| Generation binding owner | Service binding directory, one exact code-server capability | Retains the sole move-only generation admission and weak callable identity for that generation | Generation lifecycle, a callable lease while idle, or publication of an artifact view by itself |
+| `BindingOpen` | Service binding directory, exact generation owner and route | One late attempt may construct and publish one exact artifact view; the first view creates its owner and consumes the sole generation grant | Generation lifecycle, reuse after publication, replacement, or purge |
+| `CodeBinding` view | One service entry keyed by an exact VM generation owner and artifact publication identity | Imports, helpers, dispatch, epochs, and leases on the code-server-owned literal owner and the exact compatible text for that view | Ownership of current or old generation status, literal storage, source equality with another generation, or host-global state |
 | `CodeBindingLease` | One activation or continuation | Binding and required text remain alive through that use | Service ownership of the lease, admission of another definition, or generation lifecycle |
 
 Content equality is intentionally weaker than lifetime identity. Two VMs may
 have equal source, key, and canonical artifact identities while P3 owns
-distinct stores, mapping provenance, and bindings and their code servers own
-distinct generations. One VM may load identical bytes twice, move the first
-generation to old in the code server, and give current and old separate
-service bindings that lease the same artifact.
+distinct stores and mapping provenance and their code servers own distinct
+generations. One VM may load identical bytes twice and move the first
+generation to old in the code server. Current and old retain distinct service
+generation owners, each of which may expose exact artifact views that lease
+the same compatible text.
 
 The private accounting precursor is physical-owner observation metadata. It
 has no scalar provenance or VM identity and never participates in manifest,
@@ -92,14 +106,15 @@ C4 text ownership crosses four boundaries in order:
 | P1 | Private safe loader plus by-value text and optional material maps | Inspect one complete `ObjectModule` product, admit only the exact current section and relocation subset, and bound every four-byte field against its source definition's `code_size`, source-section extent, and mapping-relative text-map extent. Before the first copy or write of any kind, validate each actual map base against target-page alignment and every checked `base + section_offset` address against its section alignment. Copy and relocate while read-write, seal text read-execute and material read-only, retire object scratch, and observe OS reclaim after the final owner | Artifact publication, store insertion, generation authority, raw-pointer escape, or invocation |
 | P2 | Unpublished VM-neutral sealed `TextArtifact` | Join the non-authoritative descriptor to immutable draft facts and actual maps. Prove minimal section and page layout, exact canonical descriptor and key allocations, every inventory and owner payload, non-overlapping P1 and P2 scratch peaks, actual material and relocation bytes, cache, pipeline, and typed unwind state with every local text edge closed | VM-local literals, helpers, dispatch, statepoint certificate, or a callable raw entry |
 | P3 | One bounded non-evicting text store rooted in the shared VM `Environment` | All schedulers share one store; cap, singleflight, synchronized close, terminal outcome, one-VM, two-VM, exact retained-byte lifetime, bounded container-capacity, and typed-unavailable overhead evidence pass | Host-wide sharing, eviction, complete process-memory accounting, or native publication |
-| P4 | Exact-generation `CodeBinding` published in the service directory through one consumed `BindingOpen` | Code-server-owned committed-generation capability, late revalidation, atomic publication, stale-result rejection, and activation- and continuation-owned lease conservation | Service ownership of generation lifecycle or outstanding leases; publication by compile request, digest, address, or current-code lookup |
+| P4 | Exact-artifact `CodeBinding` view published beneath one generation owner in the service directory | Code-server-owned committed-generation capability, one sole admission grant per owner, late route revalidation for each additional view, atomic publication, stale-result rejection, and activation- and continuation-owned lease conservation | Service ownership of generation lifecycle or outstanding leases; publication by compile request, digest, address, or current-code lookup |
 
 The code server owns exact generation records, complete-transaction receipts
-and the retained committed seal. The selected service implements the binding
-directory and consumes the code server's exact generation admission. Its
-construction pairing cannot query or extract that seal. An idle admission
-retains no callable activation count. Every executable product still needs
-its own statepoint and literal/material-owner qualification.
+and the retained committed seal. The selected service owns the binding
+directory and one admission owner per exact generation. Its construction
+pairing cannot query or extract that seal. An idle admission retains no
+callable activation count. Every executable product still needs its own
+statepoint and literal/material-owner qualification. Current service code
+does not yet share one admission owner across distinct artifact bindings.
 The private consumer validates the unpublished draft into a declared
 `TextArtifactDescriptor`, then joins every field to the closed `TextArtifact`
 and actual maps. It moves both maps and the final-owner terminal into one outer
@@ -305,15 +320,17 @@ narrow seal/open boundary.
 | Prepare VM-neutral text | Under P1 through P3, compile one complete graph into a by-value sealed artifact and admit it to the bounded VM-local store without a VM binding; static selection alone remains legacy evidence | A compile miss, cap refusal, close, validation failure, or reclaim terminal leaves bytecode execution available; no pending candidate becomes callable |
 | Commit generation | The code server prevalidates, commits code-server state and NIF bookkeeping, publishes dispatch under `code_server -> modules`, increments module generation, then bumps the code-cache epoch | Any incomplete transaction has no durable committed capability; no service state owns generation lifecycle |
 | Seal generation | The code server mints one `CommittedGenerationSeal` only after the complete commit transaction | Source, candidate, service, and artifact identities cannot substitute for the capability |
-| Open binding | On a late publication request, the service consumes that exact capability into one non-cloneable `BindingOpen` for its binding directory and route | No open exists for pending, replaced, purging, or retired code; the service cannot change generation status |
-| Build unpublished binding | Join exact product text with generation literals, imports, helpers, dispatch state, epochs, and leases outside long-held scheduler locks | Construction failure abandons the open without partial publication |
-| Consume open | Revalidate binding table, VM, generation, callable lifecycle, route, product, runtime fingerprints, and provider prefixes, then atomically publish the complete entry/context pair | A stale result may retain text but cannot publish; the token is consumed or abandoned once |
+| Open binding | On the first late publication request, reserve owner and view metadata, then consume the exact capability into one generation owner and a non-cloneable view `BindingOpen`; for each later view, reserve view metadata and revalidate the retained admission against the exact callable, paired service, and current or open-old route under the code-server lock | No owner or view opens for pending, replaced, purging, or retired code; the service cannot change generation status |
+| Build unpublished view | Join exact product text with generation literals, imports, helpers, dispatch state, epochs, and leases outside long-held scheduler locks | Construction failure abandons the open without partial publication |
+| Consume open | Revalidate binding table, VM, generation owner, callable route, product, runtime fingerprints, and provider prefixes, then atomically publish the complete exact view and its entry/context pair | A stale result may retain text but cannot publish; the token is consumed or abandoned once |
 | Execute and purge | Entry consumes production `RunLease`; every active, helper, exit, statepoint, parent, and suspended use owns the required binding lease. Yield returns the run lease before publication, and resume consumes a fresh one. The code server closes generation admission before the service closes the binding and waits for leases | Text retires only after all activation- and continuation-owned binding leases and text leases are gone |
 
-The current implementation reaches only `Seal generation`. Single and batch
-load routes prevalidate staged tokens and reserve exact generation records,
-container capacity, and complete-batch metadata before opening NIF resource
-rows or performing the first interpreter mutation. A precommit failure rolls
+Scheduler-owned native execution acceptance remains open, and the current
+service binding path does not yet implement the selected shared generation
+owner and exact artifact views. Single and batch load routes prevalidate staged
+tokens and reserve exact generation records, container capacity, and
+complete-batch metadata before opening NIF resource rows or performing the
+first interpreter mutation. A precommit failure rolls
 back opened resource rows and terminal-aborts every exact offered candidate
 after consuming its token, while a stale token cannot remove a newer
 candidate. The scheduler retains the receipt under the code-server lock until
@@ -344,10 +361,11 @@ must observe the exact generation and lifecycle again. This
 makes a slow compiler result harmless across reload or purge without holding
 code-server or modules locks during compilation.
 
-Current and old generations use separate opens and separate bindings. A local
-old-code call retains its old binding. External and dynamic calls resolve the
-current generation through ordinary VM dispatch. Sharing one `TextArtifact`
-does not merge these paths.
+Current and old generations use separate generation owners. Each may have
+multiple artifact views, and each local old-code call retains the exact view
+for its old generation. External and dynamic calls resolve the current
+generation through ordinary VM dispatch. Sharing one `TextArtifact` does not
+merge these paths.
 
 ## Lifetime and deletion requirements
 
@@ -363,15 +381,16 @@ current or old generation capability. Broader AOT adoption requires an
 independently owned artifact through that same service; raw linked text is
 not a legacy fallback.
 
-The code-lifetime evidence row is not closed by constructing a `BindingOpen`
-type. Evidence exercises ordinary loader publication, reload, purge, tracing,
+The code-lifetime evidence row is not closed by constructing a generation
+owner or `BindingOpen` type. Evidence exercises ordinary loader publication, reload, purge, tracing,
 deoptimization, shutdown, and the exact scheduled local surface admitted by
 ADR 0050. External-fun decode, host apply, spawn intent, explicit code
 operations, low-level VM and host loading, retained static discovery, and
 other excluded routes instead prove that they cannot publish native text and
 select the interpreter. The matrix includes:
 
-- distinct current and old bindings over identical bytes;
+- distinct current and old generation owners over identical bytes;
+- two exact artifact views sharing one generation owner's sole admission;
 - identical text candidates loaded into two independent VMs;
 - stale compilation finishing after replacement and after purge starts;
 - active helper and statepoint leases;
