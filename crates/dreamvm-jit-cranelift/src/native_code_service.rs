@@ -4133,10 +4133,16 @@ mod tests {
                 .to_vec(),
         });
         let cases = [
-            ("negative", erly_etf::Term::SmallInteger(-1)),
+            ("negative", erly_etf::Term::Integer(-1)),
             (
                 "fixnum minimum",
-                erly_etf::Term::SmallInteger(dreamvm_term::fixnum::FIXNUM_MIN),
+                erly_etf::Term::BigInt(erly_etf::BigInt {
+                    sign: erly_etf::Sign::Negative,
+                    digits: dreamvm_term::fixnum::FIXNUM_MIN
+                        .unsigned_abs()
+                        .to_le_bytes()
+                        .to_vec(),
+                }),
             ),
             ("outside small-integer range", below_fixnum_min),
         ];
@@ -4151,7 +4157,7 @@ mod tests {
             &[invalid_reference.clone(), erly_etf::Term::SmallInteger(0)],
         );
         assert!(matches!(
-            zero,
+            &zero,
             CounterLoopTestTerminal::Exited(
                 SchedulerExitReason::Normal,
                 erly_etf::Term::Atom(atom),
@@ -4220,7 +4226,7 @@ mod tests {
             run,
             &[
                 erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::SmallInteger(UPDATES),
+                erly_etf::Term::Integer(UPDATES as i32),
             ],
         );
         assert!(matches!(
@@ -4230,8 +4236,8 @@ mod tests {
                 erly_etf::Term::Tuple(fields),
             ) if fields == &vec![
                 erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::SmallInteger(UPDATES),
-                erly_etf::Term::SmallInteger(UPDATES),
+                erly_etf::Term::Integer(UPDATES as i32),
+                erly_etf::Term::Integer(UPDATES as i32),
             ]
         ));
 
