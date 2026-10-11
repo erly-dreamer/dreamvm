@@ -278,6 +278,23 @@ are not promoted as qualified useful-work evidence. The one-pass pilot is
 even more boot-sensitive. Neither diagnostic qualifies the unchanged
 200-pass row that previously reached its correctness deadline.
 
+Pinned fixture disassembly and current source narrow the next capture without
+selecting a performance winner. The field walk uses `bs_match` with a 32-bit
+ensure and integer extraction, about 5.24 million fields over twenty passes.
+Both the interpreter and native helper have a path for those commands. Each
+pass separately scans the same subject with `binary:matches` and global
+`binary:split`, then folds the parts. Their scanners borrow binary windows;
+this is not evidence of a subject payload copy.
+
+Split produces 4,097 parts per pass and calls the retained-root build/install
+path per part. Eligible binary views can alias the source, and bounded-cons
+publication can avoid a full inventory. Compare split construction and
+publication against scanner and bit-match costs in one parser-specific
+capture of the answer-checked twenty-pass pipeline. Existing ETF, counter,
+append and boot captures do not attribute this row. Keep the unchanged
+two-hundred-pass input and answer deadline as the qualification gate; no
+source optimization or full-row CPU claim follows from this trace alone.
+
 ## Full boot is a separate expensive subject
 
 The current `erl +S 1 -noshell -eval 'halt(0).'` baseline uses 7.464 B
