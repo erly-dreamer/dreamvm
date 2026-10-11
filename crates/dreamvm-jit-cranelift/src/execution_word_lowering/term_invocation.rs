@@ -57,6 +57,7 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
         Ok(Ok(NativeTermControlStep::Yield)) => 5,
         Ok(Ok(NativeTermControlStep::Interrupt)) => 6,
         Ok(Ok(NativeTermControlStep::BeforeInstructionDeopt)) => 7,
+        Ok(Ok(NativeTermControlStep::AfterEffectHandoff)) => 8,
         Err(payload) => {
             match frame.lender.retain_framework_panic(payload) {
                 Ok(()) => 3,

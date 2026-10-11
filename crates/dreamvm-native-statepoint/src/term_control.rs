@@ -36,6 +36,8 @@ pub enum TermControlOperation {
     HeapCheck,
     /// Original Return debit, poll and caller continuation.
     Return,
+    /// Generic external call through the original Dispatcher.
+    CallExt,
 }
 
 /// Source CFG control, with no runtime term or generation capability.
@@ -216,6 +218,7 @@ pub fn prepare_term_control_plan(
             | Instruction::FuncInfo { .. }
             | Instruction::Jump { .. } => None,
             Instruction::CallOnly { .. } => None,
+            Instruction::CallExt { .. } => Some(TermControlOperation::CallExt),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(TermControlOperation::ExactEqualityGuard)
             }
@@ -253,6 +256,11 @@ pub fn prepare_term_control_plan(
             let target = action.target.map(|target| target.offset().index());
             match &action.kind {
                 ControlFlowEdgeKind::FallThrough | ControlFlowEdgeKind::Jump => success = target,
+                ControlFlowEdgeKind::CallReturn { .. }
+                    if matches!(instruction, Instruction::CallExt { .. }) =>
+                {
+                    success = target;
+                }
                 ControlFlowEdgeKind::BranchFailure => failure = target,
                 ControlFlowEdgeKind::Return
                 | ControlFlowEdgeKind::ExceptionEscape
@@ -305,7 +313,10 @@ pub fn prepare_term_control_plan(
         sites.push(TermControlSite {
             source: node.source,
             flow,
-            opcode_debit: u32::from(operation == Some(TermControlOperation::Return)),
+            opcode_debit: u32::from(matches!(
+                operation,
+                Some(TermControlOperation::Return | TermControlOperation::CallExt)
+            )),
             poll_before_operation: operation.is_some()
                 || matches!(instruction, Instruction::CallOnly { .. }),
         });
@@ -422,6 +433,7 @@ pub fn prepare_term_control_plan(
                     TermControlOperation::Return => 9,
                     TermControlOperation::ExactEqualityGuard => 10,
                     TermControlOperation::Swap => 11,
+                    TermControlOperation::CallExt => 13,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {

@@ -802,6 +802,7 @@ fn finish_term_invocation(
         | (4, Some(Result::BeforeInstructionDeopt))
         | (1, Some(Result::HeapCheckPending))
         | (7, None) => (SelectedNativeOutcome::ContinueBytecode, false),
+        (8, Some(Result::AfterEffectHandoff)) => (SelectedNativeOutcome::ContinueBytecode, false),
         (_, displaced) => (SelectedNativeOutcome::ProtocolFailure { displaced }, false),
     }
 }

@@ -24,6 +24,9 @@ pub enum NativeTermControlResult {
     BeforeInstructionDeopt,
     /// Return continues through the original native terminal publication.
     Return(NativeTermReturnRequest),
+    /// A completed external call changed the current bytecode owner or source.
+    /// Retire this generated suffix and continue from the published state.
+    AfterEffectHandoff,
 }
 
 fn charge_and_poll_term_site<P: SchedulingPolicy>(
@@ -404,6 +407,22 @@ impl<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy>
         match self {
             Self::Direct(original) => original.with_term_lexical_context(lexical, operation),
             Self::Context(original) => original.with_term_lexical_context(operation),
+        }
+    }
+
+    fn has_dispatcher_context(&self) -> bool {
+        matches!(self, Self::Context(_))
+    }
+
+    fn dispatch_call_ext(
+        &mut self,
+        source: dreamvm_ir::InstructionSource,
+        success_ip: usize,
+        opcode_debit: u32,
+    ) -> Result<NativeCallExtDispatchOutcome, NativeLocalCallEntryRefusal> {
+        match self {
+            Self::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
+            Self::Context(original) => original.dispatch_call_ext(source, success_ip, opcode_debit),
         }
     }
 }
@@ -839,6 +858,8 @@ pub enum NativeTermControlStep {
     Interrupt,
     /// Resume original bytecode at its exact retained before-instruction source.
     BeforeInstructionDeopt,
+    /// Retire generated execution after a completed call changed source state.
+    AfterEffectHandoff,
 }
 
 /// Original one-shot invocation output and caught framework panic.
@@ -1218,6 +1239,97 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         Ok(NativeTermControlResult::Completed { next_ip })
     }
 
+    fn invoke_call_ext_site(
+        &mut self,
+        ordinal: u32,
+        site: dreamvm_native_statepoint::TermControlSite,
+        opcode_debit: u32,
+        poll_before_operation: bool,
+    ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
+        use dreamvm_native_statepoint::{TermControlFlow, TermControlOperation};
+        let TermControlFlow::Operation {
+            operation: TermControlOperation::CallExt,
+            success: Some(success),
+            failure: None,
+        } = site.flow
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let success_ip = self
+            .loan
+            .plan
+            .sites()
+            .get(success as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?
+            .source
+            .offset
+            .index();
+        if !self.loan.original.has_dispatcher_context() {
+            return Ok(NativeTermControlResult::BeforeInstructionDeopt);
+        }
+
+        let epoch = self.epoch;
+        let steps = self.steps;
+        let NativeTermControlLoan {
+            original,
+            plan,
+            binding,
+        } = &mut *self.loan;
+        let plan = *plan;
+        let binding = &*binding;
+        let stop = original.with_term_lexical_context(
+            &mut self.lexical,
+            |process, _terms, workspace, _read_used, request, published, lease, identity_domain| {
+                Self::qualify_site_parts(
+                    plan,
+                    binding,
+                    process,
+                    request,
+                    *published,
+                    ordinal,
+                    opcode_debit,
+                    poll_before_operation,
+                )?;
+                if !matches!(
+                    binding.resolve_instruction(site.source),
+                    Some(Instruction::CallExt { .. })
+                ) {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                if !workspace.is_clear()
+                    || workspace.has_instruction_barrier()
+                    || !lease.belongs_to_vm(identity_domain)
+                    || !request
+                        .owner
+                        .activated_module()
+                        .belongs_to_vm(identity_domain)
+                {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                charge_and_poll_term_site(process, epoch, &site, steps)
+            },
+        )??;
+        if let Some(stop) = stop {
+            return Ok(stop);
+        }
+
+        match original.dispatch_call_ext(site.source, success_ip, opcode_debit) {
+            Ok(NativeCallExtDispatchOutcome::Completed { next_ip }) => {
+                Ok(NativeTermControlResult::Completed { next_ip })
+            }
+            Ok(NativeCallExtDispatchOutcome::Handoff) => {
+                Ok(NativeTermControlResult::AfterEffectHandoff)
+            }
+            Ok(NativeCallExtDispatchOutcome::Pending(error)) => {
+                Ok(NativeTermControlResult::Pending(error))
+            }
+            // The exact original source was charged, but a dispatcher admission
+            // gate declined before entry. Replay it through ordinary dispatch
+            // with that debit still attached to the same source.
+            Err(_) => Ok(NativeTermControlResult::BeforeInstructionDeopt),
+        }
+    }
+
     /// Consume the exact helper obligation and retain every escaping outcome.
     ///
     /// # Errors
@@ -1307,6 +1419,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             }
             self.steps = self.steps.saturating_add(1);
             if matches!(
+                site.flow,
+                dreamvm_native_statepoint::TermControlFlow::Operation {
+                    operation: dreamvm_native_statepoint::TermControlOperation::CallExt,
+                    ..
+                }
+            ) {
+                self.invoke_call_ext_site(ordinal, site, opcode_debit, poll_before_operation)
+            } else if matches!(
                 site.flow,
                 dreamvm_native_statepoint::TermControlFlow::Operation {
                     operation: dreamvm_native_statepoint::TermControlOperation::ExactEqualityGuard,
@@ -1428,6 +1548,12 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             }
             NativeTermControlResult::Pending(error) => {
                 if matches!(
+                    site.flow,
+                    dreamvm_native_statepoint::TermControlFlow::Operation {
+                        operation: dreamvm_native_statepoint::TermControlOperation::CallExt,
+                        ..
+                    }
+                ) || matches!(
                     error,
                     InterpError::MapUpdateSettlementRequested { .. }
                         | InterpError::GetMapElementsSettlementRequested { .. }
@@ -1444,6 +1570,9 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 }
             }
             NativeTermControlResult::Return(_) => NativeTermControlStep::Return,
+            NativeTermControlResult::AfterEffectHandoff => {
+                NativeTermControlStep::AfterEffectHandoff
+            }
             NativeTermControlResult::BudgetBeforeInstruction => NativeTermControlStep::Yield,
             NativeTermControlResult::EpochBeforeInstruction => NativeTermControlStep::Interrupt,
             NativeTermControlResult::HeapCheckPending

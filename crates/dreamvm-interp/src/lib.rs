@@ -31280,9 +31280,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return false;
         }
         let result = match terminal {
-            ResidentStatelessBifStagedTerminal::ReturnArgument(index) => {
-                admission.arguments.get(*index).and_then(|_| self.x_regs.get(*index)).copied()
-            }
+            ResidentStatelessBifStagedTerminal::ReturnArgument(index) => admission
+                .arguments
+                .get(*index)
+                .and_then(|_| self.x_regs.get(*index))
+                .copied(),
             ResidentStatelessBifStagedTerminal::ReturnSmall(value) => {
                 context.small_word(*value).ok()
             }
@@ -31295,7 +31297,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let Some(result) = result else {
             return false;
         };
-        if self.write_process_word(request.destination, result).is_err() {
+        if self
+            .write_process_word(request.destination, result)
+            .is_err()
+        {
             return false;
         }
         let admission = request
@@ -45231,7 +45236,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 || request.resume_ip != self.ip
                 || self.resident_stateless_bif.is_some()
                 || arity != Some(admission.arguments.len())
-                || admission.arguments.iter().any(|word| *word != self.nil_word)
+                || admission
+                    .arguments
+                    .iter()
+                    .any(|word| *word != self.nil_word)
                 || self.x_regs.len() < admission.arguments.len()
             {
                 return Ok(None);
@@ -59135,81 +59143,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &mut fcalls,
             ) {
                 Ok(()) => {
-                    // Immediate-yield-on-self-GC: if the instruction just run was
-                    // an explicit `erlang:garbage_collect/0` or
-                    // `erts_internal:garbage_collect/1`, the BIF armed the
-                    // table-level `pending_self_gc` one-shot. Yield the slot RIGHT
-                    // HERE -- before the following `deallocate` / `return` opcodes
-                    // drop the caller's Y-stack frame -- so the scheduler's
-                    // slot-boundary GC collects with the caller's live X-registers
-                    // and Y-stack intact as roots. This reproduces OTP's
-                    // synchronous `erts_garbage_collect(BIF_P, 0, NULL, 0)` from
-                    // the BIF body (`bif.c`), where frame-rooted heap data survives
-                    // because it IS a root at collection time.
-                    //
-                    // The flag read is a single bool on `ctx.resident_ops` (no per-pid
-                    // HashMap lookup), so this adds one predictable branch per
-                    // instruction. `resume_ip = self.process.ip` is the
-                    // instruction after the GC call (the BIF arm already advanced
-                    // `ip`), so on resume the process continues with the GC done.
-                    //
-                    // Gated on `self.preemptible`: a non-preemptible nested
-                    // context (e.g. a fun invoked inside a higher-order BIF that
-                    // must run to completion within the slot) must not surrender
-                    // the slot mid-flight. The `pending_self_gc` flag and the
-                    // per-process GC request are both left set, so the
-                    // collection still runs at the eventual slot boundary -- just
-                    // without the immediate-yield guarantee, which that rare path
-                    // does not need (its frame is not torn down by a tail
-                    // deallocate before the boundary).
-                    let self_gc = self.preemptible
-                        && self
-                            .proc_ctx
-                            .as_deref_mut()
-                            .is_some_and(|ctx| ctx.resident_ops.take_pending_self_gc());
-                    if self_gc {
-                        // Boundary: flush so `resume_ip` is the post-GC-call ip.
-                        self.process.ip = ip;
-                        self.process.fcalls = fcalls;
-                        self.save_dispatch_module();
-                        return Err(InterpError::Yielded { resume_ip: ip });
-                    }
-                    let system_task = self.preemptible
-                        && self
-                            .proc_ctx
-                            .as_deref_mut()
-                            .is_some_and(|ctx| ctx.resident_ops.take_pending_self_system_task());
-                    if system_task {
-                        self.process.ip = ip;
-                        self.process.fcalls = fcalls;
-                        self.save_dispatch_module();
-                        return Err(InterpError::Yielded { resume_ip: ip });
-                    }
-                    // Synchronous self-exit: `exit(self(), Reason)` armed the
-                    // one-shot in `do_exit_2`. Drain the running process's own
-                    // signal queue NOW so the self-targeted exit takes effect
-                    // before the following opcode -- OTP applies it inside the
-                    // BIF (`exit2_suicide`), so straight-line code after the
-                    // call never runs. A lethal pending signal surfaces as
-                    // `Err(InterpError::Exception)` (the process's exit reason);
-                    // a trapped self-`normal` converts to a mailbox message and
-                    // drains harmlessly. The flag read is a single bool on
-                    // `ctx.resident_ops` (no per-pid lookup), set only by `exit/2` on a
-                    // self target, so the common path pays one false branch.
-                    let self_signal_drain = self
-                        .proc_ctx
-                        .as_deref_mut()
-                        .is_some_and(|ctx| ctx.resident_ops.take_pending_self_signal_drain());
-                    if self_signal_drain {
-                        // Boundary: flush so a signal-driven exit/exception
-                        // unwinds from the live position.
-                        self.process.ip = ip;
-                        self.process.fcalls = fcalls;
-                        if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                            let caller_erl_pid = self.process.pid.clone();
-                            drain_signals(ctx, &caller_erl_pid)?;
-                        }
-                    }
+                    self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
                     continue;
                 }
                 Err(DispatchStop::Step(step)) => {
@@ -59561,10 +59495,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 self.save_dispatch_module();
                                 return Err(InterpError::Yielded { resume_ip: ip });
                             }
-                            let self_signal_drain = self
-                                .proc_ctx
-                                .as_deref_mut()
-                                .is_some_and(|ctx| ctx.resident_ops.take_pending_self_signal_drain());
+                            let self_signal_drain =
+                                self.proc_ctx.as_deref_mut().is_some_and(|ctx| {
+                                    ctx.resident_ops.take_pending_self_signal_drain()
+                                });
                             if self_signal_drain {
                                 if let Some(ctx) = self.proc_ctx.as_deref_mut() {
                                     let caller_erl_pid = self.process.pid.clone();
@@ -59708,6 +59642,48 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 })
             }
         }
+    }
+
+    fn finish_successful_instruction_postlude(
+        &mut self,
+        ip: &mut usize,
+        fcalls: &mut i32,
+    ) -> Result<bool, InterpError> {
+        let self_gc = self.preemptible
+            && self
+                .proc_ctx
+                .as_deref_mut()
+                .is_some_and(|ctx| ctx.resident_ops.take_pending_self_gc());
+        if self_gc {
+            self.process.ip = *ip;
+            self.process.fcalls = *fcalls;
+            self.save_dispatch_module();
+            return Err(InterpError::Yielded { resume_ip: *ip });
+        }
+        let system_task = self.preemptible
+            && self
+                .proc_ctx
+                .as_deref_mut()
+                .is_some_and(|ctx| ctx.resident_ops.take_pending_self_system_task());
+        if system_task {
+            self.process.ip = *ip;
+            self.process.fcalls = *fcalls;
+            self.save_dispatch_module();
+            return Err(InterpError::Yielded { resume_ip: *ip });
+        }
+        let self_signal_drain = self
+            .proc_ctx
+            .as_deref_mut()
+            .is_some_and(|ctx| ctx.resident_ops.take_pending_self_signal_drain());
+        if self_signal_drain {
+            self.process.ip = *ip;
+            self.process.fcalls = *fcalls;
+            if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                let caller_erl_pid = self.process.pid.clone();
+                drain_signals(ctx, &caller_erl_pid)?;
+            }
+        }
+        Ok(self_signal_drain)
     }
 
     /// Save the current module into the process's `dispatch_module` field
@@ -91178,12 +91154,7 @@ mod tests {
             heap.with_term_scope(|mut scope| {
                 let context = dreamvm_process::ProcessTermContext::new(&mut scope);
                 let (target, invocation, _prepared_fixed_atom) = process
-                    .invoke_resident_stateless_bif_in_context(
-                        &mut request,
-                        &context,
-                        &bifs,
-                        &atoms,
-                    )
+                    .invoke_resident_stateless_bif_in_context(&mut request, &context, &bifs, &atoms)
                     .unwrap()
                     .unwrap();
                 if immediate {

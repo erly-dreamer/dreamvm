@@ -252,6 +252,12 @@ pub struct NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P: SchedulingPoli
     published: bool,
 }
 
+pub(super) enum NativeCallExtDispatchOutcome {
+    Completed { next_ip: usize },
+    Handoff,
+    Pending(InterpError),
+}
+
 pub(super) enum NativeLocalCallLexical<'loan> {
     Direct {
         workspace: &'loan mut PreparedLexicalSemanticWorkspace,
@@ -1189,6 +1195,99 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    fn dispatch_native_call_ext(
+        &mut self,
+        request: &NativeLocalCallEntryRequest,
+        published: bool,
+        source: InstructionSource,
+        success_ip: usize,
+        opcode_debit: u32,
+    ) -> Result<NativeCallExtDispatchOutcome, NativeLocalCallEntryRefusal> {
+        self.process
+            .validate_native_local_call_entry_for_owner(request, self.cur_module.owner())?;
+        if published {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if self.process.ip != source.offset.index()
+            || state.source != source
+            || state.paid != Some(opcode_debit)
+            || state.generation != request.generation
+            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+
+        let module = request.owner.shared_dispatch_borrow();
+        let Some(instruction @ Instruction::CallExt { arity, dest }) =
+            module.module().instructions.get(source.offset.index())
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        if P::CostModel::cost(instruction) != opcode_debit {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+
+        let step = match self.op_call_ext(arity, dest, &module) {
+            Ok(step) => step,
+            Err(error) => return Ok(NativeCallExtDispatchOutcome::Pending(error)),
+        };
+        if matches!(step, DispatchStep::Continue) {
+            let mut postlude_ip = self.process.ip;
+            let mut postlude_fcalls = self.process.fcalls;
+            let signal_drained = match self
+                .finish_successful_instruction_postlude(&mut postlude_ip, &mut postlude_fcalls)
+            {
+                Ok(signal_drained) => signal_drained,
+                Err(error) => return Ok(NativeCallExtDispatchOutcome::Pending(error)),
+            };
+            let next_ip = self.process.ip;
+            let same_owner = request.owner.same_owner(self.cur_module.owner());
+            let original_holder_remains = self
+                .process
+                .native_local_call
+                .active
+                .as_ref()
+                .is_some_and(|state| {
+                    state.generation == request.generation
+                        && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                        && state.source == source
+                        && state.paid == Some(opcode_debit)
+                });
+            if same_owner && next_ip == success_ip && original_holder_remains {
+                self.process
+                    .native_local_call
+                    .active
+                    .as_mut()
+                    .expect("validated original native holder")
+                    .paid = None;
+                return Ok(if signal_drained {
+                    NativeCallExtDispatchOutcome::Handoff
+                } else {
+                    NativeCallExtDispatchOutcome::Completed { next_ip }
+                });
+            }
+            if next_ip != source.offset.index() || !same_owner || !original_holder_remains {
+                return Ok(NativeCallExtDispatchOutcome::Handoff);
+            }
+            unreachable!("a completed CallExt must advance or transfer its execution owner");
+        }
+
+        // `DispatchStep::Halt` is emitted by `op_return`, not by the CallExt
+        // funnel. External halt calls use `HaltCaller` and remain an error
+        // outcome, so the ordinary terminal mapping is exhaustive here.
+        let terminal = self.finalize_step(step);
+        match terminal {
+            Err(error) => Ok(NativeCallExtDispatchOutcome::Pending(error)),
+            Ok(_) => unreachable!("CallExt cannot return the process from op_return"),
+        }
+    }
+
     /// Lend a term continuation the exact slot BIF context and current
     /// dispatch owner already held by this dispatcher.
     ///
@@ -1250,6 +1349,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
     NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
 {
+    pub(super) fn dispatch_call_ext(
+        &mut self,
+        source: InstructionSource,
+        success_ip: usize,
+        opcode_debit: u32,
+    ) -> Result<NativeCallExtDispatchOutcome, NativeLocalCallEntryRefusal> {
+        let NativeLocalCallContextLoan {
+            dispatcher,
+            request,
+            published,
+        } = self;
+        dispatcher.dispatch_native_call_ext(request, *published, source, success_ip, opcode_debit)
+    }
+
     fn with_parts<R>(
         &mut self,
         operation: impl FnOnce(
