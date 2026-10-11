@@ -5,7 +5,6 @@
 %% a counters result or calls a counters body directly.
 -module(selected_counters_magic_ref).
 -export([retry_new/0, retry_get/0, retry_info/0, retry_badopt/0,
-         retry_add_error/0,
          local_all/0, errors/0,
          cross_sender/1, cross_receiver/1, gc_requester/1,
          send_continue/1, export_counter/1, release_counter/1,
@@ -30,13 +29,6 @@ retry_badopt() ->
         Class:Reason:Stack ->
             [Frame | _] = Stack,
             {Class, Reason, Frame}
-    end.
-
-retry_add_error() ->
-    try counters:add(bogus, 0, foo) of
-        Value -> {unexpected, Value}
-    catch
-        Class:Reason:Stack -> {Class, Reason, Stack}
     end.
 
 local_all() ->

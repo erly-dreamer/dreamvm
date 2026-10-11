@@ -333,19 +333,6 @@ fn run_pinned_otp(function: &str) -> Option<EtfTerm> {
     )
 }
 
-fn caught_exception_source_prefix(term: &EtfTerm) -> (&EtfTerm, &EtfTerm, &[EtfTerm]) {
-    let EtfTerm::Tuple(fields) = term else {
-        panic!("expected caught exception tuple, found {term:?}");
-    };
-    assert_eq!(fields.len(), 3, "caught exception includes class, reason, stack");
-    let EtfTerm::List { elements, tail } = &fields[2] else {
-        panic!("caught exception stack is not a list: {:?}", fields[2]);
-    };
-    assert_eq!(tail.as_ref(), &EtfTerm::Nil, "stack is a proper list");
-    assert!(elements.len() >= 2, "stack includes BIF and fixture frames");
-    (&fields[0], &fields[1], &elements[..2])
-}
-
 #[test]
 fn fixed_ok_classifier_and_private_mutation_commit_are_exact() {
     test_selected_fixed_ok_mutation_admission();
@@ -499,80 +486,6 @@ fn badoption_exception_retries_without_body_or_cost_replay() {
         test_take_selected_counters_observation(),
         ([0; 6], [0; 6], 0, 0)
     );
-}
-
-#[test]
-fn direct_add_exception_retries_once_and_matches_pinned_otp() {
-    assert_eq!(
-        dreamvm_interp::test_take_direct_counters_add_exception_opcode_debit(),
-        None
-    );
-    assert_eq!(
-        test_take_selected_counters_observation(),
-        ([0; 6], [0; 6], 0, 0)
-    );
-    assert_eq!(
-        Scheduler::test_take_direct_counters_add_exception_retry_hits(),
-        0
-    );
-    let Some(otp) = run_pinned_otp("retry_add_error") else {
-        eprintln!("pinned OTP unavailable; direct counters:add error excluded precisely");
-        return;
-    };
-    let mut scenario = Scenario::new();
-    scenario
-        .scheduler
-        .test_force_selected_once_terminal_settlement_retry_after(0);
-    let pid = scenario.spawn("retry_add_error", vec![]);
-    let dream = scenario.drive_until_exit(&pid);
-    // OTP enters this fixture through erl -eval; DREAM starts the exported
-    // fixture directly. Keep the full stack in both terms and compare the
-    // context-independent source prefix. OTP's counters.erl inlines
-    // error_with_info/2 so the public counters:add/3 frame stays on top, and
-    // OTP exception_SUITE's top_of_stacktrace case pins a BIF before its
-    // caller. The next frame here is the fixture callsite; only the ambient
-    // caller tail differs between these entry paths.
-    let (dream_class, dream_reason, dream_frames) = caught_exception_source_prefix(&dream);
-    let (otp_class, otp_reason, otp_frames) = caught_exception_source_prefix(&otp);
-    assert_eq!(
-        (dream_class, dream_reason, dream_frames),
-        (otp_class, otp_reason, otp_frames),
-        "exception class, reason, BIF and fixture frames match OTP; full stacks: DREAM={dream:?}, OTP={otp:?}",
-    );
-    let EtfTerm::Tuple(add_frame) = &dream_frames[0] else {
-        panic!("expected public counters:add frame, found {:?}", dream_frames[0]);
-    };
-    assert_eq!(add_frame[0], atom("counters"));
-    assert_eq!(add_frame[1], atom("add"));
-    let EtfTerm::List { elements: args, tail } = &add_frame[2] else {
-        panic!("counters:add frame lacks its original args: {add_frame:?}");
-    };
-    assert_eq!(tail.as_ref(), &EtfTerm::Nil);
-    assert_eq!(args, &[atom("bogus"), EtfTerm::SmallInteger(0), atom("foo")]);
-    let EtfTerm::Tuple(fixture_frame) = &dream_frames[1] else {
-        panic!("expected fixture caller frame, found {:?}", dream_frames[1]);
-    };
-    assert_eq!(fixture_frame[0], atom(FIXTURE));
-    assert_eq!(fixture_frame[1], atom("retry_add_error"));
-    assert_eq!(
-        Scheduler::test_take_direct_counters_add_exception_retry_hits(),
-        1,
-        "the forced retry occurred in direct counters:add exception settlement",
-    );
-    let (before_opcode_debit, after_opcode_debit, opcode_cost) =
-        dreamvm_interp::test_take_direct_counters_add_exception_opcode_debit()
-            .expect("the direct exception lender records its source debit");
-    assert!(opcode_cost > 0);
-    assert_eq!(
-        after_opcode_debit,
-        before_opcode_debit.saturating_sub(opcode_cost),
-        "direct exception handoff pays the CallExt opcode exactly once",
-    );
-    let mut expected = [0; 6];
-    expected[2] = 1;
-    let observed = test_take_selected_counters_observation();
-    assert_eq!(observed.0, expected, "direct add cost is charged once");
-    assert_eq!(observed.1, expected, "direct add body runs once");
 }
 
 #[test]

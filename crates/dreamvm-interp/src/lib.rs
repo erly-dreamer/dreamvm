@@ -325,15 +325,6 @@ pub fn pinned_erts_version() -> &'static str {
 std::thread_local! {
     static TEST_NEXT_DIRECT_PORT_CALL_ARM_REFUSAL: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
-    static TEST_DIRECT_COUNTERS_ADD_EXCEPTION_OPCODE_DEBIT:
-        std::cell::Cell<Option<(i32, i32, i32)>> = const { std::cell::Cell::new(None) };
-}
-
-/// Take the source-opcode debit observed at direct counters:add exception handoff.
-#[cfg(feature = "test-observability")]
-#[doc(hidden)]
-pub fn test_take_direct_counters_add_exception_opcode_debit() -> Option<(i32, i32, i32)> {
-    TEST_DIRECT_COUNTERS_ADD_EXCEPTION_OPCODE_DEBIT.with(|observation| observation.take())
 }
 
 #[cfg(feature = "test-observability")]

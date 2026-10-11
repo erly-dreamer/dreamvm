@@ -1878,22 +1878,16 @@ sole host `bind(2)` call. The trap owns a fixed private reply and retries its
 destination build from saved bytes, so a refused publication cannot bind the
 socket again.
 
-The selected `counters` rows use the existing resident holder for
-construction, reads, info, `sub/3`, and `put/3`. It retains a portable result
-plan or decided exception across inventory refusal, then resumes settlement
-without charging or invoking native code again. Mutators receive an exact
-prebuilt `ok` word and publish it without fallible construction after the
-callback's allocation-free atomic operation. The callback cannot perform that
-operation until it has installed the matching terminal proof. Eligible
-non-tail `counters:add/3` calls instead borrow the original three X roots in
-their `CallExt` lender after the exact selected-row and hook gates qualify.
-The lender prepares `ok` before the callback, publishes success and advances
-the source once, or sends a value-free exception spec with the original roots
-to canonical scheduler exception construction. The source debit is committed
-before exception handoff, and materialization retries never re-enter the body.
-If direct completion is declined before invocation, the request promotes to
-the resident holder. Abort, fatal exit, and resident teardown retire an
-unpublished MagicRef plan exactly once. Its canonical reference shell and
+The six selected `counters` rows add one purpose-bounded once-terminal inside
+the existing resident holder. `new/2`, `get/2`, and `info/1` retain a rootless
+portable result plan; a decided error retains only its exception spec. On
+inventory refusal the scheduler restores the exact terminal and same-IP
+request, then resumes settlement without charging or invoking native code
+again. Mutators receive an exact prebuilt `ok` word and publish it without
+fallible construction after the callback's allocation-free atomic operation.
+The callback cannot perform that operation until it has installed the matching
+terminal proof. Abort, fatal exit, and resident teardown retire an unpublished
+MagicRef plan exactly once. Its canonical reference shell and
 private counters payload survive cross-owner transfer and collection. A
 recovered selected ETF recipe retains that same payload across admission retry
 without invoking the save hook; after the allocation dies, the same shell

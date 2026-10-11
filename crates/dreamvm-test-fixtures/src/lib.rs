@@ -1251,8 +1251,8 @@ static DREAM_SOCKET_IP_STRUCTURED_OPTS_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/dream_socket_ip_structured_opts_probe.beam");
 
 /// Complete selected lexical counters MagicRef fixture. It covers every public
-/// counters MFA, exact error metadata, a forced direct-add exception retry, and
-/// a payload-bearing reference crossing scheduler homes. `add/3` and `sub/3`
+/// counters MFA, exact error metadata, a forced once-terminal retry, and a
+/// payload-bearing reference crossing scheduler homes. `add/3` and `sub/3`
 /// wrap at 64 bits, while `put/3` accepts only signed 64-bit values. See
 /// `sources/selected_counters_magic_ref.erl`.
 static SELECTED_COUNTERS_MAGIC_REF_BEAM: &[u8] =

@@ -5319,13 +5319,6 @@ impl Scheduler {
         ProcessKernel::test_force_selected_once_terminal_settlement_retry_after(skips);
     }
 
-    /// Take retries injected after a direct counters:add exception was saved.
-    #[cfg(feature = "test-observability")]
-    #[doc(hidden)]
-    pub fn test_take_direct_counters_add_exception_retry_hits() -> usize {
-        ProcessKernel::test_take_direct_counters_add_exception_retry_hits()
-    }
-
     /// Refuse one fully prepared map-size badmap terminal before publication.
     #[cfg(feature = "test-observability")]
     #[doc(hidden)]
