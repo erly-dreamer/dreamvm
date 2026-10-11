@@ -245,6 +245,74 @@ row was not run, and this result does not support product promotion. Raw logs,
 binary copies and the full manifest remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-loop-counter-7715c68a002/`.
 
+### Grouped-operation and source-binding screen, 2026-10-11
+
+The binding and grouped-span candidate passed the same three focused source
+and real-runtime laws with this command, then failed the bounded CPU
+acceptance screen:
+
+```console
+cargo nextest run -p dreamvm-jit-cranelift --features scoped-term-control-jit -E 'test(maintained_call_ext_loop_seals_its_source_atomic_self_tail_edge) | test(real_scheduler_term_call_ext_completes_effect_once_and_hands_off_once) | test(real_scheduler_term_loop_keeps_canonical_call_ext_in_one_invocation)' --no-fail-fast
+```
+
+All three passed, with 155 skipped. Its
+runtime source was frozen at
+`218849d5072ecb7bf332caa8c115d00af8098867`. Builds used the clean
+documentation-only descendant `e9afdd6df3c257a1ad5625aaebbeeba20b5c5bd9`;
+the only path changed from the runtime checkpoint was
+`docs/process/orchestration.md`. The later deletion of the rejected grouped
+trial does not describe the source measured here.
+
+Both builds used workspace default features. The ordinary and candidate
+release commands were:
+
+```console
+cargo build --release -p dreamvm-cli --bin dreamvm
+cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/scoped-term-control-jit
+```
+
+The candidate added only the direct default-off
+`dreamvm-jit-cranelift/scoped-term-control-jit` feature. Neither build used
+`RUSTFLAGS`, encoded Rust flags, PGO, or a production feature change. Binary
+SHA-256 values were
+`fdd3eb7d85de07454f0b28a3b974d28fc37fece1146afca41d59dbf8ed62c23d`
+(ordinary) and
+`36a99ef41f26b669e6d422a9b3a39c452e9a843917204a92ff451ad811fc771a`
+(candidate).
+
+The existing `scripts/perf-counters.sh` ran
+`callext_bif_loop:run(5000000, [0])`, with `REPEAT=3`, pinned to CPU 2. Pair
+order was ordinary/candidate, candidate/ordinary, ordinary/candidate. CPU 2
+was pinned but not isolated. Each invocation compared its plain DREAM result
+with pinned OTP 29.0.5 (`+S 1:1 +sbwt none`); all six checks passed with the
+exact answer `[0]`.
+
+The exact sample commands were:
+
+```console
+taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-counter-218849d5072e/ordinary/dreamvm CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-counter-218849d5072e/candidate/dreamvm CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+```
+
+| Pair | Ordinary total/net task-clock s | Ordinary net instructions/cycles B | Candidate total/net task-clock s | Candidate net instructions/cycles B | Total task-clock change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5.650790 / 5.560200 | 77.724 / 28.557 | 17.519950 / 17.452350 | 220.246 / 89.234 | +210.04% |
+| 2 | 5.600730 / 5.535320 | 77.739 / 28.311 | 17.842590 / 17.776160 | 220.310 / 90.890 | +218.58% |
+| 3 | 5.550320 / 5.484020 | 77.781 / 28.038 | 17.286650 / 17.219810 | 220.284 / 88.057 | +211.45% |
+
+Positive changes denote candidate regressions. The median paired whole-command
+task-clock regression was +211.45%, or 3.11 times the ordinary task-clock.
+Median paired net task-clock, instructions, and cycles regressed by +214.00%,
++183.37%, and +214.06%, respectively. The predeclared gate requires at
+least a 20% whole-command task-clock improvement, so this trial failed. The
+maintained 200-million-iteration row was not run. The grouped-span trial was
+deleted after rejection; this result grants no promotion or product
+performance claim.
+
+Build logs, binary copies, per-pair logs, the answer-check record, and paired
+calculations remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-loop-counter-218849d5072e/`.
+
 ### Current append callers
 
 A separate same-source release with `RUSTFLAGS='-C force-frame-pointers=yes'`

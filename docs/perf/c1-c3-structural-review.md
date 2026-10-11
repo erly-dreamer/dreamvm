@@ -499,64 +499,64 @@ requires every live X argument to be Small. The selected
 lowers the integer body only. It therefore does not deopt once per append
 from generated code; it remains on the bytecode path from entry. The general
 [static compiler's older nil-RHS append helpers](../../crates/dreamvm-jit-cranelift/src/compiler.rs)
-are not the selected production integer provider. The scoped term-control
-path now has a generic non-tail `CallExt` route through the original
+are not the selected production integer provider. The surviving scoped
+term-control path has a generic non-tail `CallExt` route through the original
 Dispatcher. Its focused zero-slot real-fixture law returns `complete` with one
 term invocation, one completed `CallExt`, one user `CallExt` handoff and two
 `CallExt` opcode debits. The law does not assert zero-frame counters. This
 qualifies bounded completion and after-effect handoff for this fixture.
 `scoped-term-control-jit` remains default-off.
 
-The bounded native loop law now enters `run/2` through `call_run/2`, executes
+The retained bounded loop law enters `run/2` through `call_run/2`, executes
 three append calls in one generated invocation, checks the exact accumulator
 and each `CallExt` source debit, and verifies a native guard failure reaches
-`function_clause`. It qualifies this bounded no-collection, no-suspension run
-and its guard-failure handoff, but does not qualify the maintained long-running
-CPU row.
+`function_clause`. This qualifies the bounded no-collection, no-suspension run
+and its guard-failure handoff, but not the maintained long-running CPU row.
 
-It also does not qualify stopping and resuming at an interior member of a
-grouped operation span. In this fixture, the span members are `Allocate`,
-`Move`, and `Deallocate` instructions, all zero-cost under `StandardCost`. Each
-member still reaches its poll path, but these zero debits do not exhaust the
-reduction budget. The debit-bearing `CallExt` and `CallOnly` sites are outside
-the spans. The scheduler uses `LatencyPolicy`, and no existing deterministic
-test control can place the budget boundary inside a span. The real-fixture law
-therefore does not establish interior yield/resume, collection or suspension
-behavior. The span's source-order and per-member resume checks remain static
-evidence.
+The rejected grouped-span trial did not qualify stopping and resuming at an
+interior member. Its `callext_bif_loop` spans covered `Allocate`, `Move`, and
+`Deallocate`, each with zero `StandardCost` debit. Every member still reached
+its poll path, but those zero debits could not exhaust the `LatencyPolicy`
+reduction budget. Debit-bearing `CallExt` and `CallOnly` sites were outside the
+spans. No existing deterministic test control could place the budget boundary
+inside a span. Static source-order and per-member resume checks did not
+establish runtime interior yield/resume, collection, or suspension behavior.
+No grouped operation spans are implemented in the current source.
 
-The same-source five-million counter row now fails the CPU gate: the candidate
-took 3.2525 times the ordinary task-clock and retired 2.9716 times as many
-instructions. The exact comparison and limits are in the
-[performance record](runs/c1-c3-broader-runtime-2026-10-11.md#scoped-term-control-loop-screen-2026-10-11).
-The maintained 200-million row remains unrun. This is the observed whole-row
-regression; no profile attributes a fraction of it to any individual helper.
+The same-source five-million counter row failed the CPU gate. In the first
+screen, the candidate took 3.25 times the ordinary task-clock. After the
+binding-polarity repair, the rejected candidate regressed median paired
+whole-command task-clock by +211.45%, or 3.11 times ordinary. Net task-clock,
+instructions, and cycles also regressed. The fixed gate requires a 20%
+improvement. The exact pair results are in the
+[performance record](runs/c1-c3-broader-runtime-2026-10-11.md#grouped-operation-and-source-binding-screen-2026-10-11).
+The maintained 200-million row was not run. No profile attributes a fraction
+of the measured whole-row regression to any individual helper, and neither
+screen supports promotion.
 
-The source shows the extra work in the current shape. Each operation block in
-the [emitter](../../crates/dreamvm-jit-cranelift/src/execution_word_lowering/term_control.rs)
-calls a helper, the emitted body calls a local thunk, and that thunk calls the
-runtime helper. The [lender](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
-qualifies each source; the Dispatcher helper then rechecks the original
-instruction and debit before sending most operations through canonical
-`dispatch_instr` in
+The surviving generic term-control implementation has a call chain: an
+operation body calls a local thunk, then the runtime helper. Its
+[lender](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
+qualifies each source; the runtime helper rechecks the original instruction
+and debit before canonical `dispatch_instr` in
 [`selected_native_entry.rs`](../../crates/dreamvm-interp/src/selected_native_entry.rs).
-The generated CFG replaces the ordinary `run_slot` source-order loop for its
-bounded region, but it does not remove the canonical per-operation match; it
-adds a call chain before it. ADR 0054 says that reopening this callback for
-every guard is enabling code, not acceptance of the intended structural
-region. This call chain is source-observed additional work, not a measured
-explanation of the 3.25 times task-clock regression.
+This generic path remains private behind the default-off feature. The rejected
+grouped candidate added to it but did not remove canonical per-operation
+dispatch. This source-observed call chain is not a measured explanation of
+either regression.
 
-Do not enlarge the operation inventory or isolate the three Move sites as the
-next intervention. A future candidate must bind immutable source and selected
-BIF service qualification once for a complete loop under the original loan
-and reduce crossings across each semantic run. It must retain per-operation
-debit and polls, the BIF body's per-call cost, dynamic trace, interception,
-breakpoint and epoch gates, owner checks, and after-effect custody. No speed
-estimate follows from this design criterion. The scoped ABI 3 remains a
-private, default-off enabling core; this measurement does not promote it.
+Do not enlarge the operation inventory or isolate the three `Move` sites as
+the next intervention. Any future grouped candidate must bind immutable
+source and selected BIF service qualification once for a complete loop under
+the original loan and reduce crossings across each semantic run. It must
+retain per-operation debit and polls, the BIF body's per-call cost, dynamic
+trace, interception, breakpoint and epoch gates, owner checks, and after-effect
+custody. No speed estimate follows from this design criterion. The scoped ABI
+3 remains a private, default-off enabling core; the rejected grouped trial
+does not promote it.
 
-Cold term entry runs against the original Dispatcher and slot `ProcessBifCtx`.
+Cold term entry in the surviving private ABI 3 core runs against the original
+Dispatcher and slot `ProcessBifCtx`.
 It borrows the process heap and `ResidentOps` for each term operation, then
 releases those borrows before BIF services run. Dispatcher ownership, ordered
 preflight, callback attribution and scheduler settlement remain on their
@@ -568,12 +568,13 @@ existing one-shot terminal after borrower restoration, with exact source and
 paid phase. A committed effect is never replayed. No term words cross the
 native ABI, and no heap loan survives suspension.
 
-The implemented bounded native region is the pinned `callext_bif_loop:run/2` shape:
+The surviving generic loop admits the pinned `callext_bif_loop:run/2` shape:
 `IsInteger`, `IsGe`, `GcBif2` decrement, `Allocate 1`, moves through Y0,
 non-tail `CallExt erlang:'++'/2`, and the lowered atomic `Deallocate 1` plus
-`CallOnly` self-tail edge. The source plan now admits these operations,
+`CallOnly` self-tail edge. The source plan admits these operations,
 frames of at most one slot, and only the provenance-qualified same-function
-backedge. This loop is exercised by the bounded real-fixture law above. Reuse the
+backedge. The bounded real-fixture law exercises that loop. Grouped operation
+spans are deleted. Reuse the
 [existing `IntegerRecursionInitialization` proof](../../crates/dreamvm-native-statepoint/src/integer_recursion_initialization.rs)
 and the [lowered `call_last` provenance law](../../crates/dreamvm-ir/tests/lower_tests.rs)
 rather than adding parallel initialization or lowering authorities.
@@ -583,20 +584,21 @@ suspension, the decrement-error path, and charge and poll each source
 operation and selected BIF cost exactly once. In this fixture Y0 holds the
 decremented small integer, while the heap accumulator is in X0 at the BIF
 poll and X1 at the tail poll. The short loop law therefore does not prove a
-moving heap value in Y0. The real guard-failure case is covered by the
-current law.
+moving heap value in Y0. The retained real guard-failure case covers the
+`function_clause` path.
 Bind immutable source and selected-BIF qualification once per original loan,
 while retaining dynamic trace, intercept, breakpoint, and epoch checks on
 every `CallExt`. The self-tail edge must preserve lowered deallocate/call
 provenance and return to the same loan without per-iteration Task entry or
-rebinding. The current law proves three repeated executions, exact result,
+rebinding. The retained law proves three repeated executions, exact result,
 CallExt debit count, one generated invocation and guard-failure handoff. It
 does not prove root movement or no replay across collection and suspension.
-The same-source 5-million-iteration counter screen completed on 2026-10-11 and
-regressed median paired whole-command task-clock by 225.2451%, failing ADR
+The first same-source 5-million-iteration counter screen completed on
+2026-10-11 and regressed median paired whole-command task-clock by 225.25%.
+The post-binding grouped-operation screen regressed it by 211.45%, failing ADR
 0054's 20% improvement gate. The maintained 200-million-iteration row was not
-run. The bounded zero-slot completion and handoff law also passes, but no
-product performance claim or promotion follows from this regression.
+run. The bounded zero-slot completion and handoff law also passed, but no
+product performance claim or promotion follows from either regression.
 Historical loss identifies missing capability, not recoverable CPU share.
 
 ### P1: construction and import lack a uniform inexpensive success path
