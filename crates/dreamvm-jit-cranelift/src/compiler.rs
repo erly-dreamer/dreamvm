@@ -744,17 +744,6 @@ enum ArtifactEmissionRecipe {
     TermThunk {
         entry_label: u32,
     },
-    CounterLoopEntry {
-        entry_label: u32,
-        body: NativeFunctionIdentity,
-    },
-    CounterLoopBody {
-        entry_label: u32,
-        thunk: NativeFunctionIdentity,
-    },
-    CounterLoopThunk {
-        entry_label: u32,
-    },
     IntegerBody {
         members: Vec<u32>,
         selected_entry: u32,
@@ -1210,9 +1199,6 @@ impl ArtifactEmissionRecipe {
             Self::TermEntry { .. }
             | Self::TermBody { .. }
             | Self::TermThunk { .. }
-            | Self::CounterLoopEntry { .. }
-            | Self::CounterLoopBody { .. }
-            | Self::CounterLoopThunk { .. }
             | Self::IntegerBody { .. }
             | Self::IntegerEntryWrapper { .. }
             | Self::Ordinary { .. }
@@ -1505,9 +1491,6 @@ fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>>
         ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
-        | ArtifactEmissionRecipe::CounterLoopEntry { .. }
-        | ArtifactEmissionRecipe::CounterLoopBody { .. }
-        | ArtifactEmissionRecipe::CounterLoopThunk { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
         | ArtifactEmissionRecipe::Ordinary { .. }
         | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -1684,19 +1667,13 @@ impl ArtifactModuleBindingArena {
             let signature = match &definition.recipe {
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
-                | ArtifactEmissionRecipe::TermThunk { .. }
-                | ArtifactEmissionRecipe::CounterLoopEntry { .. }
-                | ArtifactEmissionRecipe::CounterLoopBody { .. }
-                | ArtifactEmissionRecipe::CounterLoopThunk { .. } => {
+                | ArtifactEmissionRecipe::TermThunk { .. } => {
                     let mut signature = module_backend.make_signature();
                     signature.call_conv = CallConv::SystemV;
                     let (pointers, scalars) = match definition.recipe {
                         ArtifactEmissionRecipe::TermEntry { .. } => (3, 0),
                         ArtifactEmissionRecipe::TermBody { .. } => (4, 1),
                         ArtifactEmissionRecipe::TermThunk { .. } => (4, 3),
-                        ArtifactEmissionRecipe::CounterLoopEntry { .. } => (3, 0),
-                        ArtifactEmissionRecipe::CounterLoopBody { .. } => (4, 0),
-                        ArtifactEmissionRecipe::CounterLoopThunk { .. } => (4, 1),
                         _ => unreachable!(),
                     };
                     signature
@@ -2988,9 +2965,6 @@ fn lower_artifact_definition(
         ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
-        | ArtifactEmissionRecipe::CounterLoopEntry { .. }
-        | ArtifactEmissionRecipe::CounterLoopBody { .. }
-        | ArtifactEmissionRecipe::CounterLoopThunk { .. }
         | ArtifactEmissionRecipe::IntegerBody { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => {
             Err(ArtifactObjectError::IncompatibleRecipe {
@@ -3499,10 +3473,6 @@ fn artifact_abi_requirements(
         }
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
-        }
-        NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-            crate::execution_word_lowering::counter_loop_entry_adapter::
-                counter_loop_provider_requirements()
         }
     })
 }
@@ -16921,9 +16891,6 @@ mod tests {
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
                 | ArtifactEmissionRecipe::TermThunk { .. }
-                | ArtifactEmissionRecipe::CounterLoopEntry { .. }
-                | ArtifactEmissionRecipe::CounterLoopBody { .. }
-                | ArtifactEmissionRecipe::CounterLoopThunk { .. }
                 | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
                 | ArtifactEmissionRecipe::Ordinary { .. }
                 | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -18857,115 +18824,6 @@ mod tests {
     }
 
     #[test]
-    fn abi31_counter_loop_provider_emits_its_closed_generated_backedge() {
-        let bifs = BifTable::new();
-        let module = lowered_fixture_module("subsys_counters", &bifs);
-        let head = portable_function_named(&module, "add_loop", 2);
-        let runtime = persistent_test_key(module.metadata.source_identity)
-            .dimensions()
-            .runtime
-            .clone();
-        let prepared =
-            counter_loop_text_provider::PreparedCounterLoopTextArtifactBuild::prepare(
-                &module, head, &bifs, runtime,
-            )
-            .expect("the real counters fixture joins its selected loaded BIF row");
-        assert_eq!(
-            prepared.entry_shape(),
-            (
-                *module
-                    .label_offsets
-                    .get(&head.entry)
-                    .expect("counter loop head label resolves"),
-                2
-            )
-        );
-        let emitted = prepared
-            .emit(1 << 20)
-            .expect("ABI 3.1 product emits within the bounded test object size");
-        let manifest = emitted.artifact.manifest();
-        assert_eq!(
-            manifest.key().dimensions().product,
-            NativeExecutionProduct::ScopedTermControlCounterLoopAbi31
-        );
-        manifest
-            .validate_object(emitted.artifact.object())
-            .expect("closed ABI 3.1 manifest identifies the emitted object");
-        assert_eq!(manifest.definitions().len(), 3);
-        let body = NativeFunctionIdentity::new(
-            head.entry.0,
-            NativeFunctionRole::ScopedTermCounterLoopBody,
-        );
-        let thunk = NativeFunctionIdentity::new(
-            head.entry.0,
-            NativeFunctionRole::ScopedTermCounterLoopOperationThunk,
-        );
-        assert_eq!(
-            manifest
-                .relocations()
-                .iter()
-                .filter(|relocation| relocation.source() == body && relocation.target() == thunk)
-                .count(),
-            3,
-            "prepare, CallExt, and finish are the three generated helper sites"
-        );
-        let roles = [
-            dreamvm_native_statepoint::CounterLoopSiteRole::EntryGuard,
-            dreamvm_native_statepoint::CounterLoopSiteRole::ZeroResult,
-            dreamvm_native_statepoint::CounterLoopSiteRole::ZeroReturn,
-            dreamvm_native_statepoint::CounterLoopSiteRole::FrameAllocate,
-            dreamvm_native_statepoint::CounterLoopSiteRole::SaveReference,
-            dreamvm_native_statepoint::CounterLoopSiteRole::SaveCount,
-            dreamvm_native_statepoint::CounterLoopSiteRole::SetCounterIndex,
-            dreamvm_native_statepoint::CounterLoopSiteRole::SetDelta,
-            dreamvm_native_statepoint::CounterLoopSiteRole::CounterCall,
-            dreamvm_native_statepoint::CounterLoopSiteRole::Decrement,
-            dreamvm_native_statepoint::CounterLoopSiteRole::RestoreReference,
-            dreamvm_native_statepoint::CounterLoopSiteRole::FrameDeallocate,
-            dreamvm_native_statepoint::CounterLoopSiteRole::TailCall,
-        ];
-        let offsets = roles.map(|role| emitted.packet.plan.site(role).offset.index());
-        assert_eq!(
-            offsets.into_iter().collect::<std::collections::BTreeSet<_>>().len(),
-            roles.len(),
-            "each source role names its own original instruction"
-        );
-    }
-
-    #[test]
-    fn abi31_counter_loop_provider_rejects_a_wrong_loaded_bif_row() {
-        let bifs = BifTable::new();
-        let mut module = lowered_fixture_module("subsys_counters", &bifs);
-        let source_plan = dreamvm_native_statepoint::prepare_counter_loop_plan(
-            &module,
-            portable_function_named(&module, "add_loop", 2),
-        )
-        .expect("generic source shape is valid before loaded-BIF matching");
-        let call_offset = source_plan
-            .site(dreamvm_native_statepoint::CounterLoopSiteRole::CounterCall)
-            .offset
-            .index();
-        let wrong_row = test_bif(&bifs, "+");
-        let Some(Instruction::CallExt { dest, .. }) = module.instructions.get_mut(call_offset)
-        else {
-            panic!("the selected source role is the real CallExt instruction");
-        };
-        dest.set_bif_ref(wrong_row);
-        let head = portable_function_named(&module, "add_loop", 2);
-        let runtime = persistent_test_key(module.metadata.source_identity)
-            .dimensions()
-            .runtime
-            .clone();
-        let result = counter_loop_text_provider::PreparedCounterLoopTextArtifactBuild::prepare(
-            &module, head, &bifs, runtime,
-        );
-        let Err(error) = result else {
-            panic!("provider must reject a source handle bound to another row");
-        };
-        assert!(matches!(error, counter_loop_text_provider::CounterLoopTextProviderError::Bif));
-    }
-
-    #[test]
     fn offline_aot_projection_reports_recursive_object_shape_deterministically() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("rec_mutual", &bif_table);
@@ -19106,9 +18964,6 @@ mod tests {
                     ArtifactEmissionRecipe::TermEntry { .. } => "term-entry",
                     ArtifactEmissionRecipe::TermBody { .. } => "term-body",
                     ArtifactEmissionRecipe::TermThunk { .. } => "term-thunk",
-                    ArtifactEmissionRecipe::CounterLoopEntry { .. } => "counter-loop-entry",
-                    ArtifactEmissionRecipe::CounterLoopBody { .. } => "counter-loop-body",
-                    ArtifactEmissionRecipe::CounterLoopThunk { .. } => "counter-loop-thunk",
                     ArtifactEmissionRecipe::IntegerBody { .. } => "integer-body",
                     ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => "integer-wrapper",
                 });
@@ -20290,5 +20145,3 @@ mod tests {
 pub(crate) mod integer_text_provider;
 #[path = "term_text_provider.rs"]
 pub(crate) mod term_text_provider;
-#[path = "counter_loop_text_provider.rs"]
-pub(crate) mod counter_loop_text_provider;

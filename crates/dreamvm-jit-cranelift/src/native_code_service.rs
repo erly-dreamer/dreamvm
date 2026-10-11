@@ -477,8 +477,6 @@ struct AdmissionIdentity {
     canonical: Option<ArtifactKeyDigest>,
     #[cfg(feature = "scoped-term-control-jit")]
     term_head: Option<(usize, u32)>,
-    #[cfg(feature = "scoped-term-control-jit")]
-    counter_loop_head: Option<(usize, u32)>,
 }
 impl AdmissionIdentity {
     fn integer(source: RawBeamSha256) -> Self {
@@ -488,8 +486,6 @@ impl AdmissionIdentity {
             canonical: None,
             #[cfg(feature = "scoped-term-control-jit")]
             term_head: None,
-            #[cfg(feature = "scoped-term-control-jit")]
-            counter_loop_head: None,
         }
     }
 }
@@ -712,8 +708,6 @@ enum SelectedPacket {
     Integer(OwnedIntegerRecursionStatepoints),
     #[cfg(feature = "scoped-term-control-jit")]
     Term(dreamvm_native_statepoint::TermControlPlan),
-    #[cfg(feature = "scoped-term-control-jit")]
-    CounterLoop(crate::compiler::counter_loop_text_provider::CounterLoopArtifactPacket),
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -721,8 +715,6 @@ impl SelectedPacket {
             Self::Integer(packet) => packet.retained_heap_bytes(),
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => packet.retained_heap_bytes(),
-            #[cfg(feature = "scoped-term-control-jit")]
-            Self::CounterLoop(packet) => packet.plan.retained_heap_bytes(),
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -737,14 +729,6 @@ impl SelectedPacket {
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => {
                 packet
-                    .execution()
-                    .bind(module)
-                    .map_err(|_| SelectedBindingError::Source)?;
-            }
-            #[cfg(feature = "scoped-term-control-jit")]
-            Self::CounterLoop(packet) => {
-                packet
-                    .plan
                     .execution()
                     .bind(module)
                     .map_err(|_| SelectedBindingError::Source)?;
@@ -765,23 +749,14 @@ impl SelectedArtifactOwner {
         match self.packet.as_ref()? {
             SelectedPacket::Integer(packet) => Some(packet),
             #[cfg(feature = "scoped-term-control-jit")]
-            SelectedPacket::Term(_) | SelectedPacket::CounterLoop(_) => None,
+            SelectedPacket::Term(_) => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
     fn term_packet(&self) -> Option<&dreamvm_native_statepoint::TermControlPlan> {
         match self.packet.as_ref()? {
             SelectedPacket::Term(packet) => Some(packet),
-            SelectedPacket::Integer(_) | SelectedPacket::CounterLoop(_) => None,
-        }
-    }
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn counter_loop_packet(
-        &self,
-    ) -> Option<&crate::compiler::counter_loop_text_provider::CounterLoopArtifactPacket> {
-        match self.packet.as_ref()? {
-            SelectedPacket::CounterLoop(packet) => Some(packet),
-            SelectedPacket::Integer(_) | SelectedPacket::Term(_) => None,
+            SelectedPacket::Integer(_) => None,
         }
     }
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
@@ -989,104 +964,6 @@ impl StoreState {
                     && entry.identity.term_head == Some((entry_ip, arity))
             })
         })
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn find_counter_loop_head(
-        &self,
-        source: RawBeamSha256,
-        entry_ip: usize,
-        arity: u32,
-    ) -> Option<usize> {
-        #[cfg(test)]
-        TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS
-            .set(TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS.get().saturating_add(1));
-        self.entries.iter().position(|slot| {
-            slot.as_ref().is_some_and(|entry| {
-                entry.identity.source == source
-                    && entry.identity.canonical.is_some()
-                    && entry.identity.counter_loop_head == Some((entry_ip, arity))
-            })
-        })
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn find_term_control_heads(
-        &self,
-        source: RawBeamSha256,
-        entry_ip: usize,
-        arity: u32,
-    ) -> (Option<usize>, Option<usize>) {
-        #[cfg(test)]
-        TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS
-            .set(TERM_CONTROL_HEAD_DIRECTORY_LOOKUPS.get().saturating_add(1));
-        let mut term = None;
-        let mut counter_loop = None;
-        for (index, slot) in self.entries.iter().enumerate() {
-            let Some(entry) = slot.as_ref() else {
-                continue;
-            };
-            if entry.identity.source != source || entry.identity.canonical.is_none() {
-                continue;
-            }
-            if term.is_none() && entry.identity.term_head == Some((entry_ip, arity)) {
-                term = Some(index);
-            }
-            if counter_loop.is_none() && entry.identity.counter_loop_head == Some((entry_ip, arity))
-            {
-                counter_loop = Some(index);
-            }
-            if term.is_some() && counter_loop.is_some() {
-                break;
-            }
-        }
-        (term, counter_loop)
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn counter_loop_artifact_key(
-        &self,
-        index: usize,
-        module: &DreamModule,
-        entry_ip: usize,
-        arity: u32,
-    ) -> Option<ArtifactKeyDigest> {
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return None;
-        };
-        let entry = self.entry(index);
-        if entry.identity.source != source
-            || entry.identity.counter_loop_head != Some((entry_ip, arity))
-        {
-            return None;
-        }
-        let key = entry.identity.canonical?;
-        let EntryState::Owned {
-            artifact_key,
-            product,
-        } = &entry.state
-        else {
-            return None;
-        };
-        if *artifact_key != key {
-            return None;
-        }
-        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
-            return None;
-        };
-        let (Some(packet), Some(text)) = (artifact.counter_loop_packet(), artifact.text.as_ref())
-        else {
-            return None;
-        };
-        let head = module.function_at_ip(entry_ip)?;
-        if head.arity != arity
-            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
-            || packet.plan.execution().source.entry != head.entry
-            || text.qualified_counter_loop_entry(packet).is_none()
-        {
-            return None;
-        }
-        Some(key)
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
@@ -1966,11 +1843,6 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::term_text_provider::PreparedTermTextArtifactBuild,
     },
-    #[cfg(feature = "scoped-term-control-jit")]
-    CounterLoopProduction {
-        source: RawBeamSha256,
-        prepared: crate::compiler::counter_loop_text_provider::PreparedCounterLoopTextArtifactBuild,
-    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -2178,51 +2050,6 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
-    fn request_counter_loop_head(
-        &self,
-        module: &DreamModule,
-        entry_ip: usize,
-        arity: u32,
-        bifs: &BifTable,
-        declaration: VmNativeTextPrebuildDeclaration,
-    ) -> NativeTextRequest {
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return self.inner.reject_invalid_source();
-        };
-        {
-            let state = lock(&self.inner.state);
-            if state.lifecycle != ServiceLifecycle::Open {
-                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
-            }
-        }
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
-        };
-        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
-            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
-        }
-        let prepared = match crate::compiler::counter_loop_text_provider::
-            PreparedCounterLoopTextArtifactBuild::prepare(
-                module,
-                head,
-                bifs,
-                self.inner.plan.runtime().clone(),
-            ) {
-            Ok(prepared) => prepared,
-            Err(crate::compiler::counter_loop_text_provider::CounterLoopTextProviderError::Source(
-                dreamvm_native_statepoint::CounterLoopRejection::Unsupported
-                | dreamvm_native_statepoint::CounterLoopRejection::Initialization,
-            )) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
-            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
-        };
-        self.submit(
-            source,
-            declaration,
-            WorkerBuild::CounterLoopProduction { source, prepared },
-        )
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
     fn selected_term_control_entry_ready(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -2238,50 +2065,18 @@ impl NativeCodeService {
             return false;
         }
 
-        let abi30 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
-        let abi31 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31;
-        let has_no_definitions = |product| {
-            let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
-            state.cold_entries[range].iter().flatten().any(|row| {
-                row.generation.matches(callable)
-                    && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
-            })
-        };
-        // A complete refusal for both products in this exact generation
-        // proves that directory discovery cannot make either route ready.
-        if has_no_definitions(abi30) && has_no_definitions(abi31) {
+        let product = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
+        let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
+        if state.cold_entries[range].iter().flatten().any(|row| {
+            row.generation.matches(callable) && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
+        }) {
+            // A complete refusal in this exact generation proves that
+            // directory discovery cannot make this route ready.
             return false;
         }
-
-        let (term_index, counter_loop_index) =
-            state.find_term_control_heads(source, entry_ip, arity);
-        if counter_loop_index.is_some_and(|index| {
-            state
-                .counter_loop_artifact_key(index, module, entry_ip, arity)
-                .is_some()
-        }) {
-            return true;
-        }
-        term_index.is_some_and(|index| state.term_entry_ready(index, module, entry_ip, arity))
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn counter_loop_artifact_key(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-    ) -> Option<ArtifactKeyDigest> {
-        let module = callable.module().module();
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return None;
-        };
-        let state = lock(&self.inner.state);
-        if state.lifecycle != ServiceLifecycle::Open {
-            return None;
-        }
-        let index = state.find_counter_loop_head(source, entry_ip, arity)?;
-        state.counter_loop_artifact_key(index, module, entry_ip, arity)
+        state
+            .find_term_head(source, entry_ip, arity)
+            .is_some_and(|index| state.term_entry_ready(index, module, entry_ip, arity))
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
@@ -2317,14 +2112,6 @@ impl NativeCodeService {
                 source,
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
-                counter_loop_head: None,
-            },
-            #[cfg(feature = "scoped-term-control-jit")]
-            WorkerBuild::CounterLoopProduction { prepared, .. } => AdmissionIdentity {
-                source,
-                canonical: Some(prepared.key().digest()),
-                term_head: None,
-                counter_loop_head: Some(prepared.entry_shape()),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -2455,11 +2242,6 @@ impl NativeCodeService {
                     }
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
                         state.find_term_head(source, entry_ip, arity)
-                    }
-                    dreamvm_native_code::NativeExecutionProduct::
-                        ScopedTermControlCounterLoopAbi31 =>
-                    {
-                        state.find_counter_loop_head(source, entry_ip, arity)
                     }
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
@@ -2626,24 +2408,7 @@ impl NativeCodeService {
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
-        self.bind_callable_head_with(code_server, callable, head, None)
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn bind_counter_loop_callable_head(
-        &self,
-        code_server: &mut dreamvm_code_server::CodeServer,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-        expected_key: ArtifactKeyDigest,
-    ) -> Result<CodeBindingLease, SelectedBindingError> {
-        self.bind_callable_head_with(
-            code_server,
-            callable,
-            Some((entry_ip, arity)),
-            Some(expected_key),
-        )
+        self.bind_callable_head_with(code_server, callable, head)
     }
 
     fn bind_callable_head_with(
@@ -2651,7 +2416,6 @@ impl NativeCodeService {
         code_server: &mut dreamvm_code_server::CodeServer,
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
-        counter_loop_key: Option<ArtifactKeyDigest>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
         use SelectedBindingError as Error;
         let source = match callable.module().module().metadata.source_identity {
@@ -2665,25 +2429,13 @@ impl NativeCodeService {
                 return Err(Error::Closed);
             }
             #[cfg(feature = "scoped-term-control-jit")]
-            let index = if let Some(canonical) = counter_loop_key {
-                let (entry_ip, arity) = head.ok_or(Error::Unavailable)?;
-                state
-                    .find_identity(AdmissionIdentity {
-                        source,
-                        canonical: Some(canonical),
-                        term_head: None,
-                        counter_loop_head: Some((entry_ip, arity)),
-                    })
-                    .ok_or(Error::Unavailable)?
-            } else {
-                head.and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
-                    .or_else(|| state.find_entry(source))
-                    .ok_or(Error::Unavailable)?
-            };
+            let index = head
+                .and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
+                .or_else(|| state.find_entry(source))
+                .ok_or(Error::Unavailable)?;
             #[cfg(not(feature = "scoped-term-control-jit"))]
             let index = {
                 let _ = head;
-                let _ = counter_loop_key;
                 state.find_entry(source).ok_or(Error::Unavailable)?
             };
             let identity = state.entry(index).identity;
@@ -2694,10 +2446,6 @@ impl NativeCodeService {
                 },
                 EntryState::Building { .. } => return Err(Error::Unavailable),
             };
-            #[cfg(feature = "scoped-term-control-jit")]
-            if counter_loop_key.is_some() && artifact.counter_loop_packet().is_none() {
-                return Err(Error::Unavailable);
-            }
             let mut generation = None;
             for slot in &state.bindings {
                 let BindingSlot::Owned(binding) = slot else {
@@ -2999,27 +2747,6 @@ fn build_product(
                 SelectedPacket::Term(emitted.packet),
             )
         }
-        #[cfg(feature = "scoped-term-control-jit")]
-        WorkerBuild::CounterLoopProduction { source, prepared } => {
-            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
-            let key = prepared.key().clone();
-            if key.beam() != source {
-                return Err(NativeTextTerminal::InvalidSourceIdentity);
-            }
-            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
-                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
-            })?;
-            let emitted = prepared
-                .emit(max)
-                .map_err(|_| NativeTextTerminal::BackendRejected)?;
-            finish_selected_product(
-                &inner,
-                source,
-                &key,
-                emitted.artifact,
-                SelectedPacket::CounterLoop(emitted.packet),
-            )
-        }
         #[cfg(test)]
         WorkerBuild::Test(build) => {
             let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
@@ -3038,12 +2765,6 @@ fn finish_selected_product(
     let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
         .map_err(|_| NativeTextTerminal::BackendRejected)?;
     if text_artifact_digest(&artifact) != key.digest() {
-        return Err(NativeTextTerminal::BackendRejected);
-    }
-    #[cfg(feature = "scoped-term-control-jit")]
-    if let SelectedPacket::CounterLoop(packet) = &packet
-        && artifact.qualified_counter_loop_entry(packet).is_none()
-    {
         return Err(NativeTextTerminal::BackendRejected);
     }
     let actuals = budget_actuals(&artifact);
@@ -3963,984 +3684,6 @@ mod tests {
         );
         assert_eq!(lock(&service.inner.state).occupied_term_entries, 0);
         drop(construction);
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn assert_counter_loop_head_binding(include_integer_entry: bool) {
-        let mut bifs = BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let plan = production_plan(&bifs);
-        let module = lowered_fixture_module("subsys_counters", &bifs);
-        let head = module
-            .functions
-            .iter()
-            .find(|head| {
-                module
-                    .atom_image
-                    .get(head.name)
-                    .is_some_and(|atom| atom.as_str() == "add_loop")
-            })
-            .expect("real counter-loop fixture head");
-        let entry_ip = *module
-            .label_offsets
-            .get(&head.entry)
-            .expect("counter-loop head has an exact entry IP");
-        let source = match module.metadata.source_identity {
-            BeamSourceIdentity::RawBeam(source) => source,
-            BeamSourceIdentity::Synthetic => panic!("real counter-loop fixture source"),
-        };
-        let mut harness = real_binding_harness(&plan);
-        let service = harness
-            .provider
-            .upgrade()
-            .expect("original lifecycle retains the selected service");
-
-        if include_integer_entry {
-            let waiter = pending(service.submit(
-                source,
-                declaration(plan.limits()),
-                WorkerBuild::Test(TestBuild::Complete {
-                    actual: actual(),
-                    drops: Arc::new(AtomicUsize::new(0)),
-                    panic_before_insert: false,
-                }),
-            ));
-            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-            drop(waiter);
-        }
-
-        let waiter = pending(service.request_counter_loop_head(
-            &module,
-            entry_ip,
-            head.arity,
-            &bifs,
-            declaration(plan.limits()),
-        ));
-        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-        drop(waiter);
-        let counter_identity = {
-            let state = lock(&service.inner.state);
-            let counter_identity = state
-                .entries
-                .iter()
-                .flatten()
-                .find(|entry| {
-                    entry.identity.source == source
-                        && entry.identity.counter_loop_head == Some((entry_ip, head.arity))
-                })
-                .map(|entry| entry.identity)
-                .expect("ABI 3.1 head retains its exact source identity");
-            assert!(matches!(
-                &state
-                    .entry(
-                        state
-                            .find_identity(counter_identity)
-                            .expect("indexed ABI 3.1 row")
-                    )
-                    .state,
-                EntryState::Owned { .. }
-            ));
-            assert_eq!(
-                state.find_entry(source).is_some(),
-                include_integer_entry,
-                "the ordinary integer identity remains independent"
-            );
-            counter_identity
-        };
-
-        publish_real_binding_module(&mut harness, Arc::clone(&module));
-        let module_name = module.module_name().clone();
-        let callable = harness
-            .server
-            .admit_current_module(&module_name)
-            .expect("ordinary exact-generation callable admission");
-        let binding = service
-            .bind_counter_loop_callable_head(
-                &mut harness.server,
-                &callable,
-                entry_ip,
-                head.arity,
-                counter_identity
-                    .canonical
-                    .expect("ABI 3.1 identity has a canonical product key"),
-            )
-            .expect("ABI 3.1 lookup selects its own source head");
-        assert!(binding.matches_activation(&callable));
-        assert!(
-            binding
-                .binding
-                .artifact
-                .as_ref()
-                .and_then(|artifact| artifact.counter_loop_packet())
-                .is_some(),
-            "the selected generation binding retains the ABI 3.1 packet"
-        );
-        assert!(matches!(
-            service.bind_counter_loop_callable_head(
-                &mut harness.server,
-                &callable,
-                entry_ip.saturating_add(1),
-                head.arity,
-                counter_identity
-                    .canonical
-                    .expect("ABI 3.1 identity has a canonical product key"),
-            ),
-            Err(SelectedBindingError::Unavailable)
-        ));
-
-        drop(binding);
-        drop(callable);
-        harness.owner.begin_close();
-        await_closed(&service);
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn abi31_counter_loop_binding_selects_its_head_beside_integer_identity() {
-        assert_counter_loop_head_binding(true);
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn abi31_counter_loop_binding_selects_its_head_without_integer_identity() {
-        assert_counter_loop_head_binding(false);
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    struct CounterLoopFixture {
-        scheduler: dreamvm_sched::Scheduler,
-        activated: Arc<dreamvm_code_server::ActivatedExecutionModule>,
-        add_loop_entry: dreamvm_term::AtomIndex,
-        run: dreamvm_term::AtomIndex,
-        service: Weak<NativeCodeService>,
-        source: RawBeamSha256,
-        counter_entry_ip: usize,
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn real_scheduler_counter_loop_fixture() -> CounterLoopFixture {
-        real_scheduler_counter_loop_fixture_with_test_executor(true)
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn real_scheduler_counter_loop_production_fixture() -> CounterLoopFixture {
-        real_scheduler_counter_loop_fixture_with_test_executor(false)
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn real_scheduler_counter_loop_fixture_with_test_executor(
-        use_counter_loop_test_executor: bool,
-    ) -> CounterLoopFixture {
-        use dreamvm_sched::Scheduler;
-
-        let mut bifs = BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let plan = production_plan(&bifs);
-        let (construction, provider) = if use_counter_loop_test_executor {
-            execution_word_invocation::build_selected_counter_loop_test((*plan).clone())
-        } else {
-            execution_word_invocation::build_selected((*plan).clone())
-        };
-        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
-            std::iter::empty::<(String, String)>(),
-        ));
-        let mut scheduler = Scheduler::with_environment_and_native_code_service(
-            dreamvm_atom_table::AtomTable::default(),
-            bifs,
-            environment,
-            construction,
-        )
-        .expect("qualified real scheduler");
-        let (module, erlang, lists, source, counter_entry_ip) = {
-            let environment = scheduler.arc_environment();
-            let bifs = environment.bifs.bif_table.as_ref();
-            let module = lowered_fixture_module("subsys_counters", bifs);
-            let source = match module.metadata.source_identity {
-                BeamSourceIdentity::RawBeam(source) => source,
-                BeamSourceIdentity::Synthetic => panic!("fixture has raw source identity"),
-            };
-            let head = module
-                .functions
-                .iter()
-                .find(|head| {
-                    module
-                        .atom_image
-                        .get(head.name)
-                        .is_some_and(|atom| atom.as_str() == "add_loop")
-                        && head.arity == 2
-                })
-                .expect("real counter-loop fixture head");
-            let counter_entry_ip = *module
-                .label_offsets
-                .get(&head.entry)
-                .expect("counter-loop head has an exact entry IP");
-            if use_counter_loop_test_executor {
-                let service = provider
-                    .upgrade()
-                    .expect("scheduler retains the original native-code owner");
-                let waiter = pending(service.request_counter_loop_head(
-                    &module,
-                    counter_entry_ip,
-                    head.arity,
-                    bifs,
-                    declaration(plan.limits()),
-                ));
-                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-                drop(waiter);
-            }
-
-            let erlang_bytes = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
-                .expect("pinned OTP erlang module is committed");
-            let erlang_repr = parse_beam(erlang_bytes).expect("parse pinned OTP erlang module");
-            let erlang = Arc::new(lower(&erlang_repr, bifs).expect("lower pinned OTP erlang"));
-            let lists_bytes = dreamvm_test_fixtures::otp_fixture_bytes("lists")
-                .expect("pinned OTP lists module is committed");
-            let lists_repr = parse_beam(lists_bytes).expect("parse pinned OTP lists module");
-            let lists = Arc::new(lower(&lists_repr, bifs).expect("lower pinned OTP lists"));
-            (module, erlang, lists, source, counter_entry_ip)
-        };
-        scheduler
-            .activate_portable_module(erlang)
-            .expect("activate the real erlang:spawn_link/1 wrapper");
-        scheduler
-            .activate_portable_module(lists)
-            .expect("activate the real lists:seq/2 implementation");
-        let activated = scheduler
-            .activate_portable_module(module)
-            .expect("original joined callable publication");
-        let add_loop_entry = scheduler
-            .atom_table()
-            .intern("add_loop_entry")
-            .expect("fixture counter-loop wrapper atom");
-        let run = scheduler
-            .atom_table()
-            .intern("run")
-            .expect("fixture run atom");
-        CounterLoopFixture {
-            scheduler,
-            activated,
-            add_loop_entry,
-            run,
-            service: provider,
-            source,
-            counter_entry_ip,
-        }
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[derive(Debug)]
-    enum CounterLoopTestTerminal {
-        ExitedNormally(erly_etf::Term),
-        ExitedAbnormally(erly_etf::Term),
-        Exception(dreamvm_error::Class, erly_etf::Term),
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn run_counter_loop_entry(
-        fixture: &mut CounterLoopFixture,
-        function: dreamvm_term::AtomIndex,
-        args: &[erly_etf::Term],
-    ) -> CounterLoopTestTerminal {
-        use dreamvm_sched::{RunResult, SchedulerExitReason};
-
-        let entry = fixture
-            .scheduler
-            .prepare_selected_direct_entry(function, args)
-            .expect("original direct entry");
-        let pid = fixture
-            .scheduler
-            .try_spawn_activated_boot_driver(Arc::clone(&fixture.activated), entry)
-            .expect("original CLI boot-driver entry");
-        for _ in 0..50_000 {
-            match fixture.scheduler.run_one() {
-                RunResult::Exited(owner, reason, value) if owner == pid => {
-                    match reason {
-                        SchedulerExitReason::Abnormal(reason) => {
-                            return CounterLoopTestTerminal::ExitedAbnormally(
-                                dreamvm_etf::owned_to_etf(reason)
-                                    .expect("abnormal reason projects to ETF"),
-                            );
-                        }
-                        SchedulerExitReason::Normal => {}
-                    }
-                    return CounterLoopTestTerminal::ExitedNormally(
-                        dreamvm_etf::owned_to_etf(value).expect("original selected result"),
-                    );
-                }
-                RunResult::Exception(owner, error) if owner == pid => {
-                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
-                    else {
-                        panic!("original owned exception: {error:?}")
-                    };
-                    let (class, _, reason, _) = exception.into_parts();
-                    return CounterLoopTestTerminal::Exception(
-                        class,
-                        dreamvm_etf::owned_to_etf(reason)
-                            .expect("original exception reason projects to ETF"),
-                    );
-                }
-                _ => {}
-            }
-        }
-        panic!("real counter-loop fixture did not finish within its scheduler bound");
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn counter_loop_product_state(fixture: &CounterLoopFixture) -> Result<(), String> {
-        let Some(service) = fixture.service.upgrade() else {
-            return Err("native-code service dropped".to_owned());
-        };
-        let state = lock(&service.inner.state);
-        let cold_row = state.cold_entries[cold_product_range(
-            &state.cold_entries,
-            fixture.source,
-            fixture.counter_entry_ip,
-            2,
-            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31,
-        )]
-        .iter()
-        .flatten()
-        .next()
-        .map(|row| {
-            let policy = match row.policy {
-                ColdEntryPolicy::Observing => "Observing",
-                ColdEntryPolicy::Pending => "Pending",
-                ColdEntryPolicy::InterpreterOnly => "InterpreterOnly",
-                ColdEntryPolicy::NoDefinitions => "NoDefinitions",
-            };
-            format!("{policy}/{}", row.count)
-        })
-        .unwrap_or_else(|| "absent".to_owned());
-        let Some(index) = state.find_counter_loop_head(fixture.source, fixture.counter_entry_ip, 2)
-        else {
-            return Err(format!("ABI31 admission absent; cold={cold_row}"));
-        };
-        match &state.entry(index).state {
-            EntryState::Building { .. } => Err(format!("ABI31 build pending; cold={cold_row}")),
-            EntryState::Owned { product, .. } => {
-                let ready = product
-                    .artifact
-                    .as_ref()
-                    .is_some_and(|artifact| match artifact {
-                        StoredArtifact::Production(artifact) => {
-                            artifact.counter_loop_packet().is_some()
-                        }
-                        #[cfg(test)]
-                        StoredArtifact::Test(_) => false,
-                    });
-                if ready {
-                    Ok(())
-                } else {
-                    Err(format!("ABI31 packet unavailable; cold={cold_row}"))
-                }
-            }
-        }
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn wait_for_counter_loop_product(fixture: &CounterLoopFixture) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        loop {
-            match counter_loop_product_state(fixture) {
-                Ok(()) => return,
-                Err(state) => assert!(
-                    std::time::Instant::now() < deadline,
-                    "normal Executor did not finish its naturally submitted ABI31 build: {state}"
-                ),
-            }
-            std::thread::sleep(std::time::Duration::from_millis(1));
-        }
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn real_scheduler_counter_loop_generated_invocation() {
-        let mut fixture = real_scheduler_counter_loop_fixture();
-
-        execution_word_invocation::reset_counter_loop_test_observation();
-        crate::execution_word_lowering::counter_loop_invocation::
-            reset_generated_counter_loop_entries();
-        let run = fixture.run.clone();
-        let result = run_counter_loop_entry(
-            &mut fixture,
-            run,
-            &[
-                erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::SmallInteger(7),
-            ],
-        );
-        let CounterLoopTestTerminal::ExitedNormally(actual) = result else {
-            panic!("real generated counter fixture did not return normally");
-        };
-        assert_eq!(
-            actual,
-            erly_etf::Term::Tuple(vec![
-                erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::SmallInteger(7),
-                erly_etf::Term::SmallInteger(7),
-            ])
-        );
-        let admission = execution_word_invocation::counter_loop_test_observation();
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
-            ) > 0,
-            "the scheduler entered the sealed generated ABI 3.1 graph; admission {admission:?}"
-        );
-        assert_eq!(
-            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls(),
-            7,
-            "all fixture counter updates commit in the generated graph"
-        );
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::
-                completed_counter_loop_backedges()
-                > 0,
-            "the generated graph completes a native loop backedge"
-        );
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn real_scheduler_counter_loop_production_executor_selects_generated_region() {
-        let mut fixture = real_scheduler_counter_loop_production_fixture();
-        const UPDATES: i32 = 512;
-        execution_word_invocation::reset_counter_loop_test_observation();
-        crate::execution_word_lowering::counter_loop_invocation::
-            reset_generated_counter_loop_entries();
-
-        let run = fixture.run.clone();
-        let result = run_counter_loop_entry(
-            &mut fixture,
-            run,
-            &[
-                erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::Integer(UPDATES),
-            ],
-        );
-        assert!(matches!(
-            &result,
-            CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Tuple(fields))
-                if fields == &vec![
-                    erly_etf::Term::SmallInteger(1),
-                    erly_etf::Term::Integer(UPDATES),
-                    erly_etf::Term::Integer(UPDATES),
-                ]
-        ));
-        wait_for_counter_loop_product(&fixture);
-        execution_word_invocation::reset_counter_loop_test_observation();
-        crate::execution_word_lowering::counter_loop_invocation::
-            reset_generated_counter_loop_entries();
-        const WARM_UPDATES: i32 = 7;
-        let run = fixture.run.clone();
-        let result = run_counter_loop_entry(
-            &mut fixture,
-            run,
-            &[
-                erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::SmallInteger(WARM_UPDATES as u8),
-            ],
-        );
-        assert!(matches!(
-            &result,
-            CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Tuple(fields))
-                if fields == &vec![
-                    erly_etf::Term::SmallInteger(1),
-                    erly_etf::Term::SmallInteger(WARM_UPDATES as u8),
-                    erly_etf::Term::SmallInteger(WARM_UPDATES as u8),
-                ]
-        ));
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
-            ) > 0,
-            "the production Executor nominates and enters the exact ABI 3.1 artifact"
-        );
-        assert_eq!(
-            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls(),
-            u64::try_from(WARM_UPDATES).expect("positive fixture update count"),
-            "the warm production route commits every counter update in generated execution"
-        );
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::
-                completed_counter_loop_backedges()
-                > 0,
-            "the production route completes a generated native backedge"
-        );
-        assert_eq!(
-            execution_word_invocation::counter_loop_test_observation().native_returns,
-            1,
-            "the warm production route returns through the generated source guard"
-        );
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn real_scheduler_counter_loop_zero_and_unsupported_counts_fall_back_before_bif() {
-        let mut fixture = real_scheduler_counter_loop_fixture();
-        let invalid_reference = erly_etf::Term::SmallInteger(17);
-        let below_fixnum_min = erly_etf::Term::BigInt(erly_etf::BigInt {
-            sign: erly_etf::Sign::Negative,
-            digits: (dreamvm_term::fixnum::FIXNUM_MIN - 1)
-                .unsigned_abs()
-                .to_le_bytes()
-                .to_vec(),
-        });
-        let cases = [
-            ("negative", erly_etf::Term::Integer(-1)),
-            (
-                "fixnum minimum",
-                erly_etf::Term::BigInt(erly_etf::BigInt {
-                    sign: erly_etf::Sign::Negative,
-                    digits: dreamvm_term::fixnum::FIXNUM_MIN
-                        .unsigned_abs()
-                        .to_le_bytes()
-                        .to_vec(),
-                }),
-            ),
-            ("outside small-integer range", below_fixnum_min),
-        ];
-
-        execution_word_invocation::reset_counter_loop_test_observation();
-        crate::execution_word_lowering::counter_loop_invocation::
-            reset_generated_counter_loop_entries();
-        let add_loop_entry = fixture.add_loop_entry.clone();
-        let zero = run_counter_loop_entry(
-            &mut fixture,
-            add_loop_entry,
-            &[invalid_reference.clone(), erly_etf::Term::SmallInteger(0)],
-        );
-        assert!(matches!(
-            &zero,
-            CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Atom(atom))
-                if atom.as_str() == "ok"
-        ));
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
-            ) > 0,
-            "zero reaches the generated source guard"
-        );
-        assert_eq!(
-            crate::execution_word_lowering::counter_loop_invocation::counter_loop_call_attempts(),
-            0,
-            "the zero clause does not read or call with its invalid reference"
-        );
-        assert_eq!(
-            execution_word_invocation::counter_loop_test_observation().native_returns,
-            1,
-            "zero executes the generated source guard and returns before the BIF"
-        );
-
-        for (name, count) in cases {
-            execution_word_invocation::reset_counter_loop_test_observation();
-            crate::execution_word_lowering::counter_loop_invocation::
-                reset_generated_counter_loop_entries();
-            let add_loop_entry = fixture.add_loop_entry.clone();
-            let result = run_counter_loop_entry(
-                &mut fixture,
-                add_loop_entry,
-                &[invalid_reference.clone(), count],
-            );
-            assert!(
-                matches!(
-                    &result,
-                    CounterLoopTestTerminal::Exception(
-                        dreamvm_error::Class::Error,
-                        erly_etf::Term::Atom(atom),
-                    ) if atom.as_str() == "badarg"
-                ),
-                "ordinary bytecode preserves the badarg for {name}: {result:?}"
-            );
-            assert!(
-                crate::execution_word_lowering::counter_loop_invocation::
-                    generated_counter_loop_entries()
-                    > 0,
-                "{name} is checked by the selected generated entry"
-            );
-            assert_eq!(
-                crate::execution_word_lowering::counter_loop_invocation::counter_loop_call_attempts(
-                ),
-                0,
-                "{name} falls back before invoking counters:add/3"
-            );
-            assert_eq!(
-                crate::execution_word_lowering::counter_loop_invocation::
-                    committed_counter_loop_calls(),
-                0,
-                "{name} has no generated counter effect"
-            );
-        }
-
-        execution_word_invocation::reset_counter_loop_test_observation();
-        crate::execution_word_lowering::counter_loop_invocation::
-            reset_generated_counter_loop_entries();
-        let add_loop_entry = fixture.add_loop_entry.clone();
-        let result = run_counter_loop_entry(
-            &mut fixture,
-            add_loop_entry,
-            &[invalid_reference, erly_etf::Term::SmallInteger(1)],
-        );
-        assert!(
-            matches!(
-                &result,
-                CounterLoopTestTerminal::Exception(
-                    dreamvm_error::Class::Error,
-                    erly_etf::Term::Atom(atom),
-                ) if atom.as_str() == "badarg"
-            ),
-            "a selected callback error retains the Error class and badarg reason: {result:?}"
-        );
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
-            ) > 0,
-            "positive count enters the generated graph before the callback error"
-        );
-        assert_eq!(
-            crate::execution_word_lowering::counter_loop_invocation::counter_loop_call_attempts(),
-            1,
-            "the selected counters:add/3 callback is invoked once"
-        );
-        assert_eq!(
-            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls(),
-            0,
-            "invalid reference fails before a counter update commits"
-        );
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn real_scheduler_counter_loop_after_effect_yield_does_not_replay_update() {
-        let mut fixture = real_scheduler_counter_loop_fixture();
-        const UPDATES: i64 = 5_000;
-        execution_word_invocation::reset_counter_loop_test_observation();
-        crate::execution_word_lowering::counter_loop_invocation::
-            reset_generated_counter_loop_entries();
-
-        let run = fixture.run.clone();
-        let result = run_counter_loop_entry(
-            &mut fixture,
-            run,
-            &[
-                erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::Integer(UPDATES as i32),
-            ],
-        );
-        assert!(matches!(
-            &result,
-            CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Tuple(fields))
-                if fields == &vec![
-                erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::Integer(UPDATES as i32),
-                erly_etf::Term::Integer(UPDATES as i32),
-            ]
-        ));
-
-        let admission = execution_word_invocation::counter_loop_test_observation();
-        assert!(
-            admission.after_effect_yields > 0,
-            "the generated call crossed a real post-effect reduction boundary: {admission:?}"
-        );
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls()
-                > 0,
-            "the selected callback committed in generated code"
-        );
-        assert!(
-            crate::execution_word_lowering::counter_loop_invocation::
-                completed_counter_loop_backedges()
-                > 0,
-            "the emitted loop completed a native backedge"
-        );
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn abi31_counter_loop_binding_selects_exact_key_for_duplicate_source_head() {
-        let mut bifs = BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let mut alternate_bifs = BifTable::with_capabilities(&["clock"]);
-        alternate_bifs.extend_process_bif_resolver();
-        let plan = production_plan(&bifs);
-        let module = lowered_fixture_module("subsys_counters", &bifs);
-        let head = module
-            .functions
-            .iter()
-            .find(|head| {
-                module
-                    .atom_image
-                    .get(head.name)
-                    .is_some_and(|atom| atom.as_str() == "add_loop")
-            })
-            .expect("real counter-loop fixture head");
-        let entry_ip = *module
-            .label_offsets
-            .get(&head.entry)
-            .expect("counter-loop head has an exact entry IP");
-        let source = match module.metadata.source_identity {
-            BeamSourceIdentity::RawBeam(source) => source,
-            BeamSourceIdentity::Synthetic => panic!("real counter-loop fixture source"),
-        };
-        let mut harness = real_binding_harness(&plan);
-        let service = harness
-            .provider
-            .upgrade()
-            .expect("original lifecycle retains the selected service");
-
-        for table in [&bifs, &alternate_bifs] {
-            let waiter = pending(service.request_counter_loop_head(
-                &module,
-                entry_ip,
-                head.arity,
-                table,
-                declaration(plan.limits()),
-            ));
-            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-            drop(waiter);
-        }
-
-        let selections = {
-            let state = lock(&service.inner.state);
-            let selections: Vec<_> = state
-                .entries
-                .iter()
-                .flatten()
-                .filter(|entry| {
-                    entry.identity.source == source
-                        && entry.identity.counter_loop_head == Some((entry_ip, head.arity))
-                })
-                .map(|entry| {
-                    let EntryState::Owned { product, .. } = &entry.state else {
-                        panic!("both exact ABI 3.1 products are owned");
-                    };
-                    let Some(StoredArtifact::Production(artifact)) = product.artifact.as_ref()
-                    else {
-                        panic!("ABI 3.1 product retains its production owner");
-                    };
-                    let packet = artifact
-                        .counter_loop_packet()
-                        .expect("ABI 3.1 product retains its exact packet");
-                    (entry.identity, packet.commitment)
-                })
-                .collect();
-            assert_eq!(selections.len(), 2, "both canonical BIF identities coexist");
-            assert_ne!(
-                selections[0].0.canonical, selections[1].0.canonical,
-                "different loaded BIF tables produce distinct artifact keys"
-            );
-            assert_ne!(
-                selections[0].1, selections[1].1,
-                "the retained packet commitment includes its selected BIF table"
-            );
-            selections
-        };
-
-        publish_real_binding_module(&mut harness, Arc::clone(&module));
-        let module_name = module.module_name().clone();
-        let callable = harness
-            .server
-            .admit_current_module(&module_name)
-            .expect("ordinary exact-generation callable admission");
-        // One native generation owner retains the sole grant while distinct
-        // exact artifact views select their own keys and packets.
-        let mut selections = selections.into_iter();
-        let (first_identity, first_commitment) =
-            selections.next().expect("first source-head product");
-        let (second_identity, second_commitment) =
-            selections.next().expect("second source-head product");
-        let first_key = first_identity
-            .canonical
-            .expect("first ABI 3.1 identity has its canonical artifact key");
-        let second_key = second_identity
-            .canonical
-            .expect("second ABI 3.1 identity has its canonical artifact key");
-        let first = service
-            .bind_counter_loop_callable_head(
-                &mut harness.server,
-                &callable,
-                entry_ip,
-                head.arity,
-                first_key,
-            )
-            .expect("first exact canonical identity selects its ABI 3.1 product");
-        let mut foreign = real_binding_harness(&plan);
-        let before_foreign_view = service.snapshot();
-        assert!(matches!(
-            service.bind_counter_loop_callable_head(
-                &mut foreign.server,
-                &callable,
-                entry_ip,
-                head.arity,
-                second_key,
-            ),
-            Err(SelectedBindingError::Generation(
-                dreamvm_code_server::NativeGenerationBindingRejection::ForeignService
-            ))
-        ));
-        let after_foreign_view = service.snapshot();
-        assert_eq!(
-            after_foreign_view.reservation,
-            before_foreign_view.reservation
-        );
-        assert_eq!(
-            after_foreign_view.product_accounting,
-            before_foreign_view.product_accounting
-        );
-        let second = service
-            .bind_counter_loop_callable_head(
-                &mut harness.server,
-                &callable,
-                entry_ip,
-                head.arity,
-                second_key,
-            )
-            .expect("second exact canonical identity adds a view to the generation owner");
-        assert!(first.matches_activation(&callable));
-        assert!(second.matches_activation(&callable));
-        assert!(!Arc::ptr_eq(&first.binding, &second.binding));
-        assert!(
-            Arc::ptr_eq(
-                first.binding.generation.as_ref().unwrap(),
-                second.binding.generation.as_ref().unwrap()
-            ),
-            "exact artifacts share one generation owner"
-        );
-        let first_artifact = first
-            .binding
-            .artifact
-            .as_ref()
-            .expect("first binding retains its selected artifact owner");
-        assert_eq!(
-            text_artifact_digest(first_artifact.text.as_deref().expect("selected text")),
-            first_key,
-            "first view resolves through its exact canonical product identity"
-        );
-        assert_eq!(
-            first_artifact
-                .counter_loop_packet()
-                .expect("first exact ABI 3.1 packet")
-                .commitment,
-            first_commitment
-        );
-        let second_artifact = second
-            .binding
-            .artifact
-            .as_ref()
-            .expect("second binding retains its selected artifact owner");
-        assert_eq!(
-            text_artifact_digest(second_artifact.text.as_deref().expect("selected text")),
-            second_key,
-            "second view resolves through its exact canonical product identity"
-        );
-        assert_eq!(
-            second_artifact
-                .counter_loop_packet()
-                .expect("second exact ABI 3.1 packet")
-                .commitment,
-            second_commitment
-        );
-        let before_repeat = service.snapshot();
-        let owned_slots_before_repeat = lock(&service.inner.state)
-            .bindings
-            .iter()
-            .filter(|slot| matches!(slot, BindingSlot::Owned(_)))
-            .count();
-        let repeated_second = service
-            .bind_counter_loop_callable_head(
-                &mut harness.server,
-                &callable,
-                entry_ip,
-                head.arity,
-                second_key,
-            )
-            .expect("repeating artifact B reuses its exact view after artifact A");
-        assert!(Arc::ptr_eq(&second.binding, &repeated_second.binding));
-        let after_repeat = service.snapshot();
-        let owned_slots_after_repeat = lock(&service.inner.state)
-            .bindings
-            .iter()
-            .filter(|slot| matches!(slot, BindingSlot::Owned(_)))
-            .count();
-        assert_eq!(owned_slots_after_repeat, owned_slots_before_repeat);
-        assert_eq!(after_repeat.reservation, before_repeat.reservation);
-        assert_eq!(
-            after_repeat.product_accounting,
-            before_repeat.product_accounting
-        );
-        let attached = service.snapshot().product_accounting;
-        assert_eq!(
-            attached.generation_owner_metadata_bytes_created,
-            u64::try_from(size_of::<GenerationBindingOwner>()).unwrap(),
-            "the two artifact views consume one generation-owner admission"
-        );
-        assert_eq!(
-            attached.binding_view_metadata_bytes_created,
-            2 * u64::try_from(size_of::<SelectedBinding>()).unwrap(),
-            "each exact artifact view reserves separate metadata"
-        );
-        assert_eq!(
-            harness
-                .server
-                .prepare_native_generation_binding(
-                    &callable,
-                    service._pairing.as_ref().unwrap().prepare_generation_join(),
-                )
-                .unwrap_err()
-                .reason,
-            dreamvm_code_server::NativeGenerationBindingRejection::AlreadyIssued,
-            "the second artifact view does not consume another generation grant"
-        );
-        drop(first);
-        drop(second);
-        drop(repeated_second);
-        let mut mismatched_digest = *first_key.as_bytes();
-        mismatched_digest[0] ^= 0x80;
-        assert!(matches!(
-            service.bind_counter_loop_callable_head(
-                &mut harness.server,
-                &callable,
-                entry_ip,
-                head.arity,
-                ArtifactKeyDigest::new(mismatched_digest),
-            ),
-            Err(SelectedBindingError::Unavailable)
-        ));
-        assert!(matches!(
-            service.bind_counter_loop_callable_head(
-                &mut harness.server,
-                &callable,
-                entry_ip.saturating_add(1),
-                head.arity,
-                first_key,
-            ),
-            Err(SelectedBindingError::Unavailable)
-        ));
-
-        drop(callable);
-        harness.owner.begin_close();
-        await_closed(&service);
-        let released = service.snapshot().product_accounting;
-        assert_eq!(
-            released.generation_owner_metadata_bytes_created,
-            released.generation_owner_metadata_bytes_released
-        );
-        assert_eq!(
-            released.binding_view_metadata_bytes_created,
-            released.binding_view_metadata_bytes_released
-        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
@@ -6328,132 +5071,30 @@ mod tests {
         let entry_ip = module
             .resolve_function(&erly_symbols::Atom::known("run"), 2)
             .expect("real fixture runner head");
-        let abi30 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
-        let abi31 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31;
-
-        for (product, request) in [
-            (
-                abi30,
-                service.request_term_head(&module, entry_ip, 2, &bifs, declaration(plan.limits())),
-            ),
-            (
-                abi31,
-                service.request_counter_loop_head(
-                    &module,
-                    entry_ip,
-                    2,
-                    &bifs,
-                    declaration(plan.limits()),
-                ),
-            ),
-        ] {
-            assert!(matches!(
-                &request,
-                NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
-            ));
-            for _ in 0..7 {
-                assert!(!service.observe_cold_product_entry(&callable, entry_ip, 2, product));
-            }
-            assert!(service.observe_cold_product_entry(&callable, entry_ip, 2, product));
-            service.observe_cold_product_result(&callable, entry_ip, 2, &request, product);
+        let product = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
+        let request =
+            service.request_term_head(&module, entry_ip, 2, &bifs, declaration(plan.limits()));
+        assert!(matches!(
+            &request,
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+        ));
+        for _ in 0..7 {
+            assert!(!service.observe_cold_product_entry(&callable, entry_ip, 2, product));
         }
+        assert!(service.observe_cold_product_entry(&callable, entry_ip, 2, product));
+        service.observe_cold_product_result(&callable, entry_ip, 2, &request, product);
 
         reset_term_control_head_directory_lookups();
         for _ in 0..8 {
             assert!(!service.selected_term_control_entry_ready(&callable, entry_ip, 2));
-            assert!(!service.observe_cold_product_entry(&callable, entry_ip, 2, abi30));
-            assert!(!service.observe_cold_product_entry(&callable, entry_ip, 2, abi31));
+            assert!(!service.observe_cold_product_entry(&callable, entry_ip, 2, product));
         }
         assert_eq!(
             term_control_head_directory_lookups(),
             0,
-            "both exact product refusals avoid repeated head-directory scans"
+            "an exact ABI 3.0 refusal avoids repeated head-directory scans"
         );
 
-        drop(callable);
-        drop(harness.server);
-        service.close();
-        await_closed(&service);
-    }
-
-    #[cfg(all(feature = "execution-word-jit", feature = "scoped-term-control-jit"))]
-    #[test]
-    fn cold_observations_keep_abi30_and_abi31_product_identity() {
-        let bifs = BifTable::new();
-        let plan = production_plan(&bifs);
-        let module = lowered_fixture_module("fib", &bifs);
-        let mut harness = real_binding_harness(&plan);
-        let service = harness.provider.upgrade().expect("original paired owner");
-        let source = match module.metadata.source_identity {
-            BeamSourceIdentity::RawBeam(source) => source,
-            BeamSourceIdentity::Synthetic => panic!("fixture has raw source identity"),
-        };
-        let head = module.functions.first().expect("fixture has an entry");
-        let entry_ip = *module
-            .label_offsets
-            .get(&head.entry)
-            .expect("fixture entry has an exact instruction pointer");
-        let waiter = pending(service.submit(
-            source,
-            declaration(plan.limits()),
-            WorkerBuild::Test(TestBuild::Complete {
-                actual: actual(),
-                drops: Arc::new(AtomicUsize::new(0)),
-                panic_before_insert: false,
-            }),
-        ));
-        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-        drop(waiter);
-        publish_real_binding_module(&mut harness, Arc::clone(&module));
-        let callable = harness
-            .server
-            .admit_current_module(module.module_name())
-            .expect("original exact callable");
-        let abi30 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
-        let abi31 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31;
-        assert!(!service.observe_cold_product_entry(&callable, entry_ip, head.arity, abi30));
-        assert!(!service.observe_cold_product_entry(&callable, entry_ip, head.arity, abi31));
-        {
-            let mut state = lock(&service.inner.state);
-            assert_eq!(
-                cold_product_range(&state.cold_entries, source, entry_ip, head.arity, abi30).len(),
-                1
-            );
-            assert_eq!(
-                cold_product_range(&state.cold_entries, source, entry_ip, head.arity, abi31).len(),
-                1
-            );
-            assert!(
-                state
-                    .cold_entries
-                    .iter()
-                    .flatten()
-                    .any(|row| { row.product() == abi30 && row.generation.matches(&callable) })
-            );
-            let abi31_index =
-                cold_product_range(&state.cold_entries, source, entry_ip, head.arity, abi31).start;
-            state.cold_entries[abi31_index]
-                .as_mut()
-                .expect("ABI 3.1 retains its own row")
-                .policy = ColdEntryPolicy::Pending;
-        }
-        assert!(!service.observe_cold_product_entry(&callable, entry_ip, head.arity, abi31));
-        {
-            let state = lock(&service.inner.state);
-            let row = state.cold_entries[cold_product_range(
-                &state.cold_entries,
-                source,
-                entry_ip,
-                head.arity,
-                abi31,
-            )
-            .start]
-                .as_ref()
-                .expect("ABI 3.1 row remains present");
-            assert_eq!(row.count, 2);
-            assert!(matches!(row.policy, ColdEntryPolicy::Observing));
-            assert!(row.generation.matches(&callable));
-        }
         drop(callable);
         drop(harness.server);
         service.close();

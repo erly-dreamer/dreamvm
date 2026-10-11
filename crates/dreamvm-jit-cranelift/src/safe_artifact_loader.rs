@@ -192,8 +192,6 @@ enum SafeArtifactLoadError {
     IntegerProductCommitment,
     #[error("selected term artifact ABI or layout differs from this physical provider")]
     TermProductCommitment,
-    #[error("selected counter-loop artifact ABI or layout differs from this physical provider")]
-    CounterLoopProductCommitment,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -1089,11 +1087,6 @@ pub(super) struct TextArtifact {
         dreamvm_native_code::Fingerprint,
         dreamvm_native_code::Fingerprint,
     )>,
-    #[cfg(feature = "scoped-term-control-jit")]
-    counter_loop_commitment: Option<(
-        dreamvm_native_code::Fingerprint,
-        dreamvm_native_code::Fingerprint,
-    )>,
 }
 
 #[cfg(feature = "execution-word-jit")]
@@ -1147,44 +1140,6 @@ impl TextArtifact {
         if self.descriptor.product()
             != dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30
             || identity.role() != dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry
-        {
-            return None;
-        }
-        let definition = self
-            .descriptor
-            .definitions()
-            .iter()
-            .find(|definition| definition.identity() == identity)?;
-        let start = usize::try_from(definition.text_offset()).ok()?;
-        let length = usize::try_from(definition.code_size()).ok()?;
-        if length == 0 {
-            return None;
-        }
-        self.text.bytes().get(start..start.checked_add(length)?)
-    }
-
-    pub(super) fn qualified_counter_loop_entry(
-        &self,
-        packet: &crate::compiler::counter_loop_text_provider::CounterLoopArtifactPacket,
-    ) -> Option<&[u8]> {
-        let (plan, _layout) = self.counter_loop_commitment?;
-        if plan != packet.commitment {
-            return None;
-        }
-        self.counter_loop_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
-            packet.plan.execution().source.entry.0,
-            dreamvm_native_code::NativeFunctionRole::ScopedTermCounterLoopEntry,
-        ))
-    }
-
-    pub(super) fn counter_loop_entry_bytes(
-        &self,
-        identity: dreamvm_native_code::NativeFunctionIdentity,
-    ) -> Option<&[u8]> {
-        if self.descriptor.product()
-            != dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31
-            || identity.role()
-                != dreamvm_native_code::NativeFunctionRole::ScopedTermCounterLoopEntry
         {
             return None;
         }
@@ -4135,26 +4090,9 @@ fn seal_artifact_draft_with_join_mutation(
     } else {
         None
     };
-    #[cfg(feature = "scoped-term-control-jit")]
-    let counter_loop_commitment = if descriptor.product()
-        == dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31
-    {
-        let key = dreamvm_native_code::PersistentArtifactKey::decode_canonical(
-            descriptor.canonical_key(),
-        )
-        .map_err(|_| SafeArtifactLoadError::CounterLoopProductCommitment)?;
-        Some(
-            key.scoped_term_counter_loop_fingerprints()
-                .map_err(|_| SafeArtifactLoadError::CounterLoopProductCommitment)?,
-        )
-    } else {
-        None
-    };
     let artifact = Arc::new(TextArtifact {
         #[cfg(feature = "scoped-term-control-jit")]
         term_commitment,
-        #[cfg(feature = "scoped-term-control-jit")]
-        counter_loop_commitment,
         descriptor,
         text,
         material,
@@ -4433,20 +4371,6 @@ fn load_parts_with_hooks(
                 || manifest.abi() != term_provider_requirements()
             {
                 return Err(SafeArtifactLoadError::TermProductCommitment);
-            }
-        }
-        NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-            use crate::execution_word_lowering::counter_loop_entry_adapter::{
-                counter_loop_provider_layout_fingerprint, counter_loop_provider_requirements,
-            };
-            let (_, layout) = manifest
-                .key()
-                .scoped_term_counter_loop_fingerprints()
-                .map_err(|_| SafeArtifactLoadError::CounterLoopProductCommitment)?;
-            if layout != counter_loop_provider_layout_fingerprint()
-                || manifest.abi() != counter_loop_provider_requirements()
-            {
-                return Err(SafeArtifactLoadError::CounterLoopProductCommitment);
             }
         }
     }

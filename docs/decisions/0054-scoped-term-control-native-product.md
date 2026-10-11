@@ -1,10 +1,10 @@
 # 0054: Select the scoped term-control native product
 
-Status: Accepted (counter-loop selected; feature-gated qualification selected,
-promotion and performance pending)
+Status: Accepted (scoped term-control ABI 3.0 selected; ABI 3.1
+counter-loop qualification rejected)
 Date: 2026-10-10
-Amended 2026-10-11: select bounded counter-loop qualification under ABI 3.1;
-feature-gated normal-executor measurement is allowed, promotion remains pending.
+Amended 2026-10-11: reject the ABI 3.1 counter-loop qualification after its
+full-row measurement failed to establish the required CPU improvement.
 
 Amends: ADRs 0009, 0042 and 0050.
 Relates to: ADRs 0041, 0044, 0049 and 0053.
@@ -184,103 +184,22 @@ VM-local service, generation authority and production RunLease. The broader
 goal still requires every maintained metric to meet its pre-arc or pinned-OTP
 ceiling; product selection or a narrow native gain does not close that goal.
 
-## Amendment 2026-10-11: bounded counter-loop qualification
+## Amendment 2026-10-11: reject counter-loop ABI 3.1
 
-The current ABI 3.0 plan does not describe a two-slot frame, a selected static
-BIF effect, or a backward self-tail edge. A complete counter-loop region
-therefore needs a distinct closed product identity. Keep
-`ExecutionWordIntegerAbi20` and its ABI 2.0 key path unchanged. Keep ABI 3.0's
-encoding and assigned meaning unchanged; it cannot qualify the new plan. The
-current `NativeExecutionProduct` mapping assigns persistent discriminants 1,
-2, and 3, and `from_artifact_discriminant` does not recognize 4. Select 4 for
-this product. Do not retag or reinterpret an existing product.
+A separate ABI 3.1 counter-loop region was implemented behind the existing
+`scoped-term-control-jit` feature and measured on the complete `counters_add`
+row. The same-source +S1 candidate increased retired instructions by 7.8
+percent and reduced cycles by 2.1 percent versus ordinary execution. Paired
+task-clock was 20.129 seconds for the candidate and 20.575 seconds for
+ordinary execution, about a 2.2 percent improvement. It did not establish the
+required 20 percent CPU improvement. The focused real-fixture law proves the
+normal Executor can enter the generated region for a short warm call; ABI 3.1
+activity was not separately established for the full measured row.
 
-Select `ScopedTermControlCounterLoopAbi31`, ABI 3.1, behind
-the existing direct default-off `scoped-term-control-jit` feature. This adds
-no feature, runtime selector, shadow path, owner, or default forwarding. It
-does not change ordinary default execution. The normal `Executor` may
-nominate and enter an exact ready ABI 3.1 artifact in this feature-gated
-composition for runtime qualification and measurement. This does not promote
-the candidate. The new product and distinct plan fingerprint are required
-because the frame and effect contract differ, not to version a benchmark
-function.
-
-Recognize a complete region from loaded `CompilerExecutionIr`, ordered source
-actions, initialized-register proof, and the resolved loaded BIF-table entry.
-The function or module name is not an admission condition. The plan covers
-the zero-count return and the nonzero loop actions: allocate two slots, save
-the count from X1 in Y0 and the reference from X0 in Y1, set the literal BIF
-index and increment in X1/X2, invoke the exact static `counters:add/3`,
-decrement Y0, move Y1 to X0, deallocate, and tail-call the same target. The
-certified backedge remains in this generated region. Other calls to
-`counters:add/3` remain interpreted.
-
-Entry consumes the existing scheduled local-call loan under the original
-`NativeLocalCallLoan`, process term scope, and production `RunLease`. For a
-qualified head, the zero clause returns `ok` before inspecting `Ref`, even
-when `Ref` is invalid. A positive Small count qualifies for the generated
-loop, subject to the source-boundary hook checks below. Negative Small counts,
-including `FIXNUM_MIN`, and non-Small counts decline before the effect;
-ordinary bytecode retains their behavior. For admitted counts, invoke the
-selected BIF once through its checked `BifArgs` from the original term scope
-and canonical BIF-table route. That route remains the sole owner of handle
-and index validation, bounds checks, atomic update, result, and exception
-semantics. Y0/Y1 are canonical roots only while the two-slot frame is
-allocated. Ordinary deallocation removes them before `CallOnly`. X0/X1 carry
-the reference and next count over the backedge. The next iteration allocates
-a frame and saves them again. No native root bank, copied term word, or
-pointer outlives the original loan.
-
-Charge source `CallExt` and `CallOnly` at their original loci using
-`StandardCost` and the selected process scaling. Derive the BIF debit from the
-exact loaded entry through `table.reduction_cost(bif, args)` and checked
-`BifArgs`; apply `P::COST_MULTIPLIER_NUMERATOR` and
-`P::COST_MULTIPLIER_DENOMINATOR` as the selected interpreter route does,
-including its saturating arithmetic. Take and charge `NativeCall` extra
-reductions once with `call.take_extra_reductions()` after dispatch, with the
-same scaling. `GcBif2` retains the current zero fixed arithmetic baseline for
-`erlang:-/2`; do not substitute that BIF's ordinary call cost. For the current
-table and default scaling, the example costs one `CallExt`, one selected
-counter-BIF body reduction (the current table cost is one), and one
-`CallOnly`. Derive these values rather than hard-code them. This does not claim
-to close the recorded OTP BIF-through-`CallExt` parity gap. Keep every original
-poll, epoch check, and bounded step observation.
-
-Preserve original call hooks at their source boundaries. `CallExt` retains
-selected-call trace, ordered interception, and breakpoint dispatch. `CallOnly`
-retains local-call trace, breakpoint, save-calls, and callee admission. The
-untraced loop remains generated. If a live hook needs ordinary dispatch,
-`CallExt` exits before the BIF at its exact source and paid phase. A
-`CallOnly` exit occurs after the completed BIF at its exact source and paid
-phase, and cannot replay that effect.
-
-Unsupported values or failed qualification decline before the effect at the
-original source and paid phase; they do not raise early. For a positive Small
-count, invalid handles or indices take the selected BIF's original pre-update
-exception path. A returned fixed `ok` is retired directly to the exact
-CallExt successor. Every other returned callback outcome retains the original
-paid CallExt request for canonical one-shot settlement at that same source;
-settlement must not redispatch the callback. Any yield or epoch exit after the
-atomic effect publishes canonical words, exact successor, and paid phase. If
-it occurs before subtraction, resumption starts at that subtraction; if it
-occurs after subtraction, resumption starts at the later original source.
-Neither path revisits the completed BIF.
-
-Use plan domain `DREAM.term-control.counter-loop.plan.v1` and layout domain
-`DREAM.term-control.counter-loop.layout.v1`, each followed by a zero byte.
-The plan binds the loaded semantic execution, zero and loop edges, ordered
-source actions, two-slot frame and Y0/Y1 lifetime, exact BIF identity and
-selected implementation fingerprint, source debits and polls, and
-post-effect resume successor. The layout identity binds the actual provider
-prefixes, helper signature, C1 lender, frame transitions, and operation
-outcomes. Artifact admission still requires exact product, plan, and layout
-equality; an ABI 3.0 artifact cannot be retagged or admitted as ABI 3.1.
-
-This amendment selects feature-gated runtime qualification only. Keep the
-existing invocation bridge, C1/C3 owners, and production `RunLease`. Require
-exact fallback and no-replay proofs, pinned-OTP behavior, and integrated
-checks. Before considering promotion, require at least a 20 percent CPU
-improvement on the complete realistic `counters_add` row; a narrow generated
-loop microbenchmark is insufficient. Promotion also requires the broader
-performance basket and preserves the existing default until that evidence and
-review are complete.
+Reject the ABI 3.1 product and remove its product identity, artifact branch,
+source plan, producer, loader path, and invocation route. Do not leave a
+compatibility variant, selector, or shadow authority. Preserve the existing
+integer ABI 2.0 and scoped term-control ABI 3.0 contracts, default behavior,
+VM-local service, generation authority, and production RunLease. The
+feature-gated candidate does not authorize promotion of ABI 3.0 or change its
+separate qualification requirements.

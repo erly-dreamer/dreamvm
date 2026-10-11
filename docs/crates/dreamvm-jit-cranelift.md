@@ -57,20 +57,13 @@ the same-source measurement is qualified and integrated acceptance is pending.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
-The ABI 3.1 counter-loop product is selectable only in builds that directly
-enable `scoped-term-control-jit`. Its normal `Executor` path observes the
-product-specific cold row, prepares the generic complete source plan, and
-enters only an exact ready artifact key for the active callable generation.
-The generated graph borrows the existing C1/C3 lender and production
-`RunLease`; it adds no selector or second authority. Unsupported heads retain
-their product-specific `NoDefinitions` refusal. The default build is
-unchanged. This opt-in route is a measurement candidate, not a promotion: the
-complete realistic `counters_add` row must improve CPU by at least 20 percent.
-A narrow generated-loop microbenchmark is insufficient. Do not inherit an
-earlier experiment's promotion; a later broader performance basket and
-integrated runtime gates remain required. The default scalar external-caller
-park and re-entry path exists, but its qualification remains open under ADR
-0053.
+The scoped term-control runtime product remains ABI 3.0 and feature-gated.
+Counter-loop ABI 3.1 qualification was rejected after the complete realistic
+`counters_add` row failed to establish the required CPU improvement. Its
+product-specific producer and invocation route are removed. The ordinary
+default and integer ABI 2.0 product remain unchanged. The default scalar
+external-caller park and re-entry path exists, but its qualification remains
+open under ADR 0053.
 
 The execution-word compiler emits complete fused small-integer recursion
 bodies and cold publication operations for the existing recursion selection.
@@ -1259,23 +1252,6 @@ The selected counters BIFs execute through lexical interpreter dispatch in
 the ordinary default. The older checked `counters:add/3` helper and its
 generated call-site lowering were retired with the raw counters callbacks.
 
-The statepoint owner has a generic source-plan qualifier for the complete
-counter update and self-tail loop shape. It binds the real source actions,
-effects, frame transitions, and Y-root initialization; the fixture name is not
-an admission key. The private ABI 3.1 text provider independently derives its
-runtime, code, and frame geometry, joins the CallExt to the exact loaded
-`counters:add/3` table-row commitment, emits a closed entry/body/thunk graph,
-and has source-derived emission and rejection laws. The safe loader checks
-that provider product against the retained ABI 3.1 packet. Under the direct
-feature, the production `Executor` nominates through the exact loaded source
-head and product-specific cold row, then rechecks the ready artifact key
-before binding the original generation and entering the generated graph. A
-real scheduler law exercises this route without the test executor or a
-manually prebuilt artifact. The invocation preserves the selected lender's
-cost, hook, interrupt, and paid-resume boundaries. Runtime selection and
-performance acceptance remain opt-in and pending complete-row and broader
-basket evidence.
-
 ### Historical register-storage comparison
 
 The old register-storage tournament source and feature are retired. Its
@@ -1640,9 +1616,7 @@ diagnostic counter. Native-to-native slot calls remain unattributed because
 they provide no equally exact runtime hit signal. The
 `subsys_counters:add_loop/2` fixture retains a stateful external call. Ordinary
 default execution and other call sites keep lexical BIF dispatch in the
-interpreter. The opt-in ABI 3.1 product accepts only the complete
-source-qualified counter loop and invokes its selected BIF through the
-original interpreter lender.
+interpreter.
 
 ## Current boundaries
 
