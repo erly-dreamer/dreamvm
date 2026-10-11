@@ -1185,3 +1185,24 @@ macro logs, exact counter files, and campaign manifest remain outside Git at
 `/home/devuser/dream-main-disk/tmp/luna-ets-index-recycle-mix-screen-cba68ef2d-20261011/`.
 The focused test and fixture-provenance logs remain at
 `/home/devuser/dream-main-disk/tmp/ets-match-index-recycle-20261011/`.
+
+### Active writable COW behavior qualification, 2026-10-11
+
+This qualification reaches source checkpoint `082bd8d09`.
+The bounded `dreamvm-term` selection covers fitting shared appends, fallback
+copying when a shared backing has enough capacity, relocation before
+infallible mutation, and stale or pinned fallback behavior. Three laws passed
+in one focused run. The shared-current law initially exposed a test-fixture
+error: its byte-aligned 520-bit windows used `BitBinary` headers. After the
+fixture used canonical `Binary` headers, that law passed separately. No
+production source changed between those runs.
+
+The existing real-bytecode law
+`private_append_retires_vm_and_detached_result_allocations` also passed. It
+checks writable-binary allocation lifetime across VM retirement and detached
+result use. This qualification is limited to these selected paths; no broad
+interpreter oracle matrix was run. No performance measurement was taken for
+the COW path because its caller activity has not been attributed.
+
+The focused logs remain outside Git at
+`/home/devuser/dream-main-disk/tmp/luna-term-cow-fit-tests-20261011/`.
