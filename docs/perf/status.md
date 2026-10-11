@@ -515,6 +515,35 @@ current GC or construction attribution. Raw
 data and reports remain external under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
 
+### Paired resident-root admission
+
+The paired semantic-root path was measured with the ordinary release built at
+source revision `0e787ff12`, compared with the retained queue-skip release at
+`724f4f0c5`. The later `5962ccb6b` test-only correction changes no release
+code. Both binaries used the unchanged ETF fixture, pinned OTP 29.0.5, CPU 2,
+`+S 1`, and three interleaved `etf_roundtrip` runs at 500 passes. Every run
+passed the pinned OTP equality check for `{85316,2588744882,true}`. The
+paired-root candidate preserves the original term owner and resolves both
+resident roots before publishing either slot.
+
+| Pair | Queue-skip ins / cyc | Paired-root ins / cyc | Queue-skip task-clock:u s | Paired-root task-clock:u s |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 285.756 B / 104.535 B | 272.970 B / 99.012 B | 20.510 | 19.385 |
+| 2 | 285.747 B / 105.226 B | 272.957 B / 98.818 B | 20.688 | 19.357 |
+| 3 | 285.723 B / 105.415 B | 272.951 B / 99.058 B | 20.650 | 19.401 |
+| Median | 285.747 B / 105.226 B | 272.957 B / 99.012 B | 20.650 | 19.385 |
+
+Instructions and cycles are boot-subtracted by the existing script. The
+reported `task-clock:u` values are CPU time, not elapsed wall time; the table
+subtracts each run's DREAM `+S 1` boot task-clock from its full-row task-clock.
+The median full-row CPU reduction is 6.13%, with lower candidate task-clock in
+all three pairs. This is a bounded local gain, not recovery to OTP or the
+historical product ceiling; the broader ETF gap and remaining maintained rows
+are still open. The three single-run pairs are a small sample, and task-clock
+subtraction retains boot-control variability. Binary manifests and raw
+captures remain external under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/yielding-semantic-pair-0e787ff12/`.
+
 Earlier Mix callers identify compound semantics, writable construction and
 file-return/import publication. Historical no-op and full-boot profiles
 expose full-collection successor copying; current publication shares unchanged

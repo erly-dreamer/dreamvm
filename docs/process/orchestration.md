@@ -123,6 +123,16 @@ but Sol medium catches a lookup that stops at the first different artifact
 and allocates duplicate views. Require repeated exact-view reuse and unchanged
 accounting in that regression law, and retain targeted review for custody cuts.
 
+For paired semantic-root admission, keep the brief focused on the paired
+receipt, atomic root publication, singular fallback, and the complete-operation
+threshold. Fresh Luna review caught a test that bypassed the Process producer
+and seeded identity directly; require the real lease-validated producer and a
+fresh fixture that reaches pairing after ordinary singleton admissions. Sol
+medium found that both pending roles must be canonicalized before expanding
+the pair. The focused laws then preceded the bounded interleaved full-row
+measurement; the retained result is a useful local CPU gain, not overall
+performance recovery.
+
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
 adjudicates conflicting findings, and verifies the combined result.
