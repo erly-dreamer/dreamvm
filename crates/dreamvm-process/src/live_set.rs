@@ -1505,6 +1505,52 @@ impl ResolvedRoute {
             .is_some_and(|ingress| ingress.has_staged()))
     }
 
+    /// Freshly observe this pinned row's exact live route without directory
+    /// discovery. The cell is the canonical record for this publication
+    /// generation; closing and movement update the same locked state, while
+    /// the pin prevents its dead tombstone from being reclaimed and reused.
+    pub(crate) fn validate_current_live_route(
+        &self,
+        generation: DirectoryGeneration,
+        epoch: RouteEpoch,
+        home: u16,
+    ) -> Result<(), RouteMigrationError> {
+        if self.generation != generation {
+            return Err(RouteMigrationError::StaleGeneration);
+        }
+        if self.epoch != epoch {
+            return Err(RouteMigrationError::StaleEpoch);
+        }
+        let state = self
+            .cell
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.cell.generation != generation {
+            return Err(RouteMigrationError::StaleGeneration);
+        }
+        let decoded = self
+            .cell
+            .decode(&state)
+            .map_err(|_| RouteMigrationError::CorruptState)?;
+        if decoded.epoch != epoch {
+            return Err(RouteMigrationError::StaleEpoch);
+        }
+        let actual_home = match decoded.phase {
+            ArrivalPhase::PendingSpawn | ArrivalPhase::Active => {
+                decoded.home.ok_or(RouteMigrationError::MissingRoute)?
+            }
+            ArrivalPhase::Moving => return Err(RouteMigrationError::NotActive),
+            ArrivalPhase::Reserved | ArrivalPhase::Closing | ArrivalPhase::Dead => {
+                return Err(RouteMigrationError::NotLive);
+            }
+        };
+        if actual_home != home {
+            return Err(RouteMigrationError::StaleSource);
+        }
+        Ok(())
+    }
+
     pub(crate) fn open_arrival_ingress(&self) -> Result<Arc<ArrivalIngress>, RouteMigrationError> {
         // The installed ingress never changes. Returning it still requires a
         // coherent live-route check, but does not mutate the arrival cell.

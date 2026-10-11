@@ -900,6 +900,14 @@ prepared close before treating an indexed terminal peer as absent. Its live
 route may already be withdrawn; the original close authority validates the
 resident generations, membership, and attachment instead. Other inconsistent
 seats remain structural errors.
+
+An active BEAM RunLease carries its already validated PID route pin into the
+lexical current-resident scope. Each current-owner prevalidation rereads the
+canonical row's locked phase, generation, route epoch, and home, then checks
+the existing Store index, slot, lease membership, and terminal attachment.
+Route-disabled scopes retain ordinary PID lookup, and peer admission
+continues its existing directory validation and restoration checks.
+
 One resident close is a two-phase `CloseTransaction`: the lease claims
 `Closing`, the body's fields are destroyed under per-field containment, the
 directory publishes `Dead`, and the `+P` seat is released exactly once. Peer

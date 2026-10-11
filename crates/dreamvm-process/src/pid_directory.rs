@@ -890,6 +890,40 @@ impl ResolvedPidRoute {
         self.state
     }
 
+    /// Revalidate this pinned row as the exact current live route without
+    /// resolving the PID through the directory again.
+    ///
+    /// Each call reads the canonical row's current locked state. The pin keeps
+    /// that publication generation's row stable, but does not cache liveness
+    /// or grant admission, resident, or movement authority.
+    ///
+    /// # Errors
+    ///
+    /// Rejects a foreign PID, stale generation or epoch, unavailable route,
+    /// movement, or route whose current home differs from `home`.
+    #[doc(hidden)]
+    pub fn validate_current_live_route(
+        &self,
+        pid: &Pid,
+        generation: DirectoryGeneration,
+        epoch: RouteEpoch,
+        home: usize,
+    ) -> Result<(), PidMigrationError> {
+        if self.key.pid() != pid {
+            return Err(PidMigrationError::ForeignPid);
+        }
+        if self.key.directory_generation() != generation {
+            return Err(PidMigrationError::StaleGeneration);
+        }
+        if self.key.route_epoch() != epoch {
+            return Err(PidMigrationError::StaleEpoch);
+        }
+        let home = u16::try_from(home).map_err(|_| PidMigrationError::HomeOutOfRange)?;
+        self.route
+            .validate_current_live_route(generation, epoch, home)
+            .map_err(Into::into)
+    }
+
     /// Observe the exact current route's existing arrival prefix without
     /// installing ingress or taking its move-only owner claim.
     ///
@@ -2029,6 +2063,51 @@ mod tests {
         assert_eq!(
             directory.re_resolve_route(&pending),
             crate::PidRouteRelation::Superseded { current: active }
+        );
+    }
+
+    #[test]
+    fn pinned_current_route_reads_fresh_movement_and_close_state() {
+        let directory = directory(1);
+        let (pid, generation, _) = publish_routed(&directory, 2, PublicationPhase::Active);
+        let original = directory.resolve_route(&pid).expect("active route");
+        let original_epoch = original.key().route_epoch();
+        assert_eq!(
+            original.validate_current_live_route(&pid, generation, original_epoch, 2),
+            Ok(())
+        );
+        assert_eq!(
+            original.validate_current_live_route(&pid, generation, original_epoch, 3),
+            Err(PidMigrationError::StaleSource)
+        );
+
+        let migration = directory
+            .begin_migration(original.clone(), 3)
+            .expect("movement begins");
+        let moving = directory.resolve_route(&pid).expect("moving row");
+        assert_eq!(
+            moving.validate_current_live_route(&pid, generation, moving.key().route_epoch(), 2,),
+            Err(PidMigrationError::NotActive)
+        );
+        drop(migration);
+
+        let restored = directory.resolve_route(&pid).expect("restored route");
+        assert_eq!(
+            restored
+                .validate_current_live_route(&pid, generation, restored.key().route_epoch(), 2,),
+            Ok(())
+        );
+
+        let close_directory = Arc::clone(&directory);
+        let close_pid = pid.clone();
+        std::thread::scope(|scope| {
+            let closer = scope.spawn(|| close_directory.remove(&close_pid));
+            assert!(closer.join().expect("close worker"));
+        });
+        assert_eq!(
+            restored
+                .validate_current_live_route(&pid, generation, restored.key().route_epoch(), 2,),
+            Err(PidMigrationError::NotLive)
         );
     }
 

@@ -14,6 +14,12 @@ movement and corruption refusals. Generic directory callers retain ordinary
 identity terminal checks. The borrowed capability is not a route observer or
 retained liveness proof.
 
+A current-owner route observation may retain a pin to its canonical LiveSet
+arrival cell for one lexical scope. Each use rereads the cell's locked
+generation, phase, route epoch, and home. The pin prevents tombstone
+reclamation but caches no liveness and grants no admission or movement
+authority. Independent PID and peer lookups continue through the directory.
+
 Owner-transfer preadmission stores one cold bounded cohort of original timer
 cancellation controls beside the original Process's armed receive, fiber and
 mailbox-await refs. Each distinct ref retains the original queue sender,
