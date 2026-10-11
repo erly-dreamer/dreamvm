@@ -59080,6 +59080,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             let fcalls_before_instruction = fcalls;
 
+            let native_instruction_already_paid = self
+                .process
+                .native_instruction_already_paid(ip, self.cur_module.owner());
+            let native_call_ext_already_paid = matches!(instr, Instruction::CallExt { .. })
+                && native_instruction_already_paid;
             let semantic_continuation = matches!(
                 instr,
                 Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
@@ -59096,9 +59101,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 || self
                     .process
                     .selected_trace_pattern_call_cost_already_paid(ip)
-                || self
-                    .process
-                    .native_instruction_already_paid(ip, self.cur_module.owner());
+                || native_instruction_already_paid;
 
             let retained_binary_match_debit = self
                 .process
@@ -59335,7 +59338,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Declined,
                     }
                     let inline = (|| -> Result<InlineSettlement, InterpError> {
-                        if !semantic_continuation
+                        if (!semantic_continuation || native_call_ext_already_paid)
                             && let Some(ctx) = self.proc_ctx.as_deref_mut()
                             && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
                                 semantic.workspace.is_clear()
