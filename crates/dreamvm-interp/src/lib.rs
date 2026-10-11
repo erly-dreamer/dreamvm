@@ -7661,6 +7661,7 @@ pub struct ResidentStatelessBifRequest {
     resume_ip: usize,
     target: ResidentBifTarget,
     disposition: ResidentStatelessBifDisposition,
+    direct_process: Option<Pid>,
     site: ResidentStatelessBifSite,
     destination: Register,
     fail: Label,
@@ -7685,6 +7686,7 @@ impl core::fmt::Debug for ResidentStatelessBifRequest {
             .field("resume_ip", &self.resume_ip)
             .field("target", &self.target)
             .field("disposition", &self.disposition)
+            .field("direct_process", &self.direct_process)
             .field("site", &self.site)
             .field("destination", &self.destination)
             .field("fail", &self.fail)
@@ -31255,6 +31257,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 resume_ip,
                 target,
                 disposition: ResidentStatelessBifDisposition::Retained,
+                direct_process: None,
                 site,
                 destination,
                 fail,
@@ -31288,6 +31291,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 resume_ip: self.ip,
                 target: ResidentBifTarget::Stateless(bif),
                 disposition: ResidentStatelessBifDisposition::DirectCountersAdd,
+                direct_process: Some(self.pid.clone()),
                 site: ResidentStatelessBifSite::CallExt,
                 destination: Register::X(0),
                 fail: Label::NO_FAIL,
@@ -32758,6 +32762,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     resume_ip: holder.resume_ip,
                     target,
                     disposition: ResidentStatelessBifDisposition::Retained,
+                    direct_process: None,
                     site,
                     destination: Register::X(0),
                     fail: Label::NO_FAIL,
@@ -33030,6 +33035,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     resume_ip: holder.resume_ip,
                     target,
                     disposition: ResidentStatelessBifDisposition::Retained,
+                    direct_process: None,
                     site,
                     destination: Register::X(0),
                     fail: Label::NO_FAIL,
@@ -44256,6 +44262,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &ResidentStatelessBifRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
         if !request.is_direct_counters_add()
+            || request.direct_process.as_ref() != Some(&self.pid)
+            || request.generation.get().checked_add(1)
+                .and_then(core::num::NonZeroU64::new)
+                != self.next_resident_stateless_bif_generation
+            || self
+                .dispatch_module
+                .as_ref()
+                .is_some_and(|owner| !request.owner.same_owner(owner))
             || !matches!(request.target, ResidentBifTarget::Stateless(_))
             || request.resume_ip != self.ip
             || request.site != ResidentStatelessBifSite::CallExt
@@ -58915,6 +58929,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     )]
                     enum InlineSettlement {
                         Replay,
+                        DirectComplete,
                         Pending(ResidentStatelessBifInvocation),
                         Declined,
                     }
@@ -58937,6 +58952,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 )
                                 .map_err(InterpError::StatelessBifDispatchFailed)?;
                             if let Some((target, invocation, prepared_fixed_atom)) = invocation {
+                                if request.is_direct_counters_add() {
+                                    if matches!(
+                                        &invocation,
+                                        ResidentStatelessBifInvocation::Synchronous {
+                                            terminal:
+                                                ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                                            retained_pins,
+                                        } if retained_pins.is_empty()
+                                            && atom == &erly_symbols::Atom::known("ok")
+                                    ) && let Some((prepared, word)) = prepared_fixed_atom.as_ref()
+                                        && prepared == &erly_symbols::Atom::known("ok")
+                                    {
+                                        self.process
+                                            .finish_direct_counters_add_return(&request, *word)
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        return Ok(InlineSettlement::DirectComplete);
+                                    }
+                                    return Ok(InlineSettlement::Pending(invocation));
+                                }
                                 match invocation {
                                     ResidentStatelessBifInvocation::Synchronous {
                                         terminal:
@@ -59060,6 +59094,34 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             fcalls = self.process.fcalls;
                             continue;
                         }
+                        Ok(InlineSettlement::DirectComplete) => {
+                            // The direct lender paid the BIF cost before its
+                            // once-only body. It now commits the suspended
+                            // CallExt debit and successor without same-IP
+                            // replay through a retained holder.
+                            fcalls = self.process.fcalls.saturating_sub(cost as i32);
+                            ip = self.process.ip;
+                            if self.preemptible
+                                && P::ALLOW_PREEMPTION
+                                && (P::YieldStrategy::should_yield(fcalls)
+                                    || steps >= SLOT_STEP_CAP
+                                    || dreamvm_gc::young_alloc_pressure())
+                            {
+                                self.process.ip = ip;
+                                self.process.fcalls = fcalls;
+                                let receive_candidate_active =
+                                    self.process.has_active_resident_receive_candidate();
+                                if !receive_candidate_active
+                                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
+                                {
+                                    let caller_erl_pid = self.process.pid.clone();
+                                    drain_signals(ctx, &caller_erl_pid)?;
+                                }
+                                self.save_dispatch_module();
+                                return Err(InterpError::Yielded { resume_ip: ip });
+                            }
+                            continue;
+                        }
                         Ok(InlineSettlement::Pending(invocation)) => {
                             self.save_dispatch_module();
                             return Err(InterpError::StatelessBifSettlementReady {
@@ -59078,6 +59140,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // committed. Restore the lexical opcode cost so same-IP
                     // replay bears it exactly once after terminal settlement.
                     self.process.fcalls = fcalls_before_instruction;
+                    let request = if request.is_direct_counters_add() {
+                        match self.process.promote_direct_counters_add_request(request) {
+                            Ok(request) => request,
+                            Err(failure) => {
+                                self.save_dispatch_module();
+                                return Err(InterpError::StatelessBifDispatchFailed(failure));
+                            }
+                        }
+                    } else {
+                        request
+                    };
                     self.save_dispatch_module();
                     return Err(InterpError::StatelessBifDispatchRequested { request });
                 }
@@ -76728,6 +76801,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )? {
                 return Ok(step);
             }
+        }
+        let direct_counters_add = selected_site == ResidentStatelessBifSite::CallExt
+            && arg_count == 3
+            && arity == 3
+            && !is_tail
+            && self.bif_table.is_selected_counters_add(bif_ref)
+            && self.bif_table.entry_view(bif_ref).is_some_and(|entry| {
+                entry.module == "counters"
+                    && entry.function == "add"
+                    && entry.arity == 3
+                    && entry.visibility == dreamvm_bif_traits::BifVisibility::Public
+                    && entry.native_impl == "dreamvm-bif-erlang"
+                    && entry.cost_model.constant() == Some(1)
+                    && entry.resolved_cost_provenance
+                        == dreamvm_bif_traits::ResolvedBifCostProvenance::SourceExplicit
+            })
+            && self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0
+            && self.process.selected_call_trace.is_none()
+            && self.process.selected_completed_call_trace_entry.is_none()
+            && !dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
+            && !dreamvm_bif_erlang::debugger::attached();
+        if direct_counters_add {
+            return self.process.prepare_direct_counters_add_x_prefix(
+                bif_ref,
+                self.cur_module.owner().dispatch_borrow(),
+            );
         }
         self.process.prepare_resident_stateless_bif_x_prefix(
             bif_ref,
