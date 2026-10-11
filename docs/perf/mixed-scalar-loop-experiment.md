@@ -44,8 +44,12 @@ two-slot frame. The window above is based on `callext_bif_loop`; it leaves
 Allocate, Move, Deallocate and CallOnly as separate callbacks, so it does not
 cover this loop.
 
-A counter window would keep Y1 and the effect in the original owner, with at
-least separate original callbacks for each `CallExt` and dynamic `CallOnly`.
+A counter window would keep Y1 and the effect in the original owner, with an
+original callback for every `CallExt`. The current term API also calls back
+for `CallOnly`, but this is not a semantic requirement. Integer lowering
+already emits a charged, polled same-entry self-tail backedge. Folding that
+edge here requires equivalent trace/intercept refusal and live epoch checks,
+plus the counter loop's exact two-slot frame and root publication proof.
 It needs a new private source-span receipt for the paid phase and exact frame
 and scalar publication at stops and callbacks. The original Dispatcher still
 performs every counter effect and postlude with canonical GC roots. Existing
