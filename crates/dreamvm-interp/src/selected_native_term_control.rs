@@ -1479,23 +1479,9 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 Ok(NativeTermControlResult::Completed { next_ip })
             }
             NativeTermOperationDispatchOutcome::Handoff { pending } => {
-                #[cfg(feature = "test-observability")]
-                if matches!(operation, TermControlOperation::IsInteger) {
-                    eprintln!(
-                        "native term operation result: operation={operation:?} source={:?} outcome=Handoff pending={:?}",
-                        site.source, pending,
-                    );
-                }
                 Ok(NativeTermControlResult::AfterEffectHandoff { pending })
             }
             NativeTermOperationDispatchOutcome::Pending(error) => {
-                #[cfg(feature = "test-observability")]
-                if matches!(operation, TermControlOperation::IsInteger) {
-                    eprintln!(
-                        "native term operation result: operation={operation:?} source={:?} outcome=Pending error={error:?}",
-                        site.source,
-                    );
-                }
                 Ok(NativeTermControlResult::Pending(error))
             }
             NativeTermOperationDispatchOutcome::Declined => {
