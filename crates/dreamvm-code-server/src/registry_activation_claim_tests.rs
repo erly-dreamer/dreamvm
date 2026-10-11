@@ -1429,6 +1429,115 @@ fn native_generation_binding_one_shot_and_exact_module_survive_server_close() {
 }
 
 #[test]
+fn native_generation_admission_revalidation_tracks_exact_live_route() {
+    let (mut harness, backend, _service) = native_binding_harness();
+    let name = atom("native_binding_revalidate");
+    publish_native_binding_fixture(&mut harness, name.as_str(), "first");
+    let old_callable = harness.server.admit_current_module(&name).unwrap();
+    let claim = harness
+        .server
+        .prepare_native_generation_binding(&old_callable, backend.prepare_generation_join())
+        .expect("first exact generation grant");
+    let admission = harness
+        .server
+        .finish_native_generation_binding(claim)
+        .expect("first exact generation admission");
+
+    harness
+        .server
+        .revalidate_native_generation_admission(
+            &old_callable,
+            &admission,
+            backend.prepare_generation_join(),
+        )
+        .expect("current route admits a later artifact view");
+    assert_eq!(
+        harness
+            .server
+            .prepare_native_generation_binding(&old_callable, backend.prepare_generation_join())
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::AlreadyIssued,
+        "revalidation consumes no second generation grant"
+    );
+
+    publish_native_binding_fixture(&mut harness, name.as_str(), "replacement");
+    harness
+        .server
+        .revalidate_native_generation_admission(
+            &old_callable,
+            &admission,
+            backend.prepare_generation_join(),
+        )
+        .expect("the exact still-open old route remains callable");
+
+    let PrepareCallablePurge::Prepared(token) = prepare_fixture_purge(&mut harness.server, &name)
+    else {
+        panic!("exact old purge prepares")
+    };
+    assert_eq!(
+        harness
+            .server
+            .revalidate_native_generation_admission(
+                &old_callable,
+                &admission,
+                backend.prepare_generation_join(),
+            )
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::PurgeClosed
+    );
+    let crate::CodePermissionAdmission::Acquired(permission) = harness
+        .server
+        .try_code_permission(crate::CodePermissionPurpose::Mutation)
+    else {
+        panic!("isolated purge abort")
+    };
+    harness
+        .server
+        .abort_old_callable_purge(&permission, &mut Some(token))
+        .expect("abort restores the open old route");
+    permission.release().expect("release purge permission");
+    harness
+        .server
+        .revalidate_native_generation_admission(
+            &old_callable,
+            &admission,
+            backend.prepare_generation_join(),
+        )
+        .expect("revalidation observes the reopened route revision");
+
+    let (mut foreign, _foreign_backend, _foreign_service) = native_binding_harness();
+    publish_native_binding_fixture(&mut foreign, name.as_str(), "first");
+    let foreign_callable = foreign.server.admit_current_module(&name).unwrap();
+    assert_eq!(
+        harness
+            .server
+            .revalidate_native_generation_admission(
+                &foreign_callable,
+                &admission,
+                backend.prepare_generation_join(),
+            )
+            .unwrap_err()
+            .reason,
+        NativeGenerationBindingRejection::ForeignGeneration
+    );
+    let refusal = harness
+        .server
+        .revalidate_native_generation_admission(
+            &old_callable,
+            &admission,
+            _foreign_backend.prepare_generation_join(),
+        )
+        .unwrap_err();
+    assert_eq!(refusal.reason, NativeGenerationBindingRejection::ForeignService);
+    harness
+        .server
+        .revalidate_native_generation_admission(&old_callable, &admission, refusal.request)
+        .expect("foreign-service refusal preserves the fresh request");
+}
+
+#[test]
 fn native_generation_binding_foreign_service_refusal_preserves_request() {
     let (mut first, backend, _first_service) = native_binding_harness();
     let (mut second, _other_backend, _second_service) = native_binding_harness();

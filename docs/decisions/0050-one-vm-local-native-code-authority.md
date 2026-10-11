@@ -60,8 +60,13 @@ The service owns:
 
 - one bounded, non-evicting P3 `TextArtifact` store for this VM;
 - one exact P4 binding directory keyed by unforgeable current or old generation
-  capabilities received from the code server;
-- one binding transaction for each admitted artifact and exact capability;
+  capabilities received from the code server, with one generation owner and
+  exact artifact views beneath that owner;
+- one sole code-server admission grant per generation owner, with each later
+  artifact view revalidating that retained admission against the exact
+  callable, paired service, and current or open-old route;
+- one exact binding view transaction for each admitted artifact and generation
+  owner;
 - a bounded compiler and maintenance worker that performs expensive key,
   object, load, and store work away from scheduler threads; and
 - exact counters for requests, misses, builds, mapped and metadata bytes,
@@ -117,19 +122,23 @@ teardown.
 The code server first commits the complete code-server, NIF, dispatch,
 module-generation, and epoch transaction and remains the owner of that
 generation's lifecycle. Only then may its exact committed-generation
-capability authorize one `BindingOpen` in the service directory to join an
-admitted `TextArtifact` to that generation. Failed load, `on_load` failure,
-supersession, stale epoch, purge, or binding refusal cannot publish a partial
-native target.
+capability authorize the first `BindingOpen` in the service directory to join
+an admitted `TextArtifact` to a generation owner. The service may add exact
+artifact views to that owner only after reserving view metadata and
+revalidating the retained admission under the code-server lock. Failed load,
+`on_load` failure, supersession, stale epoch, purge, or binding refusal cannot
+publish a partial native target.
 
-Current and old generations receive distinct bindings even when their source
-or text bytes are identical. A dormant fun retains generation identity but no
-text lease. Native invocation first obtains the ordinary callable-generation
-lease, then a `CodeBindingLease`. Each entered native region owns one exact
-binding lease through return, exit, exception, yield, suspension, takeover, or
-resume. Same-binding fused recursion may share the binding identity, but every
-suspended region and process-owned parent continuation retains the exact lease
-needed to resume.
+Current and old generations receive distinct generation owners even when their
+source or text bytes are identical. One generation owner may back multiple
+exact artifact views, each retaining its own artifact, packet, and definition.
+A dormant fun retains generation identity but no callable lease. Native
+invocation first obtains the ordinary callable-generation lease, then a
+`CodeBindingLease` for the selected exact view. Each entered native region
+owns that view, its text and generation owner through return, exit, exception,
+yield, suspension, takeover, or resume. Same-view fused recursion may share
+the view identity, but every suspended region and process-owned parent
+continuation retains the exact lease needed to resume.
 
 The code server closes callable generation admission before purge or
 replacement. The service then closes the keyed binding and waits for or

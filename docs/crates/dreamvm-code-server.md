@@ -263,11 +263,13 @@ IR and activated literal state, and follows distinct `Current`, `Old`,
 `Replaced`, `Purging`, and `Retired` transitions under a checked, nonwrapping
 revision. Identical reload bytes still receive distinct records.
 There is deliberately no name-based or current-lookup API that takes the
-unissued seal. The later VM-local `NativeCodeService` binding directory must
-consume a non-cloneable, one-shot `BindingOpen`, revalidate lifecycle, and
-publish an exact binding entry. Every activation and continuation then owns
-its outstanding `CodeBindingLease`. Those binding and lease capabilities are
-not registry state implemented by this crate today.
+unissued seal. The VM-local `NativeCodeService` consumes the one-shot grant
+for a generation owner, then publishes exact artifact views in its binding
+directory. Each later view revalidates the retained admission against the
+exact callable, paired service, and current or open-old route through this
+code server. That check does not issue another grant or grant entry or purge
+permission. Every activation and continuation owns its outstanding exact
+`CodeBindingLease`.
 
 A registry entry exists only while the module has a current, old, or pending
 generation. Aborting a first load, rejecting an immediately committed first
@@ -901,6 +903,16 @@ Pending or killing callable purge blocks both new claims and late completion;
 an aborted purge permits entry through the existing callable protocol. Closed,
 foreign, unsealed, replaced or retired generations refuse. Refusal returns the
 original service request; a consumed generation claim is not restored.
+
+`revalidate_native_generation_admission` checks an already-issued admission
+before the service attaches another exact artifact view. It requires a fresh
+request from the paired service, the same callable allocation and native
+record, and a currently callable current or open-old route under the original
+code-server lock. It permits a valid current-to-old transition because the
+same committed generation remains callable, and rejects pending or killing
+purge. The matcher alone checks identity only; it is not route validation and
+grants no publication, invocation, or purge permission. Revalidation consumes
+no second generation grant and retains no callable lease.
 
 The pending claim retains a weak callable record; the resulting move-only
 `NativeGenerationAdmissionLease` retains the native record and a weak reference

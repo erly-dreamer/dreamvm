@@ -40,9 +40,12 @@ limits remain explicit conservative admission policy rather than measured
 corpus facts.
 The backend retains the move-only half of one construction pairing while the
 same VM's code server retains its other half. P4 uses exact one-shot generation
-claims and late admission qualification. A bounded per-generation service
-binding directory retains shared artifacts and weak callable identities;
-only active invocation retains an ordinary callable lease. The direct
+claims and late admission qualification. A bounded service binding directory
+retains one weak-callable generation owner and multiple exact artifact views
+when needed. The owner consumes the sole generation admission; each later
+view reserves its own metadata and revalidates that admission against the
+paired service and live route. Only active invocation retains an ordinary
+callable lease. The direct
 `execution-word-jit` feature compiles the private resident execution bridge and
 fresh paired factory. It is the bounded default candidate under ADR 0053;
 the same-source measurement is qualified and integrated acceptance is pending.
@@ -1801,12 +1804,25 @@ actual activation holds an ordinary callable-generation lease.
 
 Paired services preallocate a bounded binding directory at the configured
 entry ceiling and charge its actual requested payload once. Each distinct
-exact generation can retain a separately charged binding control owner while
-sharing the same artifact and original packet. BindingOpen reserves a slot
-before the one-shot code-server claim, binds every original semantic member to
-the activated module, and commits only after late generation and service-open
-checks. Exact activation matching uses the code-server admission's matcher.
-There is no raw generation comparison or idle callable activation owner.
+exact generation retains one separately charged admission owner. The owner
+may back multiple separately charged artifact views, each retaining its
+exact artifact, packet, and definition; views do not merge distinct keys,
+heads, or products. The first BindingOpen reserves owner and view metadata
+before the one-shot code-server claim. Later opens reserve view metadata and
+revalidate the retained admission against the exact callable, paired service,
+and current or open-old route through the original code-server lock. Every
+open binds its original semantic members to the activated module and commits
+only after late generation and service-open checks. Exact activation matching
+uses the code-server admission's matcher. There is no raw generation
+comparison, lifecycle mirror, or idle callable activation owner.
+
+Owner and view metadata have separate requested-byte accounting. Closing
+extracts both from the directory under the service lock, then arms each
+retirement outside that lock. A view retains its exact text and generation
+owner across active or suspended execution. The owner's callable reference
+stays weak, so an idle view does not delay soft purge. Revalidation is required
+before attaching another view; identity matching alone does not reopen a
+purging route.
 
 Rejection and failed final insertion drop unadmitted owners with retirement
 unarmed, including rejection under the store lock. Building-entry rejection

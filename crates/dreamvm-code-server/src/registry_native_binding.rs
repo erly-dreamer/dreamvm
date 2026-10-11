@@ -283,4 +283,47 @@ impl CodeServer {
             callable: Arc::downgrade(&callable),
         })
     }
+
+    /// Revalidate retained generation admission before attaching another
+    /// service-owned artifact view.
+    ///
+    /// This checks exact service pairing, callable identity, native record,
+    /// and the current or open-old route. It does not issue a generation
+    /// grant or create callable, publication, invocation, or purge authority.
+    ///
+    /// # Errors
+    /// Returns the original service request when the admission is foreign,
+    /// stale, closed, or no longer on a callable route.
+    #[doc(hidden)]
+    pub fn revalidate_native_generation_admission(
+        &self,
+        callable: &CallableGenerationLease,
+        admission: &NativeGenerationAdmissionLease,
+        request: NativeCodeGenerationJoinRequest,
+    ) -> Result<(), NativeGenerationBindingRefusal> {
+        use NativeGenerationBindingRejection as Error;
+        let refusal = |reason, request| NativeGenerationBindingRefusal { reason, request };
+        if self.closed {
+            return Err(refusal(Error::Closed, request));
+        }
+        let Some(authority) = self.native_generation_authority.as_ref() else {
+            return Err(refusal(Error::Disabled, request));
+        };
+        let request = authority
+            ._service
+            .join_backend_request(request)
+            .map_err(|request| refusal(Error::ForeignService, request))?;
+
+        if !admission.matches_callable_activation(callable) {
+            return Err(refusal(Error::ForeignGeneration, request));
+        }
+        let (_, seal) = match self.native_binding_route(&callable.record) {
+            Ok(route) => route,
+            Err(reason) => return Err(refusal(reason, request)),
+        };
+        if !Arc::ptr_eq(&seal.record, &admission.record) {
+            return Err(refusal(Error::ForeignGeneration, request));
+        }
+        Ok(())
+    }
 }

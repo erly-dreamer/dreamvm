@@ -173,14 +173,20 @@ match.
 Every successful load transaction mints a distinct VM-local committed
 generation identity. Loading identical bytes twice in one VM creates distinct
 generations. Loading them in two VMs also creates distinct generations. A
-current generation and its old predecessor receive separate `CodeBinding`
-objects even when both bindings lease the same `TextArtifact`.
+current generation and its old predecessor receive separate generation
+binding owners even when compatible artifacts share a `TextArtifact`. One
+generation owner consumes the code server's sole one-shot admission grant.
+That owner may serve multiple exact artifact views for the same generation,
+such as products selected by distinct function heads or product keys. Each
+view retains that owner and its own exact artifact, packet, and definition.
+Different generations never share an owner, even when their source and text
+bytes are identical.
 
-`CodeBinding` identity is minted within one binding table from that table, the
-VM, exact committed generation, and one binding publication identity. It is
-not derived from source or artifact digests. An artifact-local definition or
-statepoint identity is meaningful at runtime only when paired with a lease on
-that exact binding.
+`CodeBinding` view identity is minted within one binding table from that
+table, the VM, exact committed generation owner, and one exact artifact
+publication identity. It is not derived from source or artifact digests. An
+artifact-local definition or statepoint identity is meaningful at runtime
+only when paired with a lease on that exact view.
 
 ### The full scheduler transaction creates the seal
 
@@ -203,18 +209,28 @@ source digests cannot be promoted into one.
 
 ### Binding opens late and publishes once
 
-Native publication requires a non-cloneable `BindingOpen`. The service mints
-it in its binding directory only on request carrying the code server's exact
-capability for a sealed callable current or old generation. It binds one
-directory, VM, committed generation, lifecycle state, publication route, and
-open identity without transferring generation lifecycle to the service.
+Native publication requires a non-cloneable `BindingOpen` for each exact
+artifact view. The service mints it in its binding directory only on request
+carrying the code server's exact capability for a sealed callable current or
+open-old generation. The first view reserves separate owner and view metadata
+before consuming the sole generation grant. Later views reserve their own
+metadata and revalidate the retained admission against the exact callable,
+paired service, and current or open-old route under the original code-server
+lock. They do not issue another generation grant or keep a lifecycle mirror.
+Each open binds one directory, VM, committed generation owner, lifecycle
+state, product, packet, definition, publication route, and open identity
+without transferring generation lifecycle to the service.
 
 The token is one-shot. Consumption either publishes one complete unpublished
-`CodeBinding` atomically or abandons the open. Text compilation and immutable
-artifact validation may happen outside scheduler locks, but consumption
-revalidates the exact table, VM, generation, lifecycle, route, product, and
-runtime fingerprints. A late result for a replaced, purging, or retired
-generation may retain compatible VM-neutral text; it cannot publish a binding.
+artifact view atomically or abandons the open. Text compilation and immutable
+artifact validation may happen outside scheduler locks, but each view
+publication validates the exact table, VM, generation, lifecycle, route,
+product, packet, definition, and runtime fingerprints. A late result for a
+replaced, purging, or retired generation may retain compatible VM-neutral
+text; it cannot publish a view. The retained generation admission keeps its
+callable reference weak, so idle views do not delay soft purge. Every active
+or suspended activation retains its exact view, text, generation owner, and
+separate callable lease through quiescence.
 
 No raw pointer, raw address registry, module name, source digest, artifact
 digest, or current-code lookup can mint or reconstruct `BindingOpen`.
