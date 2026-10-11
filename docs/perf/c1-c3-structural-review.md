@@ -257,18 +257,21 @@ percentage of the entire recovery goal.
 
 ### P0: an ordinary synchronous operation needs an inexpensive completion
 
-The append and counter captures isolate small operations whose useful results
-need little construction. Append must validate the proper list and returns an
-existing root. Counters must validate its handle and make one observable atomic
-update. Neither result justifies work proportional to the existing graph.
-Their current losses demonstrate that general call and custody costs can
-overwhelm a compact representation even without that graph work.
+The earlier append and counter captures isolate small operations whose useful
+results need little construction. The append row now takes a singleton proper
+list with nil RHS and the selected BIF returns its original root directly;
+the older caller profile's yielding setup and source retirement do not describe
+that current BIF path. The counter still validates its handle and makes one
+observable atomic update. Neither operation justifies work proportional to the
+existing graph. The current counter evidence and the append entry refusal below
+show that compact storage alone does not make these operations inexpensive.
 
 **Question:** which parts of synchronous admission, argument qualification,
 result preparation and retirement are necessary before an operation knows it
 will suspend, grow or escape? Inspect one complete successful operation under
-the already qualified original lender. Distinguish the append source-retirement
-exit from counter settlement's same-loan completion.
+the already qualified original lender. Keep the older append source-retirement
+profile separate from the direct singleton BIF and from counter settlement's
+same-loan completion.
 
 **Likely design consequence:** an ordinary success should validate the
 touched arguments, execute once and publish its small/root result through the
@@ -341,9 +344,34 @@ and [scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs).
 The historical counter loop keeps its handle in Y slots, performs a checked
 external update and stays in a native tail backedge. Its fallible arithmetic
 guard precedes the observable update, avoiding effect replay on fallback.
-The historical append loop likewise keeps its list-valued accumulator across
-the BIF and tail call. Current integer banks cannot express these handles and
-current term-control restrictions exclude their complete regions.
+The five-million-call append fixture makes one `call_ext erlang:'++'/2` per
+self-tail iteration with a single-cell accumulator and nil RHS. The current
+[`++/2` BIF](../../crates/dreamvm-bif-erlang/src/stdlib.rs) validates that
+one-cell proper list and returns the same root directly. The frozen
+post-singleton row in the [performance status](status.md) is still about 247
+times its pre-arc row, but the [earlier frame-pointer profile](runs/c1-c3-broader-runtime-2026-10-11.md#current-append-callers)
+predates this direct return and does not predict the current row's caller
+shares.
+
+That fixture refuses before entering the selected integer body: its list
+accumulator is in X1, while [`NativeIntegerSlot`](../../crates/dreamvm-interp/src/selected_native_entry.rs)
+admits only Small, Nil, and NonValue, and [fresh integer entry](../../crates/dreamvm-jit-cranelift/src/native_code_service/execution_word_invocation.rs)
+requires every live X argument to be Small. The selected
+[integer provider](../../crates/dreamvm-jit-cranelift/src/integer_text_provider.rs)
+lowers the integer body only. It therefore does not deopt once per append
+from generated code; it remains on the bytecode path from entry. The general
+[static compiler's older nil-RHS append helpers](../../crates/dreamvm-jit-cranelift/src/compiler.rs)
+are not the selected production integer provider, and the selected
+[term-control operation set](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
+has no `CallExt` operation. Neither helper proves a current native route.
+
+The remaining structural boundary is term-rooted complete-loop admission. A
+future pure append loop could be considered alongside the original-lender
+effect seam now used by the counter path. That seam is only a later pattern,
+not append admission: append needs its own exact source-qualified plan and
+loaded callback/cost identity, complete root/result publication proof, and
+pre- and post-effect successor contract. This evidence does not select a new
+ABI or justify widening the integer/root ABI.
 
 **Question:** can the selected execution ABI carry rooted term/handle operands
 and synchronous helpers across a useful complete loop, while retaining one
