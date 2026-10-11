@@ -323,12 +323,33 @@ workspace's inclusive descendants to workspace overhead. Changing the slice
 budget without understanding its debit, suspension and interrupt contract is
 not the proposed investigation.
 
+**Movement constraint:** an equality span cannot retain an interior
+`Resident` tail locus across a yielding slice. The holder may be collected
+between resumptions: GC rewrites retained root roles and refreshes semantic
+state. The attempted candidate's refresh branch cleared continuation whenever
+it contained publication-relative resident loci. Repeating collection after
+each pending slice therefore restarted comparison from the original roots and
+could prevent a long comparison from completing. The generic path admits
+descendant roots into the holder inventory, so collection rewrites those
+cursors and traversal advances. Reusing that admission for every span tail
+gives back the per-cell root setup; preserving stable cursor roles would need
+a mutable-root handoff that this interface does not provide. The source-only
+span candidate was rejected on this reachable progress failure, before any
+full-row gain was established.
+
 **Likely design consequence:** retain one original qualified lender across a
-complete useful operation/span; create resumable state at actual suspension
-where the contract permits. Static source facts may be reused, while owner
-movement, publication changes and required interrupt observations still demand
-fresh checks. The existing grouped tuple/hybrid-child span demonstrates one
-bounded way to share qualification; it establishes no whole-compiler gain.
+complete useful operation/span, creating resumable state only at actual
+suspension where the contract permits. Static source facts may be reused,
+while owner movement, publication changes and required interrupt observations
+still demand fresh checks. This remains a design direction, not a measured
+whole-operation gain or a solution to the movement constraint above.
+
+**Next bounded investigation:** use the existing ETF caller and frozen
+profile/harness to separate semantic traversal from source/root preparation
+and service exits across the complete operation. Any later span candidate
+must first demonstrate forward progress when collection follows every pending
+slice, using the existing holder roots. Do not infer savings from the
+comparison's inclusive share alone.
 
 **Stop condition:** if source preparation and service escapes are minor and
 genuine semantic traversal dominates, investigate the traversal algorithm.
@@ -337,7 +358,8 @@ Do not remove validation because a parent symbol appears large.
 Sources: [`ProcessImpl` semantic consumers](../../crates/dreamvm-interp/src/lib.rs)
 (`shared_selected_semantic_pair`, `release_completed_lexical_semantic_read`,
 running map consumers), [`storage.rs` semantic sources](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs),
-and [scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs).
+the [GC holder-root refresh](../../crates/dreamvm-gc/src/heap.rs), and
+[scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs).
 
 ### P1: complete generated regions need handles, calls and effects
 
