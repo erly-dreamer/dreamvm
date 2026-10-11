@@ -56031,7 +56031,7 @@ impl RunningYieldingSemanticPairAccess<'_, '_, '_> {
     > {
         match self {
             Self::ExactHash(scope) => {
-                let terms = dreamvm_process::ProcessTermContext::new(&mut **scope);
+                let terms = dreamvm_process::ProcessTermContext::new(scope);
                 let lease = resident.context.state.term_domain_lease();
                 task.interp.start_or_resume_resident_yielding_semantic_pair(
                     &terms,
