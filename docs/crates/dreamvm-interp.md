@@ -1940,6 +1940,17 @@ attempt; its existing once-only retry rules remain responsible for later
 refusal. Replay consumes the resident terminal at the original call site,
 preserving its frame shape and reduction charge.
 
+One exact exception uses the original `CallExt` lender directly:
+non-tail `counters:add/3` may borrow X[0..2] when the selected row, source
+site, and live tracing, debugger, and workspace gates all qualify. The lender
+prepares the fixed `ok` word before invoking the callback. Success publishes
+that word and the successor while charging the suspended opcode once. A
+synchronous value-free exception carries its spec with the original request to
+the scheduler, which builds the canonical exception without replaying the
+callback; the lender commits the opcode debit before handoff. If direct
+completion cannot be honored before the callback, the request is promoted to
+the ordinary resident holder and follows its retained settlement path.
+
 This inline admission uses `BifTable::selected_once_only_resource_bif` and
 `selected_nonreplayable_fixed_return_atom` as the retry boundary. Once-only
 rows without a fixed result, including counters construction, reads and info,
@@ -1948,7 +1959,7 @@ atomics construction, reads, info, and prior-value updates, `prim_buffer:skip/2`
 the canonical scheduler path. Destroy retires its session after staging a
 rootless boolean result, so the once-terminal owner preserves `true`, `false`,
 or its value-free validation exception across destination refusal. Fixed-result
-effects (`erlang:set_cookie/1,2`, counters `add/3`, `sub/3`, and `put/3`,
+effects (`erlang:set_cookie/1,2`, counters `sub/3` and `put/3`,
 `prim_buffer:unlock/1`, and atomics `add/3`, `put/3`, and
 the successful `atomics:compare_exchange/4` branch) prepare the atom and
 execution word before the callback. Their successful effect therefore has no
@@ -2006,16 +2017,21 @@ pins under the holder's existing complete-root inventory. Publication remains
 one destination transaction; no pin or execution word crosses back into the
 BIF crate.
 
-The exact six `counters` rows are once-only stateless calls. After their sole
-cost and body invocation, the resident stateless holder may retain either a
-portable rootless build plan or a value-free exception decision. That terminal
-contributes zero execution roots and survives destination inventory retry; it
-never retains a transaction-local pin. The holder also records whether literal
-installation already completed, so replay resumes settlement without
-reinstalling literals or invoking the callback. The fixed `ok` result for
-`add/3`, `sub/3`, and `put/3` is prepared before invocation. The callback
-installs that terminal proof before the validated atomic mutation, after which
-the scheduler copies the prevalidated word without fallible construction.
+The exact six `counters` rows are once-only stateless calls. The resident
+holder remains the canonical path for construction, reads, info, `sub/3`, and
+`put/3`, retaining a portable result plan or value-free exception decision
+across settlement retry. Eligible non-tail `add/3` calls use the original
+`CallExt` lender and the request retains the three original X roots; if the
+pre-effect gates do not qualify, the lender promotes the request before
+invocation. The fixed `ok` word is prepared before the add callback. Direct
+success publishes it and advances past the source call, while a value-free
+exception retains its spec for canonical scheduler construction. Both direct
+terminal paths account for the source opcode once and never replay the effect.
+The holder also records whether literal installation already completed, so
+ordinary replay resumes settlement without reinstalling literals or invoking
+the callback. The callback installs its terminal proof before the validated
+atomic mutation, after which the scheduler copies the prevalidated word without
+fallible construction.
 
 The private `dreamvm_user_io:request_stop/2` and `request_reboot/0` receivers
 qualify the current registered init owner before accepting real OTP controls.

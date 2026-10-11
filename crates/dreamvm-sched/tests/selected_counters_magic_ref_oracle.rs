@@ -489,6 +489,52 @@ fn badoption_exception_retries_without_body_or_cost_replay() {
 }
 
 #[test]
+fn direct_add_exception_retries_once_and_matches_pinned_otp() {
+    assert_eq!(
+        dreamvm_interp::test_take_direct_counters_add_exception_opcode_debit(),
+        None
+    );
+    assert_eq!(
+        test_take_selected_counters_observation(),
+        ([0; 6], [0; 6], 0, 0)
+    );
+    assert_eq!(
+        Scheduler::test_take_direct_counters_add_exception_retry_hits(),
+        0
+    );
+    let Some(otp) = run_pinned_otp("retry_add_error") else {
+        eprintln!("pinned OTP unavailable; direct counters:add error excluded precisely");
+        return;
+    };
+    let mut scenario = Scenario::new();
+    scenario
+        .scheduler
+        .test_force_selected_once_terminal_settlement_retry_after(0);
+    let pid = scenario.spawn("retry_add_error", vec![]);
+    let dream = scenario.drive_until_exit(&pid);
+    assert_eq!(dream, otp, "direct add error args and stack match OTP");
+    assert_eq!(
+        Scheduler::test_take_direct_counters_add_exception_retry_hits(),
+        1,
+        "the forced retry occurred in direct counters:add exception settlement",
+    );
+    let (before_opcode_debit, after_opcode_debit, opcode_cost) =
+        dreamvm_interp::test_take_direct_counters_add_exception_opcode_debit()
+            .expect("the direct exception lender records its source debit");
+    assert!(opcode_cost > 0);
+    assert_eq!(
+        after_opcode_debit,
+        before_opcode_debit.saturating_sub(opcode_cost),
+        "direct exception handoff pays the CallExt opcode exactly once",
+    );
+    let mut expected = [0; 6];
+    expected[2] = 1;
+    let observed = test_take_selected_counters_observation();
+    assert_eq!(observed.0, expected, "direct add cost is charged once");
+    assert_eq!(observed.1, expected, "direct add body runs once");
+}
+
+#[test]
 fn get_and_info_snapshots_retry_without_body_or_cost_replay() {
     for (function, row) in [("retry_get", 1usize), ("retry_info", 5usize)] {
         assert_eq!(
@@ -563,6 +609,10 @@ fn scheduler_teardown_retires_parked_rootless_magic_ref_once() {
 
 #[test]
 fn all_six_counters_mfas_match_pinned_otp_locally() {
+    assert_eq!(
+        test_take_selected_counters_observation(),
+        ([0; 6], [0; 6], 0, 0)
+    );
     let Some(otp) = run_pinned_otp("local_all") else {
         eprintln!("pinned OTP unavailable; counters differential excluded precisely");
         return;
@@ -592,6 +642,10 @@ fn all_six_counters_mfas_match_pinned_otp_locally() {
         erly_etf::term_to_i64(&dream_fields[6]).is_some_and(|memory| memory >= 0),
         "DREAM reports nonnegative representation-specific memory",
     );
+    let expected = [2, 3, 2, 2, 2, 1];
+    let (costs, bodies, _, _) = test_take_selected_counters_observation();
+    assert_eq!(costs, expected, "ordinary counters calls charge once each");
+    assert_eq!(bodies, expected, "ordinary counters callbacks run once each");
 }
 
 #[test]

@@ -57,6 +57,7 @@ thread_local! {
 thread_local! {
     static TEST_SELECTED_RESIDENT_ACTION_INSTALL_RETRY: Cell<u8> = const { Cell::new(0) };
     static TEST_SELECTED_ONCE_TERMINAL_SETTLEMENT_RETRY: Cell<Option<u8>> = const { Cell::new(None) };
+    static TEST_DIRECT_COUNTERS_ADD_EXCEPTION_RETRY_HITS: Cell<usize> = const { Cell::new(0) };
     static TEST_SELECTED_RESIDENT_BUILD_RETIREMENT_REPORTS: Cell<usize> = const { Cell::new(0) };
     static TEST_SELECTED_PRIM_FILE_LIST_DIR_PREPUBLICATION_REFUSAL: Cell<bool> = const { Cell::new(false) };
     static TEST_SELECTED_PRIM_FILE_LIST_DIR_ATTEMPTS: Cell<usize> = const { Cell::new(0) };
@@ -37418,6 +37419,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             {
                 return RunningResidentMaterialization::Fatal(failure);
             }
+
+            #[cfg(feature = "test-observability")]
+            if take_test_selected_once_terminal_settlement_retry() {
+                TEST_DIRECT_COUNTERS_ADD_EXCEPTION_RETRY_HITS
+                    .with(|hits| hits.set(hits.get().saturating_add(1)));
+                return RunningResidentMaterialization::Retry(request);
+            }
         } else if inline_invocation.is_some() {
             return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
         }
@@ -61060,6 +61068,13 @@ impl ProcessKernel {
                 .is_none(),
             "the once-terminal settlement retry seam is armed once"
         );
+    }
+
+    /// Take retries injected after a direct counters:add exception was saved.
+    #[cfg(all(feature = "beam", feature = "test-observability"))]
+    #[doc(hidden)]
+    pub fn test_take_direct_counters_add_exception_retry_hits() -> usize {
+        TEST_DIRECT_COUNTERS_ADD_EXCEPTION_RETRY_HITS.with(|hits| hits.replace(0))
     }
 
     /// Force the next selected resident Action installation on this thread to
