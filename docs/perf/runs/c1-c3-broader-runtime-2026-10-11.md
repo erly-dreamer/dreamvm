@@ -1307,3 +1307,38 @@ The candidate build log, build manifest, both saved binaries, wrapper,
 per-invocation harness logs, perf-stat files, and fixture hashes remain
 outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-seeded-tail-mix-screen-2a6057dff-20261012/`.
+
+### Current ring send and receive caller capture, 2026-10-12
+
+One frame-pointer capture of the preserved ordinary release executable
+returned `750` for `ring:run(1000,750000)`. `perf` recorded 6,322
+`cycles:u` samples and reported zero lost samples. The captured executable
+resolved to Build ID `1e46c4735e896a51616d4289f97248a2b8980aeb`, matching
+SHA-256 `ed497723ae793ea344777ccf66686b30cfc9f2f87a1e5c9d22e2bac500b8f869`.
+It was built at checkout `ab23b7fe6667bdf48eb6f7d9868055bac9322323`
+from runtime source `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`, with
+ordinary release settings, default features, and frame pointers enabled for
+attribution. That saved runtime includes the direct owner-local batch path;
+this capture is not a timing comparison or a profile of later ETS and
+writable-binary changes.
+
+The same committed `ring.beam` was run separately on pinned OTP 29.0.5 with
+the same arguments and returned `750`. Its SHA-256 is
+`5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60`.
+The OTP command and result are recorded in
+`/home/devuser/dream-main-disk/tmp/luna-ring-directbatch-caller-profile-20261012/otp-ring-oracle.log`.
+
+The sampled send path runs from `Dispatcher::op_send` through
+`finish_or_request_selected_send`,
+`ResidentOps::try_fitting_owner_local_send`, and
+`commit_owner_local_send_copy`. Its call graph contains a graph-copy branch
+through `with_prepared_resident_graph_copy` at 11.64 percent inclusive and a
+same-owner front-publication branch through `publish_same_owner_message_front`
+at 7.94 percent inclusive. Both are nested under the send continuation and
+must not be added. The receive-removal path is separate:
+`op_remove_message`, `try_remove_tokenless_current_receive`,
+`commit_prepared_resident_receive_payload_from`, then
+`Inbox::commit_resident_receive_candidate`, whose self share is 0.20 percent.
+These are attribution samples from one short run, not stable cost estimates
+or evidence of a CPU gain. Raw data and reports remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-ring-directbatch-caller-profile-20261012/`.
