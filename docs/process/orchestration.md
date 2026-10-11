@@ -108,6 +108,19 @@ review and a compiled consumer do not establish exercised retry behavior.
 Keep routine admission lookup review with Luna when exact generation,
 product and Pending/refusal laws cover the changed boundary.
 
+For the generic CallExt completion cut, a short outcome brief let Luna derive
+the request-owned promotion boundary without an integrator-written API design.
+Independent route review and the real fixture run exposed missing VM registry
+and trace-generation context in the test setup. The focused helper compile then
+caught root-visitor arity and nested projection-result mismatches that source
+review had missed. Integration review found that descriptor-adding imports
+could still miss the in-place append and that a declined append reopened the
+full source twice. The bounded movement law passed with the real callback,
+holder and X0 visibly moved before settlement, then replaying without a second
+callback. Four focused term laws passed for descriptor-adding append and
+allocation-refusal rollback. Keep this sequence: derive from the outcome,
+compile the real helper early, and preserve explicit source-freeze boundaries.
+
 After the behavior law passes, measure the maintained workload on frozen
 ordinary and candidate products against pinned OTP. Put the CPU threshold and
 deletion stop condition in the outcome brief. A green narrow law does not
