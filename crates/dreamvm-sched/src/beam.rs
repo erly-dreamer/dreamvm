@@ -11231,13 +11231,6 @@ mod tests {
         let first = scheduler
             .activate_portable_module(Arc::new(first))
             .expect("the first generation joins both publication owners");
-        let held_reader = scheduler.acquire_current_dispatch_snapshot();
-        assert!(Arc::ptr_eq(
-            held_reader
-                .get(&name)
-                .expect("held reader has current code"),
-            &first
-        ));
         let first_lease = scheduler
             .env
             .code_server
@@ -11290,6 +11283,13 @@ mod tests {
         let first = scheduler
             .activate_portable_module(Arc::new(first))
             .expect("the first generation joins both publication owners");
+        let held_reader = scheduler.acquire_current_dispatch_snapshot();
+        assert!(Arc::ptr_eq(
+            held_reader
+                .get(&name)
+                .expect("held reader has current code"),
+            &first
+        ));
 
         crate::module_registry::reject_next_module_registration_preparation();
         assert!(matches!(
