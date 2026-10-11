@@ -6275,6 +6275,7 @@ pub struct PreparedOwnerLocalDirectMessage {
     reservation: InboxMessageInsertionReservation,
     payload: ExecutionWord,
     installed: bool,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl PreparedOwnerLocalDirectMessage {
@@ -13082,6 +13083,7 @@ impl Inbox {
             reservation,
             payload: placeholder,
             installed: false,
+            _thread_bound: std::marker::PhantomData,
         })
     }
 
@@ -13222,6 +13224,7 @@ impl Inbox {
             reservation,
             payload,
             installed,
+            _thread_bound: _,
         } = prepared;
         assert!(installed, "a direct Inbox message retains its copied root");
         let bookmark = reservation.selected_message_bookmark();
