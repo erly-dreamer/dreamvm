@@ -45,9 +45,35 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
     // A panic never crosses FFI and never discards original pending control.
     // The outer one-shot take_output still carries any seated request.
     let _caught = dreamvm_resources::CaughtDispatch::new();
-    match catch_unwind(AssertUnwindSafe(|| {
+    let invoked = catch_unwind(AssertUnwindSafe(|| {
         frame.lender.invoke(ordinal, debit, poll == 1)
-    })) {
+    }));
+    #[cfg(test)]
+    if let TermControlFlow::Operation { operation, .. } = site.flow {
+        match operation {
+            dreamvm_native_statepoint::TermControlOperation::CallExt => match &invoked {
+                Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(*ordinal) == success => {
+                    test_observation::record_call_ext_completed(debit);
+                }
+                Ok(Ok(NativeTermControlStep::AfterEffectHandoff)) => {
+                    test_observation::record_call_ext_handoff(debit);
+                }
+                _ => {}
+            },
+            dreamvm_native_statepoint::TermControlOperation::AllocateZero
+            | dreamvm_native_statepoint::TermControlOperation::DeallocateZero => match &invoked {
+                Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(*ordinal) == success => {
+                    test_observation::record_zero_frame_completed(debit);
+                }
+                Ok(Ok(NativeTermControlStep::AfterEffectHandoff)) => {
+                    test_observation::record_zero_frame_handoff(debit);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    match invoked {
         Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(ordinal) == success => 0,
         Ok(Ok(NativeTermControlStep::BranchFailure { ordinal })) if Some(ordinal) == failure => 1,
         Ok(Ok(NativeTermControlStep::Return)) if is_operation && success.is_none() => 0,
@@ -67,6 +93,86 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
             }
         }
         _ => 3,
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_observation {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct Counts {
+        pub(crate) call_ext_completed: u64,
+        pub(crate) call_ext_handoffs: u64,
+        pub(crate) call_ext_opcode_debits: u64,
+        pub(crate) zero_frame_completed: u64,
+        pub(crate) zero_frame_handoffs: u64,
+        pub(crate) zero_frame_opcode_debits: u64,
+    }
+
+    std::thread_local! {
+        static COUNTS: Cell<Counts> = const { Cell::new(Counts {
+            call_ext_completed: 0,
+            call_ext_handoffs: 0,
+            call_ext_opcode_debits: 0,
+            zero_frame_completed: 0,
+            zero_frame_handoffs: 0,
+            zero_frame_opcode_debits: 0,
+        }) };
+    }
+
+    pub(crate) fn begin() {
+        COUNTS.set(Counts::default());
+    }
+
+    pub(crate) fn snapshot() -> Counts {
+        COUNTS.get()
+    }
+
+    pub(super) fn record_call_ext_completed(debit: u32) {
+        COUNTS.set(Counts {
+            call_ext_completed: COUNTS.get().call_ext_completed.saturating_add(1),
+            call_ext_handoffs: COUNTS.get().call_ext_handoffs,
+            call_ext_opcode_debits: COUNTS
+                .get()
+                .call_ext_opcode_debits
+                .saturating_add(u64::from(debit)),
+            ..COUNTS.get()
+        });
+    }
+
+    pub(super) fn record_call_ext_handoff(debit: u32) {
+        COUNTS.set(Counts {
+            call_ext_completed: COUNTS.get().call_ext_completed,
+            call_ext_handoffs: COUNTS.get().call_ext_handoffs.saturating_add(1),
+            call_ext_opcode_debits: COUNTS
+                .get()
+                .call_ext_opcode_debits
+                .saturating_add(u64::from(debit)),
+            ..COUNTS.get()
+        });
+    }
+
+    pub(super) fn record_zero_frame_completed(debit: u32) {
+        COUNTS.set(Counts {
+            zero_frame_completed: COUNTS.get().zero_frame_completed.saturating_add(1),
+            zero_frame_opcode_debits: COUNTS
+                .get()
+                .zero_frame_opcode_debits
+                .saturating_add(u64::from(debit)),
+            ..COUNTS.get()
+        });
+    }
+
+    pub(super) fn record_zero_frame_handoff(debit: u32) {
+        COUNTS.set(Counts {
+            zero_frame_handoffs: COUNTS.get().zero_frame_handoffs.saturating_add(1),
+            zero_frame_opcode_debits: COUNTS
+                .get()
+                .zero_frame_opcode_debits
+                .saturating_add(u64::from(debit)),
+            ..COUNTS.get()
+        });
     }
 }
 

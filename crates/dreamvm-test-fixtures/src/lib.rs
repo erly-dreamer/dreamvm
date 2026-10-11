@@ -417,6 +417,13 @@ static JIT_RECURSION_CALLOUT_LEAF_BEAM: &[u8] =
     include_bytes!("../fixtures/jit_recursion_callout_leaf.beam");
 static CALL_EXT_APPEND_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/call_ext_append_probe.beam");
 static CALLEXT_BIF_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/callext_bif_loop.beam");
+// Real CallExt effects whose old process-dictionary values expose callback
+// replay and caller-suffix replay. The target is a separate BEAM module so the
+// caller exercises a canonical cross-module handoff.
+static TERM_CALLEXT_EFFECT_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/term_call_ext_effect_probe.beam");
+static TERM_CALLEXT_EFFECT_TARGET_BEAM: &[u8] =
+    include_bytes!("../fixtures/term_call_ext_effect_target.beam");
 static PING_PONG_BENCH_BEAM: &[u8] = include_bytes!("../fixtures/ping_pong_bench.beam");
 
 // Multi-scheduler fairness fixtures.
@@ -2321,6 +2328,8 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "jit_recursion_callout_leaf" => JIT_RECURSION_CALLOUT_LEAF_BEAM,
         "call_ext_append_probe" => CALL_EXT_APPEND_PROBE_BEAM,
         "callext_bif_loop" => CALLEXT_BIF_LOOP_BEAM,
+        "term_call_ext_effect_probe" => TERM_CALLEXT_EFFECT_PROBE_BEAM,
+        "term_call_ext_effect_target" => TERM_CALLEXT_EFFECT_TARGET_BEAM,
         "ping_pong_bench" => PING_PONG_BENCH_BEAM,
         "portable_hash_sites" => PORTABLE_HASH_SITES_BEAM,
         // Multi-scheduler fairness fixtures.
@@ -3269,6 +3278,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "statistics_profile_probe",
         "string_differential",
         "subsys_counters",
+        "term_call_ext_effect_probe",
+        "term_call_ext_effect_target",
         "sup_infinity_accept_child",
         "sup_infinity_accept_driver",
         "sup_infinity_accept_sup",

@@ -3689,6 +3689,119 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
+    fn real_scheduler_term_call_ext_completes_effect_once_and_hands_off_once() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let caller = lowered_fixture_module("term_call_ext_effect_probe", &bifs);
+        let target = lowered_fixture_module("term_call_ext_effect_target", &bifs);
+        let source = match caller.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let head = caller
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 0
+                    && caller
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run")
+            })
+            .expect("real CallExt effect entry");
+        let entry_ip = *caller
+            .label_offsets
+            .get(&head.entry)
+            .expect("real CallExt effect entry offset");
+
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original service owner");
+        let waiter = pending(service.request_term_head(
+            &caller,
+            entry_ip,
+            head.arity,
+            &bifs,
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("original scheduler construction");
+        scheduler
+            .activate_portable_module(target)
+            .expect("ordinary target publication");
+        let activated_caller = scheduler
+            .activate_portable_module(caller)
+            .expect("selected caller publication");
+        let run = scheduler.atom_table().intern("run").expect("entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(run, &[])
+            .expect("direct real-BEAM entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated_caller, entry)
+            .expect("ordinary boot entry");
+
+        execution_word_invocation::observation::begin_term(source, entry_ip, 0);
+        crate::execution_word_lowering::term_invocation::test_observation::begin();
+        let mut finished = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, reason, value) if owner == pid => {
+                    assert!(matches!(reason, SchedulerExitReason::Normal));
+                    let atom = |name| Term::Atom(Atom::known(name));
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("CallExt result"),
+                        atom("complete")
+                    );
+                    finished = true;
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("real CallExt effect function raised: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(finished, "original scheduler step bound");
+
+        let term = execution_word_invocation::observation::snapshot();
+        assert_eq!(
+            term.term_calls, 1,
+            "one generated caller invocation: {term:?}"
+        );
+        let operations =
+            crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+        assert_eq!(
+            operations.call_ext_completed, 1,
+            "put/2 completed in generated control"
+        );
+        assert_eq!(
+            operations.call_ext_handoffs, 1,
+            "user CallExt handed off once"
+        );
+        assert_eq!(
+            operations.call_ext_opcode_debits, 2,
+            "both emitted CallExt sources charge their exact opcode debit once"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
     fn real_scheduler_term_control_preserves_compound_return_and_guard_failure() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
