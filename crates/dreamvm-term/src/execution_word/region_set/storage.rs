@@ -103100,6 +103100,264 @@ mod tests {
     }
 
     #[test]
+    fn yielding_semantic_pair_rebinds_distinct_children_after_collection() {
+        const GENERATION: u64 = 73;
+        const WORK_BUDGET: usize = 64;
+
+        let domain = Domain::new();
+        let qualification = domain
+            .lease
+            .activate_module_literal_image(
+                &[ModuleLiteralInput::etf(&EtfTerm::Nil)],
+                module_literal_activation_identity(),
+                |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            )
+            .unwrap();
+        let capability = qualification.lexical_semantic_capability();
+
+        let mut young = FreshDirectInput::empty();
+        let left_child_start = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::small(1).unwrap()),
+                ObjectStorageWord::execution(ExecutionWord::small(2).unwrap()),
+            ],
+        );
+        let right_child_start = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::small(1).unwrap()),
+                ObjectStorageWord::execution(ExecutionWord::small(2).unwrap()),
+            ],
+        );
+        let left_parent_start = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::nil()),
+                ObjectStorageWord::execution(ExecutionWord::small(7).unwrap()),
+            ],
+        );
+        let right_parent_start = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::nil()),
+                ObjectStorageWord::execution(ExecutionWord::small(7).unwrap()),
+            ],
+        );
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let left_child = owner
+            .direct_execution_word_for_test(DirectSpace::Young, left_child_start, DirectKind::Boxed)
+            .unwrap();
+        let right_child = owner
+            .direct_execution_word_for_test(
+                DirectSpace::Young,
+                right_child_start,
+                DirectKind::Boxed,
+            )
+            .unwrap();
+        assert_ne!(left_child.raw(), right_child.raw());
+        owner
+            .overwrite_direct_execution_for_test(
+                DirectSpace::Young,
+                left_parent_start + 1,
+                left_child,
+            )
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(
+                DirectSpace::Young,
+                right_parent_start + 1,
+                right_child,
+            )
+            .unwrap();
+        let mut roots = vec![
+            owner
+                .direct_execution_word_for_test(
+                    DirectSpace::Young,
+                    left_parent_start,
+                    DirectKind::Boxed,
+                )
+                .unwrap(),
+            owner
+                .direct_execution_word_for_test(
+                    DirectSpace::Young,
+                    right_parent_start,
+                    DirectKind::Boxed,
+                )
+                .unwrap(),
+        ];
+        let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let mut calls = 0_usize;
+        let mut pair_seen = false;
+        let mut collected_after_pair = false;
+
+        loop {
+            calls += 1;
+            assert!(calls <= 128, "yielding pair did not make bounded progress");
+            let progress = owner
+                .start_or_resume_yielding_map_update_semantic_pair(
+                    &domain.lease,
+                    GENERATION,
+                    &mut workspace,
+                    PreparedMapUpdateResidentRootSet::new(&roots, &[]),
+                    &capability,
+                    PreparedLexicalSemanticPurpose::ExactEquality,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
+                    Some(0),
+                    None,
+                    PreparedLexicalSemanticOperandRef::Resident(roots[1]),
+                    Some(1),
+                    None,
+                    WORK_BUDGET,
+                )
+                .unwrap();
+
+            match progress {
+                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
+                    assert!(work_charged > 0);
+                    assert!(work_charged <= WORK_BUDGET);
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                    work_charged,
+                    ..
+                } => {
+                    assert!(work_charged <= WORK_BUDGET);
+                    workspace.try_reserve_pending_pair_capacity().unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                    work_charged,
+                    ..
+                } => {
+                    assert!(work_charged <= WORK_BUDGET);
+                    workspace.try_reserve_pending_binding_capacity().unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                    work_charged,
+                } => {
+                    assert!(work_charged <= WORK_BUDGET);
+                    workspace
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap();
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    work_charged,
+                    needs,
+                } => {
+                    assert!(!pair_seen, "the same comparison task requested two pairs");
+                    assert!(work_charged <= WORK_BUDGET);
+                    assert!(workspace.expects_resident_semantic_root_pair(&needs));
+                    assert_eq!(needs[0].source_role(), 0);
+                    assert_eq!(needs[1].source_role(), 1);
+                    assert_eq!(needs[0].update_generation, GENERATION);
+                    assert_eq!(needs[1].update_generation, GENERATION);
+                    for (need, expected_side, expected_parent) in [
+                        (
+                            &needs[0],
+                            PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+                            0,
+                        ),
+                        (
+                            &needs[1],
+                            PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                            1,
+                        ),
+                    ] {
+                        assert!(matches!(
+                            &need.locus,
+                            PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                                parent_role,
+                                field: 0,
+                                task,
+                                target: PreparedMapUpdateSemanticTaskTarget::Main,
+                            } if *parent_role == expected_parent && *task == expected_side
+                        ));
+                    }
+                    let mut stale = needs.clone();
+                    stale[0].update_generation += 1;
+                    stale[1].update_generation += 1;
+                    assert!(!workspace.expects_resident_semantic_root_pair(&stale));
+                    assert!(matches!(
+                        workspace.downgrade_resident_semantic_root_pair_to_single(&stale),
+                        Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+                    ));
+                    assert_eq!(
+                        workspace.bind_resident_semantic_root_pair(&stale, [2, 3]),
+                        Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
+                    );
+                    assert!(workspace.expects_resident_semantic_root_pair(&needs));
+
+                    let mut children = [ExecutionWord::nil(); 2];
+                    for index in 0..2 {
+                        let need = &needs[index];
+                        owner
+                            .fulfill_map_update_resident_semantic_root(
+                                &domain.lease,
+                                roots[need.source_role()],
+                                GENERATION,
+                                need.source_role(),
+                                need,
+                                &mut children[index],
+                            )
+                            .unwrap();
+                    }
+                    let left_role = roots.len();
+                    roots.extend(children);
+                    workspace
+                        .bind_resident_semantic_root_pair(&needs, [left_role, left_role + 1])
+                        .unwrap();
+
+                    owner
+                        .compact_stopped_roots(
+                            &domain.lease,
+                            RegionSetCollectionKind::Full,
+                            &mut roots,
+                        )
+                        .unwrap();
+                    owner
+                        .refresh_map_update_candidate_semantics_after_collection(
+                            &domain.lease,
+                            GENERATION,
+                            &mut workspace,
+                            &roots,
+                            &[],
+                        )
+                        .unwrap();
+                    pair_seen = true;
+                    collected_after_pair = true;
+                }
+                PreparedMapUpdateCandidateSemanticProgress::Ready {
+                    work_charged,
+                    equal,
+                } => {
+                    assert!(work_charged <= WORK_BUDGET);
+                    assert!(pair_seen, "the distinct resident children were not paired");
+                    assert!(collected_after_pair);
+                    assert!(equal);
+                    break;
+                }
+                other => panic!("distinct yielding tuple equality returned {other:?}"),
+            }
+        }
+
+        workspace.clear();
+        owner.close();
+    }
+
+    #[test]
     fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
         const PRODUCTION_SEMANTIC_WORK_BUDGET: usize = 64;
         let domain = Domain::new();
