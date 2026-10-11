@@ -38,6 +38,10 @@ pub enum TermControlOperation {
     Return,
     /// Generic external call through the original Dispatcher.
     CallExt,
+    /// Open an ordinary call frame with no Y-register slots.
+    AllocateZero,
+    /// Close an ordinary call frame with no Y-register slots.
+    DeallocateZero,
 }
 
 /// Source CFG control, with no runtime term or generation capability.
@@ -161,8 +165,9 @@ pub enum TermControlRejection {
 }
 
 /// Bind actual tuple/map source and produce the plan used by its emitter.
-/// Tail calls escape before their original debit. Frames, handlers and backward
-/// control edges refuse in this cut.
+/// Tail calls escape before their original debit. Only zero-slot call frames
+/// are admitted for ordinary non-tail CallExt operations; nonzero frames,
+/// handlers and backward control edges refuse in this cut.
 ///
 /// # Errors
 /// Returns typed source, unsupported, initialization or storage refusal.
@@ -195,7 +200,12 @@ pub fn prepare_term_control_plan(
         let InstructionReachability::Reachable(state) = &node.reachability else {
             continue;
         };
-        if state.active_handler.is_some() || state.frame != dreamvm_ir::FrameState::NoFrame {
+        if state.active_handler.is_some()
+            || !matches!(
+                state.frame,
+                dreamvm_ir::FrameState::NoFrame | dreamvm_ir::FrameState::Open { slots: 0 }
+            )
+        {
             return Err(TermControlRejection::Unsupported);
         }
         let initialized = initialization
@@ -219,6 +229,18 @@ pub fn prepare_term_control_plan(
             | Instruction::Jump { .. } => None,
             Instruction::CallOnly { .. } => None,
             Instruction::CallExt { .. } => Some(TermControlOperation::CallExt),
+            Instruction::Allocate { stack_need: 0, .. } => {
+                if state.frame != dreamvm_ir::FrameState::NoFrame {
+                    return Err(TermControlRejection::Unsupported);
+                }
+                Some(TermControlOperation::AllocateZero)
+            }
+            Instruction::Deallocate { n: 0 } => {
+                if state.frame != (dreamvm_ir::FrameState::Open { slots: 0 }) {
+                    return Err(TermControlRejection::Unsupported);
+                }
+                Some(TermControlOperation::DeallocateZero)
+            }
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(TermControlOperation::ExactEqualityGuard)
             }
@@ -434,6 +456,8 @@ pub fn prepare_term_control_plan(
                     TermControlOperation::ExactEqualityGuard => 10,
                     TermControlOperation::Swap => 11,
                     TermControlOperation::CallExt => 13,
+                    TermControlOperation::AllocateZero => 14,
+                    TermControlOperation::DeallocateZero => 15,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {

@@ -258,6 +258,12 @@ pub(super) enum NativeCallExtDispatchOutcome {
     Pending(InterpError),
 }
 
+pub(super) enum NativeZeroFrameDispatchOutcome {
+    Completed { next_ip: usize },
+    Yield,
+    Pending(InterpError),
+}
+
 pub(super) enum NativeLocalCallLexical<'loan> {
     Direct {
         workspace: &'loan mut PreparedLexicalSemanticWorkspace,
@@ -1287,6 +1293,60 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    fn dispatch_native_zero_frame(
+        &mut self,
+        request: &NativeLocalCallEntryRequest,
+        published: bool,
+        source: InstructionSource,
+        opcode_debit: u32,
+    ) -> Result<NativeZeroFrameDispatchOutcome, NativeLocalCallEntryRefusal> {
+        self.process
+            .validate_native_local_call_entry_for_owner(request, self.cur_module.owner())?;
+        if published {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if self.process.ip != source.offset.index()
+            || state.source != source
+            || state.paid != Some(opcode_debit)
+            || state.generation != request.generation
+            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+
+        let module = request.owner.shared_dispatch_borrow();
+        let instruction = module
+            .module()
+            .instructions
+            .get(source.offset.index())
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if P::CostModel::cost(instruction) != opcode_debit {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let step = match instruction {
+            Instruction::Allocate {
+                stack_need: 0,
+                live,
+            } => self.op_allocate(&0, live, module.module()),
+            Instruction::Deallocate { n: 0 } => self.op_deallocate(&0, module.module()),
+            _ => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        match step {
+            Ok(DispatchStep::Continue) => Ok(NativeZeroFrameDispatchOutcome::Completed {
+                next_ip: self.process.ip,
+            }),
+            Ok(DispatchStep::Yield { .. }) => Ok(NativeZeroFrameDispatchOutcome::Yield),
+            Ok(_) => unreachable!("zero-slot frame op has no terminal dispatch outcome"),
+            Err(error) => Ok(NativeZeroFrameDispatchOutcome::Pending(error)),
+        }
+    }
+
     /// Lend a term continuation the exact slot BIF context and current
     /// dispatch owner already held by this dispatcher.
     ///
@@ -1360,6 +1420,19 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             published,
         } = self;
         dispatcher.dispatch_native_call_ext(request, *published, source, success_ip, opcode_debit)
+    }
+
+    pub(super) fn dispatch_zero_frame(
+        &mut self,
+        source: InstructionSource,
+        opcode_debit: u32,
+    ) -> Result<NativeZeroFrameDispatchOutcome, NativeLocalCallEntryRefusal> {
+        let NativeLocalCallContextLoan {
+            dispatcher,
+            request,
+            published,
+        } = self;
+        dispatcher.dispatch_native_zero_frame(request, *published, source, opcode_debit)
     }
 
     fn with_parts<R>(
