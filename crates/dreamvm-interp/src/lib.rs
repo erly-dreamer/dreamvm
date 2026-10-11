@@ -86182,6 +86182,7 @@ mod tests {
     #[test]
     fn yielding_semantic_pair_holder_rolls_back_and_downgrades_on_capacity() {
         use core::convert::Infallible;
+        use core::num::NonZeroU64;
         use dreamvm_term::{
             PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose,
             PreparedMapUpdateCandidateSemanticProgress as Progress,
@@ -86329,9 +86330,8 @@ mod tests {
         ));
 
         heap.with_term_scope(|mut scope| {
-            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
             let resolve_root = |generation, role, need, source, target| {
-                terms
+                scope
                     .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
                         &lease,
                         &capability,
@@ -86345,7 +86345,7 @@ mod tests {
             };
             let start_pair = |process: &mut Process| {
                 let pair = &mut process.yielding_bif.as_mut().unwrap().semantic_pair;
-                terms
+                scope
                     .start_or_resume_yielding_map_update_semantic_pair(
                         &lease,
                         9,
@@ -86389,27 +86389,27 @@ mod tests {
                     }
                     Progress::Pending { .. } => {}
                     Progress::NeedPairCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair_roots(
+                        .reserve_resident_yielding_semantic_pair(
                             super::YieldingSemanticPairReservation::Pair,
                         )
                         .unwrap(),
                     Progress::NeedHashCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair_roots(
+                        .reserve_resident_yielding_semantic_pair(
                             super::YieldingSemanticPairReservation::Hash,
                         )
                         .unwrap(),
                     Progress::NeedBindingCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair_roots(
+                        .reserve_resident_yielding_semantic_pair(
                             super::YieldingSemanticPairReservation::Binding,
                         )
                         .unwrap(),
                     Progress::NeedResidentIdentityCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair_roots(
+                        .reserve_resident_yielding_semantic_pair(
                             super::YieldingSemanticPairReservation::ResidentIdentity,
                         )
                         .unwrap(),
                     Progress::NeedHybridScheduleCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair_roots(
+                        .reserve_resident_yielding_semantic_pair(
                             super::YieldingSemanticPairReservation::Schedule,
                         )
                         .unwrap(),
