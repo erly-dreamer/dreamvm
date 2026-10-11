@@ -313,6 +313,30 @@ origin-index tuning and further unwinder captures here. Exact product hashes,
 answer logs and the one raw capture remain under
 `/home/devuser/dream-main-disk/tmp/parser-row-evidence-20261011/`.
 
+### Inline SmallVec destination trial: rejected
+
+Three interleaved full-pipeline `run(1048576, 20)` pairs compared the integrated
+parent product at `e121` with the `e177` candidate. Every run returned the exact
+pinned OTP answer
+`{1048576,33816576,4096,4097,1044480}`. Task-clock regressed in all three pairs:
+
+| Pair | Parent task-clock s | Candidate task-clock s | Candidate change | Parent net instructions / cycles B | Candidate net instructions / cycles B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 14.90102 | 15.10634 | +1.378% | 173.913 / 72.895 | 171.456 / 73.941 |
+| 2 | 14.99150 | 15.02806 | +0.244% | 173.978 / 73.370 | 171.443 / 73.572 |
+| 3 | 14.91228 | 15.14859 | +1.585% | 173.904 / 72.968 | 171.472 / 74.139 |
+
+The median task-clock change is +1.378% slower. This fails the required bar:
+at least 5% improvement, with no pair regressing by more than 2%. Reject without
+repeats. This compares integrated products, not an isolated SmallVec effect.
+The parent binary SHA-256 is
+`ea60145edfe873424787d5542299c0573dfe77565de64afc8c87206fb433df67`; the
+candidate is
+`76685527e153b8a02e3ab1a4ab579b5dbf310c38161bd75edd38dbb63e7ba796`. Raw
+artifacts remain under
+`/home/devuser/dream-main-disk/tmp/smallvec-parser-cpu-screen-20261011/` and
+are not committed. The full two-hundred-pass parser row remains unqualified.
+
 ## Full boot is a separate expensive subject
 
 The current `erl +S 1 -noshell -eval 'halt(0).'` baseline uses 7.464 B
