@@ -156,25 +156,41 @@ campaign, so it shows no meaningful lookup change. Neither executable is
 close to the OTP reference.
 
 One default-feature frame-pointer diagnostic supplies current caller shape,
-not a timing comparison. At 99 Hz on CPU 2, the ring answer was 50 with 79
-samples and no losses. Its overlapping inclusive chain includes Dispatcher
-execution at 54.19%, `op_send` at 40.51%, owner-local send admission at 37.27%,
-copy commit at 30.41%, prepared graph copy at 13.59% and same-owner front
-publication at 12.06%. The `ring.erl` fixture sends its token between local
-PIDs, so this is the current owner-local PID route through stopped-peer
-staging, direct copy and front publication.
+not a timing comparison. A higher-resolution recapture of the same copied
+binary and fixtures sampled at nominal 999 Hz on CPU 2. Ring returned 50 with
+740 samples and gen_server returned 10,000 with 1,384 samples; neither capture
+lost samples. In the overlapping ring caller tree, Dispatcher execution was
+47.90%, selected send 27.67%, owner-local send admission 27.05%, copy commit
+20.33%, prepared graph copy 9.06% and same-owner front publication 7.90%.
+Self samples show 0.66% in the prepared graph-copy entry, 0.39% in owner-local
+route preparation, 0.31% in copy commit and 0.19% in front publication.
+Term-tail preparation and fragment-copy plan preparation each account for
+about 0.13% self; root admission accounts for 0.70%. The `ring.erl` fixture
+sends its token between local PIDs, so this is the owner-local PID route
+through stopped-peer staging, direct copy and front publication. Caller
+shares overlap, and the samples do not expose a separate restoration cost.
 
-The gen_server answer was 10,000 with 147 samples and no losses. Its sampled
-caller tree includes Dispatcher execution at 34.60%, resolved-MFA dispatch at
-13.99%, `try_intercept_send` at 6.54%, selected send at 5.91%, owner-local send
-at 5.01% and prepared graph copy at 3.74%. These inclusive shares overlap and
-the short recordings do not establish precise percentages. The route is also
-different from ring: pinned OTP 29 `gen_server:call/2` uses `gen:call/3` with a
-finite timeout, which creates a monitor alias, sends the request to the server
-PID and receives the alias-tagged reply. DREAM decodes the reply alias as an
-alias send target and resolves it through `Destination::LocalAlias`. The
-profile does not separate the request PID send from the alias reply, so ring's
-PID-only caller share does not attribute gen_server alias work. Raw captures
+The gen_server caller tree includes 35.13% in Dispatcher execution, 10.82% in
+resolved-MFA dispatch, 5.79% in `try_intercept_send`, 5.26% in selected send,
+5.13% in owner-local send admission, 4.59% in copy commit, 3.37% in prepared
+graph copy and 0.62% in same-owner front publication. Self samples include
+0.48% in resolved-MFA dispatch, 0.73% in fragment-copy plan preparation,
+0.54% in detach traversal, 0.36% in multi-fragment copy preparation and
+0.15% in the prepared graph-copy entry. Alias reservation, registry lookup
+and reply-alias consumption each have about 0.06% self, roughly one sample
+apiece, so this profile cannot resolve alias-route cost or distinguish the
+request PID send from the alias reply. Pinned OTP 29 `gen_server:call/2` uses
+`gen:call/3` with a finite timeout, which creates a monitor alias, sends the
+request to the server PID and receives the alias-tagged reply. DREAM resolves
+the reply alias through `Destination::LocalAlias`.
+
+The increased sample count does not change the structural decision: the ring
+capture points to owner-local send admission, copy commit and publication,
+while gen_server shows resolved-MFA dispatch and interception ahead of its
+smaller send path. The profile does not show generic recipe staging as a
+dominant shared cost, and it supplies no evidence for removing the shared
+planner. Tuple field vectors already move into the final canonical recipe;
+removing that recipe would require a shared planner refactor. Raw captures
 and reports remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
 
