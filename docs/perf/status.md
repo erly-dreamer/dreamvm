@@ -234,10 +234,11 @@ An additional scoped-feature filter passes the cold-refusal directory lookup,
 production Executor, and ABI 3.0/3.1 cold-row identity laws. The executor law
 waits for natural ABI 3.1 publication, resets its observations, then verifies
 that the warm seven-update call commits seven generated effects, returns, and
-completes a generated backedge. This run covers the admission lookup and
-DirectCountersAdd exception-custody composition. It predates the guarded
-direct-exception debit now being prepared in `dreamvm-interp`; that edit has
-not been compiled by this run. The build emitted the existing unused-field
+completes a generated backedge. This run covers the admission lookup. Its
+build includes the DirectCountersAdd exception consumer, but these laws do
+not exercise that direct exception path. It predates the guarded
+direct-exception debit in `dreamvm-interp`; that edit has not been compiled
+by this run. The build emitted the existing unused-field
 warning for `NativeCounterLoopInvocationScope` and the unused
 `ArtifactObjectError::UnsupportedProduct` warning. No direct-helper warning
 appeared. These remain focused correctness results, not a performance result.
