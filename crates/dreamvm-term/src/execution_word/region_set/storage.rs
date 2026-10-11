@@ -73351,7 +73351,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(
             failure.rejection,
-            RegionSetFragmentInstallRejection::Injected(FragmentHeapCopyFaultPoint::BeforeSwap)
+            RegionSetFragmentInstallRejection::PreparationPanicked
         );
         assert_eq!(owner_projection_state(&owner), before);
         let identity = owner.root_scan_identity(&domain.lease).unwrap();
