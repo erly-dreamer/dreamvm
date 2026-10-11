@@ -259,11 +259,14 @@ pub struct NativeLocalCallLoan<'loan, 'heap, P: SchedulingPolicy> {
 ///
 /// The Dispatcher remains the sole process owner. Process and slot BIF context
 /// are lent only inside one operation callback, then returned before another
-/// dispatcher service can run.
+/// dispatcher service can run. A runtime-owner borrow is joined to the current
+/// process key at entry and keeps that identity domain live for this loan; when
+/// absent, each operation repeats the full key validation.
 #[doc(hidden)]
 pub struct NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P: SchedulingPolicy> {
     dispatcher: &'loan mut Dispatcher<'dispatch, 'heap, P>,
     request: &'loan NativeLocalCallEntryRequest,
+    identity_runtime_owner: Option<&'loan dreamvm_term::VmIdentityRuntimeOwner>,
     published: bool,
 }
 
@@ -312,12 +315,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &NativeLocalCallEntryRequest,
         pid: &dreamvm_term::Pid,
         process_bif_ctx: &ProcessBifCtx<'_>,
+        identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         let identity_domain = process_bif_ctx.services.identity_domain();
         if !process_bif_ctx
             .current_process
             .as_ref()
-            .is_some_and(|current| current.pid == pid && current.key.matches(identity_domain, pid))
+            .is_some_and(|current| {
+                current.pid == pid
+                    && identity_runtime_owner.map_or_else(
+                        || current.key.matches(identity_domain, pid),
+                        |owner| owner.belongs_to_vm(identity_domain),
+                    )
+            })
             || !request
                 .owner
                 .activated_module()
@@ -1841,6 +1851,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     pub fn with_native_local_call_context<'loan, R>(
         &'loan mut self,
         request: &'loan NativeLocalCallEntryRequest,
+        identity_runtime_owner: Option<&'loan dreamvm_term::VmIdentityRuntimeOwner>,
         callback: impl FnOnce(NativeLocalCallContextLoan<'loan, 'a, 'ctx, P>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         let current_owner = self.cur_module.owner();
@@ -1854,10 +1865,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             request,
             &self.process.pid,
             process_bif_ctx,
+            None,
         )?;
+        if identity_runtime_owner
+            .is_some_and(|owner| !owner.belongs_to_vm(process_bif_ctx.services.identity_domain()))
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
         Ok(callback(NativeLocalCallContextLoan {
             dispatcher: self,
             request,
+            identity_runtime_owner,
             published: false,
         }))
     }
@@ -1866,6 +1884,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         request: &NativeLocalCallEntryRequest,
         published: &mut bool,
+        identity_runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
         operation: impl FnOnce(
             &mut ProcessImpl<P>,
             &mut ProcessBifCtx<'ctx>,
@@ -1884,6 +1903,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             request,
             &process.pid,
             process_bif_ctx,
+            identity_runtime_owner,
         )?;
         Ok(operation(process, process_bif_ctx, request, published))
     }
@@ -1904,6 +1924,7 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             dispatcher,
             request,
             published,
+            ..
         } = self;
         dispatcher.dispatch_native_term_operation(
             request,
@@ -1926,6 +1947,7 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             dispatcher,
             request,
             published,
+            ..
         } = self;
         dispatcher.dispatch_native_call_ext(request, *published, source, success_ip, opcode_debit)
     }
@@ -1939,8 +1961,12 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             &mut bool,
         ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
-        self.dispatcher
-            .with_native_local_call_parts(self.request, &mut self.published, operation)
+        self.dispatcher.with_native_local_call_parts(
+            self.request,
+            &mut self.published,
+            self.identity_runtime_owner,
+            operation,
+        )
     }
 
     pub(super) fn with_process<R>(

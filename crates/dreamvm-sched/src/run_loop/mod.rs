@@ -1000,6 +1000,7 @@ fn run_dispatcher_with_native_term_entry(
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
+    identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
         return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
@@ -1021,7 +1022,12 @@ fn run_dispatcher_with_native_term_entry(
         let native_started = std::time::Instant::now();
         let entered = dispatcher.with_native_term_entry(|dispatcher| {
             executor.enter_in_scope(
-                crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
+                crate::SelectedNativeRunScope::with_dispatcher(
+                    dispatcher,
+                    atoms,
+                    epoch,
+                    Some(identity_runtime_owner),
+                ),
                 request,
             )
         });
@@ -1041,6 +1047,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     epoch: &AtomicU64,
     workspace_slot: &'ctx mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
     read_used_this_lease: &'ctx mut bool,
+    identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
         return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
@@ -1069,13 +1076,19 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     Some(executor),
                     atoms,
                     epoch,
+                    identity_runtime_owner,
                 );
             }
         };
 
     dispatcher.with_native_term_entry_lexical(workspace, read_used_this_lease, |dispatcher| {
         if let Some(entered) = executor.enter_in_scope(
-            crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
+            crate::SelectedNativeRunScope::with_dispatcher(
+                dispatcher,
+                atoms,
+                epoch,
+                Some(identity_runtime_owner),
+            ),
             request,
         ) {
             return DispatcherSlotOutcome::Native(entered, native_started.elapsed());
@@ -1083,7 +1096,13 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         // The Task workspace stays attached for the remainder of this
         // ordinary dispatcher turn, so later cold requests reuse the same
         // lease-local read allowance and lender.
-        run_dispatcher_with_native_term_entry(dispatcher, Some(executor), atoms, epoch)
+        run_dispatcher_with_native_term_entry(
+            dispatcher,
+            Some(executor),
+            atoms,
+            epoch,
+            identity_runtime_owner,
+        )
     })
 }
 
@@ -7174,6 +7193,7 @@ impl Scheduler {
                                                                         dispatcher,
                                                                         &slot.env.atom_table,
                                                                         slot.env.code_load_epoch.as_atomic(),
+                                                                        Some(slot.identity_runtime_owner),
                                                                     ),
                                                                 )
                                                             },
@@ -7193,6 +7213,7 @@ impl Scheduler {
                                                                 dispatcher,
                                                                 &slot.env.atom_table,
                                                                 slot.env.code_load_epoch.as_atomic(),
+                                                                Some(slot.identity_runtime_owner),
                                                             ),
                                                         )
                                                     })
@@ -7249,6 +7270,7 @@ impl Scheduler {
                                                         slot.env.native_executor.as_deref(),
                                                         &slot.env.atom_table,
                                                         slot.env.code_load_epoch.as_atomic(),
+                                                        slot.identity_runtime_owner,
                                                     ) {
                                                         DispatcherSlotOutcome::Interpreter(
                                                             outcome,
@@ -7282,6 +7304,7 @@ impl Scheduler {
                                                 slot.env.code_load_epoch.as_atomic(),
                                                 workspace_slot,
                                                 &mut lexical_semantic_read_used,
+                                                slot.identity_runtime_owner,
                                             ) {
                                                 DispatcherSlotOutcome::Interpreter(outcome) => {
                                                     outcome

@@ -2987,6 +2987,15 @@ optional; a term site that requires unavailable lexical state must decline
 before effects. Binding and ordinary fallback share the original dispatcher,
 while integer entries keep the post-slot direct loan.
 
+In production, the scheduler lends the Environment's existing identity runtime
+owner for the same context loan. Entry still validates the current process key
+against the resident identity domain. While that owner and the exclusive
+dispatcher loan remain borrowed, each operation rechecks current PID equality,
+module and resident domains, and process contexts, while reusing the entry key
+validation. Context-backed callers without that owner retain per-operation
+key and lifecycle validation. This does not cache wire identity or target
+liveness.
+
 The loan borrows the VM's existing code epoch atomic. Code publication and the
 existing trace-pattern barrier invalidate that epoch; ordinary signals retain
 the interpreter's bounded slot and reduction boundaries. It introduces no

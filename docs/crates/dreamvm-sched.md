@@ -1743,6 +1743,12 @@ failure enters the existing contained transaction failure path. Entry nomination
 requires the paired executor, and the backend invocation feature remains off
 pending integrated execution and safety qualification.
 
+For a context-backed term entry, the run loop also lends the Environment's
+existing identity runtime owner through the selected execution scope. The
+interpreter loan validates the current process key at entry, then keeps that
+owner borrow for the same exclusive dispatcher loan. Standalone context loans
+without the runtime owner retain full per-operation key and lifecycle checks.
+
 When that owner is present, `Environment` consumes its one-shot construction
 grant before storing the owner and gives the resulting opaque witness to its
 sole `CodeServer`. No-store construction still creates an interpreter-only

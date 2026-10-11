@@ -270,7 +270,12 @@ enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
         term_lease: &'scope dreamvm_term::SchedulerTermLease,
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     },
-    Dispatcher(&'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>),
+    Dispatcher {
+        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>,
+        // Borrowed from Environment for this RunLease. Entry joins it to the
+        // fully validated current key before it can skip later key rechecks.
+        identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
+    },
 }
 
 impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
@@ -302,13 +307,19 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         }
     }
 
+    /// Bind the original dispatcher and optional RunLease identity proof.
+    /// `None` retains full current-key validation on every context operation.
     pub(crate) fn with_dispatcher(
         dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>,
         atoms: &'scope dreamvm_atom_table::AtomTable,
         epoch: &'scope std::sync::atomic::AtomicU64,
+        identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Self {
         Self {
-            source: SelectedNativeRunScopeSource::Dispatcher(dispatcher),
+            source: SelectedNativeRunScopeSource::Dispatcher {
+                dispatcher,
+                identity_runtime_owner,
+            },
             atoms,
             epoch,
         }
@@ -325,7 +336,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     ) -> Option<R> {
         match &mut self.source {
             SelectedNativeRunScopeSource::Direct { .. } => None,
-            SelectedNativeRunScopeSource::Dispatcher(dispatcher) => {
+            SelectedNativeRunScopeSource::Dispatcher { dispatcher, .. } => {
                 dispatcher.with_native_binding(callback)
             }
         }
@@ -385,8 +396,11 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                     .map_err(SelectedNativeLoanRefusal::Entry)?
                     .map_err(SelectedNativeLoanRefusal::Entry)
             }
-            SelectedNativeRunScopeSource::Dispatcher(dispatcher) => dispatcher
-                .with_native_local_call_context(request, |mut original| {
+            SelectedNativeRunScopeSource::Dispatcher {
+                dispatcher,
+                identity_runtime_owner,
+            } => dispatcher
+                .with_native_local_call_context(request, *identity_runtime_owner, |mut original| {
                     original.with_term_control_plan(plan, |mut sealed| {
                         let mut invocation =
                             dreamvm_interp::NativeTermControlInvocationScope::new_with_process_bif_context(
@@ -415,7 +429,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     ) -> Result<R, SelectedNativeLoanRefusal> {
         let (process, heap) = match &mut self.source {
             SelectedNativeRunScopeSource::Direct { process, heap, .. } => (process, heap),
-            SelectedNativeRunScopeSource::Dispatcher(_) => {
+            SelectedNativeRunScopeSource::Dispatcher { .. } => {
                 return Err(SelectedNativeLoanRefusal::Entry(
                     dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
                 ));
