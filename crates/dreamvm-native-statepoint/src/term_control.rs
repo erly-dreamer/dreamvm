@@ -440,31 +440,29 @@ pub fn prepare_counter_loop_plan(
         Operand::Register(Register::X(0)),
         Register::Y(1),
     )?;
-    let set_counter_index = next_counter_instruction(&execution, module, save_reference + 1)
-        .ok_or(CounterLoopRejection::Semantic)?;
-    let set_counter_index_node = counter_node(&execution, set_counter_index)?;
-    require_frame(set_counter_index_node, FrameState::Open { slots: 2 })?;
-    require_effects(set_counter_index_node, &[])?;
-    require_move(
-        binding
-            .resolve_node(set_counter_index_node)
-            .ok_or(CounterLoopRejection::Semantic)?,
-        Operand::Literal(Box::new(ModuleValue::Small(1))),
-        Register::X(1),
-    )?;
-    let set_delta = next_counter_instruction(&execution, module, set_counter_index + 1)
+    let set_delta = next_counter_instruction(&execution, module, save_reference + 1)
         .ok_or(CounterLoopRejection::Semantic)?;
     let set_delta_node = counter_node(&execution, set_delta)?;
     require_frame(set_delta_node, FrameState::Open { slots: 2 })?;
     require_effects(set_delta_node, &[])?;
     require_move(
-        binding
-            .resolve_node(set_delta_node)
+        binding.resolve_node(set_delta_node)
             .ok_or(CounterLoopRejection::Semantic)?,
         Operand::Literal(Box::new(ModuleValue::Small(1))),
         Register::X(2),
     )?;
-    let counter_call = next_counter_instruction(&execution, module, set_delta + 1)
+    let set_counter_index = next_counter_instruction(&execution, module, set_delta + 1)
+        .ok_or(CounterLoopRejection::Semantic)?;
+    let set_counter_index_node = counter_node(&execution, set_counter_index)?;
+    require_frame(set_counter_index_node, FrameState::Open { slots: 2 })?;
+    require_effects(set_counter_index_node, &[])?;
+    require_move(
+        binding.resolve_node(set_counter_index_node)
+            .ok_or(CounterLoopRejection::Semantic)?,
+        Operand::Literal(Box::new(ModuleValue::Small(1))),
+        Register::X(1),
+    )?;
+    let counter_call = next_counter_instruction(&execution, module, set_counter_index + 1)
         .ok_or(CounterLoopRejection::Semantic)?;
     let counter_call_node = counter_node(&execution, counter_call)?;
     require_frame(counter_call_node, FrameState::Open { slots: 2 })?;
@@ -574,9 +572,9 @@ pub fn prepare_counter_loop_plan(
 
     require_fallthrough_to(&execution, module, allocate_node, save_count)?;
     require_fallthrough_to(&execution, module, save_count_node, save_reference)?;
-    require_fallthrough_to(&execution, module, save_reference_node, set_counter_index)?;
-    require_fallthrough_to(&execution, module, set_counter_index_node, set_delta)?;
-    require_fallthrough_to(&execution, module, set_delta_node, counter_call)?;
+    require_fallthrough_to(&execution, module, save_reference_node, set_delta)?;
+    require_fallthrough_to(&execution, module, set_delta_node, set_counter_index)?;
+    require_fallthrough_to(&execution, module, set_counter_index_node, counter_call)?;
     require_fallthrough_to(&execution, module, restore_reference_node, frame_deallocate)?;
     require_fallthrough_to(&execution, module, deallocate_node, tail_call)?;
 
