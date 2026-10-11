@@ -2084,14 +2084,19 @@ mod tests {
         let migration = directory
             .begin_migration(original.clone(), 3)
             .expect("movement begins");
-        let moving = directory.resolve_route(&pid).expect("moving row");
         assert_eq!(
-            moving.validate_current_live_route(&pid, generation, moving.key().route_epoch(), 2,),
-            Err(PidMigrationError::NotActive)
+            original.validate_current_live_route(&pid, generation, original_epoch, 2),
+            Err(PidMigrationError::StaleEpoch),
+            "the pinned source route observes the row's advanced epoch"
         );
         drop(migration);
 
         let restored = directory.resolve_route(&pid).expect("restored route");
+        assert_eq!(
+            original.validate_current_live_route(&pid, generation, original_epoch, 2),
+            Err(PidMigrationError::StaleEpoch),
+            "source restoration retains the migration epoch"
+        );
         assert_eq!(
             restored
                 .validate_current_live_route(&pid, generation, restored.key().route_epoch(), 2,),
