@@ -11310,6 +11310,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             || self.pending_resident_root_after_pair.is_some()
             || self.pending_resident_role_after_pair.is_some()
             || self.pending_resident_identity_capacity
+            || self.receipt_update_generation != Some(needs[0].update_generation)
         {
             return false;
         }

@@ -882,6 +882,16 @@ invocation and is re-read after any return. Each step borrows the
 current role identities and schedules;
 every return drops the reader before root admission or owner movement. The
 workspace retains rooted operation state and never retains a reader.
+
+When one resident `Values` task needs both corresponding compound children,
+the workspace may request those two roots together only when both source
+objects are distinct and not already resident. Each need keeps its own parent
+role and exact field, including the common field index used by matching tuple
+positions. Hybrid entries, hash values, aliases, and insufficient identity
+capacity keep the singular path. The pair receipt binds both task sides only
+after the caller has reserved and resolved both roots; its charged work and
+root roles remain in the same workspace across collection.
+
 External semantic words lend one checked cold descriptor locus through
 reference qualification and payload projection. Envelope, marker, VM, private
 kind, generation, and payload checks remain intact; the locus is never stored

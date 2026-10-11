@@ -4740,6 +4740,15 @@ under a fresh term context and lease. Allocation and capacity requests keep
 their existing pending retry boundary, and terminal work is charged after any
 root-service receipts.
 
+When one Values task needs both corresponding resident children, the adapter
+reserves two adjacent nil tail slots before resolving either child through the
+same heap authority. It resolves left then right and binds both roles in one
+term transition. Any resolver refusal restores both slots before cancellation,
+so a retry cannot retain a half-admitted pair. The existing semantic receipt
+covers the first root attempt; the second attempt adds its own minimum
+reduction, and a refusal charges only the root attempts already made. Other
+shapes and insufficient slice budget keep the single-root path.
+
 Portable-hash descendants use the session's existing nonmoving fill-and-bind
 operation under its exact yielding root and algorithm identity. The pending
 frame and need qualify the existing source and nil tail; no complete process
