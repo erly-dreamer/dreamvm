@@ -143,8 +143,37 @@ rows remain 8.8 times and 4.1 times above their 4.539 s and 1.078 s recovery
 ceilings. Boot proxies are different subjects and are not subtracted from
 Mix.
 
-The scoped-term-control executable measured 77.341 s for rebuild, 6.010 s for
-no-op and 0.133 s for boot proxy, against OTP at 0.351 s, 0.238 s and 0.085 s.
+### Second-level publication layout rejection
+
+A later ordinary release combined the semantic cache and BIF identity changes
+with a candidate second-level module-entry directory. Its three-round Mix run
+measured 39.963 s for rebuild, 4.094 s for no-op and 0.123 s for the boot
+proxy. Rebuilds compiled both application modules and matched the reference
+artifact set; each no-op compiled no source and preserved its preceding
+manifest. The rebuilt app remained above its recovery ceiling, and the boot
+proxy remains a different subject from full VM boot.
+
+The standalone 4.094 s no-op did not reproduce in a same-session comparison.
+On one prepared app tree, three alternating no-op runs measured 4.415 s for the
+prior integrated executable and 4.355 s for the candidate, a 1.4% difference.
+All six runs compiled zero source files and preserved the same artifact
+manifest. The bounded 10,000-call `gen_server` row returned 10,000 on both VMs;
+DREAM compute measured 1,040.36 ms against 10.54 ms for OTP, compared with
+1,049.48 ms against 10.40 ms in the prior integrated campaign. This 0.9%
+DREAM difference does not establish a useful lookup gain. The macro rebuild
+and boot-proxy changes were also small, and the boot proxy samples overlap.
+
+The second-level directory and its candidate-specific laws were removed. The
+paired no-op and lookup evidence does not show a useful complete-operation
+gain that justifies additional lookup and iteration work. These are integrated
+measurements containing multiple semantic and identity changes, so they do not
+isolate the layout's causal effect. The earlier shared 64-bucket production
+layout remains. Exact release, command, fixture and raw sample evidence stays
+outside Git under `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
+
+The prior integrated scoped-term-control executable measured 77.341 s for
+rebuild, 6.010 s for no-op and 0.133 s for boot proxy, against OTP at 0.351 s,
+0.238 s and 0.085 s.
 Its artifact and no-op checks passed. These sequential campaigns are not
 paired, but the feature build is 93% slower on rebuild and 37% slower on no-op
 than the ordinary build, which blocks promotion. The narrowed 10,000-call
