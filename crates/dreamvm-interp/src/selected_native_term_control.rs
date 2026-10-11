@@ -1070,6 +1070,12 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         &self,
         sessions: &dreamvm_trace::registry::SessionMap,
     ) -> bool {
+        // Ordinary static dispatch checks the global interpreted-module
+        // gate before invoking a resolved MFA. Conservatively return to that
+        // exact paid CallExt boundary whenever any module is interpreted.
+        if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
+            return true;
+        }
         let process = &*self.loan.original.process;
         if process.trace_flags & dreamvm_trace::flags::TRACE_CALLS != 0
             || process.save_calls_depth.is_some()
@@ -1481,8 +1487,12 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
                 InterpError::StatelessBifDispatchRequested { request },
             ));
         }
-        let process = &mut *self.loan.original.process;
-        let target = match process.prepare_resident_stateless_bif(&request) {
+        let target = match self
+            .loan
+            .original
+            .process
+            .prepare_resident_stateless_bif(&request)
+        {
             Ok(target) => target,
             Err(failure) => {
                 drop(trace_sessions);
@@ -1491,7 +1501,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
                 ));
             }
         };
-        let invocation = match process.invoke_resident_stateless_bif(
+        let invocation = match self.loan.original.process.invoke_resident_stateless_bif(
             target,
             self.loan.original.scope,
             self.loan.table,
@@ -1535,7 +1545,10 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             ));
         }
 
-        let owner = process
+        let owner = self
+            .loan
+            .original
+            .process
             .resident_stateless_bif
             .take()
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
@@ -1547,7 +1560,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         ) {
             Ok(vacant) => vacant,
             Err(owner) => {
-                process.resident_stateless_bif = Some(owner);
+                self.loan.original.process.resident_stateless_bif = Some(owner);
                 self.mark_counter_position(
                     self.counter_source(source.offset.index() + 1)?,
                     None,
@@ -1560,27 +1573,34 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
                 ));
             }
         };
-        process.stateless_vacant = Some(vacant);
-        process
+        self.loan.original.process.stateless_vacant = Some(vacant);
+        self.loan
+            .original
+            .process
             .write_process_word(Register::X(0), ok_word)
             .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
 
         let successor = self.counter_source(source.offset.index() + 1)?;
         self.mark_counter_position(successor, None)?;
         use std::sync::atomic::Ordering;
-        let active = process
+        let fcalls = self.loan.original.process.fcalls;
+        let observed = self
+            .loan
+            .original
+            .process
             .native_local_call
             .active
             .as_ref()
-            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?
+            .observed;
         if P::ALLOW_PREEMPTION
-            && (P::YieldStrategy::should_yield(process.fcalls)
+            && (P::YieldStrategy::should_yield(fcalls)
                 || self.steps >= SLOT_STEP_CAP
                 || dreamvm_gc::young_alloc_pressure())
         {
             return self.stop_counter_boundary(NativeCounterLoopOutcome::YieldAfterEffect);
         }
-        if self.epoch.load(Ordering::Acquire) != active.observed {
+        if self.epoch.load(Ordering::Acquire) != observed {
             return self.stop_counter_boundary(NativeCounterLoopOutcome::InterruptAfterEffect);
         }
         Ok(NativeCounterLoopStep::Continue)
