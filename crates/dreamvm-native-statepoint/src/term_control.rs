@@ -1,8 +1,7 @@
-//! Exact source plans for inactive tuple/map clauses.
+//! Exact source plans for scoped native term-control regions.
 //!
-//! This is not a reconstruction certificate or an executable product. It owns
-//! actual semantic IR and original instruction outcomes; runtime operation,
-//! debit and publication evidence must still join before activation.
+//! The plan owns actual semantic IR and original instruction outcomes. Runtime
+//! operation, debit, root and publication evidence must join before activation.
 
 use dreamvm_ir::{
     CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, FunctionIr, Instruction,
@@ -38,10 +37,18 @@ pub enum TermControlOperation {
     Return,
     /// Generic external call through the original Dispatcher.
     CallExt,
-    /// Open an ordinary call frame with no Y-register slots.
-    AllocateZero,
-    /// Close an ordinary call frame with no Y-register slots.
-    DeallocateZero,
+    /// Open the source-bound Y-register frame.
+    Allocate,
+    /// Close the source-bound Y-register frame.
+    Deallocate,
+    /// Original integer type guard.
+    IsInteger,
+    /// Original signed greater-than-or-equal guard.
+    IsGe,
+    /// Original two-argument GC-capable BIF.
+    GcBif2,
+    /// Source-atomic same-function tail call back to this plan's entry.
+    CallOnly,
 }
 
 /// Source CFG control, with no runtime term or generation capability.
@@ -55,7 +62,8 @@ pub enum TermControlFlow {
     Operation {
         /// Exact runtime primitive family.
         operation: TermControlOperation,
-        /// Successful source successor, absent only for Return.
+        /// Successful source target, absent only for Return. It is a backward
+        /// target only for a plan-validated same-function `CallOnly` edge.
         success: Option<u32>,
         /// Conditional failure successor. Absence requires original
         /// before-instruction deopt, including FuncInfo/function-clause edges.
@@ -164,10 +172,11 @@ pub enum TermControlRejection {
     Storage,
 }
 
-/// Bind actual tuple/map source and produce the plan used by its emitter.
-/// Tail calls escape before their original debit. Only zero-slot call frames
-/// are admitted for ordinary non-tail CallExt operations; nonzero frames,
-/// handlers and backward control edges refuse in this cut.
+/// Bind source control and produce the plan used by its emitter.
+///
+/// The bounded loop shape admits at most one Y slot and only a source-atomic
+/// same-function tail call to the bound function entry. Other tail calls,
+/// handlers, and backward control edges refuse.
 ///
 /// # Errors
 /// Returns typed source, unsupported, initialization or storage refusal.
@@ -192,18 +201,26 @@ pub fn prepare_term_control_plan(
             }
             _ => TermControlRejection::Initialization,
         })?;
+    let entry_ip = *module
+        .label_offsets
+        .get(&function.entry)
+        .ok_or(TermControlRejection::Semantic)?;
     let mut sites = Vec::new();
     sites
         .try_reserve_exact(execution.instructions().len())
         .map_err(|_| TermControlRejection::Storage)?;
     for node in execution.instructions() {
-        let InstructionReachability::Reachable(state) = &node.reachability else {
-            continue;
+        let state = match &node.reachability {
+            InstructionReachability::Unreachable => continue,
+            InstructionReachability::Reachable(state) => state,
+            InstructionReachability::ProofDependent { .. } => {
+                return Err(TermControlRejection::Unsupported);
+            }
         };
         if state.active_handler.is_some()
             || !matches!(
                 state.frame,
-                dreamvm_ir::FrameState::NoFrame | dreamvm_ir::FrameState::Open { slots: 0 }
+                dreamvm_ir::FrameState::NoFrame | dreamvm_ir::FrameState::Open { slots: 0 | 1 }
             )
         {
             return Err(TermControlRejection::Unsupported);
@@ -221,26 +238,80 @@ pub fn prepare_term_control_plan(
         let instruction = binding
             .resolve_node(node)
             .ok_or(TermControlRejection::Semantic)?;
+        let self_tail_target = match instruction {
+            Instruction::CallOnly { arity, label } => {
+                let target = module
+                    .label_offsets
+                    .get(label)
+                    .copied()
+                    .ok_or(TermControlRejection::Semantic)?;
+                if target != entry_ip
+                    || *arity != function.arity
+                    || state.frame != dreamvm_ir::FrameState::NoFrame
+                {
+                    None
+                } else {
+                    let source_ip = node.source.offset.index();
+                    let deallocate_ip = source_ip.checked_sub(1);
+                    let deallocate = deallocate_ip.and_then(|ip| {
+                        module
+                            .instructions
+                            .get(ip)
+                            .map(|instruction| (ip, instruction))
+                    });
+                    match deallocate {
+                        Some((deallocate_ip, Instruction::Deallocate { n }))
+                            if *n <= 1
+                                && module
+                                    .is_source_atomic_tail_call_deallocation(deallocate_ip) =>
+                        {
+                            let deallocate_facts = facts
+                                .instruction(dreamvm_ir::InstructionOffset::new(deallocate_ip))
+                                .ok_or(TermControlRejection::Semantic)?;
+                            let deallocate_state = deallocate_facts.pre_state();
+                            if deallocate_facts.source.function == node.source.function
+                                && deallocate_state.is_some_and(|state| {
+                                    state.active_handler.is_none()
+                                        && state.frame
+                                            == (dreamvm_ir::FrameState::Open { slots: *n })
+                                })
+                            {
+                                Some(target)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    }
+                }
+            }
+            _ => None,
+        };
         let operation = match instruction {
             Instruction::Label { .. }
             | Instruction::Line { .. }
             | Instruction::DebugLine { .. }
             | Instruction::FuncInfo { .. }
             | Instruction::Jump { .. } => None,
-            Instruction::CallOnly { .. } => None,
+            Instruction::CallOnly { .. } => {
+                self_tail_target.map(|_| TermControlOperation::CallOnly)
+            }
             Instruction::CallExt { .. } => Some(TermControlOperation::CallExt),
-            Instruction::Allocate { stack_need: 0, .. } => {
+            Instruction::Allocate { stack_need, .. } if *stack_need <= 1 => {
                 if state.frame != dreamvm_ir::FrameState::NoFrame {
                     return Err(TermControlRejection::Unsupported);
                 }
-                Some(TermControlOperation::AllocateZero)
+                Some(TermControlOperation::Allocate)
             }
-            Instruction::Deallocate { n: 0 } => {
-                if state.frame != (dreamvm_ir::FrameState::Open { slots: 0 }) {
+            Instruction::Deallocate { n } if *n <= 1 => {
+                if state.frame != (dreamvm_ir::FrameState::Open { slots: *n }) {
                     return Err(TermControlRejection::Unsupported);
                 }
-                Some(TermControlOperation::DeallocateZero)
+                Some(TermControlOperation::Deallocate)
             }
+            Instruction::IsInteger { .. } => Some(TermControlOperation::IsInteger),
+            Instruction::IsGe { .. } => Some(TermControlOperation::IsGe),
+            Instruction::GcBif2 { .. } => Some(TermControlOperation::GcBif2),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(TermControlOperation::ExactEqualityGuard)
             }
@@ -291,19 +362,29 @@ pub fn prepare_term_control_plan(
             }
         }
         // Original source order is the only directory; no numeric runtime selector is minted.
-        let target_ordinal = |target: usize| -> Result<u32, TermControlRejection> {
-            if target <= node.source.offset.index() {
+        let target_ordinal = |target: usize,
+                              allow_entry_backedge: bool|
+         -> Result<u32, TermControlRejection> {
+            if target <= node.source.offset.index() && !(allow_entry_backedge && target == entry_ip)
+            {
                 return Err(TermControlRejection::Unsupported);
             }
             let ordinal = execution
                 .instructions()
                 .iter()
-                .filter(|node| node.is_reachable())
+                .filter(|node| matches!(node.reachability, InstructionReachability::Reachable(_)))
                 .position(|candidate| candidate.source.offset.index() == target)
                 .ok_or(TermControlRejection::Semantic)?;
             u32::try_from(ordinal).map_err(|_| TermControlRejection::Storage)
         };
-        let success = success.map(target_ordinal).transpose()?;
+        let success = match instruction {
+            Instruction::CallOnly { .. } => self_tail_target
+                .map(|target| target_ordinal(target, true))
+                .transpose()?,
+            _ => success
+                .map(|target| target_ordinal(target, false))
+                .transpose()?,
+        };
         let failure = match failure {
             Some(target)
                 if matches!(
@@ -313,40 +394,43 @@ pub fn prepare_term_control_plan(
             {
                 None
             }
-            target => target.map(target_ordinal).transpose()?,
+            target => target
+                .map(|target| target_ordinal(target, false))
+                .transpose()?,
         };
-        let flow = if matches!(instruction, Instruction::CallOnly { .. }) {
-            TermControlFlow::BeforeInstructionEscape
-        } else {
-            match operation {
-                None => TermControlFlow::Direct(success.ok_or(TermControlRejection::Semantic)?),
-                Some(operation) => {
-                    if success.is_none() && operation != TermControlOperation::Return {
-                        return Err(TermControlRejection::Semantic);
-                    }
-                    TermControlFlow::Operation {
-                        operation,
-                        success,
-                        failure,
+        let flow =
+            if matches!(instruction, Instruction::CallOnly { .. }) && self_tail_target.is_none() {
+                TermControlFlow::BeforeInstructionEscape
+            } else {
+                match operation {
+                    None => TermControlFlow::Direct(success.ok_or(TermControlRejection::Semantic)?),
+                    Some(operation) => {
+                        if success.is_none() && operation != TermControlOperation::Return {
+                            return Err(TermControlRejection::Semantic);
+                        }
+                        TermControlFlow::Operation {
+                            operation,
+                            success,
+                            failure,
+                        }
                     }
                 }
-            }
-        };
+            };
         sites.push(TermControlSite {
             source: node.source,
             flow,
             opcode_debit: u32::from(matches!(
                 operation,
-                Some(TermControlOperation::Return | TermControlOperation::CallExt)
+                Some(
+                    TermControlOperation::Return
+                        | TermControlOperation::CallExt
+                        | TermControlOperation::CallOnly
+                )
             )),
             poll_before_operation: operation.is_some()
                 || matches!(instruction, Instruction::CallOnly { .. }),
         });
     }
-    let entry_ip = *module
-        .label_offsets
-        .get(&function.entry)
-        .ok_or(TermControlRejection::Semantic)?;
     let entry = sites
         .iter()
         .position(|site| site.source.offset.index() == entry_ip)
@@ -422,7 +506,7 @@ pub fn prepare_term_control_plan(
         crate::integer_recursion_before_instruction::term_control_execution_fingerprint(&execution)
             .map_err(|_| TermControlRejection::Unsupported)?;
     let mut digest = Sha256::new();
-    digest.update(b"DREAM.term-control.plan.v2\0");
+    digest.update(b"DREAM.term-control.plan.v3\0");
     digest.update(execution_digest);
     digest.update(entry.to_le_bytes());
     digest.update((sites.len() as u64).to_le_bytes());
@@ -456,8 +540,12 @@ pub fn prepare_term_control_plan(
                     TermControlOperation::ExactEqualityGuard => 10,
                     TermControlOperation::Swap => 11,
                     TermControlOperation::CallExt => 13,
-                    TermControlOperation::AllocateZero => 14,
-                    TermControlOperation::DeallocateZero => 15,
+                    TermControlOperation::Allocate => 14,
+                    TermControlOperation::Deallocate => 15,
+                    TermControlOperation::IsInteger => 16,
+                    TermControlOperation::IsGe => 17,
+                    TermControlOperation::GcBif2 => 18,
+                    TermControlOperation::CallOnly => 19,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {
