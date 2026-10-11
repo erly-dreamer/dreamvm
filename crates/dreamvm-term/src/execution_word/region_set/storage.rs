@@ -10432,6 +10432,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             update_generation,
             capability,
             target,
+            false,
             &mut open_source,
             &mut wire_identity,
             None,
