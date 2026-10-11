@@ -58,6 +58,13 @@ not repeat it by default. One integrator owns design and acceptance. A
 designated operator holds the exclusive shared-cache lease and executes
 requested builds, tests and comparative measurements serially.
 
+Let the author and operator coordinate mechanical compile repairs directly.
+The author freezes source before each check; the operator reports the terminal
+result and releases the hold. The integrator owns checkpoints and design
+decisions, rather than relaying each compiler error. A `cargo xtask` command
+can compile changing runtime dependencies too; use a suitable existing xtask
+executable for documentation-only checks or obtain the same source freeze.
+
 The C1/C3 recovery calibration followed this sequence. Luna xhigh found an
 effectful trace-destroy retry bug and a missing scheduler-adapter accounting
 proof; Sol medium found no additional defect in those bounded cuts. Carry the
