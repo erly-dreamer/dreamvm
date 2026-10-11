@@ -61,6 +61,14 @@ edges refuse. Function-clause failure retains original before-instruction
 deopt. Runtime operation receipts, paid-phase publication, helper layout and
 measured product qualification remain required.
 
+The plan can also commit maximal spans of physically adjacent Move, Allocate,
+and Deallocate sites when each site has one exact next-success edge and no
+failure edge. The generated body retains every site selector and operation
+thunk for exact interior resume. A span leader may route ordinary success to
+the exact ordinal after the span; the runtime still validates and charges each
+member separately and stops on its first non-success outcome. Guards, BIFs,
+CallExt, CallOnly, and Return are not grouped.
+
 The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact
 semantic CFG outcome transfers, clears new Y frames despite Allocate's
