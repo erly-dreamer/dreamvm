@@ -1,193 +1,100 @@
 # Mixed scalar loop experiment
 
-Status: design discovery only. No executable experiment is selected.
+Status: bounded private product experiment selected; implementation and
+performance qualification remain pending.
 Documentation effect: maintainer performance research.
 
-## Candidate shape
+## Product boundary
 
-The smallest useful subject is the existing
-[`callext_bif_loop:run/2` fixture](../../crates/dreamvm-test-fixtures/sources/callext_bif_loop.erl).
-Keep its Small counter in generated SSA and its compound accumulator only in
-the original canonical X/Y banks. Reuse the existing integer arithmetic and
-comparison emitters in
-[`integer_body.rs`](../../crates/dreamvm-jit-cranelift/src/execution_word_lowering/integer_body.rs),
-which currently assume scalar X0, X1 and Y0. Do not carry a term word in
-generated registers or add an opcode family. Prove scalar initialization,
-liveness and same-function tail transfer with the existing
-[`IntegerRecursionInitialization`](../../crates/dreamvm-native-statepoint/src/integer_recursion_initialization.rs)
-and the lowered [`call_last` provenance law](../../crates/dreamvm-ir/tests/lower_tests.rs).
-The scalar's canonical destination is source-specific: it begins in X0, uses
-Y0 only after the original Allocate/Move setup proves that slot live, and is
-in X0 again at the tail-call boundary after Deallocate. At CallExt, preserve
-the compound accumulator in X0 and publish the Small in its proven Y0 slot;
-at CallOnly, preserve the compound accumulator in X1 and publish the Small
-in X0. Never flush SSA to a fixed register across all exits.
+The subject is the maintained real `subsys_counters:add_loop/2` fixture and
+the complete `counters_add` performance row. The accepted experiment uses a
+new private `ScopedCounterLoopAbi32` product with native ABI 3.2, its own
+persistent artifact discriminator and key branch, exact provider-layout
+fingerprint, source plan, manifest roles 12 through 14, entry, body, thunk,
+and runtime receipt. It stays behind the existing direct default-off
+`scoped-term-control-jit` feature. The ABI 3.0 product, its key, source plan,
+manifest, and invocation path remain unchanged. The rejected ABI 3.1 identity
+and discriminator 4 remain unavailable; the new identity uses discriminator
+5.
 
-Allocate, Move, Deallocate, CallExt, CallOnly and Return stay as separate
-operations through their existing original-owner paths. In particular,
-CallExt and the adjacent CallOnly are not one atomic operation. Before each
-callback or exit, generated code would publish the exact source and only the
-scalar locations live there. It could reload only after a successful
-same-owner completion.
-Pending, handoff, deopt, yield and interrupt outcomes must leave through the
-existing one-shot custody without executing the generated suffix.
+Do not widen or reuse `TermControlPlan`. Its current source contract admits at
+most one Y slot and invokes the original dispatcher for `CallOnly`. The new
+`CounterLoopPlan` is a separate source-derived owner for this exact shape. It
+binds the complete reachable function IR, source ordinals, original debit and
+poll obligations, exact same-entry target, and the two-slot frame proof. It
+proves where the Small count and magic counter reference are initialized and
+live: the Small is Y0, the reference is Y1, and every CallExt keeps its exact
+original X roots, including X0. The plan grants no term ownership, alternate
+counter authority, or runtime frame permission.
 
-## Maintained counter loop
+The rejected ABI 3.1 full-row run improved paired CPU by about 2.2 percent and
+increased retired instructions by 7.8 percent; generated activity on that
+complete row was not proved. The earlier scalar-only window would also retain
+the frame-operation and CallOnly crossings. ABI 3.2 tests a distinct
+hypothesis: generate the complete closed source span between canonical
+counter callbacks, with full-row activity as an opening condition.
 
-The maintained `counters_add` row reaches `subsys_counters:add_loop/2` in the
-committed real fixture. Its body allocates two Y slots, keeps the Small count
-in Y0 and the magic counter reference in Y1, calls `counters:add/3`, computes
-the decremented count in X1, restores the reference to X0, then deallocates and
-self-tail-calls. The integer path cannot carry the Ref, while the current term
-plan rejects a
-two-slot frame. The window above is based on `callext_bif_loop`; it leaves
-Allocate, Move, Deallocate and CallOnly as separate callbacks, so it does not
-cover this loop.
+## Closed loop shape
 
-A counter window would keep Y1 and the effect in the original owner, with an
-original callback for every `CallExt`. The current term API also calls back
-for `CallOnly`, but this is not a semantic requirement. Integer lowering
-already emits a charged, polled same-entry self-tail backedge. Folding that
-edge here requires equivalent trace/intercept refusal and live epoch checks,
-plus the counter loop's exact two-slot frame and root publication proof.
-It needs a new private source-span receipt for the paid phase and exact frame
-and scalar publication at stops and callbacks. The original Dispatcher still
-performs every counter effect and postlude with canonical GC roots. Existing
-term-invocation and native-service test observations can qualify generated
-activity. The deleted ABI 3.1 candidate's activity on the full maintained row
-remains unknown.
+The candidate accepts only a positive Small count before effects. Unsupported
+input, an active call-trace route, debugger entry, local BIF intercept, code
+query, or any mismatch in the exact loaded source and target stays on ordinary
+bytecode. The reference remains in the original canonical process roots; it
+does not cross the native ABI or become a generated term value.
 
-The previously missing live trace-route publications now advance the existing
-code-load epoch after publishing their selected-target rows; trace-pattern and
-profile publication already use that epoch. A generated loop can observe the
-same atomic at each original source poll. This closes the known route-coverage
-gap, but does not by itself qualify a general CallOnly replacement: the
-counter-specific plan must still prove the exact same-entry target and rule
-out the code-query, runtime-debugger and local-BIF intercepts. It must also
-preserve the CallOnly source and paid phase on an epoch stop. A scalar
-decrement and Move span alone would retain most of the loop boundary graph and
-does not establish whole-loop profitability.
+The original `Allocate 2` must complete through the canonical dispatcher
+before the generated window opens. Inside the window, generated SSA executes
+the source-bound moves and setup, the checked Small decrement, frame close and
+same-entry tail transfer, and the next iteration setup. It accounts for every
+original source debit and step and performs the original latency, step-cap,
+young-pressure, and code-epoch polls. These sources do not make per-opcode
+interpreter receipt calls. The two-slot backing may remain reserved across
+virtual close and re-open only while the exact closed window is active and no
+observer can see its physical shape.
 
-Any changed helper graph or scalar publication context needs a distinct
-private product identity and loader receipts. ABI 3.0 commits to per-site
-thunks and does not define scalar-frame publication. ABI 3.1 was rejected and
-cannot be reused. This note selects no ABI shape or key encoding.
+Each original `counters:add/3` `CallExt` makes exactly one original-lender
+callback. Before the callback, publish that source's exact canonical X and Y
+roots, open-two-slot frame, `y_top`, `stack_words`, and `lastGcLiveHint`. The
+existing Dispatcher performs the call, BIF, GC roots, and postlude. Continue
+the generated suffix only after successful same-owner completion at the exact
+sealed successor. Pending, effect handoff, deopt, yield, epoch change, or error
+ends the suffix without replaying the effect.
 
-## Candidate: a source-owned scalar window
+Before admission, capture the selected trace-pattern generation while holding
+the original trace registry read guard, then drop the guard before generated
+execution. The generated same-entry tail edge Acquire-loads that generation
+before bypassing `op_call_only`'s trace and intercept gates. A mismatch exits
+with the exact original CallOnly source and paid phase for canonical
+dispatch. Existing code-load epoch checks remain separate and run at every
+source that requires an epoch poll.
 
-The absence of a window API is an interface gap, not yet a semantic blocker.
-The existing [`NativeTermControlInvocationScope`](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
-already holds the sole original loan, selected `LatencyPolicy`, invocation
-step count and original code epoch. A private window method on that scope
-could lend a snapshot plus the exact source plan to one generated scalar
-region. This adds no term bank, owner, counter authority or atomic.
+The source receipt identifies the sealed ordinal, outcome, remaining
+reductions, executed step count, and exact paid phase. At every stop and
+CallExt boundary, the original lender materializes the source-specific
+`Open2` or `NoFrame` state, canonical roots, `y_top`, `stack_words`, and
+`lastGcLiveHint`. A Small scalar may cross the private helper ABI as an
+integer, but a term word, reference, register pointer, or independent root
+inventory may not. Materialization follows the source proof for X1, Y0, and
+Y1 liveness; it never writes Y0 before Allocate or after a logical Deallocate.
 
-At entry, the lender would validate the exact plan, owner generation and
-current source, then capture original `fcalls`, steps, young allocation
-pressure and a non-consuming read-only view of resident one-shot controls.
-Sampling must never call `take_pending_self_*`; those methods consume the
-original owner's obligation. The generated body keeps only local SSA values
-for the proven Small and local reduction/step counters. Before each executed
-source it applies the sealed debit with the interpreter's saturating
-subtraction, increments steps (including admitted zero-cost direct markers),
-and polls in the existing order: `LatencyPolicy` yield (`fcalls <= 0`),
-`SLOT_STEP_CAP`, sampled young pressure, then the existing epoch atomic with
-Acquire ordering when that source requires a poll. The epoch comparison stays
-live at every required site. No operation helper runs per scalar source.
+## Qualification and stop rule
 
-Exclude `DebugLine` and `FuncInfo` from generated execution. Preserve the
-original label/debugger-entry refusal: a label with a pending debugger entry
-returns to its original owner before effects. Direct-marker steps still count
-and their exact zero debit remains distinguishable from an unpaid callback.
+The first implementation slice must close the complete producer and consumer:
+product and key identity, exact source plan, closed object and loader join,
+scheduled invocation under the original RunLease, lender receipt and
+publication, effect custody, and real-fixture entry.
 
-The pressure sample is valid only for a closed, allocation-free region with
-no Rust helper and no stack-shape change. `young_alloc_pressure()` reads a
-thread-local `Cell<bool>`; its setters are slot/GC setup, capacity requests
-and stack occupancy changes. A region excluding those actions cannot change
-it. The self-GC, self-system-task and self-signal-drain controls are plain
-bools in the currently leased resident body. Their producers are owner-side
-effect/service paths, not concurrent writers. Each preceding canonical
-effect runs `finish_successful_instruction_postlude` before generated code
-continues. The window can require these controls clear at entry and rely on
-their stability until it returns to an owner boundary. A non-consuming view
-must be added to the existing owner if one is not available; do not change
-postlude consumption. Recapture pressure and service state only after a
-canonical callback has completed successfully on the same owner and exact
-continuation. Pending, handoff, deopt, yield or owner/source change ends the
-generated suffix immediately.
+The real maintained row must report independently joined generated activity
+and one canonical CallExt completion per executed counter update. Focused real
+BEAM laws must establish exact results, reductions, source and frame state,
+non-Small fallback, pre-effect refusal, stops at every source boundary,
+sticky pressure, code-epoch interruption, trace-generation handoff, original
+Pending settlement, and no effect replay. On any Pending, handoff, deopt,
+error, or owner change the generated suffix must stop.
 
-At a pre-instruction stop, branch out, canonical callback or normal exit,
-generated code returns one receipt: sealed source ordinal, outcome,
-remaining reductions and steps, and the exact paid phase. A stop before an
-executed source is paid with its debit, including `Some(0)` for a zero-cost
-direct marker. An original callback entry is explicitly unpaid and leaves
-the debit to its canonical owner. The original lender validates the receipt
-against the sealed plan and invocation identity, then publishes `process.ip`,
-`process.fcalls` and the original holder's source/resume/paid fields once. A
-budget or epoch stop before a source preserves the exact debit and
-before-instruction resume used by
-[`charge_and_poll_term_site`](../../crates/dreamvm-interp/src/selected_native_term_control.rs).
-A completed branch carries its original successor and clears the paid phase
-only after that successor commits. A callback source is left to its existing
-canonical path to charge and execute.
-
-At a canonical callback, the boundary protocol carries only the scalar
-payload and source-proven register role when that original instruction needs
-it. The lender packs or reads the Small through the canonical process API,
-and returns the post-callback scalar only after successful same-owner
-completion. No raw term word or register pointer crosses the native ABI. The
-callback remains one per original effect/frame operation; the scalar sources
-inside each admitted segment do not invoke it.
-
-The process IP need not be written after every pure source if the generated
-window has no callback, scheduler re-entry or other observer: its sealed
-ordinal is the running PC, and every escaping receipt is validated and
-published by the original loan. A code-load change remains visible through
-the retained epoch atomic. The bridge must prove there is no same-thread
-observer or hidden control producer inside the admitted window. Any source
-that re-enters Rust, allocates, changes stack occupancy, mutates a resident
-one-shot or observes canonical IP is ineligible.
-
-The original `dispatch_native_term_operation` remains responsible for
-Allocate, Move, Deallocate, CallExt, CallOnly and Return. CallExt and CallOnly
-remain distinct. The loop's `GcBif2 erlang:'-'/2` may use the existing Small
-arithmetic emitter only after a runtime Small check and a proven
-non-overflowing fast path. Otherwise it exits to the original `GcBif2`
-source before the BIF effect, preserving big-integer, exception and Pending
-behavior. At each callback, exit or stop, publish only the scalar location
-the exact source proves live and preserve every other canonical root, notably
-the X0 accumulator at CallExt. Reload and validate the scalar only after
-successful same-owner completion. The source proof must establish each
-location's initialization and liveness; Y0 is not live before its original
-setup or after Deallocate. Never continue generated execution after Pending
-or an effect handoff.
-
-This needs a distinct private product/key/layout receipt and independent
-emitted-activity proof. ABI 3.0 commits to one thunk per operation site and
-has no scalar-frame receipt. Rejected ABI 3.1 is not reusable. Keep the
-experiment behind the existing direct default-off feature and retain the
-selected original lender, heap, roots, scheduler and epoch owners. This note
-selects no ABI fields and authorizes no unsafe bridge.
-
-## Reopening evidence
-
-No product is selected yet. The whole-row regressions do not attribute cost
-to helper crossings, and the current frame, Move, CallExt and tail-call
-callback graph remains. Publishing and reloading the scalar at every callback
-could add work. First obtain matched current-source attribution for those
-boundaries. If it supports an experiment, start with one allocation-free
-scalar window that ends before its first canonical frame/effect callback;
-do not mirror the counter through all callbacks. This is a bounded probe, not
-a complete-loop performance claim.
-
-The existing three-iteration law for `callext_bif_loop` proves result, exact
-CallExt debits and guard-failure handoff. It does not prove generated activity
-on the maintained row, a stop after a charged CallExt before CallOnly without
-effect replay, Pending settlement, dynamic trace/intercept/epoch gates, or
-movement of the canonical X0/X1 accumulator across collection and resume.
-If the private experiment opens, add only these missing laws to this real
-fixture. Y0 is Small where live; this scope needs no compound-Y case. Require
-an independent emitted receipt/source join, exact reductions and
-after-effect PC, at least 20% paired CPU improvement, and no regression on
-affected controls. Stop on the first failed law or gate. The prior 3.25x and
-3.11x whole-row regressions do not attribute cost to helper crossings.
+Compare the same-source release candidate and ordinary executor in the
+maintained full-row harness. Require at least 20 percent paired CPU
+improvement and no regression on affected controls. Stop at the first failed
+semantic law, activity proof, or performance gate. Keep raw evidence outside
+Git; retain the source plan and acceptance rule here, and record the measured
+decision in ADR 0054.
