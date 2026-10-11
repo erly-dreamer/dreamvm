@@ -514,6 +514,17 @@ and each `CallExt` source debit, and verifies a native guard failure reaches
 and its guard-failure handoff, but does not qualify the maintained long-running
 CPU row.
 
+It also does not qualify stopping and resuming at an interior member of a
+grouped operation span. In this fixture, the span members are `Allocate`,
+`Move`, and `Deallocate` instructions, all zero-cost under `StandardCost`. Each
+member still reaches its poll path, but these zero debits do not exhaust the
+reduction budget. The debit-bearing `CallExt` and `CallOnly` sites are outside
+the spans. The scheduler uses `LatencyPolicy`, and no existing deterministic
+test control can place the budget boundary inside a span. The real-fixture law
+therefore does not establish interior yield/resume, collection or suspension
+behavior. The span's source-order and per-member resume checks remain static
+evidence.
+
 The same-source five-million counter row now fails the CPU gate: the candidate
 took 3.2525 times the ordinary task-clock and retired 2.9716 times as many
 instructions. The exact comparison and limits are in the
