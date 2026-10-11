@@ -539,6 +539,50 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     }
 }
 impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
+    pub(super) fn native_term_call_only_entry_is_current(
+        &self,
+        arity: u32,
+        entry_ip: usize,
+    ) -> bool {
+        let Some(source_ip) = self.process.ip.checked_sub(1) else {
+            return false;
+        };
+        let Some(previous) = self.cur_module.instructions.get(source_ip) else {
+            return false;
+        };
+        let Instruction::Deallocate { .. } = previous else {
+            return false;
+        };
+        if !self
+            .cur_module
+            .is_source_atomic_tail_call_deallocation(source_ip)
+        {
+            return false;
+        }
+        let Some(function) = self.cur_module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        let Some(state) = self.process.native_local_call.active.as_ref() else {
+            return false;
+        };
+        let source = self.process.ip;
+        let Some(instruction) = self.cur_module.instructions.get(source) else {
+            return false;
+        };
+        let debit = P::CostModel::cost(instruction);
+        state.entry_mode == NativeLocalCallEntryMode::TermControl
+            && state.entry_ip == entry_ip
+            && state.arity == arity
+            && function.entry == entry_ip
+            && function.arity == arity
+            && state.source.offset.index() == source
+            && state.paid == Some(debit)
+            && state.owner.same_owner(self.cur_module.owner())
+            && state.base_y == self.process.y_top
+            && state.base_words == self.process.stack_words
+            && state.base_calls == self.process.call_stack.len()
+    }
+
     #[allow(
         clippy::result_large_err,
         reason = "dispatch returns the original move-only interpreter request without a fallible allocation"

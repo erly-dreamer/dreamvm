@@ -3028,7 +3028,7 @@ pub enum DispatchStep {
 
 /// Result of the shared local tail-call gates when a selected term loop may
 /// keep its original invocation at the exact same callable entry.
-pub(super) enum NativeTermCallOnlyStep {
+pub(crate) enum NativeTermCallOnlyStep {
     /// The native loop must leave before the ordinary operation has effects.
     Declined,
     /// Continue the canonical ordinary tail-call route.
@@ -65031,48 +65031,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         self.selected_native_local_call_entry(*arity, target_ip, NativeLocalCallKind::Only)
             .map(NativeTermCallOnlyStep::Dispatch)
-    }
-
-    fn native_term_call_only_entry_is_current(&self, arity: u32, entry_ip: usize) -> bool {
-        let Some(source_ip) = self.process.ip.checked_sub(1) else {
-            return false;
-        };
-        let Some(previous) = self.cur_module.owner().module().instructions.get(source_ip) else {
-            return false;
-        };
-        let Instruction::Deallocate { .. } = previous else {
-            return false;
-        };
-        if !self
-            .cur_module
-            .owner()
-            .module()
-            .is_source_atomic_tail_call_deallocation(source_ip)
-        {
-            return false;
-        }
-        let Some(function) = self.cur_module.owner().function_at_ip(entry_ip) else {
-            return false;
-        };
-        let Some(state) = self.process.native_local_call.active.as_ref() else {
-            return false;
-        };
-        let source = self.process.ip;
-        let Some(instruction) = self.cur_module.owner().module().instructions.get(source) else {
-            return false;
-        };
-        let debit = P::CostModel::cost(instruction);
-        state.entry_mode == NativeLocalCallEntryMode::TermControl
-            && state.entry_ip == entry_ip
-            && state.arity == arity
-            && function.entry == entry_ip
-            && function.arity == arity
-            && state.source.offset.index() == source
-            && state.paid == Some(debit)
-            && state.owner.same_owner(self.cur_module.owner())
-            && state.base_y == self.process.y_top
-            && state.base_words == self.process.stack_words
-            && state.base_calls == self.process.call_stack.len()
     }
 
     /// Whether `(erlang, func_name, arity)` is one of the process-dictionary
