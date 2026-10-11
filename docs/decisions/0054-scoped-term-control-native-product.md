@@ -205,10 +205,11 @@ Recognize a complete region from loaded `CompilerExecutionIr`, ordered source
 actions, initialized-register proof, and the resolved loaded BIF-table entry.
 The function or module name is not an admission condition. The plan covers
 the zero-count return and the nonzero loop actions: allocate two slots, save
-count and reference in Y0/Y1, set the literal BIF index and increment in
-X1/X2, invoke the exact static `counters:add/3`, decrement Y0, move Y1 to X0,
-deallocate, and tail-call the same target. The certified backedge remains in
-this generated region. Other calls to `counters:add/3` remain interpreted.
+the count from X1 in Y0 and the reference from X0 in Y1, set the literal BIF
+index and increment in X1/X2, invoke the exact static `counters:add/3`,
+decrement Y0, move Y1 to X0, deallocate, and tail-call the same target. The
+certified backedge remains in this generated region. Other calls to
+`counters:add/3` remain interpreted.
 
 Entry consumes the existing scheduled local-call loan under the original
 `NativeLocalCallLoan`, process term scope, and production `RunLease`. The zero

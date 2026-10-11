@@ -251,9 +251,10 @@ Admit the complete source-action shape exercised by the
 self-tail loop. The fixture name is an example, never an admission condition.
 Recognize the region from loaded `CompilerExecutionIr`, source actions,
 initialized-register proof, and the resolved BIF table entry. The plan binds
-the original entry/backedge and `K = 0` edge, two-slot frame allocation, Y0/Y1
-moves, literal X1/X2 values, exact static `counters:add/3`, subtraction,
-deallocation, and tail target. Skip only semantic-free compiler markers.
+the original entry/backedge and `K = 0` edge, two-slot frame allocation,
+X1 (the count) saved in Y0 and X0 (the reference) saved in Y1, literal X1/X2
+values, exact static `counters:add/3`, `Y0 - 1` into X1, restoration of Y1 to
+X0, deallocation, and tail target. Skip only semantic-free compiler markers.
 Prove no unmodeled branch, write, or effect enters the update interval or
 separates the update from its original no-fail continuation. Resolve the
 loaded BIF identity in the JIT; keep the generic statepoint crate BIF-free.

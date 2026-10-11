@@ -157,9 +157,9 @@ pub enum CounterLoopSiteRole {
     ZeroReturn,
     /// Open the two-slot frame that owns the iteration's Y roots.
     FrameAllocate,
-    /// Save X0 (the counter reference) in Y0.
+    /// Save X0 (the counter reference) in Y1.
     SaveReference,
-    /// Save X1 (the remaining count) in Y1.
+    /// Save X1 (the remaining count) in Y0.
     SaveCount,
     /// Load the selected counter index into X1.
     SetCounterIndex,
@@ -169,7 +169,7 @@ pub enum CounterLoopSiteRole {
     CounterCall,
     /// Original no-fail GcBif2 subtraction into X1.
     Decrement,
-    /// Restore the reference from Y0 into X0.
+    /// Restore the reference from Y1 into X0.
     RestoreReference,
     /// Close the two-slot frame before the local tail call.
     FrameDeallocate,
@@ -419,7 +419,7 @@ pub fn prepare_counter_loop_plan(
             .resolve_node(save_reference_node)
             .ok_or(CounterLoopRejection::Semantic)?,
         Operand::Register(Register::X(0)),
-        Register::Y(0),
+        Register::Y(1),
     )?;
     let save_count = next_counter_instruction(&execution, module, save_reference + 1)
         .ok_or(CounterLoopRejection::Semantic)?;
@@ -431,7 +431,7 @@ pub fn prepare_counter_loop_plan(
             .resolve_node(save_count_node)
             .ok_or(CounterLoopRejection::Semantic)?,
         Operand::Register(Register::X(1)),
-        Register::Y(1),
+        Register::Y(0),
     )?;
     let set_counter_index = next_counter_instruction(&execution, module, save_count + 1)
         .ok_or(CounterLoopRejection::Semantic)?;
@@ -495,7 +495,7 @@ pub fn prepare_counter_loop_plan(
             .ok_or(CounterLoopRejection::Semantic)?,
         Instruction::GcBif2 {
             fail: Label::NO_FAIL,
-            a: Operand::Register(Register::Y(1)),
+            a: Operand::Register(Register::Y(0)),
             b: Operand::Literal(value),
             dst: Register::X(1),
             ..
@@ -513,7 +513,7 @@ pub fn prepare_counter_loop_plan(
         binding
             .resolve_node(restore_reference_node)
             .ok_or(CounterLoopRejection::Semantic)?,
-        Operand::Register(Register::Y(0)),
+        Operand::Register(Register::Y(1)),
         Register::X(0),
     )?;
     let frame_deallocate = next_counter_instruction(&execution, module, restore_reference + 1)
@@ -639,7 +639,11 @@ pub fn prepare_counter_loop_plan(
         (CounterLoopSiteRole::TailCall, tail_call),
     ] {
         digest.update((counter_loop_role_index(role) as u32).to_le_bytes());
-        digest.update((source.offset.index() as u64).to_le_bytes());
+        digest.update(
+            u64::try_from(source)
+                .map_err(|_| CounterLoopRejection::Bound)?
+                .to_le_bytes(),
+        );
     }
     digest.update(2u16.to_le_bytes());
     for register in [Register::Y(0), Register::Y(1)] {
