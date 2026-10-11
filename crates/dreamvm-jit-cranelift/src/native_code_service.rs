@@ -3913,6 +3913,9 @@ mod tests {
         activated: Arc<dreamvm_code_server::ActivatedExecutionModule>,
         add_loop_entry: dreamvm_term::AtomIndex,
         run: dreamvm_term::AtomIndex,
+        service: Weak<NativeCodeService>,
+        source: RawBeamSha256,
+        counter_entry_ip: usize,
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
@@ -3952,32 +3955,36 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        let (module, erlang, lists) = {
+        let (module, erlang, lists, source, counter_entry_ip) = {
             let environment = scheduler.arc_environment();
             let bifs = environment.bifs.bif_table.as_ref();
             let module = lowered_fixture_module("subsys_counters", bifs);
+            let source = match module.metadata.source_identity {
+                BeamSourceIdentity::RawBeam(source) => source,
+                BeamSourceIdentity::Synthetic => panic!("fixture has raw source identity"),
+            };
+            let head = module
+                .functions
+                .iter()
+                .find(|head| {
+                    module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|atom| atom.as_str() == "add_loop")
+                        && head.arity == 2
+                })
+                .expect("real counter-loop fixture head");
+            let counter_entry_ip = *module
+                .label_offsets
+                .get(&head.entry)
+                .expect("counter-loop head has an exact entry IP");
             if use_counter_loop_test_executor {
                 let service = provider
                     .upgrade()
                     .expect("scheduler retains the original native-code owner");
-                let head = module
-                    .functions
-                    .iter()
-                    .find(|head| {
-                        module
-                            .atom_image
-                            .get(head.name)
-                            .is_some_and(|atom| atom.as_str() == "add_loop")
-                            && head.arity == 2
-                    })
-                    .expect("real counter-loop fixture head");
-                let entry_ip = *module
-                    .label_offsets
-                    .get(&head.entry)
-                    .expect("counter-loop head has an exact entry IP");
                 let waiter = pending(service.request_counter_loop_head(
                     &module,
-                    entry_ip,
+                    counter_entry_ip,
                     head.arity,
                     bifs,
                     declaration(plan.limits()),
@@ -3994,7 +4001,7 @@ mod tests {
                 .expect("pinned OTP lists module is committed");
             let lists_repr = parse_beam(lists_bytes).expect("parse pinned OTP lists module");
             let lists = Arc::new(lower(&lists_repr, bifs).expect("lower pinned OTP lists"));
-            (module, erlang, lists)
+            (module, erlang, lists, source, counter_entry_ip)
         };
         scheduler
             .activate_portable_module(erlang)
@@ -4018,6 +4025,9 @@ mod tests {
             activated,
             add_loop_entry,
             run,
+            service: provider,
+            source,
+            counter_entry_ip,
         }
     }
 
@@ -4157,10 +4167,57 @@ mod tests {
                     erly_etf::Term::Integer(UPDATES),
                 ]
         ));
+        let cold_state = fixture
+            .service
+            .upgrade()
+            .map(|service| {
+                let state = lock(&service.inner.state);
+                let rows = state
+                    .cold_entries
+                    .iter()
+                    .flatten()
+                    .filter(|row| {
+                        row.source == fixture.source
+                            && row.entry_ip == fixture.counter_entry_ip
+                            && row.arity == 2
+                    })
+                    .map(|row| {
+                        let product = match row.product() {
+                            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                                "ABI20"
+                            }
+                            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
+                                "ABI30"
+                            }
+                            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
+                                "ABI31"
+                            }
+                            dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => {
+                                "ABI12"
+                            }
+                        };
+                        let policy = match row.policy {
+                            ColdEntryPolicy::Observing => "Observing",
+                            ColdEntryPolicy::Pending => "Pending",
+                            ColdEntryPolicy::InterpreterOnly => "InterpreterOnly",
+                            ColdEntryPolicy::NoDefinitions => "NoDefinitions",
+                        };
+                        format!("{product} count={} policy={policy}", row.count)
+                    })
+                    .collect::<Vec<_>>();
+                format!(
+                    "rows={rows:?}, requests={}, admitted={}, successes={}, rejections={}",
+                    state.counters.requests,
+                    state.counters.builders_admitted,
+                    state.counters.build_successes,
+                    state.counters.build_rejections
+                )
+            })
+            .unwrap_or_else(|| "service dropped".to_owned());
         assert!(
             crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
             ) > 0,
-            "the production Executor nominates and enters the exact ABI 3.1 artifact"
+            "the production Executor nominates and enters the exact ABI 3.1 artifact; {cold_state}"
         );
         assert!(
             crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls()
