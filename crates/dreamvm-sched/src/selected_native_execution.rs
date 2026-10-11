@@ -192,9 +192,9 @@ impl<'store> SelectedNativeRunLease<'store> {
             &mut dreamvm_interp::NativeTermControlInvocationScope<
                 'services,
                 'source,
-                'dispatch,
-                'term,
                 'loan,
+                'term,
+                'dispatch,
                 'plan,
                 crate::LatencyPolicy,
             >,
