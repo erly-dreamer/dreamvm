@@ -136,6 +136,15 @@ active native state. Require exact owner, generation and successor validation,
 paid-phase custody and module restoration on every exit. A numeric instruction
 position alone does not prove that native execution can continue.
 
+Fresh Luna review of the implemented CallExt join catches a signal-drain
+handoff that clears paid custody before ordinary reconciliation can retire
+the completed source. An outcome brief asking for exact completion versus
+handoff is enough to expose this error; the integrator need not predesign
+the patch. Include the ordinary successful-instruction postlude in that
+brief, and require a real completion and handoff law before qualification.
+Freeze dependency files as well as the tested crate when authors share a
+checkout, then let the sole operator compile the complete join.
+
 After the behavior law passes, measure the maintained workload on frozen
 ordinary and candidate products against pinned OTP. Put the CPU threshold and
 deletion stop condition in the outcome brief. A green narrow law does not
