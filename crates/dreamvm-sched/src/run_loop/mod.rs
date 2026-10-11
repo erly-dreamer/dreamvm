@@ -7047,39 +7047,56 @@ impl Scheduler {
                                         if let Some(continuation) =
                                             context_native_continuation.take()
                                         {
-                                            // Resume before dispatch-module seeding so the
-                                            // continuation validates its original owner. This
-                                            // branch returns through the existing outer native
-                                            // retirement boundary without entering Dispatcher.
+                                            // The dispatcher takes only the process's existing
+                                            // dispatch owner. Its native-resume boundary validates
+                                            // against that retained owner and restores it before
+                                            // the scheduler settles any native outcome.
                                             let native_started = std::time::Instant::now();
+                                            let _attribution = ProcessSlotAttributionGuard::install(
+                                                slot.async_bif_vm_state,
+                                                erl_pid.clone(),
+                                            );
                                             let result = match workspace {
                                                 Some(workspace) => proc_ctx.with_lexical_semantics(
                                                     workspace,
                                                     &mut lexical_semantic_read_used,
                                                     |proc_ctx| {
-                                                        let _attribution =
-                                                            ProcessSlotAttributionGuard::install(
-                                                                slot.async_bif_vm_state,
-                                                                erl_pid.clone(),
-                                                            );
+                                                        let mut dispatcher = Dispatcher::new(
+                                                            interp,
+                                                            home_module.as_ref(),
+                                                            &slot.env.bifs.bif_table,
+                                                            Some(proc_ctx),
+                                                        );
+                                                        dispatcher.with_native_resume(
+                                                            |dispatcher| {
+                                                                continuation.resume_in_scope(
+                                                                    crate::SelectedNativeRunScope::with_dispatcher(
+                                                                        dispatcher,
+                                                                        &slot.env.atom_table,
+                                                                        slot.env.code_load_epoch.as_atomic(),
+                                                                    ),
+                                                                )
+                                                            },
+                                                        )
+                                                    },
+                                                ),
+                                                None => {
+                                                    let mut dispatcher = Dispatcher::new(
+                                                        interp,
+                                                        home_module.as_ref(),
+                                                        &slot.env.bifs.bif_table,
+                                                        Some(&mut proc_ctx),
+                                                    );
+                                                    dispatcher.with_native_resume(|dispatcher| {
                                                         continuation.resume_in_scope(
-                                                            crate::SelectedNativeRunScope::with_process_bif_context(
-                                                                interp,
-                                                                proc_ctx,
+                                                            crate::SelectedNativeRunScope::with_dispatcher(
+                                                                dispatcher,
                                                                 &slot.env.atom_table,
                                                                 slot.env.code_load_epoch.as_atomic(),
                                                             ),
                                                         )
-                                                    },
-                                                ),
-                                                None => continuation.resume_in_scope(
-                                                    crate::SelectedNativeRunScope::with_process_bif_context(
-                                                        interp,
-                                                        &mut proc_ctx,
-                                                        &slot.env.atom_table,
-                                                        slot.env.code_load_epoch.as_atomic(),
-                                                    ),
-                                                ),
+                                                    })
+                                                }
                                             };
                                             context_native_result =
                                                 Some((result, native_started.elapsed()));

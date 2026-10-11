@@ -286,14 +286,30 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         process_bif_ctx: &'loan mut ProcessBifCtx<'heap>,
         callback: impl FnOnce(NativeLocalCallLoan<'loan, 'heap, P>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
-        self.validate_native_local_call_entry(request)?;
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        self.validate_native_local_call_entry_for_owner(request, owner)?;
+        Self::validate_native_local_call_context(request, &self.pid, process_bif_ctx)?;
+        Ok(callback(NativeLocalCallLoan {
+            process: self,
+            heap: NativeLocalCallHeap::Context(process_bif_ctx),
+            request,
+            published: false,
+        }))
+    }
+
+    fn validate_native_local_call_context(
+        request: &NativeLocalCallEntryRequest,
+        pid: &DreamPid,
+        process_bif_ctx: &ProcessBifCtx<'_>,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
         let identity_domain = process_bif_ctx.services.identity_domain();
         if !process_bif_ctx
             .current_process
             .as_ref()
-            .is_some_and(|current| {
-                current.pid == &self.pid && current.key.matches(identity_domain, &self.pid)
-            })
+            .is_some_and(|current| current.pid == pid && current.key.matches(identity_domain, pid))
             || !request
                 .owner
                 .activated_module()
@@ -307,6 +323,38 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        Ok(())
+    }
+
+    fn validate_native_local_call_entry_for_owner(
+        &self,
+        request: &NativeLocalCallEntryRequest,
+        current_owner: &ExecutionModuleOwner,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let state = self
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if state.generation != request.generation
+            || !request.owner.same_owner(current_owner)
+            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+            || self.ip != state.source.offset.index()
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_native_local_call_process_bif_context_for_owner<'loan, 'heap, R>(
+        &'loan mut self,
+        request: &'loan NativeLocalCallEntryRequest,
+        current_owner: &ExecutionModuleOwner,
+        process_bif_ctx: &'loan mut ProcessBifCtx<'heap>,
+        callback: impl FnOnce(NativeLocalCallLoan<'loan, 'heap, P>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.validate_native_local_call_entry_for_owner(request, current_owner)?;
+        Self::validate_native_local_call_context(request, &self.pid, process_bif_ctx)?;
         Ok(callback(NativeLocalCallLoan {
             process: self,
             heap: NativeLocalCallHeap::Context(process_bif_ctx),
@@ -318,23 +366,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         request: &NativeLocalCallEntryRequest,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
-        let state = self
-            .native_local_call
-            .active
-            .as_ref()
-            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        if state.generation != request.generation
-            || !request.owner.same_owner(
-                self.dispatch_module
-                    .as_ref()
-                    .ok_or(NativeLocalCallEntryRefusal::Stale)?,
-            )
-            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
-            || self.ip != state.source.offset.index()
-        {
-            return Err(NativeLocalCallEntryRefusal::Stale);
-        }
-        Ok(())
+        self.validate_native_local_call_entry_for_owner(
+            request,
+            self.dispatch_module
+                .as_ref()
+                .ok_or(NativeLocalCallEntryRefusal::Stale)?,
+        )
     }
     /// Preadmit rootless caller storage without opening an executable loan.
     ///
@@ -1231,6 +1268,50 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallLoan<'_, '_, P> {
         {
             self.process.native_local_call.active = None;
         }
+    }
+}
+
+impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
+    /// Run one original native continuation under this dispatcher's retained
+    /// module owner, then restore that owner before publishing any outcome.
+    ///
+    /// The callback cannot retain the dispatcher borrow. Its result, error,
+    /// or unwind therefore crosses the same owner-save boundary before the
+    /// scheduler settles the native continuation.
+    #[doc(hidden)]
+    pub(crate) fn with_native_resume<R>(&mut self, resume: impl FnOnce(&mut Self) -> R) -> R {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| resume(self)));
+        self.save_dispatch_module();
+        match result {
+            Ok(result) => result,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Lend a term continuation the exact slot BIF context and current
+    /// dispatch owner already held by this dispatcher.
+    ///
+    /// The continuation is validated against `cur_module` because `new`
+    /// moves the original owner out of `ProcessImpl::dispatch_module`. This
+    /// method creates no replacement owner or process context.
+    #[doc(hidden)]
+    pub(crate) fn with_native_local_call_context<'loan, R>(
+        &'loan mut self,
+        request: &'loan NativeLocalCallEntryRequest,
+        callback: impl FnOnce(NativeLocalCallLoan<'loan, 'ctx, P>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        let current_owner = self.cur_module.owner();
+        let process = &mut *self.process;
+        let process_bif_ctx = self
+            .proc_ctx
+            .as_deref_mut()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        process.with_native_local_call_process_bif_context_for_owner(
+            request,
+            current_owner,
+            process_bif_ctx,
+            callback,
+        )
     }
 }
 

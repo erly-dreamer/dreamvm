@@ -255,24 +255,24 @@ impl<'store> SelectedNativeRunLease<'store> {
 /// Borrow the original active quantum without restoring and reopening its lease.
 /// Providers can borrow only the existing typed interpreter entry loan.
 #[doc(hidden)]
-pub struct SelectedNativeRunScope<'scope, 'heap> {
-    process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
-    heap: SelectedNativeHeap<'scope, 'heap>,
+pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
+    source: SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch>,
     atoms: &'scope dreamvm_atom_table::AtomTable,
     epoch: &'scope std::sync::atomic::AtomicU64,
 }
-enum SelectedNativeHeap<'scope, 'heap> {
+enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
     Direct {
+        process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
         workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
         read_used_this_lease: &'scope mut bool,
         term_lease: &'scope dreamvm_term::SchedulerTermLease,
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     },
-    ProcessBifContext(&'scope mut dreamvm_interp::ProcessBifCtx<'heap>),
+    Dispatcher(&'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>),
 }
 
-impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
+impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
     #[allow(
         clippy::too_many_arguments,
         reason = "borrow the original runtime services and quantum read allowance"
@@ -288,8 +288,8 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
         epoch: &'scope std::sync::atomic::AtomicU64,
     ) -> Self {
         Self {
-            process,
-            heap: SelectedNativeHeap::Direct {
+            source: SelectedNativeRunScopeSource::Direct {
+                process,
                 heap,
                 workspace,
                 read_used_this_lease,
@@ -301,19 +301,13 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
         }
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "reborrow the original slot BIF context for term-control continuation"
-    )]
-    pub(crate) fn with_process_bif_context(
-        process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
-        process_bif_ctx: &'scope mut dreamvm_interp::ProcessBifCtx<'heap>,
+    pub(crate) fn with_dispatcher(
+        dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>,
         atoms: &'scope dreamvm_atom_table::AtomTable,
         epoch: &'scope std::sync::atomic::AtomicU64,
     ) -> Self {
         Self {
-            process,
-            heap: SelectedNativeHeap::ProcessBifContext(process_bif_ctx),
+            source: SelectedNativeRunScopeSource::Dispatcher(dispatcher),
             atoms,
             epoch,
         }
@@ -337,11 +331,11 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             >,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
-        let process = &mut *self.process;
         let atoms = self.atoms;
         let epoch = self.epoch;
-        match &mut self.heap {
-            SelectedNativeHeap::Direct {
+        match &mut self.source {
+            SelectedNativeRunScopeSource::Direct {
+                process,
                 heap,
                 workspace,
                 read_used_this_lease,
@@ -372,8 +366,8 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
                     .map_err(SelectedNativeLoanRefusal::Entry)?
                     .map_err(SelectedNativeLoanRefusal::Entry)
             }
-            SelectedNativeHeap::ProcessBifContext(process_bif_ctx) => process
-                .with_native_local_call_process_bif_context(request, process_bif_ctx, |mut original| {
+            SelectedNativeRunScopeSource::Dispatcher(dispatcher) => dispatcher
+                .with_native_local_call_context(request, |mut original| {
                     original.with_term_control_plan(plan, |mut sealed| {
                         let mut invocation =
                             dreamvm_interp::NativeTermControlInvocationScope::new_with_process_bif_context(
@@ -400,15 +394,15 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             dreamvm_interp::NativeLocalCallLoan<'loan, 'term, crate::LatencyPolicy>,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
-        let heap = match &mut self.heap {
-            SelectedNativeHeap::Direct { heap, .. } => heap,
-            SelectedNativeHeap::ProcessBifContext(_) => {
+        let (process, heap) = match &mut self.source {
+            SelectedNativeRunScopeSource::Direct { process, heap, .. } => (process, heap),
+            SelectedNativeRunScopeSource::Dispatcher(_) => {
                 return Err(SelectedNativeLoanRefusal::Entry(
                     dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
                 ));
             }
         };
-        self.process
+        process
             .with_native_local_call_entry(request, heap, callback)
             .map_err(SelectedNativeLoanRefusal::Entry)
     }
@@ -542,7 +536,7 @@ pub trait SelectedNativeContinuation: Send + Sync {
     /// All original interpreter publication completes before the outcome returns.
     fn resume_in_scope(
         self: Box<Self>,
-        scope: SelectedNativeRunScope<'_, '_>,
+        scope: SelectedNativeRunScope<'_, '_, '_>,
     ) -> SelectedNativeScopedRunResult;
     /// Resume using a fresh lease of the same resident.
     fn resume<'store>(
