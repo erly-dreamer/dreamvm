@@ -586,6 +586,41 @@ grouped candidate added to it but did not remove canonical per-operation
 dispatch. This source-observed call chain is not a measured explanation of
 either regression.
 
+#### Deferred mixed scalar and compound loop hypothesis
+
+A distinct candidate could keep one proven `Small` loop value in generated
+SSA while the compound accumulator remains only in canonical X/Y. Store the
+scalar at each original callback or exit, then reload it only after successful
+completion. Start with the existing `callext_bif_loop:run/2` source plan, with
+no new opcode family or term-word bank. Reuse only the existing arithmetic
+and comparison emitters in
+[`integer_body.rs`](../../crates/dreamvm-jit-cranelift/src/execution_word_lowering/integer_body.rs):
+they currently assume scalar X0/X1/Y0 and do not provide the mixed root
+contract. ABI 3's per-site thunk receipts and lack of scalar-frame publication
+also require a fresh private product contract.
+
+Keep `Allocate`, `Move`, `Deallocate`, `CallExt`, `CallOnly` and `Return` on
+their original canonical paths. CallExt and its adjacent CallOnly remain
+separate source sites; adjacency does not make them atomic. Every site keeps
+its exact debit and poll. Integer reduction and epoch polling alone do not
+preserve the term loop's slot-step cap, allocation-pressure check, latency
+yield strategy, or canonical dispatch boundaries for collection, signals and
+effects. Store the exact scalar and source before callbacks or exits, reload
+only after successful completion, and return Pending, handoff, deopt, yield or
+interrupt through original custody without continuing generated code.
+
+The real three-iteration fixture law proves result, CallExt debits and guard
+failure. It does not prove generated activity on the maintained row, a
+charged-call stop before CallOnly without effect replay, Pending settlement,
+dynamic trace/intercept/epoch gates, or a moving accumulator across collection
+and resume. Y0 is a `Small` integer in this fixture, so this scope does not
+require a compound Y-root case. Defer a private experiment until the pending
+ETF screen completes. If opened, require generated-activity proof, at least
+20% paired CPU improvement on the five-million row, and no regression on
+affected maintained controls. Stop on the first failed required law or gate.
+The 3.25x and 3.11x whole-row regressions do not attribute cost to helper
+crossings.
+
 Do not enlarge the operation inventory or isolate the three `Move` sites as
 the next intervention. Any future grouped candidate must bind immutable
 source and selected BIF service qualification once for a complete loop under
