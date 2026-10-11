@@ -1221,6 +1221,12 @@ current payloads and lifecycle state. Collection and replacement retain complete
 retained-graph traversal and their eager worklist reservation. No trace or
 validation proof survives append preparation.
 
+The B5 trace omits only canonical small, in-range atom, nil, and non-value
+words from its pending worklist because those words have no reachability effect.
+Malformed words remain queued at their original locations for FIFO rejection.
+The reservation and traversal bound still cover the complete root and edge
+upper bound, and the rewritten candidate retains its complete closure check.
+
 Fragment import laws distinguish fitting append from replacement. Physical
 allocation checks include the selected young-word capacity, packed start marks,
 cold directory and aligned vacant typed-record reserve. Stopped-growth fixtures

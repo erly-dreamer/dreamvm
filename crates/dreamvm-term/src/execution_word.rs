@@ -641,6 +641,26 @@ impl ExecutionWord {
         Self::decode_raw(self.raw)
     }
 
+    /// Whether this exact canonical encoding is a no-op in B5 reachability.
+    ///
+    /// Atom canonicality here is the execution encoding's 24-bit index bound;
+    /// reachability does not resolve atom registry membership.
+    ///
+    /// Malformed atom and special encodings stay on the checked decode path
+    /// so the trace can report their original location in FIFO order.
+    fn is_canonical_b5_trace_noop(self) -> bool {
+        match self.raw & TAG_MASK {
+            tag if tag == ExecutionPrimaryTag::Small.bits() => true,
+            tag if tag == ExecutionPrimaryTag::Atom.bits() => {
+                self.raw >> TAG_BITS <= MAX_ATOM_INDEX as u64
+            }
+            tag if tag == ExecutionPrimaryTag::Special.bits() => {
+                self.raw == SelfWord::NIL || self.raw == SelfWord::NON_VALUE
+            }
+            _ => false,
+        }
+    }
+
     /// Decode a BEAM-visible value.
     ///
     /// # Errors

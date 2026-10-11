@@ -62730,6 +62730,9 @@ fn push_b5_trace_work(
     bound: usize,
     work: (ExecutionWord, RelocationWordLocation),
 ) -> Result<(), B5RelocationRejection> {
+    if work.0.is_canonical_b5_trace_noop() {
+        return Ok(());
+    }
     if pending.len() >= bound {
         return Err(B5RelocationRejection::TraversalBoundExceeded);
     }
@@ -64387,7 +64390,7 @@ mod tests {
             push_b5_trace_work(
                 &mut pending,
                 3,
-                (nil_word(), RelocationWordLocation::Root(index)),
+                (external_word(1), RelocationWordLocation::Root(index)),
             )
             .unwrap();
             assert_eq!(pending.len(), index + 1);
@@ -64397,11 +64400,86 @@ mod tests {
             push_b5_trace_work(
                 &mut pending,
                 3,
-                (nil_word(), RelocationWordLocation::Root(3))
+                (external_word(1), RelocationWordLocation::Root(3))
             ),
             Err(B5RelocationRejection::TraversalBoundExceeded)
         ));
         assert_eq!(pending.len(), 3);
+    }
+
+    #[test]
+    fn b5_trace_worklist_skips_only_canonical_noop_words() {
+        let mut pending = BuildVec::new_in(capture_allocator());
+        let noops = [
+            ExecutionWord::small(-1).unwrap(),
+            ExecutionWord::atom(super::super::super::MAX_ATOM_INDEX).unwrap(),
+            nil_word(),
+            ExecutionWord::non_value(),
+        ];
+        for (index, word) in noops.into_iter().enumerate() {
+            push_b5_trace_work(&mut pending, 8, (word, RelocationWordLocation::Root(index)))
+                .unwrap();
+        }
+        assert!(pending.is_empty());
+
+        let invalid_atom = ExecutionWord::from_bits(
+            ((u64::from(super::super::super::MAX_ATOM_INDEX) + 1) << super::super::super::TAG_BITS)
+                | super::super::super::ExecutionPrimaryTag::Atom.bits(),
+        );
+        let invalid_special = ExecutionWord::from_bits(
+            (2 << super::super::super::TAG_BITS)
+                | super::super::super::ExecutionPrimaryTag::Special.bits(),
+        );
+        let direct = ExecutionWord::direct_address(8, DirectKind::Cons).unwrap();
+        let external = external_word(1);
+        for (index, word) in [invalid_atom, invalid_special, direct, external]
+            .into_iter()
+            .enumerate()
+        {
+            push_b5_trace_work(
+                &mut pending,
+                8,
+                (word, RelocationWordLocation::Root(index + noops.len())),
+            )
+            .unwrap();
+        }
+        assert_eq!(pending.len(), 4);
+        assert_eq!(pending[0].0, invalid_atom);
+        assert_eq!(pending[1].0, invalid_special);
+        assert_eq!(pending[2].0, direct);
+        assert_eq!(pending[3].0, external);
+        assert_eq!(pending[0].1, RelocationWordLocation::Root(4));
+        assert_eq!(pending[1].1, RelocationWordLocation::Root(5));
+        assert_eq!(pending[2].1, RelocationWordLocation::Root(6));
+        assert_eq!(pending[3].1, RelocationWordLocation::Root(7));
+    }
+
+    #[test]
+    fn b5_trace_skipping_noops_preserves_fifo_failure_order() {
+        let domain = Domain::new();
+        let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let source = LiveB5Source::open(&owner).unwrap();
+        let invalid_atom = ExecutionWord::from_bits(
+            ((u64::from(super::super::super::MAX_ATOM_INDEX) + 1) << super::super::super::TAG_BITS)
+                | super::super::super::ExecutionPrimaryTag::Atom.bits(),
+        );
+        let outside_direct =
+            ExecutionWord::direct_address(8, DirectKind::Cons).expect("aligned address");
+        let small = ExecutionWord::small(7).unwrap();
+
+        assert!(matches!(
+            trace_b5_reachability(&source, &[small, outside_direct, invalid_atom]),
+            Err(B5RelocationRejection::DirectOutsideOwner {
+                location: RelocationWordLocation::Root(1),
+            })
+        ));
+        assert!(matches!(
+            trace_b5_reachability(&source, &[small, invalid_atom, outside_direct]),
+            Err(B5RelocationRejection::InvalidExecutionWord {
+                location: RelocationWordLocation::Root(1),
+                error: ExecutionWordError::AtomIndexOutOfRange(index),
+            }) if index == u64::from(super::super::super::MAX_ATOM_INDEX) + 1
+        ));
     }
 
     #[test]
