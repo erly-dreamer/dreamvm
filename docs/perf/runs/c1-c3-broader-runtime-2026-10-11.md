@@ -1361,14 +1361,20 @@ The current `process_kernel.rs` was restored byte-for-byte afterward, and the
 worktree was clean. This confirms that the new publication barrier is required
 for this law; it is not a broader trace or performance qualification.
 
-The exact JIT library Clippy commands were run with default features and with
-the direct `scoped-term-control-jit` feature, both using `-D warnings`. Both
-stopped in the `dreamvm-interp` dependency on the same 14 lints: three
-`too_many_arguments`, two `needless_option_as_deref`, four `needless_borrow`,
-one each of `match_like_matches_macro`, `type_complexity`,
-`len_without_is_empty`, `result_unit_err`, and `collapsible_if`. No lint
-cleanup or broader suite was included in this qualification.
+The first exact JIT library Clippy pass used default features and the direct
+`scoped-term-control-jit` feature, both with `-D warnings`. Each found the same
+14 interpreter diagnostics: three `too_many_arguments`, two
+`needless_option_as_deref`, four `needless_borrow`, and one each of
+`match_like_matches_macro`, `type_complexity`, `len_without_is_empty`,
+`result_unit_err`, and `collapsible_if`. The narrow repair removed redundant
+borrows and dereferences, used `matches!`, documented the three loan helpers'
+explicit inputs, and made module-dispatch preparation failures typed. The next
+pass exposed one scheduler `explicit_auto_deref`; its single redundant deref
+was removed. Both exact configurations then passed with `-D warnings`.
+No broader lint or test sweep was included.
 
 Nextest and Clippy logs, the parent-source snapshot, restored-source hash, and
 counterfactual manifest remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-trace-route-tests-20261012/`.
+The final green Clippy logs are `jit-clippy-default-final.log` and
+`jit-clippy-scoped-final.log` in that directory.
