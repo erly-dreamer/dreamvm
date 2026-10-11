@@ -61,6 +61,14 @@ proof; Sol medium found no additional defect in those bounded cuts. Carry the
 observed retry and accounting risks into similar briefs, and add constraints
 when a concrete review or test result exposes a miss.
 
+For the shared construction cut, a short ownership and outcome brief lets
+Luna derive the record-layout join. Fresh Luna review catches eligibility and
+header-only extent defects; Sol medium finds no additional lifetime defect.
+Keep resource retirement review bounded to the changed custody boundary.
+For source-derived native qualifiers, ask the operator to run the real fixture
+acceptance law early. Source inspection alone misses register ordering and
+instruction-shape assumptions, even after review.
+
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
 adjudicates conflicting findings, and verifies the combined result.
