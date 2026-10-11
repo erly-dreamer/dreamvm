@@ -806,6 +806,84 @@ fn finish_term_invocation(
     }
 }
 
+#[cfg(feature = "scoped-term-control-jit")]
+#[allow(dead_code, reason = "ABI 3.1 runtime route remains closed pending review")]
+fn run_counter_loop<'store>(
+    mut lease: SelectedNativeRunLease<'store>,
+    request: NativeLocalCallEntryRequest,
+    binding: CodeBindingLease,
+) -> SelectedNativeRunResult<'store> {
+    let result = {
+        let Some(artifact) = binding.binding.artifact.as_ref() else {
+            return SelectedNativeRunResult::new(
+                lease,
+                SelectedNativeOutcome::ProtocolFailure { displaced: None },
+            );
+        };
+        let Some(packet) = artifact.counter_loop_packet() else {
+            return SelectedNativeRunResult::new(
+                lease,
+                SelectedNativeOutcome::ProtocolFailure { displaced: None },
+            );
+        };
+        let Some(text) = artifact.text.as_deref() else {
+            return SelectedNativeRunResult::new(
+                lease,
+                SelectedNativeOutcome::ProtocolFailure { displaced: None },
+            );
+        };
+        lease.with_native_counter_loop_entry(
+            &request,
+            &packet.plan,
+            packet.bif,
+            |scope| {
+                crate::execution_word_lowering::counter_loop_invocation::invoke(
+                    Some(text), packet, scope,
+                )
+            },
+        )
+    };
+    let outcome = finish_counter_loop_invocation(result);
+    SelectedNativeRunResult::new(lease, outcome)
+}
+
+#[cfg(feature = "scoped-term-control-jit")]
+fn finish_counter_loop_invocation(
+    result: Result<
+        crate::execution_word_lowering::counter_loop_invocation::CounterLoopInvocationResult,
+        dreamvm_sched::SelectedNativeLoanRefusal,
+    >,
+) -> SelectedNativeOutcome {
+    use dreamvm_interp::{NativeCounterLoopOutcome as Counter, NativeTermControlResult as Term};
+
+    let Ok(result) = result else {
+        return SelectedNativeOutcome::ContinueBytecode;
+    };
+    let displaced = result.outcome.map(|outcome| match outcome {
+        Counter::BeforeEffect => Term::BeforeInstructionDeopt,
+        Counter::YieldBeforeEffect | Counter::YieldAfterEffect => {
+            Term::BudgetBeforeInstruction
+        }
+        Counter::InterruptBeforeEffect | Counter::InterruptAfterEffect => {
+            Term::EpochBeforeInstruction
+        }
+        Counter::Pending(error) => Term::Pending(error),
+        Counter::Return(request) => Term::Return(request),
+    });
+    if let Some(payload) = result.panic {
+        return SelectedNativeOutcome::FrameworkPanic { payload, displaced };
+    }
+    match (result.status, displaced) {
+        (1, Some(Term::Return(request))) => SelectedNativeOutcome::Return(request),
+        (1, Some(Term::Pending(error))) => SelectedNativeOutcome::Pending(error),
+        (1, Some(Term::BudgetBeforeInstruction)) => SelectedNativeOutcome::ContinueBytecode,
+        (1, Some(Term::EpochBeforeInstruction | Term::BeforeInstructionDeopt)) => {
+            SelectedNativeOutcome::ContinueBytecode
+        }
+        (_, displaced) => SelectedNativeOutcome::ProtocolFailure { displaced },
+    }
+}
+
 #[cfg(test)]
 pub(super) mod observation {
     use super::*;

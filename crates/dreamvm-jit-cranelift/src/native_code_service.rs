@@ -639,6 +639,8 @@ enum SelectedPacket {
     Integer(OwnedIntegerRecursionStatepoints),
     #[cfg(feature = "scoped-term-control-jit")]
     Term(dreamvm_native_statepoint::TermControlPlan),
+    #[cfg(feature = "scoped-term-control-jit")]
+    CounterLoop(crate::compiler::counter_loop_text_provider::CounterLoopArtifactPacket),
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -646,6 +648,8 @@ impl SelectedPacket {
             Self::Integer(packet) => packet.retained_heap_bytes(),
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => packet.retained_heap_bytes(),
+            #[cfg(feature = "scoped-term-control-jit")]
+            Self::CounterLoop(packet) => packet.plan.retained_heap_bytes(),
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -660,6 +664,14 @@ impl SelectedPacket {
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => {
                 packet
+                    .execution()
+                    .bind(module)
+                    .map_err(|_| SelectedBindingError::Source)?;
+            }
+            #[cfg(feature = "scoped-term-control-jit")]
+            Self::CounterLoop(packet) => {
+                packet
+                    .plan
                     .execution()
                     .bind(module)
                     .map_err(|_| SelectedBindingError::Source)?;
@@ -680,14 +692,23 @@ impl SelectedArtifactOwner {
         match self.packet.as_ref()? {
             SelectedPacket::Integer(packet) => Some(packet),
             #[cfg(feature = "scoped-term-control-jit")]
-            SelectedPacket::Term(_) => None,
+            SelectedPacket::Term(_) | SelectedPacket::CounterLoop(_) => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
     fn term_packet(&self) -> Option<&dreamvm_native_statepoint::TermControlPlan> {
         match self.packet.as_ref()? {
             SelectedPacket::Term(packet) => Some(packet),
-            SelectedPacket::Integer(_) => None,
+            SelectedPacket::Integer(_) | SelectedPacket::CounterLoop(_) => None,
+        }
+    }
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn counter_loop_packet(
+        &self,
+    ) -> Option<&crate::compiler::counter_loop_text_provider::CounterLoopArtifactPacket> {
+        match self.packet.as_ref()? {
+            SelectedPacket::CounterLoop(packet) => Some(packet),
+            SelectedPacket::Integer(_) | SelectedPacket::Term(_) => None,
         }
     }
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
@@ -1722,6 +1743,11 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::term_text_provider::PreparedTermTextArtifactBuild,
     },
+    #[cfg(feature = "scoped-term-control-jit")]
+    CounterLoopProduction {
+        source: RawBeamSha256,
+        prepared: crate::compiler::counter_loop_text_provider::PreparedCounterLoopTextArtifactBuild,
+    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -1980,6 +2006,12 @@ impl NativeCodeService {
         let identity = match &build {
             #[cfg(feature = "scoped-term-control-jit")]
             WorkerBuild::TermProduction { prepared, .. } => AdmissionIdentity {
+                source,
+                canonical: Some(prepared.key().digest()),
+                term_head: Some(prepared.entry_shape()),
+            },
+            #[cfg(feature = "scoped-term-control-jit")]
+            WorkerBuild::CounterLoopProduction { prepared, .. } => AdmissionIdentity {
                 source,
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
@@ -2539,6 +2571,27 @@ fn build_product(
                 &key,
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
+            )
+        }
+        #[cfg(feature = "scoped-term-control-jit")]
+        WorkerBuild::CounterLoopProduction { source, prepared } => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            let key = prepared.key().clone();
+            if key.beam() != source {
+                return Err(NativeTextTerminal::InvalidSourceIdentity);
+            }
+            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
+                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
+            })?;
+            let emitted = prepared
+                .emit(max)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            finish_selected_product(
+                &inner,
+                source,
+                &key,
+                emitted.artifact,
+                SelectedPacket::CounterLoop(emitted.packet),
             )
         }
         #[cfg(test)]

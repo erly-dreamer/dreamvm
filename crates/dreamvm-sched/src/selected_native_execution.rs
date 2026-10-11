@@ -229,6 +229,59 @@ impl<'store> SelectedNativeRunLease<'store> {
             .map_err(|_| SelectedNativeLoanRefusal::NotBeam)?
     }
 
+    /// Lend the original stopped resident and services to one sealed ABI 3.1
+    /// counter-loop invocation.
+    ///
+    /// # Errors
+    /// Refuses a non-BEAM resident, unavailable workspace, stale source, or a
+    /// mismatch with this VM's loaded BIF table.
+    pub fn with_native_counter_loop_entry<'plan, R>(
+        &mut self,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+        plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
+        expected: dreamvm_interp::NativeCounterLoopBifBinding,
+        callback: impl for<'services, 'source, 'loan, 'heap, 'table> FnOnce(
+            &mut dreamvm_interp::NativeCounterLoopInvocationScope<
+                'services,
+                'source,
+                'loan,
+                'heap,
+                'plan,
+                'table,
+                crate::LatencyPolicy,
+            >,
+        ) -> R,
+    ) -> Result<R, SelectedNativeLoanRefusal> {
+        let environment = &self.environment;
+        let term_lease = self.term_lease;
+        let identity_domain = self.identity_domain;
+        self.lease
+            .with_active_beam(|scope| {
+                let (task, mut heap, _store, _resident) = scope.into_parts();
+                task.try_prepare_lexical_semantic_workspace().map_err(|_| {
+                    SelectedNativeLoanRefusal::Entry(
+                        dreamvm_interp::NativeLocalCallEntryRefusal::Allocation,
+                    )
+                })?;
+                let mut lexical_semantic_read_used = false;
+                task.with_optional_lexical_semantic_workspace(|process, workspace, _home| {
+                    SelectedNativeRunScope::new(
+                        process,
+                        &mut heap,
+                        workspace,
+                        &mut lexical_semantic_read_used,
+                        term_lease,
+                        identity_domain,
+                        &environment.atom_table,
+                        &environment.bifs.bif_table,
+                        environment.code_load_epoch.as_atomic(),
+                    )
+                    .with_native_counter_loop_entry(request, plan, expected, callback)
+                })
+            })
+            .map_err(|_| SelectedNativeLoanRefusal::NotBeam)?
+    }
+
     /// Borrow typed integer state under the original process heap scope.
     ///
     /// # Errors
@@ -324,6 +377,58 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             .with_native_local_call_entry(request, self.heap, |mut original| {
                 original.with_term_control_plan(plan, |mut sealed| {
                     let mut invocation = dreamvm_interp::NativeTermControlInvocationScope::new(
+                        &mut sealed,
+                        workspace,
+                        self.read_used_this_lease,
+                        self.term_lease,
+                        self.identity_domain,
+                        self.atoms,
+                        self.epoch,
+                    )?;
+                    Ok(callback(&mut invocation))
+                })?
+            })
+            .map_err(SelectedNativeLoanRefusal::Entry)?
+            .map_err(SelectedNativeLoanRefusal::Entry)
+    }
+
+    /// Lend the sealed ABI 3.1 counter loop with this quantum's original
+    /// process, heap, table, and scheduler services.
+    ///
+    /// # Errors
+    /// Refuses absent workspace or a stale source/table binding before any
+    /// generated operation can run.
+    pub fn with_native_counter_loop_entry<'plan, 'table, R>(
+        &mut self,
+        request: &dreamvm_interp::NativeLocalCallEntryRequest,
+        plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
+        expected: dreamvm_interp::NativeCounterLoopBifBinding,
+        callback: impl for<'services, 'source, 'loan, 'heap> FnOnce(
+            &mut dreamvm_interp::NativeCounterLoopInvocationScope<
+                'services,
+                'source,
+                'loan,
+                'heap,
+                'plan,
+                'table,
+                crate::LatencyPolicy,
+            >,
+        ) -> R,
+    ) -> Result<R, SelectedNativeLoanRefusal>
+    where
+        'scope: 'table,
+    {
+        let workspace = self
+            .workspace
+            .as_deref_mut()
+            .ok_or(SelectedNativeLoanRefusal::Entry(
+                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+            ))?;
+        let bifs: &'table dreamvm_bif_erlang::BifTable = self.bifs;
+        self.process
+            .with_native_local_call_entry(request, self.heap, |mut original| {
+                original.with_counter_loop_plan(plan, bifs, expected, |mut sealed| {
+                    let mut invocation = dreamvm_interp::NativeCounterLoopInvocationScope::new(
                         &mut sealed,
                         workspace,
                         self.read_used_this_lease,

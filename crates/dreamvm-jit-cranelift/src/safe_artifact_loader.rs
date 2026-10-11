@@ -1165,7 +1165,7 @@ impl TextArtifact {
 
     pub(super) fn qualified_counter_loop_entry(
         &self,
-        packet: &crate::counter_loop_text_provider::CounterLoopArtifactPacket,
+        packet: &crate::compiler::counter_loop_text_provider::CounterLoopArtifactPacket,
     ) -> Option<&[u8]> {
         let (plan, _layout) = self.counter_loop_commitment?;
         if plan != packet.commitment {

@@ -28,6 +28,7 @@ pub(crate) mod term_control;
 pub(crate) mod term_entry_adapter;
 pub(crate) mod counter_loop;
 pub(crate) mod counter_loop_entry_adapter;
+pub(crate) mod counter_loop_invocation;
 pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body};
 
 // Initial publication support is bounded independently of the later native

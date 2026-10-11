@@ -24,10 +24,18 @@ use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::CounterLoopPlan;
 
 pub(crate) type CounterLoopOperationHelper =
-    for<'outer, 'services, 'scope, 'loan, 'heap, 'plan> extern "C" fn(
+    for<'outer, 'services, 'scope, 'loan, 'heap, 'plan, 'table> extern "C" fn(
         *mut CounterLoopRuntimePrefix<'outer>,
         *const CounterLoopCodePrefix<'plan>,
-        *mut CounterLoopFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan>,
+        *mut CounterLoopFramePrefix<
+            'outer,
+            'services,
+            'scope,
+            'loan,
+            'heap,
+            'plan,
+            'table,
+        >,
         u32,
     ) -> u32;
 
@@ -59,6 +67,7 @@ pub(crate) struct CounterLoopFramePrefix<
     'loan,
     'heap,
     'plan,
+    'table,
 > {
     pub(crate) header: AbiHeader,
     pub(crate) lender: &'outer mut NativeCounterLoopInvocationScope<
@@ -67,12 +76,13 @@ pub(crate) struct CounterLoopFramePrefix<
         'loan,
         'heap,
         'plan,
+        'table,
         LatencyPolicy,
     >,
 }
 
 type ConcreteFrame =
-    CounterLoopFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
+    CounterLoopFramePrefix<'static, 'static, 'static, 'static, 'static, 'static, 'static>;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct CounterLoopPrefixGeometry {
