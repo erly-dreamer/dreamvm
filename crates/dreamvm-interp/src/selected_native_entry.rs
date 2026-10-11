@@ -1766,30 +1766,54 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(NativeTermOperationDispatchOutcome::Handoff { pending: None });
         }
         if success_ip != Some(ip) && failure_ip != Some(ip) {
-            let unsealed_failure_ip = if failure_ip.is_none() {
+            let function_clause_fail_label = if failure_ip.is_none() {
                 match (operation, instruction) {
                     (Operation::IsInteger, Instruction::IsInteger { fail, .. })
                     | (Operation::IsGe, Instruction::IsGe { fail, .. })
                     | (Operation::GcBif2, Instruction::GcBif2 { fail, .. })
                         if *fail != Label::NO_FAIL =>
                     {
-                        resolve_label(module.module(), *fail).ok()
+                        Some(*fail)
                     }
                     _ => None,
                 }
             } else {
                 None
             };
-            let is_original_function_target = unsealed_failure_ip == Some(ip)
-                && matches!(
-                    module.module().instructions.get(ip),
-                    Some(Instruction::FuncInfo { .. })
-                );
+            let is_original_function_target = function_clause_fail_label.is_some_and(|fail| {
+                resolve_label(module.module(), fail).ok() == Some(ip)
+                    && matches!(
+                        module.module().instructions.get(ip),
+                        Some(Instruction::Label { n }) if *n == fail
+                    )
+                    && ip
+                        .checked_add(1)
+                        .and_then(|func_info_ip| module.module().instructions.get(func_info_ip))
+                        .is_some_and(|instruction| {
+                            let Some(current_function) =
+                                module.module().function_at_ip(request.entry_ip)
+                            else {
+                                return false;
+                            };
+                            matches!(
+                                instruction,
+                                Instruction::FuncInfo {
+                                    module: func_info_module,
+                                    function,
+                                    arity,
+                                } if current_function.name == *function
+                                    && current_function.arity == *arity
+                                    && module.module().atom(*func_info_module).is_some_and(
+                                        |name| name == module.module().module_name()
+                                    )
+                            )
+                        })
+            });
             if is_original_function_target {
-                // This operation completed on its exact original fail label,
-                // but that destination is outside the sealed native suffix.
-                // Continue through ordinary dispatch from the published
-                // target without retrying the guard or BIF.
+                // This operation completed on its exact fail label, whose
+                // next source instruction is this function's FuncInfo. Leave
+                // the IP at that label so ordinary dispatch raises
+                // function_clause without retrying the guard or BIF.
                 return Ok(NativeTermOperationDispatchOutcome::Handoff { pending: None });
             }
             return Ok(NativeTermOperationDispatchOutcome::Pending(

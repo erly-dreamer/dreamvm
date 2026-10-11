@@ -1603,7 +1603,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     operation: dreamvm_native_statepoint::TermControlOperation::Move,
                     ..
                 }
-            ) && self.loan.original.has_dispatcher_context()) {
+            ) && self.loan.original.has_dispatcher_context())
+            {
                 self.invoke_dispatcher_operation_site(
                     ordinal,
                     site,
