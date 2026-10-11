@@ -84484,6 +84484,9 @@ mod tests {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. } => {
                     panic!("an immutable base candidate must not request a resident root")
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                } => panic!("candidate equality retains singleton root admission"),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     ..
                 }
@@ -84552,6 +84555,9 @@ mod tests {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. } => {
                     panic!("an immutable base candidate must not request a resident root")
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                } => panic!("candidate equality retains singleton root admission"),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     ..
                 }
@@ -84891,6 +84897,9 @@ mod tests {
                             .unwrap();
                         resident_candidate = Some(root);
                     }
+                    PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                        ..
+                    } => panic!("candidate equality retains singleton root admission"),
                     PreparedMapUpdateCandidateSemanticProgress::Ready { equal, .. } => {
                         assert_eq!(equal, expected);
                         break;
@@ -87571,6 +87580,9 @@ mod tests {
                 | PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
                 | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                }
                 | PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     ..
                 }
@@ -87689,6 +87701,9 @@ mod tests {
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. } => {
                     panic!("an inventoried rewritten root must satisfy the retained need")
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                } => panic!("candidate equality retains singleton root admission"),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     ..
                 }
@@ -103116,6 +103131,14 @@ mod tests {
         let capability = qualification.lexical_semantic_capability();
 
         let mut young = FreshDirectInput::empty();
+        let _unrooted_start = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::small(90).unwrap()),
+                ObjectStorageWord::execution(ExecutionWord::small(91).unwrap()),
+            ],
+        );
         let left_child_start = append_direct_object(
             &mut young,
             [
@@ -103320,6 +103343,7 @@ mod tests {
                         .bind_resident_semantic_root_pair(&needs, [left_role, left_role + 1])
                         .unwrap();
 
+                    let before_collection = roots.clone();
                     owner
                         .compact_stopped_roots(
                             &domain.lease,
@@ -103327,6 +103351,10 @@ mod tests {
                             &mut roots,
                         )
                         .unwrap();
+                    assert_ne!(
+                        roots, before_collection,
+                        "full collection must relocate the inventoried object graph"
+                    );
                     owner
                         .refresh_map_update_candidate_semantics_after_collection(
                             &domain.lease,
