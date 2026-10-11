@@ -1506,6 +1506,60 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         if self.escape.output.is_some() || self.escape.panic.is_some() || self.loan.published() {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        if let Some(span) = self.loan.plan.operation_span(ordinal).copied() {
+            return self.invoke_operation_span(span, ordinal, opcode_debit, poll_before_operation);
+        }
+        self.invoke_site(ordinal, opcode_debit, poll_before_operation)
+    }
+
+    fn invoke_operation_span(
+        &mut self,
+        span: dreamvm_native_statepoint::TermControlOperationSpan,
+        ordinal: u32,
+        opcode_debit: u32,
+        poll_before_operation: bool,
+    ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
+        if span.start != ordinal
+            || span.end <= span.start.saturating_add(1)
+            || span.end as usize > self.loan.plan.sites().len()
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        for current in span.start..span.end {
+            let site = self
+                .loan
+                .plan
+                .sites()
+                .get(current as usize)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            let (debit, poll) = if current == span.start {
+                (opcode_debit, poll_before_operation)
+            } else {
+                (site.opcode_debit, site.poll_before_operation)
+            };
+            let step = self.invoke_site(current, debit, poll)?;
+            let expected = current.saturating_add(1);
+            match step {
+                NativeTermControlStep::Success { ordinal: next } if next == expected => {
+                    if expected == span.end {
+                        return Ok(NativeTermControlStep::Success { ordinal: span.end });
+                    }
+                }
+                frontier => return Ok(frontier),
+            }
+        }
+        Err(NativeLocalCallEntryRefusal::Publication)
+    }
+
+    fn invoke_site(
+        &mut self,
+        ordinal: u32,
+        opcode_debit: u32,
+        poll_before_operation: bool,
+    ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
+        if self.escape.output.is_some() || self.escape.panic.is_some() || self.loan.published() {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
         if self.loan.plan.read_span(ordinal).is_some() {
             return self.invoke_tuple_read_span(ordinal, opcode_debit, poll_before_operation);
         }

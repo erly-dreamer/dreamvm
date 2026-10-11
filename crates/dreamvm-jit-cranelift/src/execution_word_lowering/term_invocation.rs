@@ -38,10 +38,15 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
         TermControlFlow::BeforeInstructionEscape => (None, None, false),
         TermControlFlow::Direct(_) => return 3,
     };
-    let success = code
-        .packet
-        .read_span(ordinal)
-        .map_or(success, |span| Some(span.terminal_success));
+    let operation_span = code.packet.operation_span(ordinal);
+    let success = operation_span
+        .map(|span| span.end)
+        .or_else(|| {
+            code.packet
+                .read_span(ordinal)
+                .map(|span| span.terminal_success)
+        })
+        .or(success);
     // A panic never crosses FFI and never discards original pending control.
     // The outer one-shot take_output still carries any seated request.
     let _caught = dreamvm_resources::CaughtDispatch::new();
@@ -75,6 +80,14 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
                 _ => {}
             },
             _ => {}
+        }
+    }
+    #[cfg(test)]
+    if let (Some(span), Ok(Ok(NativeTermControlStep::Success { ordinal }))) =
+        (operation_span, &invoked)
+    {
+        if *ordinal == span.end {
+            test_observation::record_dispatcher_operation_span_completed();
         }
     }
     match invoked {
@@ -112,6 +125,7 @@ pub(crate) mod test_observation {
         pub(crate) dispatcher_operations_completed: u64,
         pub(crate) dispatcher_operation_handoffs: u64,
         pub(crate) dispatcher_operation_opcode_debits: u64,
+        pub(crate) dispatcher_operation_spans_completed: u64,
     }
 
     std::thread_local! {
@@ -122,6 +136,7 @@ pub(crate) mod test_observation {
             dispatcher_operations_completed: 0,
             dispatcher_operation_handoffs: 0,
             dispatcher_operation_opcode_debits: 0,
+            dispatcher_operation_spans_completed: 0,
         }) };
     }
 
@@ -181,6 +196,16 @@ pub(crate) mod test_observation {
                 .get()
                 .dispatcher_operation_opcode_debits
                 .saturating_add(u64::from(debit)),
+            ..COUNTS.get()
+        });
+    }
+
+    pub(super) fn record_dispatcher_operation_span_completed() {
+        COUNTS.set(Counts {
+            dispatcher_operation_spans_completed: COUNTS
+                .get()
+                .dispatcher_operation_spans_completed
+                .saturating_add(1),
             ..COUNTS.get()
         });
     }

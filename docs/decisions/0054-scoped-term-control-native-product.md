@@ -87,11 +87,11 @@ encodings refuse. Changing a discriminator cannot qualify another product's
 fingerprints: the producer must independently join the actual term plan and
 provider layout before admission.
 
-The plan fingerprint uses `DREAM.term-control.plan.v2` followed by a zero byte.
+The plan fingerprint uses `DREAM.term-control.plan.v4` followed by a zero byte.
 It binds the full semantic execution fingerprint from
 `DREAM.term-control.execution.v1`, entry ordinal and ordered original sites,
 including primitive family, successors, debit and poll obligations, plus the
-source-derived grouped read spans and their exact terminal edges. The owned
+source-derived grouped read spans and branch-free operation spans. The owned
 plan and independent source/publication checks remain required; its digest
 does not qualify runtime terms or replace an interruption receipt. Unsupported
 semantic IR refuses instead of producing a placeholder fingerprint.
@@ -105,12 +105,15 @@ Append distinct definition roles `ScopedTermControlEntry`,
 `ScopedTermControlBody` and `ScopedTermControlOperationThunk` at ordinals
 `9`, `10` and `11`. Manifest v1 admits exactly these same-source definitions,
 one catalog entry and two local bodies, with one entry-to-body call and the
-complete inventory of body-to-thunk local x86 32-bit call relocations. Each
-operation site emits its own thunk call. Only the thunk indirectly calls the
-runtime-installed operation pointer. There are no external imports, material
-definitions or additional indirect helper targets. Historical and integer
-manifests reject these roles. The safe loader and text descriptor must join
-the complete graph and actual prefix requirements before service admission.
+complete inventory of body-to-thunk local x86 32-bit call relocations. Every
+operation site retains its local thunk call in the graph. Uninterrupted
+execution enters a branch-free operation span through its leader thunk, whose
+successful result jumps to the span end; interior thunks remain available as
+exact resume entries. Only a thunk indirectly calls the runtime-installed
+operation pointer. There are no external imports, material definitions or
+additional indirect helper targets. Historical and integer manifests reject
+these roles. The safe loader and text descriptor must join the complete graph
+and actual prefix requirements before service admission.
 
 ### Control and original continuation
 
@@ -123,10 +126,14 @@ Epoch `6` and entry Refused `7`. The two result vocabularies are distinct.
 Unknown outcomes terminate through the original protocol-failure path.
 
 The generated CFG chooses the original clause edges. The lender independently
-qualifies canonical IP through sealed direct edges before each primitive.
-Debugger instrumentation and unsupported direct semantics deopt at their
-original source before effects. Source advancement is never an arbitrary IP
-setter. Every fitting result must name an original sealed successor.
+qualifies canonical IP through sealed direct edges before each primitive. A
+branch-free operation span executes its original members in source order and
+stops at the first non-success result, retaining that member's exact source and
+paid phase. Each member still uses canonical dispatch and its own owner, IP,
+generation, debit, poll and postlude checks. Debugger instrumentation and
+unsupported direct semantics deopt at their original source before effects.
+Source advancement is never an arbitrary IP setter. Every fitting result must
+name an original sealed successor.
 
 Exact equality guards and register swaps consume the same canonical
 interpreter operations and original semantic holder. A terminal `CallOnly`
@@ -149,12 +156,13 @@ frames, trace settlement and sentinel handling. Integer `publish_return`
 cannot publish compound results. Binding and provider retirement stay outside
 the active heap and resident borrower.
 
-The complete region also groups ordered immutable read and move obligations
-where the canonical source permits, preserving intermediate fail edges,
-polls and debits. Selected tuple backing is qualified independently before
-projection. Drop immutable guards before fitting mutation. A callback that
-reopens an operation boundary for every guard is enabling code, not acceptance
-of the intended structural region.
+The complete region groups ordered immutable read obligations and adjacent,
+branch-free Move, Allocate and Deallocate obligations where the canonical
+source permits, preserving intermediate fail edges, polls and debits. Guards,
+BIFs, calls and returns remain singleton sites. Selected tuple backing is
+qualified independently before projection. Drop immutable guards before
+fitting mutation. A callback that reopens an operation boundary for every
+guard is enabling code, not acceptance of the intended structural region.
 
 ### Safety and performance opening
 
