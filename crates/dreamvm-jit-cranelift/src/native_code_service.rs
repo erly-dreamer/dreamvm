@@ -2092,7 +2092,8 @@ impl NativeCodeService {
             + state.cold_entries[start..]
                 .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source == source));
         if state.cold_entries[start..end].iter().flatten().any(|row| {
-            row.product() == product
+            product == dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
+                && row.product() == product
                 && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
                 && row.generation.matches(callable)
         }) {
@@ -4779,6 +4780,101 @@ mod tests {
             &NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
         );
         assert!(service.observe_cold_integer_entry(&fresh, other, 1));
+    }
+
+    #[cfg(all(
+        feature = "execution-word-jit",
+        feature = "scoped-term-control-jit",
+    ))]
+    #[test]
+    fn cold_term_no_definitions_only_suppresses_its_exact_head() {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("map_ops_test", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().expect("original paired owner");
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("original callable");
+        let unsupported = module
+            .resolve_function(&erly_symbols::Atom::known("term_control_replay"), 2)
+            .expect("unsupported term-control head");
+        let supported = module
+            .resolve_function(&erly_symbols::Atom::known("term_control"), 2)
+            .expect("supported term-control head");
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            BeamSourceIdentity::Synthetic => panic!("committed fixture has raw source identity"),
+        };
+        let product = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
+
+        for _ in 0..7 {
+            assert!(!service.observe_cold_product_entry(
+                &callable,
+                unsupported,
+                2,
+                product,
+            ));
+        }
+        assert!(service.observe_cold_product_entry(
+            &callable,
+            unsupported,
+            2,
+            product,
+        ));
+        let request = service.request_term_head(
+            &module,
+            unsupported,
+            2,
+            &bifs,
+            declaration(plan.limits()),
+        );
+        assert!(matches!(
+            &request,
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+        ));
+        service.observe_cold_product_result(&callable, unsupported, 2, &request, product);
+
+        for _ in 0..7 {
+            assert!(!service.observe_cold_product_entry(
+                &callable,
+                supported,
+                2,
+                product,
+            ));
+        }
+        assert!(service.observe_cold_product_entry(
+            &callable,
+            supported,
+            2,
+            product,
+        ));
+        {
+            let state = lock(&service.inner.state);
+            assert_eq!(state.cold_entries.iter().flatten().count(), 2);
+            assert!(state.cold_entries.iter().flatten().any(|row| {
+                row.source == source
+                    && row.entry_ip == unsupported
+                    && row.arity == 2
+                    && row.product() == product
+                    && row.generation.matches(&callable)
+                    && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
+            }));
+            assert!(state.cold_entries.iter().flatten().any(|row| {
+                row.entry_ip == supported
+                    && row.arity == 2
+                    && row.product() == product
+                    && row.generation.matches(&callable)
+                    && row.count == INTEGER_COLD_OBSERVATIONS
+            }));
+        }
+        drop(callable);
+        drop(harness.server);
+        service.close();
+        await_closed(&service);
     }
 
     #[cfg(feature = "execution-word-jit")]
