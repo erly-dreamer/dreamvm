@@ -32,6 +32,27 @@ same-owner completion.
 Pending, handoff, deopt, yield and interrupt outcomes must leave through the
 existing one-shot custody without executing the generated suffix.
 
+## Maintained counter loop
+
+The maintained `counters_add` row reaches `subsys_counters:add_loop/2` in the
+committed real fixture. Its body allocates two Y slots, keeps the Small count
+in Y0 and the magic counter reference in Y1, calls `counters:add/3`, computes
+the decremented count in X1, restores the reference to X0, then deallocates and
+self-tail-calls. The integer path cannot carry the Ref, while the current term
+plan rejects a
+two-slot frame. The window above is based on `callext_bif_loop`; it leaves
+Allocate, Move, Deallocate and CallOnly as separate callbacks, so it does not
+cover this loop.
+
+A counter window would keep Y1 and the effect in the original owner, with at
+least separate original callbacks for each `CallExt` and dynamic `CallOnly`.
+It needs a new private source-span receipt for the paid phase and exact frame
+and scalar publication at stops and callbacks. The original Dispatcher still
+performs every counter effect and postlude with canonical GC roots. Existing
+term-invocation and native-service test observations can qualify generated
+activity. The deleted ABI 3.1 candidate's activity on the full maintained row
+remains unknown.
+
 Any changed helper graph or scalar publication context needs a distinct
 private product identity and loader receipts. ABI 3.0 commits to per-site
 thunks and does not define scalar-frame publication. ABI 3.1 was rejected and
