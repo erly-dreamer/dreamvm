@@ -52392,6 +52392,94 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         progress.map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Advance a non-hash pair through an already-open process semantic loan.
+    #[doc(hidden)]
+    pub fn start_or_resume_resident_yielding_semantic_pair_with_loan(
+        &mut self,
+        loan: &mut dreamvm_term::RegionSetSemanticPairLoan<'_>,
+        lease: &SchedulerTermLease,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        purpose: dreamvm_error::YieldingSemanticPurpose,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash || work_budget == 0 {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let module = self
+            .dispatch_module
+            .as_ref()
+            .map(ExecutionModuleOwner::activated_module)
+            .or(self.module.as_deref())
+            .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
+        let capability = module.lexical_semantic_capability();
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.continuation.is_some() {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let identity = (left, right, purpose);
+        match wrapper.semantic_pair.identity {
+            None if wrapper.semantic_pair.semantics.is_clear()
+                && wrapper.semantic_pair.semantic_roots.is_empty()
+                && wrapper.semantic_pair.semantic_root_admission.is_none() =>
+            {
+                wrapper.roots.validate(left)?;
+                wrapper.roots.validate(right)?;
+                wrapper.semantic_pair.identity = Some(identity);
+            }
+            Some(retained) if retained == identity => {}
+            _ => return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
+        }
+        let left_word = wrapper.roots.word(left)?;
+        let right_word = wrapper.roots.word(right)?;
+        let base_roots = [left_word, right_word];
+        let purpose = match purpose {
+            dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
+                PreparedLexicalSemanticPurpose::ExactEquality
+            }
+            dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
+                PreparedLexicalSemanticPurpose::EquivalentEquality
+            }
+            dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
+                PreparedLexicalSemanticPurpose::ArithmeticOrder
+            }
+            dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
+                PreparedLexicalSemanticPurpose::TotalOrder
+            }
+            dreamvm_error::YieldingSemanticPurpose::ExactHash => {
+                unreachable!("hash remains on its rooted operation path")
+            }
+        };
+        let progress = loan.advance(
+            lease,
+            wrapper.roots.wrapper_generation.get(),
+            &mut wrapper.semantic_pair.semantics,
+            PreparedMapUpdateResidentRootSet::new(
+                &base_roots,
+                &wrapper.semantic_pair.semantic_roots,
+            ),
+            &capability,
+            purpose,
+            PreparedLexicalSemanticOperandRef::Resident(left_word),
+            Some(0),
+            None,
+            PreparedLexicalSemanticOperandRef::Resident(right_word),
+            Some(1),
+            None,
+            work_budget,
+        );
+        if progress.is_err() {
+            wrapper.semantic_pair.clear();
+        }
+        progress.map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
+    }
+
     /// Reserve one yielding semantic-pair descendant-root placeholder.
     #[doc(hidden)]
     pub fn prepare_resident_yielding_semantic_pair_root(

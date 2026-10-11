@@ -57459,21 +57459,10 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     ) -> Result<dreamvm_error::YieldingSemanticStep, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
 
-        let slice_limit = usize::try_from(work_budget.max(1)).unwrap_or(1).min(64);
-        let mut cumulative_reductions = 0usize;
-        let pending = |reductions: usize| {
-            Ok(dreamvm_error::YieldingSemanticStep::Pending {
-                reductions: u32::try_from(reductions).unwrap_or(u32::MAX).max(1),
-            })
-        };
-        let step_receipt = |work_charged: usize| work_charged.max(1);
-        loop {
-            let remaining = slice_limit.saturating_sub(cumulative_reductions);
-            if remaining == 0 {
-                return pending(cumulative_reductions);
-            }
-            // Each lower invocation must qualify the current roots and source
-            // afresh. Its lexical reader is dropped before root service below.
+        if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash {
+            let work_budget = usize::try_from(work_budget.max(1)).unwrap_or(1).min(64);
+            // Exact hashing remains on its existing rooted producer. The
+            // reusable RegionSet loan is only for comparison/order pairs.
             let progress = {
                 let term_context = dreamvm_process::ProcessTermContext::new(self.heap_scope);
                 let lease = self.resident.context.state.term_domain_lease();
@@ -57485,9 +57474,59 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         left,
                         right,
                         purpose,
-                        remaining,
+                        work_budget,
                     )?
             };
+            return match progress {
+                Progress::Pending { work_charged } => {
+                    Ok(dreamvm_error::YieldingSemanticStep::Pending {
+                        reductions: u32::try_from(work_charged).unwrap_or(u32::MAX).max(1),
+                    })
+                }
+                Progress::NeedHashCapacity { work_charged, .. } => {
+                    match self.task.interp.reserve_resident_yielding_semantic_pair(
+                        dreamvm_interp::YieldingSemanticPairReservation::Hash,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            Ok(dreamvm_error::YieldingSemanticStep::Pending {
+                                reductions: u32::try_from(work_charged).unwrap_or(u32::MAX).max(1),
+                            })
+                        }
+                        Err(failure) => Err(failure),
+                    }
+                }
+                Progress::ReadyHash { work_charged, hash } => {
+                    self.task.interp.finish_resident_yielding_semantic_pair()?;
+                    Ok(dreamvm_error::YieldingSemanticStep::Ready {
+                        result: dreamvm_error::YieldingSemanticResult::Hash(hash),
+                        reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
+                    })
+                }
+                _ => Err(dreamvm_error::YieldingResumeFailure::BackendInvariant),
+            };
+        }
+
+        let slice_limit = usize::try_from(work_budget.max(1)).unwrap_or(1).min(64);
+        let mut cumulative_reductions = 0usize;
+        let pending = |reductions: usize| {
+            Ok(dreamvm_error::YieldingSemanticStep::Pending {
+                reductions: u32::try_from(reductions).unwrap_or(u32::MAX).max(1),
+            })
+        };
+        let step_receipt = |work_charged: usize| work_charged.max(1);
+        let term_context = dreamvm_process::ProcessTermContext::new(self.heap_scope);
+        term_context.with_yielding_semantic_pair_loan(|loan| loop {
+            let remaining = slice_limit.saturating_sub(cumulative_reductions);
+            if remaining == 0 {
+                return pending(cumulative_reductions);
+            }
+            // The loan keeps only the immutable RegionSet source. The
+            // interpreter reconstructs the current holder root view on every
+            // advance, and fulfillment below revalidates its exact roles.
+            let lease = self.resident.context.state.term_domain_lease();
+            let progress = self.task.interp.start_or_resume_resident_yielding_semantic_pair_with_loan(
+                loan, lease, left, right, purpose, remaining,
+            )?;
             match progress {
                 Progress::Pending { work_charged } => {
                     return pending(
@@ -57582,15 +57621,14 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                         .with_resident_yielding_semantic_pair_root_slots(
                             &mut admission,
                             |generation, source_role, need, source, target| {
-                                self.heap_scope
-                                    .fulfill_nonmoving_map_update_resident_semantic_root(
-                                        term_lease,
-                                        source,
-                                        generation,
-                                        source_role,
-                                        need,
-                                        target,
-                                    )
+                                loan.fulfill(
+                                    term_lease,
+                                    source,
+                                    generation,
+                                    source_role,
+                                    need,
+                                    target,
+                                )
                             },
                         );
                     match fulfilled {
@@ -57598,11 +57636,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                             .task
                             .interp
                             .finish_resident_yielding_semantic_pair_root(admission)?,
-                        Ok(Err(
-                            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
-                                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
-                            ),
-                        )) => {
+                        Ok(Err(dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation)) => {
                             self.task
                                 .interp
                                 .cancel_resident_yielding_semantic_pair_root(admission)?;
@@ -57643,8 +57677,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                                 .with_resident_yielding_semantic_pair_root_slots(
                                     &mut admission,
                                     |generation, source_role, need, source, target| {
-                                        self.heap_scope
-                                            .fulfill_nonmoving_map_update_resident_semantic_root(
+                                        loan.fulfill(
                                                 term_lease,
                                                 source,
                                                 generation,
@@ -57659,11 +57692,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                                     .task
                                     .interp
                                     .finish_resident_yielding_semantic_pair_root(admission)?,
-                                Ok(Err(
-                                    dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
-                                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
-                                    ),
-                                )) => {
+                                Ok(Err(dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation)) => {
                                     self.task
                                         .interp
                                         .cancel_resident_yielding_semantic_pair_root(admission)?;
@@ -57697,8 +57726,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                                     |generation, source_role, need, source, target| {
                                         attempted_resolutions =
                                             attempted_resolutions.saturating_add(1);
-                                        self.heap_scope
-                                            .fulfill_nonmoving_map_update_resident_semantic_root(
+                                        loan.fulfill(
                                                 term_lease,
                                                 source,
                                                 generation,
@@ -57721,11 +57749,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                                         dreamvm_error::YieldingResumeFailure::BackendInvariant,
                                     );
                                 }
-                                Ok(Err(
-                                    dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
-                                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
-                                    ),
-                                )) => {
+                                Ok(Err(dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation)) => {
                                     self.task
                                         .interp
                                         .cancel_resident_yielding_semantic_pair_roots(admission)?;
@@ -57816,7 +57840,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                     return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
                 }
             }
-        }
+        })
     }
 
     fn portable_hash_range(
