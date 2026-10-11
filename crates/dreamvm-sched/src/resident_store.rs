@@ -5128,21 +5128,6 @@ impl ResidentStore {
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
         };
-        if self.selected_close_prevents_withdrawal(slot_id, key)? {
-            return Ok(None);
-        }
-        self.current_address_with_runtime(slot_id, runtime_owner)
-            .map(Some)
-    }
-
-    /// Preserve terminal refusal for PID-based owner discovery while allowing
-    /// a prepared-address claim to use the same check without repeating PID
-    /// discovery.
-    fn selected_close_prevents_withdrawal(
-        &self,
-        slot_id: SlotId,
-        key: ResidentKey,
-    ) -> Result<bool, ResidentSeatError> {
         let slot = self
             .arena
             .get(slot_id.index())
@@ -5150,27 +5135,31 @@ impl ResidentStore {
         if slot.key != key {
             return Err(ResidentSeatError::StaleDirectory);
         }
-        let Some(body) = slot.body.as_ref() else {
-            return Ok(false);
-        };
-        let Some(prepared) = body
-            .pending_owner_exit
-            .as_ref()
-            .and_then(crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing)
-            .or(body.deferred_owner_exit.as_ref())
-        else {
-            return Ok(false);
-        };
-        let closing = prepared.closing_resident();
-        if closing.address.slot != slot_id || closing.address.key != key {
-            return Err(ResidentSeatError::StaleDirectory);
+
+        {
+            if let Some(body) = slot.body.as_ref()
+                && let Some(prepared) = body
+                    .pending_owner_exit
+                    .as_ref()
+                    .and_then(
+                        crate::process_kernel::PendingSelectedResidentTerminal::prepared_closing,
+                    )
+                    .or(body.deferred_owner_exit.as_ref())
+            {
+                let closing = prepared.closing_resident();
+                if closing.address.slot != slot_id || closing.address.key != key {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
+                self.prevalidate_closing_installed(
+                    closing.address,
+                    closing,
+                    prepared.closing_owner_exit(),
+                )?;
+                return Ok(None);
+            }
         }
-        self.prevalidate_closing_installed(
-            closing.address,
-            closing,
-            prepared.closing_owner_exit(),
-        )?;
-        Ok(true)
+        self.current_address_with_runtime(slot_id, runtime_owner)
+            .map(Some)
     }
 
     /// Validate one indexed owner-exit address through its current authority.
@@ -11124,12 +11113,10 @@ impl ActiveBeamResidentScope<'_> {
 
     /// Complete only this send's newly nominated Action under the original peer.
     /// A failed queue finish restores the peer and leaves its Action necessary.
-    /// `action` carries the exact address prepared by this Store; the claim
-    /// uses it directly and still performs fresh terminal, route, generation,
-    /// and membership validation before withdrawal.
     #[cfg(feature = "beam")]
     pub(crate) fn with_stopped_send_peer_terms<R>(
         &mut self,
+        pid: &Pid,
         action: PreparedPendingResident,
         visit: impl for<'heap> FnOnce(
             &mut Process,
@@ -11137,23 +11124,12 @@ impl ActiveBeamResidentScope<'_> {
             bool,
         ) -> (R, bool),
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {
-        // `action` was prepared for this exact destination before the send
-        // started its publication transaction. Use its resident address as
-        // the Store lookup result instead of resolving the same PID again.
-        // The selected-close check preserves terminal refusal, and
-        // `PeerWithdrawal` freshly revalidates the exact
-        // directory generation, route, slot, membership, and queue position
-        // before it claims the body.
-        if action.address == self.address {
+        if self.addresses_pid(pid) {
             return Err(ResidentSeatError::Duplicate);
         }
-        let address = action.address;
-        if self
-            .store
-            .selected_close_prevents_withdrawal(address.slot, address.key)?
-        {
+        let Some(address) = self.address_by_pid(pid)? else {
             return Ok(None);
-        }
+        };
         self.prevalidate()?;
         let mut peer = PeerWithdrawal::new_with_runtime(self.store, address, self.runtime_owner)?;
         let queued = matches!(peer.origin, LeaseOrigin::Queued(_));
@@ -11167,6 +11143,7 @@ impl ActiveBeamResidentScope<'_> {
         let body = peer.body_mut();
         let ready = !pending_special
             && action.insert
+            && action.address == address
             && action.kind == PendingResidentKind::Action
             && matches!(
                 &body.execution,
@@ -12869,66 +12846,6 @@ mod tests {
             .expect("peer resident restored");
         assert!(peer.process().flags.trap_exit);
         peer.finish_parked();
-    }
-
-    #[cfg(feature = "beam")]
-    #[test]
-    fn prepared_send_action_rejects_a_stale_peer_address_before_claim() {
-        let mut fixture = Fixture::new();
-        let (_, current_address) =
-            fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
-        let (target, target_address) =
-            fixture.seat(ProcessPriority::Normal, InitialMembership::Parked);
-        let mut lease = fixture
-            .store
-            .lease(current_address)
-            .expect("current resident");
-        install_active_beam(&mut lease, &fixture.table);
-
-        let action = lease
-            .with_active_beam(|scope| {
-                let (_, _, _, mut residents) = scope.into_parts();
-                residents
-                    .prepare_pending_pid(&target, PendingResidentKind::Action)
-                    .expect("the exact target address is prepared")
-            })
-            .expect("the current resident owns active BEAM execution");
-        let mut stale = action;
-        stale.address.slot_generation = SlotGeneration(
-            stale
-                .address
-                .slot_generation
-                .0
-                .checked_add(1)
-                .expect("the test generation stays bounded"),
-        );
-        let mut visited = false;
-
-        let result = lease
-            .with_active_beam(|scope| {
-                let (_, _, _, mut residents) = scope.into_parts();
-                residents.with_stopped_send_peer_terms(
-                    stale,
-                    |_, _, _| {
-                        visited = true;
-                        ((), true)
-                    },
-                )
-            })
-            .expect("the current resident retains active BEAM execution");
-
-        assert!(matches!(result, Err(ResidentSeatError::StaleDirectory)));
-        assert!(!visited, "a stale prepared address cannot claim the peer");
-        lease.finish_parked();
-        assert!(matches!(
-            fixture.store.observe(&target),
-            Ok(Some(address)) if address == target_address
-        ));
-        assert!(!fixture
-            .store
-            .pending_action
-            .members
-            .contains(&target_address.slot));
     }
 
     #[cfg(feature = "beam")]

@@ -887,6 +887,36 @@ has little current cost to remove. Reconsider the selected copying model when
 its required work is the leading residual; do not restore the old owner as a
 parallel runtime authority.
 
+#### Prepared-address integrated-product check
+
+Three interleaved pairs compared the current ordinary release with the
+retained ordinary EFA release on CPU 2. Each invocation used one perf-stat
+repeat and checked both DREAM answers against pinned OTP 29.0.5:
+
+| Workload and exact result | Total CPU median and range, baseline to candidate | Paired changes |
+| --- | --- | --- |
+| `ring:run(1000,750000) -> 750` | 6.178 s (6.131 to 6.250) to 6.234 s (6.234 to 6.247) | +0.91%, -0.04%, +1.68% |
+| `ping_pong_bench:run(300000) -> 300000` | 33.233 s (33.078 to 33.265) to 32.828 s (32.824 to 32.896) | -1.11%, -0.77%, -1.22% |
+
+Boot-subtracted CPU medians moved from 6.087 s to 6.143 s for ring, and from
+33.142 s to 32.737 s for gen_server. Ring instructions moved from 58.590B to
+58.372B while cycles moved from 30.779B to 31.095B. Gen_server instructions
+moved from 257.860B to 258.058B while cycles moved from 156.820B to 155.307B.
+OTP boot accounted for about 40 to 42% of ring task-clock and about 31% of
+gen_server task-clock, so the total CPU row is retained alongside the
+subtracted result. DREAM boot was below 1% for both workloads.
+
+This is a small mixed integrated-product result, not a useful overall gain.
+The prepared-address candidate is rejected and deleted; this comparison does not
+isolate that Store change from intervening runtime changes. It also does not
+establish restoration of the pre-arc ceiling or qualify the unaffected full
+workload basket. The bounded attribution detour stops here.
+
+External logs, summary and hashes are under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/prepared-address-053ebc138/paired-ring-genserver-3pairs/`.
+The adjacent candidate and comparator manifests record source and binary
+identities. No raw perf output is tracked in Git.
+
 Sources: [ordinary Dispatcher send](../../crates/dreamvm-interp/src/lib.rs),
 [complete local transaction](../../crates/dreamvm-sched/src/process_kernel.rs),
 [graph-copy staging](../../crates/dreamvm-term/src/execution_word/region_set/storage/direct_copy.rs),

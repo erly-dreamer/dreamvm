@@ -2111,6 +2111,7 @@ impl ResidentAccess<'_> {
     #[cfg(feature = "beam")]
     fn with_stopped_send_peer_terms<R>(
         &mut self,
+        pid: &DreamPid,
         action: PreparedPendingResident,
         visit: impl for<'heap> FnOnce(
             &mut dreamvm_process::Process,
@@ -2119,7 +2120,7 @@ impl ResidentAccess<'_> {
         ) -> (R, bool),
     ) -> Result<Option<(R, bool)>, ResidentSeatError> {
         match self {
-            Self::Current(lease) => lease.with_stopped_send_peer_terms(action, visit),
+            Self::Current(lease) => lease.with_stopped_send_peer_terms(pid, action, visit),
             Self::Unleased(_) => Ok(None),
         }
     }
@@ -3970,7 +3971,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
-    let Some((_, action, storage)) = route.prepare_owner_local_message_copy(context) else {
+    let Some((target, action, storage)) = route.prepare_owner_local_message_copy(context) else {
         return Outcome::Miss;
     };
     let Ok(mut containment) =
@@ -3987,6 +3988,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
         message,
         sender,
         vm,
+        target,
         action,
         storage,
     ) {
@@ -4014,6 +4016,7 @@ fn commit_owner_local_send_copy(
     message: dreamvm_term::ExecutionWord,
     sender: &DreamPid,
     vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
+    target_pid: DreamPid,
     action: PreparedPendingResident,
     mut storage: Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
 ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
@@ -4024,6 +4027,7 @@ fn commit_owner_local_send_copy(
     let mut published = false;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let result = context.residents.with_stopped_send_peer_terms(
+            &target_pid,
             action,
             |peer, mut target, front_publication_ready| {
                 let Some((locator, batch)) =
@@ -24803,7 +24807,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-        if let Some((_, action, storage)) =
+        if let Some((target_pid, action, storage)) =
             route.prepare_owner_local_message_copy(&mut self.context)
         {
             let sender = self.process().pid.clone();
@@ -24816,6 +24820,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 message,
                 &sender,
                 self.vm_registries,
+                target_pid,
                 action,
                 storage,
             );
