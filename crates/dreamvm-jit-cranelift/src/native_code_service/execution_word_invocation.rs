@@ -244,7 +244,7 @@ impl SelectedNativeContinuation for Continuation {
     }
     fn resume_in_scope(
         mut self: Box<Self>,
-        mut scope: SelectedNativeRunScope<'_, '_>,
+        mut scope: SelectedNativeRunScope<'_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
         // A retained Yield already owns preadmitted scratch and any external
         // attachment. Cold preparation remains outside this lexical borrower.
@@ -647,7 +647,7 @@ impl SelectedNativeContinuation for TermContinuation {
     }
     fn resume_in_scope(
         self: Box<Self>,
-        mut scope: SelectedNativeRunScope<'_, '_>,
+        mut scope: SelectedNativeRunScope<'_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
         let result = {
             let Some(artifact) = self.binding.binding.artifact.as_ref() else {
