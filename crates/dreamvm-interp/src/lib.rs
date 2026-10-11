@@ -45166,7 +45166,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .inline_admission
                 .as_ref()
                 .expect("inline admission was selected above");
-            let arity = table.entry_view(bif).map(|entry| usize::from(entry.arity));
+            let arity = table
+                .entry_view(bif)
+                .and_then(|entry| usize::try_from(entry.arity).ok());
             if request.site != ResidentStatelessBifSite::CallExt
                 || request.tail
                 || request.resume_ip != self.ip
