@@ -713,7 +713,7 @@ mod tests {
                         .is_some_and(|name| name.as_str() == "run")
             })
             .expect("maintained loop function");
-        let mut draft =
+        let draft =
             lower_term_control(&module, function).expect("actual one-slot CallExt loop admission");
         draft
             .verify_operation_receipts(&module)

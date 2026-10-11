@@ -3862,7 +3862,7 @@ mod tests {
             tail: Box::new(Term::Nil),
         };
         let entry = scheduler
-            .prepare_selected_direct_entry(run, &[Term::Integer(3), accumulator.clone()])
+            .prepare_selected_direct_entry(run.clone(), &[Term::Integer(3), accumulator.clone()])
             .expect("real self-tail loop entry");
         let pid = scheduler
             .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
@@ -3936,7 +3936,7 @@ mod tests {
                     if owner == bad_pid =>
                 {
                     let reason = dreamvm_etf::owned_to_etf(reason).expect("guard failure reason");
-                    let Term::Tuple(fields) = reason else {
+                    let Term::Tuple(fields) = &reason else {
                         panic!("function_clause reason shape")
                     };
                     assert_eq!(
