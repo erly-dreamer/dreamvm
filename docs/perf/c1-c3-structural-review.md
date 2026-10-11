@@ -534,6 +534,18 @@ percent inclusive and preparation 6.05 percent inside it. These parent/child
 shares overlap. They select complete writable/result-publication operations;
 they do not restore the historical 26.97-percent diagnosis.
 
+One concrete ETS route reaches the fused imported-result builder. A selected
+lookup retains table rows as `OwnedTerm` roots, then wraps those roots in a
+result list. The scheduler passes that cohort and plan through its existing
+running `ProcessTermScope` to `install_prepared_imported_term_build_inner`.
+For fitting Tuple/Cons source graphs without binary or other descriptor inputs,
+the fused append branch can publish the list without adding cold descriptors.
+However, `install_multi_fragment_copy_with_output` calls `LiveB5Source::open`
+before choosing that branch, which allocates and validates a plan for every
+existing cold record. The profile identifies ETS result materialization but
+does not record the row shapes or destination `cold_len`; it does not establish
+how often this exact descriptor-free, nonempty-cold case occurs.
+
 **Question:** Which actual refusal or output boundaries make those writable,
 file-return and ETS operations select replacement or broad import preparation?
 Classify the substantial current callers. Distinguish real growth from
