@@ -2841,6 +2841,47 @@ impl ProcessTermScope<'_> {
             )
     }
 
+    /// Resume one yielding semantic pair with paired descendant-root admission.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn start_or_resume_yielding_map_update_semantic_pair(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut dreamvm_term::PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: dreamvm_term::PreparedMapUpdateResidentRootSet<'_>,
+        capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: dreamvm_term::PreparedLexicalSemanticPurpose,
+        left: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: dreamvm_term::PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        self.heap
+            .region_set
+            .start_or_resume_yielding_map_update_semantic_pair(
+                lease,
+                update_generation,
+                workspace,
+                roots,
+                capability,
+                purpose,
+                left,
+                left_resident_role,
+                left_activated_ordinal,
+                right,
+                right_resident_role,
+                right_activated_ordinal,
+                work_budget,
+            )
+    }
+
     /// Advance one bounded process-resident map snapshot schedule.
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)]

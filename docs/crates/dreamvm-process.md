@@ -128,6 +128,11 @@ scoped heap loan. A decided comparison returns only scalar order and charged
 work; unsupported candidates retain the ordinary root-admission need. No child
 word or immutable reader escapes that loan.
 
+Yielding semantic-pair work has a separate forwarding method that can request
+atomic admission of two resident child roots. Other pair callers retain the
+generic singleton-only preflight, so paired progress is produced only by the
+yielding owner path.
+
 ADR 0049 selects the C1 resident-message target in this scope. Slice 5b stores
 only `Heap(ExecutionWord)` and has no dormant attachment arm. Slice 5c may
 later select and introduce a heap-or-attached schema after its independent
