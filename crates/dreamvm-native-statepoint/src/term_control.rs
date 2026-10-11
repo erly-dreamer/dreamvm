@@ -5,7 +5,7 @@
 
 use dreamvm_ir::{
     CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, FunctionIr, Instruction,
-    InstructionReachability, InstructionSource, InstructionSubsite,
+    InstructionReachability, InstructionSource, InstructionSubsite, ResumeKind,
 };
 
 use crate::integer_recursion_initialization::prove_term_control_initialization;
@@ -352,6 +352,11 @@ pub fn prepare_term_control_plan(
                 ControlFlowEdgeKind::CallReturn { .. }
                     if matches!(instruction, Instruction::CallExt { .. }) =>
                 {
+                    success = target;
+                }
+                ControlFlowEdgeKind::Resume {
+                    kind: ResumeKind::RuntimeCompletion,
+                } if matches!(instruction, Instruction::GcBif2 { .. }) => {
                     success = target;
                 }
                 ControlFlowEdgeKind::BranchFailure => failure = target,

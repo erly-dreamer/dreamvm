@@ -556,8 +556,9 @@ The next complete native region is the pinned `callext_bif_loop:run/2` shape:
 non-tail `CallExt erlang:'++'/2`, and the lowered atomic `Deallocate 1` plus
 `CallOnly` self-tail edge. The source plan now admits these operations,
 frames of at most one slot, and only the provenance-qualified same-function
-backedge. Its real-fixture emitter proof remains unrun, and runtime
-integration remains unqualified. Complete these as one generic loop cut;
+backedge. The focused real-fixture check exposes a missing `GcBif2`
+runtime-completion successor; its correction awaits execution evidence,
+and runtime integration remains unqualified. Complete these as one loop cut;
 an isolated frame or backedge opcode cannot execute this fixture. Reuse the
 [existing `IntegerRecursionInitialization` proof](../../crates/dreamvm-native-statepoint/src/integer_recursion_initialization.rs)
 and the [lowered `call_last` provenance law](../../crates/dreamvm-ir/tests/lower_tests.rs)
