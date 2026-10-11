@@ -31277,7 +31277,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         bif: BifRef,
         owner: ExecutionModuleDispatchBorrow,
-    ) -> Result<(), InterpError> {
+    ) -> Result<DispatchStep, InterpError> {
         if self.resident_stateless_bif.is_some() || self.x_regs.len() < 3 {
             return Err(ResidentStatelessBifFailure::StaleRequest.into());
         }
