@@ -991,8 +991,8 @@ fn settle_restored_native_outcome(
 }
 
 enum DispatcherSlotOutcome {
-    Interpreter(Result<dreamvm_term::ProcessWord, InterpError>),
-    Native(crate::SelectedNativeScopedRunResult),
+    Interpreter(Result<dreamvm_interp::ProcessWord, InterpError>),
+    Native(crate::SelectedNativeScopedRunResult, std::time::Duration),
 }
 
 fn run_dispatcher_with_native_term_entry(
@@ -1000,8 +1000,6 @@ fn run_dispatcher_with_native_term_entry(
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
-    async_bif_vm_state: &async_bif::AsyncBifVmState,
-    pid: &DreamPid,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
         return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
@@ -1020,16 +1018,15 @@ fn run_dispatcher_with_native_term_entry(
             ));
         }
 
+        let native_started = std::time::Instant::now();
         let entered = dispatcher.with_native_term_entry(|dispatcher| {
-            let _attribution =
-                ProcessSlotAttributionGuard::install(async_bif_vm_state, pid.clone());
             executor.enter_in_scope(
                 crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
                 request,
             )
         });
         if let Some(entered) = entered {
-            return DispatcherSlotOutcome::Native(entered);
+            return DispatcherSlotOutcome::Native(entered, native_started.elapsed());
         }
         // The original dispatcher and owner remain installed on decline. Let
         // ordinary dispatch execute the target entry, including any new cold
@@ -7188,23 +7185,22 @@ impl Scheduler {
                                                         &slot.env.bifs.bif_table,
                                                         Some(proc_ctx),
                                                     );
-                                                    let native_started =
-                                                        std::time::Instant::now();
                                                     match run_dispatcher_with_native_term_entry(
                                                         &mut dispatcher,
                                                         slot.env.native_executor.as_deref(),
                                                         &slot.env.atom_table,
                                                         slot.env.code_load_epoch.as_atomic(),
-                                                        slot.async_bif_vm_state,
-                                                        &erl_pid,
                                                     ) {
                                                         DispatcherSlotOutcome::Interpreter(
                                                             outcome,
                                                         ) => outcome,
-                                                        DispatcherSlotOutcome::Native(result) => {
+                                                        DispatcherSlotOutcome::Native(
+                                                            result,
+                                                            native_elapsed,
+                                                        ) => {
                                                             context_native_result = Some((
                                                                 result,
-                                                                native_started.elapsed(),
+                                                                native_elapsed,
                                                             ));
                                                             Err(InterpError::Yielded {
                                                                 resume_ip: interp.ip,
