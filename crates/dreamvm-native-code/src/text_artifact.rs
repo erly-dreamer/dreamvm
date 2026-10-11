@@ -900,7 +900,10 @@ impl TextArtifactDescriptor {
                     .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
             NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-                return Err(TextArtifactDescriptorError::UnsupportedProduct(product));
+                manifest
+                    .key()
+                    .scoped_term_counter_loop_fingerprints()
+                    .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
             NativeExecutionProduct::LegacyOwningAbi12 => {}
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => {

@@ -996,17 +996,35 @@ impl ArtifactManifest {
                 NativeFunctionRole::ScopedTermControlEntry
                     | NativeFunctionRole::ScopedTermControlBody
                     | NativeFunctionRole::ScopedTermControlOperationThunk
+                    | NativeFunctionRole::ScopedTermCounterLoopEntry
+                    | NativeFunctionRole::ScopedTermCounterLoopBody
+                    | NativeFunctionRole::ScopedTermCounterLoopOperationThunk
             )
         };
-        match self.key.dimensions().product {
-            crate::NativeExecutionProduct::ScopedTermControlAbi30 => self
-                .key
-                .scoped_term_control_fingerprints()
-                .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?,
+        let (entry_role, body_role, thunk_role, exact_body_calls) = match
+            self.key.dimensions().product
+        {
+            crate::NativeExecutionProduct::ScopedTermControlAbi30 => {
+                self.key
+                    .scoped_term_control_fingerprints()
+                    .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?;
+                (
+                    NativeFunctionRole::ScopedTermControlEntry,
+                    NativeFunctionRole::ScopedTermControlBody,
+                    NativeFunctionRole::ScopedTermControlOperationThunk,
+                    None,
+                )
+            }
             crate::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-                return Err(ArtifactManifestError::UnsupportedProduct(
-                    crate::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31,
-                ));
+                self.key
+                    .scoped_term_counter_loop_fingerprints()
+                    .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?;
+                (
+                    NativeFunctionRole::ScopedTermCounterLoopEntry,
+                    NativeFunctionRole::ScopedTermCounterLoopBody,
+                    NativeFunctionRole::ScopedTermCounterLoopOperationThunk,
+                    Some(3),
+                )
             }
             crate::NativeExecutionProduct::LegacyOwningAbi12
             | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
@@ -1029,9 +1047,9 @@ impl ArtifactManifest {
                 .find(|definition| definition.identity.role() == role)
                 .ok_or(ArtifactManifestError::ScopedTermProductGraph)
         };
-        let entry = find(NativeFunctionRole::ScopedTermControlEntry)?;
-        let body = find(NativeFunctionRole::ScopedTermControlBody)?;
-        let thunk = find(NativeFunctionRole::ScopedTermControlOperationThunk)?;
+        let entry = find(entry_role)?;
+        let body = find(body_role)?;
+        let thunk = find(thunk_role)?;
         if entry.linkage != ArtifactDefinitionLinkage::CatalogEntry
             || body.linkage != ArtifactDefinitionLinkage::InternalBody
             || thunk.linkage != ArtifactDefinitionLinkage::InternalBody
@@ -1070,7 +1088,10 @@ impl ArtifactManifest {
                 return Err(ArtifactManifestError::ScopedTermProductGraph);
             }
         }
-        if entry_calls != 1 || body_calls == 0 {
+        if entry_calls != 1
+            || body_calls == 0
+            || exact_body_calls.is_some_and(|expected| body_calls != expected)
+        {
             return Err(ArtifactManifestError::ScopedTermProductGraph);
         }
         for (actual, expected) in [
@@ -1563,6 +1584,9 @@ impl<'a> ManifestDecoder<'a> {
             9 => NativeFunctionRole::ScopedTermControlEntry,
             10 => NativeFunctionRole::ScopedTermControlBody,
             11 => NativeFunctionRole::ScopedTermControlOperationThunk,
+            12 => NativeFunctionRole::ScopedTermCounterLoopEntry,
+            13 => NativeFunctionRole::ScopedTermCounterLoopBody,
+            14 => NativeFunctionRole::ScopedTermCounterLoopOperationThunk,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",

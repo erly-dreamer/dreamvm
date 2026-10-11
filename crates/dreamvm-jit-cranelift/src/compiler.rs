@@ -744,6 +744,17 @@ enum ArtifactEmissionRecipe {
     TermThunk {
         entry_label: u32,
     },
+    CounterLoopEntry {
+        entry_label: u32,
+        body: NativeFunctionIdentity,
+    },
+    CounterLoopBody {
+        entry_label: u32,
+        thunk: NativeFunctionIdentity,
+    },
+    CounterLoopThunk {
+        entry_label: u32,
+    },
     IntegerBody {
         members: Vec<u32>,
         selected_entry: u32,
@@ -1199,6 +1210,9 @@ impl ArtifactEmissionRecipe {
             Self::TermEntry { .. }
             | Self::TermBody { .. }
             | Self::TermThunk { .. }
+            | Self::CounterLoopEntry { .. }
+            | Self::CounterLoopBody { .. }
+            | Self::CounterLoopThunk { .. }
             | Self::IntegerBody { .. }
             | Self::IntegerEntryWrapper { .. }
             | Self::Ordinary { .. }
@@ -1491,6 +1505,9 @@ fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>>
         ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
+        | ArtifactEmissionRecipe::CounterLoopEntry { .. }
+        | ArtifactEmissionRecipe::CounterLoopBody { .. }
+        | ArtifactEmissionRecipe::CounterLoopThunk { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
         | ArtifactEmissionRecipe::Ordinary { .. }
         | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -1667,13 +1684,19 @@ impl ArtifactModuleBindingArena {
             let signature = match &definition.recipe {
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
-                | ArtifactEmissionRecipe::TermThunk { .. } => {
+                | ArtifactEmissionRecipe::TermThunk { .. }
+                | ArtifactEmissionRecipe::CounterLoopEntry { .. }
+                | ArtifactEmissionRecipe::CounterLoopBody { .. }
+                | ArtifactEmissionRecipe::CounterLoopThunk { .. } => {
                     let mut signature = module_backend.make_signature();
                     signature.call_conv = CallConv::SystemV;
                     let (pointers, scalars) = match definition.recipe {
                         ArtifactEmissionRecipe::TermEntry { .. } => (3, 0),
                         ArtifactEmissionRecipe::TermBody { .. } => (4, 1),
                         ArtifactEmissionRecipe::TermThunk { .. } => (4, 3),
+                        ArtifactEmissionRecipe::CounterLoopEntry { .. } => (3, 0),
+                        ArtifactEmissionRecipe::CounterLoopBody { .. } => (4, 0),
+                        ArtifactEmissionRecipe::CounterLoopThunk { .. } => (4, 1),
                         _ => unreachable!(),
                     };
                     signature
@@ -2965,6 +2988,9 @@ fn lower_artifact_definition(
         ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
+        | ArtifactEmissionRecipe::CounterLoopEntry { .. }
+        | ArtifactEmissionRecipe::CounterLoopBody { .. }
+        | ArtifactEmissionRecipe::CounterLoopThunk { .. }
         | ArtifactEmissionRecipe::IntegerBody { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => {
             Err(ArtifactObjectError::IncompatibleRecipe {
@@ -16896,6 +16922,9 @@ mod tests {
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
                 | ArtifactEmissionRecipe::TermThunk { .. }
+                | ArtifactEmissionRecipe::CounterLoopEntry { .. }
+                | ArtifactEmissionRecipe::CounterLoopBody { .. }
+                | ArtifactEmissionRecipe::CounterLoopThunk { .. }
                 | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
                 | ArtifactEmissionRecipe::Ordinary { .. }
                 | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -18969,6 +18998,9 @@ mod tests {
                     ArtifactEmissionRecipe::TermEntry { .. } => "term-entry",
                     ArtifactEmissionRecipe::TermBody { .. } => "term-body",
                     ArtifactEmissionRecipe::TermThunk { .. } => "term-thunk",
+                    ArtifactEmissionRecipe::CounterLoopEntry { .. } => "counter-loop-entry",
+                    ArtifactEmissionRecipe::CounterLoopBody { .. } => "counter-loop-body",
+                    ArtifactEmissionRecipe::CounterLoopThunk { .. } => "counter-loop-thunk",
                     ArtifactEmissionRecipe::IntegerBody { .. } => "integer-body",
                     ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => "integer-wrapper",
                 });
