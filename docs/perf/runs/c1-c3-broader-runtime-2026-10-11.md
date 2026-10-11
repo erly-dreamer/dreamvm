@@ -1473,3 +1473,14 @@ This qualifies the persistent identity and role boundary only. It does not
 qualify counter-loop execution, runtime admission, performance, or the new
 product as a whole. The focused test log remains outside Git at
 `/home/devuser/dream-main-disk/tmp/luna-counter-loop-product-identity-20261012/nextest.log`.
+
+The source-plan producer also passes its narrow library compile and two
+fixture-backed laws, `maintained_counter_loop_seals_complete_source_and_virtual_frame`
+and `counter_loop_rejects_wrong_function_or_arithmetic_identity`. Both load
+the committed `subsys_counters` BEAM; two tests passed and 31 were skipped.
+The compile exposed that `dreamvm_ir::BifRef` is private, so the plan API now
+uses the canonical `dreamvm_term::BifRef` type through a direct dependency.
+These checks qualify source-plan construction from that fixture only. They do
+not exercise generated code, runtime admission, execution, or performance.
+The library check and focused test logs remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-counter-loop-statepoint-20261012/`.
