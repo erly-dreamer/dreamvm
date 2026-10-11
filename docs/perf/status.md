@@ -106,6 +106,31 @@ outputs remain outside Git under
 fixture paths were pinned to those preserved inputs. The broader objective
 remains open.
 
+### Publication snapshot checks
+
+A separate normal-release snapshot checks the publication changes with the
+existing Mix and lookup rows. Three interleaved +S1 Mix rounds measured 42.127
+s for rebuild and 4.354 s for no-op, against pinned OTP at 0.358 s and 0.235 s.
+The rebuild artifact set exactly matched the OTP reference; no-op compiled no
+application source and preserved the preceding manifest. These values are
+below the previous campaign's 43.119 s and 4.878 s, but the campaigns are not
+paired. They remain about 9.3 times and 4.0 times above the recorded recovery
+ceilings of 4.539 s and 1.078 s. The separate boot proxy measured 0.134 s for
+DREAM and 0.090 s for OTP; these are different subjects and are not subtracted
+from Mix.
+
+The +S1 full `erl halt` counter baseline was 7.050 B DREAM instructions and
+3.073 B cycles, versus 0.725 B instructions and 0.367 B cycles for OTP. This
+is a whole-command startup baseline, not a boot-to-ready latency. A narrowed
+10,000-operation `gen_server` row returned the same result on both VMs. Its
+publication snapshot measured 1,054 ms DREAM compute and 10.18 ms OTP compute;
+the preceding frozen executable measured 1,038 ms and 11.06 ms in a separate
+three-round campaign. The 1.6% DREAM difference does not establish a meaningful
+lookup tax, and both snapshots remain over 90 times the adjacent OTP compute.
+The historical eleven-round throughput row is a separate boundary and is not
+directly compared here. Commands and raw outputs remain outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
+
 ETF and counters have material useful-work gaps after same-subject boot
 subtraction. Smaller append/parser diagnostics retain boot qualifications;
 they do not qualify their larger authored rows. Full `erl halt` startup uses
