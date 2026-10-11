@@ -51614,19 +51614,21 @@ enum PreparedLexicalSemanticSource<'source> {
 }
 
 impl PreparedLexicalSemanticSource<'_> {
-    fn rooted_small_cons_heads_equal<'right>(
-        &self,
+    fn rooted_small_cons_heads_equal<'left, 'right>(
+        left_source: &PreparedLexicalSemanticSource<'left>,
         right_source: &PreparedLexicalSemanticSource<'right>,
         left: PreparedLexicalSemanticObjectLocus,
         right: PreparedLexicalSemanticObjectLocus,
     ) -> Result<Option<bool>, PersistentMapRejection> {
-        let (Self::RootedResident(left_source), Self::RootedResident(right_source)) =
-            (self, right_source)
+        let (
+            PreparedLexicalSemanticSource::RootedResident(left_source),
+            PreparedLexicalSemanticSource::RootedResident(right_source),
+        ) = (left_source, right_source)
         else {
             return Ok(None);
         };
         if !core::ptr::eq(left_source.source.owner, right_source.source.owner)
-            || !matches!(self.object_header(left)?, SemanticObjectHeader::Cons)
+            || !matches!(left_source.object_header(left)?, SemanticObjectHeader::Cons)
             || !matches!(
                 right_source.object_header(right)?,
                 SemanticObjectHeader::Cons
@@ -51634,7 +51636,7 @@ impl PreparedLexicalSemanticSource<'_> {
         {
             return Ok(None);
         }
-        let left_head = self.span_child_value(left, 0)?;
+        let left_head = left_source.span_child_value(left, 0)?;
         let right_head = right_source.span_child_value(right, 0)?;
         Ok(match (left_head, right_head) {
             (
@@ -54065,9 +54067,13 @@ impl RegionSetOwner {
                                 && arity == 2
                                 && !workspace.pair_seen.contains_key(&(left, right, relation))
                             {
-                                left_source
-                                    .rooted_small_cons_heads_equal(&right_source, left, right)
-                                    .map_err(map_lexical_semantic_rejection)?
+                                PreparedLexicalSemanticSource::rooted_small_cons_heads_equal(
+                                    &left_source,
+                                    &right_source,
+                                    left,
+                                    right,
+                                )
+                                .map_err(map_lexical_semantic_rejection)?
                             } else {
                                 None
                             };
