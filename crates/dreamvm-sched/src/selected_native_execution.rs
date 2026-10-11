@@ -240,12 +240,12 @@ impl<'store> SelectedNativeRunLease<'store> {
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
         expected: dreamvm_interp::NativeCounterLoopBifBinding,
-        callback: impl for<'services, 'source, 'loan, 'heap, 'table> FnOnce(
+        callback: impl for<'services, 'source, 'loan, 'counter_heap, 'table> FnOnce(
             &mut dreamvm_interp::NativeCounterLoopInvocationScope<
                 'services,
                 'source,
                 'loan,
-                'heap,
+                'counter_heap,
                 'plan,
                 'table,
                 crate::LatencyPolicy,
@@ -403,12 +403,12 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
         expected: dreamvm_interp::NativeCounterLoopBifBinding,
-        callback: impl for<'services, 'source, 'loan, 'heap> FnOnce(
+        callback: impl for<'services, 'source, 'loan, 'counter_heap> FnOnce(
             &mut dreamvm_interp::NativeCounterLoopInvocationScope<
                 'services,
                 'source,
                 'loan,
-                'heap,
+                'counter_heap,
                 'plan,
                 'table,
                 crate::LatencyPolicy,

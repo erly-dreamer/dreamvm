@@ -51,13 +51,16 @@ plan, layout and complete object before service admission. This metadata
 boundary grants no invocation or default feature forwarding. The scoped
 bridge and its publication qualification remain separate activation gates.
 
-The bounded counter-loop proposal uses the separate ABI 3.1 key branch and
-artifact discriminator 4. Its source-plan and layout fingerprints cannot be
-read through ABI 3.0 accessors. The current compiler, passive loader, text
-decoder, and manifest validator reject this product until an independent
-provider-geometry and closed manifest-graph proof is implemented. ABI 3.0
-proofs do not qualify ABI 3.1, and the new discriminator carries no invocation
-or default-feature authority.
+The bounded counter-loop product uses a separate ABI 3.1 key branch and
+artifact discriminator 4. Its source-plan and provider-layout fingerprints
+cannot be read through ABI 3.0 accessors. The private producer derives the
+ABI 3.1 physical geometry independently and emits an entry, body, operation
+thunk, and exact closed relocation graph; the manifest validates that graph,
+and the passive loader checks it against the separately retained ABI 3.1
+packet. The selected BIF row commitment is joined at production and again at
+the original interpreter lender. ABI 3.0 proofs do not qualify ABI 3.1. This
+product remains unrouted and grants no default-feature or runtime admission
+authority.
 
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 

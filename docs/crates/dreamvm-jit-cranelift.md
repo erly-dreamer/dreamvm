@@ -1237,15 +1237,19 @@ The selected counters BIFs execute through lexical interpreter dispatch. The
 older checked `counters:add/3` helper and its generated call-site lowering were
 retired with the raw counters callbacks.
 
-The statepoint owner now has a generic source-plan qualifier for the complete
+The statepoint owner has a generic source-plan qualifier for the complete
 counter update and self-tail loop shape. It binds the real source actions,
 effects, frame transitions, and Y-root initialization; the fixture name is not
-an admission key. This does not change JIT coverage: static and live planning
-still fail closed for ABI 3.1 until its provider geometry and manifest graph
-are independently qualified. Generated execution must also join the CallExt
-to the exact loaded BIF row and preserve the selected lender's cost, hook,
+an admission key. The private ABI 3.1 text provider independently derives its
+runtime, code, and frame geometry, joins the CallExt to the exact loaded
+`counters:add/3` table-row commitment, emits a closed entry/body/thunk graph,
+and has source-derived emission and rejection laws. The safe loader checks
+that provider product against the retained ABI 3.1 packet. This does not
+activate JIT coverage: the generated entry and scheduler lender bridge remain
+private and unrouted pending focused compile/emission proof and independent
+reviews. The invocation must preserve the selected lender's cost, hook,
 interrupt, and paid-resume boundaries. The loop remains interpreter-dispatched
-until those joins and production evidence are complete.
+until those gates and production evidence are complete.
 
 ### Historical register-storage comparison
 

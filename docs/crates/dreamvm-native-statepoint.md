@@ -68,9 +68,13 @@ handler-free frame states, and must-initialized Y0/Y1 roots at both call
 boundaries. The frame closes before the tail transfer; each backedge opens and
 saves a new frame. This generic plan does not inspect MFA or choose a BIF. The
 JIT must match the call to the exact loaded BIF entry.
-The plan is source qualification only: ABI 3.1 provider geometry and manifest
-graph admission, selected lender execution, cost and hook parity, paid resume,
-and production activation remain pending. ABI 3.1 therefore fails closed.
+The plan remains source qualification only. The private JIT producer has an
+independent ABI 3.1 geometry and closed manifest graph, and joins its source
+CallExt to the selected loaded BIF row. The scheduler and interpreter bridge
+bind that packet to the original ProcessImpl, source generation, frame, roots,
+and BIF table. This source work does not itself qualify execution: exact cost
+and hook parity, interruption and paid-resume behavior, focused emission
+proof, and independent reviews remain gates. ABI 3.1 remains unrouted.
 
 The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact

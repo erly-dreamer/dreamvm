@@ -30,6 +30,7 @@ beam = [
     "dep:dreamvm-logging",
     "dep:dreamvm-messaging",
     "dep:dreamvm-native-code",
+    "dep:dreamvm-native-statepoint",
     "dep:dreamvm-persistent-term",
     "dep:dreamvm-port",
     "dep:erly-app-resource",
@@ -122,6 +123,7 @@ dreamvm-bif-inet = { path = "../dreamvm-bif-inet", optional = true }
 # same-layer DAG, no cycle (dreamvm-logging does not depend on dreamvm-sched).
 dreamvm-logging = { path = "../dreamvm-logging", optional = true }
 dreamvm-native-code = { path = "../dreamvm-native-code", optional = true }
+dreamvm-native-statepoint = { path = "../dreamvm-native-statepoint", optional = true }
 dreamvm-timer = { path = "../dreamvm-timer" }
 # ADR 0015 C2: the scheduler drains the HostOp channel a DreamSubstrateTx
 # (the tokio host task, built in C3) pushes onto. dreamvm-sched names

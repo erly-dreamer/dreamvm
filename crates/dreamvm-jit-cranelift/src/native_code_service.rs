@@ -1955,6 +1955,52 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
+    #[allow(dead_code, reason = "ABI 3.1 production is not runtime-routed yet")]
+    fn request_counter_loop_head(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return self.inner.reject_invalid_source();
+        };
+        {
+            let state = lock(&self.inner.state);
+            if state.lifecycle != ServiceLifecycle::Open {
+                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+            }
+        }
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        };
+        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        }
+        let prepared = match crate::compiler::counter_loop_text_provider::
+            PreparedCounterLoopTextArtifactBuild::prepare(
+                module,
+                head,
+                bifs,
+                self.inner.plan.runtime().clone(),
+            ) {
+            Ok(prepared) => prepared,
+            Err(crate::compiler::counter_loop_text_provider::CounterLoopTextProviderError::Source(
+                dreamvm_native_statepoint::CounterLoopRejection::Unsupported
+                | dreamvm_native_statepoint::CounterLoopRejection::Initialization,
+            )) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
+            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
+        };
+        self.submit(
+            source,
+            declaration,
+            WorkerBuild::CounterLoopProduction { source, prepared },
+        )
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
     fn term_entry_ready(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -2014,7 +2060,7 @@ impl NativeCodeService {
             WorkerBuild::CounterLoopProduction { prepared, .. } => AdmissionIdentity {
                 source,
                 canonical: Some(prepared.key().digest()),
-                term_head: Some(prepared.entry_shape()),
+                term_head: None,
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -2612,6 +2658,12 @@ fn finish_selected_product(
     let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
         .map_err(|_| NativeTextTerminal::BackendRejected)?;
     if text_artifact_digest(&artifact) != key.digest() {
+        return Err(NativeTextTerminal::BackendRejected);
+    }
+    #[cfg(feature = "scoped-term-control-jit")]
+    if let SelectedPacket::CounterLoop(packet) = &packet
+        && artifact.qualified_counter_loop_entry(packet).is_none()
+    {
         return Err(NativeTextTerminal::BackendRejected);
     }
     let actuals = budget_actuals(&artifact);
