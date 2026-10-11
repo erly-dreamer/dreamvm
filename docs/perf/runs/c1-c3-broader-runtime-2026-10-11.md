@@ -1214,3 +1214,32 @@ output is at
 `/home/devuser/dream-main-disk/tmp/luna-shared-cow-miri-20261011/miri.log`;
 the term and ETS Clippy logs are at
 `/home/devuser/dream-main-disk/tmp/luna-cow-lint-20261012/`.
+
+### Independent writable-copy tail qualification, 2026-10-12
+
+The non-current writable-source branch copies the source window and append
+payload into an independent epoch-one writer. Its sealed singleton plan now
+uses the existing stopped tail transaction when the new direct words and
+typed record fit, preserving the original roots instead of replacing the
+complete B5 owner. Generic active-writer tail admission remains unchanged.
+A capacity or layout miss still uses the complete-root replacement path.
+
+The new law retains an inline binary and a resident tuple pointing to it,
+then appends a partial byte. It verifies the original bytes and tuple child,
+unchanged owner identity, absent rewritten roots, exact result extent and
+binary charge. Its first run failed during tuple setup because that setup
+already fitted in place; the test now preserves the original source when
+tuple construction returns no rewritten roots. The corrected law passed,
+as did the existing shared-current, relocation/fault and stale/pinned laws.
+
+The existing real-bytecode private-append allocation law passed, covering
+`writable_binary:build/1` and collection during construction. It is regression
+coverage, not proof of activity in the new seeded-copy branch. The new owning
+law also passed strict-provenance Miri on `nightly-2026-01-19`. Independent
+Luna and bounded Sol custody reviews found no publication or failure-atomicity
+blocker. No performance result follows from these behavioral checks.
+
+Raw outputs remain outside Git under `/home/devuser/dream-main-disk/tmp/`:
+`luna-seeded-tail-term-20261012.log`, `luna-seeded-tail-law-20261012.log`,
+`luna-seeded-tail-private-append-20261012.log`, and
+`luna-seeded-tail-miri-20261012.log`.
