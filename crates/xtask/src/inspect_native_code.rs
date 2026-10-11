@@ -1037,6 +1037,11 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::ScopedTermControlOperationThunk => {
             "scoped-term-control-operation-thunk"
         }
+        NativeFunctionRole::ScopedTermCounterLoopEntry => "scoped-term-counter-loop-entry",
+        NativeFunctionRole::ScopedTermCounterLoopBody => "scoped-term-counter-loop-body",
+        NativeFunctionRole::ScopedTermCounterLoopOperationThunk => {
+            "scoped-term-counter-loop-operation-thunk"
+        }
     }
 }
 

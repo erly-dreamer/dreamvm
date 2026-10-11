@@ -934,6 +934,16 @@ const fn function_role(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::FusedTail => "fused_tail",
         NativeFunctionRole::ExecutionWordIntegerEntry => "execution_word_integer_entry",
         NativeFunctionRole::ExecutionWordIntegerBody => "execution_word_integer_body",
+        NativeFunctionRole::ScopedTermControlEntry => "scoped_term_control_entry",
+        NativeFunctionRole::ScopedTermControlBody => "scoped_term_control_body",
+        NativeFunctionRole::ScopedTermControlOperationThunk => {
+            "scoped_term_control_operation_thunk"
+        }
+        NativeFunctionRole::ScopedTermCounterLoopEntry => "scoped_term_counter_loop_entry",
+        NativeFunctionRole::ScopedTermCounterLoopBody => "scoped_term_counter_loop_body",
+        NativeFunctionRole::ScopedTermCounterLoopOperationThunk => {
+            "scoped_term_counter_loop_operation_thunk"
+        }
     }
 }
 
