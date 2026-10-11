@@ -89043,6 +89043,19 @@ mod tests {
             .exported_root;
         let source_before = owner_projection_state(&sender);
         let target_before = owner_projection_state(&receiver);
+        let dropped = receiver.with_prepared_resident_graph_copy(
+            &sender,
+            &domain.lease,
+            &[root],
+            base,
+            |loan| {
+                assert!(loan.is_some());
+                drop(loan);
+            },
+        );
+        assert!(dropped.is_ok());
+        assert_eq!(owner_projection_state(&receiver), target_before);
+        assert_eq!(owner_projection_state(&sender), source_before);
         let mut copied = receiver
             .try_copy_resident_graph_from(&sender, &domain.lease, &[root, root], base)
             .unwrap()
