@@ -258,8 +258,6 @@ impl<'store> SelectedNativeRunLease<'store> {
 pub struct SelectedNativeRunScope<'scope, 'heap> {
     process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
     heap: SelectedNativeHeap<'scope, 'heap>,
-    term_lease: &'scope dreamvm_term::SchedulerTermLease,
-    identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     atoms: &'scope dreamvm_atom_table::AtomTable,
     epoch: &'scope std::sync::atomic::AtomicU64,
 }
@@ -268,6 +266,8 @@ enum SelectedNativeHeap<'scope, 'heap> {
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
         workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
         read_used_this_lease: &'scope mut bool,
+        term_lease: &'scope dreamvm_term::SchedulerTermLease,
+        identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     },
     ProcessBifContext(&'scope mut dreamvm_interp::ProcessBifCtx<'heap>),
 }
@@ -293,9 +293,9 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
                 heap,
                 workspace,
                 read_used_this_lease,
+                term_lease,
+                identity_domain,
             },
-            term_lease,
-            identity_domain,
             atoms,
             epoch,
         }
@@ -308,16 +308,12 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
     pub(crate) fn with_process_bif_context(
         process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
         process_bif_ctx: &'scope mut dreamvm_interp::ProcessBifCtx<'heap>,
-        term_lease: &'scope dreamvm_term::SchedulerTermLease,
-        identity_domain: &'scope dreamvm_term::VmIdentityDomain,
         atoms: &'scope dreamvm_atom_table::AtomTable,
         epoch: &'scope std::sync::atomic::AtomicU64,
     ) -> Self {
         Self {
             process,
             heap: SelectedNativeHeap::ProcessBifContext(process_bif_ctx),
-            term_lease,
-            identity_domain,
             atoms,
             epoch,
         }
@@ -342,8 +338,6 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
         let process = &mut *self.process;
-        let term_lease = self.term_lease;
-        let identity_domain = self.identity_domain;
         let atoms = self.atoms;
         let epoch = self.epoch;
         match &mut self.heap {
@@ -351,6 +345,8 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
                 heap,
                 workspace,
                 read_used_this_lease,
+                term_lease,
+                identity_domain,
             } => {
                 let workspace = workspace
                     .as_deref_mut()
@@ -382,8 +378,6 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
                         let mut invocation =
                             dreamvm_interp::NativeTermControlInvocationScope::new_with_process_bif_context(
                                 &mut sealed,
-                                term_lease,
-                                identity_domain,
                                 atoms,
                                 epoch,
                             )?;

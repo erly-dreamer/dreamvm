@@ -7066,8 +7066,6 @@ impl Scheduler {
                                                             crate::SelectedNativeRunScope::with_process_bif_context(
                                                                 interp,
                                                                 proc_ctx,
-                                                                active_kernel.native_term_lease(),
-                                                                active_kernel.identity_domain(),
                                                                 &slot.env.atom_table,
                                                                 slot.env.code_load_epoch.as_atomic(),
                                                             ),
@@ -7078,8 +7076,6 @@ impl Scheduler {
                                                     crate::SelectedNativeRunScope::with_process_bif_context(
                                                         interp,
                                                         &mut proc_ctx,
-                                                        active_kernel.native_term_lease(),
-                                                        active_kernel.identity_domain(),
                                                         &slot.env.atom_table,
                                                         slot.env.code_load_epoch.as_atomic(),
                                                     ),
