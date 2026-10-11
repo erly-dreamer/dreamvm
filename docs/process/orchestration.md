@@ -117,6 +117,9 @@ adjudicates conflicting findings, and verifies the combined result.
   deciding whether to continue, discard, or redispatch.
 - Send a short continuation message when the task is still clear. Rewriting the
   whole brief can cause duplicate work.
+- Check whether the worker is running before sending that continuation. A
+  message to a completed worker does not resume it; use `followup_task` to
+  start its next turn with the existing context.
 - Collect concrete findings before releasing the worker. Route them through the
   [working loop](loop.md) so they do not remain only in an agent transcript.
 
