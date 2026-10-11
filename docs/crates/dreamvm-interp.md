@@ -2974,10 +2974,12 @@ a context-backed carrier that accepts the slot's original ProcessBifCtx only
 after checking its current process key, resident operations, and activated
 module against the same VM identity domain. Scalar term sites and tuple spans
 borrow its ProcessTermContext for one operation at a time; no dynamic heap
-borrow spans service calls. The scheduler still needs to pass that same
-ProcessBifCtx with its single lexical workspace and read allowance before this
-carrier can run. Until that join lands, this is entry plumbing, not an active
-execution route.
+borrow spans service calls. A cold selected term entry is attempted against
+the Dispatcher and ProcessBifCtx that accepted the call, whether the task's
+lexical workspace is present or absent. The context keeps that workspace
+optional; a term site that requires unavailable lexical state must decline
+before effects. Binding and ordinary fallback share the original dispatcher,
+while integer entries keep the post-slot direct loan.
 
 The loan borrows the VM's existing code epoch atomic. Code publication and the
 existing trace-pattern barrier invalidate that epoch; ordinary signals retain
@@ -3150,8 +3152,8 @@ refuse before effects. A miss carries the original request and prepared
 progress; a completed partial map point repeats only the original retained
 opcode cursor. Heap-check misses retain the original live extent. Return
 continues through original native terminal and caller custody rather than
-popping a second frame. This consumer remains inactive until the sealed
-source, poll and debit packet and exact pending-result seating join it.
+popping a second frame. The scheduler consumes these sites only from the
+original selected term invocation and its sealed source, poll and debit data.
 
 The scoped term plan binds once to the retained admitted callable using the
 original CompilerExecutionBinding. Each helper ordinal and debit/poll argument
@@ -3185,9 +3187,19 @@ the invocation returns to dispatcher or scheduler service code. The dispatcher
 restores its original module owner before publishing a native outcome, and the
 scheduler performs deferred retirement only after those borrows end. This
 shares the ordinary slot services without creating another process or heap
-owner. It does not route generated `CallExt` instructions yet; those continue
-through ordinary dispatch until their exact effect and transfer boundary is
-joined.
+owner. A cold selected term entry is attempted before this dispatcher releases
+its slot context for either shape of the optional task workspace. If binding or
+an operation declines, ordinary dispatch continues with the same owner and
+bytecode target; the scheduler does not construct a second dispatcher or
+workspace for that attempt.
+
+The scoped term plan can route a sealed non-tail `CallExt` through the same
+dispatcher used by ordinary execution. The ordinary ordered preflight and
+resolver remain authoritative. A pre-effect refusal retains the paid source
+for ordinary replay; exact same-owner completion advances only to its sealed
+successor, while a produced transfer or pending result leaves the generated
+suffix and returns its original custody to scheduler settlement. This does not
+add generic backward-edge or self-tail execution.
 
 The ordered resident tuple read span keeps one qualified immutable source
 through the original tagged-tuple guard, a fitting heap check, and the
@@ -3208,11 +3220,11 @@ until readiness exists. Integer-only cold calls keep their original early
 small-argument refusal. The existing request, trace exclusion, epoch and
 opcode debit still govern entry after either readiness observation.
 
-The private scoped term component enables only its general-term nomination
-observation. Without that component, integer small-argument refusal stays
-before callable lookup and readiness service work. The owning backend
-forwards this consumer wiring only for its explicit term component; it
-does not change the default product or grant executable invocation.
+The private `scoped-term-control-jit` component is default-off. Without it,
+integer small-argument refusal stays before callable lookup and readiness
+service work. The owning backend forwards this consumer wiring only when that
+component is enabled; the default product does not select this term execution
+route. The optional route has no default-product performance qualification.
 
 The original invocation escape retains normal control and an optional exact
 framework panic together. Catching a helper panic never replaces, retires
