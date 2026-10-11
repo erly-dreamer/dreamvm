@@ -128,6 +128,14 @@ callback. Four focused term laws passed for descriptor-adding append and
 allocation-refusal rollback. Keep this sequence: derive from the outcome,
 compile the real helper early, and preserve explicit source-freeze boundaries.
 
+For native effect joins, let Luna identify the existing routing owner before
+designing a bridge. Short term and resident-service borrows must end before
+the original dispatcher enters a BIF. Luna review and compilation qualify the
+context join; bounded Sol review adds value when arbitrary calls can replace
+active native state. Require exact owner, generation and successor validation,
+paid-phase custody and module restoration on every exit. A numeric instruction
+position alone does not prove that native execution can continue.
+
 After the behavior law passes, measure the maintained workload on frozen
 ordinary and candidate products against pinned OTP. Put the CPU threshold and
 deletion stop condition in the outcome brief. A green narrow law does not
