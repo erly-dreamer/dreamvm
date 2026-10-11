@@ -103139,7 +103139,7 @@ mod tests {
                 ObjectStorageWord::execution(ExecutionWord::small(91).unwrap()),
             ],
         );
-        let left_child_start = append_direct_object(
+        let left_leaf_start = append_direct_object(
             &mut young,
             [
                 ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
@@ -103147,12 +103147,28 @@ mod tests {
                 ObjectStorageWord::execution(ExecutionWord::small(2).unwrap()),
             ],
         );
-        let right_child_start = append_direct_object(
+        let right_leaf_start = append_direct_object(
             &mut young,
             [
                 ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
                 ObjectStorageWord::execution(ExecutionWord::small(1).unwrap()),
                 ObjectStorageWord::execution(ExecutionWord::small(2).unwrap()),
+            ],
+        );
+        let left_child_start = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::nil()),
+                ObjectStorageWord::execution(ExecutionWord::small(8).unwrap()),
+            ],
+        );
+        let right_child_start = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(ExecutionWord::nil()),
+                ObjectStorageWord::execution(ExecutionWord::small(8).unwrap()),
             ],
         );
         let left_parent_start = append_direct_object(
@@ -103182,6 +103198,13 @@ mod tests {
             },
         )
         .unwrap();
+        let left_leaf = owner
+            .direct_execution_word_for_test(DirectSpace::Young, left_leaf_start, DirectKind::Boxed)
+            .unwrap();
+        let right_leaf = owner
+            .direct_execution_word_for_test(DirectSpace::Young, right_leaf_start, DirectKind::Boxed)
+            .unwrap();
+        assert_ne!(left_leaf.raw(), right_leaf.raw());
         let left_child = owner
             .direct_execution_word_for_test(DirectSpace::Young, left_child_start, DirectKind::Boxed)
             .unwrap();
@@ -103193,6 +103216,20 @@ mod tests {
             )
             .unwrap();
         assert_ne!(left_child.raw(), right_child.raw());
+        owner
+            .overwrite_direct_execution_for_test(
+                DirectSpace::Young,
+                left_child_start + 1,
+                left_leaf,
+            )
+            .unwrap();
+        owner
+            .overwrite_direct_execution_for_test(
+                DirectSpace::Young,
+                right_child_start + 1,
+                right_leaf,
+            )
+            .unwrap();
         owner
             .overwrite_direct_execution_for_test(
                 DirectSpace::Young,
@@ -103227,6 +103264,8 @@ mod tests {
         let mut calls = 0_usize;
         let mut pair_seen = false;
         let mut collected_after_pair = false;
+        let mut singleton_requests = 0_usize;
+        let mut child_roles = [None, None];
 
         loop {
             calls += 1;
@@ -103276,6 +103315,49 @@ mod tests {
                         .try_reserve_pending_resident_identity_capacity()
                         .unwrap();
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                } => {
+                    assert!(!pair_seen);
+                    assert!(work_charged <= WORK_BUDGET);
+                    let (side, parent_role) = match &need.locus {
+                        PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                            parent_role,
+                            field: 0,
+                            task,
+                            target: PreparedMapUpdateSemanticTaskTarget::Main,
+                        } => (*task, *parent_role),
+                        other => panic!("expected immediate tuple child, got {other:?}"),
+                    };
+                    assert_eq!(parent_role, need.source_role());
+                    let child_index = match side {
+                        PreparedMapUpdateResidentSemanticTaskSide::PairLeft => 0,
+                        PreparedMapUpdateResidentSemanticTaskSide::PairRight => 1,
+                        PreparedMapUpdateResidentSemanticTaskSide::HashValue => {
+                            panic!("tuple equality has no hash-value child")
+                        }
+                    };
+                    assert!(child_roles[child_index].is_none());
+                    let mut child = ExecutionWord::nil();
+                    owner
+                        .fulfill_map_update_resident_semantic_root(
+                            &domain.lease,
+                            roots[parent_role],
+                            GENERATION,
+                            parent_role,
+                            &need,
+                            &mut child,
+                        )
+                        .unwrap();
+                    let child_role = roots.len();
+                    roots.push(child);
+                    workspace
+                        .bind_resident_semantic_root(&need, child_role)
+                        .unwrap();
+                    child_roles[child_index] = Some(child_role);
+                    singleton_requests += 1;
+                }
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
                     work_charged,
                     needs,
@@ -103283,20 +103365,24 @@ mod tests {
                     assert!(!pair_seen, "the same comparison task requested two pairs");
                     assert!(work_charged <= WORK_BUDGET);
                     assert!(workspace.expects_resident_semantic_root_pair(&needs));
-                    assert_eq!(needs[0].source_role(), 0);
-                    assert_eq!(needs[1].source_role(), 1);
+                    let left_child_role = child_roles[0].expect("left child was admitted first");
+                    let right_child_role =
+                        child_roles[1].expect("right child was admitted before nested pair");
+                    assert!(left_child_role != right_child_role);
+                    assert_eq!(needs[0].source_role(), left_child_role);
+                    assert_eq!(needs[1].source_role(), right_child_role);
                     assert_eq!(needs[0].update_generation, GENERATION);
                     assert_eq!(needs[1].update_generation, GENERATION);
                     for (need, expected_side, expected_parent) in [
                         (
                             &needs[0],
                             PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
-                            0,
+                            left_child_role,
                         ),
                         (
                             &needs[1],
                             PreparedMapUpdateResidentSemanticTaskSide::PairRight,
-                            1,
+                            right_child_role,
                         ),
                     ] {
                         assert!(matches!(
@@ -103381,6 +103467,7 @@ mod tests {
             }
         }
 
+        assert_eq!(singleton_requests, 2);
         workspace.clear();
         owner.close();
     }
