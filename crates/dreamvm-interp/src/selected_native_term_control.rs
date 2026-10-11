@@ -88,7 +88,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     fn consume_term_control_site(
         process: &mut ProcessImpl<P>,
         request: &NativeLocalCallEntryRequest,
-        published: bool,
+        published: &mut bool,
         terms: &dreamvm_process::ProcessTermContext<'_>,
         site: &dreamvm_native_statepoint::TermControlSite,
         workspace: &PreparedLexicalSemanticWorkspace,
@@ -108,7 +108,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .active
             .as_ref()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        if published
+        if *published
             || state.generation != request.generation
             || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
             || site.source.function != state.source.function
@@ -159,9 +159,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         }
         if operation == Operation::Return {
             return NativeLocalCallLoan::prepare_paid_term_return_parts(
-                process,
-                request,
-                published,
+                process, request, published,
             )
             .map(NativeTermControlResult::Return);
         }
@@ -496,7 +494,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
         binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
         process: &mut ProcessImpl<P>,
         request: &NativeLocalCallEntryRequest,
-        published: bool,
+        published: &mut bool,
         terms: &dreamvm_process::ProcessTermContext<'_>,
         ordinal: u32,
         opcode_debit: u32,
@@ -513,7 +511,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
             binding,
             process,
             request,
-            published,
+            *published,
             ordinal,
             opcode_debit,
             poll_before_operation,
@@ -587,27 +585,17 @@ pub struct NativeTermReturnRequest {
     source: InstructionSource,
 }
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
-    /// Transfer the paid original Return to its ordinary scheduler consumer.
-    ///
-    /// # Errors
-    /// Refuses a stale or unpaid Return before transferring control.
-    fn prepare_paid_term_return(
-        &mut self,
-    ) -> Result<NativeTermReturnRequest, NativeLocalCallEntryRefusal> {
-        Self::prepare_paid_term_return_parts(self.process, self.request, self.published)
-    }
-
     fn prepare_paid_term_return_parts(
         process: &mut ProcessImpl<P>,
         request: &NativeLocalCallEntryRequest,
-        published: bool,
+        published: &mut bool,
     ) -> Result<NativeTermReturnRequest, NativeLocalCallEntryRefusal> {
         let state = process
             .native_local_call
             .active
             .as_ref()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        if published
+        if *published
             || state.generation != request.generation
             || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
             || state.source.offset.index() != process.ip
@@ -628,9 +616,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             generation: state.generation,
             source: state.source,
         };
-        if let Some(active) = process.native_local_call.active.as_mut() {
-            active.paid = state.paid;
-        }
+        *published = true;
         Ok(request)
     }
 }
@@ -1186,7 +1172,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                             binding,
                             process,
                             request,
-                            published,
+                            *published,
                             ordinal,
                             opcode_debit,
                             poll_before_operation,
