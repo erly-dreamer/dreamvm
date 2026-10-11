@@ -44154,14 +44154,13 @@ impl RegionSetOwner {
                 if *parent_role != source_role {
                     return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
                 }
-                let semantic = LiveRegionSemanticSource::from_open_source(
-                    self,
-                    open_source
-                        .as_ref()
-                        .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?,
-                    source,
-                )
-                    .map_err(map_map_update_plan_rejection)?;
+                let semantic = match open_source.as_ref() {
+                    Some(opened) => {
+                        LiveRegionSemanticSource::from_open_source(self, opened, source)
+                    }
+                    None => LiveRegionSemanticSource::new(self, source),
+                }
+                .map_err(map_map_update_plan_rejection)?;
                 let SemanticValue::Object(LiveSemanticObject::Resident(parent)) = semantic
                     .root_value()
                     .map_err(map_map_update_plan_rejection)?

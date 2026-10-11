@@ -2231,6 +2231,16 @@ pub struct ProcessTermScope<'scope> {
 }
 
 impl ProcessTermScope<'_> {
+    /// Lend one immutable RegionSet source through a bounded yielding
+    /// semantic pair operation and its nonmoving descendant fulfillment.
+    #[doc(hidden)]
+    pub fn with_yielding_semantic_pair_loan<R>(
+        &mut self,
+        visit: impl for<'loan> FnOnce(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>) -> R,
+    ) -> R {
+        self.heap.region_set.with_yielding_semantic_pair_loan(visit)
+    }
+
     /// Collect this process through one complete scheduler-admitted root set.
     #[doc(hidden)]
     pub fn collect_with_region_root_inventory<'roots, InventoryError>(

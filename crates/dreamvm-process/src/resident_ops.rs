@@ -1748,6 +1748,10 @@ trait CurrentProcessHeapBackend {
         dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
         dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
     >;
+    fn with_yielding_semantic_pair_loan(
+        &mut self,
+        visit: &mut dyn for<'loan> FnMut(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>),
+    );
     #[allow(clippy::too_many_arguments)]
     fn start_or_resume_resident_map_snapshot(
         &mut self,
@@ -1887,6 +1891,13 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
     ) {
         visit(self);
+    }
+
+    fn with_yielding_semantic_pair_loan(
+        &mut self,
+        visit: &mut dyn for<'loan> FnMut(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>),
+    ) {
+        dreamvm_gc::ProcessTermScope::with_yielding_semantic_pair_loan(self, |loan| visit(loan));
     }
 
     fn try_rooted_cons_build(
@@ -5332,6 +5343,30 @@ fn resident_mailbox_await_match(
 }
 
 impl ProcessTermContext<'_> {
+    /// Keep one process heap backend borrow across a bounded semantic pair
+    /// advance and its nonmoving descendant-root fulfillment.
+    ///
+    /// The callback cannot retain the RegionSet loan or semantic root view.
+    /// It must perform all related term operations through that loan rather
+    /// than reentering this context.
+    #[doc(hidden)]
+    pub fn with_yielding_semantic_pair_loan<R>(
+        &self,
+        visit: impl for<'loan> FnOnce(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>) -> R,
+    ) -> R {
+        let mut visit = Some(visit);
+        let mut result = None;
+        self.heap
+            .borrow_mut()
+            .with_yielding_semantic_pair_loan(&mut |loan| {
+                let visit = visit
+                    .take()
+                    .expect("the process heap lends one semantic pair loan");
+                result = Some(visit(loan));
+            });
+        result.expect("the process heap invokes its semantic pair loan callback")
+    }
+
     /// Inspect and prepare one selected classic-inet mailbox transfer step.
     ///
     /// Classification remains inside the process owner and advances unrelated
