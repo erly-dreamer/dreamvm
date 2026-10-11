@@ -33,6 +33,14 @@ It does not establish that more opcode coverage, another fitting writer, or
 smaller control objects will recover the basket. It also does not establish
 that the single-authority architecture is intrinsically uncompetitive.
 
+Retaining a change does not require a speedup when it improves the design,
+preserves correctness and avoids a material regression. Simpler ownership,
+clearer lifetime boundaries and deletion of unnecessary machinery are useful
+outcomes in their own right. Record those outcomes separately from measured
+CPU gains. They do not establish performance recovery or qualify a slower
+experimental engine for promotion; those decisions retain their measured
+acceptance bounds.
+
 The assumption to revise is that replacing owning values with compact words
 would preserve the predecessor's inexpensive operation paths automatically.
 The migration also replaces shared backing with receiver copies, reusable
