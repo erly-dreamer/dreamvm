@@ -4724,6 +4724,16 @@ pending need are requalified before projection. Fulfillment assigns only that
 tail and retains the existing bind, duplicate retirement and charged retry
 protocol. Base-fragment materialization keeps its separate moving transaction.
 
+The semantic-pair adapter may service a completed resident-root admission or
+duplicate-role retirement within the same continuation slice after the
+lexical reader has dropped. Each logical service retains its existing minimum
+one-reduction receipt, accumulated against the original at-most-64-unit slice;
+zero-charge root plumbing therefore cannot renew without bound. Every lower
+semantic invocation requalifies the current roots, publication and source
+under a fresh term context and lease. Allocation and capacity requests keep
+their existing pending retry boundary, and terminal work is charged after any
+root-service receipts.
+
 Portable-hash descendants use the session's existing nonmoving fill-and-bind
 operation under its exact yielding root and algorithm identity. The pending
 frame and need qualify the existing source and nil tail; no complete process

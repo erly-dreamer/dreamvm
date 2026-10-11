@@ -57459,182 +57459,232 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
     ) -> Result<dreamvm_error::YieldingSemanticStep, dreamvm_error::YieldingResumeFailure> {
         use dreamvm_term::PreparedMapUpdateCandidateSemanticProgress as Progress;
 
-        let pending = |work_charged: usize| {
+        let slice_limit = usize::try_from(work_budget.max(1)).unwrap_or(1).min(64);
+        let mut cumulative_reductions = 0usize;
+        let pending = |reductions: usize| {
             Ok(dreamvm_error::YieldingSemanticStep::Pending {
-                reductions: u32::try_from(work_charged).unwrap_or(u32::MAX).max(1),
+                reductions: u32::try_from(reductions).unwrap_or(u32::MAX).max(1),
             })
         };
-        let progress = {
-            let term_context = dreamvm_process::ProcessTermContext::new(self.heap_scope);
-            let lease = self.resident.context.state.term_domain_lease();
-            self.task
-                .interp
-                .start_or_resume_resident_yielding_semantic_pair(
-                    &term_context,
-                    lease,
-                    left,
-                    right,
-                    purpose,
-                    usize::try_from(work_budget.max(1)).unwrap_or(1).min(64),
-                )?
-        };
-        match progress {
-            Progress::Pending { work_charged } => pending(work_charged),
-            Progress::NeedHashCapacity { work_charged, .. } => {
-                if purpose != dreamvm_error::YieldingSemanticPurpose::ExactHash {
-                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
-                }
-                match self.task.interp.reserve_resident_yielding_semantic_pair(
-                    dreamvm_interp::YieldingSemanticPairReservation::Hash,
-                ) {
-                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
-                        pending(work_charged)
-                    }
-                    Err(failure) => Err(failure),
-                }
+        let step_receipt = |work_charged: usize| work_charged.max(1);
+        loop {
+            let remaining = slice_limit.saturating_sub(cumulative_reductions);
+            if remaining == 0 {
+                return pending(cumulative_reductions);
             }
-            Progress::ReadyHash { work_charged, hash } => {
-                if purpose != dreamvm_error::YieldingSemanticPurpose::ExactHash {
-                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
-                }
-                self.task.interp.finish_resident_yielding_semantic_pair()?;
-                Ok(dreamvm_error::YieldingSemanticStep::Ready {
-                    result: dreamvm_error::YieldingSemanticResult::Hash(hash),
-                    reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
-                })
-            }
-            Progress::NeedPairCapacity { work_charged, .. } => {
-                match self.task.interp.reserve_resident_yielding_semantic_pair(
-                    dreamvm_interp::YieldingSemanticPairReservation::Pair,
-                ) {
-                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
-                        pending(work_charged)
-                    }
-                    Err(failure) => Err(failure),
-                }
-            }
-            Progress::NeedBindingCapacity { work_charged, .. } => {
-                match self.task.interp.reserve_resident_yielding_semantic_pair(
-                    dreamvm_interp::YieldingSemanticPairReservation::Binding,
-                ) {
-                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
-                        pending(work_charged)
-                    }
-                    Err(failure) => Err(failure),
-                }
-            }
-            Progress::NeedResidentIdentityCapacity { work_charged } => {
-                match self.task.interp.reserve_resident_yielding_semantic_pair(
-                    dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity,
-                ) {
-                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
-                        pending(work_charged)
-                    }
-                    Err(failure) => Err(failure),
-                }
-            }
-            Progress::NeedHybridScheduleCapacity { work_charged } => {
-                match self.task.interp.reserve_resident_yielding_semantic_pair(
-                    dreamvm_interp::YieldingSemanticPairReservation::Schedule,
-                ) {
-                    Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
-                        pending(work_charged)
-                    }
-                    Err(failure) => Err(failure),
-                }
-            }
-            Progress::NeedResidentSemanticRoot { work_charged, need } => {
-                let mut admission = self
-                    .task
-                    .interp
-                    .prepare_resident_yielding_semantic_pair_root(need)?;
-                let term_lease = self.resident.context.state.term_domain_lease();
-                let fulfilled = self
-                    .task
-                    .interp
-                    .with_resident_yielding_semantic_pair_root_slots(
-                        &mut admission,
-                        |generation, source_role, need, source, target| {
-                            self.heap_scope
-                                .fulfill_nonmoving_map_update_resident_semantic_root(
-                                    term_lease,
-                                    source,
-                                    generation,
-                                    source_role,
-                                    need,
-                                    target,
-                                )
-                        },
-                    );
-                match fulfilled {
-                    Ok(Ok(())) => self
-                        .task
-                        .interp
-                        .finish_resident_yielding_semantic_pair_root(admission)?,
-                    Ok(Err(dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
-                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
-                    ))) => self
-                        .task
-                        .interp
-                        .cancel_resident_yielding_semantic_pair_root(admission)?,
-                    Ok(Err(_)) | Err(_) => {
-                        self.task
-                            .interp
-                            .cancel_resident_yielding_semantic_pair_root(admission)?;
-                        return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
-                    }
-                }
-                pending(work_charged)
-            }
-            Progress::RetireDuplicateResidentRoot {
-                work_charged,
-                duplicate_role,
-                canonical_role,
-            } => {
+            // Each lower invocation must qualify the current roots and source
+            // afresh. Its lexical reader is dropped before root service below.
+            let progress = {
+                let term_context = dreamvm_process::ProcessTermContext::new(self.heap_scope);
+                let lease = self.resident.context.state.term_domain_lease();
                 self.task
                     .interp
-                    .retire_resident_yielding_semantic_pair_duplicate_root(
-                        duplicate_role,
-                        canonical_role,
-                    )?;
-                pending(work_charged)
-            }
-            Progress::Ready {
-                work_charged,
-                equal,
-            } => {
-                if !matches!(
-                    purpose,
-                    dreamvm_error::YieldingSemanticPurpose::ExactEquality
-                        | dreamvm_error::YieldingSemanticPurpose::EquivalentEquality
-                ) {
+                    .start_or_resume_resident_yielding_semantic_pair(
+                        &term_context,
+                        lease,
+                        left,
+                        right,
+                        purpose,
+                        remaining,
+                    )?
+            };
+            match progress {
+                Progress::Pending { work_charged } => {
+                    return pending(
+                        cumulative_reductions.saturating_add(step_receipt(work_charged)),
+                    );
+                }
+                Progress::NeedHashCapacity { work_charged, .. } => {
+                    if purpose != dreamvm_error::YieldingSemanticPurpose::ExactHash {
+                        return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                    }
+                    match self.task.interp.reserve_resident_yielding_semantic_pair(
+                        dreamvm_interp::YieldingSemanticPairReservation::Hash,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(
+                                cumulative_reductions.saturating_add(step_receipt(work_charged)),
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::ReadyHash { work_charged, hash } => {
+                    if purpose != dreamvm_error::YieldingSemanticPurpose::ExactHash {
+                        return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                    }
+                    self.task.interp.finish_resident_yielding_semantic_pair()?;
+                    return Ok(dreamvm_error::YieldingSemanticStep::Ready {
+                        result: dreamvm_error::YieldingSemanticResult::Hash(hash),
+                        reductions: u32::try_from(
+                            cumulative_reductions.saturating_add(work_charged),
+                        )
+                        .unwrap_or(u32::MAX),
+                    });
+                }
+                Progress::NeedPairCapacity { work_charged, .. } => {
+                    match self.task.interp.reserve_resident_yielding_semantic_pair(
+                        dreamvm_interp::YieldingSemanticPairReservation::Pair,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(
+                                cumulative_reductions.saturating_add(step_receipt(work_charged)),
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::NeedBindingCapacity { work_charged, .. } => {
+                    match self.task.interp.reserve_resident_yielding_semantic_pair(
+                        dreamvm_interp::YieldingSemanticPairReservation::Binding,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(
+                                cumulative_reductions.saturating_add(step_receipt(work_charged)),
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::NeedResidentIdentityCapacity { work_charged } => {
+                    match self.task.interp.reserve_resident_yielding_semantic_pair(
+                        dreamvm_interp::YieldingSemanticPairReservation::ResidentIdentity,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(
+                                cumulative_reductions.saturating_add(step_receipt(work_charged)),
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::NeedHybridScheduleCapacity { work_charged } => {
+                    match self.task.interp.reserve_resident_yielding_semantic_pair(
+                        dreamvm_interp::YieldingSemanticPairReservation::Schedule,
+                    ) {
+                        Ok(()) | Err(dreamvm_error::YieldingResumeFailure::Allocation) => {
+                            return pending(
+                                cumulative_reductions.saturating_add(step_receipt(work_charged)),
+                            );
+                        }
+                        Err(failure) => return Err(failure),
+                    }
+                }
+                Progress::NeedResidentSemanticRoot { work_charged, need } => {
+                    let mut admission = self
+                        .task
+                        .interp
+                        .prepare_resident_yielding_semantic_pair_root(need)?;
+                    let term_lease = self.resident.context.state.term_domain_lease();
+                    let fulfilled = self
+                        .task
+                        .interp
+                        .with_resident_yielding_semantic_pair_root_slots(
+                            &mut admission,
+                            |generation, source_role, need, source, target| {
+                                self.heap_scope
+                                    .fulfill_nonmoving_map_update_resident_semantic_root(
+                                        term_lease,
+                                        source,
+                                        generation,
+                                        source_role,
+                                        need,
+                                        target,
+                                    )
+                            },
+                        );
+                    match fulfilled {
+                        Ok(Ok(())) => self
+                            .task
+                            .interp
+                            .finish_resident_yielding_semantic_pair_root(admission)?,
+                        Ok(Err(
+                            dreamvm_gc::ProcessRegionMapUpdateSemanticRootFailure::Resolve(
+                                dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                            ),
+                        )) => {
+                            self.task
+                                .interp
+                                .cancel_resident_yielding_semantic_pair_root(admission)?;
+                            return pending(
+                                cumulative_reductions.saturating_add(step_receipt(work_charged)),
+                            );
+                        }
+                        Ok(Err(_)) | Err(_) => {
+                            self.task
+                                .interp
+                                .cancel_resident_yielding_semantic_pair_root(admission)?;
+                            return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
+                        }
+                    }
+                    cumulative_reductions =
+                        cumulative_reductions.saturating_add(step_receipt(work_charged));
+                    if cumulative_reductions >= slice_limit {
+                        return pending(cumulative_reductions);
+                    }
+                    continue;
+                }
+                Progress::RetireDuplicateResidentRoot {
+                    work_charged,
+                    duplicate_role,
+                    canonical_role,
+                } => {
+                    self.task
+                        .interp
+                        .retire_resident_yielding_semantic_pair_duplicate_root(
+                            duplicate_role,
+                            canonical_role,
+                        )?;
+                    cumulative_reductions =
+                        cumulative_reductions.saturating_add(step_receipt(work_charged));
+                    if cumulative_reductions >= slice_limit {
+                        return pending(cumulative_reductions);
+                    }
+                    continue;
+                }
+                Progress::Ready {
+                    work_charged,
+                    equal,
+                } => {
+                    if !matches!(
+                        purpose,
+                        dreamvm_error::YieldingSemanticPurpose::ExactEquality
+                            | dreamvm_error::YieldingSemanticPurpose::EquivalentEquality
+                    ) {
+                        return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                    }
+                    self.task.interp.finish_resident_yielding_semantic_pair()?;
+                    return Ok(dreamvm_error::YieldingSemanticStep::Ready {
+                        result: dreamvm_error::YieldingSemanticResult::Equality(equal),
+                        reductions: u32::try_from(
+                            cumulative_reductions.saturating_add(work_charged),
+                        )
+                        .unwrap_or(u32::MAX),
+                    });
+                }
+                Progress::ReadyOrder {
+                    work_charged,
+                    order,
+                } => {
+                    if !matches!(
+                        purpose,
+                        dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder
+                            | dreamvm_error::YieldingSemanticPurpose::TotalOrder
+                    ) {
+                        return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                    }
+                    self.task.interp.finish_resident_yielding_semantic_pair()?;
+                    return Ok(dreamvm_error::YieldingSemanticStep::Ready {
+                        result: dreamvm_error::YieldingSemanticResult::Ordering(order),
+                        reductions: u32::try_from(
+                            cumulative_reductions.saturating_add(work_charged),
+                        )
+                        .unwrap_or(u32::MAX),
+                    });
+                }
+                Progress::ReadyMembership { .. } | Progress::ReadyRoutedMembership { .. } => {
                     return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
                 }
-                self.task.interp.finish_resident_yielding_semantic_pair()?;
-                Ok(dreamvm_error::YieldingSemanticStep::Ready {
-                    result: dreamvm_error::YieldingSemanticResult::Equality(equal),
-                    reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
-                })
-            }
-            Progress::ReadyOrder {
-                work_charged,
-                order,
-            } => {
-                if !matches!(
-                    purpose,
-                    dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder
-                        | dreamvm_error::YieldingSemanticPurpose::TotalOrder
-                ) {
-                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
-                }
-                self.task.interp.finish_resident_yielding_semantic_pair()?;
-                Ok(dreamvm_error::YieldingSemanticStep::Ready {
-                    result: dreamvm_error::YieldingSemanticResult::Ordering(order),
-                    reductions: u32::try_from(work_charged).unwrap_or(u32::MAX),
-                })
-            }
-            Progress::ReadyMembership { .. } | Progress::ReadyRoutedMembership { .. } => {
-                Err(dreamvm_error::YieldingResumeFailure::BackendInvariant)
             }
         }
     }
