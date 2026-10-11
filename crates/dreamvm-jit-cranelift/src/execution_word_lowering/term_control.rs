@@ -72,89 +72,9 @@ impl TermControlDraft {
                 } {
                     return Err(TermControlRejection::Semantic);
                 }
-                if let TermControlFlow::Operation { operation, .. } = site.flow {
-                    if matches!(
-                        operation,
-                        TermControlOperation::Move
-                            | TermControlOperation::Allocate
-                            | TermControlOperation::Deallocate
-                    ) && !matches!(
-                        (operation, instruction),
-                        (
-                            TermControlOperation::Move,
-                            dreamvm_ir::Instruction::Move { .. }
-                        ) | (
-                            TermControlOperation::Allocate,
-                            dreamvm_ir::Instruction::Allocate { .. }
-                        ) | (
-                            TermControlOperation::Deallocate,
-                            dreamvm_ir::Instruction::Deallocate { .. }
-                        )
-                    ) {
-                        return Err(TermControlRejection::Semantic);
-                    }
-                }
             }
         }
-        self.verify_operation_spans()?;
         self.verify_sealed_operation_receipts()
-    }
-
-    fn verify_operation_spans(&self) -> Result<(), TermControlRejection> {
-        let sites = self.plan.sites();
-        let branch_free = |ordinal: usize| {
-            sites.get(ordinal).is_some_and(|site| {
-                matches!(
-                    site.flow,
-                    TermControlFlow::Operation {
-                        operation:
-                            TermControlOperation::Move
-                            | TermControlOperation::Allocate
-                            | TermControlOperation::Deallocate,
-                        success: Some(success),
-                        failure: None,
-                    } if success as usize == ordinal + 1
-                )
-            })
-        };
-        let source_adjacent = |left: usize, right: usize| {
-            sites
-                .get(left)
-                .zip(sites.get(right))
-                .is_some_and(|(left, right)| {
-                    left.source.function == right.source.function
-                        && left.source.offset.index().checked_add(1)
-                            == Some(right.source.offset.index())
-                })
-        };
-        let mut previous_end = None;
-        for span in self.plan.operation_spans() {
-            let start = usize::try_from(span.start).map_err(|_| TermControlRejection::Semantic)?;
-            let end = usize::try_from(span.end).map_err(|_| TermControlRejection::Semantic)?;
-            if end <= start + 1
-                || end >= sites.len()
-                || previous_end.is_some_and(|prev| prev > start)
-            {
-                return Err(TermControlRejection::Semantic);
-            }
-            for ordinal in start..end {
-                if !branch_free(ordinal)
-                    || (ordinal != start && !source_adjacent(ordinal - 1, ordinal))
-                {
-                    return Err(TermControlRejection::Semantic);
-                }
-            }
-            if let Some(previous) = start.checked_sub(1) {
-                if branch_free(previous) && source_adjacent(previous, start) {
-                    return Err(TermControlRejection::Semantic);
-                }
-            }
-            if branch_free(end) && source_adjacent(end - 1, end) {
-                return Err(TermControlRejection::Semantic);
-            }
-            previous_end = Some(end);
-        }
-        Ok(())
     }
 
     fn verify_sealed_operation_receipts(&self) -> Result<(), TermControlRejection> {
@@ -324,18 +244,13 @@ impl TermControlDraft {
             let targets = [
                 self.plan.read_span(ordinal as u32).map_or_else(
                     || {
-                        self.plan.operation_span(ordinal as u32).map_or_else(
-                            || {
-                                success.map_or(
-                                    if operation.is_some() {
-                                        self.exits[0]
-                                    } else {
-                                        self.exits[3]
-                                    },
-                                    |target| self.source_blocks[target as usize],
-                                )
+                        success.map_or(
+                            if operation.is_some() {
+                                self.exits[0]
+                            } else {
+                                self.exits[3]
                             },
-                            |span| self.source_blocks[span.end as usize],
+                            |target| self.source_blocks[target as usize],
                         )
                     },
                     |span| self.source_blocks[span.terminal_success as usize],
@@ -572,17 +487,10 @@ pub(crate) fn lower_term_control(
                 let outcome = builder.inst_results(call)[0];
                 let targets = [
                     plan.read_span(ordinal as u32).map_or_else(
-                        || {
-                            plan.operation_span(ordinal as u32).map_or_else(
-                                || match success {
-                                    Some(target) => blocks[target as usize],
-                                    None if operation == Some(TermControlOperation::Return) => {
-                                        returned
-                                    }
-                                    None => invalid,
-                                },
-                                |span| blocks[span.end as usize],
-                            )
+                        || match success {
+                            Some(target) => blocks[target as usize],
+                            None if operation == Some(TermControlOperation::Return) => returned,
+                            None => invalid,
                         },
                         |span| blocks[span.terminal_success as usize],
                     ),
@@ -838,51 +746,6 @@ mod tests {
             (target as usize) < ordinal,
             "the edge is a backward loop edge"
         );
-        let tail_span = draft
-            .plan
-            .operation_spans()
-            .iter()
-            .find(|span| span.end as usize == ordinal)
-            .expect("adjacent frame moves form a source-bound operation span");
-        let tail_span_sites = &draft.plan.sites()[tail_span.start as usize..tail_span.end as usize];
-        assert!(tail_span_sites.iter().any(|site| matches!(
-            site.flow,
-            TermControlFlow::Operation {
-                operation: TermControlOperation::Move,
-                ..
-            }
-        )));
-        assert!(matches!(
-            tail_span_sites.last().map(|site| site.flow),
-            Some(TermControlFlow::Operation {
-                operation: TermControlOperation::Deallocate,
-                success: Some(success),
-                failure: None,
-            }) if success == tail_span.end
-        ));
-        for (offset, site) in tail_span_sites.iter().enumerate() {
-            let member_ordinal = tail_span.start as usize + offset;
-            assert!(matches!(
-                site.flow,
-                TermControlFlow::Operation {
-                    operation:
-                        TermControlOperation::Move
-                        | TermControlOperation::Allocate
-                        | TermControlOperation::Deallocate,
-                    success: Some(success),
-                    failure: None,
-                } if success as usize == member_ordinal + 1
-            ));
-            if offset != 0 {
-                let previous = tail_span_sites[offset - 1];
-                assert_eq!(previous.source.function, site.source.function);
-                assert_eq!(
-                    previous.source.offset.index().checked_add(1),
-                    Some(site.source.offset.index()),
-                    "the committed BEAM instructions are physically adjacent"
-                );
-            }
-        }
         assert_eq!(site.opcode_debit, 1, "CallOnly owns its source debit");
         assert!(site.poll_before_operation);
         let call_ip = site.source.offset.index();

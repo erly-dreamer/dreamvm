@@ -3919,10 +3919,6 @@ mod tests {
             operations.dispatcher_operations_completed > 0,
             "guards, GcBif2, frame operations and the sealed tail edge use the canonical dispatcher: {operations:?}"
         );
-        assert!(
-            operations.dispatcher_operation_spans_completed >= 3,
-            "branch-free operation runs execute through span leaders on loop iterations: {operations:?}"
-        );
         assert_eq!(
             operations.dispatcher_operation_handoffs, 0,
             "the loop body does not escape between same-function iterations: {operations:?}"

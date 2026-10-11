@@ -99,20 +99,6 @@ pub struct TermControlReadSpan {
     pub guard_failure: Option<u32>,
 }
 
-/// Adjacent branch-free operations that may share one generated entry block.
-///
-/// The span covers source ordinals in `start..end`. Every member retains its
-/// own operation helper and success edge; only the leader's successful edge
-/// skips the covered interior entry blocks. `end` is the exact next source
-/// ordinal after the span.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TermControlOperationSpan {
-    /// Leader ordinal whose success enters the span.
-    pub start: u32,
-    /// Exclusive end ordinal and exact terminal success target.
-    pub end: u32,
-}
-
 /// Owned semantic plan for the actual inactive clause-control emitter.
 /// No term words, roots, callable lease or publication receipt are retained.
 pub struct TermControlPlan {
@@ -120,7 +106,6 @@ pub struct TermControlPlan {
     sites: Vec<TermControlSite>,
     entry: u32,
     read_spans: Vec<TermControlReadSpan>,
-    operation_spans: Vec<TermControlOperationSpan>,
     fingerprint: [u8; 32],
 }
 
@@ -145,17 +130,11 @@ impl TermControlPlan {
             .read_spans
             .capacity()
             .checked_mul(core::mem::size_of::<TermControlReadSpan>())?;
-        let operation_spans = self
-            .operation_spans
-            .capacity()
-            .checked_mul(core::mem::size_of::<TermControlOperationSpan>())?;
-        u64::try_from(sites.checked_add(spans)?.checked_add(operation_spans)?)
-            .ok()?
-            .checked_add(
-                crate::integer_recursion_before_instruction::execution_retained_heap_bytes(
-                    &self.execution,
-                )?,
-            )
+        u64::try_from(sites.checked_add(spans)?).ok()?.checked_add(
+            crate::integer_recursion_before_instruction::execution_retained_heap_bytes(
+                &self.execution,
+            )?,
+        )
     }
     /// Source-bound read span starting at this exact original ordinal.
     pub fn read_span(&self, start: u32) -> Option<&TermControlReadSpan> {
@@ -164,14 +143,6 @@ impl TermControlPlan {
     /// Ordered read spans committed by this plan.
     pub fn read_spans(&self) -> &[TermControlReadSpan] {
         &self.read_spans
-    }
-    /// Source-bound branch-free span beginning at this exact original ordinal.
-    pub fn operation_span(&self, start: u32) -> Option<&TermControlOperationSpan> {
-        self.operation_spans.iter().find(|span| span.start == start)
-    }
-    /// Ordered branch-free operation spans committed by this plan.
-    pub fn operation_spans(&self) -> &[TermControlOperationSpan] {
-        &self.operation_spans
     }
     /// Canonical exact semantic and ordered control commitment.
     /// This digest grants no generation or runtime invocation authority.
@@ -535,52 +506,12 @@ pub fn prepare_term_control_plan(
             guard_failure,
         });
     }
-    let mut operation_spans = Vec::new();
-    operation_spans
-        .try_reserve_exact(sites.len())
-        .map_err(|_| TermControlRejection::Storage)?;
-    let is_branch_free_operation = |site: &TermControlSite, ordinal: usize| {
-        matches!(
-            site.flow,
-            TermControlFlow::Operation {
-                operation:
-                    TermControlOperation::Move
-                    | TermControlOperation::Allocate
-                    | TermControlOperation::Deallocate,
-                success: Some(success),
-                failure: None,
-            } if success as usize == ordinal + 1
-        )
-    };
-    let mut ordinal = 0usize;
-    while ordinal < sites.len() {
-        if !is_branch_free_operation(&sites[ordinal], ordinal) {
-            ordinal += 1;
-            continue;
-        }
-        let start = ordinal;
-        let mut end = ordinal + 1;
-        while end < sites.len()
-            && is_branch_free_operation(&sites[end], end)
-            && sites[end - 1].source.function == sites[end].source.function
-            && sites[end - 1].source.offset.index().checked_add(1)
-                == Some(sites[end].source.offset.index())
-        {
-            end += 1;
-        }
-        if end - start >= 2 {
-            let start = u32::try_from(start).map_err(|_| TermControlRejection::Storage)?;
-            let end = u32::try_from(end).map_err(|_| TermControlRejection::Storage)?;
-            operation_spans.push(TermControlOperationSpan { start, end });
-        }
-        ordinal = end as usize;
-    }
     use sha2::{Digest, Sha256};
     let execution_digest =
         crate::integer_recursion_before_instruction::term_control_execution_fingerprint(&execution)
             .map_err(|_| TermControlRejection::Unsupported)?;
     let mut digest = Sha256::new();
-    digest.update(b"DREAM.term-control.plan.v4\0");
+    digest.update(b"DREAM.term-control.plan.v3\0");
     digest.update(execution_digest);
     digest.update(entry.to_le_bytes());
     digest.update((sites.len() as u64).to_le_bytes());
@@ -642,18 +573,12 @@ pub fn prepare_term_control_plan(
         digest.update(u32::from(span.guard_failure.is_some()).to_le_bytes());
         digest.update(span.guard_failure.unwrap_or(0).to_le_bytes());
     }
-    digest.update((operation_spans.len() as u64).to_le_bytes());
-    for span in &operation_spans {
-        digest.update(span.start.to_le_bytes());
-        digest.update(span.end.to_le_bytes());
-    }
     let fingerprint = digest.finalize().into();
     Ok(TermControlPlan {
         execution,
         sites,
         entry,
         read_spans,
-        operation_spans,
         fingerprint,
     })
 }

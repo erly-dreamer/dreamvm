@@ -9,11 +9,6 @@ move-only pending and Return requests. The scheduler lends its existing
 workspace, term lease, identity, atoms and epoch through that same scope.
 The combined real map fixture qualifies source and physical emission;
 actual scheduler invocation and measured performance acceptance remain open.
-The maintained loop trial groups only source-adjacent Move, Allocate, and
-Deallocate operations with exact linear-success edges. It keeps every interior
-selector and thunk for resume, while successful leader execution branches to
-the span's terminal source ordinal. Runtime validation, debit, poll and
-postlude handling remain per operation; any non-success exits the span.
 
 The [build-time AOT plan](../plans/aot.md) records the completed private product
 boundary and the conditions for reopening public support. This scope remains
