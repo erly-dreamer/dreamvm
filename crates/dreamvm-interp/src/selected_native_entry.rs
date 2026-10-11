@@ -1260,17 +1260,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         && state.paid == Some(opcode_debit)
                 });
             if same_owner && next_ip == success_ip && original_holder_remains {
+                if signal_drained {
+                    return Ok(NativeCallExtDispatchOutcome::Handoff);
+                }
                 self.process
                     .native_local_call
                     .active
                     .as_mut()
                     .expect("validated original native holder")
                     .paid = None;
-                return Ok(if signal_drained {
-                    NativeCallExtDispatchOutcome::Handoff
-                } else {
-                    NativeCallExtDispatchOutcome::Completed { next_ip }
-                });
+                return Ok(NativeCallExtDispatchOutcome::Completed { next_ip });
             }
             if next_ip != source.offset.index() || !same_owner || !original_holder_remains {
                 return Ok(NativeCallExtDispatchOutcome::Handoff);
