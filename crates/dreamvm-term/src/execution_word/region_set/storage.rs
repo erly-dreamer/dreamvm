@@ -73382,8 +73382,9 @@ mod tests {
         let (mut owner, retained) = reserve_owner();
         let before = owner_projection_state(&owner);
         reset_test_lifecycle();
-        // This fault exercises replacement; the initialized Resource record
-        // retires through B5Draft rather than the staged-resource guard.
+        // BeforeSwap rejects the prepared replacement candidate. Candidate
+        // retirement contains the resource destructor panic while preserving
+        // the live source owner and its retained root.
         let failure = owner
             .install_prepared_same_vm_owned_term_term_build_with_fault(
                 &domain.lease,
@@ -73405,7 +73406,6 @@ mod tests {
         assert_eq!(drops.load(Ordering::SeqCst), 1);
         assert_eq!(panic_payload_drops.load(Ordering::SeqCst), 0);
         assert_eq!(close_calls.load(Ordering::SeqCst), 0);
-        assert_eq!(test_lifecycle().draft_descriptor_retirement_incidents, 1);
         owner.close();
     }
 
