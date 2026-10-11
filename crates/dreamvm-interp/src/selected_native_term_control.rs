@@ -1682,7 +1682,9 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 if matches!(
                     site.flow,
                     dreamvm_native_statepoint::TermControlFlow::Operation {
-                        operation: dreamvm_native_statepoint::TermControlOperation::CallExt,
+                        operation: dreamvm_native_statepoint::TermControlOperation::CallExt
+                            | dreamvm_native_statepoint::TermControlOperation::AllocateZero
+                            | dreamvm_native_statepoint::TermControlOperation::DeallocateZero,
                         ..
                     }
                 ) || matches!(
