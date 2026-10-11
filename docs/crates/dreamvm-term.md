@@ -1109,11 +1109,15 @@ qualification and lookup work is charged before its result is consumed, includin
 refusal. Planning charges precede output scratch admission. No origin index or
 durable receipt is added.
 
-The fitting term-tail writer accepts one rootless, full-extent seeded active
-binary at its original epoch. Its kind matches the bit extent and its lease
-exposes that same extent; aliases and rooted active writers retain the ordinary
-installer. Fitting publication creates only the vacant result and descriptor
-record, without moving or rewriting existing roots.
+Generic fitting term-tail admission remains limited to one rootless,
+full-extent seeded active binary at its original epoch. Separately, the
+active-writable copy path can publish its newly seeded epoch-1 result through
+the existing vacant tail when the ordinary direct-word and descriptor
+preflight fits, even when the owner has other roots. That seed owns an
+independent copy of the source bytes. The original roots and source window
+remain unchanged, and publication adds only the result words and descriptor
+record. Rooted current writers and aliases still use the ordinary installer;
+a tail-capacity miss retains its relocation fallback.
 Fresh finalization qualifies only the exact published window and lease slot,
 like tail filling. It does not allocate a new complete cold-directory view.
 

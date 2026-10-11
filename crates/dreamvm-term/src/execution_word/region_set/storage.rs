@@ -4610,8 +4610,8 @@ impl core::fmt::Debug for RegionSetWritableAppendFailure {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct RegionSetWritableAppendCommit {
-    /// Rewritten complete roots after relocation. Checked zero and fitting
-    /// current-writer append leave this absent.
+    /// Rewritten complete roots after relocation. Checked zero, fitting
+    /// current-writer, and fitting seeded-copy appends leave this absent.
     pub rewritten_existing_roots: Option<Box<[ExecutionWord]>>,
     /// Exact current active-writer result.
     pub exported_root: ExecutionWord,
@@ -28199,7 +28199,7 @@ impl RegionSetOwner {
                     ));
                 }
             };
-            let plan = match plan.prepare_with_root_binding(
+            let mut plan = match plan.prepare_with_root_binding(
                 |_atom| -> Result<AtomIndex, core::convert::Infallible> {
                     unreachable!("the active writable seed contains no atoms")
                 },
@@ -28241,6 +28241,42 @@ impl RegionSetOwner {
                     RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Capacity),
                 ));
             };
+            // This branch has just created one independent epoch-1 active
+            // descriptor. Its vacant tail may fit in the current owner even
+            // when the original source has other roots. Reuse the original
+            // exact tail preflight and commit instead of relocating those
+            // roots into a replacement owner.
+            let stage = match Self::prepare_term_tail_in_source(
+                lease,
+                &existing_roots,
+                &mut plan,
+                binary_vheap_base,
+                &source,
+                None,
+                None,
+            ) {
+                Ok(stage) => stage,
+                Err(rejection) => {
+                    return Err(reject(
+                        existing_roots,
+                        tail,
+                        RegionSetWritableAppendRejection::Build(rejection),
+                    ));
+                }
+            };
+            if let Some(stage) = stage {
+                drop(source);
+                let commit =
+                    self.finish_prepared_term_tail_stage(&mut plan, binary_vheap_base, stage);
+                return Ok(Ok(RegionSetWritableAppendCommit {
+                    rewritten_existing_roots: None,
+                    exported_root: commit.exported_root,
+                    copied_bits: window.bit_len,
+                    replacement_young_binary_words: commit.replacement_young_binary_words,
+                    replacement_old_binary_words: commit.replacement_old_binary_words,
+                    retirement_incident: false,
+                }));
+            }
             let prepared = match self.prepare_term_build_candidate(
                 lease,
                 &existing_roots,
@@ -95034,6 +95070,119 @@ mod tests {
             (Some(1), 1, true, true, 256, checked_bytes)
         );
         stale_owner.close();
+    }
+
+    #[test]
+    fn active_writable_seeded_append_uses_vacant_tail_and_preserves_roots() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let initial = LiveB5Source::open(&owner).unwrap().descriptor;
+        let grown = owner
+            .grow_stopped_inner(
+                Some(&domain.lease),
+                Box::new([]),
+                B5Growth {
+                    young_capacity: initial.young_capacity + 16,
+                    old_capacity: initial.old_capacity,
+                    cold_capacity: initial.cold_capacity + 4,
+                },
+                RelocationFaultSelector::default(),
+            )
+            .unwrap_or_else(|failure| panic!("seeded append reserve: {:?}", failure.rejection));
+        owner = grown.owner;
+
+        let source_bytes = vec![0x12, 0x34, 0x56, 0x78, 0x9a];
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let source = builder.binary(OwnedBinaryBytes::from_vec(source_bytes.clone()))?;
+            builder.select_result(source)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_atom| -> Result<AtomIndex, core::convert::Infallible> {
+                unreachable!("the inline source contains no atoms")
+            },
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let source = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap()
+            .exported_root;
+        let compound_plan = PreparedTermBuildPlan::build(1, |builder, roots| {
+            let source = builder.existing(roots.get(0).unwrap())?;
+            let small = builder.small(37)?;
+            let compound = builder.tuple(&[source, small])?;
+            builder.select_result(compound)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |_atom| -> Result<AtomIndex, core::convert::Infallible> {
+                unreachable!("the compound root contains no atoms")
+            },
+            TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([0])).unwrap(),
+        )
+        .unwrap();
+        let compound = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([source]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                compound_plan,
+            )
+            .unwrap();
+        let source = compound.rewritten_existing_roots.unwrap()[0];
+        let other_root = compound.exported_root;
+        let roots = Box::new([source, other_root]);
+        let owner_identity = owner.owner_identity().unwrap();
+
+        let commit = owner
+            .install_active_writable_append(
+                &domain.lease,
+                roots,
+                0,
+                OwnedBitstringBytes::try_from_vec(vec![0xa0], 3).unwrap(),
+                RegionSetWritableAppendMode::Checked,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert_eq!(owner.owner_identity().unwrap(), owner_identity);
+        assert_eq!(commit.copied_bits, 40);
+        assert_eq!(commit.replacement_young_binary_words, 256 / BEAM_WORD_BYTES);
+        assert_eq!(commit.replacement_old_binary_words, 0);
+        assert_eq!(
+            built_bitstring_snapshot(&owner, source),
+            (ObjectKind::Binary, 40, source_bytes.clone(), false),
+            "the original inline root stays at its original word and bytes"
+        );
+        owner
+            .with_owner_term_ref(other_root, |tuple| {
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                tuple
+                    .with_tuple_element(0, |child| assert_eq!(child.word, source))
+                    .unwrap()
+                    .unwrap();
+                tuple
+                    .with_tuple_element(1, |child| assert_eq!(child.as_small(), Some(37)))
+                    .unwrap()
+                    .unwrap();
+            })
+            .unwrap();
+        let mut result_bytes = source_bytes;
+        result_bytes.push(0xa0);
+        assert_eq!(
+            built_bitstring_snapshot(&owner, commit.exported_root),
+            (ObjectKind::BitBinary, 43, result_bytes, true),
+            "the fresh active result is published into the existing vacant tail"
+        );
+        owner.close();
     }
 
     #[test]
