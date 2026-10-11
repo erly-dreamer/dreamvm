@@ -28002,9 +28002,6 @@ impl RegionSetOwner {
                     if descriptor.admits_writer_epoch(source_epoch)
                         && descriptor.owner.accessible_bit_len() == Some(window.bit_len)
                     {
-                        if nonmoving_only && !descriptor.owner.active_writable_is_uniquely_owned() {
-                            return Ok(Err((existing_roots, tail)));
-                        }
                         let Some(result_epoch) = source_epoch.checked_add(1) else {
                             return Err(reject(
                                 existing_roots,
@@ -28033,7 +28030,6 @@ impl RegionSetOwner {
                             result_epoch,
                             descriptor.generation,
                             descriptor.retained_words(),
-                            descriptor.owner.active_writable_is_uniquely_owned(),
                             prepared_growth,
                         ))
                     } else {
@@ -28279,7 +28275,6 @@ impl RegionSetOwner {
             result_epoch,
             generation,
             source_retained_words,
-            uniquely_owned,
             prepared_growth,
         )) = current
         else {
@@ -28315,142 +28310,136 @@ impl RegionSetOwner {
                 RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Capacity),
             ));
         };
-        // The current descriptor stays in place when its exact backing is
-        // uniquely owned and the seven-word result fits the vacant young tail.
+        // The current descriptor stays in place when the seven-word result
+        // fits the vacant young tail. Shared backing already has its prepared
+        // copy-on-write owner, so tail publication is safe in either case.
         // All fallible preparation precedes both tail publication and append.
-        if uniquely_owned {
-            let fitting = (|| -> Result<_, RegionSetTermBuildRejection> {
-                let descriptor = source.descriptor;
-                let Some(young_end) = descriptor.young_len.checked_add(7) else {
-                    return Ok(None);
-                };
-                if young_end > descriptor.young_capacity {
-                    return Ok(None);
-                }
-                for index in descriptor.young_len..young_end {
-                    if source
-                        .start(DirectSpace::Young, index)
-                        .map_err(map_term_build_relocation_rejection)?
-                        != DirectStartShape::Vacant
-                        || !matches!(
-                            source
-                                .word(DirectSpace::Young, index)
-                                .map_err(map_term_build_relocation_rejection)?
-                                .decode_control(),
-                            Ok(ObjectStorageControl::Uninitialized)
-                        )
-                    {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    }
-                }
-                let (_, record_plan, record) = source
-                    .record_pointer(source_lease.slot_index)
-                    .map_err(map_term_build_relocation_rejection)?;
-                if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+        let fitting = (|| -> Result<_, RegionSetTermBuildRejection> {
+            let descriptor = source.descriptor;
+            let Some(young_end) = descriptor.young_len.checked_add(7) else {
+                return Ok(None);
+            };
+            if young_end > descriptor.young_capacity {
+                return Ok(None);
+            }
+            for index in descriptor.young_len..young_end {
+                if source
+                    .start(DirectSpace::Young, index)
+                    .map_err(map_term_build_relocation_rejection)?
+                    != DirectStartShape::Vacant
+                    || !matches!(
+                        source
+                            .word(DirectSpace::Young, index)
+                            .map_err(map_term_build_relocation_rejection)?
+                            .decode_control(),
+                        Ok(ObjectStorageControl::Uninitialized)
+                    )
+                {
                     return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                 }
-                let pointer = destination_direct_pointer(
-                    source.base,
-                    &source.direct,
-                    DirectSpace::Young,
-                    descriptor.young_len,
-                )
-                .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
-                let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
-                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                let slot = source_lease
-                    .slot_index
-                    .checked_add(1)
-                    .and_then(|slot| u32::try_from(slot).ok())
-                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                let lease_word = ExecutionWord::external(ExternalKind::Boxed, slot, 0)
-                    .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
-                let mut words = BuildVec::new_in(capture_allocator());
-                words
-                    .try_reserve_exact(7)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                words.extend([
-                    ObjectStorageWord::header(header.kind(), 6)
-                        .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
-                    ObjectStorageWord::from_raw(BINARY_WINDOW_ACTIVE_WRITABLE),
-                    ObjectStorageWord::from_raw(window.bit_len),
-                    ObjectStorageWord::from_raw(0),
-                    ObjectStorageWord::from_raw(source_epoch),
-                    ObjectStorageWord::execution(lease_word),
-                    ObjectStorageWord::from_raw(source_lease.slot_generation.get()),
-                ]);
-                Ok(Some((
-                    descriptor,
-                    young_end,
-                    words,
-                    record.cast::<ResidentBinaryLeaseDescriptor>(),
-                    pointer,
-                    exported_root,
-                )))
-            })();
-            let fitting = match fitting {
-                Ok(fitting) => fitting,
-                Err(rejection) => {
-                    return Err(reject(
-                        existing_roots,
-                        tail,
-                        RegionSetWritableAppendRejection::Build(rejection),
-                    ));
-                }
-            };
-            if let Some((descriptor, young_end, words, record, pointer, exported_root)) = fitting {
-                let alias = PreparedActiveWritableAlias {
-                    direct_offset: 0,
-                    source_root_ordinal,
-                    source_slot_index: source_lease.slot_index,
-                    source_slot_generation: source_lease.slot_generation,
-                    source_epoch,
-                    result_epoch,
-                    result_bit_len,
-                    kind: if result_bit_len.is_multiple_of(8) {
-                        ObjectKind::Binary
-                    } else {
-                        ObjectKind::BitBinary
-                    },
-                };
-                let starts = [
-                    DirectStartShape::Boxed,
-                    DirectStartShape::Interior,
-                    DirectStartShape::Interior,
-                    DirectStartShape::Interior,
-                    DirectStartShape::Interior,
-                    DirectStartShape::Interior,
-                    DirectStartShape::Interior,
-                ];
-                let prepared_tail = PreparedTermBuildTail {
-                    base: source.base,
-                    allocation: source.allocation,
-                    direct: source.direct,
-                    descriptor,
-                    young_end,
-                    cold_end: descriptor.cold_len,
-                    words,
-                    starts: PreparedTermTailStarts::Borrowed(&starts),
-                    records: BuildVec::new_in(capture_allocator()),
-                };
-                drop(source);
-                self.commit_prepared_term_tail(prepared_tail);
-                let copied_bits = Self::commit_active_writable_alias(
-                    record,
-                    pointer,
-                    alias,
-                    &tail,
-                    prepared_growth,
-                );
-                return Ok(Ok(RegionSetWritableAppendCommit {
-                    rewritten_existing_roots: None,
-                    exported_root,
-                    copied_bits,
-                    replacement_young_binary_words,
-                    replacement_old_binary_words,
-                    retirement_incident: false,
-                }));
             }
+            let (_, record_plan, record) = source
+                .record_pointer(source_lease.slot_index)
+                .map_err(map_term_build_relocation_rejection)?;
+            if record_plan.kind != DescriptorRecordKind::ResidentBinaryLease {
+                return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
+            }
+            let pointer = destination_direct_pointer(
+                source.base,
+                &source.direct,
+                DirectSpace::Young,
+                descriptor.young_len,
+            )
+            .map_err(|rejection| map_term_build_relocation_rejection(rejection.into()))?;
+            let exported_root = ExecutionWord::direct(pointer, DirectKind::Boxed)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let slot = source_lease
+                .slot_index
+                .checked_add(1)
+                .and_then(|slot| u32::try_from(slot).ok())
+                .ok_or(RegionSetTermBuildRejection::Capacity)?;
+            let lease_word = ExecutionWord::external(ExternalKind::Boxed, slot, 0)
+                .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
+            let mut words = BuildVec::new_in(capture_allocator());
+            words
+                .try_reserve_exact(7)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            words.extend([
+                ObjectStorageWord::header(header.kind(), 6)
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
+                ObjectStorageWord::from_raw(BINARY_WINDOW_ACTIVE_WRITABLE),
+                ObjectStorageWord::from_raw(window.bit_len),
+                ObjectStorageWord::from_raw(0),
+                ObjectStorageWord::from_raw(source_epoch),
+                ObjectStorageWord::execution(lease_word),
+                ObjectStorageWord::from_raw(source_lease.slot_generation.get()),
+            ]);
+            Ok(Some((
+                descriptor,
+                young_end,
+                words,
+                record.cast::<ResidentBinaryLeaseDescriptor>(),
+                pointer,
+                exported_root,
+            )))
+        })();
+        let fitting = match fitting {
+            Ok(fitting) => fitting,
+            Err(rejection) => {
+                return Err(reject(
+                    existing_roots,
+                    tail,
+                    RegionSetWritableAppendRejection::Build(rejection),
+                ));
+            }
+        };
+        if let Some((descriptor, young_end, words, record, pointer, exported_root)) = fitting {
+            let alias = PreparedActiveWritableAlias {
+                direct_offset: 0,
+                source_root_ordinal,
+                source_slot_index: source_lease.slot_index,
+                source_slot_generation: source_lease.slot_generation,
+                source_epoch,
+                result_epoch,
+                result_bit_len,
+                kind: if result_bit_len.is_multiple_of(8) {
+                    ObjectKind::Binary
+                } else {
+                    ObjectKind::BitBinary
+                },
+            };
+            let starts = [
+                DirectStartShape::Boxed,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+                DirectStartShape::Interior,
+            ];
+            let prepared_tail = PreparedTermBuildTail {
+                base: source.base,
+                allocation: source.allocation,
+                direct: source.direct,
+                descriptor,
+                young_end,
+                cold_end: descriptor.cold_len,
+                words,
+                starts: PreparedTermTailStarts::Borrowed(&starts),
+                records: BuildVec::new_in(capture_allocator()),
+            };
+            drop(source);
+            self.commit_prepared_term_tail(prepared_tail);
+            let copied_bits =
+                Self::commit_active_writable_alias(record, pointer, alias, &tail, prepared_growth);
+            return Ok(Ok(RegionSetWritableAppendCommit {
+                rewritten_existing_roots: None,
+                exported_root,
+                copied_bits,
+                replacement_young_binary_words,
+                replacement_old_binary_words,
+                retirement_incident: false,
+            }));
         }
         if nonmoving_only {
             return Ok(Err((existing_roots, tail)));
@@ -94713,6 +94702,144 @@ mod tests {
                 })
                 .unwrap(),
             Some(expected.clone())
+        );
+        assert_eq!(
+            active_writable_state(&owner, commit.exported_root),
+            (Some(2), 2, true, true, 256, expected)
+        );
+        owner.close();
+    }
+
+    #[test]
+    fn active_writable_shared_current_append_uses_reserved_tail_with_cow() {
+        let domain = Domain::new();
+        let bytes = (0_u8..65).collect::<Vec<_>>();
+        let mut binary_owner = BinaryOwnerLease::try_active_writable(256).unwrap();
+        binary_owner
+            .append_active_writable(&bytes, 520, None)
+            .unwrap();
+        let snapshot = binary_owner.clone_pinned_exact().unwrap();
+        let descriptor =
+            ResidentBinaryLeaseDescriptor::from_seeded_active_writable(binary_owner).unwrap();
+        let mut young = FreshDirectInput::empty();
+        let active_index = append_direct_object(
+            &mut young,
+            active_writable_binary_words(
+                ObjectKind::BitBinary,
+                0,
+                520,
+                descriptor.writable_epoch,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let leased_index = append_direct_object(
+            &mut young,
+            leased_binary_words(
+                ObjectKind::BitBinary,
+                0,
+                520,
+                1,
+                DescriptorSlotGeneration::INITIAL,
+            ),
+        );
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(ResidentDescriptorInput::BinaryLease(descriptor))]
+                    .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .expect("the shared writable fixture has one coherent lease and two read windows");
+        let active = owner
+            .direct_execution_word_for_test(DirectSpace::Young, active_index, DirectKind::Boxed)
+            .unwrap();
+        let leased = owner
+            .direct_execution_word_for_test(DirectSpace::Young, leased_index, DirectKind::Boxed)
+            .unwrap();
+        let grown = owner
+            .grow_stopped(
+                Box::new([active, leased]),
+                B5Growth {
+                    young_capacity: 64,
+                    old_capacity: 0,
+                    cold_capacity: 1,
+                },
+            )
+            .ok()
+            .expect("reserve the exact seven-word writable alias tail");
+        let mut owner = grown.owner;
+        let roots = grown.roots;
+        let before = owner.root_scan_identity(&domain.lease).unwrap();
+        assert!(!active_writable_state(&owner, roots[0]).3);
+
+        arm_active_writable_allocation_fault();
+        let failed = owner
+            .try_install_nonmoving_active_writable_append(
+                &domain.lease,
+                Box::new([roots[0]]),
+                0,
+                OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+                RegionSetWritableAppendMode::Private,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 256 / BEAM_WORD_BYTES,
+                    old_binary_words: 0,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(failed.existing_roots.as_ref(), &[roots[0]]);
+        assert_eq!(failed.tail.bytes, vec![0x5a]);
+        assert_eq!(failed.tail.bit_len, 8);
+        assert_eq!(
+            failed.rejection,
+            RegionSetWritableAppendRejection::Build(RegionSetTermBuildRejection::Allocation)
+        );
+        assert!(before.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+        assert_eq!(active_writable_state(&owner, roots[0]).0, Some(1));
+        assert_eq!(active_writable_state(&owner, roots[0]).1, 1);
+        assert_eq!(snapshot.accessible_bit_len(), Some(520));
+        assert_eq!(snapshot.accessible_bytes(), bytes.as_slice());
+
+        let commit = owner
+            .try_install_nonmoving_active_writable_append(
+                &domain.lease,
+                Box::new([roots[0]]),
+                0,
+                OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap(),
+                RegionSetWritableAppendMode::Private,
+                RegionSetFragmentInstallVHeapBase {
+                    young_binary_words: 256 / BEAM_WORD_BYTES,
+                    old_binary_words: 0,
+                },
+            )
+            .unwrap()
+            .unwrap_or_else(|_| panic!("the qualified shared source fits its reserved tail"));
+        assert!(commit.rewritten_existing_roots.is_none());
+        assert!(before.same_publication(&owner.root_scan_identity(&domain.lease).unwrap()));
+        assert_eq!(commit.copied_bits, 520);
+        assert_eq!(commit.replacement_young_binary_words, 256 / BEAM_WORD_BYTES);
+        assert_eq!(commit.replacement_old_binary_words, 0);
+        assert!(!commit.retirement_incident);
+        assert_eq!(snapshot.accessible_bit_len(), Some(520));
+        assert_eq!(snapshot.accessible_bytes(), bytes.as_slice());
+        for &root in roots.iter() {
+            assert_eq!(
+                owner
+                    .with_owner_term_ref(root, |binary| binary.as_binary_bytes().unwrap())
+                    .unwrap(),
+                Some(bytes.clone()),
+                "old direct aliases keep their original bytes and extents"
+            );
+        }
+        let mut expected = bytes.clone();
+        expected.push(0x5a);
+        assert_eq!(
+            active_writable_state(&owner, roots[0]),
+            (Some(1), 2, true, false, 256, expected.clone())
         );
         assert_eq!(
             active_writable_state(&owner, commit.exported_root),

@@ -1032,11 +1032,14 @@ The process heap uses new occupied words since successful collection to
 request ordinary complete-root reclamation without changing BEAM heap sizes
 or semantic allocation profiling.
 
-Current uniquely owned writable append first qualifies its exact source window,
-cold slot generation, epoch and vacant seven-word tail under the published
-owner. A nonmoving miss returns the unchanged payload before growth or bytes
-mutation. Success shares the existing append commit and accounting; pinned,
-stale and moving cases retain the complete-root installer.
+Current writable append first qualifies its exact source window, cold slot
+generation, epoch and vacant seven-word tail under the published owner. If the
+backing is shared, it prepares the existing copy-on-write owner before
+publishing the alias in that tail; snapshots keep their old bytes and the
+replacement retains the existing capacity when it fits. A nonmoving miss
+returns the unchanged payload before owner or bytes mutation. A short direct
+tail and stale or otherwise unqualified source retain the complete-root
+installer.
 
 Rooted map-update hashing completes Small and Nil roots through the existing
 canonical scalar digest after exact role, update generation, lease, publication
