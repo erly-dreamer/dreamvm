@@ -438,6 +438,15 @@ equality. The candidate could restart from the original roots if collection
 followed each pending slice; it did not establish a whole-row gain. Compiler
 map/equality callers and service frequency remain unresolved.
 
+The repeated-resume source check found no growing role-prefix scan to remove.
+`lexical_root_scan_identity` reads the current owner stamp in constant time;
+new resident roles are canonicalized incrementally. The only pass over all
+retained roles is the explicit post-collection identity refresh, which must
+rebuild raw object keys after movement. Each external resume still has to open
+and qualify fresh sources after root admission. Reusing those borrowed views
+across holder-vector growth or collection would violate the current root
+contract, so this review selects no reader cache or root-scan shortcut.
+
 **Bounded phase result:** the strict one-iteration `run/1` oracle returned
 `{85316,2588744882,true}` on DREAM and pinned OTP. Three-repeat `+S1` phase
 rows at 500 iterations returned `{85316,500,true}` for both encoder and

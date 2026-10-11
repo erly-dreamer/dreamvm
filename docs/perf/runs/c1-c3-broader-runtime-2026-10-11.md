@@ -255,8 +255,7 @@ acceptance screen:
 cargo nextest run -p dreamvm-jit-cranelift --features scoped-term-control-jit -E 'test(maintained_call_ext_loop_seals_its_source_atomic_self_tail_edge) | test(real_scheduler_term_call_ext_completes_effect_once_and_hands_off_once) | test(real_scheduler_term_loop_keeps_canonical_call_ext_in_one_invocation)' --no-fail-fast
 ```
 
-All three passed, with 155 skipped. Its
-runtime source was frozen at
+All three passed, with 155 skipped. Runtime source was frozen at
 `218849d5072ecb7bf332caa8c115d00af8098867`. Builds used the clean
 documentation-only descendant `e9afdd6df3c257a1ad5625aaebbeeba20b5c5bd9`;
 the only path changed from the runtime checkpoint was
@@ -312,6 +311,14 @@ performance claim.
 Build logs, binary copies, per-pair logs, the answer-check record, and paired
 calculations remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-loop-counter-218849d5072e/`.
+
+After the rejected spans and source-binding work were deleted, the same three
+focused laws passed again on the restored generic path: source-atomic tail
+proof, one-shot CallExt completion/handoff, and the three-iteration real loop.
+This confirms the retained bounded behavior but does not establish interior
+span yield/resume or change the failed CPU gate. The run used the same nextest
+selection above; its output remains outside Git at
+`/home/devuser/dream-main-disk/tmp/luna-loop-98b38059a-focused3.log`.
 
 ### Current append callers
 
