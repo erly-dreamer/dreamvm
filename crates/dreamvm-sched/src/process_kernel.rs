@@ -98559,7 +98559,7 @@ mod tests {
                     SESSION_DEFAULT, SelectedTraceDestination, SelectedTraceeAssociation,
                 };
 
-                let tracer = scheduler.spawn_resident(SpawnOpts::default());
+                let tracer = scheduler.kernel.spawn_resident(SpawnOpts::default());
                 let vm = scheduler.vm_registries();
                 let mut sessions = vm.trace.write().expect("test trace registry");
                 let reservation = sessions
