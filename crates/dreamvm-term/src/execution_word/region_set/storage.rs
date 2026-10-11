@@ -95136,7 +95136,9 @@ mod tests {
                 compound_plan,
             )
             .unwrap();
-        let source = compound.rewritten_existing_roots.unwrap()[0];
+        let source = compound
+            .rewritten_existing_roots
+            .map_or(source, |rewritten| rewritten[0]);
         let other_root = compound.exported_root;
         let roots = Box::new([source, other_root]);
         let owner_identity = owner.owner_identity().unwrap();
