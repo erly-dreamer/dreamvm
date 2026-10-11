@@ -94800,7 +94800,8 @@ mod tests {
                     old_binary_words: 0,
                 },
             )
-            .unwrap_err();
+            .err()
+            .expect("the shared current source reaches the armed COW allocation fault");
         assert_eq!(failed.existing_roots.as_ref(), &[roots[0]]);
         assert_eq!(failed.tail.bytes, vec![0x5a]);
         assert_eq!(failed.tail.bit_len, 8);
