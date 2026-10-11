@@ -3041,6 +3041,17 @@ enum DispatchStop {
     Error(InterpError),
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "completed move-only invocation must leave the lender without allocating"
+)]
+enum InlineStatelessBifSettlement {
+    Direct,
+    Replay,
+    Pending(ResidentStatelessBifInvocation),
+    Declined,
+}
+
 // ---------------------------------------------------------------------------
 // ReturnFrame
 // ---------------------------------------------------------------------------
@@ -59080,11 +59091,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             };
             let fcalls_before_instruction = fcalls;
 
-            let native_instruction_already_paid = self
-                .process
-                .native_instruction_already_paid(ip, self.cur_module.owner());
-            let native_call_ext_already_paid = matches!(instr, Instruction::CallExt { .. })
-                && native_instruction_already_paid;
             let semantic_continuation = matches!(
                 instr,
                 Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
@@ -59101,7 +59107,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 || self
                     .process
                     .selected_trace_pattern_call_cost_already_paid(ip)
-                || native_instruction_already_paid;
+                || self
+                    .process
+                    .native_instruction_already_paid(ip, self.cur_module.owner());
 
             let retained_binary_match_debit = self
                 .process
@@ -59327,179 +59335,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     mut request,
                 })) => {
                     self.process.fcalls = fcalls_before_instruction;
-                    #[allow(
-                        clippy::large_enum_variant,
-                        reason = "completed move-only invocation must leave the lender without allocating"
-                    )]
-                    enum InlineSettlement {
-                        Direct,
-                        Replay,
-                        Pending(ResidentStatelessBifInvocation),
-                        Declined,
-                    }
-                    let inline = (|| -> Result<InlineSettlement, InterpError> {
-                        if (!semantic_continuation || native_call_ext_already_paid)
-                            && let Some(ctx) = self.proc_ctx.as_deref_mut()
-                            && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
-                                semantic.workspace.is_clear()
-                                    && !semantic.workspace.has_instruction_barrier()
-                            })
-                            && let Some(context) = ctx.term_context
-                        {
-                            let invocation = self
-                                .process
-                                .invoke_resident_stateless_bif_in_context(
-                                    &mut request,
-                                    context,
-                                    self.bif_table,
-                                    ctx.atom_table,
-                                )
-                                .map_err(InterpError::StatelessBifDispatchFailed)?;
-                            #[cfg(test)]
-                            if request.inline_admission.is_some() && invocation.is_some() {
-                                self.test_inline_stateless_bif_invocations =
-                                    self.test_inline_stateless_bif_invocations.saturating_add(1);
-                            }
-                            if let Some((target, invocation, prepared_fixed_atom)) = invocation {
-                                if self
-                                    .process
-                                    .try_finish_inline_stateless_bif_rootless_return(
-                                        &mut request,
-                                        &invocation,
-                                        prepared_fixed_atom.as_ref(),
-                                        context,
-                                    )
-                                {
-                                    return Ok(InlineSettlement::Direct);
-                                }
-                                self.process
-                                    .publish_resident_stateless_bif_inline_admission(&mut request)
-                                    .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                match invocation {
-                                    ResidentStatelessBifInvocation::Synchronous {
-                                        terminal:
-                                            ResidentStatelessBifStagedTerminal::ReturnArgument(index),
-                                        retained_pins,
-                                    } if retained_pins.is_empty() => {
-                                        self.process
-                                            .finish_resident_stateless_bif_return_argument(
-                                                target, index,
-                                            )
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(InlineSettlement::Replay);
-                                    }
-                                    ResidentStatelessBifInvocation::Synchronous {
-                                        terminal:
-                                            ResidentStatelessBifStagedTerminal::ReturnSmall(value),
-                                        retained_pins,
-                                    } if retained_pins.is_empty() => {
-                                        let word = context.small_word(value).map_err(|_| {
-                                            InterpError::StatelessBifDispatchFailed(
-                                                ResidentStatelessBifFailure::TerminalInstall,
-                                            )
-                                        })?;
-                                        self.process
-                                            .finish_resident_stateless_bif_return_immediate(
-                                                target, word,
-                                            )
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(InlineSettlement::Replay);
-                                    }
-                                    ResidentStatelessBifInvocation::Synchronous {
-                                        terminal:
-                                            ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
-                                        retained_pins,
-                                    } if retained_pins.is_empty()
-                                        && prepared_fixed_atom
-                                            .as_ref()
-                                            .is_some_and(|(prepared, _)| prepared == &atom) =>
-                                    {
-                                        let (_, word) = prepared_fixed_atom.expect(
-                                            "a selected fixed return retains its prepared word",
-                                        );
-                                        self.process
-                                            .finish_resident_stateless_bif_return_immediate(
-                                                target, word,
-                                            )
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(InlineSettlement::Replay);
-                                    }
-                                    ResidentStatelessBifInvocation::Synchronous {
-                                        terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
-                                        retained_pins,
-                                    } if retained_pins.is_empty() => {
-                                        self.process
-                                            .finish_resident_stateless_bif_return_immediate(
-                                                target,
-                                                self.process.nil_word,
-                                            )
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(InlineSettlement::Replay);
-                                    }
-                                    ResidentStatelessBifInvocation::Synchronous {
-                                        terminal: ResidentStatelessBifStagedTerminal::GuardFailed,
-                                        retained_pins,
-                                    } if retained_pins.is_empty() => {
-                                        self.process
-                                            .finish_resident_stateless_bif_guard_failure(target)
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(InlineSettlement::Replay);
-                                    }
-                                    ResidentStatelessBifInvocation::Trap(future) => {
-                                        self.process
-                                            .finish_resident_stateless_bif_trap(target, future)
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(InlineSettlement::Replay);
-                                    }
-                                    ResidentStatelessBifInvocation::Yielding(start) => {
-                                        self.process
-                                            .finish_resident_stateless_bif_yielding(target, start)
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(InlineSettlement::Replay);
-                                    }
-                                    invocation @ ResidentStatelessBifInvocation::Synchronous {
-                                        terminal:
-                                            ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
-                                        ..
-                                    } if prepared_fixed_atom.is_some() => {
-                                        // A fixed-result classifier names only
-                                        // the effect's success word. For
-                                        // example, compare_exchange/4 can
-                                        // return the observed integer instead.
-                                        // Keep that once-only recipe in the
-                                        // canonical scheduler settlement.
-                                        return Ok(InlineSettlement::Pending(invocation));
-                                    }
-                                    invocation => {
-                                        let atoms = ctx.atom_table;
-                                        let outcome = ctx
-                                            .resident_ops
-                                            .with_term_domain_lease(|lease| {
-                                                self.process.settle_inline_stateless_build(
-                                                    target, invocation, context, lease, atoms,
-                                                )
-                                            })
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(match outcome {
-                                            None => InlineSettlement::Replay,
-                                            Some(invocation) => {
-                                                InlineSettlement::Pending(invocation)
-                                            }
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                        Ok(InlineSettlement::Declined)
-                    })();
+                    let inline =
+                        self.try_inline_stateless_bif_request(&mut request, !semantic_continuation);
                     match inline {
-                        Ok(InlineSettlement::Direct) => {
-                            #[cfg(test)]
-                            {
-                                self.test_inline_stateless_bif_direct_completions = self
-                                    .test_inline_stateless_bif_direct_completions
-                                    .saturating_add(1);
-                            }
+                        Ok(InlineStatelessBifSettlement::Direct) => {
                             let opcode_debit = cost as i32;
                             fcalls = self.process.fcalls.saturating_sub(opcode_debit);
                             ip = ip
@@ -59537,12 +59376,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             }
                             continue;
                         }
-                        Ok(InlineSettlement::Replay) => {
+                        Ok(InlineStatelessBifSettlement::Replay) => {
                             // Replay keeps the sole execution owner in this borrower.
                             fcalls = self.process.fcalls;
                             continue;
                         }
-                        Ok(InlineSettlement::Pending(invocation)) => {
+                        Ok(InlineStatelessBifSettlement::Pending(invocation)) => {
                             self.save_dispatch_module();
                             return Err(InterpError::StatelessBifSettlementReady {
                                 request,
@@ -59556,7 +59395,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.save_dispatch_module();
                             return Err(error);
                         }
-                        Ok(InlineSettlement::Declined) => {}
+                        Ok(InlineStatelessBifSettlement::Declined) => {}
                     }
                     self.process
                         .publish_resident_stateless_bif_inline_admission(&mut request)
@@ -76965,6 +76804,155 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
             Err(failure) => Err(InterpError::ProcessBifPrepublicationFailed { failure }),
         }
+    }
+
+    fn try_inline_stateless_bif_request(
+        &mut self,
+        request: &mut ResidentStatelessBifRequest,
+        allow_inline: bool,
+    ) -> Result<InlineStatelessBifSettlement, InterpError> {
+        if allow_inline
+            && let Some(ctx) = self.proc_ctx.as_deref_mut()
+            && ctx.lexical_semantics.as_ref().is_none_or(|semantic| {
+                semantic.workspace.is_clear() && !semantic.workspace.has_instruction_barrier()
+            })
+            && let Some(context) = ctx.term_context
+        {
+            let invocation = self
+                .process
+                .invoke_resident_stateless_bif_in_context(
+                    request,
+                    context,
+                    self.bif_table,
+                    ctx.atom_table,
+                )
+                .map_err(InterpError::StatelessBifDispatchFailed)?;
+            #[cfg(test)]
+            if request.inline_admission.is_some() && invocation.is_some() {
+                self.test_inline_stateless_bif_invocations =
+                    self.test_inline_stateless_bif_invocations.saturating_add(1);
+            }
+            if let Some((target, invocation, prepared_fixed_atom)) = invocation {
+                if self
+                    .process
+                    .try_finish_inline_stateless_bif_rootless_return(
+                        request,
+                        &invocation,
+                        prepared_fixed_atom.as_ref(),
+                        context,
+                    )
+                {
+                    #[cfg(test)]
+                    {
+                        self.test_inline_stateless_bif_direct_completions = self
+                            .test_inline_stateless_bif_direct_completions
+                            .saturating_add(1);
+                    }
+                    return Ok(InlineStatelessBifSettlement::Direct);
+                }
+                self.process
+                    .publish_resident_stateless_bif_inline_admission(request)
+                    .map_err(InterpError::StatelessBifDispatchFailed)?;
+                match invocation {
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnArgument(index),
+                        retained_pins,
+                    } if retained_pins.is_empty() => {
+                        self.process
+                            .finish_resident_stateless_bif_return_argument(target, index)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(InlineStatelessBifSettlement::Replay);
+                    }
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnSmall(value),
+                        retained_pins,
+                    } if retained_pins.is_empty() => {
+                        let word = context.small_word(value).map_err(|_| {
+                            InterpError::StatelessBifDispatchFailed(
+                                ResidentStatelessBifFailure::TerminalInstall,
+                            )
+                        })?;
+                        self.process
+                            .finish_resident_stateless_bif_return_immediate(target, word)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(InlineStatelessBifSettlement::Replay);
+                    }
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                        retained_pins,
+                    } if retained_pins.is_empty()
+                        && prepared_fixed_atom
+                            .as_ref()
+                            .is_some_and(|(prepared, _)| prepared == &atom) =>
+                    {
+                        let (_, word) = prepared_fixed_atom
+                            .expect("a selected fixed return retains its prepared word");
+                        self.process
+                            .finish_resident_stateless_bif_return_immediate(target, word)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(InlineStatelessBifSettlement::Replay);
+                    }
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
+                        retained_pins,
+                    } if retained_pins.is_empty() => {
+                        self.process
+                            .finish_resident_stateless_bif_return_immediate(
+                                target,
+                                self.process.nil_word,
+                            )
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(InlineStatelessBifSettlement::Replay);
+                    }
+                    ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::GuardFailed,
+                        retained_pins,
+                    } if retained_pins.is_empty() => {
+                        self.process
+                            .finish_resident_stateless_bif_guard_failure(target)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(InlineStatelessBifSettlement::Replay);
+                    }
+                    ResidentStatelessBifInvocation::Trap(future) => {
+                        self.process
+                            .finish_resident_stateless_bif_trap(target, future)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(InlineStatelessBifSettlement::Replay);
+                    }
+                    ResidentStatelessBifInvocation::Yielding(start) => {
+                        self.process
+                            .finish_resident_stateless_bif_yielding(target, start)
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(InlineStatelessBifSettlement::Replay);
+                    }
+                    invocation @ ResidentStatelessBifInvocation::Synchronous {
+                        terminal: ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
+                        ..
+                    } if prepared_fixed_atom.is_some() => {
+                        // A fixed-result classifier names only the effect's
+                        // success word. Keep a different result in the
+                        // canonical scheduler settlement.
+                        return Ok(InlineStatelessBifSettlement::Pending(invocation));
+                    }
+                    invocation => {
+                        let atoms = ctx.atom_table;
+                        let outcome = ctx
+                            .resident_ops
+                            .with_term_domain_lease(|lease| {
+                                self.process.settle_inline_stateless_build(
+                                    target, invocation, context, lease, atoms,
+                                )
+                            })
+                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                        return Ok(match outcome {
+                            None => InlineStatelessBifSettlement::Replay,
+                            Some(invocation) => InlineStatelessBifSettlement::Pending(invocation),
+                        });
+                    }
+                }
+            }
+        }
+        Ok(InlineStatelessBifSettlement::Declined)
     }
 
     fn finish_resident_stateless_bif_replay(&mut self) -> Result<DispatchStep, InterpError> {

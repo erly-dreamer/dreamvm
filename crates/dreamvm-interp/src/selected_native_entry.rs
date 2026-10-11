@@ -1348,6 +1348,46 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let step = match self.op_call_ext(arity, dest, &module) {
             Ok(step) => step,
+            Err(InterpError::StatelessBifDispatchRequested { mut request })
+                if request.inline_admission.is_some() =>
+            {
+                match self.try_inline_stateless_bif_request(&mut request, true) {
+                    Ok(InlineStatelessBifSettlement::Direct) => {
+                        self.process.ip = success_ip;
+                        DispatchStep::Continue
+                    }
+                    Ok(InlineStatelessBifSettlement::Replay) => {
+                        match self.finish_resident_stateless_bif_replay_with_lender(Some(&module)) {
+                            Ok(step) => step,
+                            Err(error) => {
+                                return Ok(NativeCallExtDispatchOutcome::Pending(error));
+                            }
+                        }
+                    }
+                    Ok(InlineStatelessBifSettlement::Pending(invocation)) => {
+                        return Ok(NativeCallExtDispatchOutcome::Pending(
+                            InterpError::StatelessBifSettlementReady {
+                                request,
+                                invocation,
+                            },
+                        ));
+                    }
+                    Ok(InlineStatelessBifSettlement::Declined) => {
+                        self.process
+                            .publish_resident_stateless_bif_inline_admission(&mut request)
+                            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                        return Ok(NativeCallExtDispatchOutcome::Pending(
+                            InterpError::StatelessBifDispatchRequested { request },
+                        ));
+                    }
+                    Err(error) => {
+                        self.process
+                            .publish_resident_stateless_bif_inline_admission(&mut request)
+                            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                        return Ok(NativeCallExtDispatchOutcome::Pending(error));
+                    }
+                }
+            }
             Err(error) => return Ok(NativeCallExtDispatchOutcome::Pending(error)),
         };
         if matches!(step, DispatchStep::Continue) {
