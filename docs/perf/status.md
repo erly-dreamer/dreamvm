@@ -337,16 +337,47 @@ the earlier full ETF row. This is context only: that row used a separate,
 unrestricted-CPU campaign, so the totals do not identify the work left outside
 the phases or attribute it to copying.
 
-One focused `decode_only(500)` caller capture reused the existing default-feature
-frame-pointer executable and returned `{85316,500,true}` with 4,000 samples
-and no loss. Its inclusive tree puts 34.13% in a root-inventory collection
-branch and 29.35% in `SelectedEtfContinuation::resume`; within the continuation,
-14.44% is recipe planning/build and 6.61% is the ETF decode session. These
-nested percentages must not be added. The capture does not expose a separate
-`copy_binary_window` branch. Its ETF BIF and parser sources match the current
-path, but its term-storage build code predates the current source, so the GC
-and build shares are not qualified for current attribution. This profile does
-not support a copy optimization choice.
+One current-source default-feature frame-pointer build supplies diagnostic
+caller attribution for ETF decode and counters addition. The executable was
+built from source cut `14dff12f8`; its SHA-256 is
+`9c42b36e581be9ec7125c071d324f61daf130936430392585dbbaa0727b57a1d`. Both
+captures used `+S 1:1`, CPU 2, and
+`perf record -F 999 -e cycles:u --call-graph fp`:
+
+| Workload | Exact result | Samples | Lost |
+| --- | --- | ---: | ---: |
+| `subsys_etf:decode_only(500)` | `{85316,500,true}` | 3,926 | 0 |
+| `subsys_counters:run(4,3000000)` | `{4,3000000,12000000}` | 20,450 | 0 |
+
+These recordings report sampled caller shape, not elapsed time or a qualified
+performance comparison. Exact commands, raw recordings, leaf/caller reports,
+fixture hashes, and source/build manifest remain outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/current-14dff12f8-fp-20261011/`.
+
+In ETF decode, root-inventory GC/storage is about 34% inclusive: collection
+and compaction frames are nested, so their shares must not be added. GC self
+samples are led by `push_b5_trace_work` at 10.81%,
+`rewrite_collected_execution_word` at 6.33%, and `direct_object_end` at 4.58%.
+The ETF continuation and codec resume are 28.97% inclusive, with recipe plan
+resume at 13.83% and `apply_bounded` at 8.20% in that nested path. Decoder
+resume is 6.72% inclusive, `DirectRecipeDecoder::resume` is 6.19% inclusive,
+and `DirectRecipeDecoder::push_op` is 2.68% self. No separate
+`copy_binary_window` symbol was sampled. This current-source capture supersedes
+the older 805 capture for GC and construction attribution, because that
+capture used stale term-storage code. Neither capture supports a copy
+optimization or predicted gain.
+
+In counters addition, `Dispatcher::dispatch_instr` is 58.23% inclusive and
+9.90% self. Resolved-MFA dispatch is 25.06% inclusive / 1.77% self; static BIF
+dispatch is 13.97% / 3.46%; `BifTable::dispatch` is 16.05% / 0.44%; and the
+counters shim is 15.60% / 0.84%. These paths overlap. The argument and term
+reference walk is also visible: `BifArgs::with_term_ref` is 11.63% inclusive,
+the backend argument path 14.63%, owner term-ref access 18.67% / 5.11%, visitor
+projection 10.36%, and tuple-element projection 6.74%. Module export lookup
+is 6.38% inclusive / 3.36% self. Atomic `fetch_add` is inlined and has no
+separately sampled symbol, so this recording does not isolate its cost. The
+dispatch, projection, and export-lookup work remains visible; no next
+optimization candidate or gain is selected from this profile.
 
 The copied binary, fixtures, scripts, toolchain resolution, and raw outputs
 remain outside Git under
