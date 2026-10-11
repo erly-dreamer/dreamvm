@@ -1237,6 +1237,16 @@ The selected counters BIFs execute through lexical interpreter dispatch. The
 older checked `counters:add/3` helper and its generated call-site lowering were
 retired with the raw counters callbacks.
 
+The statepoint owner now has a generic source-plan qualifier for the complete
+counter update and self-tail loop shape. It binds the real source actions,
+effects, frame transitions, and Y-root initialization; the fixture name is not
+an admission key. This does not change JIT coverage: static and live planning
+still fail closed for ABI 3.1 until its provider geometry and manifest graph
+are independently qualified. Generated execution must also join the CallExt
+to the exact loaded BIF row and preserve the selected lender's cost, hook,
+interrupt, and paid-resume boundaries. The loop remains interpreter-dispatched
+until those joins and production evidence are complete.
+
 ### Historical register-storage comparison
 
 The old register-storage tournament source and feature are retired. Its

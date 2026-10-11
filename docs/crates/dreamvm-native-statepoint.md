@@ -59,6 +59,18 @@ in this first source checkpoint. Function-clause failure retains original
 before-instruction deopt. Runtime operation receipts, paid-phase publication,
 helper layout and a governed product remain required before activation.
 
+The separate counter-loop qualifier recognizes one complete source shape from
+the actual execution IR and exact actions: a zero-count `ok` return, a two-slot
+frame saving X0/X1 in Y0/Y1, one static CallExt, no-fail `Y1 - 1` into X1,
+restoration of Y0, frame close, and a self-tail CallOnly. It checks the ordered
+effects, exact normal successors, handler-free frame states, and must-initialized
+Y0/Y1 roots at both call boundaries. The frame closes before the tail transfer;
+each backedge opens and saves a new frame. This generic plan does not inspect
+MFA or choose a BIF. The JIT must match the call to the exact loaded BIF entry.
+The plan is source qualification only: ABI 3.1 provider geometry and manifest
+graph admission, selected lender execution, cost and hook parity, paid resume,
+and production activation remain pending. ABI 3.1 therefore fails closed.
+
 The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact
 semantic CFG outcome transfers, clears new Y frames despite Allocate's

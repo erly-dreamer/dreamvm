@@ -66,8 +66,9 @@ pub use integer_recursion_parents::{
     VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,
 };
 pub use term_control::{
-    TermControlFlow, TermControlOperation, TermControlPlan, TermControlReadSpan,
-    TermControlRejection, TermControlSite, prepare_term_control_plan,
+    CounterLoopPlan, CounterLoopRejection, CounterLoopSiteRole, TermControlFlow,
+    TermControlOperation, TermControlPlan, TermControlReadSpan, TermControlRejection,
+    TermControlSite, prepare_counter_loop_plan, prepare_term_control_plan,
 };
 
 /// Current static statepoint descriptor schema.
@@ -4852,5 +4853,46 @@ mod tests {
             blocker,
             StatepointSchemaBlocker::MissingExceptionTrace { .. }
         )));
+    }
+
+    #[test]
+    fn counter_loop_plan_qualifies_complete_generic_source_and_rejects_shape_drift() {
+        fn counter_function(module: &DreamModule) -> &dreamvm_ir::FunctionIr {
+            module
+                .functions
+                .iter()
+                .find(|function| {
+                    module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "add_loop")
+                        && function.arity == 2
+                })
+                .expect("counter-loop fixture function")
+        }
+
+        let module = fixture_module("subsys_counters");
+        let plan = prepare_counter_loop_plan(&module, counter_function(&module))
+            .expect("complete counter-loop source shape");
+        assert_eq!(plan.frame_slots(), 2);
+        assert_eq!(plan.frame_roots(), [Register::Y(0), Register::Y(1)]);
+        assert_ne!(
+            plan.site(CounterLoopSiteRole::CounterCall),
+            plan.site(CounterLoopSiteRole::Decrement)
+        );
+        assert!(plan.retained_heap_bytes().is_some());
+
+        let mut changed = fixture_module("subsys_counters");
+        let set_delta = plan.site(CounterLoopSiteRole::SetDelta).offset.index();
+        let Instruction::Move { dst, .. } = changed.instructions[set_delta].clone() else {
+            panic!("qualified delta source is a Move");
+        };
+        changed.instructions[set_delta] = Instruction::Move {
+            src: Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(2))),
+            dst,
+        };
+        assert!(matches!(
+            prepare_counter_loop_plan(&changed, counter_function(&changed)),
+            Err(CounterLoopRejection::Unsupported)
+        ));
     }
 }
