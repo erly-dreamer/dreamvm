@@ -192,6 +192,8 @@ enum SafeArtifactLoadError {
     IntegerProductCommitment,
     #[error("selected term artifact ABI or layout differs from this physical provider")]
     TermProductCommitment,
+    #[error("selected counter-loop artifact ABI or layout differs from this physical provider")]
+    CounterLoopProductCommitment,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -4372,6 +4374,11 @@ fn load_parts_with_hooks(
             {
                 return Err(SafeArtifactLoadError::TermProductCommitment);
             }
+        }
+        NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
+            // ABI 3.1 has a distinct frame and effect contract. The owning
+            // provider is added with its source-qualified generated region.
+            return Err(SafeArtifactLoadError::CounterLoopProductCommitment);
         }
     }
     if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {

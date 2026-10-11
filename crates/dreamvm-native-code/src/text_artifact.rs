@@ -899,6 +899,9 @@ impl TextArtifactDescriptor {
                     .scoped_term_control_fingerprints()
                     .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
+            NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
+                return Err(TextArtifactDescriptorError::UnsupportedProduct(product));
+            }
             NativeExecutionProduct::LegacyOwningAbi12 => {}
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                 manifest

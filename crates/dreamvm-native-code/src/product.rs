@@ -17,6 +17,9 @@ pub enum NativeExecutionProduct {
     /// Scoped canonical term-control product with native ABI 3.0.
     /// Invocation remains gated independently from artifact inspection.
     ScopedTermControlAbi30,
+    /// Scoped counter-loop product with native ABI 3.1.
+    /// Qualification is distinct from the ABI 3.0 term-control plan.
+    ScopedTermControlCounterLoopAbi31,
 }
 
 impl NativeExecutionProduct {
@@ -28,6 +31,7 @@ impl NativeExecutionProduct {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
             Self::ExecutionWordIntegerAbi20 => AbiVersion::new(2, 0),
             Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
+            Self::ScopedTermControlCounterLoopAbi31 => AbiVersion::new(3, 1),
         }
     }
 
@@ -36,6 +40,7 @@ impl NativeExecutionProduct {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
             Self::ExecutionWordIntegerAbi20 => 2,
             Self::ScopedTermControlAbi30 => 3,
+            Self::ScopedTermControlCounterLoopAbi31 => 4,
         }
     }
 
@@ -44,6 +49,7 @@ impl NativeExecutionProduct {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
             2 => Some(Self::ExecutionWordIntegerAbi20),
             3 => Some(Self::ScopedTermControlAbi30),
+            4 => Some(Self::ScopedTermControlCounterLoopAbi31),
             _ => None,
         }
     }
@@ -59,7 +65,8 @@ mod tests {
         match product {
             NativeExecutionProduct::LegacyOwningAbi12 => {}
             NativeExecutionProduct::ExecutionWordIntegerAbi20
-            | NativeExecutionProduct::ScopedTermControlAbi30 => {
+            | NativeExecutionProduct::ScopedTermControlAbi30
+            | NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
                 panic!("historical identity changed")
             }
         }
@@ -73,6 +80,23 @@ mod tests {
             NativeExecutionProduct::from_artifact_discriminant(2),
             Some(NativeExecutionProduct::ExecutionWordIntegerAbi20),
             "selected integer product has its own exact persistent identity"
+        );
+        assert_eq!(NativeExecutionProduct::ScopedTermControlAbi30.artifact_discriminant(), 3);
+        assert_eq!(
+            NativeExecutionProduct::from_artifact_discriminant(3),
+            Some(NativeExecutionProduct::ScopedTermControlAbi30)
+        );
+        assert_eq!(
+            NativeExecutionProduct::ScopedTermControlCounterLoopAbi31.abi_version(),
+            AbiVersion::new(3, 1)
+        );
+        assert_eq!(
+            NativeExecutionProduct::ScopedTermControlCounterLoopAbi31.artifact_discriminant(),
+            4
+        );
+        assert_eq!(
+            NativeExecutionProduct::from_artifact_discriminant(4),
+            Some(NativeExecutionProduct::ScopedTermControlCounterLoopAbi31)
         );
     }
 }

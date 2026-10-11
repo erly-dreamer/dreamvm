@@ -919,7 +919,8 @@ impl ArtifactManifest {
             )
         };
         match self.key.dimensions().product {
-            NativeExecutionProduct::ScopedTermControlAbi30 => {}
+            NativeExecutionProduct::ScopedTermControlAbi30
+            | NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {}
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -997,19 +998,28 @@ impl ArtifactManifest {
                     | NativeFunctionRole::ScopedTermControlOperationThunk
             )
         };
-        if self.key.dimensions().product != crate::NativeExecutionProduct::ScopedTermControlAbi30 {
-            if self
-                .definitions
-                .iter()
-                .any(|definition| term_role(definition.identity.role()))
-            {
-                return Err(ArtifactManifestError::ScopedTermProductGraph);
+        match self.key.dimensions().product {
+            crate::NativeExecutionProduct::ScopedTermControlAbi30 => self
+                .key
+                .scoped_term_control_fingerprints()
+                .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?,
+            crate::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
+                return Err(ArtifactManifestError::UnsupportedProduct(
+                    crate::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31,
+                ));
             }
-            return Ok(());
+            crate::NativeExecutionProduct::LegacyOwningAbi12
+            | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                if self
+                    .definitions
+                    .iter()
+                    .any(|definition| term_role(definition.identity.role()))
+                {
+                    return Err(ArtifactManifestError::ScopedTermProductGraph);
+                }
+                return Ok(());
+            }
         }
-        self.key
-            .scoped_term_control_fingerprints()
-            .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?;
         if self.definitions.len() != 3 || self.relocations.len() < 2 {
             return Err(ArtifactManifestError::ScopedTermProductGraph);
         }
@@ -1127,6 +1137,8 @@ impl ArtifactManifest {
 /// Why a per-module artifact manifest is invalid or incompatible.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ArtifactManifestError {
+    /// The product identity is known but has no independently qualified graph.
+    UnsupportedProduct(crate::NativeExecutionProduct),
     /// The selected integer product lacks its exact entry/body/relocation graph.
     IntegerProductGraph,
     /// The scoped term product lacks its exact entry/body/thunk graph.

@@ -686,6 +686,9 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
             NativeExecutionProduct::LegacyOwningAbi12 => "LegacyOwningAbi12",
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => "ExecutionWordIntegerAbi20",
             NativeExecutionProduct::ScopedTermControlAbi30 => "ScopedTermControlAbi30",
+            NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
+                "ScopedTermControlCounterLoopAbi31"
+            }
         },
     );
     let provider_abi = dimensions.product.abi_version();

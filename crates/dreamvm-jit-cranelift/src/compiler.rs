@@ -2319,6 +2319,8 @@ enum ArtifactObjectError {
     InvalidBifInventory(#[from] crate::static_catalog::StaticBifInventoryError),
     #[error("artifact compiler identity is not the accepted Cranelift {expected} baseline")]
     UnsupportedCompiler { expected: &'static str },
+    #[error("artifact product {0:?} has no qualified physical provider yet")]
+    UnsupportedProduct(NativeExecutionProduct),
     #[error("artifact code-generation policy is not the initial static-object policy")]
     UnsupportedCodegenPolicy,
     #[error(transparent)]
@@ -3459,8 +3461,10 @@ pub(crate) fn current_static_artifact_provider(runtime: RuntimeIdentity) -> Stat
     )
 }
 
-fn artifact_abi_requirements(key: &PersistentArtifactKey) -> ArtifactAbiRequirements {
-    match key.dimensions().product {
+fn artifact_abi_requirements(
+    key: &PersistentArtifactKey,
+) -> Result<ArtifactAbiRequirements, ArtifactObjectError> {
+    Ok(match key.dimensions().product {
         NativeExecutionProduct::LegacyOwningAbi12 => {
             current_static_artifact_provider(key.dimensions().runtime.clone()).requirements()
         }
@@ -3470,7 +3474,12 @@ fn artifact_abi_requirements(key: &PersistentArtifactKey) -> ArtifactAbiRequirem
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
-    }
+        NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
+            return Err(ArtifactObjectError::UnsupportedProduct(
+                NativeExecutionProduct::ScopedTermControlCounterLoopAbi31,
+            ));
+        }
+    })
 }
 
 fn artifact_manifest_from_inspection(
@@ -3513,7 +3522,7 @@ fn artifact_manifest_from_inspection(
     let manifest = ArtifactManifest::try_new(
         key.clone(),
         ArtifactObjectIdentity::from_bytes(bytes),
-        artifact_abi_requirements(key),
+        artifact_abi_requirements(key)?,
         definitions,
         plan.rejected_entries.iter().copied().collect(),
         inspected.relocations.clone(),
