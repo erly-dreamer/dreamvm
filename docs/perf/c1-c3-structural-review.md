@@ -21,10 +21,12 @@ The ordinary runtime has a separate, larger recovery problem. Its compiler and
 message gaps survive many useful corrections. Broader measurements now expose
 large losses in map-free ETF, shared counters and even a one-cell identity
 append. Useful current callers identify repeated semantic qualification,
-general call/continuation machinery and service work. Other current paths do
-work proportional to existing heap contents or code-publication collections.
-The strongest next decisions concern these complete ordinary operations;
-the inactive term experiment's directory issue is a separate promotion blocker.
+general call/continuation machinery and service work. Some current paths do
+work proportional to existing heap contents. Historical code-publication
+profiles also identified repeated collection copying, but the current snapshot
+implementation shares unchanged buckets. The remaining compiler gap is not
+attributed to that addressed mechanism; the inactive term experiment's
+directory issue is a separate promotion blocker.
 
 The evidence supports changing these operation interfaces where necessary.
 It does not establish that more opcode coverage, another fitting writer, or
@@ -159,11 +161,15 @@ and completed file-return imports. Collection is about three percent; raw
 module preparation is small in rebuild.
 
 No-op has different callers: autoload/code publication, ETS result settlement
-and materialization. Its principal key-iteration leaf belongs to
-`commit_code_service_candidates` and `prepare_registration_batch`, which copy
-the current dispatch/export/function/ETF collections into a successor
-snapshot. Full boot shows the same mechanism. It is not module-status
-inspection or evidence that raw parsing dominates startup.
+and materialization. Historical no-op and full-boot profiles attributed key
+iteration to `commit_code_service_candidates` and
+`prepare_registration_batch`, which copied existing dispatch/export/function/
+ETF collections into successor snapshots in that measured source. Current
+publication shares unchanged snapshot buckets and prepares only changed
+buckets before publishing. The historical profile does not establish the
+current cost of that path, and the remaining Mix gap has no isolated current
+publication attribution. It is not evidence that raw parsing dominates
+startup.
 
 A separate fixed-work numeric control finds a real positive result: current
 worker spans improve on the predecessor and scale 2.59 times from one to four
@@ -246,7 +252,7 @@ percentage of the entire recovery goal.
 | P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
 | P1 | Historical generated counter/append loops are outside current admission | Matched product regressions and exact source comparison | Restore useful complete regions with safe handles and effects, after generic operation costs are understood |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
-| P1 | Code publication copies existing collections into each successor snapshot | Current no-op/boot callers and source | Keep atomic publication without preparing the complete existing state for each small addition |
+| Addressed P1 | Historical code publication copied existing collections into each successor snapshot; current snapshots share unchanged buckets | Historical no-op/boot attribution and current changed-bucket source | Do not carry the full-copy mechanism forward as a current Mix cause; the residual Mix gap remains unresolved |
 | P2 | Term admission repeatedly maintains bounded directories on the call path | Current sampled CPU, annotation and source | Make nonadmission cheap before promoting or extending the inactive product |
 | P2 | Structural map comparison rebuilds ordering schedules that the predecessor could share | Source-proven algorithm difference; current ordered-map frequency unknown | Determine whether repeated nonidentical Hybrid-map comparisons are material compiler work |
 | P2 | Generated term regions may remove too little work between expensive boundaries | Source-proven region restrictions; profitability unmeasured | Establish a useful region after admission cost is removed |
@@ -498,34 +504,27 @@ Sources: [`storage.rs`](../../crates/dreamvm-term/src/execution_word/region_set/
 [`ProcessHeap`](../../crates/dreamvm-gc/src/heap.rs)
 (`prepare_fragment_root_install`, `install_prepared_mailbox_cohort`).
 
-### P1: code publication prepares too much existing state
+### Addressed P1: code-publication snapshot copying
 
-The selected code owner publishes a coherent immutable successor snapshot.
-Current preparation copies existing dispatch, export, function and ETF
-collections before adding the incoming modules. Repeated small publications
-therefore perform work proportional to everything already published. In a
-sequence of roughly equal additions this can accumulate quadratic preparation,
-even though each incoming module is small.
+Historical no-op and full-boot caller profiles found repeated copying of the
+existing dispatch, export, function and ETF collections while preparing code
+publication. That source-level mechanism has since changed. Current
+`ModuleDispatchTable` snapshots share unchanged hash buckets and copy only
+buckets touched by an addition or replacement. The publication snapshot also
+clones Arc-backed entry sets, then publishes the complete prepared successor
+and advances the code-load epoch. The one-authority publication and failure
+atomicity contract remains intact.
 
-Current no-op and boot callers identify this path. No-op's key iteration has
-autoload and explicit-code parents through `commit_code_service_candidates`.
-Raw module preparation is small in rebuild; code publication must be treated
-as its own operation rather than called compiler startup generically.
+This addresses the specific repeated full-collection-copy finding. It does not
+establish a whole-operation performance gain or explain the current Mix gap:
+the integrated release rows do not isolate current bucket preparation from
+other compiler and startup work. Keep the gap unresolved unless a current
+caller profile identifies this changed-bucket path as material.
 
-**Question:** can an atomic successor publish reuse unchanged collection state
-or combine already available additions, instead of reconstructing the existing
-collections each time? Preserve one publication authority, version/generation
-custody, failure atomicity and current-reader retirement. A derived lookup aid
-must not become another code owner.
-
-**Stop condition:** measure the complete no-op/full-boot subjects after a
-bounded publication change. Stop optimizing key iteration itself: the caller
-selects existing-state reconstruction, and that is the structural question.
-
-Sources: [`code_service.rs`](../../crates/dreamvm-sched/src/code_service.rs)
-(`commit_code_service_candidates`) and
+Sources: [`ModuleDispatchTable`](../../crates/dreamvm-interp/src/lib.rs)
+(`try_insert_modules`) and
 [`module_registry.rs`](../../crates/dreamvm-sched/src/module_registry.rs)
-(`prepare_registration_batch`).
+(`ModulePublicationSnapshot`, `publish_code`).
 
 ### P2: cold admission needs an inexpensive refusal contract
 
@@ -804,8 +803,9 @@ Deferring scaling measurements does not defer those ownership obligations.
 2. Apply current Mix callers to the material writable/file-return/import and
    semantic boundaries. Identify actual replacement/refusal choices before
    another writer change. Do not use old dominance percentages.
-3. Address code-publication successor preparation for no-op/full boot. Keep
-   it separate from required raw parsing and from numeric worker performance.
+3. Leave the current Mix residual unresolved until current caller evidence
+   identifies a substantial complete-operation boundary. Historical full
+   collection copying in code publication is addressed in the current source.
 4. Recover one useful complete generated region with handles/effects and safe
    synchronous helpers. Keep the term experiment off; cheap refusal and
    admission are prerequisites for its promotion. Helper/call/Pending
