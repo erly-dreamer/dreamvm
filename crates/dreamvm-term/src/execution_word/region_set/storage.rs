@@ -94753,7 +94753,7 @@ mod tests {
                 DescriptorSlotGeneration::INITIAL,
             ),
         );
-        let mut owner = RegionSetOwner::build(
+        let owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young,
@@ -94780,8 +94780,9 @@ mod tests {
                     cold_capacity: 1,
                 },
             )
-            .ok()
-            .expect("reserve the exact seven-word writable alias tail");
+            .unwrap_or_else(|failure| {
+                panic!("reserve the writable alias tail: {:?}", failure.rejection)
+            });
         let mut owner = grown.owner;
         let roots = grown.roots;
         let before = owner.root_scan_identity(&domain.lease).unwrap();
