@@ -24,7 +24,7 @@ impl RegionSetGraphCopyCommitLoan<'_> {
     /// # Errors
     /// Returns a closed-domain or publication refusal before any write.
     #[doc(hidden)]
-    pub fn commit(mut self) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+    pub fn commit(self) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
         self.destination
             .validate_term_publication(self.lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
@@ -229,13 +229,6 @@ fn prepare_graph_copy_tail(
     if record_plans.len() != cold_descriptors {
         return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
     }
-    let vm = lease.vm_identity_domain();
-    if !target.marker().belongs_to_vm(&vm) {
-        return Err(RegionSetTermBuildRejection::TermDomain(
-            TermDomainClockRejection::DomainMismatch,
-        ));
-    }
-
     // The traversal is still an immutable current-source loan. Every target
     // word and start byte is checked before the canonical writer can publish.
     for index in descriptor.young_len..young_end {
@@ -253,6 +246,50 @@ fn prepare_graph_copy_tail(
         {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
+    }
+
+    // Match the generic plan's identity ordering: qualify every internal
+    // identity first, then retain external identities only after the complete
+    // cohort has passed this validation pass.
+    for node in &traversal.nodes {
+        match node.shape {
+            FragmentObjectShape::Pid => {
+                let identity = source_owner
+                    .with_owner_term_ref(node.word, |term| {
+                        term.with_pid(|identity| identity.internal_domain())
+                    })
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                if identity
+                    .is_some_and(|domain| !target.marker().belongs_to_vm(domain))
+                {
+                    return Err(RegionSetTermBuildRejection::PidIdentity);
+                }
+            }
+            FragmentObjectShape::Ref => {
+                let identity = source_owner
+                    .with_owner_term_ref(node.word, |term| {
+                        term.with_ordinary_ref(|identity| identity.internal_domain())
+                    })
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                if identity
+                    .is_some_and(|domain| !target.marker().belongs_to_vm(domain))
+                {
+                    return Err(RegionSetTermBuildRejection::RefIdentity);
+                }
+            }
+            FragmentObjectShape::Cons | FragmentObjectShape::Tuple => {}
+            _ => return Err(RegionSetTermBuildRejection::InvalidBuiltTerm),
+        }
+    }
+    let vm = lease.vm_identity_domain();
+    if !target.marker().belongs_to_vm(&vm) {
+        return Err(RegionSetTermBuildRejection::TermDomain(
+            TermDomainClockRejection::DomainMismatch,
+        ));
     }
 
     let mut node_words = BuildVec::new_in(capture_allocator());
@@ -376,12 +413,6 @@ fn prepare_graph_copy_tail(
                             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                        if identity
-                            .internal_domain()
-                            .is_some_and(|domain| !target.marker().belongs_to_vm(domain))
-                        {
-                            return Err(RegionSetTermBuildRejection::PidIdentity);
-                        }
                         let identity = identity
                             .retained_in(&vm)
                             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -401,12 +432,6 @@ fn prepare_graph_copy_tail(
                             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                        if identity
-                            .internal_domain()
-                            .is_some_and(|domain| !target.marker().belongs_to_vm(domain))
-                        {
-                            return Err(RegionSetTermBuildRejection::RefIdentity);
-                        }
                         let identity = identity
                             .retained_in(&vm)
                             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
