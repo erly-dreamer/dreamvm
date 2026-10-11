@@ -368,6 +368,69 @@ fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
 
 #[cfg(feature = "test-observability")]
 #[test]
+fn selected_nested_hybrid_comparison_accounts_semantic_slice_receipts() {
+    let (mut scheduler, owner) = scenario();
+    let function = scheduler
+        .atom_table()
+        .intern("nested_hybrid_eq")
+        .expect("intern nested Hybrid comparison");
+    let entry = scheduler.spawn_activated_module(
+        owner,
+        EntryPoint {
+            function,
+            args: Vec::new(),
+        },
+        SpawnOpts::default(),
+    );
+    let mut saw_full_semantic_slice = false;
+    let mut observed = None;
+    for _ in 0..DRIVE_BUDGET {
+        let continuation_live = scheduler.test_has_resident_yielding_bif(&entry);
+        let reductions_before = scheduler
+            .test_with_resident(&entry, |process| process.reductions)
+            .unwrap_or(0);
+        match scheduler.run_one() {
+            RunResult::Yielded(pid) if pid == entry => {
+                if continuation_live {
+                    let reductions_after = scheduler
+                        .test_with_resident(&entry, |process| process.reductions)
+                        .expect("yielded comparison remains resident");
+                    let receipt = reductions_after.saturating_sub(reductions_before);
+                    assert_eq!(
+                        receipt, 64,
+                        "the live nested-map comparison exhausts its supplied semantic slice"
+                    );
+                    saw_full_semantic_slice = true;
+                }
+            }
+            RunResult::Waiting(pid) if pid == entry => {
+                panic!("nested-map comparison must yield its semantic continuation")
+            }
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                observed = Some(decode_bool(value));
+                break;
+            }
+            RunResult::Exited(pid, reason, _) if pid == entry => {
+                panic!("selected Hybrid comparison exited abnormally: {reason:?}")
+            }
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("selected Hybrid comparison raised: {error:?}")
+            }
+            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
+                panic!("node terminated while driving selected Hybrid comparison")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(observed, Some(true));
+    assert!(
+        saw_full_semantic_slice,
+        "a live root-serviced semantic comparison must return its cumulative slice receipt"
+    );
+}
+
+#[cfg(feature = "test-observability")]
+#[test]
 fn selected_nested_hybrid_comparison_survives_collection_while_pair_is_live() {
     let (mut scheduler, owner) = scenario();
     let requester_function = scheduler
