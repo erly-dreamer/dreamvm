@@ -2969,6 +2969,16 @@ base extents, resume phase and paid debit stay in the original scalar control
 holder, which the whole interpreter transfer preserves intact. Completed
 native returns rejoin the ordinary return consumer once.
 
+The integer loan keeps its direct ProcessTermScope path. Term control also has
+a context-backed carrier that accepts the slot's original ProcessBifCtx only
+after checking its current process key, resident operations, and activated
+module against the same VM identity domain. Scalar term sites and tuple spans
+borrow its ProcessTermContext for one operation at a time; no dynamic heap
+borrow spans service calls. The scheduler still needs to pass that same
+ProcessBifCtx with its single lexical workspace and read allowance before this
+carrier can run. Until that join lands, this is entry plumbing, not an active
+execution route.
+
 The loan borrows the VM's existing code epoch atomic. Code publication and the
 existing trace-pattern barrier invalidate that epoch; ordinary signals retain
 the interpreter's bounded slot and reduction boundaries. It introduces no
