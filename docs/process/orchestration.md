@@ -227,6 +227,20 @@ one backend borrow, including hidden source-opening helpers; reentering the
 current context would conflict with its `RefCell` loan. Review the actual
 producer and consumer before claiming a setup reduction.
 
+Review every outcome of a retained producer when extracting its consumer
+driver. Fresh Luna review catches a rooted-hash shortcut that handles only
+hash capacity and completion, omitting child-root and other workspace
+requests. Keep one shared service and receipt loop. Root review also catches
+a new differential test silently passing when pinned OTP is absent; require
+the oracle before claiming coverage. The bounded Sol review finds no further
+custody defect in the repaired implementation.
+
+Assess a simpler design separately from its measured speed. Deleting an
+unnecessary conversion or clarifying custody can justify retention without
+a material gain, provided correctness and regression evidence support it.
+Keep the original experimental threshold and result visible; a design win
+does not establish the broader performance recovery goal.
+
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
 adjudicates conflicting findings, and verifies the combined result.

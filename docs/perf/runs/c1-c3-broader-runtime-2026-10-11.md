@@ -781,3 +781,25 @@ earlier capture omitted CPU attributes and supports no placement claim.
 No runtime, benchmark script, fixture or lock implementation changes occur.
 The normal frozen executable remains the product comparator; the warm target's
 latest release output is the separate frame-pointer diagnostic build.
+
+## Scoped semantic source loan qualification
+
+The runtime candidate through `0b5c58bc6` retains one lazy physical source
+and parent projection cache across comparison root service inside a bounded
+scheduler slice. Root views end before holder-vector mutation, and VM wire
+identity is refreshed per operation. ExactHash keeps its rooted producer;
+both producers use one scheduler progress, admission, and receipt driver.
+
+Fresh Luna review catches an initial hash shortcut that omits descendant-root
+and workspace-capacity outcomes. The repaired shared driver restores those
+outcomes. Bounded Sol medium review finds no further custody blocker through
+`1a24ba04d`, including the real compound-key map iteration fixture. Root review
+changes that fixture's oracle setup to fail loudly if pinned OTP is absent.
+
+Focused nextest passes the nested comparison receipt and live-collection
+laws, compound-key hash differential, Hybrid order, cross-side duplicate,
+shared DAG child, capacity rollback, and distinct-child postcollection laws.
+The external log is
+`/home/devuser/dream-main-disk/tmp/scoped-semantic-pair-focused-nextest-20261011.log`.
+The scheduler library check also passes. These are behavior qualifications;
+no performance result for this candidate is established yet.
