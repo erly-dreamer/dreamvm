@@ -28,9 +28,11 @@
 #   scripts/perf-subsystems.sh                      # default row set
 #   REPEAT=7 scripts/perf-subsystems.sh
 #   SUBSYSTEM_ROWS=counters_add scripts/perf-subsystems.sh
-#   SUBSYSTEM_ROWS=etf_encode,etf_decode scripts/perf-subsystems.sh
+#   SUBSYSTEM_ROWS=etf_roundtrip ETF_ITERS=1 REPEAT=1 scripts/perf-subsystems.sh
+#   SUBSYSTEM_ROWS=etf_encode,etf_decode ETF_ITERS=500 REPEAT=3 scripts/perf-subsystems.sh
 #   SUBSYSTEM_ROWS=all scripts/perf-subsystems.sh  # include ETF phase controls
 #   CPU_SET_S1=0 CPU_SET_S4=0-3 scripts/perf-subsystems.sh
+#   SUBSYSTEM_RAW_DIR=/path/to/raw scripts/perf-subsystems.sh
 #   DREAM_CLI_BIN=/path/dreamvm scripts/perf-subsystems.sh
 #   SOCK_COUNT=40 ETF_ITERS=2000 ... (per-row size overrides, see below)
 #
@@ -41,6 +43,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT_PHYSICAL="$(cd "$ROOT" && pwd -P)"
 cd "$ROOT"
 
 DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
@@ -91,8 +94,22 @@ if [[ -n "$CPU_SET_S1$CPU_SET_S4" ]]; then
 fi
 
 fail=0
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
+SUBSYSTEM_RAW_DIR="${SUBSYSTEM_RAW_DIR:-}"
+if [[ -n "$SUBSYSTEM_RAW_DIR" ]]; then
+    mkdir -p "$SUBSYSTEM_RAW_DIR"
+    raw_parent="$(cd "$SUBSYSTEM_RAW_DIR" && pwd -P)"
+    case "$raw_parent/" in
+        "$ROOT_PHYSICAL/"*)
+            echo "error: SUBSYSTEM_RAW_DIR must be outside the repository" >&2
+            exit 1
+            ;;
+    esac
+    tmp="$(mktemp -d "$raw_parent/run.XXXXXXXX")"
+    trap 'echo "subsystem raw outputs retained at: $tmp" >&2' EXIT
+else
+    tmp="$(mktemp -d)"
+    trap 'rm -rf "$tmp"' EXIT
+fi
 
 ALL_ROWS="$DEFAULT_SUBSYSTEM_ROWS etf_encode etf_decode"
 
@@ -112,6 +129,13 @@ for selected in ${SUBSYSTEM_ROWS//,/ }; do
         exit 1
     fi
 done
+
+if row_enabled etf_encode || row_enabled etf_decode; then
+    if [[ ! "$ETF_ITERS" =~ ^[1-9][0-9]*$ ]]; then
+        echo "error: ETF_ITERS must be a positive integer for ETF phase rows" >&2
+        exit 1
+    fi
+fi
 
 # Stage ONLY the subsystem fixtures into an isolated ebin. The flat fixtures
 # dir also holds kernel-colliding stubs (for example global.beam, a

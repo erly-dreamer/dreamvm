@@ -32,20 +32,35 @@ full sweep. A comma or space separates multiple names:
 SUBSYSTEM_ROWS=counters_add REPEAT=7 scripts/perf-subsystems.sh
 ```
 
-The opt-in ETF phase rows use the same nested term as `etf_roundtrip`:
+The opt-in ETF phase rows use the same nested term as `etf_roundtrip`. First
+run the strict round-trip oracle with one iteration, then time the phase rows:
 
 ```console
-SUBSYSTEM_ROWS=etf_encode,etf_decode REPEAT=5 scripts/perf-subsystems.sh
+SUBSYSTEM_ROWS=etf_roundtrip ETF_ITERS=1 REPEAT=1 scripts/perf-subsystems.sh
+SUBSYSTEM_ROWS=etf_encode,etf_decode ETF_ITERS=500 REPEAT=3 \
+  scripts/perf-subsystems.sh
 ```
 
 `etf_encode` repeats `term_to_binary/1` and checks the output size and ETF
 version prefix. `etf_decode` prepares one encoded binary, then repeats
 `binary_to_term/1` and checks the decoded top-level shape. Both report the
-iteration count. These are phase controls, not full-fidelity oracles; the
-unchanged `etf_roundtrip` row retains the strict CRC and equality check. The
-phase rows are excluded from the default sweep; `SUBSYSTEM_ROWS=all` includes
-them. With the default `ETF_ITERS=500`, each phase row should print
-`{85316,500,true}` on pinned OTP.
+iteration count. These checks are phase controls, not full-fidelity oracles;
+the preceding `etf_roundtrip` run checks the strict CRC and equality result
+`{85316,2588744882,true}` on the same fixture. The decoder phase includes one
+setup encode before its repeated decodes. With `ETF_ITERS=500`, each phase
+row should print `{85316,500,true}` on pinned OTP. Phase rows reject zero or
+non-positive `ETF_ITERS` values before running a measurement. They are
+excluded from the default sweep; `SUBSYSTEM_ROWS=all` includes them.
+
+By default, generated fixtures, certificates, and perf counter files live in
+a temporary directory that is removed at exit. Set `SUBSYSTEM_RAW_DIR` to an
+external directory to retain them. The script creates a unique `run.*`
+subdirectory there and leaves existing contents untouched:
+
+```console
+SUBSYSTEM_RAW_DIR=/path/outside/the/repository SUBSYSTEM_ROWS=etf_roundtrip \
+  ETF_ITERS=1 REPEAT=1 scripts/perf-subsystems.sh
+```
 
 Pin both the correctness and counter processes when collecting a focused
 host-local comparison. Each scheduler count has an independent CPU set so the
