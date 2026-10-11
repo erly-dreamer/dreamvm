@@ -5725,8 +5725,7 @@ pub(crate) struct ResidentMaterializationSeatForward {
     values: Vec<Option<PendingResidentMaterializationFlight>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
     inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
-    stateless_bifs: Vec<Option<dreamvm_interp::ResidentStatelessBifRequestTransferStorage>>,
-    inverse_stateless_bifs: Vec<Option<dreamvm_interp::ResidentStatelessBifRequestRestoreStorage>>,
+    stateless_bif: Option<dreamvm_interp::ResidentStatelessBifRequestTransferStorage>,
 }
 pub(crate) struct ResidentMaterializationSeatInverse {
     inverse_receives: Vec<ReceiveRemovalCustodyInverse>,
@@ -5735,7 +5734,7 @@ pub(crate) struct ResidentMaterializationSeatInverse {
     values: Vec<Option<PendingResidentMaterialization>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
     inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
-    stateless_bifs: Vec<Option<dreamvm_interp::ResidentStatelessBifRequestRestoreStorage>>,
+    stateless_bif: Option<dreamvm_interp::ResidentStatelessBifRequestRestoreStorage>,
 }
 impl ResidentMaterializationSeat {
     pub(crate) fn prepare_owner_transfer_storage(
@@ -5747,22 +5746,13 @@ impl ResidentMaterializationSeat {
         values
             .try_reserve_exact(self.0.capacity())
             .map_err(|_| TaskHolderRefusal::Allocation)?;
-        let mut stateless_bifs = Vec::new();
-        stateless_bifs
-            .try_reserve_exact(self.0.len())
-            .map_err(|_| TaskHolderRefusal::Allocation)?;
-        let mut inverse_stateless_bifs = Vec::new();
-        inverse_stateless_bifs
-            .try_reserve_exact(self.0.len())
-            .map_err(|_| TaskHolderRefusal::Allocation)?;
-        for value in &self.0 {
-            stateless_bifs.push(match value {
-                Some(PendingResidentMaterialization::StatelessBif(request)) => {
-                    Some(request.prepare_owner_transfer_storage(scope, lease)?)
-                }
-                _ => None,
-            });
-        }
+        assert!(self.0.len() <= 1, "materialization seat holds one purpose");
+        let stateless_bif = match self.0.first().and_then(Option::as_ref) {
+            Some(PendingResidentMaterialization::StatelessBif(request)) => {
+                Some(request.prepare_owner_transfer_storage(scope, lease)?)
+            }
+            _ => None,
+        };
         let mut inverse_boxes = Vec::new();
         inverse_boxes
             .try_reserve_exact(self.0.len())
@@ -5832,8 +5822,7 @@ impl ResidentMaterializationSeat {
             inverse_recipes,
             values,
             inverse_boxes,
-            stateless_bifs,
-            inverse_stateless_bifs,
+            stateless_bif,
         })
     }
     pub(crate) fn into_prepared_owner_transfer(
@@ -5854,15 +5843,15 @@ impl ResidentMaterializationSeat {
             mut inverse_boxes,
             forward_recipes,
             mut inverse_recipes,
-            stateless_bifs,
-            mut inverse_stateless_bifs,
+            mut stateless_bif,
         } = storage;
         assert!(values.is_empty() && inverse_boxes.is_empty());
         assert!(values.capacity() >= original.len() && inverse_boxes.capacity() >= original.len());
-        assert!(inverse_stateless_bifs.is_empty());
-        assert!(inverse_stateless_bifs.capacity() >= original.len());
+        assert!(
+            original.len() <= 1,
+            "materialization seat holds one purpose"
+        );
         assert_eq!(forward_recipes.len(), original.len());
-        assert_eq!(stateless_bifs.len(), original.len());
         assert_eq!(forward_containments.len(), original.len());
         assert_eq!(forward_destinations.len(), original.len());
         assert!(
@@ -5872,15 +5861,15 @@ impl ResidentMaterializationSeat {
             inverse_containments.is_empty() && inverse_containments.capacity() >= original.len()
         );
         assert!(inverse_recipes.is_empty() && inverse_recipes.capacity() >= original.len());
-        for ((((value, forward), containment), destinations), stateless_bif) in original
+        let mut inverse_stateless_bif = None;
+        for (((value, forward), containment), destinations) in original
             .drain(..)
             .zip(forward_recipes)
             .zip(forward_containments)
             .zip(forward_destinations)
-            .zip(stateless_bifs)
         {
             let mut receive = ReceiveRemovalCustodyInverse::default();
-            let mut stateless_bif_inverse = None;
+            let stateless_bif_forward = stateless_bif.take();
             let (value, inverse, recipe_inverse, containment_inverse, destination_inverse) =
                 match value {
                     Some(value) => {
@@ -5894,8 +5883,8 @@ impl ResidentMaterializationSeat {
                             forward,
                             containment,
                             destinations,
-                            stateless_bif,
-                            &mut stateless_bif_inverse,
+                            stateless_bif_forward,
+                            &mut inverse_stateless_bif,
                             &mut receive,
                         );
                         (
@@ -5910,7 +5899,7 @@ impl ResidentMaterializationSeat {
                         assert!(
                             forward.is_none() && containment.is_none() && destinations.is_none()
                         );
-                        assert!(stateless_bif.is_none());
+                        assert!(stateless_bif_forward.is_none());
                         (None, None, None, None, None)
                     }
                 };
@@ -5920,8 +5909,8 @@ impl ResidentMaterializationSeat {
             inverse_containments.push(containment_inverse);
             inverse_destinations.push(destination_inverse);
             inverse_receives.push(receive);
-            inverse_stateless_bifs.push(stateless_bif_inverse);
         }
+        assert!(stateless_bif.is_none());
         (
             ResidentMaterializationSeatFlight(values),
             ResidentMaterializationSeatInverse {
@@ -5931,7 +5920,7 @@ impl ResidentMaterializationSeat {
                 values: original,
                 inverse_boxes,
                 inverse_recipes,
-                stateless_bifs: inverse_stateless_bifs,
+                stateless_bif: inverse_stateless_bif,
             },
         )
     }
@@ -5946,19 +5935,13 @@ impl ResidentMaterializationSeatFlight {
         values
             .try_reserve_exact(self.0.capacity())
             .map_err(|_| TaskHolderRefusal::Allocation)?;
-        let mut stateless_bifs = Vec::new();
-        stateless_bifs
-            .try_reserve_exact(self.0.len())
-            .map_err(|_| TaskHolderRefusal::Allocation)?;
-        for value in &self.0 {
-            stateless_bifs.push(
-                value
-                    .as_ref()
-                    .map(|value| value.prepare_stateless_bif_owner_restore_storage(scope, lease))
-                    .transpose()?
-                    .flatten(),
-            );
-        }
+        assert!(self.0.len() <= 1, "materialization seat holds one purpose");
+        let stateless_bif = match self.0.first().and_then(Option::as_ref) {
+            Some(value @ PendingResidentMaterializationFlight::StatelessBif(_)) => {
+                value.prepare_stateless_bif_owner_restore_storage(scope, lease)?
+            }
+            _ => None,
+        };
         let mut inverse_boxes = Vec::new();
         inverse_boxes
             .try_reserve_exact(self.0.len())
@@ -6030,7 +6013,7 @@ impl ResidentMaterializationSeatFlight {
             inverse_recipes,
             values,
             inverse_boxes,
-            stateless_bifs,
+            stateless_bif,
         })
     }
     pub(crate) fn into_prepared_owner_restore(
@@ -6044,20 +6027,17 @@ impl ResidentMaterializationSeatFlight {
             mut values,
             inverse_boxes,
             inverse_recipes,
-            stateless_bifs,
+            mut stateless_bif,
         } = storage;
         assert!(values.is_empty());
+        assert!(self.0.len() <= 1, "materialization seat holds one purpose");
         assert!(values.capacity() >= self.0.len());
         assert_eq!(inverse_boxes.len(), self.0.len());
         assert_eq!(inverse_recipes.len(), self.0.len());
         assert_eq!(inverse_containments.len(), self.0.len());
         assert_eq!(inverse_destinations.len(), self.0.len());
         assert_eq!(inverse_receives.len(), self.0.len());
-        assert_eq!(stateless_bifs.len(), self.0.len());
-        for (
-            (((((value, inverse), recipes), containment), destinations), mut receive),
-            stateless_bif,
-        ) in self
+        for (((((value, inverse), recipes), containment), destinations), mut receive) in self
             .0
             .into_iter()
             .zip(inverse_boxes)
@@ -6065,15 +6045,15 @@ impl ResidentMaterializationSeatFlight {
             .zip(inverse_containments)
             .zip(inverse_destinations)
             .zip(inverse_receives)
-            .zip(stateless_bifs)
         {
+            let stateless_bif_restore = stateless_bif.take();
             let value = match value {
                 Some(value) => Some(value.restore(
                     inverse,
                     recipes,
                     containment,
                     destinations,
-                    stateless_bif,
+                    stateless_bif_restore,
                     &mut receive,
                 )),
                 None => {
@@ -6082,13 +6062,14 @@ impl ResidentMaterializationSeatFlight {
                             && recipes.is_none()
                             && containment.is_none()
                             && destinations.is_none()
-                            && stateless_bif.is_none()
+                            && stateless_bif_restore.is_none()
                     );
                     None
                 }
             };
             values.push(value);
         }
+        assert!(stateless_bif.is_none());
         ResidentMaterializationSeat(values)
     }
 }
