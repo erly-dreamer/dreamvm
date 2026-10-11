@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-11T05:30:46Z"
-git_commit       = "ecf858cc891786d03a9b721750973a0a38aa4dea"
+generated_at     = "2026-10-11T06:02:43Z"
+git_commit       = "f1d1e29efb8e0f315f757180a9c433dfda1b1b2a"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -357,7 +357,7 @@ select_arity_test = "1371237069ede47193586363787e23fa190fffaa8fe6035146b2e16e664
 selected_call_trace = "92a8b23fea4c234fde511cf7b089e5be409403aebb13c24fa26ddf97438c7506"
 selected_call_trace_peer = "5f2b6bf03cb166b7d2d32a74c7d2a38dfee64c30825eb775e95db9c8f1511442"
 selected_ceil_oracle = "9813d0dfa23652de18c22462b4c2e47aa2e0a42c4da03980e9b54ac5f97d8902"
-selected_counters_magic_ref = "e975ff5545cd2f7b1c21d2e3a5ebe3214f5522d8912ceb834bd269ee43e6cb3a"
+selected_counters_magic_ref = "6895e27b43ffc673ea1e65f601cc5b6052256088fd5db03f303962d18256ded4"
 selected_custom_tracer = "e5228a65de3c9881f64a7fca0a490d969b63132dbc56e0b9d88abdbe14947799"
 selected_exception_trace = "46badf0124612f73ba511af9739abd5706c65564d5644c1c117aabbbef2eed0b"
 selected_inbox_timer_authority = "d6f78dbb43d3ce6479379651511fd914ffcaf7696090ff00752ac812e3f0ed04"
@@ -391,7 +391,7 @@ statem_state_timeout_postpone = "ff75f85b18489bc8df2dd03dc55600864a2a7eab59b0167
 statistics_profile_probe = "dd912f1f44b93a7b55a27deaadc8655f72df52182890e280b142d49a8c647dd0"
 string_differential = "67f3e65ac86b494b0ba725c0ee612171a76df0ecb9d21436c183c34cc63d3bc1"
 subsys_binparse = "16ea442354e145df6db33a3d1b047d6a7951ac472b77cab57fbac5dc455a2ee9"
-subsys_counters = "5c70e9d35cd2b4c88f2d4149382bace5f2955abc9c4d04ae4b6fd8125a091389"
+subsys_counters = "5eb283dfeedb766725dac5e19ff0ebc34551315a615a89d089112ede8847566c"
 subsys_etf = "0748a94e76dd2a1d13e6ce3f9e7f900c24ef1afecc0199782650b9432a4395b0"
 subsys_socket = "d2bd8b6f44271e80ba09202a14eca1aa060304e2e26ad16724c9f401a41d0234"
 subsys_timers = "30df41dabff485192f5b69f2b64d05e51abfcd23722015ec5449df8a739f0f9d"
