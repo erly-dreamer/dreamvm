@@ -603,6 +603,14 @@ percent inclusive and preparation 6.05 percent inside it. These parent/child
 shares overlap. They select complete writable/result-publication operations;
 they do not restore the historical 26.97-percent diagnosis.
 
+A bounded three-round Mix comparison also rejected the lazy full-plan term
+storage cut as a useful complete-operation optimization. On CPU 2, rebuild
+medians were 40.127 and 40.109 seconds, and no-op medians were 4.168 and
+4.152 seconds; the sample ranges overlap. The production delta was confined
+to term storage. These rows do not justify further cold-directory tuning;
+the exact sample and artifact-set checks are in the [current performance
+record](status.md).
+
 One concrete ETS route reaches the fused imported-result builder. A selected
 lookup retains table rows as `OwnedTerm` roots, then wraps those roots in a
 result list. The scheduler passes that cohort and plan through its existing

@@ -515,6 +515,24 @@ current GC or construction attribution. Raw
 data and reports remain external under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
 
+### Lazy term full-plan comparison
+
+Three-round `perf-macro.sh` runs compared the retained ordinary CallExt binary
+with a normal-release candidate containing the lazy full-plan term-storage
+change. The production source delta was confined to term storage; the
+interpreter delta added test coverage. Both runs used CPU 2, one scheduler, and
+the pinned OTP 29.0.5 oracle. Rebuild medians were 40.127 s and 40.109 s;
+no-op medians were 4.168 s and 4.152 s. Their DREAM sample ranges overlap:
+40.087 to 40.139 s versus 40.109 to 40.155 s for rebuild, and 4.166 to
+4.170 s versus 4.146 to 4.167 s for no-op. These wall-clock samples show no
+measurable Mix improvement. Each run compiled the same two application
+sources, passed the expected module and artifact-set checks, and verified that
+each no-op compiled zero sources and preserved its preceding manifest. The
+script checks the artifact set, not byte identity of DREAM and OTP BEAM files.
+The boot proxy compares different subjects and is not subtracted. Executables
+and complete raw logs are retained outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/lazyterm-37436fcf/`.
+
 ### Paired resident-root admission
 
 The paired semantic-root path was measured with the ordinary release built at
