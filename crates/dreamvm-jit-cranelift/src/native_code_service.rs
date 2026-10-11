@@ -4782,10 +4782,7 @@ mod tests {
         assert!(service.observe_cold_integer_entry(&fresh, other, 1));
     }
 
-    #[cfg(all(
-        feature = "execution-word-jit",
-        feature = "scoped-term-control-jit",
-    ))]
+    #[cfg(all(feature = "execution-word-jit", feature = "scoped-term-control-jit",))]
     #[test]
     fn cold_term_no_definitions_only_suppresses_its_exact_head() {
         let mut bifs = BifTable::new();
@@ -4812,26 +4809,11 @@ mod tests {
         let product = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
 
         for _ in 0..7 {
-            assert!(!service.observe_cold_product_entry(
-                &callable,
-                unsupported,
-                2,
-                product,
-            ));
+            assert!(!service.observe_cold_product_entry(&callable, unsupported, 2, product,));
         }
-        assert!(service.observe_cold_product_entry(
-            &callable,
-            unsupported,
-            2,
-            product,
-        ));
-        let request = service.request_term_head(
-            &module,
-            unsupported,
-            2,
-            &bifs,
-            declaration(plan.limits()),
-        );
+        assert!(service.observe_cold_product_entry(&callable, unsupported, 2, product,));
+        let request =
+            service.request_term_head(&module, unsupported, 2, &bifs, declaration(plan.limits()));
         assert!(matches!(
             &request,
             NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
@@ -4839,19 +4821,9 @@ mod tests {
         service.observe_cold_product_result(&callable, unsupported, 2, &request, product);
 
         for _ in 0..7 {
-            assert!(!service.observe_cold_product_entry(
-                &callable,
-                supported,
-                2,
-                product,
-            ));
+            assert!(!service.observe_cold_product_entry(&callable, supported, 2, product,));
         }
-        assert!(service.observe_cold_product_entry(
-            &callable,
-            supported,
-            2,
-            product,
-        ));
+        assert!(service.observe_cold_product_entry(&callable, supported, 2, product,));
         {
             let state = lock(&service.inner.state);
             assert_eq!(state.cold_entries.iter().flatten().count(), 2);
