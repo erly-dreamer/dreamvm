@@ -90779,6 +90779,296 @@ mod tests {
     }
 
     #[test]
+    fn real_call_ext_promoted_build_rewrites_operands_before_replay() {
+        fn publish_plan(
+            heap: &mut dreamvm_gc::ProcessHeap,
+            lease: &dreamvm_term::SchedulerTermLease,
+            process: &mut Process,
+            plan: PreparedTermBuildPlan,
+            destination: usize,
+        ) {
+            let root_count = process.x_regs.len();
+            let built = heap.with_term_scope(|mut scope| {
+                let root_map = dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                    root_count,
+                    Box::new([]),
+                )
+                .unwrap();
+                scope
+                    .prepare_term_build(
+                        lease,
+                        plan,
+                        root_map,
+                        |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                        |_| {
+                            let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                            for root in &mut process.x_regs {
+                                roots.push(root);
+                            }
+                            Ok::<_, core::convert::Infallible>(roots)
+                        },
+                    )
+                    .expect("fixture input fits its initial process heap")
+                    .build()
+                    .expect("fixture input publishes into the process heap")
+                    .into_parts()
+                    .0
+            });
+            built.publish_into(&mut process.x_regs[destination]);
+        }
+
+        const FILLER_ARITY: usize = 2_100;
+        const INPUT_LENGTH: usize = 900;
+
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("list_to_tuple_selected"),
+            &bifs,
+        );
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name: erly_symbols::Atom::known("list_to_tuple_selected"),
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        let providers = ProcessBifTable::new();
+        let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+            Arc::clone(&atoms),
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+            dreamvm_process::ProcessLimit::DEFAULT,
+            domain.clone(),
+            activation._term_owner.acquire_scheduler_lease().unwrap(),
+        );
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 4_096)
+                .unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
+        });
+        process.ip = module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known("convert"), 1)
+            .unwrap();
+        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.fcalls = 100;
+        struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for RegistryRestore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        let vm = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+                Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                domain.clone(),
+            )
+            .expect("qualified test VM registry in the fixture identity domain"),
+        );
+        dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
+
+        let filler = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut values = Vec::with_capacity(FILLER_ARITY);
+            for index in 0..FILLER_ARITY {
+                values.push(builder.small((index % 100) as i64)?);
+            }
+            let tuple = builder.tuple(&values)?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        publish_plan(&mut heap, &activation.lease, &mut process, filler, 3);
+        process.x_regs[3] = process.nil_word;
+
+        let input = PreparedTermBuildPlan::build(0, |builder, _| {
+            let mut tail = builder.nil()?;
+            for value in (0..INPUT_LENGTH).rev() {
+                let value = builder.small(value as i64)?;
+                tail = builder.cons(value, tail)?;
+            }
+            builder.select_result(tail)
+        })
+        .unwrap();
+        publish_plan(&mut heap, &activation.lease, &mut process, input, 0);
+        let original_input = process.x_regs[0];
+
+        let (request, invocation, inline_invocations, direct_completions) =
+            heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+                context.term_context = Some(&terms);
+                context.vm_registries = Some(&vm);
+                let mut dispatcher = test_dispatcher::<LatencyPolicy>(
+                    &mut process,
+                    &module,
+                    &bifs,
+                    Some(&mut context),
+                )
+                .with_preemptible(false);
+                let Err(InterpError::StatelessBifSettlementReady {
+                    request,
+                    invocation,
+                }) = dispatcher.run_slot()
+                else {
+                    panic!("the real list_to_tuple CallExt retains its prepared build miss")
+                };
+                (
+                    request,
+                    invocation,
+                    dispatcher.test_inline_stateless_bif_invocations,
+                    dispatcher.test_inline_stateless_bif_direct_completions,
+                )
+            });
+
+        assert_eq!(inline_invocations, 1, "the actual BIF callback ran once");
+        assert_eq!(
+            direct_completions, 0,
+            "the rooted build promotes to its holder"
+        );
+        assert_eq!(process.x_regs[0], original_input);
+        let before_holder_input = process.resident_stateless_bif.as_ref().unwrap().arguments[0];
+        assert_eq!(before_holder_input, original_input);
+        let target = process
+            .prepare_resident_stateless_bif(&request)
+            .expect("the exact promoted request still owns its CallExt holder");
+
+        let (pending, retained_pins) = match invocation {
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnPreparedBuild(pending),
+                retained_pins,
+            } => (pending, retained_pins),
+            _ => panic!("list_to_tuple retains the original prepared tail miss"),
+        };
+        assert!(
+            retained_pins.iter().all(Option::is_none),
+            "the prepared tail receipt owns every selected element pin"
+        );
+
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: process.x_regs.len(),
+            y_extent: process.y_stack.len(),
+        };
+        let counts = process.execution_root_counts(lifecycle, false);
+        assert_eq!(
+            counts.get(InterpreterExecutionRootRole::ResidentStatelessBif),
+            2,
+            "the complete interpreter inventory includes the holder argument and result"
+        );
+        let root_count = counts.counts.iter().sum();
+        // This isolated interpreter process has no scheduler-owned message
+        // roots. The owner replacement below uses the complete interpreter
+        // visitor, including the published BIF holder. It proves root movement
+        // before terminal installation, without claiming a GC collection.
+        let built = heap.with_term_scope(|mut scope| {
+            let prepared = scope
+                .prepare_term_tail_build_with_inventory(&activation.lease, pending, |admission| {
+                    let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                    process.visit_execution_roots_mut(
+                        lifecycle,
+                        |_, root| {
+                            admission
+                                .admit(*root)
+                                .expect("each interpreter root belongs to this owner");
+                            roots.push(root);
+                        },
+                        |_, _, _, _, _| {},
+                        |_, _, _, _| {},
+                        |_, _, _, _, _| {},
+                        |_, _, _, _, _, _| {},
+                    );
+                    Ok::<_, core::convert::Infallible>(roots)
+                })
+                .expect("the original pending recipe rebinds to the complete root prefix");
+            prepared
+                .build()
+                .expect("owner replacement rewrites roots before publishing the tuple")
+                .into_parts()
+                .0
+        });
+        let moved_holder_input = process.resident_stateless_bif.as_ref().unwrap().arguments[0];
+        assert_ne!(process.x_regs[0], original_input, "the source list moved");
+        assert_ne!(
+            moved_holder_input, before_holder_input,
+            "the holder operand moved"
+        );
+        assert_eq!(process.x_regs[0], moved_holder_input);
+
+        let (final_word, replay_invocations, final_fcalls) = heap.with_term_scope(|mut scope| {
+            process
+                .finish_resident_stateless_bif_return_build(target, built)
+                .expect("the collected result installs into the original holder");
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+            context.term_context = Some(&terms);
+            context.vm_registries = Some(&vm);
+            let mut dispatcher =
+                test_dispatcher::<LatencyPolicy>(&mut process, &module, &bifs, Some(&mut context))
+                    .with_preemptible(false);
+            let result = dispatcher
+                .run_slot()
+                .expect("canonical CallExt replay consumes the already-produced terminal");
+            (
+                result,
+                dispatcher.test_inline_stateless_bif_invocations,
+                dispatcher.process.fcalls,
+            )
+        });
+        assert_eq!(
+            replay_invocations, 0,
+            "same-IP settlement does not replay the BIF body"
+        );
+        assert_eq!(
+            100 - final_fcalls,
+            3,
+            "CallExt, list_to_tuple, and Return debit once"
+        );
+        let (outer_arity, tuple_arity, first, last) = heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            terms
+                .with_term_ref(final_word, &mut |outer| {
+                    let outer_arity = outer.tuple_arity().unwrap();
+                    let tuple_arity = outer
+                        .with_tuple_element(1, |tuple| tuple.tuple_arity().unwrap())
+                        .unwrap();
+                    let first = outer
+                        .with_tuple_element(1, |tuple| {
+                            tuple
+                                .with_tuple_element(0, |value| value.as_small().unwrap())
+                                .unwrap()
+                        })
+                        .unwrap();
+                    let last = outer
+                        .with_tuple_element(1, |tuple| {
+                            tuple
+                                .with_tuple_element(INPUT_LENGTH - 1, |value| {
+                                    value.as_small().unwrap()
+                                })
+                                .unwrap()
+                        })
+                        .unwrap();
+                    (outer_arity, tuple_arity, first, last)
+                })
+                .unwrap()
+        });
+        assert_eq!(outer_arity, Some(2));
+        assert_eq!(tuple_arity, Some(INPUT_LENGTH));
+        assert_eq!(first, Some(0));
+        assert_eq!(last, Some((INPUT_LENGTH - 1) as i64));
+    }
+
+    #[test]
     fn real_bitwise_and_arithmetic_context_invocations_preserve_original_outcomes() {
         let atoms = Arc::new(make_atom_table());
         let bifs = BifTable::new();
