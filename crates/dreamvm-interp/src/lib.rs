@@ -90739,7 +90739,7 @@ mod tests {
             )
             .expect("qualified test VM registry in the fixture identity domain"),
         );
-        dreamvm_bif_erlang::set_current_vm(vm);
+        dreamvm_bif_erlang::set_current_vm(Arc::clone(&vm));
 
         let (final_fcalls, inline_invocations, direct_completions) =
             heap.with_term_scope(|mut scope| {
@@ -90747,6 +90747,7 @@ mod tests {
                 let expected = right;
                 let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
                 context.term_context = Some(&terms);
+                context.vm_registries = Some(&vm);
                 let mut dispatcher = test_dispatcher::<LatencyPolicy>(
                     &mut process,
                     &module,
