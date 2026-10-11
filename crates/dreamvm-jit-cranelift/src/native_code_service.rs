@@ -3787,7 +3787,7 @@ mod tests {
             crate::execution_word_lowering::term_invocation::test_observation::snapshot();
         assert_eq!(
             operations.call_ext_completed, 1,
-            "++/2 completed in generated control"
+            "++/2 completed in generated control: {operations:?}"
         );
         assert_eq!(
             operations.call_ext_handoffs, 1,
