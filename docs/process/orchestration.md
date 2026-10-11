@@ -21,6 +21,9 @@ tasks touch the same crate, public API, generated file, or design decision.
   accepting a populated target as warm. Do not bypass
   `scripts/agent-pool-reset.sh` by copying a target directory manually.
 - Existing worktree changes belong to their author. Inspect and preserve them.
+- In a shared checkout, the integrator owns the Git index and commits. Restore
+  historical files with `git restore --source REF --worktree`, since
+  `git checkout REF -- PATH` also stages them for the next commit.
 - A result is not accepted until its integrated candidate passes the required
   checks. Intermediate branch checkpoints may be incomplete or known-red.
 - Runtime authority replacements follow ADR 0048. Workers may prepare
@@ -98,6 +101,12 @@ the narrow forced-allocation-retry law before accepting the result; source
 review and a compiled consumer do not establish exercised retry behavior.
 Keep routine admission lookup review with Luna when exact generation,
 product and Pending/refusal laws cover the changed boundary.
+
+After the behavior law passes, measure the maintained workload on frozen
+ordinary and candidate products against pinned OTP. Put the CPU threshold and
+deletion stop condition in the outcome brief. A green narrow law does not
+establish full-workload activation or performance; reject and delete the
+candidate when paired complete-operation evidence does not meet that threshold.
 
 Use the production work budget in an integration law before designing a
 semantic cache. A helper-only cache law can pass while the real operation has

@@ -252,8 +252,55 @@ reason, and the complete public BIF and fixture frames. OTP's ambient
 that comparison; full stacks remain available in failure diagnostics.
 Fresh Luna review catches the initially missing exception opcode debit;
 targeted Sol medium finds no additional custody defect after correction.
-Same-source ordinary and scoped-feature full counter measurements remain
-pending, and the scoped feature remains disabled by default.
+The maintained full `counters_add` row was measured on copied ordinary and
+scoped release binaries from the same frozen runtime cut, with four workers
+and three million updates each. Five repetitions used CPU 2 for +S1 and CPUs
+2 through 5 for +S4. Every DREAM and pinned OTP 29.0.5 answer was
+`{4,3000000,12000000}`. The script subtracts the same VM and scheduler-count
+boot instructions and cycles from each row.
+
+| +S | Ordinary DREAM / OTP ins, cyc | Scoped DREAM / OTP ins, cyc |
+| --- | ---: | ---: |
+| 1 | 254.008 B / 105.328 B; 2.884 B / 0.933 B | 273.812 B / 103.111 B; 2.884 B / 0.938 B |
+| 4 | 254.197 B / 126.356 B; 2.886 B / 0.832 B | 274.206 B / 129.608 B; 2.885 B / 0.809 B |
+
+The ordinary row remains about 88x slower than OTP by instructions at both
+scheduler counts, and about 113x / 152x by cycles at +S1 / +S4. The scoped
+row is about 95x by instructions and 110x / 160x by cycles.
+Boot shares were 3% for DREAM and 20% for OTP by instruction count. A bounded
+CPU 2 +S1 replay retained task-clock and confirmed the same answer. Net
+task-clock was 20.575 s DREAM and 0.1866 s OTP for ordinary, and 20.129 s
+DREAM and 0.1864 s OTP for scoped. The ordinary replay's instruction and
+cycle counts matched the script row within 0.1%. At +S4, raw task-clock with
+the same-S boot subtracted was 25.048 s DREAM and 0.1691 s OTP for ordinary,
+and 25.654 s DREAM and 0.1619 s OTP for scoped.
+
+For task-clock, each cell below gives raw DREAM / OTP CPU seconds, boot CPU
+seconds, then net CPU seconds. The ordinary +S1 value comes from the bounded
+direct replay; the other values come from the retained script samples.
+
+| +S | Ordinary raw; boot; net | Scoped raw; boot; net |
+| --- | ---: | ---: |
+| 1 | 21.197 / 0.258; 0.622 / 0.071; 20.575 / 0.1866 | 20.893 / 0.257; 0.763 / 0.071; 20.129 / 0.1864 |
+| 4 | 25.725 / 0.261; 0.677 / 0.092; 25.048 / 0.1691 | 26.434 / 0.257; 0.780 / 0.095; 25.654 / 0.1619 |
+
+The bounded +S1 replay also included the available frozen 2f ordinary binary
+on the same fixture and CPU. Its net task-clock, instructions and cycles were
+20.332 s, 249.655 B and 103.982 B, against 20.575 s, 253.975 B and 105.234 B
+for the current ordinary binary. The same replay measured OTP at 0.1866 s,
+2.884 B instructions and 0.944 B cycles net. The current ordinary binary is
+slightly slower than the 2f reference on this subject. In the separate
+fixed-script campaigns, scoped versus same-source ordinary is -2.2% task
+clock, -2.0% cycles and +7.8% instructions at +S1, and +2.4% task clock,
++2.6% cycles and +7.9% instructions at +S4. These are not interleaved causal
+comparisons.
+The full row does not establish that its iterations select the generated
+counter entry. The narrow invocation laws prove correctness at their fixture
+boundary, not full-workload activation. These rows demonstrate no useful
+complete-operation CPU gain, so the ABI 3.1 candidate and ordinary
+holderless `DirectCountersAdd` cut are rejected. Binary hashes, exact replay
+commands, frozen inputs and raw measurements remain outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/counters-direct-6a7f256a6-20261011/`.
 
 The ETF phase controls were measured with the frozen shared-generation
 executable and pinned OTP 29.0.5 on CPU 2, with three repetitions at `+S1`.
