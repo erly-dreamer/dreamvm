@@ -99857,11 +99857,12 @@ impl ResidentStatelessBifRequestTransfer {
         ResidentStatelessBifRequestRestoreStorage,
         dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
     > {
-        let inverse = crate::resident_owner_transfer::Custody::prepare_restore(
-            &self.inner,
-            scope,
-            lease,
-        )?;
+        let inverse =
+            <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::prepare_restore(
+                &self.inner,
+                scope,
+                lease,
+            )?;
         Ok(ResidentStatelessBifRequestRestoreStorage { inverse })
     }
 
@@ -99875,7 +99876,11 @@ impl ResidentStatelessBifRequestTransfer {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
-        crate::resident_owner_transfer::Custody::validate_restore(&self.inner, scope, lease)
+        <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::validate_restore(
+            &self.inner,
+            scope,
+            lease,
+        )
     }
 
     /// Restore the exact request after its target owner has been installed.
