@@ -1960,6 +1960,7 @@ dependencies = [
  "proptest",
  "rustler",
  "serde",
+ "sha2",
  "smallvec",
  "stacker",
  "stats_alloc",

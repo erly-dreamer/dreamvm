@@ -1081,13 +1081,12 @@ impl BifTable {
         let Some(entry) = self.entry_view(bif) else {
             return false;
         };
+        let callback: dreamvm_bif_traits::BifFn =
+            crate::counters::bif_counters_add_selected_shim;
         entry.module == "counters"
             && entry.function == "add"
             && entry.arity == 3
-            && std::ptr::fn_addr_eq(
-                entry.func,
-                crate::counters::bif_counters_add_selected,
-            )
+            && std::ptr::fn_addr_eq(entry.func, callback)
     }
 
     /// Evaluate one selected stateless reduction cost against the exact
