@@ -332,18 +332,29 @@ that pinned OTP lowers `append/2` through non-tail
 original second argument synchronously. The law exercises `Dispatcher::run_slot`
 and checks one inline invocation, one direct completion, the returned original
 argument and the three source reductions. This route check does not prove
-promotion through collection.
+root promotion; the following law covers the holder movement boundary.
 
-**Proof and stop condition:** add a promoted escaping result whose operands are
-rewritten by collection before canonical settlement. Exercise every fallible
-admission before callback and show post-callback promotion uses only reserved
-storage. Check exact source debit, BIF cost, extra reductions, breakpoint
-retry, and no callback replay. Compare the complete maintained append row
-against the nearest normal product, with counters as a non-regression control.
-Keep the cut only if the append improvement repeats beyond run spread and is
-useful for the complete operation. Reject it if the debit/retry join cannot be
-made exact, promotion can fail after effect, or the complete workload does not
-improve beyond measurement spread.
+The promoted-build law enters `list_to_tuple_selected:convert/1` and requires
+the actual `ReturnPreparedBuild` result. It rebuilds the pending result through
+the canonical term-tail inventory path with `execution_root_counts` and
+`Process::visit_execution_roots_mut`, including both X0 and the published BIF
+holder argument. Both roots visibly change before `finish` installs the result.
+The next real dispatcher slot consumes the terminal without another callback;
+the law checks the `{value, Tuple}` shape and the three CallExt, BIF, and Return
+reductions. This is owner-replacement relocation through the complete
+interpreter root prefix, not a GC event. The isolated interpreter process has
+no scheduler-owned message roots, so the law does not establish their
+participation in a scheduler collection.
+
+**Proof and stop condition:** the interpreter-level promoted-result law covers
+holder argument movement, result shape, exact callback count, replay count, and
+this fixture's debit. Scheduler-owned roots and an actual scheduler collection
+remain outside that law. Keep the cut only if admission and promotion failures
+remain exact and the complete append improvement repeats beyond run spread.
+Compare the maintained append row against the nearest normal product, with
+counters as a non-regression control. Reject the cut if the debit/retry join
+cannot be made exact, promotion can fail after effect, or the complete workload
+does not improve beyond measurement spread.
 
 **Bounded diagnostic result:** three interleaved pairs of the existing
 five-million-call `callext_bif` row passed its pinned OTP answer check. The
