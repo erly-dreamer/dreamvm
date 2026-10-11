@@ -106,6 +106,9 @@ std::thread_local! {
     static COUNTER_LOOP_SCOPE_SUCCESSES: std::cell::Cell<u64> = const {
         std::cell::Cell::new(0)
     };
+    static COUNTER_LOOP_AFTER_EFFECT_YIELDS: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
     static COUNTER_LOOP_SCOPE_REFUSAL: std::cell::RefCell<Option<String>> = const {
         std::cell::RefCell::new(None)
     };
@@ -122,6 +125,7 @@ pub(crate) struct CounterLoopTestObservation {
     binding_successes: u64,
     run_invocations: u64,
     scope_successes: u64,
+    pub(in crate::native_code_service) after_effect_yields: u64,
     scope_refusal: Option<String>,
 }
 
@@ -135,6 +139,7 @@ pub(crate) fn reset_counter_loop_test_observation() {
     COUNTER_LOOP_BINDING_SUCCESSES.set(0);
     COUNTER_LOOP_RUN_INVOCATIONS.set(0);
     COUNTER_LOOP_SCOPE_SUCCESSES.set(0);
+    COUNTER_LOOP_AFTER_EFFECT_YIELDS.set(0);
     COUNTER_LOOP_SCOPE_REFUSAL.with(|refusal| refusal.replace(None));
 }
 
@@ -149,6 +154,7 @@ pub(crate) fn counter_loop_test_observation() -> CounterLoopTestObservation {
         binding_successes: COUNTER_LOOP_BINDING_SUCCESSES.get(),
         run_invocations: COUNTER_LOOP_RUN_INVOCATIONS.get(),
         scope_successes: COUNTER_LOOP_SCOPE_SUCCESSES.get(),
+        after_effect_yields: COUNTER_LOOP_AFTER_EFFECT_YIELDS.get(),
         scope_refusal: COUNTER_LOOP_SCOPE_REFUSAL.with(|refusal| refusal.borrow().clone()),
     }
 }
@@ -1118,6 +1124,16 @@ fn run_counter_loop<'store>(
             }
         })
     };
+    #[cfg(test)]
+    if result.as_ref().is_ok_and(|result| {
+        matches!(
+            result.outcome.as_ref(),
+            Some(dreamvm_interp::NativeCounterLoopOutcome::YieldAfterEffect)
+        )
+    }) {
+        COUNTER_LOOP_AFTER_EFFECT_YIELDS
+            .set(COUNTER_LOOP_AFTER_EFFECT_YIELDS.get().saturating_add(1));
+    }
     #[cfg(test)]
     match &result {
         Ok(_) => {

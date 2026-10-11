@@ -13,6 +13,9 @@ std::thread_local! {
     static COMMITTED_COUNTER_CALLS: std::cell::Cell<u64> = const {
         std::cell::Cell::new(0)
     };
+    static COUNTER_CALL_ATTEMPTS: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
     static COMPLETED_COUNTER_BACKEDGES: std::cell::Cell<u64> = const {
         std::cell::Cell::new(0)
     };
@@ -22,6 +25,7 @@ std::thread_local! {
 pub(crate) fn reset_generated_counter_loop_entries() {
     GENERATED_COUNTER_LOOP_ENTRIES.set(0);
     COMMITTED_COUNTER_CALLS.set(0);
+    COUNTER_CALL_ATTEMPTS.set(0);
     COMPLETED_COUNTER_BACKEDGES.set(0);
 }
 
@@ -33,6 +37,11 @@ pub(crate) fn generated_counter_loop_entries() -> u64 {
 #[cfg(test)]
 pub(crate) fn committed_counter_loop_calls() -> u64 {
     COMMITTED_COUNTER_CALLS.get()
+}
+
+#[cfg(test)]
+pub(crate) fn counter_loop_call_attempts() -> u64 {
+    COUNTER_CALL_ATTEMPTS.get()
 }
 
 #[cfg(test)]
@@ -68,6 +77,10 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan, 'table>(
     }
 
     let _caught = dreamvm_resources::CaughtDispatch::new();
+    #[cfg(test)]
+    if ordinal == 1 {
+        COUNTER_CALL_ATTEMPTS.set(COUNTER_CALL_ATTEMPTS.get().saturating_add(1));
+    }
     match catch_unwind(AssertUnwindSafe(|| match ordinal {
         0 => Some(frame.lender.prepare_iteration()),
         1 => Some(frame.lender.counter_call()),

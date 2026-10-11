@@ -3913,9 +3913,17 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn real_scheduler_counter_loop_generated_invocation() {
-        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+    struct CounterLoopFixture {
+        scheduler: dreamvm_sched::Scheduler,
+        activated: Arc<dreamvm_code_server::ActivatedExecutionModule>,
+        add_loop: dreamvm_term::AtomIndex,
+        run: dreamvm_term::AtomIndex,
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn real_scheduler_counter_loop_fixture() -> CounterLoopFixture {
+        use dreamvm_sched::Scheduler;
 
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
@@ -3984,89 +3992,265 @@ mod tests {
         let activated = scheduler
             .activate_portable_module(module)
             .expect("original joined callable publication");
-        let function = scheduler
+        let add_loop = scheduler
+            .atom_table()
+            .intern("add_loop")
+            .expect("fixture counter-loop atom");
+        let run = scheduler
             .atom_table()
             .intern("run")
             .expect("fixture run atom");
-        let entry = scheduler
-            .prepare_selected_direct_entry(
-                function,
-                &[
-                    erly_etf::Term::SmallInteger(1),
-                    erly_etf::Term::SmallInteger(7),
-                ],
-            )
-            .expect("original direct entry");
-        let pid = scheduler
-            .try_spawn_activated_boot_driver(activated, entry)
-            .expect("original CLI boot-driver entry");
+        CounterLoopFixture {
+            scheduler,
+            activated,
+            add_loop,
+            run,
+        }
+    }
 
-        execution_word_invocation::reset_counter_loop_test_observation();
-        crate::execution_word_lowering::counter_loop_invocation::
-            reset_generated_counter_loop_entries();
-        for _ in 0..10_000 {
-            match scheduler.run_one() {
-                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
-                    let actual =
-                        dreamvm_etf::owned_to_etf(value).expect("original selected result");
-                    assert_eq!(
-                        actual,
-                        erly_etf::Term::Tuple(vec![
-                            erly_etf::Term::SmallInteger(1),
-                            erly_etf::Term::SmallInteger(7),
-                            erly_etf::Term::SmallInteger(7),
-                        ])
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[derive(Debug)]
+    enum CounterLoopTestTerminal {
+        Exited(dreamvm_sched::SchedulerExitReason, erly_etf::Term),
+        Exception(erly_etf::Term),
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn run_counter_loop_entry(
+        fixture: &mut CounterLoopFixture,
+        function: dreamvm_term::AtomIndex,
+        args: &[erly_etf::Term],
+    ) -> CounterLoopTestTerminal {
+        use dreamvm_sched::{RunResult, SchedulerExitReason};
+
+        let entry = fixture
+            .scheduler
+            .prepare_selected_direct_entry(function, args)
+            .expect("original direct entry");
+        let pid = fixture
+            .scheduler
+            .try_spawn_activated_boot_driver(Arc::clone(&fixture.activated), entry)
+            .expect("original CLI boot-driver entry");
+        for _ in 0..50_000 {
+            match fixture.scheduler.run_one() {
+                RunResult::Exited(owner, reason, value) if owner == pid => {
+                    match reason {
+                        SchedulerExitReason::Abnormal(reason) => {
+                            return CounterLoopTestTerminal::Exception(
+                                dreamvm_etf::owned_to_etf(reason)
+                                    .expect("abnormal reason projects to ETF"),
+                            );
+                        }
+                        SchedulerExitReason::Normal => {}
+                    }
+                    return CounterLoopTestTerminal::Exited(
+                        SchedulerExitReason::Normal,
+                        dreamvm_etf::owned_to_etf(value).expect("original selected result"),
                     );
-                    let admission = execution_word_invocation::counter_loop_test_observation();
-                    assert!(
-                        crate::execution_word_lowering::counter_loop_invocation::
-                            generated_counter_loop_entries()
-                            > 0,
-                        "the scheduler entered the sealed generated ABI 3.1 graph; admission {admission:?}"
-                    );
-                    assert_eq!(
-                        crate::execution_word_lowering::counter_loop_invocation::
-                            committed_counter_loop_calls(),
-                        7,
-                        "all fixture counter updates commit in the generated graph"
-                    );
-                    assert!(
-                        crate::execution_word_lowering::counter_loop_invocation::
-                            completed_counter_loop_backedges()
-                            > 0,
-                        "the generated graph completes a native loop backedge"
-                    );
-                    return;
                 }
                 RunResult::Exception(owner, error) if owner == pid => {
-                    let terminal = match error {
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
-                            let (class, flags, reason, stacktrace) = exception.into_parts();
-                            format!(
-                                "class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
-                                dreamvm_etf::owned_to_etf(reason)
-                                    .expect("owned exception reason projects to ETF"),
-                                dreamvm_etf::owned_to_etf(stacktrace)
-                                    .expect("owned exception stacktrace projects to ETF"),
-                            )
-                        }
-                        other => format!("{other:?}"),
+                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                    else {
+                        panic!("original owned exception: {error:?}")
                     };
-                    panic!(
-                        "real generated counter fixture raised {terminal}; generated entries {}, committed calls {}, backedges {}, admission {:?}",
-                        crate::execution_word_lowering::counter_loop_invocation::
-                            generated_counter_loop_entries(),
-                        crate::execution_word_lowering::counter_loop_invocation::
-                            committed_counter_loop_calls(),
-                        crate::execution_word_lowering::counter_loop_invocation::
-                            completed_counter_loop_backedges(),
-                        execution_word_invocation::counter_loop_test_observation(),
-                    )
+                    let (_, _, reason, _) = exception.into_parts();
+                    return CounterLoopTestTerminal::Exception(
+                        dreamvm_etf::owned_to_etf(reason)
+                            .expect("original exception reason projects to ETF"),
+                    );
                 }
                 _ => {}
             }
         }
-        panic!("real generated counter fixture did not finish within its bounded scheduler steps");
+        panic!("real counter-loop fixture did not finish within its scheduler bound");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn real_scheduler_counter_loop_generated_invocation() {
+        let mut fixture = real_scheduler_counter_loop_fixture();
+
+        execution_word_invocation::reset_counter_loop_test_observation();
+        crate::execution_word_lowering::counter_loop_invocation::
+            reset_generated_counter_loop_entries();
+        let run = fixture.run.clone();
+        let result = run_counter_loop_entry(
+            &mut fixture,
+            run,
+            &[
+                erly_etf::Term::SmallInteger(1),
+                erly_etf::Term::SmallInteger(7),
+            ],
+        );
+        let CounterLoopTestTerminal::Exited(dreamvm_sched::SchedulerExitReason::Normal, actual) =
+            result
+        else {
+            panic!("real generated counter fixture did not return normally");
+        };
+        assert_eq!(
+            actual,
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::SmallInteger(1),
+                erly_etf::Term::SmallInteger(7),
+                erly_etf::Term::SmallInteger(7),
+            ])
+        );
+        let admission = execution_word_invocation::counter_loop_test_observation();
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
+            ) > 0,
+            "the scheduler entered the sealed generated ABI 3.1 graph; admission {admission:?}"
+        );
+        assert_eq!(
+            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls(),
+            7,
+            "all fixture counter updates commit in the generated graph"
+        );
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::
+                completed_counter_loop_backedges()
+                > 0,
+            "the generated graph completes a native loop backedge"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn real_scheduler_counter_loop_zero_and_unsupported_counts_fall_back_before_bif() {
+        use dreamvm_sched::SchedulerExitReason;
+
+        let mut fixture = real_scheduler_counter_loop_fixture();
+        let invalid_reference = erly_etf::Term::SmallInteger(17);
+        let below_fixnum_min = erly_etf::Term::BigInt(erly_etf::BigInt {
+            sign: erly_etf::Sign::Negative,
+            digits: (dreamvm_term::fixnum::FIXNUM_MIN - 1)
+                .unsigned_abs()
+                .to_le_bytes()
+                .to_vec(),
+        });
+        let cases = [
+            ("negative", erly_etf::Term::SmallInteger(-1)),
+            (
+                "fixnum minimum",
+                erly_etf::Term::SmallInteger(dreamvm_term::fixnum::FIXNUM_MIN),
+            ),
+            ("outside small-integer range", below_fixnum_min),
+        ];
+
+        execution_word_invocation::reset_counter_loop_test_observation();
+        crate::execution_word_lowering::counter_loop_invocation::
+            reset_generated_counter_loop_entries();
+        let add_loop = fixture.add_loop.clone();
+        let zero = run_counter_loop_entry(
+            &mut fixture,
+            add_loop,
+            &[invalid_reference.clone(), erly_etf::Term::SmallInteger(0)],
+        );
+        assert!(matches!(
+            zero,
+            CounterLoopTestTerminal::Exited(
+                SchedulerExitReason::Normal,
+                erly_etf::Term::Atom(atom),
+            ) if atom.as_str() == "ok"
+        ));
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
+            ) > 0,
+            "zero reaches the generated source guard"
+        );
+        assert_eq!(
+            crate::execution_word_lowering::counter_loop_invocation::counter_loop_call_attempts(),
+            0,
+            "the zero clause does not read or call with its invalid reference"
+        );
+
+        for (name, count) in cases {
+            execution_word_invocation::reset_counter_loop_test_observation();
+            crate::execution_word_lowering::counter_loop_invocation::
+                reset_generated_counter_loop_entries();
+            let add_loop = fixture.add_loop.clone();
+            let result =
+                run_counter_loop_entry(&mut fixture, add_loop, &[invalid_reference.clone(), count]);
+            assert!(
+                matches!(
+                    &result,
+                    CounterLoopTestTerminal::Exception(erly_etf::Term::Atom(atom))
+                        if atom.as_str() == "badarg"
+                ),
+                "ordinary bytecode preserves the badarg for {name}: {result:?}"
+            );
+            assert!(
+                crate::execution_word_lowering::counter_loop_invocation::
+                    generated_counter_loop_entries()
+                    > 0,
+                "{name} is checked by the selected generated entry"
+            );
+            assert_eq!(
+                crate::execution_word_lowering::counter_loop_invocation::counter_loop_call_attempts(
+                ),
+                0,
+                "{name} falls back before invoking counters:add/3"
+            );
+            assert_eq!(
+                crate::execution_word_lowering::counter_loop_invocation::
+                    committed_counter_loop_calls(),
+                0,
+                "{name} has no generated counter effect"
+            );
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn real_scheduler_counter_loop_after_effect_yield_does_not_replay_update() {
+        let mut fixture = real_scheduler_counter_loop_fixture();
+        const UPDATES: i64 = 5_000;
+        execution_word_invocation::reset_counter_loop_test_observation();
+        crate::execution_word_lowering::counter_loop_invocation::
+            reset_generated_counter_loop_entries();
+
+        let run = fixture.run.clone();
+        let result = run_counter_loop_entry(
+            &mut fixture,
+            run,
+            &[
+                erly_etf::Term::SmallInteger(1),
+                erly_etf::Term::SmallInteger(UPDATES),
+            ],
+        );
+        assert!(matches!(
+            &result,
+            CounterLoopTestTerminal::Exited(
+                dreamvm_sched::SchedulerExitReason::Normal,
+                erly_etf::Term::Tuple(fields),
+            ) if fields == &vec![
+                erly_etf::Term::SmallInteger(1),
+                erly_etf::Term::SmallInteger(UPDATES),
+                erly_etf::Term::SmallInteger(UPDATES),
+            ]
+        ));
+
+        let admission = execution_word_invocation::counter_loop_test_observation();
+        assert!(
+            admission.after_effect_yields > 0,
+            "the generated call crossed a real post-effect reduction boundary: {admission:?}"
+        );
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls()
+                > 0,
+            "the selected callback committed in generated code"
+        );
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::
+                completed_counter_loop_backedges()
+                > 0,
+            "the emitted loop completed a native backedge"
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
