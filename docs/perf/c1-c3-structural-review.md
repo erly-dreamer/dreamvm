@@ -215,19 +215,31 @@ Disassembly annotation further distinguishes two mechanisms:
   the artifact-directory slot comparison. That miss search walks the fixed
   directory even when slots are empty.
 
-The source explains a particularly bad cold-observation refusal. Both
-directories have 2,048 slots in the production envelope. If compaction finds
-all cold rows live, it returns false without recording the new head. A later
-nomination of that head can repeat the complete pruning operation. Term
-probing also precedes the integer path's cheap arity/Small refusal, and term
-negative results are scoped to heads rather than rejecting an entire source.
-This expands the work and identity population presented to the directory.
+The source explains a particularly bad cold-observation refusal in the term
+product. Both directories have 2,048 slots in the production envelope. If
+compaction finds all cold rows live, it returns false without recording the
+new head. A later nomination of that head can repeat the complete pruning
+operation. Term probing also precedes the integer path's cheap arity/Small
+refusal, and term negative results are scoped to heads rather than rejecting
+an entire source. This expands the work and identity population presented to
+the directory.
 
-The profile establishes execution in the compaction block. It does not prove
-full occupancy, name the repeatedly missed heads, or distinguish saturation
-from other sources of observation misses. Concentration at one stack store is
-not a proof that that instruction's alignment is the underlying problem.
-The structural problem is repeated directory maintenance on nomination misses.
+That path is not the ordinary integer refusal path. Without scoped term
+control, the interpreter rejects arities outside 1..=2 and checks that every
+argument is Small before calling the integer probe. Integer cold-key lookup is
+binary, and a miss checks a rotating 32-row slice; it compacts the occupied
+prefix only when that slice finds an expired generation. Source-only residuals
+remain for eligible nominations: a saturated live directory repeats the
+bounded slice, and a proven `NoDefinitions` result causes later calls to scan
+that source's cold-row range. No ordinary caller profile establishes either
+case as material.
+
+The term profile establishes execution in the compaction block. It does not
+prove full occupancy, name the repeatedly missed heads, or distinguish
+saturation from other sources of observation misses. Concentration at one
+stack store is not a proof that that instruction's alignment is the underlying
+problem. The evidence supports keeping term admission off; it does not by
+itself justify an ordinary integer admission optimization.
 
 The same-source timing loss is 43.246 to 120.848 seconds for rebuild, 4.807 to
 7.609 for no-op, and 1.271 to 1.622 for gen_server. This admission evidence
