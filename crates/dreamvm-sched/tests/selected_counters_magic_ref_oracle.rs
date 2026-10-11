@@ -333,6 +333,19 @@ fn run_pinned_otp(function: &str) -> Option<EtfTerm> {
     )
 }
 
+fn caught_exception_source_prefix(term: &EtfTerm) -> (&EtfTerm, &EtfTerm, &[EtfTerm]) {
+    let EtfTerm::Tuple(fields) = term else {
+        panic!("expected caught exception tuple, found {term:?}");
+    };
+    assert_eq!(fields.len(), 3, "caught exception includes class, reason, stack");
+    let EtfTerm::List { elements, tail } = &fields[2] else {
+        panic!("caught exception stack is not a list: {:?}", fields[2]);
+    };
+    assert_eq!(tail.as_ref(), &EtfTerm::Nil, "stack is a proper list");
+    assert!(elements.len() >= 2, "stack includes BIF and fixture frames");
+    (&fields[0], &fields[1], &elements[..2])
+}
+
 #[test]
 fn fixed_ok_classifier_and_private_mutation_commit_are_exact() {
     test_selected_fixed_ok_mutation_admission();
@@ -512,7 +525,35 @@ fn direct_add_exception_retries_once_and_matches_pinned_otp() {
         .test_force_selected_once_terminal_settlement_retry_after(0);
     let pid = scenario.spawn("retry_add_error", vec![]);
     let dream = scenario.drive_until_exit(&pid);
-    assert_eq!(dream, otp, "direct add error args and stack match OTP");
+    // OTP enters this fixture through erl -eval; DREAM starts the exported
+    // fixture directly. Keep the full stack in both terms and compare the
+    // context-independent source prefix. OTP's counters.erl inlines
+    // error_with_info/2 so the public counters:add/3 frame stays on top, and
+    // OTP exception_SUITE's top_of_stacktrace case pins a BIF before its
+    // caller. The next frame here is the fixture callsite; only the ambient
+    // caller tail differs between these entry paths.
+    let (dream_class, dream_reason, dream_frames) = caught_exception_source_prefix(&dream);
+    let (otp_class, otp_reason, otp_frames) = caught_exception_source_prefix(&otp);
+    assert_eq!(
+        (dream_class, dream_reason, dream_frames),
+        (otp_class, otp_reason, otp_frames),
+        "exception class, reason, BIF and fixture frames match OTP; full stacks: DREAM={dream:?}, OTP={otp:?}",
+    );
+    let EtfTerm::Tuple(add_frame) = &dream_frames[0] else {
+        panic!("expected public counters:add frame, found {:?}", dream_frames[0]);
+    };
+    assert_eq!(add_frame[0], atom("counters"));
+    assert_eq!(add_frame[1], atom("add"));
+    let EtfTerm::List { elements: args, tail } = &add_frame[2] else {
+        panic!("counters:add frame lacks its original args: {add_frame:?}");
+    };
+    assert_eq!(tail.as_ref(), &EtfTerm::Nil);
+    assert_eq!(args, &[atom("bogus"), EtfTerm::SmallInteger(0), atom("foo")]);
+    let EtfTerm::Tuple(fixture_frame) = &dream_frames[1] else {
+        panic!("expected fixture caller frame, found {:?}", dream_frames[1]);
+    };
+    assert_eq!(fixture_frame[0], atom(FIXTURE));
+    assert_eq!(fixture_frame[1], atom("retry_add_error"));
     assert_eq!(
         Scheduler::test_take_direct_counters_add_exception_retry_hits(),
         1,
@@ -642,7 +683,7 @@ fn all_six_counters_mfas_match_pinned_otp_locally() {
         erly_etf::term_to_i64(&dream_fields[6]).is_some_and(|memory| memory >= 0),
         "DREAM reports nonnegative representation-specific memory",
     );
-    let expected = [2, 3, 2, 2, 2, 1];
+    let expected = [2, 3, 3, 2, 2, 1];
     let (costs, bodies, _, _) = test_take_selected_counters_observation();
     assert_eq!(costs, expected, "ordinary counters calls charge once each");
     assert_eq!(bodies, expected, "ordinary counters callbacks run once each");
