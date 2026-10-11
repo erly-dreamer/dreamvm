@@ -1441,6 +1441,9 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 })?;
                 Ok(NativeTermControlResult::Completed { next_ip })
             }
+            NativeZeroFrameDispatchOutcome::Handoff => {
+                Ok(NativeTermControlResult::AfterEffectHandoff)
+            }
             NativeZeroFrameDispatchOutcome::Yield => {
                 Ok(NativeTermControlResult::BudgetBeforeInstruction)
             }

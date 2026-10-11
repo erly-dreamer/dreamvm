@@ -260,6 +260,7 @@ pub(super) enum NativeCallExtDispatchOutcome {
 
 pub(super) enum NativeZeroFrameDispatchOutcome {
     Completed { next_ip: usize },
+    Handoff,
     Yield,
     Pending(InterpError),
 }
@@ -1338,9 +1339,38 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             _ => return Err(NativeLocalCallEntryRefusal::Publication),
         };
         match step {
-            Ok(DispatchStep::Continue) => Ok(NativeZeroFrameDispatchOutcome::Completed {
-                next_ip: self.process.ip,
-            }),
+            Ok(DispatchStep::Continue) => {
+                let mut postlude_ip = self.process.ip;
+                let mut postlude_fcalls = self.process.fcalls;
+                let signal_drained = match self
+                    .finish_successful_instruction_postlude(&mut postlude_ip, &mut postlude_fcalls)
+                {
+                    Ok(signal_drained) => signal_drained,
+                    Err(error) => return Ok(NativeZeroFrameDispatchOutcome::Pending(error)),
+                };
+                let next_ip = self.process.ip;
+                let same_owner = request.owner.same_owner(self.cur_module.owner());
+                let original_holder_remains = self
+                    .process
+                    .native_local_call
+                    .active
+                    .as_ref()
+                    .is_some_and(|state| {
+                        state.generation == request.generation
+                            && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                            && state.source == source
+                            && state.paid == Some(opcode_debit)
+                    });
+                if same_owner
+                    && next_ip == source.offset.index() + 1
+                    && original_holder_remains
+                    && !signal_drained
+                {
+                    Ok(NativeZeroFrameDispatchOutcome::Completed { next_ip })
+                } else {
+                    Ok(NativeZeroFrameDispatchOutcome::Handoff)
+                }
+            }
             Ok(DispatchStep::Yield { .. }) => Ok(NativeZeroFrameDispatchOutcome::Yield),
             Ok(_) => unreachable!("zero-slot frame op has no terminal dispatch outcome"),
             Err(error) => Ok(NativeZeroFrameDispatchOutcome::Pending(error)),
