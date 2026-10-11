@@ -4240,13 +4240,14 @@ mod tests {
         execution_word_invocation::reset_counter_loop_test_observation();
         crate::execution_word_lowering::counter_loop_invocation::
             reset_generated_counter_loop_entries();
+        const WARM_UPDATES: i32 = 7;
         let run = fixture.run.clone();
         let result = run_counter_loop_entry(
             &mut fixture,
             run,
             &[
                 erly_etf::Term::SmallInteger(1),
-                erly_etf::Term::Integer(UPDATES),
+                erly_etf::Term::SmallInteger(WARM_UPDATES as u8),
             ],
         );
         assert!(matches!(
@@ -4254,8 +4255,8 @@ mod tests {
             CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Tuple(fields))
                 if fields == &vec![
                     erly_etf::Term::SmallInteger(1),
-                    erly_etf::Term::Integer(UPDATES),
-                    erly_etf::Term::Integer(UPDATES),
+                    erly_etf::Term::SmallInteger(WARM_UPDATES as u8),
+                    erly_etf::Term::SmallInteger(WARM_UPDATES as u8),
                 ]
         ));
         assert!(
@@ -4265,7 +4266,7 @@ mod tests {
         );
         assert_eq!(
             crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls(),
-            u64::try_from(UPDATES).expect("positive fixture update count"),
+            u64::try_from(WARM_UPDATES).expect("positive fixture update count"),
             "the warm production route commits every counter update in generated execution"
         );
         assert!(
