@@ -732,10 +732,9 @@ pub struct NativeCounterLoopInvocationScope<
     read_used_this_lease: &'services mut bool,
     lease: &'services SchedulerTermLease,
     identity_domain: &'services dreamvm_term::VmIdentityDomain,
-    atoms: &'services dreamvm_atom_table::AtomTable,
+    ok_atom_index: dreamvm_term::AtomIndex,
     // Keep the original VM registry available to the source-bound CallExt
-    // admission gate. The current callback path remains fail-closed until its
-    // trace and interception checks match ordinary dispatch exactly.
+    // and self-tail-call admission gates.
     _vm_registries: &'services dreamvm_bif_erlang::vm_registries::VmRegistries,
     escape: NativeCounterLoopInvocationEscape,
     steps: u32,
@@ -774,13 +773,19 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        let ok_atom_index = loan
+            .table
+            .selected_nonreplayable_fixed_return_atom(loan.bif)
+            .filter(|atom| atom.as_str() == "ok")
+            .and_then(|atom| atoms.intern(atom.as_str()).ok())
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         Ok(Self {
             loan,
             workspace,
             read_used_this_lease,
             lease,
             identity_domain,
-            atoms,
+            ok_atom_index,
             _vm_registries: vm_registries,
             escape: NativeCounterLoopInvocationEscape::default(),
             steps: 0,
@@ -1069,10 +1074,13 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
     fn counter_call_has_live_hooks(
         &self,
         sessions: &dreamvm_trace::registry::SessionMap,
+        module: &str,
+        function: &str,
+        arity: u32,
     ) -> bool {
-        // Ordinary static dispatch checks the global interpreted-module
-        // gate before invoking a resolved MFA. Conservatively return to that
-        // exact paid CallExt boundary whenever any module is interpreted.
+        // Ordinary dispatch checks module breakpoints before invoking a
+        // resolved MFA. Conservatively return to the exact paid source boundary
+        // whenever any module is interpreted.
         if dreamvm_bif_erlang::breakpoint::any_breakpoint_active() {
             return true;
         }
@@ -1085,21 +1093,19 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             return true;
         }
 
-        let covers_counter_call = |key: &dreamvm_trace::registry::MfaKey| {
-            (key.module == "counters" || key.module == "$all$")
-                && (key.function == "add" || key.function == "$all$")
-                && (key.arity == 3 || key.arity == u32::MAX)
+        let covers_target = |key: &dreamvm_trace::registry::MfaKey| {
+            (key.module == module || key.module == "$all$")
+                && (key.function == function || key.function == "$all$")
+                && (key.arity == arity || key.arity == u32::MAX)
         };
         sessions.0.values().any(|registry| {
-            registry.meta_patterns.keys().any(covers_counter_call)
+            registry.meta_patterns.keys().any(covers_target)
                 || (registry
                     .selected_tracees
                     .get(&process.pid)
-                    .is_some_and(|(flags, _, _)| {
-                        flags & dreamvm_trace::flags::TRACE_CALLS != 0
-                    })
-                    && (registry.local_patterns.keys().any(covers_counter_call)
-                        || registry.patterns.keys().any(covers_counter_call)))
+                    .is_some_and(|(flags, _, _)| flags & dreamvm_trace::flags::TRACE_CALLS != 0)
+                    && (registry.local_patterns.keys().any(covers_target)
+                        || registry.patterns.keys().any(covers_target)))
         }) || self
             ._vm_registries
             .sessions_with_call_count
@@ -1274,12 +1280,8 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             if let Err(step) = self.charge_counter_role(Role::ZeroResult, &instruction)? {
                 return Ok(step);
             }
-            let atom = self
-                .atoms
-                .intern("ok")
-                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
             let word = dreamvm_process::ProcessTermContext::new(self.loan.original.scope)
-                .atom_word(&atom)
+                .atom_word(&self.ok_atom_index)
                 .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
             self.loan
                 .original
@@ -1427,7 +1429,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             .trace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if self.counter_call_has_live_hooks(&trace_sessions) {
+        if self.counter_call_has_live_hooks(&trace_sessions, "counters", "add", 3) {
             drop(trace_sessions);
             return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
         }
@@ -1441,12 +1443,8 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             .selected_nonreplayable_fixed_return_atom(self.loan.bif)
             .filter(|atom| atom.as_str() == "ok")
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let ok_atom_index = self
-            .atoms
-            .intern(ok_atom.as_str())
-            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
         let ok_word = dreamvm_process::ProcessTermContext::new(self.loan.original.scope)
-            .atom_word(&ok_atom_index)
+            .atom_word(&self.ok_atom_index)
             .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
 
         let lender = self.loan.original.request.owner.shared_dispatch_borrow();
@@ -1455,16 +1453,20 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             Operand::Register(Register::X(1)),
             Operand::Register(Register::X(2)),
         ];
-        let request = match self.loan.original.process.prepare_resident_stateless_bif_operands(
-            self.loan.bif,
-            ResidentStatelessBifSite::CallExt,
-            Register::X(0),
-            Label::NO_FAIL,
-            false,
-            lender.shared(),
-            &operands,
-            None,
-        ) {
+        let request = match self
+            .loan
+            .original
+            .process
+            .prepare_resident_stateless_bif_operands(
+                self.loan.bif,
+                ResidentStatelessBifSite::CallExt,
+                Register::X(0),
+                Label::NO_FAIL,
+                false,
+                lender.shared(),
+                &operands,
+                None,
+            ) {
             Err(InterpError::StatelessBifDispatchRequested { request }) => request,
             Err(error) => {
                 drop(trace_sessions);
@@ -1533,10 +1535,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             } if atom.as_str() == "ok" && retained_pins.is_empty()
         );
         if !successful_return {
-            self.mark_counter_position(
-                self.counter_source(source.offset.index() + 1)?,
-                None,
-            )?;
+            self.mark_counter_position(self.counter_source(source.offset.index() + 1)?, None)?;
             return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
                 InterpError::StatelessBifSettlementReady {
                     request,
@@ -1561,10 +1560,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             Ok(vacant) => vacant,
             Err(owner) => {
                 self.loan.original.process.resident_stateless_bif = Some(owner);
-                self.mark_counter_position(
-                    self.counter_source(source.offset.index() + 1)?,
-                    None,
-                )?;
+                self.mark_counter_position(self.counter_source(source.offset.index() + 1)?, None)?;
                 return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
                     InterpError::StatelessBifSettlementReady {
                         request,
@@ -1609,7 +1605,195 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
     fn finish_iteration_inner(
         &mut self,
     ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
-        Err(NativeLocalCallEntryRefusal::Publication)
+        use dreamvm_native_statepoint::CounterLoopSiteRole as Role;
+
+        if self.escape.output.is_some() || self.loan.original.published || !self.effect_committed {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+
+        let Some((decrement_source, decrement)) = self.begin_counter_role(Role::Decrement)? else {
+            return Ok(NativeCounterLoopStep::Stop);
+        };
+        let Instruction::GcBif2 {
+            fail,
+            live,
+            bif,
+            a,
+            b,
+            dst,
+        } = &decrement
+        else {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        };
+        let subtraction = self.loan.table.lookup("erlang", "-", 2);
+        if *fail != Label::NO_FAIL
+            || a != &Operand::Register(Register::Y(0))
+            || !matches!(b, Operand::Literal(value) if matches!(value.as_ref(), ModuleValue::Small(1)))
+            || *dst != Register::X(1)
+            || subtraction != Some(*bif)
+            || self.loan.table.selected_small_arithmetic_operator(*bif) != Some("-")
+        {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        }
+        self.loan.original.process.record_gc_live(*live);
+        if let Err(step) = self.charge_counter_role(Role::Decrement, &decrement)? {
+            return Ok(step);
+        }
+        let count_word = match self
+            .loan
+            .original
+            .process
+            .resident_process_word(Register::Y(0))
+            .ok()
+            .and_then(|word| self.loan.original.read(word).ok())
+        {
+            Some(NativeIntegerSlot::Small(value)) if value > 0 => value,
+            // Unsupported arithmetic resumes at the already-paid GcBif2.
+            // The preceding selected counters:add result remains committed.
+            _ => {
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+            }
+        };
+        let next_count = count_word
+            .checked_sub(1)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let next_count_word = self
+            .loan
+            .original
+            .scope
+            .small(next_count)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        self.loan
+            .original
+            .process
+            .write_process_word(Register::X(1), next_count_word)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        self.complete_counter_source(decrement_source)?;
+
+        let Some((restore_source, restore)) = self.begin_counter_role(Role::RestoreReference)?
+        else {
+            return Ok(NativeCounterLoopStep::Stop);
+        };
+        if !matches!(
+            &restore,
+            Instruction::Move {
+                src: Operand::Register(Register::Y(1)),
+                dst: Register::X(0),
+            }
+        ) {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        }
+        if let Err(step) = self.charge_counter_role(Role::RestoreReference, &restore)? {
+            return Ok(step);
+        }
+        let reference = self
+            .loan
+            .original
+            .process
+            .resident_process_word(Register::Y(1))
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        self.loan
+            .original
+            .process
+            .write_process_word(Register::X(0), reference)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        self.complete_counter_source(restore_source)?;
+
+        let Some((deallocate_source, deallocate)) =
+            self.begin_counter_role(Role::FrameDeallocate)?
+        else {
+            return Ok(NativeCounterLoopStep::Stop);
+        };
+        if !matches!(&deallocate, Instruction::Deallocate { n: 2 })
+            || !self
+                .loan
+                .binding
+                .module()
+                .is_source_atomic_tail_call_deallocation(deallocate_source.offset.index())
+            || self.loan.original.process.y_top < 2
+        {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        }
+        if let Err(step) = self.charge_counter_role(Role::FrameDeallocate, &deallocate)? {
+            return Ok(step);
+        }
+        {
+            let process = &mut *self.loan.original.process;
+            process.retire_atomic_tail_y_slots(2);
+            process.y_top = process.y_top.saturating_sub(2);
+            process.scrub_unrestorable_y_tail();
+            process.shrink_stack_words(3);
+        }
+        self.complete_counter_source(deallocate_source)?;
+
+        let Some((_, tail_call)) = self.begin_counter_role(Role::TailCall)? else {
+            return Ok(NativeCounterLoopStep::Stop);
+        };
+        let Instruction::CallOnly { arity: 2, label } = &tail_call else {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        };
+        let function_entry = self.loan.plan.execution().source.entry;
+        let function_mfa = self.loan.plan.execution().function.clone();
+        let module = self.loan.binding.module();
+        let Some(target_ip) = module.label_offsets.get(label).copied() else {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        };
+        let Some(target) = module.function_at_ip(target_ip) else {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        };
+        if *label != function_entry
+            || function_mfa.arity != 2
+            || target.entry != *label
+            || target.arity != 2
+            || module
+                .atom(target.name)
+                .is_none_or(|name| name.as_str() != function_mfa.function.as_str())
+            || module
+                .atom(module.name)
+                .is_none_or(|name| name.as_str() != function_mfa.module.as_str())
+        {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        }
+        if let Err(step) = self.charge_counter_role(Role::TailCall, &tail_call)? {
+            return Ok(step);
+        }
+
+        // This self-tail call is the generated region's recursive edge. Any
+        // live ordinary call route, breakpoint, save-calls observer, or BIF
+        // entry target resumes the exact paid CallOnly instead of skipping
+        // the ordinary callee boundary.
+        let trace_sessions = self
+            ._vm_registries
+            .trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.counter_call_has_live_hooks(
+            &trace_sessions,
+            function_mfa.module.as_str(),
+            function_mfa.function.as_str(),
+            function_mfa.arity,
+        ) || self
+            .loan
+            .table
+            .lookup(
+                function_mfa.module.as_str(),
+                function_mfa.function.as_str(),
+                function_mfa.arity,
+            )
+            .is_some()
+        {
+            drop(trace_sessions);
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        }
+        drop(trace_sessions);
+
+        let nil = self.loan.original.process.nil_word;
+        for slot in self.loan.original.process.x_regs.iter_mut().skip(2) {
+            *slot = nil;
+        }
+        let entry_source = self.counter_source(target_ip)?;
+        self.mark_counter_position(entry_source, None)?;
+        self.prepare_iteration_inner()
     }
 }
 
