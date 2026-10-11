@@ -2610,8 +2610,6 @@ borrows the original Inbox after the same status, claim and frontier checks as
 ordinary local delivery. Receiver-root installation and batch acceptance occur
 under that one receiver borrow. The old callback signature delegates to the
 same implementation, so no alternate arrival policy or ingress is introduced.
-The queue state lives inline in the preallocated boxed claim, avoiding a second
-state allocation without increasing each resident Process's size.
 
 The existing ProcessTermContext forwards fitting cons and tuple preparation
 through purpose-specific callbacks on its original current heap backend. The

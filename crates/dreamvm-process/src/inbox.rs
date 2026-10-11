@@ -9332,13 +9332,48 @@ impl PreparedArrivalOwnerClaimStorage {
 #[doc(hidden)]
 pub struct PreparedOwnerLocalArrivalStorage {
     storage: PreparedArrivalOwnerClaimStorage,
+    state: OwnerLocalArrivalState,
 }
 
 impl PreparedOwnerLocalArrivalStorage {
     pub(crate) fn try_new() -> Result<Self, ()> {
         Ok(Self {
             storage: PreparedArrivalOwnerClaimStorage::try_new()?,
+            state: OwnerLocalArrivalState::try_new()?,
         })
+    }
+}
+
+struct OwnerLocalArrivalState(Box<[ArrivalIngressState; 1]>);
+
+impl OwnerLocalArrivalState {
+    fn try_new() -> Result<Self, ()> {
+        let mut storage = Vec::new();
+        storage.try_reserve_exact(1).map_err(|_| ())?;
+        // Conversion must not shrink or allocate after admission.
+        if storage.capacity() != 1 {
+            return Err(());
+        }
+        storage.push(ArrivalIngressState::new(false));
+        let storage = storage
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("one admitted arrival state retains one slot"));
+        Ok(Self(storage))
+    }
+}
+
+impl std::ops::Deref for OwnerLocalArrivalState {
+    type Target = ArrivalIngressState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl std::ops::DerefMut for OwnerLocalArrivalState {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
     }
 }
 
@@ -9354,7 +9389,7 @@ enum ArrivalOwnerClaimKind {
     Routed(RoutedArrivalOwnerState),
     OwnerLocal {
         target: dreamvm_term::Pid,
-        state: ArrivalIngressState,
+        state: OwnerLocalArrivalState,
     },
 }
 
@@ -9556,9 +9591,8 @@ impl ArrivalOwnerClaim {
         batch: PreparedOwnerLocalArrivalBatch,
         prepared: PreparedOwnerLocalArrivalStorage,
     ) -> Self {
-        let PreparedOwnerLocalArrivalStorage { storage } = prepared;
+        let PreparedOwnerLocalArrivalStorage { storage, mut state } = prepared;
         let exact_target = target.clone();
-        let mut state = ArrivalIngressState::new(false);
         state.wake = ArrivalWakeState::OwnerClaimed(1);
         let mut owner = storage.install(ArrivalOwnerClaimKind::OwnerLocal { target, state });
         owner
