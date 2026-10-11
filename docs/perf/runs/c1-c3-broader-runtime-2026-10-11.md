@@ -1119,3 +1119,69 @@ publication symbol does not prove that publication is cheap. Raw
 data, reports, wrapper logs, build identity, and manifests remain outside Git
 under
 `/home/devuser/dream-main-disk/tmp/luna-current-mix-noop-fp-ab23b7fe6/`.
+
+### ETS object index-storage reuse screen, 2026-10-11
+
+The selected ETS change retains one completed object compiler's index
+allocations for the next candidate, after matching has finished and only when
+the compiled object has no other owner. The focused compiler law verifies
+reuse and shared-object refusal. The real fixture covers a large compound
+binding followed by a smaller one and verifies both returned values after the
+table is deleted.
+
+The default release candidate was built with ordinary Cargo release settings,
+Rust 1.95.0, and no `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`. It was measured
+against the saved ordinary release binary from before the reuse change. The
+implementation changes in the measured candidate are confined to
+`dreamvm-ets/src/selected_trace_match.rs` and `dreamvm-interp/src/lib.rs`; the
+other candidate changes are the fixture, test, and scope documentation.
+Baseline source is `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`, with executable
+SHA-256 `08ea4919728e07e505656dc2b178333d5ab075b5359a2649812e64b21c3087b7`.
+Candidate source is `cba68ef2d0976d443f50b2e9ee6bb056073ab2b2`, with executable
+SHA-256 `52c35232aac4963c670e5485299a0297aa46b02f1797ca49af252214f31cd5fe`.
+The later shared-writable COW change is absent from both measured binaries.
+
+The unchanged `scripts/perf-macro.sh` has SHA-256
+`50394c0700dd808ccd2805c1d84c53d7f36cb1d1225e66aff0058373b3c81a0f`. It ran
+the committed Plug Bandit fixture with one scheduler, pinned to CPU 2, for
+three interleaved baseline/candidate pairs in `B C / C B / B C` order. Each
+macro invocation used one round. An external forwarding wrapper accepted only
+the exact DREAM command `mix compile --verbose`, checked that its first call
+was the rebuild and its second call was the no-op, and wrote
+`task-clock:u`, `cycles:u`, and `instructions:u` counters to separate files
+outside Git. It forwarded setup, OTP, and the distinct boot proxy without
+counter collection. Every recorded event was counted at 100 percent.
+
+The table gives user CPU counters for the whole DREAM command. `B` means the
+saved baseline, `C` the candidate, and counter totals are in billions except
+for task-clock, which is in seconds.
+
+| Pair | Rebuild task-clock B/C | Rebuild cycles B/C | Rebuild instructions B/C | No-op task-clock B/C | No-op cycles B/C | No-op instructions B/C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1, B C | 39.884 / 39.543 | 200.972 / 199.400 | 444.407 / 438.262 | 4.031 / 3.513 | 20.276 / 17.629 | 45.698 / 41.292 |
+| 2, C B | 40.033 / 39.432 | 201.923 / 198.867 | 444.434 / 438.188 | 4.009 / 3.509 | 20.163 / 17.592 | 45.701 / 41.296 |
+| 3, B C | 40.023 / 39.392 | 201.620 / 198.515 | 444.457 / 438.195 | 4.015 / 3.523 | 20.138 / 17.652 | 45.717 / 41.295 |
+
+| Row | Task-clock median paired change (range) | Cycles median change | Instructions median change | Harness elapsed median change |
+| --- | ---: | ---: | ---: | ---: |
+| Rebuild | -1.50% (-1.58% to -0.86%) | -1.51% | -1.41% | -1.51% |
+| No-op | -12.47% (-12.85% to -12.27%) | -12.75% | -9.64% | -12.36% |
+
+The authorized two-percent median task-clock regression bound was not reached
+for either row. This screen shows no material regression in this Mix workload;
+the smaller task-clock values are not a general speedup claim. No numerical
+speedup threshold was set for this safe storage-reuse change, and no repeat
+was added to amplify the result.
+
+The macro uses pinned OTP 29.0.5 to provision and compile the fixture, then
+checks the expected source compilation count, exact generated module filename
+set, zero-source no-op, and unchanged DREAM no-op artifact manifest. It does
+not require DREAM and OTP BEAM files to have identical bytes; this is a bounded
+performance screen, while the real ETS fixture and CLI differential laws
+provide the behavior oracle. All six macro invocations completed successfully.
+
+The candidate build log, saved binaries, forwarding wrapper, per-invocation
+macro logs, exact counter files, and campaign manifest remain outside Git at
+`/home/devuser/dream-main-disk/tmp/luna-ets-index-recycle-mix-screen-cba68ef2d-20261011/`.
+The focused test and fixture-provenance logs remain at
+`/home/devuser/dream-main-disk/tmp/ets-match-index-recycle-20261011/`.
