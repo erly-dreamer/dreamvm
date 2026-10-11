@@ -295,6 +295,24 @@ append and boot captures do not attribute this row. Keep the unchanged
 two-hundred-pass input and answer deadline as the qualification gate; no
 source optimization or full-row CPU claim follows from this trace alone.
 
+A subsequent single capture uses the retained ordinary release immediately
+before the rejected current-row pin trial. DREAM and pinned OTP both return
+`{1048576,33816576,4096,4097,1044480}` for the twenty-pass input. The
+CPU-pinned cycles capture has 1,480 samples over 15 seconds with none lost.
+Caller stacks remain unavailable: child attribution equals self attribution.
+Named DREAM symbols account for 87.57% of self samples; the remaining material
+share is unresolved libc offsets, not an observed anonymous DREAM/JIT region.
+
+Allocator allocation/deallocation, allocator capture, and origin admission
+and removal each contribute substantial self samples, alongside lexical
+semantic workspace and BIF-context work. Dispatcher instruction dispatch is
+5.75%; binary-window validation is 2.51%. These shares identify actual costs
+but do not assign them to field extraction, scanning or split publication.
+Trace a concrete indexed scratch producer before changing its lifetime; stop
+origin-index tuning and further unwinder captures here. Exact product hashes,
+answer logs and the one raw capture remain under
+`/home/devuser/dream-main-disk/tmp/parser-row-evidence-20261011/`.
+
 ## Full boot is a separate expensive subject
 
 The current `erl +S 1 -noshell -eval 'halt(0).'` baseline uses 7.464 B
