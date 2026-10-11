@@ -563,6 +563,76 @@ these samples by the return-frame data. This capture identifies copy-heavy
 preparation and conversion boundaries for follow-up, but estimates no savings
 from changing them. It is maintainer performance evidence only.
 
+## Owner-local direct batch screen
+
+The candidate prepares the owner-local same-owner message directly in its
+final FIFO batch, avoiding the intermediate typed message batch and delivery
+enum conversion ([Inbox constructor](../../../crates/dreamvm-process/src/inbox.rs),
+[scheduler commit](../../../crates/dreamvm-sched/src/process_kernel.rs)). Four
+focused nextest laws passed before measurement: the direct constructor law,
+same-owner root and slot cancellation, owner-local FIFO coalescing and target
+revalidation, and the production scheduler copied-front publication fixture.
+The selection used `dreamvm-sched/test-observability`; all four selected tests
+passed: `owner_local_same_owner_arrival_prepares_its_final_fifo_batch_first`,
+`same_owner_arrival_preparation_retains_invisible_roots_and_rejects_stale_slots`,
+`owner_local_arrival_revalidates_target_and_coalesces_fifo_batches`, and
+`owner_local_copied_front_publishes_before_action_without_passing_an_older_arrival`.
+
+The candidate runtime source was
+`1c75a3cf96b3160ad5ebe5fd99d450bb9d04532c`. Its ordinary default-feature
+release binary was built from clean checkout
+`b623cb53206f5afeb1524131c911b1fefa2737eb`, a docs-only descendant, with no
+`RUSTFLAGS`. The build command was
+`CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm`.
+Its SHA-256 is
+`b4de3f809b12d310cf9e30c3f42bd2215d14ddc2b8379414714652d3ca95b390` and its
+build ID is `d891f6da0af3754b62984a11ef9a8ff246eb4914`. The baseline was the
+ordinary default-feature release from
+`51a35714d1b4a1e278370f8c09b72bb470707da3`, SHA-256
+`9f58d41c8441d5938cf2c23ca660d4318ef7ccea9b0c7aec9cf57e5f58391e82`.
+
+Three paired runs used the unchanged `scripts/perf-counters.sh` harness,
+`WORKLOADS='ring gen_server'`, `REPEAT=1`, taskset CPU 2, DREAM's default
+configuration, and pinned OTP 29.0.5 with `+S 1:1 +sbwt none`. The invocation
+order was baseline/candidate, candidate/baseline, baseline/candidate. Each
+invocation exited successfully and the harness matched DREAM to OTP for
+`ring:run(1000,750000) -> 750` and
+`ping_pong_bench:run(300000) -> 300000`. Positive percentages below mean the
+candidate regressed; negative percentages mean it improved. The harness
+SHA-256 is
+`b335e2670ed5fffe130c65fa3afdbac03da26b1772523f3f1ef6b5005dad7735`. Fixture
+SHA-256 values were `ring.beam`
+`5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60` and
+`ping_pong_bench.beam`
+`21cfc2f3fcd02f77805023f2715eb3c52b781e7c6a7afe162819b3dd9a9fb055`.
+
+| Pair | Ring total task-clock, baseline to candidate | Change | Gen_server total task-clock, baseline to candidate | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 6.327240 s to 6.294320 s | -0.52% | 34.053890 s to 32.963490 s | -3.20% |
+| 2 | 6.379670 s to 6.306300 s | -1.15% | 33.924700 s to 33.127050 s | -2.35% |
+| 3 | 6.412230 s to 6.337430 s | -1.17% | 34.257470 s to 33.677060 s | -1.69% |
+
+The median paired ring change was -1.15% in total task-clock, -1.12% in
+boot-subtracted task-clock, -0.97% in instructions and -1.19% in cycles. The
+median paired gen_server change was -2.35% in total task-clock, -2.35% in
+boot-subtracted task-clock, -0.10% in instructions and -2.30% in cycles. The
+original performance retention rule required at least 5% median paired
+whole-ring CPU improvement and no more than 2% gen_server regression. The
+gen_server bound was met, but the 5% ring improvement was not. The user later
+allowed retaining a performance-neutral, better design. The cut is retained
+for deleting the complete intermediate conversion and clarifying
+custody. These workloads showed no regression, but the result does not qualify
+a 5% speedup. The harness marked the OTP comparator rows boot-dominated; the
+paired criterion uses DREAM's whole-command task-clock. No extra repeats or
+profile followed. Raw invocation logs, the focused test log and the build
+manifest remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-owner-local-batch-1c75a3cf/`.
+
+The subsequent shared slot-preparation factoring at `7a56d25a9` passed the
+same four focused laws. Its log is
+`/home/devuser/dream-main-disk/tmp/luna-owner-local-batch-factoring-focused-20261011.log`.
+The timing results above belong to the preserved pre-factoring binary.
+
 ## Full boot is a separate expensive subject
 
 The current `erl +S 1 -noshell -eval 'halt(0).'` baseline uses 7.464 B
