@@ -75,6 +75,15 @@ refusals when binding succeeds but invocation does not. Keep shared source
 holds bounded to the affected binary build, then release independent writers
 even when the runtime law remains red.
 
+For moving-heap cursors, ask fresh Luna review to prove forward progress as
+well as memory safety across collection between production-sized slices.
+The scalar cons-span review finds reachable starvation when collection
+discards a derived cursor and repeatedly restarts the same prefix. Reject
+that candidate when its repair restores the setup it aims to remove or
+requires a larger root handoff. A short outcome brief is sufficient for
+this review; no integrator-designed fix or extra Sol review is needed to
+accept a concrete rejection.
+
 Use the production work budget in an integration law before designing a
 semantic cache. A helper-only cache law can pass while the real operation has
 no reuse. Ask the worker to demonstrate the hit within one original loan and
