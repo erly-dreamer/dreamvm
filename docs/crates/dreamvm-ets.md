@@ -166,6 +166,13 @@ Fragment wrapper. Binding extraction preserves MagicRef payloads, binary
 backing, and closure environments. Nested result lists use the bounded postfix
 builder and the existing complete result import transaction.
 
+The candidate object compiler reuses its node, edge, event, owner, and frame
+storage only after the matcher is terminal and the result candidate or every
+returned binding has an independent `OwnedTerm` owner. The original match
+holder retains that scratch workspace across candidates; each candidate gets a
+new source cursor and fresh logical indexes. A shared object program is dropped
+normally, and pending, refused, or cancelled candidates do not recycle storage.
+
 The selected `ResidentEtsOperation` path handles table creation, lookup,
 mutation, information, key navigation, folds, `match/2`, `match_object`,
 `select/2`, and `internal_select_delete`.

@@ -26828,6 +26828,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.pagination.as_ref().is_some_and(|page| page.stopped)
                 || (holder.pagination.is_some() && matches!(&holder.stage, ResidentEtsStage::FoldCursor { cursor } if cursor.remaining == 0))
         }) {
+            if let Some(holder) = self.resident_ets.as_mut() {
+                holder.match_object_compile = None;
+            }
             self.prepare_ets_page_result()?;
             return Ok(true);
         }
@@ -26877,6 +26880,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .is_some_and(|holder| holder.operation == ResidentEtsOperation::Match)
             {
                 let holder = self.resident_ets.as_mut().expect("validated holder");
+                holder.match_object_compile = None;
                 holder
                     .match_result_steps
                     .try_reserve(2)
@@ -26906,6 +26910,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 )
             }) {
                 let holder = self.resident_ets.as_mut().expect("validated holder");
+                holder.match_object_compile = None;
                 let plan = Self::ets_lookup_plan(holder.match_results.len())?;
                 let results = core::mem::take(&mut holder.match_results);
                 holder.match_candidate = None;
@@ -28985,7 +28990,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             holder.match_results.push(candidate);
         }
         holder.candidate_root = None;
-        holder.match_evaluation = None;
+        if let Some(matcher) = holder.match_evaluation.take()
+            && let Some(compiler) = holder.match_object_compile.as_mut()
+        {
+            let _reused = compiler.recycle_completed_ets_object(matcher);
+        }
         holder.stage = ResidentEtsStage::FoldCursor { cursor };
         Ok(())
     }
@@ -29018,14 +29027,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .map_err(|_| ResidentEtsFailure::Allocation)?;
         }
         if holder.match_evaluation.is_none() {
-            if holder.match_object_compile.is_none() {
+            let restart_object_compile = holder
+                .match_object_compile
+                .as_ref()
+                .is_some_and(SelectedTraceMatchCompileWorkspace::is_completed_ets_object);
+            if holder.match_object_compile.is_none() || restart_object_compile {
                 let source = holder
                     .match_candidate
                     .as_ref()
                     .ok_or(ResidentEtsFailure::StaleRequest)?
                     .clone();
-                holder.match_object_compile =
-                    Some(SelectedTraceMatchCompileWorkspace::new_ets_object(source));
+                if let Some(compiler) = holder.match_object_compile.as_mut() {
+                    compiler
+                        .prepare_next_ets_object(source)
+                        .map_err(|_| ResidentEtsFailure::StaleRequest)?;
+                } else {
+                    holder.match_object_compile =
+                        Some(SelectedTraceMatchCompileWorkspace::new_ets_object(source));
+                }
             }
             let compiler = holder
                 .match_object_compile
@@ -29069,7 +29088,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         dreamvm_ets::SelectedEtsPatternMatchWorkspace::new(pattern, program)
                             .map_err(|_| ResidentEtsFailure::Projection)?,
                     );
-                    holder.match_object_compile = None;
                 }
                 Err(failure) => {
                     holder.match_object_compile = None;

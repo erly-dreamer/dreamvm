@@ -3434,6 +3434,111 @@ impl SelectedTraceMatchCompileWorkspace {
         reserve_vec(&mut self.bound_variables, required.variables)
     }
 
+    /// Whether a completed ETS object compiler can start another object.
+    ///
+    /// The completed object program may still be in use by its matcher. The
+    /// caller must first consume that matcher with
+    /// [`Self::recycle_completed_ets_object`] before preparing another source.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_completed_ets_object(&self) -> bool {
+        self.ets_object
+            && matches!(self.state, CompileState::Terminal)
+            && self.cursor.is_none()
+            && self.failed_source.is_none()
+    }
+
+    /// Reclaim a completed candidate's index storage after its matcher is done.
+    ///
+    /// Binding owners have already been detached from the object program when
+    /// the caller reaches this boundary. A shared program is simply dropped;
+    /// no storage is mutated while another program borrower remains.
+    #[doc(hidden)]
+    pub fn recycle_completed_ets_object(
+        &mut self,
+        matcher: SelectedEtsPatternMatchWorkspace,
+    ) -> bool {
+        if !self.is_completed_ets_object()
+            || !matcher.terminal
+            || !matcher.object.ets_object
+        {
+            return false;
+        }
+
+        let SelectedEtsPatternMatchWorkspace {
+            pattern: _,
+            object,
+            tasks: _,
+            bindings: _,
+            started: _,
+            terminal: _,
+            matched: _,
+        } = matcher;
+        let Ok(mut object) = Arc::try_unwrap(object) else {
+            return false;
+        };
+        if object.ets_events.is_none() {
+            return false;
+        }
+
+        self.builder.nodes = core::mem::take(&mut object.nodes);
+        self.builder.nodes.clear();
+        self.builder.edges = core::mem::take(&mut object.edges);
+        self.builder.edges.clear();
+        self.builder.root = None;
+        self.builder.event_index = 0;
+        self.builder.frames.clear();
+
+        self.ets_events = object.ets_events.take().expect("checked object events");
+        self.ets_events.clear();
+        self.ets_node_owners = core::mem::take(&mut object.ets_node_owners);
+        self.ets_node_owners.clear();
+        self.validation.clear();
+        self.bound_variables.clear();
+        self.bound_generation = 0;
+        self.ets_variable_labels.clear();
+        self.ets_label_sort_next = None;
+        self.ordered_bounds_next = None;
+        self.validation_started = false;
+        self.event.0 = None;
+        self.event.1 = None;
+        true
+    }
+
+    /// Start the next detached ETS candidate with this workspace's retained
+    /// index allocations.
+    #[doc(hidden)]
+    pub fn prepare_next_ets_object(
+        &mut self,
+        source: OwnedTerm,
+    ) -> Result<(), SelectedTraceMatchCompileRejection> {
+        if !self.is_completed_ets_object() {
+            return Err(SelectedTraceMatchCompileRejection::Terminal);
+        }
+
+        self.builder.nodes.clear();
+        self.builder.edges.clear();
+        self.builder.frames.clear();
+        self.builder.root = None;
+        self.builder.event_index = 0;
+        self.ets_events.clear();
+        self.ets_node_owners.clear();
+        self.validation.clear();
+        self.bound_variables.clear();
+        self.bound_generation = 0;
+        self.ets_variable_labels.clear();
+        self.ets_label_sort_next = None;
+        self.ordered_bounds_next = None;
+        self.validation_started = false;
+        self.cursor = Some(OwnedTermVisitCursor::new(source));
+        self.cursor_ready = false;
+        self.event.0 = None;
+        self.event.1 = None;
+        self.failed_source = None;
+        self.state = CompileState::Reading;
+        Ok(())
+    }
+
     /// Recover the exact source after a compile rejection.
     ///
     /// Successful publication moves the source into the returned program and
@@ -6313,6 +6418,94 @@ mod tests {
             program.program_node_shape(matcher.binding_node(1).unwrap()),
             Some(SelectedTraceProgramNodeShape::Small(10))
         ));
+    }
+
+    fn resume_object_compile(
+        compiler: &mut SelectedTraceMatchCompileWorkspace,
+    ) -> Arc<SelectedTraceMatchProgram> {
+        loop {
+            match compiler.resume(1).unwrap() {
+                SelectedTraceMatchCompileProgress::Pending { .. } => {}
+                SelectedTraceMatchCompileProgress::NeedCapacity { required, .. } => {
+                    compiler.reserve_capacity(required).unwrap();
+                }
+                SelectedTraceMatchCompileProgress::Ready { program, .. } => return program,
+            }
+        }
+    }
+
+    fn resume_object_match(matcher: &mut SelectedEtsPatternMatchWorkspace) -> bool {
+        loop {
+            match matcher.resume(1).unwrap() {
+                SelectedEtsPatternMatchProgress::Pending { .. } => {}
+                SelectedEtsPatternMatchProgress::NeedCapacity { required, .. } => {
+                    matcher.reserve_capacity(required).unwrap();
+                }
+                SelectedEtsPatternMatchProgress::Ready { matched, .. } => return matched,
+            }
+        }
+    }
+
+    #[test]
+    fn completed_ets_object_match_recycles_only_unshared_index_storage() {
+        let mut compiler = SelectedTraceMatchCompileWorkspace::new_ets_object(
+            OwnedTerm::portable_atom(Atom::known("first")),
+        );
+        let first_program = resume_object_compile(&mut compiler);
+        let node_capacity = first_program.nodes.capacity();
+        let edge_capacity = first_program.edges.capacity();
+        let event_capacity = first_program
+            .ets_events
+            .as_ref()
+            .expect("ETS object events")
+            .capacity();
+        let owner_capacity = first_program.ets_node_owners.capacity();
+        let pattern = synthetic_ets_program(vec![atom("_")], true);
+        let mut matcher =
+            SelectedEtsPatternMatchWorkspace::new(pattern, first_program).unwrap();
+        assert!(resume_object_match(&mut matcher));
+
+        assert!(compiler.recycle_completed_ets_object(matcher));
+        assert!(compiler.builder.nodes.capacity() >= node_capacity);
+        assert!(compiler.builder.edges.capacity() >= edge_capacity);
+        assert!(compiler.ets_events.capacity() >= event_capacity);
+        assert!(compiler.ets_node_owners.capacity() >= owner_capacity);
+
+        compiler
+            .prepare_next_ets_object(OwnedTerm::portable_atom(Atom::known("second")))
+            .unwrap();
+        let second_program = resume_object_compile(&mut compiler);
+        assert_eq!(second_program.node_count(), 1);
+        assert!(matches!(
+            second_program.program_node_shape(SelectedTraceProgramNode {
+                program: second_program.identity,
+                ordinal: second_program.root.0,
+            }),
+            Some(SelectedTraceProgramNodeShape::Atom(atom)) if atom.as_str() == "second"
+        ));
+
+        let mut shared_compiler = SelectedTraceMatchCompileWorkspace::new_ets_object(
+            OwnedTerm::portable_atom(Atom::known("shared")),
+        );
+        let shared_program = resume_object_compile(&mut shared_compiler);
+        let observer = Arc::clone(&shared_program);
+        let pattern = synthetic_ets_program(vec![atom("_")], true);
+        let mut matcher =
+            SelectedEtsPatternMatchWorkspace::new(pattern, shared_program).unwrap();
+        assert!(resume_object_match(&mut matcher));
+        assert!(!shared_compiler.recycle_completed_ets_object(matcher));
+        assert_eq!(observer.node_count(), 1);
+        assert!(matches!(
+            observer.program_node_shape(SelectedTraceProgramNode {
+                program: observer.identity,
+                ordinal: observer.root.0,
+            }),
+            Some(SelectedTraceProgramNodeShape::Atom(atom)) if atom.as_str() == "shared"
+        ));
+        shared_compiler
+            .prepare_next_ets_object(OwnedTerm::portable_nil())
+            .unwrap();
+        assert!(resume_object_compile(&mut shared_compiler).is_ets_object());
     }
 
     fn compile_real(

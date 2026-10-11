@@ -2604,6 +2604,13 @@ hash tables retain the normal traversal, as OTP's hash selector ignores its
 reverse argument. The operation admits read access before source compilation
 and retains the same issued owner, snapshot and result across retries.
 
+The selected `ets:match/2` and `ets:match_object/2` holder keeps one candidate
+compiler workspace alongside its matcher. Once the candidate is terminal and
+its output roots are independently owned, it recovers the unique object's
+index buffers for the next candidate. The next source cursor and all logical
+indexes are fresh. A shared program takes the ordinary drop path, and pending,
+refused, or cancelled candidates keep their existing owners.
+
 Ordered paginated `select/3`, `select_reverse/3`, `match/3`, and
 `match_object/3` share that compiler and evaluator. Pattern forms synthesize
 one table-dialect clause through the existing bounded source builder. The

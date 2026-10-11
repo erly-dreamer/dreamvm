@@ -3071,7 +3071,8 @@ mod tests {
     fn ets_match_bindings_match_otp() {
         // OTP 29.0.5 returns ok for the same committed fixture. Its assertions
         // cover numeric binding order, repeated variables, wildcard rows,
-        // missing matches, and a bound nested value in a persistent map.
+        // missing matches, nested persistent maps, and a large-then-small
+        // ordered-set binding sweep whose earlier result survives table drop.
         let mut vm = Vm::new();
         load_otp_ets(&mut vm);
         vm.load_bytes(dreamvm_test_fixtures::fixture_bytes(
