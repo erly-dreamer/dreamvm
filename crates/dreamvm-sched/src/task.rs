@@ -5370,7 +5370,7 @@ pub(crate) enum PendingResidentMaterializationFlight {
     SelectVal(SelectValMaterializationRequest),
     PutRecord(PutRecordMaterializationRequest),
     ModuleInfo(ModuleInfoMaterializationRequest),
-    StatelessBif(ResidentStatelessBifRequest),
+    StatelessBif(dreamvm_interp::ResidentStatelessBifRequestTransfer),
     SchedulerOnline(crate::offline_evacuation::PendingSchedulerOnlineFlight),
     WritableConstruction(dreamvm_interp::WritableConstructionSettlementRequestTransfer),
     WritableConstructionException(dreamvm_interp::WritableConstructionSettlementRequestTransfer),
@@ -5406,6 +5406,12 @@ impl PendingResidentMaterialization {
         recipe_forward: Option<dreamvm_nif::SelectedEncodeRecipeCohortForward>,
         mut containment_forward: Option<crate::process_kernel::MaterializationContainmentForward>,
         mut destination_forward: Option<dreamvm_messaging::DestCohortForward>,
+        mut stateless_bif_forward: Option<
+            dreamvm_interp::ResidentStatelessBifRequestTransferStorage,
+        >,
+        stateless_bif_inverse: &mut Option<
+            dreamvm_interp::ResidentStatelessBifRequestRestoreStorage,
+        >,
         receive: &mut ReceiveRemovalCustodyInverse,
     ) -> (
         PendingResidentMaterializationFlight,
@@ -5434,7 +5440,14 @@ impl PendingResidentMaterialization {
             Self::SelectVal(value) => PendingResidentMaterializationFlight::SelectVal(value),
             Self::PutRecord(value) => PendingResidentMaterializationFlight::PutRecord(value),
             Self::ModuleInfo(value) => PendingResidentMaterializationFlight::ModuleInfo(value),
-            Self::StatelessBif(value) => PendingResidentMaterializationFlight::StatelessBif(value),
+            Self::StatelessBif(value) => {
+                let storage = stateless_bif_forward
+                    .take()
+                    .expect("stateless BIF request transfer was prepared before drain");
+                let (flight, inverse) = value.into_prepared_owner_transfer(storage);
+                *stateless_bif_inverse = Some(inverse);
+                PendingResidentMaterializationFlight::StatelessBif(flight)
+            }
             Self::SchedulerOnline(value) => {
                 PendingResidentMaterializationFlight::SchedulerOnline(value.into_owner_transfer())
             }
@@ -5540,6 +5553,7 @@ impl PendingResidentMaterialization {
         assert!(recipe_forward.is_none());
         assert!(containment_forward.is_none());
         assert!(destination_forward.is_none());
+        assert!(stateless_bif_forward.is_none());
         (
             flight,
             mailbox,
@@ -5557,6 +5571,9 @@ impl PendingResidentMaterializationFlight {
         mut recipes: Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>,
         mut containment_inverse: Option<crate::process_kernel::MaterializationContainmentInverse>,
         mut destination_inverse: Option<dreamvm_messaging::DestCohortInverse>,
+        mut stateless_bif_inverse: Option<
+            dreamvm_interp::ResidentStatelessBifRequestRestoreStorage,
+        >,
         receive: &mut ReceiveRemovalCustodyInverse,
     ) -> PendingResidentMaterialization {
         let restored = match self {
@@ -5572,7 +5589,13 @@ impl PendingResidentMaterializationFlight {
             Self::SelectVal(value) => PendingResidentMaterialization::SelectVal(value),
             Self::PutRecord(value) => PendingResidentMaterialization::PutRecord(value),
             Self::ModuleInfo(value) => PendingResidentMaterialization::ModuleInfo(value),
-            Self::StatelessBif(value) => PendingResidentMaterialization::StatelessBif(value),
+            Self::StatelessBif(value) => PendingResidentMaterialization::StatelessBif(
+                value.into_prepared_owner_restore(
+                    stateless_bif_inverse
+                        .take()
+                        .expect("stateless BIF request restore storage matches its flight"),
+                ),
+            ),
             Self::SchedulerOnline(value) => {
                 PendingResidentMaterialization::SchedulerOnline(value.restore())
             }
@@ -5656,11 +5679,29 @@ impl PendingResidentMaterializationFlight {
         assert!(recipes.is_none());
         assert!(containment_inverse.is_none());
         assert!(destination_inverse.is_none());
+        assert!(stateless_bif_inverse.is_none());
         restored
     }
 }
 
 impl PendingResidentMaterializationFlight {
+    fn prepare_stateless_bif_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Option<dreamvm_interp::ResidentStatelessBifRequestRestoreStorage>, TaskHolderRefusal>
+    {
+        match self {
+            Self::StatelessBif(request) => {
+                request.validate_owner_restore(scope, lease)?;
+                request
+                    .prepare_owner_restore_storage(scope, lease)
+                    .map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     fn prepare_mailbox_owner_restore_storage(
         &self,
     ) -> Result<Option<MailboxAwaitBoxInverse>, TaskHolderRefusal> {
@@ -5684,6 +5725,8 @@ pub(crate) struct ResidentMaterializationSeatForward {
     values: Vec<Option<PendingResidentMaterializationFlight>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
     inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
+    stateless_bifs: Vec<Option<dreamvm_interp::ResidentStatelessBifRequestTransferStorage>>,
+    inverse_stateless_bifs: Vec<Option<dreamvm_interp::ResidentStatelessBifRequestRestoreStorage>>,
 }
 pub(crate) struct ResidentMaterializationSeatInverse {
     inverse_receives: Vec<ReceiveRemovalCustodyInverse>,
@@ -5692,6 +5735,7 @@ pub(crate) struct ResidentMaterializationSeatInverse {
     values: Vec<Option<PendingResidentMaterialization>>,
     inverse_boxes: Vec<Option<MailboxAwaitBoxInverse>>,
     inverse_recipes: Vec<Option<dreamvm_nif::SelectedEncodeRecipeCohortInverse>>,
+    stateless_bifs: Vec<Option<dreamvm_interp::ResidentStatelessBifRequestRestoreStorage>>,
 }
 impl ResidentMaterializationSeat {
     pub(crate) fn prepare_owner_transfer_storage(
@@ -5703,6 +5747,22 @@ impl ResidentMaterializationSeat {
         values
             .try_reserve_exact(self.0.capacity())
             .map_err(|_| TaskHolderRefusal::Allocation)?;
+        let mut stateless_bifs = Vec::new();
+        stateless_bifs
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        let mut inverse_stateless_bifs = Vec::new();
+        inverse_stateless_bifs
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        for value in &self.0 {
+            stateless_bifs.push(match value {
+                Some(PendingResidentMaterialization::StatelessBif(request)) => {
+                    Some(request.prepare_owner_transfer_storage(scope, lease)?)
+                }
+                _ => None,
+            });
+        }
         let mut inverse_boxes = Vec::new();
         inverse_boxes
             .try_reserve_exact(self.0.len())
@@ -5772,6 +5832,8 @@ impl ResidentMaterializationSeat {
             inverse_recipes,
             values,
             inverse_boxes,
+            stateless_bifs,
+            inverse_stateless_bifs,
         })
     }
     pub(crate) fn into_prepared_owner_transfer(
@@ -5792,10 +5854,15 @@ impl ResidentMaterializationSeat {
             mut inverse_boxes,
             forward_recipes,
             mut inverse_recipes,
+            stateless_bifs,
+            mut inverse_stateless_bifs,
         } = storage;
         assert!(values.is_empty() && inverse_boxes.is_empty());
         assert!(values.capacity() >= original.len() && inverse_boxes.capacity() >= original.len());
+        assert!(inverse_stateless_bifs.is_empty());
+        assert!(inverse_stateless_bifs.capacity() >= original.len());
         assert_eq!(forward_recipes.len(), original.len());
+        assert_eq!(stateless_bifs.len(), original.len());
         assert_eq!(forward_containments.len(), original.len());
         assert_eq!(forward_destinations.len(), original.len());
         assert!(
@@ -5805,13 +5872,15 @@ impl ResidentMaterializationSeat {
             inverse_containments.is_empty() && inverse_containments.capacity() >= original.len()
         );
         assert!(inverse_recipes.is_empty() && inverse_recipes.capacity() >= original.len());
-        for (((value, forward), containment), destinations) in original
+        for ((((value, forward), containment), destinations), stateless_bif) in original
             .drain(..)
             .zip(forward_recipes)
             .zip(forward_containments)
             .zip(forward_destinations)
+            .zip(stateless_bifs)
         {
             let mut receive = ReceiveRemovalCustodyInverse::default();
+            let mut stateless_bif_inverse = None;
             let (value, inverse, recipe_inverse, containment_inverse, destination_inverse) =
                 match value {
                     Some(value) => {
@@ -5825,6 +5894,8 @@ impl ResidentMaterializationSeat {
                             forward,
                             containment,
                             destinations,
+                            stateless_bif,
+                            &mut stateless_bif_inverse,
                             &mut receive,
                         );
                         (
@@ -5839,6 +5910,7 @@ impl ResidentMaterializationSeat {
                         assert!(
                             forward.is_none() && containment.is_none() && destinations.is_none()
                         );
+                        assert!(stateless_bif.is_none());
                         (None, None, None, None, None)
                     }
                 };
@@ -5848,6 +5920,7 @@ impl ResidentMaterializationSeat {
             inverse_containments.push(containment_inverse);
             inverse_destinations.push(destination_inverse);
             inverse_receives.push(receive);
+            inverse_stateless_bifs.push(stateless_bif_inverse);
         }
         (
             ResidentMaterializationSeatFlight(values),
@@ -5858,6 +5931,7 @@ impl ResidentMaterializationSeat {
                 values: original,
                 inverse_boxes,
                 inverse_recipes,
+                stateless_bifs: inverse_stateless_bifs,
             },
         )
     }
@@ -5872,6 +5946,19 @@ impl ResidentMaterializationSeatFlight {
         values
             .try_reserve_exact(self.0.capacity())
             .map_err(|_| TaskHolderRefusal::Allocation)?;
+        let mut stateless_bifs = Vec::new();
+        stateless_bifs
+            .try_reserve_exact(self.0.len())
+            .map_err(|_| TaskHolderRefusal::Allocation)?;
+        for value in &self.0 {
+            stateless_bifs.push(
+                value
+                    .as_ref()
+                    .map(|value| value.prepare_stateless_bif_owner_restore_storage(scope, lease))
+                    .transpose()?
+                    .flatten(),
+            );
+        }
         let mut inverse_boxes = Vec::new();
         inverse_boxes
             .try_reserve_exact(self.0.len())
@@ -5943,6 +6030,7 @@ impl ResidentMaterializationSeatFlight {
             inverse_recipes,
             values,
             inverse_boxes,
+            stateless_bifs,
         })
     }
     pub(crate) fn into_prepared_owner_restore(
@@ -5956,6 +6044,7 @@ impl ResidentMaterializationSeatFlight {
             mut values,
             inverse_boxes,
             inverse_recipes,
+            stateless_bifs,
         } = storage;
         assert!(values.is_empty());
         assert!(values.capacity() >= self.0.len());
@@ -5964,7 +6053,11 @@ impl ResidentMaterializationSeatFlight {
         assert_eq!(inverse_containments.len(), self.0.len());
         assert_eq!(inverse_destinations.len(), self.0.len());
         assert_eq!(inverse_receives.len(), self.0.len());
-        for (((((value, inverse), recipes), containment), destinations), mut receive) in self
+        assert_eq!(stateless_bifs.len(), self.0.len());
+        for (
+            (((((value, inverse), recipes), containment), destinations), mut receive),
+            stateless_bif,
+        ) in self
             .0
             .into_iter()
             .zip(inverse_boxes)
@@ -5972,17 +6065,24 @@ impl ResidentMaterializationSeatFlight {
             .zip(inverse_containments)
             .zip(inverse_destinations)
             .zip(inverse_receives)
+            .zip(stateless_bifs)
         {
             let value = match value {
-                Some(value) => {
-                    Some(value.restore(inverse, recipes, containment, destinations, &mut receive))
-                }
+                Some(value) => Some(value.restore(
+                    inverse,
+                    recipes,
+                    containment,
+                    destinations,
+                    stateless_bif,
+                    &mut receive,
+                )),
                 None => {
                     assert!(
                         inverse.is_none()
                             && recipes.is_none()
                             && containment.is_none()
                             && destinations.is_none()
+                            && stateless_bif.is_none()
                     );
                     None
                 }
@@ -6400,6 +6500,13 @@ impl<P: SchedulingPolicy> TaskOwnerTransfer<P> {
             .metadata
             .pending_resident_materialization
             .validate_containment_restore(scope, lease)
+        {
+            return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
+        }
+        if let Err(refusal) = self
+            .metadata
+            .pending_resident_materialization
+            .validate_stateless_bif_owner_restore(scope, lease)
         {
             return Err((TaskTransferRefusal::Holder(refusal), self, receipt, storage));
         }
@@ -8663,6 +8770,19 @@ impl PendingResidentMaterializationFlight {
     }
 }
 impl ResidentMaterializationSeatFlight {
+    pub(crate) fn validate_stateless_bif_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), TaskHolderRefusal> {
+        for value in self.0.iter().flatten() {
+            if let PendingResidentMaterializationFlight::StatelessBif(request) = value {
+                request.validate_owner_restore(scope, lease)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn validate_containment_restore(
         &self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,

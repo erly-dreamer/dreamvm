@@ -1838,6 +1838,15 @@ providers therefore attribute resources and select notifications to the actual
 caller while using the already entered VM reactor. Argument returns publish
 directly. Pinned returns and build recipes use `prepare_term_build_with_pins`; named errors build the reason,
 synthetic MFA, argument list, and EEP-54 metadata in one resident transaction.
+
+When a pending stateless-BIF request crosses scheduler owner transfer, the
+task flight stores the interpreter's opaque request-transfer carrier rather
+than the thread-bound live request. The scheduler prepares both forward and
+source-rollback custody while the original process scope and lease are active,
+then validates that same source scope before rollback. Target restoration is
+prepared and validated against the destination scope before the request returns
+to the existing resident consumer.
+
 A generic selected BIF exception asks the interpreter's pinned OTP selector
 for the formatter module associated with the BIF module, so `erlang`, kernel,
 and stdlib providers cannot silently share one hardcoded EEP-54 value. The
