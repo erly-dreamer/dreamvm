@@ -149,7 +149,7 @@ pub enum CounterLoopRejection {
 pub fn prepare_counter_loop_plan(
     module: &DreamModule,
     function: &FunctionIr,
-    subtract_bif: dreamvm_ir::BifRef,
+    subtract_bif: dreamvm_term::BifRef,
 ) -> Result<CounterLoopPlan, CounterLoopRejection> {
     if function.arity != 2 {
         return Err(CounterLoopRejection::Unsupported);

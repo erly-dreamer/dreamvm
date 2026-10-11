@@ -1453,3 +1453,23 @@ counterfactual manifest remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-trace-route-tests-20261012/`.
 The final green Clippy logs are `jit-clippy-default-final.log` and
 `jit-clippy-scoped-final.log` in that directory.
+
+### Scoped counter-loop identity boundary, 2026-10-12
+
+Three focused `dreamvm-native-code` unit laws passed: the product identity
+law checks ABI 3.2, artifact tag 5, and continued rejection of tag 4; the
+persistent-key law checks its separate plan and layout commitments and
+canonical decoding; the legacy-role law injects each new counter-loop role
+into a legacy manifest and confirms rejection by both graph validators and
+complete legacy validation. Fresh Luna review confirmed the legacy
+foreign-role boundary. The selected command was
+`cargo nextest run -p dreamvm-native-code --lib` with
+`product::tests::historical_product_retains_its_artifact_identity`,
+`artifact::tests::scoped_counter_loop_key_has_its_own_product_commitments`,
+and `manifest::tests::legacy_product_rejects_scoped_counter_loop_roles`.
+Three tests passed and 77 were skipped.
+
+This qualifies the persistent identity and role boundary only. It does not
+qualify counter-loop execution, runtime admission, performance, or the new
+product as a whole. The focused test log remains outside Git at
+`/home/devuser/dream-main-disk/tmp/luna-counter-loop-product-identity-20261012/nextest.log`.
