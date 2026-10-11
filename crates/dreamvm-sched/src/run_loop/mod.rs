@@ -990,6 +990,43 @@ fn settle_restored_native_outcome(
     }
 }
 
+fn selected_native_step_from_outcome(
+    task: &mut crate::task::Task<crate::LatencyPolicy>,
+    outcome: crate::SelectedNativeOutcome,
+) -> crate::process_kernel::NativeStepOutcome {
+    match outcome {
+        crate::SelectedNativeOutcome::Yield(continuation) => {
+            task.pending_native_execution = Some(continuation);
+            crate::process_kernel::NativeStepOutcome::Yield
+        }
+        crate::SelectedNativeOutcome::ParkExternal(control) => {
+            assert!(task.parked_native_callers.len() < task.parked_native_callers.capacity());
+            task.parked_native_callers.push(control);
+            crate::process_kernel::NativeStepOutcome::ContinueBytecode
+        }
+        crate::SelectedNativeOutcome::Pending(error) => {
+            crate::process_kernel::NativeStepOutcome::Pending(error)
+        }
+        crate::SelectedNativeOutcome::FrameworkPanic { payload, displaced } => {
+            crate::process_kernel::NativeStepOutcome::FrameworkPanic { payload, displaced }
+        }
+        crate::SelectedNativeOutcome::Return(request) => {
+            match task.interp.install_native_term_return(request) {
+                Ok(()) => crate::process_kernel::NativeStepOutcome::ContinueBytecode,
+                Err(_request) => {
+                    crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: None }
+                }
+            }
+        }
+        crate::SelectedNativeOutcome::ContinueBytecode => {
+            crate::process_kernel::NativeStepOutcome::ContinueBytecode
+        }
+        crate::SelectedNativeOutcome::ProtocolFailure { displaced } => {
+            crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced }
+        }
+    }
+}
+
 /// Non-kernel half of one production BEAM scheduler slot.
 ///
 /// `ProcessKernel` keeps the exact withdrawn [`crate::RunLease`] armed for the
