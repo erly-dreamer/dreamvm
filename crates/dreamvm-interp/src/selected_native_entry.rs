@@ -100,6 +100,15 @@ pub enum NativeLocalCallKind {
     /// A tail call has installed any required trace sentinel.
     Only,
 }
+/// Entry contract selected by the ordinary interpreter call site.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeLocalCallEntryMode {
+    /// Preserve the existing post-slot integer loan.
+    Direct,
+    /// The accepted entry needs the current slot Dispatcher and BIF context.
+    TermControl,
+}
 /// Exact accepted local call. This retains its original callable owner.
 #[doc(hidden)]
 pub struct NativeLocalCallEntryRequest {
@@ -108,6 +117,7 @@ pub struct NativeLocalCallEntryRequest {
     entry_ip: usize,
     arity: u32,
     kind: NativeLocalCallKind,
+    entry_mode: NativeLocalCallEntryMode,
     return_resume: bool,
 }
 impl std::fmt::Debug for NativeLocalCallEntryRequest {
@@ -141,6 +151,10 @@ impl NativeLocalCallEntryRequest {
     /// Original accepted call shape.
     pub fn kind(&self) -> NativeLocalCallKind {
         self.kind
+    }
+    /// Entry contract chosen by the original interpreter call site.
+    pub fn entry_mode(&self) -> NativeLocalCallEntryMode {
+        self.entry_mode
     }
     /// Argument prefix admitted by the original local call.
     pub fn arity(&self) -> u32 {
@@ -219,6 +233,7 @@ pub(super) struct NativeLocalCallState {
     entry_ip: usize,
     arity: u32,
     kind: NativeLocalCallKind,
+    entry_mode: NativeLocalCallEntryMode,
     base_y: usize,
     base_words: usize,
     base_calls: usize,
@@ -409,6 +424,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             entry_ip: state.entry_ip,
             arity: state.arity,
             kind: state.kind,
+            entry_mode: state.entry_mode,
             return_resume: true,
         };
         self.native_local_call.active = Some(state);
@@ -657,6 +673,11 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             entry_ip: target_ip,
             arity,
             kind,
+            entry_mode: if term_ready {
+                NativeLocalCallEntryMode::TermControl
+            } else {
+                NativeLocalCallEntryMode::Direct
+            },
             base_y: self.process.y_top,
             base_words: self.process.stack_words,
             base_calls: self.process.call_stack.len(),
@@ -676,6 +697,11 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 entry_ip: target_ip,
                 arity,
                 kind,
+                entry_mode: if term_ready {
+                    NativeLocalCallEntryMode::TermControl
+                } else {
+                    NativeLocalCallEntryMode::Direct
+                },
                 return_resume: false,
             },
         ))

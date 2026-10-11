@@ -192,10 +192,10 @@ mod selected_native_entry;
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
-    NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlInvocationEscape,
-    NativeTermControlInvocationScope, NativeTermControlLoan, NativeTermControlResult,
-    NativeTermControlStep, NativeTermReturnRequest,
+    NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
+    NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan,
+    NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
+    NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
 
 mod selected_atomic_load;
@@ -58640,6 +58640,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         result
     }
 
+    /// Run the ordinary slot while retaining its original owner for one cold
+    /// term-control entry request.
+    ///
+    /// The scheduler uses this boundary to run a selected term entry before
+    /// the active slot's Dispatcher and ProcessBifCtx are released. Every
+    /// other exit follows the normal owner-save path.
+    #[doc(hidden)]
+    pub fn run_for_native_term_entry(&mut self) -> Result<ProcessWord, InterpError> {
+        let result = self.run_slot();
+        if !matches!(
+            &result,
+            Err(InterpError::NativeLocalCallEntryRequested(request))
+                if request.entry_mode() == NativeLocalCallEntryMode::TermControl
+                    && !request.is_return_resume()
+        ) {
+            self.save_dispatch_module();
+        }
+        result
+    }
+
     /// Dispatch one scheduler slot through the ordinary interpreter.
     fn run_slot(&mut self) -> Result<ProcessWord, InterpError> {
         if self.process.resident_code_mutation_retirement.is_some() {
@@ -59586,6 +59606,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // runtime operation. The replayed instruction bears the
                     // only opcode charge.
                     self.process.fcalls = fcalls_before_instruction;
+                    self.save_dispatch_module();
+                    return Err(e);
+                }
+                Err(DispatchStop::Error(e @ InterpError::NativeLocalCallEntryRequested(_))) => {
+                    // A cold term entry is completed by the scheduler while
+                    // this exact Dispatcher and its ProcessBifCtx are still
+                    // live. Integer entries and returned callers retain the
+                    // ordinary post-slot owner-save path.
+                    self.process.fcalls = fcalls;
+                    if matches!(
+                        &e,
+                        InterpError::NativeLocalCallEntryRequested(request)
+                            if request.entry_mode() == NativeLocalCallEntryMode::TermControl
+                                && !request.is_return_resume()
+                    ) {
+                        return Err(e);
+                    }
                     self.save_dispatch_module();
                     return Err(e);
                 }
