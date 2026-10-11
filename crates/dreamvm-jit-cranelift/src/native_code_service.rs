@@ -4168,6 +4168,11 @@ mod tests {
             0,
             "the zero clause does not read or call with its invalid reference"
         );
+        assert_eq!(
+            execution_word_invocation::counter_loop_test_observation().native_returns,
+            1,
+            "zero executes the generated source guard and returns before the BIF"
+        );
 
         for (name, count) in cases {
             execution_word_invocation::reset_counter_loop_test_observation();

@@ -1535,7 +1535,11 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             } if atom.as_str() == "ok" && retained_pins.is_empty()
         );
         if !successful_return {
-            self.mark_counter_position(self.counter_source(source.offset.index() + 1)?, None)?;
+            // Keep the original paid CallExt coordinate while the existing
+            // stateless-BIF owner consumes this already-invoked outcome. Its
+            // request is sealed to that coordinate. Canonical settlement
+            // publishes the exception/trap terminal without replaying CallExt,
+            // then owns the transition to the following source.
             return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
                 InterpError::StatelessBifSettlementReady {
                     request,
@@ -1560,7 +1564,9 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             Ok(vacant) => vacant,
             Err(owner) => {
                 self.loan.original.process.resident_stateless_bif = Some(owner);
-                self.mark_counter_position(self.counter_source(source.offset.index() + 1)?, None)?;
+                // This result also needs the canonical one-shot installer.
+                // Preserve the original paid request coordinate until it has
+                // validated and published the already-returned fixed atom.
                 return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
                     InterpError::StatelessBifSettlementReady {
                         request,
