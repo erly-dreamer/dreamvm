@@ -25424,6 +25424,27 @@ impl<'owner> LiveB5Source<'owner> {
         Ok((slot, plan, pointer))
     }
 
+    fn young_range_is_vacant(
+        &self,
+        start: usize,
+        end: usize,
+    ) -> Result<bool, B5RelocationRejection> {
+        if start > end || end > self.descriptor.young_capacity {
+            return Ok(false);
+        }
+        for index in start..end {
+            if self.start(DirectSpace::Young, index)? != DirectStartShape::Vacant
+                || !matches!(
+                    self.word(DirectSpace::Young, index)?.decode_control(),
+                    Ok(ObjectStorageControl::Uninitialized)
+                )
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn qualify_resident_map_origin(
         &'owner self,
         enclosing: &HamtDescriptor,
@@ -47120,7 +47141,8 @@ impl RegionSetOwner {
         copy_faults: &FragmentHeapCopyFaultSelector,
     ) -> Result<PreparedFragmentCopy, FragmentHeapCopyRejection> {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
-        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        let source =
+            LiveB5Source::open_region_set_detach(self).map_err(map_fragment_relocation_rejection)?;
         for word in existing_roots.iter().copied() {
             let decoded = word
                 .decode()
@@ -47160,22 +47182,6 @@ impl RegionSetOwner {
             });
         }
         copy_faults.check(FragmentHeapCopyFaultPoint::AfterPlanning)?;
-        for index in source.descriptor.young_len..source.descriptor.young_capacity {
-            if source
-                .start(DirectSpace::Young, index)
-                .map_err(map_fragment_relocation_rejection)?
-                != DirectStartShape::Vacant
-                || !matches!(
-                    source
-                        .word(DirectSpace::Young, index)
-                        .map_err(map_fragment_relocation_rejection)?
-                        .decode_control(),
-                    Ok(ObjectStorageControl::Uninitialized)
-                )
-            {
-                return Err(FragmentHeapCopyRejection::Destination);
-            }
-        }
         let young_len = source
             .descriptor
             .young_len
@@ -47273,6 +47279,14 @@ impl RegionSetOwner {
                     binary_vheap_base,
                 },
             ));
+        }
+        drop(source);
+        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        if !source
+            .young_range_is_vacant(source.descriptor.young_len, source.descriptor.young_capacity)
+            .map_err(map_fragment_relocation_rejection)?
+        {
+            return Err(FragmentHeapCopyRejection::Destination);
         }
         // A shape or capacity miss retains the same admitted source and
         // completes the canonical replacement within this install call.
@@ -47570,6 +47584,12 @@ impl RegionSetOwner {
         ),
         FragmentHeapCopyRejection,
     > {
+        if !source
+            .young_range_is_vacant(source.descriptor.young_len, next_direct)
+            .map_err(map_fragment_relocation_rejection)?
+        {
+            return Err(FragmentHeapCopyRejection::Destination);
+        }
         let mut exported_roots = Vec::new();
         exported_roots
             .try_reserve_exact(output_root_count)
@@ -47763,9 +47783,9 @@ impl RegionSetOwner {
         if words.len() != added_words || starts.len() != added_words {
             return Err(FragmentHeapCopyRejection::InvalidReference);
         }
-        // Preparation above already verifies the entire vacant young
-        // extent. Check all initialized start-byte fault ordinals before
-        // the live writer, matching replacement preparation chronology.
+        // The exact appended range was verified before staging. Check all
+        // initialized start-byte fault ordinals before the live writer,
+        // matching replacement preparation chronology.
         let first_imported_byte = source.descriptor.young_len / STARTS_PER_BYTE;
         let imported_end_byte =
             packed_start_bytes(next_direct).map_err(map_fragment_build_rejection)?;
@@ -47825,7 +47845,8 @@ impl RegionSetOwner {
         {
             return Err(FragmentHeapCopyRejection::InvalidRoot);
         }
-        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        let source =
+            LiveB5Source::open_region_set_detach(self).map_err(map_fragment_relocation_rejection)?;
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
             retain_term_build_identities(&source, lease, &mut plan.nodes)
                 .map_err(map_term_build_fragment_rejection)?;
@@ -47849,23 +47870,6 @@ impl RegionSetOwner {
                 | DecodedExecutionWord::NonValue => {}
             }
         }
-        for index in source.descriptor.young_len..source.descriptor.young_capacity {
-            if source
-                .start(DirectSpace::Young, index)
-                .map_err(map_fragment_relocation_rejection)?
-                != DirectStartShape::Vacant
-                || !matches!(
-                    source
-                        .word(DirectSpace::Young, index)
-                        .map_err(map_fragment_relocation_rejection)?
-                        .decode_control(),
-                    Ok(ObjectStorageControl::Uninitialized)
-                )
-            {
-                return Err(FragmentHeapCopyRejection::Destination);
-            }
-        }
-
         let source_count = fragments.len();
         let mut imported_allocation_words = 0usize;
         let mut plans = Vec::new();
@@ -48243,6 +48247,14 @@ impl RegionSetOwner {
             ));
         }
 
+        drop(source);
+        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        if !source
+            .young_range_is_vacant(source.descriptor.young_len, source.descriptor.young_capacity)
+            .map_err(map_fragment_relocation_rejection)?
+        {
+            return Err(FragmentHeapCopyRejection::Destination);
+        }
         let mut record_kinds = Vec::new();
         record_kinds
             .try_reserve_exact(descriptor.cold_len)

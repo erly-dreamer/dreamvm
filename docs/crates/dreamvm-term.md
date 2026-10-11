@@ -3,17 +3,21 @@
 Fitting Fragment import qualifies each retained root's current owner locus,
 VM domain and descriptor slot, then validates the complete incoming graph and
 its destination staging. It does not traverse retained descendants. Ordinary
-RegionSet publication starts empty and installs child edges only through the
-canonical qualified construction, import and relocation writers. Vacant-tail
-commit preserves that initialized prefix. Writable binary operations change
-checked bytes, extents and writer epochs, not graph edges; immutable HAMT
-records retain their original store and origin custody. Current semantic
-lifecycle checks remain at projections and moving consumers. Moving import,
-collection and detach still traverse all relevant descendants. Foundation
-fixtures can deliberately violate publication invariants; their malformed
-payloads remain observed by the operations that project or traverse them,
-rather than by an unrelated nonmoving tail import. No retained validity flag
-or root-inventory certificate replaces these construction contracts.
+Fitting import uses the local source projection: it validates selected
+descriptor slots and the exact vacant direct range it will append. Replacement
+reopens the complete source directory and validates the full vacant tail
+before moving the retained owner. Ordinary RegionSet publication starts empty
+and installs child edges only through the canonical qualified construction,
+import and relocation writers. Vacant-tail commit preserves that initialized
+prefix. Writable binary operations change checked bytes, extents and writer
+epochs, not graph edges; immutable HAMT records retain their original store and
+origin custody. Current semantic lifecycle checks remain at projections and
+moving consumers. Moving import, collection and detach still traverse all
+relevant descendants. Foundation fixtures can deliberately violate
+publication invariants; their malformed payloads remain observed by the
+operations that project or traverse them, rather than by an unrelated
+nonmoving tail import. No retained validity flag or root-inventory certificate
+replaces these construction contracts.
 
 Borrowing the original VM runtime owner permits exact same-VM local PID
 projection without rereading identity terminal state. The owner group can
