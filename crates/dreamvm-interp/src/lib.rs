@@ -90719,6 +90719,23 @@ mod tests {
         process.seed_activated_dispatch_module(Arc::clone(&module));
         process.fcalls = 100;
 
+        struct RegistryRestore(Option<Arc<dreamvm_bif_erlang::VmRegistries>>);
+        impl Drop for RegistryRestore {
+            fn drop(&mut self) {
+                dreamvm_bif_erlang::restore_current_vm(self.0.take());
+            }
+        }
+        let _restore = RegistryRestore(dreamvm_bif_erlang::snapshot_current_vm());
+        let vm = Arc::new(
+            dreamvm_bif_erlang::VmRegistries::with_spawn_defaults_environment_and_identity(
+                Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+                Arc::new(dreamvm_resources::env_store::EnvStore::from_host()),
+                domain,
+            )
+            .expect("qualified test VM registry in the fixture identity domain"),
+        );
+        dreamvm_bif_erlang::set_current_vm(vm);
+
         let (final_fcalls, inline_invocations, direct_completions) =
             heap.with_term_scope(|mut scope| {
                 let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
