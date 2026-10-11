@@ -1917,6 +1917,35 @@ recipes reuse the existing interpreter continuations. Guard exceptions branch
 without constructing an exception, while non-guard exceptions reenter the
 resident unwind authority.
 
+When a lexical `CallExt` or `CallExtOnly` has the slot's term context, the
+interpreter can complete returns from original argument roots or immediate
+words, guard failures, traps, and yields in that same resident holder after the
+single callback invocation. Value-bearing builds and exceptions pass their
+original callback outcome to the canonical materializer on the first settlement
+attempt; its existing once-only retry rules remain responsible for later
+refusal. Replay consumes the resident terminal at the original call site,
+preserving its frame shape and reduction charge.
+
+This inline admission uses `BifTable::selected_once_only_resource_bif` and
+`selected_nonreplayable_fixed_return_atom` as the retry boundary. Once-only
+rows without a fixed result, including counters construction, reads and info,
+atomics construction, reads, info, and prior-value updates, `prim_buffer:skip/2`,
+and `prim_socket:nif_setopt/5`, stay on the canonical scheduler path. Fixed-result
+effects (`erlang:set_cookie/1,2`, counters `add/3`, `sub/3`, and `put/3`,
+`prim_buffer:unlock/1`, and atomics `add/3`, `put/3`, and
+the successful `atomics:compare_exchange/4` branch) prepare the atom and
+execution word before the callback. Their successful effect therefore has no
+later result-admission refusal.
+The fixed-atom classifier describes only the successful result: a failed
+`atomics:compare_exchange/4` can return the observed integer. That build recipe
+passes unchanged to the canonical once-only settlement, which retains its
+rootless plan across destination refusal.
+`map_size/1` and `raise/3` retain their dedicated settlement paths. Other
+eligible callbacks must remain replay-safe: the original build or error
+outcome reaches its first materializer attempt, but a later request-only retry
+after destination refusal can invoke that provider again. Extending this path
+to an effectful callback needs retained terminal ownership for that outcome.
+
 The holder is part of the running complete-root inventory, including its
 argument cohort, return slot, and any staged `ResidentException`. An actual
 operation admits both its sole cold live seat and immutable retirement capacity

@@ -58,7 +58,7 @@ including startup; it is not wall time.
 | --- | ---: | ---: | ---: |
 | ETF, full 500 passes | 46.049 | 0.811 | 56.8 |
 | Shared counters, full S1 row | 27.479 | 0.723 | 38.0 |
-| Identity append, bounded five million iterations | 26.292 | 0.029 | about 913 |
+| Identity append, five million iterations, pre-singleton source | 26.292 | 0.029 | about 913 |
 | Binary parser, bounded twenty passes | 14.570 | 0.329 | 44.3 |
 
 The identity-append row above predates the accepted singleton `++/2`
@@ -68,9 +68,9 @@ frozen ordinary baseline and final source over three direct five-million-call
 runs: task clock falls from 26.403 to 9.661 s (63.4%), instructions from
 256.522 to 112.975 B (56.0%), and cycles from 134.468 to 48.900 B (63.6%).
 This is a local improvement, not qualification of the maintained 200M BIF row.
-Measured multi-cell fallback cases carry a small cycle tax, and one paired Mix
-round shows no application improvement. The broader performance objective
-remains open.
+Measured 2-cell and 32-cell fallbacks use 1.1% and 0.43% more cycles, while
+the 31-cell case changes by -0.2%; one paired Mix round shows no application
+improvement. The broader performance objective remains open.
 
 ETF and counters have material useful-work gaps after same-subject boot
 subtraction. Smaller append/parser diagnostics retain boot qualifications;

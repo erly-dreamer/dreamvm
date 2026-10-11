@@ -44888,17 +44888,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     #[allow(
         clippy::type_complexity,
-        reason = "an absent pre-invocation attempt differs from the exact original target and callback outcome"
+        reason = "an absent pre-invocation attempt differs from the exact target, callback outcome, and prepared fixed result"
     )]
     fn invoke_resident_stateless_bif_in_context(
         &mut self,
         request: &ResidentStatelessBifRequest,
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::BifTable,
+        atom_table: &dreamvm_atom_table::AtomTable,
     ) -> Result<
         Option<(
             PreparedResidentStatelessBifTarget,
             ResidentStatelessBifInvocation,
+            Option<(erly_symbols::Atom, dreamvm_term::ExecutionWord)>,
         )>,
         ResidentStatelessBifFailure,
     > {
@@ -44907,21 +44909,32 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         };
         if !matches!(
             request.site,
-            ResidentStatelessBifSite::Bif | ResidentStatelessBifSite::GcBif
-        ) || table.selected_once_only_resource_bif(bif)
-            || table
-                .selected_nonreplayable_fixed_return_atom(bif)
-                .is_some()
-            || table.entry_view(bif).is_none_or(|entry| {
-                entry.module == "erlang"
-                    && matches!(
-                        (entry.function, entry.arity),
-                        ("map_size", 1) | ("raise", 3)
-                    )
-            })
-        {
+            ResidentStatelessBifSite::Bif
+                | ResidentStatelessBifSite::GcBif
+                | ResidentStatelessBifSite::CallExt
+                | ResidentStatelessBifSite::CallExtOnly
+        ) || table.entry_view(bif).is_none_or(|entry| {
+            entry.module == "erlang"
+                && matches!(
+                    (entry.function, entry.arity),
+                    ("map_size", 1) | ("raise", 3)
+                )
+        }) {
             return Ok(None);
         }
+        let prepared_fixed_atom = match table.selected_nonreplayable_fixed_return_atom(bif) {
+            Some(atom) => {
+                let Ok(index) = atom_table.intern(atom.as_str()) else {
+                    return Ok(None);
+                };
+                let Ok(word) = context.atom_word(&index) else {
+                    return Ok(None);
+                };
+                Some((atom, word))
+            }
+            None if table.selected_once_only_resource_bif(bif) => return Ok(None),
+            None => None,
+        };
         let target = self.prepare_resident_stateless_bif(request)?;
         let holder = self
             .resident_stateless_bif
@@ -44943,16 +44956,16 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &mut self.fcalls,
             &term_backend,
             table,
-            None,
+            prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
         )?;
-        Ok(Some((target, invocation)))
+        Ok(Some((target, invocation, prepared_fixed_atom)))
     }
 
     /// Invoke one selected process BIF directly at its lexical instruction.
     ///
     /// Arguments are borrowed from either the existing X-register prefix or
-    /// the exact purpose-specific resident holder for an inline `Bif` or
-    /// `GcBif` site.
+    /// the exact purpose-specific resident holder for an inline `Bif`,
+    /// `GcBif`, `CallExt`, or `CallExtOnly` site.
     /// Both sources remain in the process root inventory through terminal
     /// publication. The returned package owns only terminal recipes, retained
     /// pins, and the validated post-call effect.
@@ -58568,10 +58581,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     &request,
                                     context,
                                     self.bif_table,
+                                    ctx.atom_table,
                                 )
                                 .map_err(InterpError::StatelessBifDispatchFailed)?;
-                            if let Some((target, invocation)) = invocation {
+                            if let Some((target, invocation, prepared_fixed_atom)) = invocation {
                                 match invocation {
+                                    ResidentStatelessBifInvocation::Synchronous {
+                                        terminal:
+                                            ResidentStatelessBifStagedTerminal::ReturnArgument(index),
+                                        retained_pins,
+                                    } if retained_pins.is_empty() => {
+                                        self.process
+                                            .finish_resident_stateless_bif_return_argument(
+                                                target, index,
+                                            )
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        return Ok(InlineSettlement::Replay);
+                                    }
                                     ResidentStatelessBifInvocation::Synchronous {
                                         terminal:
                                             ResidentStatelessBifStagedTerminal::ReturnSmall(value),
@@ -58590,6 +58616,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                         return Ok(InlineSettlement::Replay);
                                     }
                                     ResidentStatelessBifInvocation::Synchronous {
+                                        terminal:
+                                            ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                                        retained_pins,
+                                    } if retained_pins.is_empty()
+                                        && prepared_fixed_atom
+                                            .as_ref()
+                                            .is_some_and(|(prepared, _)| prepared == &atom) =>
+                                    {
+                                        let (_, word) = prepared_fixed_atom.expect(
+                                            "a selected fixed return retains its prepared word",
+                                        );
+                                        self.process
+                                            .finish_resident_stateless_bif_return_immediate(
+                                                target, word,
+                                            )
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        return Ok(InlineSettlement::Replay);
+                                    }
+                                    ResidentStatelessBifInvocation::Synchronous {
                                         terminal: ResidentStatelessBifStagedTerminal::ReturnNil,
                                         retained_pins,
                                     } if retained_pins.is_empty() => {
@@ -58600,6 +58645,40 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                             )
                                             .map_err(InterpError::StatelessBifDispatchFailed)?;
                                         return Ok(InlineSettlement::Replay);
+                                    }
+                                    ResidentStatelessBifInvocation::Synchronous {
+                                        terminal: ResidentStatelessBifStagedTerminal::GuardFailed,
+                                        retained_pins,
+                                    } if retained_pins.is_empty() => {
+                                        self.process
+                                            .finish_resident_stateless_bif_guard_failure(target)
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        return Ok(InlineSettlement::Replay);
+                                    }
+                                    ResidentStatelessBifInvocation::Trap(future) => {
+                                        self.process
+                                            .finish_resident_stateless_bif_trap(target, future)
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        return Ok(InlineSettlement::Replay);
+                                    }
+                                    ResidentStatelessBifInvocation::Yielding(start) => {
+                                        self.process
+                                            .finish_resident_stateless_bif_yielding(target, start)
+                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
+                                        return Ok(InlineSettlement::Replay);
+                                    }
+                                    invocation @ ResidentStatelessBifInvocation::Synchronous {
+                                        terminal:
+                                            ResidentStatelessBifStagedTerminal::ReturnBuild { .. },
+                                        ..
+                                    } if prepared_fixed_atom.is_some() => {
+                                        // A fixed-result classifier names only
+                                        // the effect's success word. For
+                                        // example, compare_exchange/4 can
+                                        // return the observed integer instead.
+                                        // Keep that once-only recipe in the
+                                        // canonical scheduler settlement.
+                                        return Ok(InlineSettlement::Pending(invocation));
                                     }
                                     invocation => {
                                         let atoms = ctx.atom_table;
@@ -89375,8 +89454,8 @@ mod tests {
             });
             heap.with_term_scope(|mut scope| {
                 let context = dreamvm_process::ProcessTermContext::new(&mut scope);
-                let (target, invocation) = process
-                    .invoke_resident_stateless_bif_in_context(&request, &context, &bifs)
+                let (target, invocation, _prepared_fixed_atom) = process
+                    .invoke_resident_stateless_bif_in_context(&request, &context, &bifs, &atoms)
                     .unwrap()
                     .unwrap();
                 if immediate {
