@@ -3791,7 +3791,7 @@ mod tests {
         );
         assert_eq!(
             operations.call_ext_handoffs, 1,
-            "user CallExt handed off once"
+            "user CallExt handed off once; operation counts: {operations:?}; term entry: {term:?}"
         );
         assert_eq!(
             operations.call_ext_opcode_debits, 2,

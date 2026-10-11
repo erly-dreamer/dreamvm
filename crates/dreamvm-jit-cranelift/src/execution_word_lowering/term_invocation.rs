@@ -100,6 +100,7 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
             Err(_) => test_observation::OperationOutcome::Panicked,
         };
         test_observation::record_first_operation(ordinal, operation_tag, outcome_tag);
+        test_observation::record_last_operation(ordinal, operation_tag, outcome_tag);
         match operation {
             dreamvm_native_statepoint::TermControlOperation::CallExt => match &invoked {
                 Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(*ordinal) == success => {
@@ -186,6 +187,7 @@ pub(crate) mod test_observation {
         pub(crate) zero_frame_handoffs: u64,
         pub(crate) zero_frame_opcode_debits: u64,
         pub(crate) first_operation: Option<(u32, OperationKind, OperationOutcome)>,
+        pub(crate) last_operation: Option<(u32, OperationKind, OperationOutcome)>,
     }
 
     std::thread_local! {
@@ -197,6 +199,7 @@ pub(crate) mod test_observation {
             zero_frame_handoffs: 0,
             zero_frame_opcode_debits: 0,
             first_operation: None,
+            last_operation: None,
         }) };
     }
 
@@ -219,6 +222,17 @@ pub(crate) mod test_observation {
             counts.first_operation = Some((ordinal, operation, outcome));
             COUNTS.set(counts);
         }
+    }
+
+    /// Preserve the latest source-bound operation result at an invocation exit.
+    pub(super) fn record_last_operation(
+        ordinal: u32,
+        operation: OperationKind,
+        outcome: OperationOutcome,
+    ) {
+        let mut counts = COUNTS.get();
+        counts.last_operation = Some((ordinal, operation, outcome));
+        COUNTS.set(counts);
     }
 
     pub(super) fn record_call_ext_completed(debit: u32) {
