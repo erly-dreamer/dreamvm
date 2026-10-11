@@ -43,6 +43,18 @@ Prefer read-only parallel audits when implementation already has uncommitted
 changes. For editing tasks, divide work by non-overlapping ownership boundaries
 and state those boundaries explicitly.
 
+For a substantial bounded implementation, start with the observable outcome,
+then state the files and decisions the worker owns, its verification request,
+and the shared resources reserved to the integrator. Set Luna reasoning to
+xhigh explicitly instead of relying on a default. Keep the initial brief short;
+add constraints when an observed miss or a material correctness risk calls for
+them. After implementation, request an independent Luna review of the outcome
+and diff. Use a bounded Sol-medium review for initial calibration and complex
+or risky changes; once review evidence supports trusting the Luna review, do
+not repeat it by default. One integrator owns design and acceptance. A
+designated operator holds the exclusive shared-cache lease and executes
+requested builds, tests and comparative measurements serially.
+
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
 adjudicates conflicting findings, and verifies the combined result.

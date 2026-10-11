@@ -61,6 +61,17 @@ including startup; it is not wall time.
 | Identity append, bounded five million iterations | 26.292 | 0.029 | about 913 |
 | Binary parser, bounded twenty passes | 14.570 | 0.329 | 44.3 |
 
+The identity-append row above predates the accepted singleton `++/2`
+correction; its 913x ratio is not a current-tip result. The later
+[append measurement](runs/luna-synchronous-append-2026-10-11.md) compares the
+frozen ordinary baseline and final source over three direct five-million-call
+runs: task clock falls from 26.403 to 9.661 s (63.4%), instructions from
+256.522 to 112.975 B (56.0%), and cycles from 134.468 to 48.900 B (63.6%).
+This is a local improvement, not qualification of the maintained 200M BIF row.
+Measured multi-cell fallback cases carry a small cycle tax, and one paired Mix
+round shows no application improvement. The broader performance objective
+remains open.
+
 ETF and counters have material useful-work gaps after same-subject boot
 subtraction. Smaller append/parser diagnostics retain boot qualifications;
 they do not qualify their larger authored rows. Full `erl halt` startup uses
