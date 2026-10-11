@@ -238,11 +238,12 @@ impl SelectedNativeExecutor for Executor {
 
     fn enter_in_scope(
         &self,
-        mut scope: SelectedNativeRunScope<'_, '_, '_>,
+        scope: SelectedNativeRunScope<'_, '_, '_>,
         request: NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
         #[cfg(feature = "scoped-term-control-jit")]
         {
+            let mut scope = scope;
             if request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl
                 || request.is_return_resume()
             {
