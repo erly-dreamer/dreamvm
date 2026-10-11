@@ -26,7 +26,7 @@ pub(crate) struct TermControlCall {
     pub(crate) call: Inst,
     pub(crate) debit: u32,
     pub(crate) poll: u32,
-    branches: [Inst; 8],
+    branches: [Inst; 9],
 }
 
 /// The original source plan and generated control remain owned together.
@@ -35,7 +35,7 @@ pub(crate) struct TermControlDraft {
     pub(crate) context: Context,
     pub(crate) calls: Vec<TermControlCall>,
     source_blocks: Vec<Block>,
-    exits: [Block; 7],
+    exits: [Block; 8],
     direct_thunk: Option<FuncRef>,
     entry_branches: Vec<Inst>,
 }
@@ -283,6 +283,7 @@ impl TermControlDraft {
                 self.exits[5],
                 self.exits[6],
                 self.exits[4],
+                self.exits[7],
             ];
             let outcome = function.dfg.inst_results(receipt.call)[0];
             for (index, branch) in receipt.branches.iter().enumerate() {
@@ -299,7 +300,7 @@ impl TermControlDraft {
                     return Err(TermControlRejection::Semantic);
                 };
                 let operands = function.dfg.inst_args(compare);
-                let next = if index == 7 {
+                let next = if index == 8 {
                     self.exits[3]
                 } else {
                     function
@@ -342,6 +343,7 @@ impl TermControlDraft {
             BODY_DEOPT,
             BODY_BUDGET,
             BODY_EPOCH,
+            BODY_AFTER_EFFECT_HANDOFF,
         ]) {
             let last = function
                 .layout
@@ -368,6 +370,7 @@ const BODY_PROTOCOL_FAILURE: i64 = 3;
 const BODY_DEOPT: i64 = 4;
 const BODY_BUDGET: i64 = 5;
 const BODY_EPOCH: i64 = 6;
+const BODY_AFTER_EFFECT_HANDOFF: i64 = 8;
 
 /// Emit real clause branches from the original reachable source CFG.
 ///
@@ -408,6 +411,7 @@ pub(crate) fn lower_term_control(
     let deopt = builder.create_block();
     let budget = builder.create_block();
     let epoch = builder.create_block();
+    let after_effect_handoff = builder.create_block();
     let mut blocks = Vec::new();
     blocks
         .try_reserve_exact(plan.sites().len())
@@ -506,19 +510,26 @@ pub(crate) fn lower_term_control(
                     },
                 ];
                 let targets = [
-                    targets[0], targets[1], targets[2], targets[3], targets[4], budget, epoch,
+                    targets[0],
+                    targets[1],
+                    targets[2],
+                    targets[3],
+                    targets[4],
+                    budget,
+                    epoch,
                     deopt,
+                    after_effect_handoff,
                 ];
-                let mut branches = [call; 8];
+                let mut branches = [call; 9];
                 for (index, target) in targets.into_iter().enumerate() {
-                    let next = if index == 7 {
+                    let next = if index == 8 {
                         invalid
                     } else {
                         builder.create_block()
                     };
                     let equal = builder.ins().icmp_imm(IntCC::Equal, outcome, index as i64);
                     branches[index] = builder.ins().brif(equal, target, &[], next, &[]);
-                    if index != 7 {
+                    if index != 8 {
                         builder.switch_to_block(next);
                     }
                 }
@@ -540,6 +551,7 @@ pub(crate) fn lower_term_control(
         (deopt, BODY_DEOPT),
         (budget, BODY_BUDGET),
         (epoch, BODY_EPOCH),
+        (after_effect_handoff, BODY_AFTER_EFFECT_HANDOFF),
     ] {
         builder.switch_to_block(block);
         let exit = builder.ins().iconst(I32, exit);
@@ -552,7 +564,16 @@ pub(crate) fn lower_term_control(
         context,
         calls,
         source_blocks: blocks,
-        exits: [returned, pending, terminal, invalid, deopt, budget, epoch],
+        exits: [
+            returned,
+            pending,
+            terminal,
+            invalid,
+            deopt,
+            budget,
+            epoch,
+            after_effect_handoff,
+        ],
         direct_thunk: None,
         entry_branches,
     };
