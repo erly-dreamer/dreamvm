@@ -57,10 +57,20 @@ the same-source measurement is qualified and integrated acceptance is pending.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
-ABI 3.1 remains closed for runtime binding. Cold observation lookup now uses
-exact product identity and product-specific source entries; its focused laws
-are pending verification. The default scalar external-caller park and
-re-entry path exists, but its qualification remains open under ADR 0053.
+The ABI 3.1 counter-loop product is selectable only in builds that directly
+enable `scoped-term-control-jit`. Its normal `Executor` path observes the
+product-specific cold row, prepares the generic complete source plan, and
+enters only an exact ready artifact key for the active callable generation.
+The generated graph borrows the existing C1/C3 lender and production
+`RunLease`; it adds no selector or second authority. Unsupported heads retain
+their product-specific `NoDefinitions` refusal. The default build is
+unchanged. This opt-in route is a measurement candidate, not a promotion: the
+complete realistic `counters_add` row must improve CPU by at least 20 percent.
+A narrow generated-loop microbenchmark is insufficient. Do not inherit an
+earlier experiment's promotion; a later broader performance basket and
+integrated runtime gates remain required. The default scalar external-caller
+park and re-entry path exists, but its qualification remains open under ADR
+0053.
 
 The execution-word compiler emits complete fused small-integer recursion
 bodies and cold publication operations for the existing recursion selection.
@@ -1245,9 +1255,9 @@ helper still shares command semantics with the interpreter and fails or deopts
 without partial writes. `lattice_loop:run/2` separately proves that the packet
 counts the two emitted one-word X-home synchronization sites rather than
 mistaking the four static `StoreInt` helper callsites for dynamic invocations.
-The selected counters BIFs execute through lexical interpreter dispatch. The
-older checked `counters:add/3` helper and its generated call-site lowering were
-retired with the raw counters callbacks.
+The selected counters BIFs execute through lexical interpreter dispatch in
+the ordinary default. The older checked `counters:add/3` helper and its
+generated call-site lowering were retired with the raw counters callbacks.
 
 The statepoint owner has a generic source-plan qualifier for the complete
 counter update and self-tail loop shape. It binds the real source actions,
@@ -1256,12 +1266,15 @@ an admission key. The private ABI 3.1 text provider independently derives its
 runtime, code, and frame geometry, joins the CallExt to the exact loaded
 `counters:add/3` table-row commitment, emits a closed entry/body/thunk graph,
 and has source-derived emission and rejection laws. The safe loader checks
-that provider product against the retained ABI 3.1 packet. This does not
-activate JIT coverage: the generated entry and scheduler lender bridge remain
-private and unrouted pending focused compile/emission proof and independent
-reviews. The invocation must preserve the selected lender's cost, hook,
-interrupt, and paid-resume boundaries. The loop remains interpreter-dispatched
-until those gates and production evidence are complete.
+that provider product against the retained ABI 3.1 packet. Under the direct
+feature, the production `Executor` nominates through the exact loaded source
+head and product-specific cold row, then rechecks the ready artifact key
+before binding the original generation and entering the generated graph. A
+real scheduler law exercises this route without the test executor or a
+manually prebuilt artifact. The invocation preserves the selected lender's
+cost, hook, interrupt, and paid-resume boundaries. Runtime selection and
+performance acceptance remain opt-in and pending complete-row and broader
+basket evidence.
 
 ### Historical register-storage comparison
 
@@ -1625,9 +1638,11 @@ fixnum lowerings. A scheduler-thread-local trampoline generation proves that
 the direct native invocation reached that site without using the process-wide
 diagnostic counter. Native-to-native slot calls remain unattributed because
 they provide no equally exact runtime hit signal. The
-`subsys_counters:add_loop/2` fixture retains a stateful external call that
-static artifact planning rejects. Its selected execution uses the interpreter
-and the lexical counters BIFs.
+`subsys_counters:add_loop/2` fixture retains a stateful external call. Ordinary
+default execution and other call sites keep lexical BIF dispatch in the
+interpreter. The opt-in ABI 3.1 product accepts only the complete
+source-qualified counter loop and invokes its selected BIF through the
+original interpreter lender.
 
 ## Current boundaries
 

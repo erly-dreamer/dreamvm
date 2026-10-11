@@ -289,7 +289,7 @@ impl SelectedNativeExecutor for CounterLoopTestExecutor {
     }
 }
 
-#[cfg(all(test, feature = "scoped-term-control-jit"))]
+#[cfg(feature = "scoped-term-control-jit")]
 fn counter_loop_artifact_key(
     service: &NativeCodeService,
     callable: &dreamvm_code_server::CallableGenerationLease,
@@ -350,15 +350,47 @@ impl NativeLocalCallEntryProbe for Executor {
         let Some(service) = self.service.upgrade() else {
             return false;
         };
+        // ABI 3.1 readiness is joined to this exact callable generation,
+        // source head, and sealed artifact key. It never selects by MFA.
+        if counter_loop_artifact_key(&service, callable, entry_ip, arity).is_some() {
+            return true;
+        }
         if service.term_entry_ready(callable, entry_ip, arity) {
             return true;
         }
-        if !service.observe_cold_product_entry(
-            callable,
-            entry_ip,
-            arity,
-            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30,
-        ) {
+
+        let term_product = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
+        if service.observe_cold_product_entry(callable, entry_ip, arity, term_product) {
+            let declaration = service
+                .inner
+                .plan
+                .limits()
+                .artifact()
+                .prebuild_declaration();
+            let request = service.request_term_head(
+                callable.module().module(),
+                entry_ip,
+                arity,
+                bifs,
+                declaration,
+            );
+            let ready = matches!(&request, NativeTextRequest::Owned)
+                && service.term_entry_ready(callable, entry_ip, arity);
+            let pending = matches!(&request, NativeTextRequest::Pending(_));
+            service.observe_cold_product_result(callable, entry_ip, arity, &request, term_product);
+            drop(request);
+            if ready || pending {
+                return ready;
+            }
+        }
+
+        // The counter-loop product has its own cold row and permanent
+        // NoDefinitions refusal. A declined ABI 3.0 source can therefore
+        // reach this independent complete-region producer without repeating
+        // either product's source preparation.
+        let counter_product =
+            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31;
+        if !service.observe_cold_product_entry(callable, entry_ip, arity, counter_product) {
             return false;
         }
         let declaration = service
@@ -367,22 +399,16 @@ impl NativeLocalCallEntryProbe for Executor {
             .limits()
             .artifact()
             .prebuild_declaration();
-        let request = service.request_term_head(
+        let request = service.request_counter_loop_head(
             callable.module().module(),
             entry_ip,
             arity,
             bifs,
             declaration,
         );
-        let ready = matches!(request, NativeTextRequest::Owned)
-            && service.term_entry_ready(callable, entry_ip, arity);
-        service.observe_cold_product_result(
-            callable,
-            entry_ip,
-            arity,
-            &request,
-            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30,
-        );
+        let ready = matches!(&request, NativeTextRequest::Owned)
+            && counter_loop_artifact_key(&service, callable, entry_ip, arity).is_some();
+        service.observe_cold_product_result(callable, entry_ip, arity, &request, counter_product);
         drop(request);
         ready
     }
@@ -449,6 +475,32 @@ impl SelectedNativeExecutor for Executor {
         let Some(service) = self.service.upgrade() else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
         };
+        #[cfg(feature = "scoped-term-control-jit")]
+        if let Some(key) = counter_loop_artifact_key(
+            &service,
+            request.callable(),
+            request.entry_ip(),
+            request.arity(),
+        ) {
+            let binding = lease.with_native_binding(|server, _bifs| {
+                service
+                    .bind_counter_loop_callable_head(
+                        server,
+                        request.callable(),
+                        request.entry_ip(),
+                        request.arity(),
+                        key,
+                    )
+                    .ok()
+            });
+            drop(service);
+            return match binding {
+                Some(binding) => run_counter_loop(lease, request, binding),
+                None => {
+                    SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode)
+                }
+            };
+        }
         let binding = lease.with_native_binding(|server, bifs| {
             // An owned artifact has already completed preparation. Do not
             // rebuild its compiler Context on an ordinary native entry hit.
@@ -1082,10 +1134,6 @@ fn finish_term_invocation(
 }
 
 #[cfg(feature = "scoped-term-control-jit")]
-#[allow(
-    dead_code,
-    reason = "ABI 3.1 runtime route remains closed pending review"
-)]
 fn run_counter_loop<'store>(
     mut lease: SelectedNativeRunLease<'store>,
     request: NativeLocalCallEntryRequest,

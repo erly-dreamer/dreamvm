@@ -2036,7 +2036,6 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
-    #[allow(dead_code, reason = "ABI 3.1 production is not runtime-routed yet")]
     fn request_counter_loop_head(
         &self,
         module: &DreamModule,
@@ -2428,10 +2427,6 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
-    #[allow(
-        dead_code,
-        reason = "ABI 3.1 binding remains closed pending runtime admission"
-    )]
     fn bind_counter_loop_callable_head(
         &self,
         code_server: &mut dreamvm_code_server::CodeServer,
@@ -3923,13 +3918,30 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     fn real_scheduler_counter_loop_fixture() -> CounterLoopFixture {
+        real_scheduler_counter_loop_fixture_with_test_executor(true)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn real_scheduler_counter_loop_production_fixture() -> CounterLoopFixture {
+        real_scheduler_counter_loop_fixture_with_test_executor(false)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn real_scheduler_counter_loop_fixture_with_test_executor(
+        use_counter_loop_test_executor: bool,
+    ) -> CounterLoopFixture {
         use dreamvm_sched::Scheduler;
 
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let plan = production_plan(&bifs);
-        let (construction, provider) =
-            execution_word_invocation::build_selected_counter_loop_test((*plan).clone());
+        let (construction, provider) = if use_counter_loop_test_executor {
+            execution_word_invocation::build_selected_counter_loop_test((*plan).clone())
+        } else {
+            execution_word_invocation::build_selected((*plan).clone())
+        };
         let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(String, String)>(),
         ));
@@ -3940,37 +3952,39 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
-        let service = provider
-            .upgrade()
-            .expect("scheduler retains the original native-code owner");
         let (module, erlang, lists) = {
             let environment = scheduler.arc_environment();
             let bifs = environment.bifs.bif_table.as_ref();
             let module = lowered_fixture_module("subsys_counters", bifs);
-            let head = module
-                .functions
-                .iter()
-                .find(|head| {
-                    module
-                        .atom_image
-                        .get(head.name)
-                        .is_some_and(|atom| atom.as_str() == "add_loop")
-                        && head.arity == 2
-                })
-                .expect("real counter-loop fixture head");
-            let entry_ip = *module
-                .label_offsets
-                .get(&head.entry)
-                .expect("counter-loop head has an exact entry IP");
-            let waiter = pending(service.request_counter_loop_head(
-                &module,
-                entry_ip,
-                head.arity,
-                bifs,
-                declaration(plan.limits()),
-            ));
-            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-            drop(waiter);
+            if use_counter_loop_test_executor {
+                let service = provider
+                    .upgrade()
+                    .expect("scheduler retains the original native-code owner");
+                let head = module
+                    .functions
+                    .iter()
+                    .find(|head| {
+                        module
+                            .atom_image
+                            .get(head.name)
+                            .is_some_and(|atom| atom.as_str() == "add_loop")
+                            && head.arity == 2
+                    })
+                    .expect("real counter-loop fixture head");
+                let entry_ip = *module
+                    .label_offsets
+                    .get(&head.entry)
+                    .expect("counter-loop head has an exact entry IP");
+                let waiter = pending(service.request_counter_loop_head(
+                    &module,
+                    entry_ip,
+                    head.arity,
+                    bifs,
+                    declaration(plan.limits()),
+                ));
+                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+                drop(waiter);
+            }
 
             let erlang_bytes = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
                 .expect("pinned OTP erlang module is committed");
@@ -3982,7 +3996,6 @@ mod tests {
             let lists = Arc::new(lower(&lists_repr, bifs).expect("lower pinned OTP lists"));
             (module, erlang, lists)
         };
-        drop(service);
         scheduler
             .activate_portable_module(erlang)
             .expect("activate the real erlang:spawn_link/1 wrapper");
@@ -4113,6 +4126,52 @@ mod tests {
                 completed_counter_loop_backedges()
                 > 0,
             "the generated graph completes a native loop backedge"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn real_scheduler_counter_loop_production_executor_selects_generated_region() {
+        let mut fixture = real_scheduler_counter_loop_production_fixture();
+        const UPDATES: i32 = 512;
+        execution_word_invocation::reset_counter_loop_test_observation();
+        crate::execution_word_lowering::counter_loop_invocation::
+            reset_generated_counter_loop_entries();
+
+        let run = fixture.run.clone();
+        let result = run_counter_loop_entry(
+            &mut fixture,
+            run,
+            &[
+                erly_etf::Term::SmallInteger(1),
+                erly_etf::Term::Integer(UPDATES),
+            ],
+        );
+        assert!(matches!(
+            &result,
+            CounterLoopTestTerminal::ExitedNormally(erly_etf::Term::Tuple(fields))
+                if fields == &vec![
+                    erly_etf::Term::SmallInteger(1),
+                    erly_etf::Term::Integer(UPDATES),
+                    erly_etf::Term::Integer(UPDATES),
+                ]
+        ));
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::generated_counter_loop_entries(
+            ) > 0,
+            "the production Executor nominates and enters the exact ABI 3.1 artifact"
+        );
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::committed_counter_loop_calls()
+                > 0,
+            "the production route commits counter updates in generated execution"
+        );
+        assert!(
+            crate::execution_word_lowering::counter_loop_invocation::
+                completed_counter_loop_backedges()
+                > 0,
+            "the production route completes a generated native backedge"
         );
     }
 

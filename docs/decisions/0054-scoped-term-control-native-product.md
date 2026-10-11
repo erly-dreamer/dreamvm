@@ -1,9 +1,10 @@
 # 0054: Select the scoped term-control native product
 
-Status: Accepted (counter-loop selected; activation and performance pending)
+Status: Accepted (counter-loop selected; feature-gated qualification selected,
+promotion and performance pending)
 Date: 2026-10-10
 Amended 2026-10-11: select bounded counter-loop qualification under ABI 3.1;
-invocation and performance acceptance remain pending.
+feature-gated normal-executor measurement is allowed, promotion remains pending.
 
 Amends: ADRs 0009, 0042 and 0050.
 Relates to: ADRs 0041, 0044, 0049 and 0053.
@@ -197,9 +198,12 @@ this product. Do not retag or reinterpret an existing product.
 Select `ScopedTermControlCounterLoopAbi31`, ABI 3.1, behind
 the existing direct default-off `scoped-term-control-jit` feature. This adds
 no feature, runtime selector, shadow path, owner, or default forwarding. It
-does not open production execution. The new product and distinct plan
-fingerprint are required because the frame and effect contract differ, not to
-version a benchmark function.
+does not change ordinary default execution. The normal `Executor` may
+nominate and enter an exact ready ABI 3.1 artifact in this feature-gated
+composition for runtime qualification and measurement. This does not promote
+the candidate. The new product and distinct plan fingerprint are required
+because the frame and effect contract differ, not to version a benchmark
+function.
 
 Recognize a complete region from loaded `CompilerExecutionIr`, ordered source
 actions, initialized-register proof, and the resolved loaded BIF-table entry.
@@ -212,16 +216,20 @@ certified backedge remains in this generated region. Other calls to
 `counters:add/3` remain interpreted.
 
 Entry consumes the existing scheduled local-call loan under the original
-`NativeLocalCallLoan`, process term scope, and production `RunLease`. The zero
-clause returns `ok` before qualifying or inspecting `Ref`, including when
-`Ref` is invalid. For nonzero counts, invoke the selected BIF once through its
-checked `BifArgs` from the original term scope and canonical BIF-table route.
-That route remains the sole owner of handle and index validation, bounds
-checks, atomic update, result, and exception semantics. Y0/Y1 are canonical
-roots only while the two-slot frame is allocated. Ordinary deallocation
-removes them before `CallOnly`. X0/X1 carry the reference and next count over
-the backedge. The next iteration allocates a frame and saves them again. No
-native root bank, copied term word, or pointer outlives the original loan.
+`NativeLocalCallLoan`, process term scope, and production `RunLease`. For a
+qualified head, the zero clause returns `ok` before inspecting `Ref`, even
+when `Ref` is invalid. A positive Small count qualifies for the generated
+loop, subject to the source-boundary hook checks below. Negative Small counts,
+including `FIXNUM_MIN`, and non-Small counts decline before the effect;
+ordinary bytecode retains their behavior. For admitted counts, invoke the
+selected BIF once through its checked `BifArgs` from the original term scope
+and canonical BIF-table route. That route remains the sole owner of handle
+and index validation, bounds checks, atomic update, result, and exception
+semantics. Y0/Y1 are canonical roots only while the two-slot frame is
+allocated. Ordinary deallocation removes them before `CallOnly`. X0/X1 carry
+the reference and next count over the backedge. The next iteration allocates
+a frame and saves them again. No native root bank, copied term word, or
+pointer outlives the original loan.
 
 Charge source `CallExt` and `CallOnly` at their original loci using
 `StandardCost` and the selected process scaling. Derive the BIF debit from the
@@ -246,17 +254,15 @@ untraced loop remains generated. If a live hook needs ordinary dispatch,
 `CallOnly` exit occurs after the completed BIF at its exact source and paid
 phase, and cannot replay that effect.
 
-Admit a nonzero Small countdown except `FIXNUM_MIN`. Unsupported values or
-failed qualification decline before the effect at the original source and
-paid phase; they do not raise early. For a nonzero count, invalid handles or
-indices take the selected BIF's original pre-update exception path. At
-`FIXNUM_MIN`, decline before that iteration's `CallExt`; ordinary dispatch
-performs the update and subtraction once. Small subtraction overflow
-promotes to a bignum under pinned OTP 29.0.5 and DREAM's selected
-`erlang:-/2` path, so `FIXNUM_MIN - 1` is not an arithmetic exception.
-For admitted values the decrement stays Small. Any yield or epoch exit after
-the atomic effect publishes canonical words, exact successor, and paid phase.
-If it occurs before subtraction, resumption starts at that subtraction; if it
+Unsupported values or failed qualification decline before the effect at the
+original source and paid phase; they do not raise early. For a positive Small
+count, invalid handles or indices take the selected BIF's original pre-update
+exception path. A returned fixed `ok` is retired directly to the exact
+CallExt successor. Every other returned callback outcome retains the original
+paid CallExt request for canonical one-shot settlement at that same source;
+settlement must not redispatch the callback. Any yield or epoch exit after the
+atomic effect publishes canonical words, exact successor, and paid phase. If
+it occurs before subtraction, resumption starts at that subtraction; if it
 occurs after subtraction, resumption starts at the later original source.
 Neither path revisits the completed BIF.
 
@@ -270,8 +276,11 @@ prefixes, helper signature, C1 lender, frame transitions, and operation
 outcomes. Artifact admission still requires exact product, plan, and layout
 equality; an ABI 3.0 artifact cannot be retagged or admitted as ABI 3.1.
 
-This amendment selects qualification only. Keep the existing invocation
-bridge, C1/C3 owners, and production `RunLease`. Require exact fallback and
-no-replay proofs, pinned-OTP behavior, integrated checks, and paired realistic
-performance evidence before any production promotion. Preserve ADR 0009's
-threshold and make no default change under this amendment.
+This amendment selects feature-gated runtime qualification only. Keep the
+existing invocation bridge, C1/C3 owners, and production `RunLease`. Require
+exact fallback and no-replay proofs, pinned-OTP behavior, and integrated
+checks. Before considering promotion, require at least a 20 percent CPU
+improvement on the complete realistic `counters_add` row; a narrow generated
+loop microbenchmark is insufficient. Promotion also requires the broader
+performance basket and preserves the existing default until that evidence and
+review are complete.

@@ -1159,7 +1159,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         if self.escape.output.is_some() || self.loan.original.published {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        // Unsupported or nonpositive values stay in ordinary bytecode before
+        // Unsupported or negative values stay in ordinary bytecode before
         // the guard is charged. Zero is handled without reading X0, matching
         // the source clause even when its reference argument is invalid.
         let count_word = match self
@@ -1522,8 +1522,9 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         };
         // A returned callback outcome is already post-effect for this
         // nonreplayable row, including exception, trap, and retained
-        // outcomes. Every such outcome must leave at the exact successor
-        // source and settle from this invocation without replaying CallExt.
+        // outcomes. Direct fixed-success retirement advances to the exact
+        // successor. Other outcomes go through canonical one-shot settlement
+        // from this invocation and must never replay CallExt.
         self.effect_committed = true;
         drop(trace_sessions);
 
