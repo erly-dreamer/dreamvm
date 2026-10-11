@@ -69,6 +69,17 @@ For source-derived native qualifiers, ask the operator to run the real fixture
 acceptance law early. Source inspection alone misses register ordering and
 instruction-shape assumptions, even after review.
 
+Use the production work budget in an integration law before designing a
+semantic cache. A helper-only cache law can pass while the real operation has
+no reuse. Ask the worker to demonstrate the hit within one original loan and
+fresh qualification after movement before accepting the optimization.
+
+Keep Sol review for authority changes spanning crates. Luna backend review
+finds exact artifact/head selection defects, while the targeted Sol review
+identifies the module-generation grant conflict beneath per-artifact bindings.
+That distinction changes the ownership design; successful local emission tests
+do not establish multi-artifact generation custody or runtime behavior.
+
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
 adjudicates conflicting findings, and verifies the combined result.
