@@ -464,6 +464,57 @@ future owning loop must retain the original roots, reduction polls, and failure
 and deoptimization behavior. This source trace alone does not authorize a
 parser campaign.
 
+## Message graph copy: direct tail staging screen
+
+The bounded candidate fed the retained lexical graph trace into the
+existing canonical destination tail writer, removing the intermediate
+`PreparedTermBuild` node/value/placement plan for supported tuple, cons, PID and
+reference graphs. The focused term laws passed before the release screen,
+including the alias, miss-owner and dropped-loan preservation law.
+
+The comparison used ordinary default-feature release executables with no
+`RUSTFLAGS` or profiling flags. The candidate was built from source
+`a29a9ed8de7be865a7972c78fba33bede9787fb9`, binary SHA-256
+`5a655107e29f8ddd0ebc4c54d7f475c2fff3c0460483b0754976b1e9fc53b04d`. The
+baseline was built from source
+`51a35714d1b4a1e278370f8c09b72bb470707da3`, binary SHA-256
+`9f58d41c8441d5938cf2c23ca660d4318ef7ccea9b0c7aec9cf57e5f58391e82`.
+
+Three paired runs used the unchanged `scripts/perf-counters.sh` harness with
+`WORKLOADS='ring gen_server'`, `REPEAT=1`, taskset CPU 2, DREAM's default
+configuration, and pinned OTP 29.0.5 with `+S 1:1 +sbwt none`. The invocation
+order was baseline/candidate, candidate/baseline, baseline/candidate. Every
+invocation exited successfully and checked both DREAM answers against OTP:
+`ring:run(1000,750000) -> 750` and
+`ping_pong_bench:run(300000) -> 300000`. Positive percentages below mean the
+candidate regressed; negative percentages mean it improved.
+
+| Pair | Ring total CPU, baseline to candidate | Change | Gen_server total CPU, baseline to candidate | Change |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 6.316430 s to 6.220470 s | -1.52% | 33.019570 s to 33.239950 s | +0.67% |
+| 2 | 6.320900 s to 6.145580 s | -2.77% | 33.189720 s to 33.229250 s | +0.12% |
+| 3 | 6.278750 s to 6.109730 s | -2.69% | 33.613970 s to 33.688540 s | +0.22% |
+
+The median paired ring change was -2.69% in total task-clock, -2.72% in
+boot-subtracted task-clock, -2.06% in instructions and -2.78% in cycles. The
+median paired gen_server change was +0.22% in total task-clock, +0.22% in
+boot-subtracted task-clock, +0.49% in instructions and +0.51% in cycles. The
+predeclared gate required at least 5% median paired improvement in whole ring
+CPU and no more than 2% gen_server regression. The gen_server condition passed,
+but the ring improvement fell short, so the candidate failed the screen and
+was deleted. No extra repeat or profile of the candidate followed. The generic
+dropped-loan assertion remains on the restored copy path.
+
+The harness SHA-256 is
+`b335e2670ed5fffe130c65fa3afdbac03da26b1772523f3f1ef6b5005dad7735`. Fixture
+hashes were `ring.beam`
+`5c3f840cc004c25d22c144096e336f5b0dc293e651e982bf16cbee7239401c60` and
+`ping_pong_bench.beam`
+`21cfc2f3fcd02f77805023f2715eb3c52b781e7c6a7afe162819b3dd9a9fb055`. The six
+invocation logs, build manifest and paired screen manifest remain outside Git
+under
+`/home/devuser/dream-main-disk/tmp/luna-graphtrace-tail-a29a9ed8d/`.
+
 ## Full boot is a separate expensive subject
 
 The current `erl +S 1 -noshell -eval 'halt(0).'` baseline uses 7.464 B

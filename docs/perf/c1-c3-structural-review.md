@@ -982,6 +982,21 @@ External logs, summary and hashes are under
 The adjacent candidate and comparator manifests record source and binary
 identities. No raw perf output is tracked in Git.
 
+#### Graphtrace-to-tail staging screen
+
+The direct-trace candidate removed intermediate generic term-plan staging
+before the existing canonical tail writer. Its focused graph-copy and tail
+laws passed. In three interleaved CPU 2 ring/gen_server pairs against the
+ordinary release baseline, the median paired whole-command ring task-clock
+improved by 2.69%, below the predeclared 5% gate. Median paired gen_server
+task-clock regressed by 0.22%, within the 2% bound. Boot-subtracted task-clock,
+instructions and cycles moved by -2.72%, -2.06% and -2.78% for ring, and by
++0.22%, +0.49% and +0.51% for gen_server. Positive values denote candidate
+regressions. The candidate failed its primary gate and is deleted; no
+additional repeat or profile of it was performed. The [complete screen record](runs/c1-c3-broader-runtime-2026-10-11.md#message-graph-copy-direct-tail-staging-screen)
+records the exact source and binary identities, pair values, OTP results and
+external evidence path.
+
 The canonical current-row pin trial is also rejected and deleted. It removes
 repeated current-owner directory discovery while preserving fresh locked
 phase, generation, route epoch and home checks. Focused migration/close and
