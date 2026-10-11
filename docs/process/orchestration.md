@@ -145,6 +145,14 @@ brief, and require a real completion and handoff law before qualification.
 Freeze dependency files as well as the tested crate when authors share a
 checkout, then let the sole operator compile the complete join.
 
+The bounded Sol review then finds a distinct generated-code defect: the
+handoff helper returns a new outcome code, but the emitted branch table
+still routes it to protocol failure. Compilation and the existing compound
+law both pass without exercising this outcome. Keep a cross-crate emitted
+outcome and custody review with Sol for this kind of join until actual
+effect laws cover it. This evidence supports Luna for implementation and
+routine review, but does not yet justify dropping that risky-boundary check.
+
 After the behavior law passes, measure the maintained workload on frozen
 ordinary and candidate products against pinned OTP. Put the CPU threshold and
 deletion stop condition in the outcome brief. A green narrow law does not
