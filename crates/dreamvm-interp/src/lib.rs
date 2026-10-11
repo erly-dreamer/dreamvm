@@ -56217,6 +56217,20 @@ fn selected_application_env_value(
 
 const MODULE_DISPATCH_SHARD_COUNT: usize = 64;
 
+type ModuleDispatchBucket = triomphe::Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>;
+
+/// A fallible module-dispatch snapshot preparation failure.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+pub enum ModuleDispatchTableError {
+    /// The required module bucket capacity overflowed.
+    #[error("module dispatch bucket capacity overflowed")]
+    CapacityOverflow,
+    /// A module bucket allocation could not be reserved or constructed.
+    #[error("module dispatch bucket allocation failed")]
+    Allocation,
+}
+
 /// One immutable module-dispatch snapshot with shared module-keyed buckets.
 ///
 /// Scheduler publications replace only buckets that contain changed module
@@ -56225,8 +56239,7 @@ const MODULE_DISPATCH_SHARD_COUNT: usize = 64;
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct ModuleDispatchTable {
-    buckets: [Option<triomphe::Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>;
-        MODULE_DISPATCH_SHARD_COUNT],
+    buckets: [Option<ModuleDispatchBucket>; MODULE_DISPATCH_SHARD_COUNT],
     len: usize,
 }
 
@@ -56258,6 +56271,13 @@ impl ModuleDispatchTable {
         self.len
     }
 
+    /// Whether this snapshot has no module keys.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// Iterate over all activated owners in this snapshot.
     #[doc(hidden)]
     pub fn values(&self) -> impl Iterator<Item = &Arc<ActivatedExecutionModule>> {
@@ -56272,17 +56292,24 @@ impl ModuleDispatchTable {
     /// The changed standard-library maps and their shared bucket roots are
     /// allocated fallibly. The caller publishes the returned table only after
     /// every other part of its composite successor is ready.
+    ///
+    /// # Errors
+    /// Returns [`ModuleDispatchTableError::CapacityOverflow`] if a bucket
+    /// capacity cannot be represented, or [`ModuleDispatchTableError::Allocation`]
+    /// if a bucket allocation is refused.
     #[doc(hidden)]
     pub fn try_insert_modules(
         &self,
         additions: &[(AtomIndex, Arc<ActivatedExecutionModule>)],
-    ) -> Result<Self, ()> {
+    ) -> Result<Self, ModuleDispatchTableError> {
         let mut changed = [false; MODULE_DISPATCH_SHARD_COUNT];
         let mut addition_counts = [0usize; MODULE_DISPATCH_SHARD_COUNT];
         for (module, _) in additions {
             let shard = dispatch_shard(module);
             changed[shard] = true;
-            addition_counts[shard] = addition_counts[shard].checked_add(1).ok_or(())?;
+            addition_counts[shard] = addition_counts[shard]
+                .checked_add(1)
+                .ok_or(ModuleDispatchTableError::CapacityOverflow)?;
         }
 
         let mut next = self.clone();
@@ -56294,9 +56321,11 @@ impl ModuleDispatchTable {
             let capacity = current
                 .map_or(0, HashMap::len)
                 .checked_add(addition_counts[shard])
-                .ok_or(())?;
+                .ok_or(ModuleDispatchTableError::CapacityOverflow)?;
             let mut bucket = HashMap::new();
-            bucket.try_reserve(capacity).map_err(|_| ())?;
+            bucket
+                .try_reserve(capacity)
+                .map_err(|_| ModuleDispatchTableError::Allocation)?;
             if let Some(current) = current {
                 bucket.extend(
                     current
@@ -56309,10 +56338,15 @@ impl ModuleDispatchTable {
                 .filter(|(module, _)| dispatch_shard(module) == shard)
             {
                 if bucket.insert(module.clone(), Arc::clone(owner)).is_none() {
-                    next.len = next.len.checked_add(1).ok_or(())?;
+                    next.len = next
+                        .len
+                        .checked_add(1)
+                        .ok_or(ModuleDispatchTableError::CapacityOverflow)?;
                 }
             }
-            next.buckets[shard] = Some(triomphe::Arc::try_new(bucket).map_err(|_| ())?);
+            next.buckets[shard] = Some(
+                triomphe::Arc::try_new(bucket).map_err(|_| ModuleDispatchTableError::Allocation)?,
+            );
         }
         Ok(next)
     }
@@ -59459,11 +59493,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 self.proc_ctx.as_deref_mut().is_some_and(|ctx| {
                                     ctx.resident_ops.take_pending_self_signal_drain()
                                 });
-                            if self_signal_drain {
-                                if let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                                    let caller_erl_pid = self.process.pid.clone();
-                                    drain_signals(ctx, &caller_erl_pid)?;
-                                }
+                            if self_signal_drain && let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                                let caller_erl_pid = self.process.pid.clone();
+                                drain_signals(ctx, &caller_erl_pid)?;
                             }
                             continue;
                         }

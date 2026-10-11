@@ -203,7 +203,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                             src,
                             process,
                             owner.activated_module(),
-                            &terms,
+                            terms,
                             |term| {
                                 term.class()
                                     .map(|class| matches!(class, LexicalTermClass::Map { .. }))
@@ -230,7 +230,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                             src,
                             process,
                             owner.activated_module(),
-                            &terms,
+                            terms,
                             |term| {
                                 match instruction {
                             Instruction::IsTaggedTuple { arity, tag, .. } => term.is_tagged_tuple(*arity as usize, owner.atom(*tag)),
@@ -254,7 +254,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     }
                     Instruction::GetTupleElement { src, index, dst } => {
                         process.selected_tuple_element_projection(
-                            &terms,
+                            terms,
                             owner.shared_dispatch_borrow(),
                             src,
                             *index as usize,
@@ -331,7 +331,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                         if !process.try_running_put_tuple(
                             owner.activated_module(),
                             &request,
-                            &terms,
+                            terms,
                             lease,
                             identity_domain,
                             resolve_atom,
@@ -628,6 +628,10 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
         Ok(site)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep sealed site, live request, source binding, and poll proof explicit"
+    )]
     fn qualify_site_parts<'plan>(
         plan: &'plan dreamvm_native_statepoint::TermControlPlan,
         binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
@@ -1170,6 +1174,10 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         Ok(None)
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "preserve the original exact-guard loan inputs without a second owner"
+    )]
     fn consume_exact_guard_with_context(
         plan: &dreamvm_native_statepoint::TermControlPlan,
         binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
@@ -1439,16 +1447,31 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     opcode_debit,
                     poll_before_operation,
                 )?;
-                let expected = match (operation, binding.resolve_instruction(site.source)) {
+                let expected = matches!(
+                    (operation, binding.resolve_instruction(site.source)),
                     (TermControlOperation::Move, Some(Instruction::Move { .. }))
-                    | (TermControlOperation::Allocate, Some(Instruction::Allocate { .. }))
-                    | (TermControlOperation::Deallocate, Some(Instruction::Deallocate { .. }))
-                    | (TermControlOperation::IsInteger, Some(Instruction::IsInteger { .. }))
-                    | (TermControlOperation::IsGe, Some(Instruction::IsGe { .. }))
-                    | (TermControlOperation::GcBif2, Some(Instruction::GcBif2 { .. }))
-                    | (TermControlOperation::CallOnly, Some(Instruction::CallOnly { .. })) => true,
-                    _ => false,
-                };
+                        | (
+                            TermControlOperation::Allocate,
+                            Some(Instruction::Allocate { .. })
+                        )
+                        | (
+                            TermControlOperation::Deallocate,
+                            Some(Instruction::Deallocate { .. })
+                        )
+                        | (
+                            TermControlOperation::IsInteger,
+                            Some(Instruction::IsInteger { .. })
+                        )
+                        | (TermControlOperation::IsGe, Some(Instruction::IsGe { .. }))
+                        | (
+                            TermControlOperation::GcBif2,
+                            Some(Instruction::GcBif2 { .. })
+                        )
+                        | (
+                            TermControlOperation::CallOnly,
+                            Some(Instruction::CallOnly { .. })
+                        )
+                );
                 if !expected {
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 }

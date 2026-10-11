@@ -1540,6 +1540,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .is_some_and(|owner| caller_request.owner.same_owner(owner))
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "keep the exact loan, source, debit, operation, and successor proof explicit"
+    )]
     fn dispatch_native_term_operation(
         &mut self,
         request: &NativeLocalCallEntryRequest,
@@ -1992,7 +1996,6 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
         self.with_parts(|process, context, _request, _published| {
             let terms = context
                 .term_context
-                .as_deref()
                 .ok_or(NativeLocalCallEntryRefusal::Stale)?;
             Ok(operation(process, terms))
         })?
@@ -2014,7 +2017,6 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
         self.with_parts(|process, context, request, published| {
             let terms = context
                 .term_context
-                .as_deref()
                 .ok_or(NativeLocalCallEntryRefusal::Stale)?;
             let lexical = context
                 .lexical_semantics
