@@ -48,10 +48,7 @@ impl NativeCounterLoopBifBinding {
             || entry.native_impl != "dreamvm-bif-erlang"
             || entry.origin != "dreamvm_bif_erlang::counters"
             || !matches!(entry.cost_model, BifCostModel::Constant(1))
-            || !std::ptr::fn_addr_eq(
-                entry.func,
-                dreamvm_bif_erlang::counters::bif_counters_add_selected,
-            )
+            || !table.is_selected_counters_add(bif)
         {
             return None;
         }
@@ -603,9 +600,10 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
             .bif_ref()
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         if expected.bif_index != bif.index()
-            || expected.table_abi != table.abi_fingerprint().ok_or(
-                NativeLocalCallEntryRefusal::Publication,
-            )?
+            || expected.table_abi
+                != table
+                    .abi_fingerprint()
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?
             || NativeCounterLoopBifBinding::from_table(table, bif) != Some(expected)
             || state.generation != request.generation
             || !Arc::ptr_eq(&state.owner.0, &request.owner.0)

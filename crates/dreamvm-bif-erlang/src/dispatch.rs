@@ -1069,6 +1069,27 @@ impl BifTable {
         })
     }
 
+    /// Check the source-selected `counters:add/3` implementation without
+    /// exposing its callback address to downstream crates.
+    ///
+    /// The caller remains responsible for validating the row's cost and
+    /// visibility metadata. This predicate only proves that the resolved row
+    /// still points at DREAM's selected callback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_selected_counters_add(&self, bif: BifRef) -> bool {
+        let Some(entry) = self.entry_view(bif) else {
+            return false;
+        };
+        entry.module == "counters"
+            && entry.function == "add"
+            && entry.arity == 3
+            && std::ptr::fn_addr_eq(
+                entry.func,
+                crate::counters::bif_counters_add_selected,
+            )
+    }
+
     /// Evaluate one selected stateless reduction cost against the exact
     /// lexical operand cohort used by dispatch.
     ///

@@ -136,6 +136,7 @@ smallvec = { version = "1", features = ["union"] }
 # feature-gated.
 stacker = "0.1"
 thiserror = { workspace = true }
+sha2 = { workspace = true }
 # tokio::runtime::Handle::current() is called in the port-BIF intercept
 # (try_intercept_port) to get the tokio handle for spawn_executable port opens
 # and port_close reaps. The interp always runs on the scheduler thread which is
