@@ -3920,46 +3920,8 @@ mod tests {
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let plan = production_plan(&bifs);
-        let module = lowered_fixture_module("subsys_counters", &bifs);
-        let head = module
-            .functions
-            .iter()
-            .find(|head| {
-                module
-                    .atom_image
-                    .get(head.name)
-                    .is_some_and(|atom| atom.as_str() == "add_loop")
-                    && head.arity == 2
-            })
-            .expect("real counter-loop fixture head");
-        let entry_ip = *module
-            .label_offsets
-            .get(&head.entry)
-            .expect("counter-loop head has an exact entry IP");
         let (construction, provider) =
             execution_word_invocation::build_selected_counter_loop_test((*plan).clone());
-        let service = provider
-            .upgrade()
-            .expect("original construction retains service");
-        let waiter = pending(service.request_counter_loop_head(
-            &module,
-            entry_ip,
-            head.arity,
-            &bifs,
-            declaration(plan.limits()),
-        ));
-        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-        drop(waiter);
-        drop(service);
-
-        let erlang_bytes = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
-            .expect("pinned OTP erlang module is committed");
-        let erlang_repr = parse_beam(erlang_bytes).expect("parse pinned OTP erlang module");
-        let erlang = Arc::new(lower(&erlang_repr, &bifs).expect("lower pinned OTP erlang"));
-        let lists_bytes = dreamvm_test_fixtures::otp_fixture_bytes("lists")
-            .expect("pinned OTP lists module is committed");
-        let lists_repr = parse_beam(lists_bytes).expect("parse pinned OTP lists module");
-        let lists = Arc::new(lower(&lists_repr, &bifs).expect("lower pinned OTP lists"));
         let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(String, String)>(),
         ));
@@ -3970,6 +3932,49 @@ mod tests {
             construction,
         )
         .expect("qualified real scheduler");
+        let service = provider
+            .upgrade()
+            .expect("scheduler retains the original native-code owner");
+        let (module, erlang, lists) = {
+            let environment = scheduler.arc_environment();
+            let bifs = environment.bifs.bif_table.as_ref();
+            let module = lowered_fixture_module("subsys_counters", bifs);
+            let head = module
+                .functions
+                .iter()
+                .find(|head| {
+                    module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|atom| atom.as_str() == "add_loop")
+                        && head.arity == 2
+                })
+                .expect("real counter-loop fixture head");
+            let entry_ip = *module
+                .label_offsets
+                .get(&head.entry)
+                .expect("counter-loop head has an exact entry IP");
+            let waiter = pending(service.request_counter_loop_head(
+                &module,
+                entry_ip,
+                head.arity,
+                bifs,
+                declaration(plan.limits()),
+            ));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+
+            let erlang_bytes = dreamvm_test_fixtures::otp_fixture_bytes("erlang")
+                .expect("pinned OTP erlang module is committed");
+            let erlang_repr = parse_beam(erlang_bytes).expect("parse pinned OTP erlang module");
+            let erlang = Arc::new(lower(&erlang_repr, bifs).expect("lower pinned OTP erlang"));
+            let lists_bytes = dreamvm_test_fixtures::otp_fixture_bytes("lists")
+                .expect("pinned OTP lists module is committed");
+            let lists_repr = parse_beam(lists_bytes).expect("parse pinned OTP lists module");
+            let lists = Arc::new(lower(&lists_repr, bifs).expect("lower pinned OTP lists"));
+            (module, erlang, lists)
+        };
+        drop(service);
         scheduler
             .activate_portable_module(erlang)
             .expect("activate the real erlang:spawn_link/1 wrapper");
