@@ -3504,6 +3504,11 @@ impl SelectedTraceMatchCompileWorkspace {
 
     /// Start the next detached ETS candidate with this workspace's retained
     /// index allocations.
+    ///
+    /// # Errors
+    ///
+    /// Returns `SelectedTraceMatchCompileRejection::Terminal` unless this
+    /// workspace has completed an ETS object.
     #[doc(hidden)]
     pub fn prepare_next_ets_object(
         &mut self,

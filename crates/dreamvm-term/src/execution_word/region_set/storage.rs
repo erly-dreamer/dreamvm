@@ -11384,6 +11384,11 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     /// admission make progress when the root holder can reserve one slot but
     /// cannot reserve both slots atomically. The right child is rediscovered
     /// after the left root is bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Candidate` when `needs` does not name the exact unadvanced
+    /// left and right root pair pending in this plan.
     pub fn downgrade_resident_semantic_root_pair_to_single(
         &mut self,
         needs: &[PreparedMapUpdateResidentSemanticRootNeed; 2],
@@ -11402,6 +11407,13 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
     /// The needs must be the source-ordered left and right `ObjectField`
     /// children returned by one pending comparison, and the child roles must
     /// be the two contiguous semantic-root slots admitted for them.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Candidate` when the pair is not the exact pending main-task
+    /// left and right values, when the child roles are not contiguous slots
+    /// starting at two or later, or when either binding no longer matches the
+    /// active task. The plan is cleared if only one child binding succeeds.
     pub fn bind_resident_semantic_root_pair(
         &mut self,
         needs: &[PreparedMapUpdateResidentSemanticRootNeed; 2],
@@ -44275,13 +44287,13 @@ impl RegionSetOwner {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 };
                 let reference =
-                    LiveRegionSemanticSource::qualified_descriptor(self, &live, external)
+                    LiveRegionSemanticSource::qualified_descriptor(self, live, external)
                         .map_err(map_map_update_plan_rejection)?;
                 if reference.kind != DescriptorRecordKind::ResidentFlatMap {
                     return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
                 }
                 let ResidentDescriptorView::FlatMap(map) = self
-                    .project_descriptor_in_source(reference, Some(&live))
+                    .project_descriptor_in_source(reference, Some(live))
                     .map_err(|_| {
                         map_map_update_plan_rejection(
                             PersistentMapRejection::InvalidFragmentProjection,
