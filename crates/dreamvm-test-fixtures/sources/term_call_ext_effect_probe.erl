@@ -9,15 +9,12 @@ start() ->
     run([0], []).
 
 run(Left, Right) ->
-    case Left ++ Right of
-        [0] ->
-            case term_call_ext_effect_target:once() of
-                undefined ->
-                    case erlang:put(term_call_ext_effect_after, stored) of
-                        undefined -> complete;
-                        _ -> caller_suffix_replayed
-                    end;
-                _ -> target_replayed
+    case term_call_ext_effect_target:once(Left ++ Right) of
+        undefined ->
+            case erlang:put(term_call_ext_effect_after, stored) of
+                undefined -> complete;
+                _ -> caller_suffix_replayed
             end;
-        _ -> unexpected_append
+        unexpected_append -> unexpected_append;
+        _ -> target_replayed
     end.
