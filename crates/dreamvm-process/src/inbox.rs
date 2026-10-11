@@ -10009,6 +10009,11 @@ struct SameOwnerInboxArrivalSlot {
     installed: bool,
 }
 
+struct SameOwnerArrivalSlotReservation {
+    arrival: SameOwnerInboxArrival,
+    append_slot: bool,
+}
+
 /// Lexical mutable reborrow of one preadmitted receiver-local root slot.
 ///
 /// Preparation qualifies the original Inbox brand and slot generation before
@@ -12771,6 +12776,58 @@ impl Inbox {
         }
     }
 
+    fn prepare_same_owner_arrival_slot(&mut self) -> Option<SameOwnerArrivalSlotReservation> {
+        let vacant = self
+            .same_owner_arrivals
+            .iter()
+            .position(|slot| slot.payload.is_none());
+        let (slot, generation, append_slot) = match vacant {
+            Some(slot) => (
+                slot,
+                self.same_owner_arrivals[slot].generation.checked_add(1)?,
+                false,
+            ),
+            None => {
+                self.same_owner_arrivals.try_reserve(1).ok()?;
+                (self.same_owner_arrivals.len(), 1, true)
+            }
+        };
+        Some(SameOwnerArrivalSlotReservation {
+            arrival: SameOwnerInboxArrival {
+                inbox: Arc::downgrade(&self.publication_identity.brand),
+                slot,
+                generation,
+            },
+            append_slot,
+        })
+    }
+
+    fn commit_same_owner_arrival_slot(
+        &mut self,
+        reservation: SameOwnerArrivalSlotReservation,
+        placeholder: ExecutionWord,
+    ) -> SameOwnerInboxArrival {
+        let SameOwnerArrivalSlotReservation {
+            arrival,
+            append_slot,
+        } = reservation;
+        if append_slot {
+            debug_assert_eq!(arrival.slot, self.same_owner_arrivals.len());
+            self.same_owner_arrivals.push(SameOwnerInboxArrivalSlot {
+                generation: arrival.generation,
+                payload: Some(placeholder),
+                installed: false,
+            });
+        } else {
+            let row = &mut self.same_owner_arrivals[arrival.slot];
+            debug_assert!(row.payload.is_none());
+            row.generation = arrival.generation;
+            row.payload = Some(placeholder);
+            row.installed = false;
+        }
+        arrival
+    }
+
     /// Preadmit one invisible receiver root and its original arrival storage.
     ///
     /// Only an ordinary sender whose original token effect is suppression with
@@ -12786,34 +12843,10 @@ impl Inbox {
         from: dreamvm_resources::SelectedMessageFrom,
     ) -> Option<(SameOwnerInboxArrival, PreparedResidentMessageBatch)> {
         let batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
-        let vacant = self
-            .same_owner_arrivals
-            .iter()
-            .position(|slot| slot.payload.is_none());
-        let slot = match vacant {
-            Some(slot) => slot,
-            None => {
-                self.same_owner_arrivals.try_reserve(1).ok()?;
-                self.same_owner_arrivals.push(SameOwnerInboxArrivalSlot {
-                    generation: 0,
-                    payload: None,
-                    installed: false,
-                });
-                self.same_owner_arrivals.len() - 1
-            }
-        };
-        let row = &mut self.same_owner_arrivals[slot];
-        let generation = row.generation.checked_add(1)?;
-        let arrival = SameOwnerInboxArrival {
-            inbox: Arc::downgrade(&self.publication_identity.brand),
-            slot,
-            generation,
-        };
-        row.generation = generation;
-        row.payload = Some(placeholder);
-        row.installed = false;
+        let reservation = self.prepare_same_owner_arrival_slot()?;
+        let arrival = reservation.arrival.clone();
         Some((
-            arrival.clone(),
+            self.commit_same_owner_arrival_slot(reservation, placeholder),
             PreparedResidentMessageBatch {
                 entry: Some(StagedEntry::ResidentMessage(ResidentStagedMessage {
                     source: ResidentStagedMessageSource::SameOwner(arrival),
@@ -12840,28 +12873,9 @@ impl Inbox {
         from: dreamvm_resources::SelectedMessageFrom,
     ) -> Option<(SameOwnerInboxArrival, crate::PreparedOwnerLocalArrivalBatch)> {
         let mut batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
-        let vacant = self
-            .same_owner_arrivals
-            .iter()
-            .position(|slot| slot.payload.is_none());
-        let (slot, generation, append_slot) = match vacant {
-            Some(slot) => (
-                slot,
-                self.same_owner_arrivals[slot].generation.checked_add(1)?,
-                false,
-            ),
-            None => {
-                self.same_owner_arrivals.try_reserve(1).ok()?;
-                (self.same_owner_arrivals.len(), 1, true)
-            }
-        };
-        let arrival = SameOwnerInboxArrival {
-            inbox: Arc::downgrade(&self.publication_identity.brand),
-            slot,
-            generation,
-        };
+        let reservation = self.prepare_same_owner_arrival_slot()?;
         let entry = StagedEntry::ResidentMessage(ResidentStagedMessage {
-            source: ResidentStagedMessageSource::SameOwner(arrival.clone()),
+            source: ResidentStagedMessageSource::SameOwner(reservation.arrival.clone()),
             token: ResidentStagedSeqTrace::Reset,
             priority,
             from,
@@ -12873,18 +12887,7 @@ impl Inbox {
             drop(entry);
             return None;
         }
-        if append_slot {
-            self.same_owner_arrivals.push(SameOwnerInboxArrivalSlot {
-                generation,
-                payload: Some(placeholder),
-                installed: false,
-            });
-        } else {
-            let row = &mut self.same_owner_arrivals[slot];
-            row.generation = generation;
-            row.payload = Some(placeholder);
-            row.installed = false;
-        }
+        let arrival = self.commit_same_owner_arrival_slot(reservation, placeholder);
         Some((
             arrival,
             crate::PreparedOwnerLocalArrivalBatch::from_batch(batch, 1, 0, 0, 0),
