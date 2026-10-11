@@ -193,9 +193,9 @@ pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan,
-    NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
-    NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlInvocationEscape,
+    NativeTermControlInvocationScope, NativeTermControlLoan, NativeTermControlResult,
+    NativeTermControlStep, NativeTermReturnRequest,
 };
 
 mod selected_atomic_load;
@@ -12423,6 +12423,23 @@ pub struct YieldingSemanticPairRootAdmission {
         dreamvm_error::YieldingSemanticPurpose,
     ),
     need: PreparedMapUpdateResidentSemanticRootNeed,
+    fulfilled: bool,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Move-only admission for both children of one yielding semantic pair.
+/// Both contiguous placeholders are prepared before either child is resolved.
+#[doc(hidden)]
+pub struct YieldingSemanticPairRootPairAdmission {
+    generation: u64,
+    semantic_ordinals: [usize; 2],
+    source_roles: [usize; 2],
+    identity: (
+        dreamvm_error::YieldingRootId,
+        dreamvm_error::YieldingRootId,
+        dreamvm_error::YieldingSemanticPurpose,
+    ),
+    needs: [PreparedMapUpdateResidentSemanticRootNeed; 2],
     fulfilled: bool,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
@@ -52206,6 +52223,282 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
         }
         wrapper.semantic_pair.semantic_roots.pop();
+        wrapper.semantic_pair.semantic_root_admission = None;
+        Ok(())
+    }
+
+    /// Reserve both exact descendant placeholders before either is projected.
+    #[doc(hidden)]
+    pub fn prepare_resident_yielding_semantic_pair_roots(
+        &mut self,
+        needs: [PreparedMapUpdateResidentSemanticRootNeed; 2],
+    ) -> Result<YieldingSemanticPairRootPairAdmission, dreamvm_error::YieldingResumeFailure> {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let identity @ (left, right, _) = wrapper
+            .semantic_pair
+            .identity
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.continuation.is_some()
+            || wrapper.semantic_pair.semantic_root_admission.is_some()
+            || !wrapper
+                .semantic_pair
+                .semantics
+                .expects_resident_semantic_root_pair(&needs)
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+
+        let source_roles = [needs[0].source_role(), needs[1].source_role()];
+        for source_role in source_roles {
+            match source_role {
+                0 => {
+                    wrapper.roots.validate(left)?;
+                }
+                1 => {
+                    wrapper.roots.validate(right)?;
+                }
+                role if role - 2 < wrapper.semantic_pair.semantic_roots.len() => {}
+                _ => return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
+            }
+        }
+
+        let first_ordinal = wrapper.semantic_pair.semantic_roots.len();
+        let first_child_role = first_ordinal
+            .checked_add(2)
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let second_ordinal = first_ordinal
+            .checked_add(1)
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if source_roles.iter().any(|role| *role >= first_child_role) {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        wrapper
+            .semantic_pair
+            .semantic_roots
+            .try_reserve(2)
+            .map_err(|_| dreamvm_error::YieldingResumeFailure::Allocation)?;
+        wrapper.semantic_pair.semantic_roots.push(self.nil_word);
+        wrapper.semantic_pair.semantic_roots.push(self.nil_word);
+        wrapper.semantic_pair.semantic_root_admission = Some(first_ordinal);
+        Ok(YieldingSemanticPairRootPairAdmission {
+            generation: wrapper.roots.wrapper_generation.get(),
+            semantic_ordinals: [first_ordinal, second_ordinal],
+            source_roles,
+            identity,
+            needs,
+            fulfilled: false,
+            _thread_bound: core::marker::PhantomData,
+        })
+    }
+
+    /// Resolve both children through the original GC authority while their
+    /// contiguous semantic-root slots remain unpublished.
+    #[doc(hidden)]
+    pub fn with_resident_yielding_semantic_pair_root_pair_slots<Error>(
+        &mut self,
+        admission: &mut YieldingSemanticPairRootPairAdmission,
+        mut project: impl FnMut(
+            u64,
+            usize,
+            &PreparedMapUpdateResidentSemanticRootNeed,
+            ProcessWord,
+            &mut ProcessWord,
+        ) -> Result<(), Error>,
+    ) -> Result<Result<(), Error>, dreamvm_error::YieldingResumeFailure> {
+        let nil_word = self.nil_word;
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let [first_ordinal, second_ordinal] = admission.semantic_ordinals;
+        let pair_end = second_ordinal
+            .checked_add(1)
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let first_child_role = first_ordinal
+            .checked_add(2)
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.continuation.is_some()
+            || wrapper.roots.wrapper_generation.get() != admission.generation
+            || wrapper.semantic_pair.identity != Some(admission.identity)
+            || admission.fulfilled
+            || first_ordinal.checked_add(1) != Some(second_ordinal)
+            || wrapper.semantic_pair.semantic_root_admission != Some(first_ordinal)
+            || wrapper.semantic_pair.semantic_roots.len() != pair_end
+            || admission.source_roles
+                != [
+                    admission.needs[0].source_role(),
+                    admission.needs[1].source_role(),
+                ]
+            || admission
+                .source_roles
+                .iter()
+                .any(|role| *role >= first_child_role)
+            || !wrapper
+                .semantic_pair
+                .semantic_roots
+                .get(first_ordinal..pair_end)
+                .is_some_and(|slots| slots.len() == 2 && slots.iter().all(|slot| *slot == nil_word))
+            || !wrapper
+                .semantic_pair
+                .semantics
+                .expects_resident_semantic_root_pair(&admission.needs)
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+
+        let (left, right, _) = admission.identity;
+        let left_word = wrapper.roots.word(left)?;
+        let right_word = wrapper.roots.word(right)?;
+        let sources = [
+            match admission.source_roles[0] {
+                0 => left_word,
+                1 => right_word,
+                role => *wrapper
+                    .semantic_pair
+                    .semantic_roots
+                    .get(role - 2)
+                    .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?,
+            },
+            match admission.source_roles[1] {
+                0 => left_word,
+                1 => right_word,
+                role => *wrapper
+                    .semantic_pair
+                    .semantic_roots
+                    .get(role - 2)
+                    .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?,
+            },
+        ];
+        let targets = wrapper
+            .semantic_pair
+            .semantic_roots
+            .get_mut(first_ordinal..pair_end)
+            .and_then(|slots| <&mut [ProcessWord; 2]>::try_from(slots).ok())
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+
+        let first = project(
+            admission.generation,
+            admission.source_roles[0],
+            &admission.needs[0],
+            sources[0],
+            &mut targets[0],
+        );
+        let outcome = match first {
+            Err(error) => Err(error),
+            Ok(()) => project(
+                admission.generation,
+                admission.source_roles[1],
+                &admission.needs[1],
+                sources[1],
+                &mut targets[1],
+            ),
+        };
+        if outcome.is_err() {
+            targets.fill(nil_word);
+            return Ok(outcome);
+        }
+        admission.fulfilled = true;
+        Ok(outcome)
+    }
+
+    /// Bind both successfully projected children in one semantic transition.
+    #[doc(hidden)]
+    pub fn finish_resident_yielding_semantic_pair_roots(
+        &mut self,
+        admission: YieldingSemanticPairRootPairAdmission,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let nil_word = self.nil_word;
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let [first_ordinal, second_ordinal] = admission.semantic_ordinals;
+        let pair_end = second_ordinal
+            .checked_add(1)
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.continuation.is_some()
+            || wrapper.semantic_pair.identity != Some(admission.identity)
+            || admission.generation != wrapper.roots.wrapper_generation.get()
+            || !admission.fulfilled
+            || first_ordinal.checked_add(1) != Some(second_ordinal)
+            || wrapper.semantic_pair.semantic_root_admission != Some(first_ordinal)
+            || wrapper.semantic_pair.semantic_roots.len() != pair_end
+            || !wrapper
+                .semantic_pair
+                .semantics
+                .expects_resident_semantic_root_pair(&admission.needs)
+        {
+            if admission.generation == wrapper.roots.wrapper_generation.get()
+                && wrapper.semantic_pair.identity == Some(admission.identity)
+                && wrapper.semantic_pair.semantic_root_admission == Some(first_ordinal)
+                && wrapper.semantic_pair.semantic_roots.len() == pair_end
+            {
+                wrapper.semantic_pair.semantic_roots[first_ordinal..pair_end].fill(nil_word);
+                wrapper.semantic_pair.semantic_roots.truncate(first_ordinal);
+                wrapper.semantic_pair.semantic_root_admission = None;
+            }
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let child_roles = [
+            first_ordinal
+                .checked_add(2)
+                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?,
+            second_ordinal
+                .checked_add(2)
+                .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?,
+        ];
+        let bind_result = wrapper
+            .semantic_pair
+            .semantics
+            .bind_resident_semantic_root_pair(&admission.needs, child_roles);
+        if bind_result.is_err() {
+            wrapper.semantic_pair.semantic_roots[first_ordinal..pair_end].fill(nil_word);
+            wrapper.semantic_pair.semantic_roots.truncate(first_ordinal);
+            wrapper.semantic_pair.semantic_root_admission = None;
+            return Err(dreamvm_error::YieldingResumeFailure::Projection);
+        }
+        wrapper.semantic_pair.semantic_root_admission = None;
+        Ok(())
+    }
+
+    /// Remove both unfulfilled tail placeholders after a refused pair resolve.
+    #[doc(hidden)]
+    pub fn cancel_resident_yielding_semantic_pair_roots(
+        &mut self,
+        admission: YieldingSemanticPairRootPairAdmission,
+    ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let [first_ordinal, second_ordinal] = admission.semantic_ordinals;
+        let pair_end = second_ordinal
+            .checked_add(1)
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        let nil_word = self.nil_word;
+        if wrapper.continuation.is_some()
+            || wrapper.semantic_pair.identity != Some(admission.identity)
+            || admission.fulfilled
+            || admission.generation != wrapper.roots.wrapper_generation.get()
+            || first_ordinal.checked_add(1) != Some(second_ordinal)
+            || wrapper.semantic_pair.semantic_root_admission != Some(first_ordinal)
+            || wrapper.semantic_pair.semantic_roots.len() != pair_end
+            || !wrapper
+                .semantic_pair
+                .semantic_roots
+                .get(first_ordinal..pair_end)
+                .is_some_and(|slots| slots.len() == 2 && slots.iter().all(|slot| *slot == nil_word))
+            || !wrapper
+                .semantic_pair
+                .semantics
+                .expects_resident_semantic_root_pair(&admission.needs)
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        wrapper.semantic_pair.semantic_roots.truncate(first_ordinal);
         wrapper.semantic_pair.semantic_root_admission = None;
         Ok(())
     }
