@@ -1292,18 +1292,6 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
         })?
     }
 
-    pub(super) fn with_process_bif_context<R>(
-        &mut self,
-        operation: impl FnOnce(
-            &mut ProcessImpl<P>,
-            &mut ProcessBifCtx<'heap>,
-            &NativeLocalCallEntryRequest,
-            &mut bool,
-        ) -> R,
-    ) -> Result<R, NativeLocalCallEntryRefusal> {
-        self.with_parts(operation)
-    }
-
     pub(super) fn with_term_lexical_context<R>(
         &mut self,
         operation: impl FnOnce(

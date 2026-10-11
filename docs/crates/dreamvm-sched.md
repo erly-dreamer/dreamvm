@@ -6419,12 +6419,28 @@ for its scope callback; integer continuations keep the direct heap-scope path.
 The context borrow ends before scheduler settlement accesses the heap directly.
 If ordinary fallback runs after native retirement, Dispatcher creates its
 normal sequential context over the same slot heap authority.
+Dispatcher-backed term resumption uses the original slot `ProcessBifCtx`
+alongside the dispatcher's active module owner, lexical workspace, and
+`ResidentOps`.
+Operation-local term and resident borrows end before the native outcome is
+mapped or deferred retirement runs. Dispatcher restores the same module owner
+before returning the outcome, including unwind.
 Nonretained scoped outcomes carry the original rootless continuation as deferred
 retirement custody. The original same-slot cleanup stop restores all resident
 and heap borrowers before dropping that control, catches retirement panic in
 the existing incident path, and only then resumes bytecode or settles failure.
 Yield and parked external callers transfer their existing control without
 retirement. No provider destructor is treated as harmless under an active loan.
+
+The existing parked-external caller path handles a generated external transfer
+only after its exact source and target action are qualified. A non-tail
+user-module dispatch moves the original continuation into the matching return
+frame; return resumes it only for the exact owner and successor IP. A tail
+external transfer drops that continuation. This does not prove that a
+same-owner BIF route can resume native control after its callback, nor that an
+MFA will avoid an earlier intercept. Generated `CallExt` therefore needs its
+ordered ordinary dispatch and callback outcome joined before the native loop
+can use it.
 
 GetMapElements settlement consumes progress already produced inside the
 original Dispatcher lender when present. It resumes neither the semantic slice

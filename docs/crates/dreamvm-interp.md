@@ -3178,6 +3178,17 @@ operation and repeated-point attempts against the original slot step cap and
 uses the original yield strategy and allocation-pressure observation. No
 qualification is retained across an invocation boundary.
 
+Dispatcher-backed resumption uses the slot's existing `ProcessBifCtx` and its
+current dispatch owner. Term and lexical operations take short sequential
+borrows from that context; the term view and `ResidentOps` lease end before
+the invocation returns to dispatcher or scheduler service code. The dispatcher
+restores its original module owner before publishing a native outcome, and the
+scheduler performs deferred retirement only after those borrows end. This
+shares the ordinary slot services without creating another process or heap
+owner. It does not route generated `CallExt` instructions yet; those continue
+through ordinary dispatch until their exact effect and transfer boundary is
+joined.
+
 The ordered resident tuple read span keeps one qualified immutable source
 through the original tagged-tuple guard, a fitting heap check, and the
 selected child projection. Each operation retains its original charge,
