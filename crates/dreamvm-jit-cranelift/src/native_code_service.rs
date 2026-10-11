@@ -3747,7 +3747,7 @@ mod tests {
         let activated_caller = scheduler
             .activate_portable_module(caller)
             .expect("selected caller publication");
-        let run = scheduler.atom_table().intern("run").expect("entry atom");
+        let run = scheduler.atom_table().intern("start").expect("entry atom");
         let entry = scheduler
             .prepare_selected_direct_entry(run, &[])
             .expect("direct real-BEAM entry");
