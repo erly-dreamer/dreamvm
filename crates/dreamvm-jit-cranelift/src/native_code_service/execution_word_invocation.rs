@@ -1123,8 +1123,15 @@ fn run_counter_loop<'store>(
         Ok(_) => {
             COUNTER_LOOP_SCOPE_SUCCESSES.set(COUNTER_LOOP_SCOPE_SUCCESSES.get().saturating_add(1))
         }
-        Err(refusal) => {
-            COUNTER_LOOP_SCOPE_REFUSAL.with(|slot| slot.replace(Some(format!("{refusal:?}"))))
+        Err(SelectedNativeLoanRefusal::NotBeam) => {
+            COUNTER_LOOP_SCOPE_REFUSAL.with(|slot| {
+                slot.replace(Some("NotBeam".to_owned()));
+            });
+        }
+        Err(SelectedNativeLoanRefusal::Entry(refusal)) => {
+            COUNTER_LOOP_SCOPE_REFUSAL.with(|slot| {
+                slot.replace(Some(format!("Entry({refusal:?})")));
+            });
         }
     }
     let outcome = finish_counter_loop_invocation(result);
