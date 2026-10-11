@@ -39944,7 +39944,11 @@ impl RegionSetOwner {
             });
         }
         loop {
-            if let Some(role) = workspace.pending_resident_role {
+            // A paired root admission publishes both exact roles together.
+            // Drain their canonicalization receipts before advancing the
+            // semantic task, so the right child is never read before its
+            // resident identity has been installed.
+            while let Some(role) = workspace.pending_resident_role {
                 let Some(roots) = resident_roots else {
                     workspace.clear();
                     return Err(PreparedMapUpdateCandidateSemanticFailure {
