@@ -11206,41 +11206,44 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     && matches!(object, LiveSemanticObject::Resident(_))
                     && self.resident_identity_has_spare_for(2)
                     && children[2].is_none()
-                    && let Some((PreparedMapUpdateResidentSemanticTaskSide::PairRight,
-                        sibling_parent_role, sibling_field)) = children
+                    && let Some((
+                        PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                        sibling_parent_role,
+                        sibling_field,
+                    )) = children
                         .iter()
                         .flatten()
                         .copied()
                         .find(|(sibling_task, _, _)| {
-                            *sibling_task
-                                == PreparedMapUpdateResidentSemanticTaskSide::PairRight
+                            *sibling_task == PreparedMapUpdateResidentSemanticTaskSide::PairRight
                         })
-                    && let Some(sibling_object) = roots
-                        .word(sibling_parent_role)
-                        .and_then(|sibling_parent_word| {
-                            let sibling_source = LiveRegionSemanticSource {
-                                owner,
-                                source: LiveRegionSemanticStorage::Borrowed(opened),
-                                root: sibling_parent_word,
-                                local_node: identity.0.clone(),
-                                local_creation: identity.1,
-                            };
-                            let (parent, _) =
-                                sibling_source.root_value_with_hybrid_descriptor().ok()?;
-                            let SemanticValue::Object(LiveSemanticObject::Resident(
-                                sibling_resident,
-                            )) = parent
-                            else {
-                                return None;
-                            };
-                            let sibling_word = sibling_source
-                                .resident_field_word(sibling_resident, sibling_field)
-                                .ok()?;
-                            match sibling_source.word_value(sibling_word).ok()? {
-                                SemanticValue::Object(object) => Some(object),
-                                _ => None,
-                            }
-                        })
+                    && let Some(sibling_object) =
+                        roots
+                            .word(sibling_parent_role)
+                            .and_then(|sibling_parent_word| {
+                                let sibling_source = LiveRegionSemanticSource {
+                                    owner,
+                                    source: LiveRegionSemanticStorage::Borrowed(opened),
+                                    root: sibling_parent_word,
+                                    local_node: identity.0.clone(),
+                                    local_creation: identity.1,
+                                };
+                                let (parent, _) =
+                                    sibling_source.root_value_with_hybrid_descriptor().ok()?;
+                                let SemanticValue::Object(LiveSemanticObject::Resident(
+                                    sibling_resident,
+                                )) = parent
+                                else {
+                                    return None;
+                                };
+                                let sibling_word = sibling_source
+                                    .resident_field_word(sibling_resident, sibling_field)
+                                    .ok()?;
+                                match sibling_source.word_value(sibling_word).ok()? {
+                                    SemanticValue::Object(object) => Some(object),
+                                    _ => None,
+                                }
+                            })
                     && matches!(sibling_object, LiveSemanticObject::Resident(_))
                     && sibling_object != object
                     && !self.resident_identities.contains_key(&sibling_object)
@@ -11342,23 +11345,24 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         else {
             return false;
         };
-        let matches_need = |need: &PreparedMapUpdateResidentSemanticRootNeed,
-                            parent_role: usize,
-                            field: usize,
-                            task: PreparedMapUpdateResidentSemanticTaskSide| {
-            need.source_role == parent_role
-                && matches!(
-                    &need.locus,
-                    PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
-                        parent_role: need_parent,
-                        field: need_field,
-                        task: need_task,
-                        target: PreparedMapUpdateSemanticTaskTarget::Main,
-                    } if *need_parent == parent_role
-                        && *need_field == field
-                        && *need_task == task
-                )
-        };
+        let matches_need =
+            |need: &PreparedMapUpdateResidentSemanticRootNeed,
+             parent_role: usize,
+             field: usize,
+             task: PreparedMapUpdateResidentSemanticTaskSide| {
+                need.source_role == parent_role
+                    && matches!(
+                        &need.locus,
+                        PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                            parent_role: need_parent,
+                            field: need_field,
+                            task: need_task,
+                            target: PreparedMapUpdateSemanticTaskTarget::Main,
+                        } if *need_parent == parent_role
+                            && *need_field == field
+                            && *need_task == task
+                    )
+            };
         needs[0].update_generation == needs[1].update_generation
             && matches_need(
                 &needs[0],
@@ -11411,43 +11415,41 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         }
         let [
             PreparedMapUpdateResidentSemanticRootNeed {
-                locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
-                    parent_role: left_parent,
-                    field: left_field,
-                    task: PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
-                    target: PreparedMapUpdateSemanticTaskTarget::Main,
-                },
+                locus:
+                    PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                        parent_role: left_parent,
+                        field: left_field,
+                        task: PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+                        target: PreparedMapUpdateSemanticTaskTarget::Main,
+                    },
                 ..
             },
             PreparedMapUpdateResidentSemanticRootNeed {
-                locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
-                    parent_role: right_parent,
-                    field: right_field,
-                    task: PreparedMapUpdateResidentSemanticTaskSide::PairRight,
-                    target: PreparedMapUpdateSemanticTaskTarget::Main,
-                },
+                locus:
+                    PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                        parent_role: right_parent,
+                        field: right_field,
+                        task: PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                        target: PreparedMapUpdateSemanticTaskTarget::Main,
+                    },
                 ..
             },
         ] = needs
         else {
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
         };
-        let left_bound = self
-            .semantic
-            .bind_rooted_resident_child(
-                PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
-                *left_parent,
-                *left_field,
-                child_roles[0],
-            );
-        let right_bound = self
-            .semantic
-            .bind_rooted_resident_child(
-                PreparedMapUpdateResidentSemanticTaskSide::PairRight,
-                *right_parent,
-                *right_field,
-                child_roles[1],
-            );
+        let left_bound = self.semantic.bind_rooted_resident_child(
+            PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+            *left_parent,
+            *left_field,
+            child_roles[0],
+        );
+        let right_bound = self.semantic.bind_rooted_resident_child(
+            PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+            *right_parent,
+            *right_field,
+            child_roles[1],
+        );
         if !left_bound || !right_bound {
             self.clear();
             return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
@@ -42988,8 +42990,7 @@ impl RegionSetOwner {
                 update_generation,
                 capability,
                 PreparedMapUpdateSemanticTaskTarget::Main,
-                allow_root_pair
-                    && work_budget >= work_charged.max(1).saturating_add(1),
+                allow_root_pair && work_budget >= work_charged.max(1).saturating_add(1),
                 open_source,
                 wire_identity,
                 Some(&mut *parent_projection_cache),
@@ -47141,8 +47142,8 @@ impl RegionSetOwner {
         copy_faults: &FragmentHeapCopyFaultSelector,
     ) -> Result<PreparedFragmentCopy, FragmentHeapCopyRejection> {
         copy_faults.check(FragmentHeapCopyFaultPoint::BeforePlanning)?;
-        let source =
-            LiveB5Source::open_region_set_detach(self).map_err(map_fragment_relocation_rejection)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_fragment_relocation_rejection)?;
         for word in existing_roots.iter().copied() {
             let decoded = word
                 .decode()
@@ -47283,7 +47284,10 @@ impl RegionSetOwner {
         drop(source);
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
         if !source
-            .young_range_is_vacant(source.descriptor.young_len, source.descriptor.young_capacity)
+            .young_range_is_vacant(
+                source.descriptor.young_len,
+                source.descriptor.young_capacity,
+            )
             .map_err(map_fragment_relocation_rejection)?
         {
             return Err(FragmentHeapCopyRejection::Destination);
@@ -47845,8 +47849,8 @@ impl RegionSetOwner {
         {
             return Err(FragmentHeapCopyRejection::InvalidRoot);
         }
-        let source =
-            LiveB5Source::open_region_set_detach(self).map_err(map_fragment_relocation_rejection)?;
+        let source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_fragment_relocation_rejection)?;
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
             retain_term_build_identities(&source, lease, &mut plan.nodes)
                 .map_err(map_term_build_fragment_rejection)?;
@@ -48250,7 +48254,10 @@ impl RegionSetOwner {
         drop(source);
         let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
         if !source
-            .young_range_is_vacant(source.descriptor.young_len, source.descriptor.young_capacity)
+            .young_range_is_vacant(
+                source.descriptor.young_len,
+                source.descriptor.young_capacity,
+            )
             .map_err(map_fragment_relocation_rejection)?
         {
             return Err(FragmentHeapCopyRejection::Destination);
@@ -50450,10 +50457,8 @@ impl RegionSetSemanticPairLoan<'_> {
         right_resident_role: Option<usize>,
         right_activated_ordinal: Option<usize>,
         work_budget: usize,
-    ) -> Result<
-        PreparedMapUpdateCandidateSemanticProgress,
-        PreparedMapUpdateCandidateSemanticFailure,
-    > {
+    ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
+    {
         let mut wire_identity = None;
         self.owner.start_or_resume_map_update_semantic_pair_inner(
             lease,
@@ -50497,14 +50502,15 @@ impl RegionSetSemanticPairLoan<'_> {
             .owner
             .root_scan_identity(lease)
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
-        self.owner.fulfill_map_update_resident_semantic_root_with_identity(
-            &identity,
-            source,
-            source_role,
-            need,
-            placeholder,
-            &mut self.open_source,
-        )
+        self.owner
+            .fulfill_map_update_resident_semantic_root_with_identity(
+                &identity,
+                source,
+                source_role,
+                need,
+                placeholder,
+                &mut self.open_source,
+            )
     }
 }
 
