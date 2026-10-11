@@ -5,9 +5,10 @@
 # WHAT THIS IS
 #   A counters-based companion to perf-throughput.sh's wall-clock compute
 #   ratios. For each workload it runs BOTH VMs under `perf stat` and reports
-#   per-counter ratios (instructions:u, cycles:u, task-clock:u), with each
-#   VM's boot-only baseline subtracted so the ratio is over the workload,
-#   not the boot.
+#   per-counter output for instructions:u, cycles:u, and task-clock:u.
+#   Instruction, cycle, and net CPU ratios subtract each VM's boot-only
+#   baseline. The total_cpu row reports full-command task-clock, including
+#   boot, alongside the boot-subtracted net_cpu row.
 #
 #   Why counters: on a busy box, instructions:u is deterministic to ~0.02%
 #   while wall time swings several percent; cycles:u sits in between. The
@@ -24,7 +25,8 @@
 #   - DREAM runs its default config (idle workers park; they contribute
 #     ~0 to user-space counters). Override via DREAM_ARGS if needed.
 #   - Boot subtraction: each VM gets a boot-only run (same flags,
-#     immediate halt) whose counters are subtracted per-metric. Counters
+#     immediate halt). Instructions, cycles, and net CPU subtract that
+#     baseline. total_cpu keeps the full-command task-clock. Counters
 #     subtract linearly (unlike wall under the in-band timer protocol).
 #   - Keep workloads >= ~10x their VM's boot instructions or the
 #     subtraction noise dominates; the rig prints the boot share so a
@@ -112,7 +114,8 @@ counter() {
         $3 ~ ev && $1 ~ /^[0-9]/ { s += $1; found = 1 }
         END {
             if (!found) exit 1
-            if (s == int(s)) printf "%.0f\n", s
+            if (ev ~ /task-clock/) printf "%.6f\n", s
+            else if (s == int(s)) printf "%.0f\n", s
             else printf "%.2f\n", s
         }' "$1"
 }
@@ -131,15 +134,19 @@ run_counters "$tmp/otp_boot" \
 
 D_BOOT_I="$(counter "$tmp/dream_boot" instructions)"
 D_BOOT_C="$(counter "$tmp/dream_boot" cycles)"
+D_BOOT_T="$(counter "$tmp/dream_boot" task-clock)"
 C_BOOT_I="$(counter "$tmp/otp_boot" instructions)"
 C_BOOT_C="$(counter "$tmp/otp_boot" cycles)"
+C_BOOT_T="$(counter "$tmp/otp_boot" task-clock)"
 
-echo "boot baselines (subtracted from every row):"
+echo "boot baselines (used for subtraction and CPU context):"
 printf '  DREAM  boot: %14s ins  %14s cyc\n' "$D_BOOT_I" "$D_BOOT_C"
 printf '  C BEAM boot: %14s ins  %14s cyc\n' "$C_BOOT_I" "$C_BOOT_C"
+printf '  DREAM  boot: %14s ms task-clock\n' "$D_BOOT_T"
+printf '  C BEAM boot: %14s ms task-clock\n' "$C_BOOT_T"
 echo
 
-printf '%-12s | %-6s | %12s | %12s | %10s | %s\n' \
+printf '%-12s | %-10s | %12s | %12s | %10s | %s\n' \
     workload metric DREAM "C BEAM" ratio "boot-share D/C"
 echo "-------------------------------------------------------------------------------"
 
@@ -169,28 +176,36 @@ row() {
     run_counters "$c_out" "$ERL" +S 1:1 +sbwt none -noshell -pz "$FIXTURES" -pz "$FIXTURES/otp" -eval \
         "$otp_expr, erlang:halt(0)." || { echo "$name: otp perf run failed"; fail=1; return; }
 
-    local d_i c_i d_c c_c
+    local d_i c_i d_c c_c d_t c_t
     d_i="$(counter "$d_out" instructions)"; c_i="$(counter "$c_out" instructions)"
     d_c="$(counter "$d_out" cycles)";       c_c="$(counter "$c_out" cycles)"
+    d_t="$(counter "$d_out" task-clock)";    c_t="$(counter "$c_out" task-clock)"
 
     awk -v n="$name" \
-        -v di="$d_i" -v ci="$c_i" -v dc="$d_c" -v cc="$c_c" \
-        -v dbi="$D_BOOT_I" -v cbi="$C_BOOT_I" -v dbc="$D_BOOT_C" -v cbc="$C_BOOT_C" '
+        -v di="$d_i" -v ci="$c_i" -v dc="$d_c" -v cc="$c_c" -v dt="$d_t" -v ct="$c_t" \
+        -v dbi="$D_BOOT_I" -v cbi="$C_BOOT_I" -v dbc="$D_BOOT_C" -v cbc="$C_BOOT_C" \
+        -v dbt="$D_BOOT_T" -v cbt="$C_BOOT_T" '
     function fmt(v) { return sprintf("%.3fB", v / 1e9) }
+    function fmt_seconds(v) { return sprintf("%.6fs", v / 1000) }
     function pct(b, t) { return sprintf("%.0f%%", 100 * b / t) }
     BEGIN {
         ndi = di - dbi; nci = ci - cbi; ndc = dc - dbc; ncc = cc - cbc
-        if (nci <= 0 || ncc <= 0) {
+        ndt = dt - dbt; nct = ct - cbt
+        if (nci <= 0 || ncc <= 0 || ndt <= 0 || nct <= 0) {
             printf "%-12s | workload too small vs boot -- row not comparable\n", n
             exit
         }
         flag = ""
-        if (dbi / di > 0.3 || cbi / ci > 0.3)
+        if (dbi / di > 0.3 || cbi / ci > 0.3 || dbt / dt > 0.3 || cbt / ct > 0.3)
             flag = "  << boot-dominated, resize"
-        printf "%-12s | %-6s | %12s | %12s | %10.2f | %s / %s%s\n", \
+        printf "%-12s | %-10s | %12s | %12s | %10.2f | %s / %s%s\n", \
             n, "ins", fmt(ndi), fmt(nci), ndi / nci, pct(dbi, di), pct(cbi, ci), flag
-        printf "%-12s | %-6s | %12s | %12s | %10.2f |\n", \
+        printf "%-12s | %-10s | %12s | %12s | %10.2f |\n", \
             "", "cyc", fmt(ndc), fmt(ncc), ndc / ncc
+        printf "%-12s | %-10s | %12s | %12s | %10.2f |\n", \
+            "", "total_cpu", fmt_seconds(dt), fmt_seconds(ct), dt / ct
+        printf "%-12s | %-10s | %12s | %12s | %10.2f | %s / %s%s\n", \
+            "", "net_cpu", fmt_seconds(ndt), fmt_seconds(nct), ndt / nct, pct(dbt, dt), pct(cbt, ct), flag
     }'
 }
 
@@ -240,7 +255,8 @@ if want_row callext_bif; then
 fi
 
 echo
-echo "ratio = (DREAM - DREAM_boot) / (CBEAM - CBEAM_boot), lower is better."
+echo "ins, cyc, and net_cpu ratios subtract boot; total_cpu includes boot."
+echo "Lower ratios are better; compare total_cpu with net_cpu to see boot cost."
 echo "Read ins WITH cyc: instruction parity at higher IPC means DREAM is faster."
 echo "OTP pinned +S 1:1 +sbwt none; DREAM default config. REPEAT=$REPEAT."
 
