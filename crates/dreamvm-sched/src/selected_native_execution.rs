@@ -221,6 +221,7 @@ impl<'store> SelectedNativeRunLease<'store> {
                         identity_domain,
                         &environment.atom_table,
                         &environment.bifs.bif_table,
+                        &environment.vm_registries,
                         environment.code_load_epoch.as_atomic(),
                     )
                     .with_native_term_control_entry(request, plan, callback)
@@ -281,6 +282,7 @@ impl<'store> SelectedNativeRunLease<'store> {
                         identity_domain,
                         &environment.atom_table,
                         &environment.bifs.bif_table,
+                        &environment.vm_registries,
                         environment.code_load_epoch.as_atomic(),
                     )
                     .with_native_counter_loop_entry(request, plan, expected, callback)
@@ -325,6 +327,7 @@ pub struct SelectedNativeRunScope<'scope, 'heap> {
     identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     atoms: &'scope dreamvm_atom_table::AtomTable,
     bifs: &'scope dreamvm_bif_erlang::BifTable,
+    vm_registries: &'scope dreamvm_bif_erlang::vm_registries::VmRegistries,
     epoch: &'scope std::sync::atomic::AtomicU64,
 }
 impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
@@ -341,6 +344,7 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
         atoms: &'scope dreamvm_atom_table::AtomTable,
         bifs: &'scope dreamvm_bif_erlang::BifTable,
+        vm_registries: &'scope dreamvm_bif_erlang::vm_registries::VmRegistries,
         epoch: &'scope std::sync::atomic::AtomicU64,
     ) -> Self {
         Self {
@@ -352,6 +356,7 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             identity_domain,
             atoms,
             bifs,
+            vm_registries,
             epoch,
         }
     }
@@ -449,6 +454,7 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
                         self.term_lease,
                         self.identity_domain,
                         self.atoms,
+                        self.vm_registries,
                         self.epoch,
                     )?;
                     let result = callback(&mut invocation);

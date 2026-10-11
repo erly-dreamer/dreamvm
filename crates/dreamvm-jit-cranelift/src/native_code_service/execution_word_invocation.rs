@@ -807,7 +807,10 @@ fn finish_term_invocation(
 }
 
 #[cfg(feature = "scoped-term-control-jit")]
-#[allow(dead_code, reason = "ABI 3.1 runtime route remains closed pending review")]
+#[allow(
+    dead_code,
+    reason = "ABI 3.1 runtime route remains closed pending review"
+)]
 fn run_counter_loop<'store>(
     mut lease: SelectedNativeRunLease<'store>,
     request: NativeLocalCallEntryRequest,
@@ -868,9 +871,7 @@ fn finish_counter_loop_invocation(
     };
     let displaced = result.outcome.map(|outcome| match outcome {
         Counter::BeforeEffect => Term::BeforeInstructionDeopt,
-        Counter::YieldBeforeEffect | Counter::YieldAfterEffect => {
-            Term::BudgetBeforeInstruction
-        }
+        Counter::YieldBeforeEffect | Counter::YieldAfterEffect => Term::BudgetBeforeInstruction,
         Counter::InterruptBeforeEffect | Counter::InterruptAfterEffect => {
             Term::EpochBeforeInstruction
         }

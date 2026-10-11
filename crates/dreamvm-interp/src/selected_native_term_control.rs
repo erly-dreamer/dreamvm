@@ -733,6 +733,10 @@ pub struct NativeCounterLoopInvocationScope<
     lease: &'services SchedulerTermLease,
     identity_domain: &'services dreamvm_term::VmIdentityDomain,
     atoms: &'services dreamvm_atom_table::AtomTable,
+    // Keep the original VM registry available to the source-bound CallExt
+    // admission gate. The current callback path remains fail-closed until its
+    // trace and interception checks match ordinary dispatch exactly.
+    _vm_registries: &'services dreamvm_bif_erlang::vm_registries::VmRegistries,
     escape: NativeCounterLoopInvocationEscape,
     steps: u32,
     epoch: &'services std::sync::atomic::AtomicU64,
@@ -754,6 +758,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         lease: &'services SchedulerTermLease,
         identity_domain: &'services dreamvm_term::VmIdentityDomain,
         atoms: &'services dreamvm_atom_table::AtomTable,
+        vm_registries: &'services dreamvm_bif_erlang::vm_registries::VmRegistries,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         if !workspace.is_clear()
@@ -776,6 +781,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             lease,
             identity_domain,
             atoms,
+            _vm_registries: vm_registries,
             escape: NativeCounterLoopInvocationEscape::default(),
             steps: 0,
             epoch,
