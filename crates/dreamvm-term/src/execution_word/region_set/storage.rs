@@ -48114,7 +48114,9 @@ impl RegionSetOwner {
         // source qualification and record layout validation they had before.
         // Only the descriptor-free direct branches above use local slot
         // validation against an otherwise untouched published prefix.
-        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        if source.records.is_none() {
+            source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        }
 
         if matches!(
             output_plan,
