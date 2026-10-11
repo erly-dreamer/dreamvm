@@ -455,6 +455,273 @@ impl crate::resident_owner_transfer::Custody for StatelessRetirement {
     }
 }
 
+pub(crate) struct ResidentStatelessBifInlineAdmissionOwnerFlight {
+    owner: crate::resident_owner_transfer::Flight<ResidentStatelessBifOwner>,
+    retirement: crate::resident_owner_transfer::Flight<StatelessRetirement>,
+    arguments: Box<[ProcessWord]>,
+    trace_session_retirement: Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
+    retirement_incident: Option<Box<dyn core::any::Any + Send>>,
+}
+impl crate::resident_owner_transfer::Custody for ResidentStatelessBifInlineAdmission {
+    type Flight = ResidentStatelessBifInlineAdmissionOwnerFlight;
+    type Forward = (
+        crate::resident_owner_transfer::Forward<ResidentStatelessBifOwner>,
+        crate::resident_owner_transfer::Forward<StatelessRetirement>,
+    );
+    type Inverse = (
+        crate::resident_owner_transfer::Inverse<ResidentStatelessBifOwner>,
+        crate::resident_owner_transfer::Inverse<StatelessRetirement>,
+    );
+
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (owner_forward, owner_inverse) =
+            <ResidentStatelessBifOwner as crate::resident_owner_transfer::Custody>::prepare(
+                &self.owner,
+                scope,
+                lease,
+            )?;
+        let (retirement_forward, retirement_inverse) =
+            <StatelessRetirement as crate::resident_owner_transfer::Custody>::prepare(
+                &self.retirement,
+                scope,
+                lease,
+            )?;
+        Ok((
+            (owner_forward, retirement_forward),
+            (owner_inverse, retirement_inverse),
+        ))
+    }
+
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let owner = <ResidentStatelessBifOwner as crate::resident_owner_transfer::Custody>::prepare_restore(
+            &source.owner,
+            scope,
+            lease,
+        )?;
+        let retirement =
+            <StatelessRetirement as crate::resident_owner_transfer::Custody>::prepare_restore(
+                &source.retirement,
+                scope,
+                lease,
+            )?;
+        Ok((owner, retirement))
+    }
+
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <ResidentStatelessBifOwner as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.owner,
+            scope,
+            lease,
+        )?;
+        <StatelessRetirement as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.retirement,
+            scope,
+            lease,
+        )
+    }
+
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (owner_storage, retirement_storage) = storage;
+        let ResidentStatelessBifInlineAdmission {
+            owner,
+            retirement,
+            arguments,
+            trace_session_retirement,
+            retirement_incident,
+        } = self;
+        ResidentStatelessBifInlineAdmissionOwnerFlight {
+            owner: <ResidentStatelessBifOwner as crate::resident_owner_transfer::Custody>::withdraw(
+                owner,
+                owner_storage,
+            ),
+            retirement: <StatelessRetirement as crate::resident_owner_transfer::Custody>::withdraw(
+                retirement,
+                retirement_storage,
+            ),
+            arguments,
+            trace_session_retirement,
+            retirement_incident,
+        }
+    }
+
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (owner_storage, retirement_storage) = storage;
+        let ResidentStatelessBifInlineAdmissionOwnerFlight {
+            owner,
+            retirement,
+            arguments,
+            trace_session_retirement,
+            retirement_incident,
+        } = source;
+        ResidentStatelessBifInlineAdmission {
+            owner: <ResidentStatelessBifOwner as crate::resident_owner_transfer::Custody>::restore(
+                owner,
+                owner_storage,
+            ),
+            retirement: <StatelessRetirement as crate::resident_owner_transfer::Custody>::restore(
+                retirement,
+                retirement_storage,
+            ),
+            arguments,
+            trace_session_retirement,
+            retirement_incident,
+        }
+    }
+}
+
+pub(crate) struct ResidentStatelessBifRequestOwnerFlight {
+    generation: core::num::NonZeroU64,
+    resume_ip: usize,
+    target: ResidentBifTarget,
+    site: ResidentStatelessBifSite,
+    destination: Register,
+    fail: Label,
+    tail: bool,
+    owner: ExecutionModuleDispatchBorrow,
+    activated: Box<[ResidentActivatedOperandCoordinate]>,
+    literal_slots: Box<[usize]>,
+    inline_admission:
+        crate::resident_owner_transfer::Flight<Option<ResidentStatelessBifInlineAdmission>>,
+    _thread_bound: (),
+}
+impl crate::resident_owner_transfer::Custody for ResidentStatelessBifRequest {
+    type Flight = ResidentStatelessBifRequestOwnerFlight;
+    type Forward =
+        (crate::resident_owner_transfer::Forward<Option<ResidentStatelessBifInlineAdmission>>,);
+    type Inverse =
+        (crate::resident_owner_transfer::Inverse<Option<ResidentStatelessBifInlineAdmission>>,);
+
+    fn prepare(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        (Self::Forward, Self::Inverse),
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (inline_forward, inline_inverse) =
+            <Option<ResidentStatelessBifInlineAdmission> as crate::resident_owner_transfer::Custody>::prepare(
+                &self.inline_admission,
+                scope,
+                lease,
+            )?;
+        Ok(((inline_forward,), (inline_inverse,)))
+    }
+
+    fn prepare_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<Self::Inverse, dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        let inline_storage =
+            <Option<ResidentStatelessBifInlineAdmission> as crate::resident_owner_transfer::Custody>::prepare_restore(
+                &source.inline_admission,
+                scope,
+                lease,
+            )?;
+        Ok((inline_storage,))
+    }
+
+    fn validate_restore(
+        source: &Self::Flight,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        <Option<ResidentStatelessBifInlineAdmission> as crate::resident_owner_transfer::Custody>::validate_restore(
+            &source.inline_admission,
+            scope,
+            lease,
+        )
+    }
+
+    fn withdraw(self, storage: Self::Forward) -> Self::Flight {
+        let (inline_storage,) = storage;
+        let ResidentStatelessBifRequest {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+            inline_admission,
+            _thread_bound: _,
+        } = self;
+        ResidentStatelessBifRequestOwnerFlight {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+            inline_admission:
+                <Option<ResidentStatelessBifInlineAdmission> as crate::resident_owner_transfer::Custody>::withdraw(
+                    inline_admission,
+                    inline_storage,
+                ),
+            _thread_bound: (),
+        }
+    }
+
+    fn restore(source: Self::Flight, storage: Self::Inverse) -> Self {
+        let (inline_storage,) = storage;
+        let ResidentStatelessBifRequestOwnerFlight {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+            inline_admission,
+            _thread_bound: _,
+        } = source;
+        ResidentStatelessBifRequest {
+            generation,
+            resume_ip,
+            target,
+            site,
+            destination,
+            fail,
+            tail,
+            owner,
+            activated,
+            literal_slots,
+            inline_admission:
+                <Option<ResidentStatelessBifInlineAdmission> as crate::resident_owner_transfer::Custody>::restore(
+                    inline_admission,
+                    inline_storage,
+                ),
+            _thread_bound: core::marker::PhantomData,
+        }
+    }
+}
+
 pub(crate) struct StatelessSourcesOwnerFlight {
     trace_session_retirement: Vec<dreamvm_trace::registry::SelectedTraceSessionRetirementSource>,
     retirement_incident: Option<Box<dyn core::any::Any + Send>>,

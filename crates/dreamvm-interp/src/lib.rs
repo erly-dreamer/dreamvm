@@ -100521,7 +100521,7 @@ pub(crate) enum InterpErrorOwnerFlight {
     },
     ResidentExceptionReady,
     StatelessBifDispatchRequested {
-        request: ResidentStatelessBifRequest,
+        request: crate::resident_owner_transfer::Flight<ResidentStatelessBifRequest>,
     },
     PutListConstructionRequested {
         request: ResidentPutListRequest,
@@ -100662,7 +100662,9 @@ pub(crate) enum InterpErrorOwnerForwardStorage {
     ResidentExceptionUnwindFailed {},
     ResidentExceptionUncaughtReady {},
     ResidentExceptionReady {},
-    StatelessBifDispatchRequested {},
+    StatelessBifDispatchRequested {
+        request: crate::resident_owner_transfer::Forward<ResidentStatelessBifRequest>,
+    },
     PutListConstructionRequested {},
     PutTupleConstructionRequested {},
     BinaryMatchConstructionRequested {},
@@ -100773,7 +100775,9 @@ pub(crate) enum InterpErrorOwnerInverseStorage {
     ResidentExceptionUnwindFailed {},
     ResidentExceptionUncaughtReady {},
     ResidentExceptionReady {},
-    StatelessBifDispatchRequested {},
+    StatelessBifDispatchRequested {
+        request: crate::resident_owner_transfer::Inverse<ResidentStatelessBifRequest>,
+    },
     PutListConstructionRequested {},
     PutTupleConstructionRequested {},
     BinaryMatchConstructionRequested {},
@@ -101125,10 +101129,20 @@ impl crate::resident_owner_transfer::Custody for InterpError {
                 InterpErrorOwnerForwardStorage::ResidentExceptionReady {},
                 InterpErrorOwnerInverseStorage::ResidentExceptionReady {},
             )),
-            InterpError::StatelessBifDispatchRequested { .. } => Ok((
-                InterpErrorOwnerForwardStorage::StatelessBifDispatchRequested {},
-                InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {},
-            )),
+            InterpError::StatelessBifDispatchRequested { request } => {
+                let (request_forward, request_inverse) =
+                    <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::prepare(
+                        request, scope, lease,
+                    )?;
+                Ok((
+                    InterpErrorOwnerForwardStorage::StatelessBifDispatchRequested {
+                        request: request_forward,
+                    },
+                    InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {
+                        request: request_inverse,
+                    },
+                ))
+            }
             InterpError::PutListConstructionRequested { .. } => Ok((
                 InterpErrorOwnerForwardStorage::PutListConstructionRequested {},
                 InterpErrorOwnerInverseStorage::PutListConstructionRequested {},
@@ -101477,8 +101491,16 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpErrorOwnerFlight::ResidentExceptionReady => {
                 Ok(InterpErrorOwnerInverseStorage::ResidentExceptionReady {})
             }
-            InterpErrorOwnerFlight::StatelessBifDispatchRequested { .. } => {
-                Ok(InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {})
+            InterpErrorOwnerFlight::StatelessBifDispatchRequested { request } => {
+                let request_storage =
+                    <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::prepare_restore(
+                        request, scope, lease,
+                    )?;
+                Ok(
+                    InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {
+                        request: request_storage,
+                    },
+                )
             }
             InterpErrorOwnerFlight::PutListConstructionRequested { .. } => {
                 Ok(InterpErrorOwnerInverseStorage::PutListConstructionRequested {})
@@ -101652,7 +101674,11 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             InterpErrorOwnerFlight::ResidentExceptionUnwindFailed(_) => Ok(()),
             InterpErrorOwnerFlight::ResidentExceptionUncaughtReady { .. } => Ok(()),
             InterpErrorOwnerFlight::ResidentExceptionReady => Ok(()),
-            InterpErrorOwnerFlight::StatelessBifDispatchRequested { .. } => Ok(()),
+            InterpErrorOwnerFlight::StatelessBifDispatchRequested { request } => {
+                <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::validate_restore(
+                    request, scope, lease,
+                )
+            }
             InterpErrorOwnerFlight::PutListConstructionRequested { .. } => Ok(()),
             InterpErrorOwnerFlight::PutTupleConstructionRequested { .. } => Ok(()),
             InterpErrorOwnerFlight::BinaryMatchConstructionRequested { .. } => Ok(()),
@@ -101892,9 +101918,17 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             (InterpError::ResidentExceptionReady, InterpErrorOwnerForwardStorage::ResidentExceptionReady {  }) => {
                 InterpErrorOwnerFlight::ResidentExceptionReady
             }
-            (InterpError::StatelessBifDispatchRequested { request }, InterpErrorOwnerForwardStorage::StatelessBifDispatchRequested {  }) => {
-                InterpErrorOwnerFlight::StatelessBifDispatchRequested { request }
-            }
+            (
+                InterpError::StatelessBifDispatchRequested { request },
+                InterpErrorOwnerForwardStorage::StatelessBifDispatchRequested {
+                    request: request_storage,
+                },
+            ) => InterpErrorOwnerFlight::StatelessBifDispatchRequested {
+                request: <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::withdraw(
+                    request,
+                    request_storage,
+                ),
+            },
             (InterpError::PutListConstructionRequested { request }, InterpErrorOwnerForwardStorage::PutListConstructionRequested {  }) => {
                 InterpErrorOwnerFlight::PutListConstructionRequested { request }
             }
@@ -102174,9 +102208,17 @@ impl crate::resident_owner_transfer::Custody for InterpError {
             (InterpErrorOwnerFlight::ResidentExceptionReady, InterpErrorOwnerInverseStorage::ResidentExceptionReady {  }) => {
                 InterpError::ResidentExceptionReady
             }
-            (InterpErrorOwnerFlight::StatelessBifDispatchRequested { request }, InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {  }) => {
-                InterpError::StatelessBifDispatchRequested { request }
-            }
+            (
+                InterpErrorOwnerFlight::StatelessBifDispatchRequested { request },
+                InterpErrorOwnerInverseStorage::StatelessBifDispatchRequested {
+                    request: request_storage,
+                },
+            ) => InterpError::StatelessBifDispatchRequested {
+                request: <ResidentStatelessBifRequest as crate::resident_owner_transfer::Custody>::restore(
+                    request,
+                    request_storage,
+                ),
+            },
             (InterpErrorOwnerFlight::PutListConstructionRequested { request }, InterpErrorOwnerInverseStorage::PutListConstructionRequested {  }) => {
                 InterpError::PutListConstructionRequested { request }
             }
