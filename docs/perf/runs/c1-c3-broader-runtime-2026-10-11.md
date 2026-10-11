@@ -1188,7 +1188,6 @@ The focused test and fixture-provenance logs remain at
 
 ### Active writable COW behavior qualification, 2026-10-11
 
-This qualification reaches source checkpoint `082bd8d09`.
 The bounded `dreamvm-term` selection covers fitting shared appends, fallback
 copying when a shared backing has enough capacity, relocation before
 infallible mutation, and stale or pinned fallback behavior. Three laws passed
@@ -1204,5 +1203,14 @@ result use. This qualification is limited to these selected paths; no broad
 interpreter oracle matrix was run. No performance measurement was taken for
 the COW path because its caller activity has not been attributed.
 
-The focused logs remain outside Git at
-`/home/devuser/dream-main-disk/tmp/luna-term-cow-fit-tests-20261011/`.
+The shared-current law also passed strict-provenance Miri using
+`nightly-2026-01-19` and `MIRIFLAGS=-Zmiri-strict-provenance`. Narrow Clippy
+checks passed with `-D warnings` for both `dreamvm-term --lib --tests` and
+`dreamvm-ets --lib --tests`.
+
+The focused test logs remain outside Git at
+`/home/devuser/dream-main-disk/tmp/luna-term-cow-fit-tests-20261011/`. Miri
+output is at
+`/home/devuser/dream-main-disk/tmp/luna-shared-cow-miri-20261011/miri.log`;
+the term and ETS Clippy logs are at
+`/home/devuser/dream-main-disk/tmp/luna-cow-lint-20261012/`.
