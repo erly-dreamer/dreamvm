@@ -4516,7 +4516,15 @@ impl<P: SchedulingPolicy> Task<P> {
     pub(crate) fn try_prepare_lexical_semantic_workspace(
         &mut self,
     ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
-        if self.lexical_semantic_workspace.is_none() {
+        Self::try_prepare_lexical_semantic_workspace_slot(&mut self.lexical_semantic_workspace)
+            .map(|_| ())
+    }
+
+    pub(crate) fn try_prepare_lexical_semantic_workspace_slot(
+        slot: &mut Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
+    ) -> Result<&mut PreparedLexicalSemanticWorkspace, PreparedLexicalSemanticWorkspaceRejection>
+    {
+        if slot.is_none() {
             let mut exact = Vec::new();
             exact
                 .try_reserve_exact(1)
@@ -4529,12 +4537,13 @@ impl<P: SchedulingPolicy> Task<P> {
             let boxed: Box<[PreparedLexicalSemanticWorkspace; 1]> = boxed
                 .try_into()
                 .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
-            self.lexical_semantic_workspace = Some(boxed);
+            *slot = Some(boxed);
         }
-        self.lexical_semantic_workspace
+        let workspace = &mut slot
             .as_deref_mut()
-            .expect("a successfully materialized semantic workspace remains installed")[0]
-            .try_reserve_pair_capacity(1, 0)
+            .expect("a successfully materialized semantic workspace remains installed")[0];
+        workspace.try_reserve_pair_capacity(1, 0)?;
+        Ok(workspace)
     }
 
     /// Lend execution state together with the optional lexical workspace.
@@ -4563,6 +4572,23 @@ impl<P: SchedulingPolicy> Task<P> {
             .as_deref_mut()
             .map(|workspace| &mut workspace[0]);
         lend(interp, workspace, module)
+    }
+
+    pub(crate) fn with_lexical_semantic_workspace_slot<R, F>(&mut self, lend: F) -> R
+    where
+        F: for<'scope> FnOnce(
+            &'scope mut ProcessImpl<P>,
+            &'scope mut Option<Box<[PreparedLexicalSemanticWorkspace; 1]>>,
+            &'scope Arc<ActivatedExecutionModule>,
+        ) -> R,
+    {
+        let Self {
+            interp,
+            module,
+            lexical_semantic_workspace,
+            ..
+        } = self;
+        lend(interp, lexical_semantic_workspace, module)
     }
 
     /// Whether this task must resume its same-IP semantic Service barrier.

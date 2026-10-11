@@ -1000,6 +1000,10 @@ fn run_dispatcher_with_native_term_entry(
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
+    mut workspace_slot: Option<
+        &mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
+    >,
+    read_used_this_lease: &mut bool,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
         return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
@@ -1019,12 +1023,33 @@ fn run_dispatcher_with_native_term_entry(
         }
 
         let native_started = std::time::Instant::now();
-        let entered = dispatcher.with_native_term_entry(|dispatcher| {
-            executor.enter_in_scope(
-                crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
-                request,
-            )
-        });
+        let entered = match workspace_slot.as_deref_mut() {
+            Some(workspace_slot) => {
+                match Task::<LatencyPolicy>::try_prepare_lexical_semantic_workspace_slot(
+                    workspace_slot,
+                ) {
+                    Ok(workspace) => dispatcher.with_native_term_entry_lexical(
+                        workspace,
+                        read_used_this_lease,
+                        |dispatcher| {
+                            executor.enter_in_scope(
+                                crate::SelectedNativeRunScope::with_dispatcher(
+                                    dispatcher, atoms, epoch,
+                                ),
+                                request,
+                            )
+                        },
+                    ),
+                    Err(_) => None,
+                }
+            }
+            None => dispatcher.with_native_term_entry(|dispatcher| {
+                executor.enter_in_scope(
+                    crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
+                    request,
+                )
+            }),
+        };
         if let Some(entered) = entered {
             return DispatcherSlotOutcome::Native(entered, native_started.elapsed());
         }
@@ -6989,8 +7014,8 @@ impl Scheduler {
                             let process_services = active_kernel.services().clone();
 
                             {
-                                task.with_optional_lexical_semantic_workspace(
-                                    |interp, workspace, home_module| {
+                                task.with_lexical_semantic_workspace_slot(
+                                    |interp, workspace_slot, home_module| {
                                         // Every resident view is created below the Task's
                                         // higher-ranked loan. `ProcessBifCtx` is invariant
                                         // over this lifetime because it holds mutable
@@ -7100,7 +7125,10 @@ impl Scheduler {
                                                 slot.async_bif_vm_state,
                                                 erl_pid.clone(),
                                             );
-                                            let result = match workspace {
+                                            let result = match workspace_slot
+                                                .as_deref_mut()
+                                                .map(|workspace| &mut workspace[0])
+                                            {
                                                 Some(workspace) => proc_ctx.with_lexical_semantics(
                                                     workspace,
                                                     &mut lexical_semantic_read_used,
@@ -7174,7 +7202,10 @@ impl Scheduler {
                                         // Preserve the completed interpreter handoff without
                                         // allocating after an effect or refusal.
                                         #[allow(clippy::result_large_err)]
-                                        let outcome = match workspace {
+                                        let outcome = match workspace_slot
+                                            .as_deref_mut()
+                                            .map(|workspace| &mut workspace[0])
+                                        {
                                             Some(workspace) => proc_ctx.with_lexical_semantics(
                                                 workspace,
                                                 &mut lexical_semantic_read_used,
@@ -7190,6 +7221,8 @@ impl Scheduler {
                                                         slot.env.native_executor.as_deref(),
                                                         &slot.env.atom_table,
                                                         slot.env.code_load_epoch.as_atomic(),
+                                                        None,
+                                                        &mut lexical_semantic_read_used,
                                                     ) {
                                                         DispatcherSlotOutcome::Interpreter(
                                                             outcome,
@@ -7221,6 +7254,8 @@ impl Scheduler {
                                                     slot.env.native_executor.as_deref(),
                                                     &slot.env.atom_table,
                                                     slot.env.code_load_epoch.as_atomic(),
+                                                    Some(workspace_slot),
+                                                    &mut lexical_semantic_read_used,
                                                 ) {
                                                     DispatcherSlotOutcome::Interpreter(
                                                         outcome,

@@ -1252,6 +1252,46 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Prepare one cold term entry with the Task's existing lexical workspace.
+    ///
+    /// The workspace is attached only for the entry attempt and is cleared
+    /// before the dispatch owner is saved or the result leaves this method.
+    #[doc(hidden)]
+    pub fn with_native_term_entry_lexical<R>(
+        &mut self,
+        workspace: &'ctx mut PreparedLexicalSemanticWorkspace,
+        read_used_this_lease: &'ctx mut bool,
+        enter: impl FnOnce(&mut Self) -> Option<R>,
+    ) -> Option<R> {
+        let context = self.proc_ctx.as_deref_mut()?;
+        assert!(
+            context.lexical_semantics.is_none(),
+            "cold term entry attaches the Task workspace only once"
+        );
+        context.lexical_semantics = Some(ProcessBifLexicalSemantics {
+            workspace,
+            read_used_this_lease,
+        });
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enter(self)));
+        self.proc_ctx
+            .as_deref_mut()
+            .expect("cold term entry retains its original ProcessBifCtx")
+            .lexical_semantics = None;
+
+        match result {
+            Ok(Some(result)) => {
+                self.save_dispatch_module();
+                Some(result)
+            }
+            Ok(None) => None,
+            Err(payload) => {
+                self.save_dispatch_module();
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
     /// Borrow the original code server and BIF table for one selected entry.
     #[doc(hidden)]
     pub fn with_native_binding<R>(
