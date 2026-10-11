@@ -59161,6 +59161,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             continue;
                         }
                         Ok(InlineSettlement::Pending(invocation)) => {
+                            if request.is_direct_counters_add() {
+                                // Direct completion installs an exception at
+                                // this CallExt without same-IP replay. Commit
+                                // its source opcode debit here, exactly once;
+                                // the scheduler may retry materialization but
+                                // it never re-enters this lender or callback.
+                                self.process.fcalls =
+                                    self.process.fcalls.saturating_sub(cost as i32);
+                            }
                             self.save_dispatch_module();
                             return Err(InterpError::StatelessBifSettlementReady {
                                 request,
