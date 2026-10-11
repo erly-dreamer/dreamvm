@@ -12,7 +12,7 @@
 //! `<name>_shim` registry callback. The shim is submitted to inventory so each
 //! BIF needs no hand-written registry entry.
 
-use std::sync::LazyLock;
+use std::sync::{LazyLock, OnceLock};
 
 use dreamvm_bif_traits::{
     BifArgs, BifCostModel, BifRegistration, BifSchedule, BifVisibility, EmbeddedBifCostOverlay,
@@ -401,6 +401,10 @@ pub struct BifTable {
     /// it by [`BifRef`]; it never probes the code path to infer policy from a
     /// file that happens to be present.
     wrapper_required_bifs: Vec<u8>,
+
+    /// Cached identity for the exact dense dispatch table consumed by native
+    /// products. Mutations that change hashed table identity reset this cache.
+    abi_fingerprint: OnceLock<Result<BifAbiFingerprint, BifAbiFingerprintError>>,
 }
 
 impl BifTable {
@@ -603,6 +607,7 @@ impl BifTable {
             pdict_bifs,
 
             wrapper_required_bifs: Vec::new(),
+            abi_fingerprint: OnceLock::new(),
         }
     }
 
@@ -614,6 +619,7 @@ impl BifTable {
     /// `BifRef` makes dispatch a single indexed byte read rather than an MFA
     /// lookup or code-path scan.
     pub fn require_wrapper_module(&mut self, module: &str) {
+        self.invalidate_abi_fingerprint();
         self.wrapper_required_bifs
             .resize(self.entries.len() + self.ext.len(), 0);
         let Some(functions) = self.by_mfa.get(module) else {
@@ -638,6 +644,7 @@ impl BifTable {
     /// DREAM-native BIFs emitted by that same crate remain independent.
     #[doc(hidden)]
     pub fn require_wrapper_module_owner(&mut self, module: &str, native_impl: &str) {
+        self.invalidate_abi_fingerprint();
         self.wrapper_required_bifs
             .resize(self.entries.len() + self.ext.len(), 0);
         let refs: Vec<BifRef> = self
@@ -787,6 +794,7 @@ impl BifTable {
             let (resolved_model, resolved_provenance) =
                 resolve_registration_cost(self.cost_overlay, &entry);
             entry.cost_model = resolved_model;
+            self.invalidate_abi_fingerprint();
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -848,6 +856,7 @@ impl BifTable {
             let (resolved_model, resolved_provenance) =
                 resolve_registration_cost(self.cost_overlay, &entry);
             entry.cost_model = resolved_model;
+            self.invalidate_abi_fingerprint();
             self.ext.push(entry);
             self.ext_cost_provenance.push(resolved_provenance);
         }
@@ -1081,8 +1090,7 @@ impl BifTable {
         let Some(entry) = self.entry_view(bif) else {
             return false;
         };
-        let callback: dreamvm_bif_traits::BifFn =
-            crate::counters::bif_counters_add_selected_shim;
+        let callback: dreamvm_bif_traits::BifFn = crate::counters::bif_counters_add_selected_shim;
         entry.module == "counters"
             && entry.function == "add"
             && entry.arity == 3
@@ -1183,6 +1191,12 @@ impl BifTable {
     ///
     /// Returns the first missing dense table row.
     pub fn abi_fingerprint(&self) -> Result<BifAbiFingerprint, BifAbiFingerprintError> {
+        *self
+            .abi_fingerprint
+            .get_or_init(|| self.compute_abi_fingerprint())
+    }
+
+    fn compute_abi_fingerprint(&self) -> Result<BifAbiFingerprint, BifAbiFingerprintError> {
         let mut hasher = Sha256::new();
         hasher.update(b"DREAM_STATIC_BIF_ABI_V2");
         hasher.update((self.total_len() as u64).to_le_bytes());
@@ -1212,6 +1226,10 @@ impl BifTable {
             hasher.update([u8::from(self.requires_wrapper(bif))]);
         }
         Ok(BifAbiFingerprint(hasher.finalize().into()))
+    }
+
+    fn invalidate_abi_fingerprint(&mut self) {
+        let _ = self.abi_fingerprint.take();
     }
 
     /// Populate the resolver-only index for process-context BIFs.
@@ -1746,6 +1764,57 @@ mod selected_tests {
             .unwrap();
         assert!(disabled.bif_may_trap(connect));
         assert!(!disabled.bif_may_trap(plus));
+    }
+
+    #[test]
+    fn selected_table_abi_cache_tracks_identity_mutations() {
+        let mut table = BifTable::new();
+        let initial = table.abi_fingerprint().unwrap();
+        assert_eq!(table.abi_fingerprint.get().copied(), Some(Ok(initial)));
+        assert_eq!(table.abi_fingerprint().unwrap(), initial);
+        assert_eq!(table.abi_fingerprint.get().copied(), Some(Ok(initial)));
+
+        table.extend_entries([registration(
+            "abi_cache_extension",
+            raises_badarg,
+            BifCostModel::Constant(1),
+        )]);
+        assert!(table.abi_fingerprint.get().is_none());
+        let extended = table.abi_fingerprint().unwrap();
+        assert_ne!(extended, initial);
+
+        table.require_wrapper_module("selected_dispatch_probe");
+        assert!(table.abi_fingerprint.get().is_none());
+        let wrapped_module = table.abi_fingerprint().unwrap();
+        assert_ne!(wrapped_module, extended);
+
+        let mut rustler = registration(
+            "abi_cache_rustler",
+            raises_badarg,
+            BifCostModel::Constant(1),
+        );
+        rustler.cost_metadata = dreamvm_bif_traits::BifCostMetadata::declared(
+            dreamvm_bif_traits::DeclaredBifCostProvenance::Explicit,
+            dreamvm_bif_traits::ReductionChargeOwner::DispatchDescriptor,
+            dreamvm_bif_traits::BifSchedule::Normal,
+            dreamvm_bif_traits::NativeAuthoringSurface::Rustler,
+            dreamvm_bif_traits::DeclaredBifCostKind::Literal,
+            Some("1"),
+        );
+        table.extend_entries([rustler]);
+        let with_rustler = table.abi_fingerprint().unwrap();
+        table.require_wrapper_module_owner("selected_dispatch_probe", "dreamvm-bif-erlang");
+        assert!(table.abi_fingerprint.get().is_none());
+        let wrapped_owner = table.abi_fingerprint().unwrap();
+        assert_ne!(wrapped_owner, with_rustler);
+
+        table.extend_strict([registration(
+            "abi_cache_strict_extension",
+            raises_badarg,
+            BifCostModel::Constant(1),
+        )]);
+        assert!(table.abi_fingerprint.get().is_none());
+        assert_ne!(table.abi_fingerprint().unwrap(), wrapped_owner);
     }
 
     #[test]
