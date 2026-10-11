@@ -171,190 +171,200 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 next_ip: self.process.ip,
             });
         }
-        let scope = self
-            .scope
-            .as_deref_mut()
-            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        let terms = dreamvm_process::ProcessTermContext::new(scope);
-        let mut unrepresented_guard_failure = false;
-        let result: Result<(), InterpError> = (|| {
-            match instruction {
-                Instruction::Swap { a, b } => {
-                    self.process.swap_resident_register_words(*a, *b)?;
-                    self.process.ip += 1;
-                }
-                Instruction::Move { src, dst } => {
-                    let prepared = self.process.prepare_operand(
-                        src,
-                        *dst,
-                        owner.shared_dispatch_borrow(),
-                        self.process.ip,
-                    )?;
-                    self.process.publish_prepared_operand(prepared, *dst)?;
-                    self.process.ip += 1;
-                }
-                Instruction::IsMap { fail, src } => {
-                    let passed = with_lexical_operand(
-                        src,
-                        self.process,
-                        owner.activated_module(),
-                        &terms,
-                        |term| {
-                            term.class()
-                                .map(|class| matches!(class, LexicalTermClass::Map { .. }))
-                                .map_err(|_| InterpError::MalformedLexicalOperand)
-                        },
-                    )?;
-                    if !passed && failure.is_none() {
-                        unrepresented_guard_failure = true;
-                        return Ok(());
+        let process = &mut *self.process;
+        let published = self.published;
+        let mut execute = |terms: &dreamvm_process::ProcessTermContext<'_>| {
+            let mut unrepresented_guard_failure = false;
+            let result: Result<(), InterpError> = (|| {
+                match instruction {
+                    Instruction::Swap { a, b } => {
+                        process.swap_resident_register_words(*a, *b)?;
+                        process.ip += 1;
                     }
-                    self.process.ip = if passed {
-                        self.process.ip + 1
-                    } else {
-                        if *fail == Label::NO_FAIL {
-                            return Err(InterpError::GuardFailedNoBranch);
+                    Instruction::Move { src, dst } => {
+                        let prepared = process.prepare_operand(
+                            src,
+                            *dst,
+                            owner.shared_dispatch_borrow(),
+                            process.ip,
+                        )?;
+                        process.publish_prepared_operand(prepared, *dst)?;
+                        process.ip += 1;
+                    }
+                    Instruction::IsMap { fail, src } => {
+                        let passed = with_lexical_operand(
+                            src,
+                            process,
+                            owner.activated_module(),
+                            &terms,
+                            |term| {
+                                term.class()
+                                    .map(|class| matches!(class, LexicalTermClass::Map { .. }))
+                                    .map_err(|_| InterpError::MalformedLexicalOperand)
+                            },
+                        )?;
+                        if !passed && failure.is_none() {
+                            unrepresented_guard_failure = true;
+                            return Ok(());
                         }
-                        resolve_label(owner.module(), *fail)?
-                    };
-                }
-                Instruction::IsTuple { fail, src }
-                | Instruction::TestArity { fail, src, .. }
-                | Instruction::IsTaggedTuple { fail, src, .. } => {
-                    let passed = with_lexical_operand(
-                        src,
-                        self.process,
-                        owner.activated_module(),
-                        &terms,
-                        |term| {
-                            match instruction {
+                        process.ip = if passed {
+                            process.ip + 1
+                        } else {
+                            if *fail == Label::NO_FAIL {
+                                return Err(InterpError::GuardFailedNoBranch);
+                            }
+                            resolve_label(owner.module(), *fail)?
+                        };
+                    }
+                    Instruction::IsTuple { fail, src }
+                    | Instruction::TestArity { fail, src, .. }
+                    | Instruction::IsTaggedTuple { fail, src, .. } => {
+                        let passed = with_lexical_operand(
+                            src,
+                            process,
+                            owner.activated_module(),
+                            &terms,
+                            |term| {
+                                match instruction {
                             Instruction::IsTaggedTuple { arity, tag, .. } => term.is_tagged_tuple(*arity as usize, owner.atom(*tag)),
                             Instruction::TestArity { arity, .. } => term.class().map(|class| matches!(class, LexicalTermClass::Tuple { arity: actual } if actual == *arity as usize)),
                             _ => term.class().map(|class| matches!(class, LexicalTermClass::Tuple { .. })),
                         }.map_err(|_| InterpError::MalformedLexicalOperand)
-                        },
-                    )?;
-                    if !passed && failure.is_none() {
-                        unrepresented_guard_failure = true;
-                        return Ok(());
-                    }
-                    self.process.ip = if passed {
-                        self.process.ip + 1
-                    } else {
-                        if *fail == Label::NO_FAIL {
-                            return Err(InterpError::GuardFailedNoBranch);
+                            },
+                        )?;
+                        if !passed && failure.is_none() {
+                            unrepresented_guard_failure = true;
+                            return Ok(());
                         }
-                        resolve_label(owner.module(), *fail)?
-                    };
-                }
-                Instruction::GetTupleElement { src, index, dst } => {
-                    self.process.selected_tuple_element_projection(
-                        &terms,
-                        owner.shared_dispatch_borrow(),
-                        src,
-                        *index as usize,
-                        *dst,
-                    )?;
-                }
-                Instruction::GetMapElements { fail, src, pairs } => {
-                    match self
-                        .process
-                        .selected_get_map_elements(*fail, src, pairs, &owner)
-                    {
-                        Err(InterpError::GetMapElementsSettlementRequested { request }) => {
-                            match self
-                                .process
-                                .try_settle_lexical_get_map_elements(request, &terms, lease)
-                            {
-                                Ok(result) => result.map_err(InterpError::from)?,
-                                Err(request) => {
-                                    return Err(InterpError::GetMapElementsSettlementRequested {
-                                        request,
-                                    });
+                        process.ip = if passed {
+                            process.ip + 1
+                        } else {
+                            if *fail == Label::NO_FAIL {
+                                return Err(InterpError::GuardFailedNoBranch);
+                            }
+                            resolve_label(owner.module(), *fail)?
+                        };
+                    }
+                    Instruction::GetTupleElement { src, index, dst } => {
+                        process.selected_tuple_element_projection(
+                            &terms,
+                            owner.shared_dispatch_borrow(),
+                            src,
+                            *index as usize,
+                            *dst,
+                        )?;
+                    }
+                    Instruction::GetMapElements { fail, src, pairs } => {
+                        match process.selected_get_map_elements(*fail, src, pairs, &owner) {
+                            Err(InterpError::GetMapElementsSettlementRequested { request }) => {
+                                match process
+                                    .try_settle_lexical_get_map_elements(request, terms, lease)
+                                {
+                                    Ok(result) => result.map_err(InterpError::from)?,
+                                    Err(request) => {
+                                        return Err(
+                                            InterpError::GetMapElementsSettlementRequested {
+                                                request,
+                                            },
+                                        );
+                                    }
                                 }
                             }
+                            result => result?,
                         }
-                        result => result?,
                     }
-                }
-                Instruction::PutMapAssoc {
-                    fail,
-                    src,
-                    dst,
-                    live,
-                    pairs,
-                }
-                | Instruction::PutMapExact {
-                    fail,
-                    src,
-                    dst,
-                    live,
-                    pairs,
-                } => {
-                    let operation = if matches!(instruction, Instruction::PutMapAssoc { .. }) {
-                        ResidentMapUpdateOperation::Assoc
-                    } else {
-                        ResidentMapUpdateOperation::Exact
-                    };
-                    match self.process.admit_selected_map_update(
-                        operation, *fail, *live, src, *dst, pairs, false, &owner,
-                    ) {
-                        Err(InterpError::MapUpdateSettlementRequested { request }) => match self
-                            .process
-                            .try_settle_lexical_map_update(request, &terms, lease)
-                        {
-                            Ok(result) => result.map_err(InterpError::from)?,
-                            Err(request) => {
-                                return Err(InterpError::MapUpdateSettlementRequested { request });
+                    Instruction::PutMapAssoc {
+                        fail,
+                        src,
+                        dst,
+                        live,
+                        pairs,
+                    }
+                    | Instruction::PutMapExact {
+                        fail,
+                        src,
+                        dst,
+                        live,
+                        pairs,
+                    } => {
+                        let operation = if matches!(instruction, Instruction::PutMapAssoc { .. }) {
+                            ResidentMapUpdateOperation::Assoc
+                        } else {
+                            ResidentMapUpdateOperation::Exact
+                        };
+                        match process.admit_selected_map_update(
+                            operation, *fail, *live, src, *dst, pairs, false, &owner,
+                        ) {
+                            Err(InterpError::MapUpdateSettlementRequested { request }) => {
+                                match process.try_settle_lexical_map_update(request, terms, lease) {
+                                    Ok(result) => result.map_err(InterpError::from)?,
+                                    Err(request) => {
+                                        return Err(InterpError::MapUpdateSettlementRequested {
+                                            request,
+                                        });
+                                    }
+                                }
                             }
-                        },
-                        Err(error) => return Err(error),
-                        Ok(_) => return Err(MapUpdateSettlementFailure::StaleRequest.into()),
+                            Err(error) => return Err(error),
+                            Ok(_) => return Err(MapUpdateSettlementFailure::StaleRequest.into()),
+                        }
                     }
+                    Instruction::PutTuple { dst, elements } => {
+                        if process.resident_stateless_bif.is_some() {
+                            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+                        }
+                        let request = ResidentPutTupleRequest {
+                            generation: process
+                                .next_resident_stateless_bif_generation
+                                .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?,
+                            resume_ip: process.ip,
+                            destination: *dst,
+                            arity: elements.len(),
+                        };
+                        if !process.try_running_put_tuple(
+                            owner.activated_module(),
+                            &request,
+                            &terms,
+                            lease,
+                            identity_domain,
+                            resolve_atom,
+                        )? {
+                            return Err(InterpError::PutTupleConstructionRequested { request });
+                        }
+                    }
+                    _ => unreachable!("primitive family validated before scoped execution"),
                 }
-                Instruction::PutTuple { dst, elements } => {
-                    if self.process.resident_stateless_bif.is_some() {
-                        return Err(ResidentStatelessBifFailure::StaleRequest.into());
-                    }
-                    let request = ResidentPutTupleRequest {
-                        generation: self
-                            .process
-                            .next_resident_stateless_bif_generation
-                            .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?,
-                        resume_ip: self.process.ip,
-                        destination: *dst,
-                        arity: elements.len(),
-                    };
-                    if !self.process.try_running_put_tuple(
-                        owner.activated_module(),
-                        &request,
-                        &terms,
-                        lease,
-                        identity_domain,
-                        resolve_atom,
-                    )? {
-                        return Err(InterpError::PutTupleConstructionRequested { request });
-                    }
+                Ok(())
+            })();
+            match result {
+                Ok(()) if unrepresented_guard_failure => {
+                    NativeTermControlResult::BeforeInstructionDeopt
                 }
-                _ => unreachable!("primitive family validated before scoped execution"),
+                Ok(())
+                    if process.ip == site.source.offset.index()
+                        && matches!(operation, Operation::MapLookup | Operation::MapUpdate) =>
+                {
+                    NativeTermControlResult::RepeatOriginalOpcode
+                }
+                Ok(()) => NativeTermControlResult::Completed {
+                    next_ip: process.ip,
+                },
+                Err(error) => NativeTermControlResult::Pending(error),
             }
-            Ok(())
-        })();
-        Ok(match result {
-            Ok(()) if unrepresented_guard_failure => {
-                NativeTermControlResult::BeforeInstructionDeopt
+        };
+        match &mut self.heap {
+            super::NativeLocalCallHeap::Direct(scope) => {
+                let terms = dreamvm_process::ProcessTermContext::new(scope);
+                Ok(execute(&terms))
             }
-            Ok(())
-                if self.process.ip == site.source.offset.index()
-                    && matches!(operation, Operation::MapLookup | Operation::MapUpdate) =>
-            {
-                NativeTermControlResult::RepeatOriginalOpcode
+            super::NativeLocalCallHeap::Context(context) => {
+                let terms = context
+                    .term_context
+                    .as_deref()
+                    .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+                Ok(execute(terms))
             }
-            Ok(()) => NativeTermControlResult::Completed {
-                next_ip: self.process.ip,
-            },
-            Err(error) => NativeTermControlResult::Pending(error),
-        })
+        }
     }
 }
 
@@ -917,28 +927,32 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             Instruction::IsNeExact { fail, a, b } => (*fail, a, b, true),
             _ => return Ok(NativeTermControlResult::BeforeInstructionDeopt),
         };
-        let process = &mut *self.loan.original.process;
-        let terms = dreamvm_process::ProcessTermContext::new(self.loan.original.scope);
         let mut context = ProcessBifLexicalSemantics {
             workspace: self.workspace,
             read_used_this_lease: self.read_used_this_lease,
         };
-        let mut fcalls = process.fcalls;
-        let source_ip = process.ip;
-        let result = shared_selected_equality(
-            process,
-            owner.activated_module(),
-            &terms,
-            &mut context,
-            self.lease,
-            self.identity_domain,
-            a,
-            b,
-            source_ip,
-            &mut fcalls,
-            PreparedLexicalSemanticPurpose::ExactEquality,
-        );
-        process.fcalls = fcalls;
+        let lease = self.lease;
+        let identity_domain = self.identity_domain;
+        let activated_module = owner.activated_module();
+        let result = self.loan.original.with_term_context(|process, terms| {
+            let mut fcalls = process.fcalls;
+            let source_ip = process.ip;
+            let result = shared_selected_equality(
+                process,
+                activated_module,
+                terms,
+                &mut context,
+                lease,
+                identity_domain,
+                a,
+                b,
+                source_ip,
+                &mut fcalls,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+            );
+            process.fcalls = fcalls;
+            result
+        })?;
         let equal = match result {
             Ok(equal) => equal,
             Err(error) => return Ok(NativeTermControlResult::Pending(error)),
@@ -1302,128 +1316,131 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             .qualify_site(ordinal, opcode_debit, poll_before_operation)?;
         let owner = self.loan.original.request.owner.shared_dispatch_borrow();
         let epoch = self.epoch;
-        let process = &mut *self.loan.original.process;
         self.steps = self.steps.saturating_add(1);
-        if let Some(stop) = charge_and_poll_term_site(process, epoch, &first, self.steps)? {
-            let step = if matches!(stop, NativeTermControlResult::BudgetBeforeInstruction) {
-                NativeTermControlStep::Yield
-            } else {
-                NativeTermControlStep::Interrupt
-            };
-            self.escape.output = Some(stop);
-            return Ok(step);
-        }
-        let word = match source {
-            Register::X(index) if usize::from(index) < X_REG_COUNT => process
-                .x_regs
-                .get(usize::from(index))
-                .copied()
-                .unwrap_or(process.nil_word),
-            Register::Y(index) if usize::from(index) < process.y_top => {
-                process.y_stack[process.y_top - 1 - usize::from(index)]
+        let word = {
+            let process = &mut *self.loan.original.process;
+            if let Some(stop) = charge_and_poll_term_site(process, epoch, &first, self.steps)? {
+                let step = if matches!(stop, NativeTermControlResult::BudgetBeforeInstruction) {
+                    NativeTermControlStep::Yield
+                } else {
+                    NativeTermControlStep::Interrupt
+                };
+                self.escape.output = Some(stop);
+                return Ok(step);
             }
-            _ => {
-                self.escape.output = Some(NativeTermControlResult::Pending(
-                    InterpError::RegisterOutOfBounds { reg: source },
-                ));
-                return Ok(NativeTermControlStep::Terminal);
+            match source {
+                Register::X(index) if usize::from(index) < X_REG_COUNT => process
+                    .x_regs
+                    .get(usize::from(index))
+                    .copied()
+                    .unwrap_or(process.nil_word),
+                Register::Y(index) if usize::from(index) < process.y_top => {
+                    process.y_stack[process.y_top - 1 - usize::from(index)]
+                }
+                _ => {
+                    self.escape.output = Some(NativeTermControlResult::Pending(
+                        InterpError::RegisterOutOfBounds { reg: source },
+                    ));
+                    return Ok(NativeTermControlStep::Terminal);
+                }
             }
         };
         let steps = &mut self.steps;
-        let result = self
-            .loan
-            .original
-            .scope
-            .with_term_ref(word, |term| -> Result<_, InterpError> {
-                if !term
-                    .is_tagged_tuple(arity as usize, owner.atom(tag))
-                    .map_err(|_| InterpError::MalformedLexicalOperand)?
-                {
-                    if failure.is_none() {
-                        return Ok((
-                            ordinal,
-                            Some(NativeTermControlResult::BeforeInstructionDeopt),
-                        ));
+        let result = self.loan.original.with_term_context(|process, terms| {
+            terms
+                .with_term_ref(word, |term| -> Result<_, InterpError> {
+                    if !term
+                        .is_tagged_tuple(arity as usize, owner.atom(tag))
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?
+                    {
+                        if failure.is_none() {
+                            return Ok((
+                                ordinal,
+                                Some(NativeTermControlResult::BeforeInstructionDeopt),
+                            ));
+                        }
+                        if fail == Label::NO_FAIL {
+                            return Err(InterpError::GuardFailedNoBranch);
+                        }
+                        process.ip = resolve_label(owner.module(), fail)?;
+                        process
+                            .native_local_call
+                            .active
+                            .as_mut()
+                            .expect("original native holder")
+                            .paid = None;
+                        return Ok((failure.ok_or(InterpError::MalformedLexicalOperand)?, None));
                     }
-                    if fail == Label::NO_FAIL {
-                        return Err(InterpError::GuardFailedNoBranch);
-                    }
-                    process.ip = resolve_label(owner.module(), fail)?;
+                    process.ip += 1;
                     process
                         .native_local_call
                         .active
                         .as_mut()
                         .expect("original native holder")
                         .paid = None;
-                    return Ok((failure.ok_or(InterpError::MalformedLexicalOperand)?, None));
-                }
-                process.ip += 1;
-                process
-                    .native_local_call
-                    .active
-                    .as_mut()
-                    .expect("original native holder")
-                    .paid = None;
-                *steps = steps.saturating_add(1);
-                if let Some(stop) = charge_and_poll_term_site(process, epoch, &heap, *steps)
-                    .map_err(|_| InterpError::MalformedLexicalOperand)?
-                {
-                    return Ok((heap_ordinal, Some(stop)));
-                }
-                process.record_gc_live(live);
-                if !dreamvm_gc::request_young_capacity(heap_need as usize) {
-                    return Ok((
-                        heap_ordinal,
-                        Some(NativeTermControlResult::HeapCheckPending),
-                    ));
-                }
-                process.ip += 1;
-                process
-                    .native_local_call
-                    .active
-                    .as_mut()
-                    .expect("original native holder")
-                    .paid = None;
-                *steps = steps.saturating_add(1);
-                if let Some(stop) = charge_and_poll_term_site(process, epoch, &read, *steps)
-                    .map_err(|_| InterpError::MalformedLexicalOperand)?
-                {
-                    return Ok((read_ordinal, Some(stop)));
-                }
-                let prepared_destination = process.reserve_operand_destination(destination)?;
-                let continuation_ip = process
-                    .ip
-                    .checked_add(1)
-                    .ok_or(TupleElementProjectionFailure::DestinationReservation)?;
-                let mut output = process.nil_word;
-                match term.project_tuple_element_into(index as usize, &mut output) {
-                    Ok(true) => {}
-                    Ok(false) => return Err(ProcessImpl::<P>::tuple_element_source_error(false)),
-                    Err(
-                        dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
-                            ..
+                    *steps = steps.saturating_add(1);
+                    if let Some(stop) = charge_and_poll_term_site(process, epoch, &heap, *steps)
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?
+                    {
+                        return Ok((heap_ordinal, Some(stop)));
+                    }
+                    process.record_gc_live(live);
+                    if !dreamvm_gc::request_young_capacity(heap_need as usize) {
+                        return Ok((
+                            heap_ordinal,
+                            Some(NativeTermControlResult::HeapCheckPending),
+                        ));
+                    }
+                    process.ip += 1;
+                    process
+                        .native_local_call
+                        .active
+                        .as_mut()
+                        .expect("original native holder")
+                        .paid = None;
+                    *steps = steps.saturating_add(1);
+                    if let Some(stop) = charge_and_poll_term_site(process, epoch, &read, *steps)
+                        .map_err(|_| InterpError::MalformedLexicalOperand)?
+                    {
+                        return Ok((read_ordinal, Some(stop)));
+                    }
+                    let prepared_destination = process.reserve_operand_destination(destination)?;
+                    let continuation_ip = process
+                        .ip
+                        .checked_add(1)
+                        .ok_or(TupleElementProjectionFailure::DestinationReservation)?;
+                    let mut output = process.nil_word;
+                    match term.project_tuple_element_into(index as usize, &mut output) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return Err(ProcessImpl::<P>::tuple_element_source_error(false));
+                        }
+                        Err(
+                            dreamvm_term::RegionSetTermProjectionRejection::TupleIndexOutOfBounds {
+                                ..
+                            },
+                        ) => return Err(ProcessImpl::<P>::tuple_element_source_error(true)),
+                        Err(_) => return Err(InterpError::MalformedLexicalOperand),
+                    }
+                    process.commit_tuple_element_projection(
+                        PreparedTupleElementProjectionTarget {
+                            continuation_ip,
+                            prepared_destination,
+                            _thread_bound: core::marker::PhantomData,
                         },
-                    ) => return Err(ProcessImpl::<P>::tuple_element_source_error(true)),
-                    Err(_) => return Err(InterpError::MalformedLexicalOperand),
-                }
-                process.commit_tuple_element_projection(
-                    PreparedTupleElementProjectionTarget {
-                        continuation_ip,
-                        prepared_destination,
-                        _thread_bound: core::marker::PhantomData,
-                    },
-                    output,
-                );
-                process
-                    .native_local_call
-                    .active
-                    .as_mut()
-                    .expect("original native holder")
-                    .paid = None;
-                Ok((next_ordinal, None))
-            })
-            .map_err(|_| InterpError::MalformedLexicalOperand)
-            .and_then(core::convert::identity);
+                        output,
+                    );
+                    process
+                        .native_local_call
+                        .active
+                        .as_mut()
+                        .expect("original native holder")
+                        .paid = None;
+                    Ok((next_ordinal, None))
+                })
+                .map_err(|_| InterpError::MalformedLexicalOperand)
+                .and_then(core::convert::identity)
+        })?;
         match result {
             Ok((terminal, None)) if failure == Some(terminal) => {
                 Ok(NativeTermControlStep::BranchFailure { ordinal: terminal })
