@@ -1926,14 +1926,22 @@ recipes reuse the existing interpreter continuations. Guard exceptions branch
 without constructing an exception, while non-guard exceptions reenter the
 resident unwind authority.
 
-When a lexical `CallExt` or `CallExtOnly` has the slot's term context, the
-interpreter can complete returns from original argument roots or immediate
-words, guard failures, traps, and yields in that same resident holder after the
-single callback invocation. Value-bearing builds and exceptions pass their
-original callback outcome to the canonical materializer on the first settlement
-attempt; its existing once-only retry rules remain responsible for later
-refusal. Replay consumes the resident terminal at the original call site,
-preserving its frame shape and reduction charge.
+For a non-tail lexical `CallExt` with the slot's term context, the interpreter
+pre-admits the owner, cleanup seat, destination, and argument storage before
+invoking the selected BIF once over the original X-register roots. A plain
+synchronous terminal with no retained pins or pending retirement can complete
+directly from those roots or an immediate word, without publishing a resident
+cohort or replaying the call. `ReturnArgument` may name a heap graph: its source
+X register remains in the moving root inventory until the destination write.
+
+Other callback outcomes promote the same pre-admitted owner by copying the
+then-current X prefix into its reserved argument storage before any scheduler
+or collection boundary. Builds, exceptions, traps, yields, pins, and outcomes
+that need canonical settlement retain their existing materializer,
+continuation, retry, and retirement paths; an invoked callback is never replayed.
+Pre-effect refusal keeps the original CallExt position and debit phase for
+ordinary dispatch. `CallExtOnly` keeps its existing tail-return and frame
+retirement path.
 
 This inline admission uses `BifTable::selected_once_only_resource_bif` and
 `selected_nonreplayable_fixed_return_atom` as the retry boundary. Once-only

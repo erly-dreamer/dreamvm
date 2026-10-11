@@ -248,7 +248,7 @@ percentage of the entire recovery goal.
 
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
-| P0 | Ordinary synchronous BIFs prepare general invocation, roots and retirement around tiny results | Current append/counter callers and source | Define an inexpensive complete synchronous operation, with suspension machinery at actual need |
+| P0 | Ordinary synchronous BIFs prepare general invocation, roots and retirement around tiny results | Current append/counter callers and source | Measure the complete append row with the qualified non-tail `CallExt` direct-completion path |
 | P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
 | P1 | Historical generated counter/append loops are outside current admission | Matched product regressions and exact source comparison | Restore useful complete regions with safe handles and effects, after generic operation costs are understood |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
@@ -291,21 +291,23 @@ the complete transaction becomes inexpensive, then check a real compiler or
 message consumer. Do not add a bespoke fast result variant that leaves the
 ordinary operation path unchanged or predict the gain from summed samples.
 
-**Bounded candidate:** initially limit the cut to non-tail `CallExt`
-stateless BIFs. Keep `CallExtOnly` on its existing tail-return and frame
-retirement path. Retain the existing pre-effect admission and original
-`ProcessTermContext`, but defer copying X-prefix arguments into persistent
-cohort storage. Before callback entry, reserve the owner and cleanup seat,
-destination, and exact-arity argument buffer. During the callback, the current
-X registers remain the moving roots: `BifArgs` exposes read-only lexical
-visitors, `NativeCall` stages effects and outcomes, and collection or
-scheduling cannot run until dispatch returns. Finish only rootless synchronous
-terminals with no retained pins or pending retirement directly in that loan.
-For every other outcome, copy the then-current X prefix into the reserved
-buffer and promote the already-admitted owner before any scheduler or
-collection boundary. This keeps one callback and one custody owner while
-avoiding persistent argument roots for the simple result. Reuse the existing
-vacant argument storage; do not add a second pool or runtime selector.
+**Bounded cut under evaluation:** limit the path to non-tail `CallExt`
+stateless BIFs. Keep `CallExtOnly` on its existing tail-return and
+frame-retirement path.
+Retain the existing pre-effect admission and original `ProcessTermContext`,
+but defer copying X-prefix arguments into persistent cohort storage. Before
+callback entry, reserve the owner and cleanup seat, destination, and exact-arity
+argument buffer. During the callback, the current X registers remain the moving
+roots: `BifArgs` exposes read-only lexical visitors, `NativeCall` stages effects
+and outcomes, and collection or scheduling cannot run until dispatch returns.
+Finish plain synchronous terminals with no retained pins or pending retirement
+directly in that loan. A `ReturnArgument` may still name a heap graph; its X
+source remains the moving root until the destination write. For every other
+outcome, copy the then-current X prefix into the reserved buffer and promote the
+already-admitted owner before any scheduler or collection boundary. This keeps
+one callback and one custody owner while avoiding persistent argument roots for
+the direct result. Reuse the existing vacant argument storage; do not add a
+second pool or runtime selector.
 
 The cut is valid only if promotion cannot allocate or fail after callback
 effects, and if all later consumers resolve promoted arguments through the
@@ -313,23 +315,35 @@ same GC-rewritable cohort. Preserve trace, ordered interception and breakpoint
 checks before effect selection; preserve the selected BIF table debit and
 `NativeCall` extra reductions exactly once. A pre-effect refusal leaves the
 original source and debit phase for ordinary dispatch. Direct completion must
-commit the `CallExt` source debit exactly once. Accepted line-breakpoint
-registry admission can still refuse after callback: promote the once-only
-terminal, leave the source opcode debit unpaid, and retry settlement at the
-same instruction without invoking the callback again. Exception, trap,
-yielding, build, pin-bearing, and other retained outcomes keep canonical
+commit the `CallExt` source debit exactly once. If canonical settlement for a
+promoted terminal refuses after callback, retain that terminal, leave the
+source opcode debit unpaid, and retry at the same instruction without invoking
+the callback again. Debugger interception remains before effect selection; the
+inline holder carries no post-callback line-breakpoint verdict. Exception,
+trap, yielding, build, pin-bearing, and other retained outcomes keep canonical
 settlement and finalizer ordering.
 
-**Proof and stop condition:** add a real `CallExt` law for one callback and a
-rootless synchronous result, plus a promoted escaping result whose operands
-are rewritten by collection before canonical settlement. Exercise every
-fallible admission before callback and show post-callback promotion uses only
-reserved storage. Check exact source debit, BIF cost, extra reductions,
-breakpoint retry, and no callback replay. Compare complete append/counter
-rows and a representative compiler or message workload against the nearest
-normal product. Reject the cut if the debit/retry join cannot be made exact,
-promotion can fail after effect, or the complete workload does not improve
-materially.
+The focused route law verifies the pinned BEAM lowering, selected BIF handler
+and outcome, and entry through the real slot with matching module owner,
+process heap and VM registries. The `call_ext_append_probe` fixture verifies
+that pinned OTP lowers `append/2` through non-tail
+`CallExt` to `erlang:'++'/2`, while `append_tail/2` uses ineligible
+`CallExtOnly`. With nil and an atom as arguments, selected `++/2` returns its
+original second argument synchronously. The law exercises `Dispatcher::run_slot`
+and checks one inline invocation, one direct completion, the returned original
+argument and the three source reductions. This route check does not prove
+promotion through collection.
+
+**Proof and stop condition:** add a promoted escaping result whose operands are
+rewritten by collection before canonical settlement. Exercise every fallible
+admission before callback and show post-callback promotion uses only reserved
+storage. Check exact source debit, BIF cost, extra reductions, breakpoint
+retry, and no callback replay. Compare the complete maintained append row
+against the nearest normal product, with counters as a non-regression control.
+Keep the cut only if the append improvement repeats beyond run spread and is
+useful for the complete operation. Reject it if the debit/retry join cannot be
+made exact, promotion can fail after effect, or the complete workload does not
+improve beyond measurement spread.
 
 ### P0: semantic safety is expressed at too many possible boundaries
 
