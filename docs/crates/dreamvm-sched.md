@@ -6373,8 +6373,9 @@ epoch, bookmark, and any receive-trace holder are prepared before graph-copy
 commit. The original Process borrow keeps the empty frontier reserved through
 the allocation-free Inbox publication. This removes the temporary same-owner
 arrival root and batch from the eligible complete operation. An older arrival
-or any guard, reservation, trace, or graph-copy miss retains the original
-staged path before graph-copy commit; routed same-owner sends retain their
+or any guard, reservation, or trace miss retains the original staged path
+before graph-copy commit. A graph-copy miss falls through to the ordinary
+selected-send fallback without replay; routed same-owner sends retain their
 typed batch for ingress-guard recovery. The existing Action still owns signal
 fold, trace service, quiescence, and wake disposition. Every accepted message
 is retained if peer restoration refuses, so the sender cannot replay it.

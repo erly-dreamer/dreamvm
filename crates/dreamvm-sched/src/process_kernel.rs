@@ -4150,6 +4150,10 @@ enum OwnerLocalDirectMessageAttempt {
 /// Preadmit the final Inbox operation, then publish one copied root directly
 /// while the exact routes-disabled owner remains exclusively stopped.
 #[cfg(feature = "beam")]
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the direct send lends the original disjoint owner and route inputs"
+)]
 fn try_commit_owner_local_direct_message(
     process: &mut dreamvm_process::Process,
     target: &mut dreamvm_gc::ProcessTermScope<'_>,
@@ -4200,9 +4204,7 @@ fn try_commit_owner_local_direct_message(
     };
     let completes_without_trace = receive_trace.is_none();
     match target.with_prepared_resident_graph_copy(source, lease, &[message], |copy| {
-        let Some(copy) = copy else {
-            return None;
-        };
+        let copy = copy?;
         let Ok(built) = copy.commit() else {
             return None;
         };
