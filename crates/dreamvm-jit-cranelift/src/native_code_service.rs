@@ -441,6 +441,8 @@ struct AdmissionIdentity {
     canonical: Option<ArtifactKeyDigest>,
     #[cfg(feature = "scoped-term-control-jit")]
     term_head: Option<(usize, u32)>,
+    #[cfg(feature = "scoped-term-control-jit")]
+    counter_loop_head: Option<(usize, u32)>,
 }
 impl AdmissionIdentity {
     fn integer(source: RawBeamSha256) -> Self {
@@ -450,6 +452,8 @@ impl AdmissionIdentity {
             canonical: None,
             #[cfg(feature = "scoped-term-control-jit")]
             term_head: None,
+            #[cfg(feature = "scoped-term-control-jit")]
+            counter_loop_head: None,
         }
     }
 }
@@ -911,6 +915,22 @@ impl StoreState {
                 entry.identity.source == source
                     && entry.identity.canonical.is_some()
                     && entry.identity.term_head == Some((entry_ip, arity))
+            })
+        })
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn find_counter_loop_head(
+        &self,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<usize> {
+        self.entries.iter().position(|slot| {
+            slot.as_ref().is_some_and(|entry| {
+                entry.identity.source == source
+                    && entry.identity.canonical.is_some()
+                    && entry.identity.counter_loop_head == Some((entry_ip, arity))
             })
         })
     }
@@ -2055,12 +2075,14 @@ impl NativeCodeService {
                 source,
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
+                counter_loop_head: None,
             },
             #[cfg(feature = "scoped-term-control-jit")]
             WorkerBuild::CounterLoopProduction { prepared, .. } => AdmissionIdentity {
                 source,
                 canonical: Some(prepared.key().digest()),
                 term_head: None,
+                counter_loop_head: Some(prepared.entry_shape()),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -2335,6 +2357,28 @@ impl NativeCodeService {
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
+        self.bind_callable_head_with(code_server, callable, head, false)
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[allow(dead_code, reason = "ABI 3.1 binding remains closed pending runtime admission")]
+    fn bind_counter_loop_callable_head(
+        &self,
+        code_server: &mut dreamvm_code_server::CodeServer,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Result<CodeBindingLease, SelectedBindingError> {
+        self.bind_callable_head_with(code_server, callable, Some((entry_ip, arity)), true)
+    }
+
+    fn bind_callable_head_with(
+        &self,
+        code_server: &mut dreamvm_code_server::CodeServer,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        head: Option<(usize, u32)>,
+        counter_loop: bool,
+    ) -> Result<CodeBindingLease, SelectedBindingError> {
         use SelectedBindingError as Error;
         let source = match callable.module().module().metadata.source_identity {
             BeamSourceIdentity::RawBeam(source) => source,
@@ -2347,13 +2391,18 @@ impl NativeCodeService {
                 return Err(Error::Closed);
             }
             #[cfg(feature = "scoped-term-control-jit")]
-            let index = head
-                .and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
-                .or_else(|| state.find_entry(source))
-                .ok_or(Error::Unavailable)?;
+            let index = if counter_loop {
+                head.and_then(|(ip, arity)| state.find_counter_loop_head(source, ip, arity))
+                    .ok_or(Error::Unavailable)?
+            } else {
+                head.and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
+                    .or_else(|| state.find_entry(source))
+                    .ok_or(Error::Unavailable)?
+            };
             #[cfg(not(feature = "scoped-term-control-jit"))]
             let index = {
                 let _ = head;
+                let _ = counter_loop;
                 state.find_entry(source).ok_or(Error::Unavailable)?
             };
             let identity = state.entry(index).identity;
@@ -2364,6 +2413,10 @@ impl NativeCodeService {
                 },
                 EntryState::Building { .. } => return Err(Error::Unavailable),
             };
+            #[cfg(feature = "scoped-term-control-jit")]
+            if counter_loop && artifact.counter_loop_packet().is_none() {
+                return Err(Error::Unavailable);
+            }
             for slot in &state.bindings {
                 if let BindingSlot::Owned(binding) = slot
                     && binding
@@ -3583,6 +3636,130 @@ mod tests {
         );
         assert_eq!(lock(&service.inner.state).occupied_term_entries, 0);
         drop(construction);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn assert_counter_loop_head_binding(include_integer_entry: bool) {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("subsys_counters", &bifs);
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                module
+                    .atom_image
+                    .get(head.name)
+                    .is_some_and(|atom| atom.as_str() == "add_loop")
+            })
+            .expect("real counter-loop fixture head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("counter-loop head has an exact entry IP");
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            BeamSourceIdentity::Synthetic => panic!("real counter-loop fixture source"),
+        };
+        let mut harness = real_binding_harness(&plan);
+        let service = harness
+            .provider
+            .upgrade()
+            .expect("original lifecycle retains the selected service");
+
+        if include_integer_entry {
+            let waiter = pending(service.submit(
+                source,
+                declaration(plan.limits()),
+                WorkerBuild::Test(TestBuild::Complete {
+                    actual: actual(),
+                    drops: Arc::new(AtomicUsize::new(0)),
+                    panic_before_insert: false,
+                }),
+            ));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+        }
+
+        let waiter = pending(service.request_counter_loop_head(
+            &module,
+            entry_ip,
+            head.arity,
+            &bifs,
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        {
+            let state = lock(&service.inner.state);
+            let counter_slot = state
+                .find_counter_loop_head(source, entry_ip, head.arity)
+                .expect("ABI 3.1 head retains its exact source identity");
+            assert!(matches!(
+                &state.entry(counter_slot).state,
+                EntryState::Owned { .. }
+            ));
+            assert_eq!(
+                state.find_entry(source).is_some(),
+                include_integer_entry,
+                "the ordinary integer identity remains independent"
+            );
+        }
+
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let module_name = module.module_name().clone();
+        let callable = harness
+            .server
+            .admit_current_module(&module_name)
+            .expect("ordinary exact-generation callable admission");
+        let binding = service
+            .bind_counter_loop_callable_head(
+                &mut harness.server,
+                &callable,
+                entry_ip,
+                head.arity,
+            )
+            .expect("ABI 3.1 lookup selects its own source head");
+        assert!(binding.matches_activation(&callable));
+        assert!(
+            binding
+                .binding
+                .artifact
+                .as_ref()
+                .and_then(|artifact| artifact.counter_loop_packet())
+                .is_some(),
+            "the selected generation binding retains the ABI 3.1 packet"
+        );
+        assert!(matches!(
+            service.bind_counter_loop_callable_head(
+                &mut harness.server,
+                &callable,
+                entry_ip.saturating_add(1),
+                head.arity,
+            ),
+            Err(SelectedBindingError::Unavailable)
+        ));
+
+        drop(binding);
+        drop(callable);
+        harness.owner.begin_close();
+        await_closed(&service);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn abi31_counter_loop_binding_selects_its_head_beside_integer_identity() {
+        assert_counter_loop_head_binding(true);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn abi31_counter_loop_binding_selects_its_head_without_integer_identity() {
+        assert_counter_loop_head_binding(false);
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
