@@ -29450,6 +29450,7 @@ impl RegionSetOwner {
         heads
             .try_reserve_exact(batch.needs.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let mut open_source = None;
         for need in &batch.needs {
             if need.source_role() != batch.source_role {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -29461,6 +29462,7 @@ impl RegionSetOwner {
                 batch.source_role,
                 need,
                 &mut head,
+                &mut open_source,
             )
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             match head.decode_public() {
@@ -43986,12 +43988,14 @@ impl RegionSetOwner {
         let identity = self
             .root_scan_identity(lease)
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        let mut open_source = None;
         self.fulfill_map_update_resident_semantic_root_with_identity(
             &identity,
             source,
             source_role,
             need,
             placeholder,
+            &mut open_source,
         )
     }
 
@@ -44031,12 +44035,14 @@ impl RegionSetOwner {
         let identity = self
             .lexical_root_scan_identity(capability.vm())
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        let mut open_source = None;
         self.fulfill_map_update_resident_semantic_root_with_identity(
             &identity,
             source,
             source_role,
             need,
             placeholder,
+            &mut open_source,
         )
     }
 
@@ -44055,13 +44061,14 @@ impl RegionSetOwner {
         Ok(())
     }
 
-    fn fulfill_map_update_resident_semantic_root_with_identity(
-        &self,
+    fn fulfill_map_update_resident_semantic_root_with_identity<'owner>(
+        &'owner self,
         identity: &RegionRootScanIdentity,
         source: ExecutionWord,
         source_role: usize,
         need: &PreparedMapUpdateResidentSemanticRootNeed,
         placeholder: &mut ExecutionWord,
+        open_source: &mut Option<LiveB5Source<'owner>>,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         // The HAMT branches qualify their exact boxed source below. Check
         // the publication identity through an immediate here, so resolving
@@ -44076,7 +44083,7 @@ impl RegionSetOwner {
         } else {
             source
         };
-        self.shallow_validate_root_word(identity, validation_word)
+        self.shallow_validate_root_word_with_open_source(identity, validation_word, open_source)
             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
         let word = match &need.locus {
             PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
@@ -44090,7 +44097,8 @@ impl RegionSetOwner {
                 store,
             } => {
                 let descriptor = self
-                    .map_update_hamt_descriptor(source)
+                    .map_update_hamt_descriptor_with_open_source(source, open_source)
+                    .map(|(_, descriptor)| descriptor)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
                 if !plan.ptr_eq(&Arc::downgrade(descriptor.semantic_plan()))
                     || !store.ptr_eq(&Arc::downgrade(&descriptor.store))
@@ -44124,8 +44132,9 @@ impl RegionSetOwner {
                     })?
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
                     .key();
-                let live = LiveB5Source::open_region_set_detach(self)
-                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
+                let live = open_source
+                    .as_ref()
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
                 let qualified = live
                     .qualify_resident_map_origin(
                         descriptor,
@@ -44145,7 +44154,13 @@ impl RegionSetOwner {
                 if *parent_role != source_role {
                     return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
                 }
-                let semantic = LiveRegionSemanticSource::new(self, source)
+                let semantic = LiveRegionSemanticSource::from_open_source(
+                    self,
+                    open_source
+                        .as_ref()
+                        .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?,
+                    source,
+                )
                     .map_err(map_map_update_plan_rejection)?;
                 let SemanticValue::Object(LiveSemanticObject::Resident(parent)) = semantic
                     .root_value()
@@ -44184,7 +44199,8 @@ impl RegionSetOwner {
                     return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
                 };
                 let descriptor = self
-                    .map_update_hamt_descriptor(source)
+                    .map_update_hamt_descriptor_with_open_source(source, open_source)
+                    .map(|(_, descriptor)| descriptor)
                     .filter(|descriptor| version.matches_logical_after_collection(descriptor))
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
                 let entry = descriptor
@@ -44200,8 +44216,9 @@ impl RegionSetOwner {
                         (*entry.value(), ResidentMapOriginRole::Value)
                     }
                 };
-                let live = LiveB5Source::open_region_set_detach(self)
-                    .map_err(|_| PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
+                let live = open_source
+                    .as_ref()
+                    .ok_or(PreparedMapUpdateSemanticPlanRejection::BindingExpired)?;
                 let qualified = live
                     .qualify_resident_map_origin(
                         descriptor,
@@ -44229,7 +44246,7 @@ impl RegionSetOwner {
                 if *parent_role != source_role || *pair >= *pair_count {
                     return Err(PreparedMapUpdateSemanticPlanRejection::RoleMismatch);
                 }
-                let live = LiveB5Source::open_region_set_detach(self).map_err(|_| {
+                let live = open_source.as_ref().ok_or_else(|| {
                     map_map_update_plan_rejection(PersistentMapRejection::InvalidFragmentProjection)
                 })?;
                 let DecodedExecutionWord::External(external) = source.decode().map_err(|_| {
@@ -44442,6 +44459,50 @@ impl RegionSetOwner {
         word: ExecutionWord,
     ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
         self.root_admission_view().admit(identity, word)
+    }
+
+    fn shallow_validate_root_word_with_open_source<'owner>(
+        &'owner self,
+        identity: &RegionRootScanIdentity,
+        word: ExecutionWord,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
+        self.validate_root_scan_identity(identity)?;
+        let decoded = word.decode().map_err(RegionRootValidationRejection::Word)?;
+        match decoded {
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::NonValue => Ok(RegionRootLocus::Immediate),
+            DecodedExecutionWord::Direct(reference) => {
+                if open_source.is_none() {
+                    *open_source = Some(
+                        LiveB5Source::open_region_set_detach(self)
+                            .map_err(map_root_storage_rejection)?,
+                    );
+                }
+                open_source
+                    .as_ref()
+                    .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?
+                    .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_root_storage_rejection)?;
+                Ok(RegionRootLocus::Direct)
+            }
+            DecodedExecutionWord::External(reference) => {
+                if open_source.is_none() {
+                    *open_source = Some(
+                        LiveB5Source::open_region_set_detach(self)
+                            .map_err(map_root_storage_rejection)?,
+                    );
+                }
+                open_source
+                    .as_ref()
+                    .ok_or(RegionRootValidationRejection::OwnerStorageMalformed)?
+                    .validate_external(reference, RelocationWordLocation::Root(0))
+                    .map_err(map_root_storage_rejection)?;
+                Ok(RegionRootLocus::External)
+            }
+        }
     }
 
     /// Borrow one lazy direct-layout view for an unchanged root admission.
@@ -50401,6 +50462,37 @@ impl RegionSetSemanticPairLoan<'_> {
             &mut self.open_source,
             &mut self.parent_projection_cache,
             &mut wire_identity,
+        )
+    }
+
+    /// Fulfill one exact current descendant need through the same source loan.
+    #[doc(hidden)]
+    pub fn fulfill(
+        &mut self,
+        lease: &SchedulerTermLease,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &mut ExecutionWord,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        RegionSetOwner::validate_map_update_resident_semantic_root_fulfillment(
+            update_generation,
+            source_role,
+            need,
+            placeholder,
+        )?;
+        let identity = self
+            .owner
+            .root_scan_identity(lease)
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.owner.fulfill_map_update_resident_semantic_root_with_identity(
+            &identity,
+            source,
+            source_role,
+            need,
+            placeholder,
+            &mut self.open_source,
         )
     }
 }
