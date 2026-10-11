@@ -98734,10 +98734,9 @@ mod tests {
                 }),
                 Some((1 + usize::from(older_arrival), false))
             );
-            assert_eq!(
-                scheduler.kernel.test_resident_has_pending_action(&receiver),
-                trace_receive,
-                "a direct receive trace keeps its original Action until trace service resumes it"
+            assert!(
+                !scheduler.kernel.test_resident_has_pending_action(&receiver),
+                "trace service and arrival drain complete the retained Action"
             );
         }
     }
