@@ -254,30 +254,34 @@ fn prepare_graph_copy_tail(
     for node in &traversal.nodes {
         match node.shape {
             FragmentObjectShape::Pid => {
-                let identity = source_owner
+                let foreign_internal_identity = source_owner
                     .with_owner_term_ref(node.word, |term| {
-                        term.with_pid(|identity| identity.internal_domain())
+                        term.with_pid(|identity| {
+                            identity
+                                .internal_domain()
+                                .is_some_and(|domain| !target.marker().belongs_to_vm(domain))
+                        })
                     })
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                if identity
-                    .is_some_and(|domain| !target.marker().belongs_to_vm(domain))
-                {
+                if foreign_internal_identity {
                     return Err(RegionSetTermBuildRejection::PidIdentity);
                 }
             }
             FragmentObjectShape::Ref => {
-                let identity = source_owner
+                let foreign_internal_identity = source_owner
                     .with_owner_term_ref(node.word, |term| {
-                        term.with_ordinary_ref(|identity| identity.internal_domain())
+                        term.with_ordinary_ref(|identity| {
+                            identity
+                                .internal_domain()
+                                .is_some_and(|domain| !target.marker().belongs_to_vm(domain))
+                        })
                     })
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                if identity
-                    .is_some_and(|domain| !target.marker().belongs_to_vm(domain))
-                {
+                if foreign_internal_identity {
                     return Err(RegionSetTermBuildRejection::RefIdentity);
                 }
             }
