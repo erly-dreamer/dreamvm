@@ -1,6 +1,37 @@
 //! Operation-admitted live storage and immutable postlease stateless sources.
 use super::*;
 
+impl ResidentStatelessBifInlineAdmission {
+    pub(super) fn is_rootless_and_unmodified(&self, nil_word: ProcessWord) -> bool {
+        self.owner.0.is_empty()
+            && self.retirement.0.is_empty()
+            && self.arguments.iter().all(|word| *word == nil_word)
+            && self.trace_session_retirement.is_empty()
+            && self.retirement_incident.is_none()
+    }
+
+    pub(super) fn into_vacant_storage(self) -> StatelessVacantStorage {
+        let ResidentStatelessBifInlineAdmission {
+            owner,
+            retirement,
+            arguments,
+            trace_session_retirement,
+            retirement_incident,
+        } = self;
+        assert!(owner.0.is_empty());
+        assert!(retirement.0.is_empty());
+        assert!(trace_session_retirement.is_empty());
+        assert!(retirement_incident.is_none());
+        let mut arguments = arguments.into_vec();
+        arguments.clear();
+        StatelessVacantStorage {
+            live: owner.0,
+            cleanup: retirement,
+            arguments,
+        }
+    }
+}
+
 /// Original allocation-only storage returned by qualified plain retirement.
 /// Every collection is empty; no word, source or code owner survives here.
 pub(super) struct StatelessVacantStorage {

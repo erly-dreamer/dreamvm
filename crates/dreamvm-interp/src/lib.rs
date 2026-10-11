@@ -31250,6 +31250,63 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    fn try_finish_inline_stateless_bif_rootless_return(
+        &mut self,
+        request: &mut ResidentStatelessBifRequest,
+        invocation: &ResidentStatelessBifInvocation,
+        prepared_fixed_atom: Option<&(erly_symbols::Atom, dreamvm_term::ExecutionWord)>,
+        context: &dreamvm_process::ProcessTermContext<'_>,
+    ) -> bool {
+        let Some(admission) = request.inline_admission.as_ref() else {
+            return false;
+        };
+        if request.site != ResidentStatelessBifSite::CallExt
+            || request.tail
+            || request.resume_ip != self.ip
+            || self.resident_stateless_bif.is_some()
+            || self.stateless_vacant.is_some()
+            || !admission.is_rootless_and_unmodified(self.nil_word)
+        {
+            return false;
+        }
+        let ResidentStatelessBifInvocation::Synchronous {
+            terminal,
+            retained_pins,
+        } = invocation
+        else {
+            return false;
+        };
+        if !retained_pins.is_empty() {
+            return false;
+        }
+        let result = match terminal {
+            ResidentStatelessBifStagedTerminal::ReturnArgument(index) => {
+                admission.arguments.get(*index).and_then(|_| self.x_regs.get(*index)).copied()
+            }
+            ResidentStatelessBifStagedTerminal::ReturnSmall(value) => {
+                context.small_word(*value).ok()
+            }
+            ResidentStatelessBifStagedTerminal::ReturnAtom(atom) => prepared_fixed_atom
+                .filter(|(prepared, _)| prepared == atom)
+                .map(|(_, word)| *word),
+            ResidentStatelessBifStagedTerminal::ReturnNil => Some(self.nil_word),
+            _ => None,
+        };
+        let Some(result) = result else {
+            return false;
+        };
+        if self.write_process_word(request.destination, result).is_err() {
+            return false;
+        }
+        let admission = request
+            .inline_admission
+            .take()
+            .expect("the rootless admission remains request-owned through publication");
+        assert!(self.stateless_vacant.is_none());
+        self.stateless_vacant = Some(admission.into_vacant_storage());
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn reserve_resident_stateless_bif(
         &mut self,
@@ -45210,13 +45267,19 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     )
                 }))
             };
-            // X registers remain the process root source through the callback.
-            // Promote the preallocated fallback only after the callback has
-            // stopped borrowing them and before any outcome leaves this slot.
-            self.publish_resident_stateless_bif_inline_admission(request)?;
             match outcome {
-                Ok(result) => result?,
-                Err(payload) => std::panic::resume_unwind(payload),
+                Ok(Ok(invocation)) => invocation,
+                Ok(Err(failure)) => {
+                    // An invocation error can follow callback-side work. Keep
+                    // the exact once-only outcome in its admitted owner before
+                    // returning the failure to the scheduler.
+                    self.publish_resident_stateless_bif_inline_admission(request)?;
+                    return Err(failure);
+                }
+                Err(payload) => {
+                    self.publish_resident_stateless_bif_inline_admission(request)?;
+                    std::panic::resume_unwind(payload);
+                }
             }
         } else {
             let holder = self
@@ -59297,6 +59360,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         reason = "completed move-only invocation must leave the lender without allocating"
                     )]
                     enum InlineSettlement {
+                        Direct,
                         Replay,
                         Pending(ResidentStatelessBifInvocation),
                         Declined,
@@ -59320,6 +59384,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 )
                                 .map_err(InterpError::StatelessBifDispatchFailed)?;
                             if let Some((target, invocation, prepared_fixed_atom)) = invocation {
+                                if self
+                                    .process
+                                    .try_finish_inline_stateless_bif_rootless_return(
+                                        &mut request,
+                                        &invocation,
+                                        prepared_fixed_atom.as_ref(),
+                                        context,
+                                    )
+                                {
+                                    return Ok(InlineSettlement::Direct);
+                                }
+                                self.process
+                                    .publish_resident_stateless_bif_inline_admission(&mut request)
+                                    .map_err(InterpError::StatelessBifDispatchFailed)?;
                                 match invocation {
                                     ResidentStatelessBifInvocation::Synchronous {
                                         terminal:
@@ -59438,6 +59516,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         Ok(InlineSettlement::Declined)
                     })();
                     match inline {
+                        Ok(InlineSettlement::Direct) => {
+                            let opcode_debit = cost as i32;
+                            fcalls = self.process.fcalls.saturating_sub(opcode_debit);
+                            ip = ip
+                                .checked_add(1)
+                                .expect("a completed CallExt advances one instruction");
+                            self.process.ip = ip;
+                            self.process.fcalls = fcalls;
+
+                            let self_gc = self.preemptible
+                                && self
+                                    .proc_ctx
+                                    .as_deref_mut()
+                                    .is_some_and(|ctx| ctx.resident_ops.take_pending_self_gc());
+                            if self_gc {
+                                self.save_dispatch_module();
+                                return Err(InterpError::Yielded { resume_ip: ip });
+                            }
+                            let system_task = self.preemptible
+                                && self.proc_ctx.as_deref_mut().is_some_and(|ctx| {
+                                    ctx.resident_ops.take_pending_self_system_task()
+                                });
+                            if system_task {
+                                self.save_dispatch_module();
+                                return Err(InterpError::Yielded { resume_ip: ip });
+                            }
+                            let self_signal_drain = self
+                                .proc_ctx
+                                .as_deref_mut()
+                                .is_some_and(|ctx| ctx.resident_ops.take_pending_self_signal_drain());
+                            if self_signal_drain {
+                                if let Some(ctx) = self.proc_ctx.as_deref_mut() {
+                                    let caller_erl_pid = self.process.pid.clone();
+                                    drain_signals(ctx, &caller_erl_pid)?;
+                                }
+                            }
+                            continue;
+                        }
                         Ok(InlineSettlement::Replay) => {
                             // Replay keeps the sole execution owner in this borrower.
                             fcalls = self.process.fcalls;
