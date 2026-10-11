@@ -243,6 +243,18 @@ warning for `NativeCounterLoopInvocationScope` and the unused
 `ArtifactObjectError::UnsupportedProduct` warning. No direct-helper warning
 appeared. These remain focused correctness results, not a performance result.
 
+The ordinary direct `counters:add/3` cut subsequently passes all selected
+counter laws. The isolated error law forces a retry after saving its
+exception, observes one callback and one BIF debit, and checks the original
+CallExt debit exactly once. Its pinned-OTP differential compares class,
+reason, and the complete public BIF and fixture frames. OTP's ambient
+`erl_eval` callers differ from DREAM's direct fixture entry and are outside
+that comparison; full stacks remain available in failure diagnostics.
+Fresh Luna review catches the initially missing exception opcode debit;
+targeted Sol medium finds no additional custody defect after correction.
+Same-source ordinary and scoped-feature full counter measurements remain
+pending, and the scoped feature remains disabled by default.
+
 The ETF phase controls were measured with the frozen shared-generation
 executable and pinned OTP 29.0.5 on CPU 2, with three repetitions at `+S1`.
 Before timing, the strict one-iteration round trip returned
