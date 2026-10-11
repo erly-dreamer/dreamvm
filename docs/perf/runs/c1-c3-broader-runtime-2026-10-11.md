@@ -972,3 +972,96 @@ and
 `/home/devuser/dream-main-disk/tmp/scoped-term-import-persistent-detach-nextest-20261011.log`.
 This qualifies those bounded behaviors only. The import cut was not present in
 the paired ETF binaries and has no performance result here.
+
+### Scoped local PID custody screen, 2026-10-11
+
+The three focused real-fixture laws passed on candidate source
+`9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`:
+`real_scheduler_term_call_ext_completes_effect_once_and_hands_off_once`,
+`real_scheduler_term_loop_keeps_canonical_call_ext_in_one_invocation`, and
+`real_scheduler_term_control_preserves_compound_return_and_guard_failure`.
+The focused log is
+`/home/devuser/dream-main-disk/tmp/luna-scoped-term-three-law-9e1a40653-20261011.log`.
+These laws qualify the selected effect, loop, and guard behaviors. They are
+separate from the independent source reviews and do not constitute macro
+acceptance.
+
+Three normal release binaries ran the unchanged `callext_bif` counter row.
+The feature-on pre-cut baseline is source
+`dd75c7a6e429c726e5a119ab223b41b67fc19115`; the feature-on custody candidate
+is source `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`; the ordinary control is
+also from `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`, with the scoped feature
+off. All used `cargo build --release -p dreamvm-cli --bin dreamvm`, Rust
+1.95.0, ordinary Cargo release settings, and no `RUSTFLAGS` or
+`CARGO_ENCODED_RUSTFLAGS`. The feature-on builds add the direct
+`dreamvm-jit-cranelift/scoped-term-control-jit` feature. Baseline, candidate,
+and ordinary binary SHA-256 values are respectively
+`5c0ed7eb78df6a6a042eca40010a0069828dae3fb67b50c0d775fd88b8dadcee`,
+`526a32716b6a4644f001bb752d86b2f49f1874b823b2eaa2dad55d7b02b75b46`, and
+`08ea4919728e07e505656dc2b178333d5ab075b5359a2649812e64b21c3087b7`.
+The preserved paths are
+`/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/baseline/dreamvm`,
+`/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/candidate/dreamvm`,
+and
+`/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/ordinary/dreamvm`.
+
+The unchanged `scripts/perf-counters.sh` has SHA-256
+`b335e2670ed5fffe130c65fa3afdbac03da26b1772523f3f1ef6b5005dad7735`; the
+unchanged `callext_bif_loop.beam` has SHA-256
+`b58b464958df29151758a0b83cdab7d85346e6ea07053d6bf91c8af70439ed04`.
+Every invocation used `CALLEXT_BIF_N=5000000`, `WORKLOADS=callext_bif`,
+`REPEAT=1`, taskset CPU 2, and the corresponding preserved binary. The run
+order was baseline, candidate, ordinary; candidate, ordinary, baseline;
+ordinary, baseline, candidate. This places the ordinary control last, middle,
+and first across the three rounds while preserving baseline/candidate pair
+orders AB, BA, AB. Pinned OTP 29.0.5 ran with `+S 1:1 +sbwt none`; all nine
+harness correctness comparisons passed with exact answer `[0]`.
+
+Each invocation used this command, with `SAVED_BINARY` set to the saved
+executable path listed above:
+
+```console
+taskset -c 2 env TMPDIR=/home/devuser/dream-main-disk/tmp DREAM_CLI_BIN="$SAVED_BINARY" CALLEXT_BIF_N=5000000 REPEAT=1 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+```
+
+The table records the whole-row DREAM task-clock, boot-subtracted net
+task-clock, and the harness-reported boot-subtracted instructions and cycles.
+Task-clock includes VM boot. Instruction and cycle values follow the harness
+display precision of 0.001 billion.
+
+| Round | Role | Total task-clock s | Net task-clock s | Net instructions B | Net cycles B |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 | Baseline | 17.712420 | 17.620690 | 231.147 | 90.216 |
+| 1 | Candidate | 13.599340 | 13.504860 | 206.695 | 69.185 |
+| 1 | Ordinary | 5.785590 | 5.692130 | 77.724 | 29.258 |
+| 2 | Candidate | 13.868200 | 13.778200 | 206.685 | 70.597 |
+| 2 | Ordinary | 5.774080 | 5.682510 | 77.779 | 29.201 |
+| 2 | Baseline | 17.791060 | 17.699050 | 231.137 | 90.642 |
+| 3 | Ordinary | 5.706560 | 5.614350 | 77.724 | 28.849 |
+| 3 | Baseline | 17.725120 | 17.632020 | 231.137 | 90.317 |
+| 3 | Candidate | 13.663960 | 13.573160 | 206.685 | 69.534 |
+
+Negative paired changes mean the candidate used less CPU than the feature-on
+baseline. The three baseline-to-candidate total task-clock changes were
+-23.22%, -22.05%, and -22.91%, with a median of -22.91%. Median paired changes
+were -23.02% for net task-clock, -10.58% for net instructions, and -23.01%
+for net cycles. Across the pairs, total task-clock changes ranged from
+-23.22% to -22.05%, net task-clock from -23.36% to -22.15%, net instructions
+from -10.58% to -10.58%, and net cycles from -23.31% to -22.11%.
+
+Median total task-clock was 17.725120 s for the feature-on baseline,
+13.663960 s for the candidate, and 5.774080 s for the same-source ordinary
+control. The candidate used 2.366 times the ordinary control's total
+task-clock, so the ordinary-workload 20% promotion threshold is not met and
+the scoped feature remains default-off. The candidate's measured reduction
+against the pre-cut feature-on baseline is recorded separately from that
+promotion decision. Relative to the median ordinary control, candidate total
+and net task-clock were +136.64% and +138.86%; net instructions were +165.92%
+and net cycles were +138.12%. Retention for clearer PID identity custody is a
+design decision, not a claim that the feature beats the ordinary product.
+
+The script flags its OTP side as boot-dominated at this 5M input. The paired
+DREAM task-clock comparison remains the stated evidence; no larger run or
+rescue repetition was added. Build logs, preserved executables, and all nine
+invocation logs remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/`.
