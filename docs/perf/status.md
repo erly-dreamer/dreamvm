@@ -171,6 +171,54 @@ isolate the layout's causal effect. The earlier shared 64-bucket production
 layout remains. Exact release, command, fixture and raw sample evidence stays
 outside Git under `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
 
+### Shared-generation ordinary snapshot
+
+A copied normal-release executable covers the semantic cache, BIF identity
+memoization, shared generation views, and the retained 64-bucket module-entry
+layout after removal of the second-level candidate. It uses normal release
+flags. These integrated samples do not isolate a single change and are not a
+paired comparison with the earlier snapshots.
+
+The existing three-round, interleaved Plug+Bandit macro replay measured 40.143
+s for rebuild and 4.373 s for no-op. Pinned OTP measured 0.405 s and 0.224 s.
+The separate boot proxy measured 0.135 s for DREAM and 0.088 s for OTP; it is
+not subtracted from either macro row. Each rebuild compiled the same two
+application sources and produced the expected module and artifact set. Each
+no-op compiled zero application sources and preserved its preceding manifest.
+These are wall-clock medians for the complete macro command, including VM and
+Mix startup.
+
+The existing gen_server row returned 10,000 on both VMs. Across three timed
+runs after one warm-up, DREAM measured 1,187.59 ms raw and 1,037.89 ms after
+subtracting its 149.70 ms startup floor. OTP measured 123.23 ms raw and
+10.20 ms of in-process compute. The compute ratio is 101.74x. DREAM compute
+uses wall time minus its startup floor; OTP compute uses its in-process timer,
+so the raw and compute columns are distinct measurements.
+
+The existing hardware-counter scripts checked each workload answer against
+pinned OTP. Their net counts subtract a separately measured boot baseline for
+each VM and scheduler count. Rows report instructions and cycles, not elapsed
+time.
+
+| Row | DREAM ins / cyc | OTP ins / cyc | Boot share, DREAM / OTP |
+| --- | ---: | ---: | ---: |
+| `callext_bif`, five million calls | 92.571 B / 35.938 B | 0.706 B / 0.173 B | 1% / 51% |
+| ETF round trip, 500 passes, +S1 | 286.300 B / 105.553 B | 2.731 B / 0.475 B | 2% / 21% |
+| Shared counters, four workers, three million each, +S1 | 249.697 B / 103.495 B | 2.884 B / 0.905 B | 3% / 20% |
+| Shared counters, four workers, three million each, +S4 | 249.821 B / 128.278 B | 2.884 B / 0.833 B | 3% / 20% |
+
+The append row is boot-sensitive on OTP, where startup is 51% of its
+instruction total. The ETF and counter rows used unrestricted CPU placement;
+they cannot be compared to the earlier CPU-pinned runs. The subsystem
+answers were `{85316,2588744882,true}` for ETF and
+`{4,3000000,12000000}` for counters. The append answer check also matched.
+No elapsed-time or before-and-after performance conclusion follows from these
+counter rows.
+
+The copied binary, fixtures, scripts, toolchain resolution, and raw outputs
+remain outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/shared-generation-2f1f826d7/`.
+
 The prior integrated scoped-term-control executable measured 77.341 s for
 rebuild, 6.010 s for no-op and 0.133 s for boot proxy, against OTP at 0.351 s,
 0.238 s and 0.085 s.
