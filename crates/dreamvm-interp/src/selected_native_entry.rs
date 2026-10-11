@@ -235,14 +235,21 @@ pub(super) struct NativeLocalCallState {
 #[doc(hidden)]
 pub struct NativeLocalCallLoan<'loan, 'heap, P: SchedulingPolicy> {
     process: &'loan mut ProcessImpl<P>,
-    heap: NativeLocalCallHeap<'loan, 'heap>,
+    heap: &'loan mut dreamvm_gc::ProcessTermScope<'heap>,
     request: &'loan NativeLocalCallEntryRequest,
     published: bool,
 }
 
-enum NativeLocalCallHeap<'loan, 'heap> {
-    Direct(&'loan mut dreamvm_gc::ProcessTermScope<'heap>),
-    Context(&'loan mut ProcessBifCtx<'heap>),
+/// Original context-backed call custody with no retained process or heap borrow.
+///
+/// The Dispatcher remains the sole process owner. Process and slot BIF context
+/// are lent only inside one operation callback, then returned before another
+/// dispatcher service can run.
+#[doc(hidden)]
+pub struct NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P: SchedulingPolicy> {
+    dispatcher: &'loan mut Dispatcher<'dispatch, 'heap, P>,
+    request: &'loan NativeLocalCallEntryRequest,
+    published: bool,
 }
 
 pub(super) enum NativeLocalCallLexical<'loan> {
@@ -267,34 +274,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         self.validate_native_local_call_entry(request)?;
         Ok(callback(NativeLocalCallLoan {
             process: self,
-            heap: NativeLocalCallHeap::Direct(scope),
-            request,
-            published: false,
-        }))
-    }
-
-    /// Lend the accepted original call with its scheduler slot BIF context.
-    ///
-    /// The context carries the same ProcessTermContext used by ResidentOps and
-    /// the scheduler's one lexical workspace. Term-control consumers borrow
-    /// it only for individual operations, so resident callbacks and BIF
-    /// services cannot overlap its dynamic heap borrow.
-    #[doc(hidden)]
-    pub fn with_native_local_call_process_bif_context<'loan, 'heap, R>(
-        &'loan mut self,
-        request: &'loan NativeLocalCallEntryRequest,
-        process_bif_ctx: &'loan mut ProcessBifCtx<'heap>,
-        callback: impl FnOnce(NativeLocalCallLoan<'loan, 'heap, P>) -> R,
-    ) -> Result<R, NativeLocalCallEntryRefusal> {
-        let owner = self
-            .dispatch_module
-            .as_ref()
-            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        self.validate_native_local_call_entry_for_owner(request, owner)?;
-        Self::validate_native_local_call_context(request, &self.pid, process_bif_ctx)?;
-        Ok(callback(NativeLocalCallLoan {
-            process: self,
-            heap: NativeLocalCallHeap::Context(process_bif_ctx),
+            heap: scope,
             request,
             published: false,
         }))
@@ -331,6 +311,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: &NativeLocalCallEntryRequest,
         current_owner: &ExecutionModuleOwner,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
+        self.validate_native_local_call_holder_for_owner(request, current_owner)?;
+        let state = self
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if self.ip != state.source.offset.index() {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(())
+    }
+
+    fn validate_native_local_call_holder_for_owner(
+        &self,
+        request: &NativeLocalCallEntryRequest,
+        current_owner: &ExecutionModuleOwner,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
         let state = self
             .native_local_call
             .active
@@ -339,29 +336,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         if state.generation != request.generation
             || !request.owner.same_owner(current_owner)
             || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
-            || self.ip != state.source.offset.index()
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         Ok(())
     }
 
-    pub(super) fn with_native_local_call_process_bif_context_for_owner<'loan, 'heap, R>(
-        &'loan mut self,
-        request: &'loan NativeLocalCallEntryRequest,
-        current_owner: &ExecutionModuleOwner,
-        process_bif_ctx: &'loan mut ProcessBifCtx<'heap>,
-        callback: impl FnOnce(NativeLocalCallLoan<'loan, 'heap, P>) -> R,
-    ) -> Result<R, NativeLocalCallEntryRefusal> {
-        self.validate_native_local_call_entry_for_owner(request, current_owner)?;
-        Self::validate_native_local_call_context(request, &self.pid, process_bif_ctx)?;
-        Ok(callback(NativeLocalCallLoan {
-            process: self,
-            heap: NativeLocalCallHeap::Context(process_bif_ctx),
-            request,
-            published: false,
-        }))
-    }
     fn validate_native_local_call_entry(
         &self,
         request: &NativeLocalCallEntryRequest,
@@ -699,45 +679,8 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         &mut self,
         operation: impl FnOnce(&mut ProcessImpl<P>, &dreamvm_process::ProcessTermContext<'_>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
-        let NativeLocalCallLoan { process, heap, .. } = self;
-        match heap {
-            NativeLocalCallHeap::Direct(scope) => {
-                let terms = dreamvm_process::ProcessTermContext::new(scope);
-                Ok(operation(process, &terms))
-            }
-            NativeLocalCallHeap::Context(context) => {
-                let terms = context
-                    .term_context
-                    .as_deref()
-                    .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-                Ok(operation(process, terms))
-            }
-        }
-    }
-
-    /// Borrow the exact scheduler BIF context only for one service operation.
-    #[doc(hidden)]
-    pub(super) fn with_process_bif_context<R>(
-        &mut self,
-        operation: impl FnOnce(
-            &mut ProcessImpl<P>,
-            &mut ProcessBifCtx<'_>,
-            &NativeLocalCallEntryRequest,
-            &mut bool,
-        ) -> R,
-    ) -> Result<R, NativeLocalCallEntryRefusal> {
-        let NativeLocalCallLoan {
-            process,
-            heap,
-            request,
-            published,
-        } = self;
-        match heap {
-            NativeLocalCallHeap::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
-            NativeLocalCallHeap::Context(context) => {
-                Ok(operation(process, context, request, published))
-            }
-        }
+        let terms = dreamvm_process::ProcessTermContext::new(&mut *self.heap);
+        Ok(operation(self.process, &terms))
     }
 
     pub(super) fn with_term_lexical_context<R>(
@@ -761,55 +704,19 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 lease,
                 identity_domain,
             } => {
-                let NativeLocalCallLoan {
-                    process,
-                    heap,
-                    request,
-                    published,
-                } = self;
-                match heap {
-                    NativeLocalCallHeap::Direct(scope) => {
-                        let terms = dreamvm_process::ProcessTermContext::new(scope);
-                        Ok(operation(
-                            process,
-                            &terms,
-                            workspace,
-                            read_used_this_lease,
-                            request,
-                            published,
-                            lease,
-                            identity_domain,
-                        ))
-                    }
-                    NativeLocalCallHeap::Context(_) => Err(NativeLocalCallEntryRefusal::Stale),
-                }
+                let terms = dreamvm_process::ProcessTermContext::new(&mut *self.heap);
+                Ok(operation(
+                    self.process,
+                    &terms,
+                    workspace,
+                    read_used_this_lease,
+                    self.request,
+                    &mut self.published,
+                    lease,
+                    identity_domain,
+                ))
             }
-            NativeLocalCallLexical::Context => {
-                self.with_process_bif_context(|process, context, request, published| {
-                    let terms = context
-                        .term_context
-                        .as_deref()
-                        .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-                    let lexical = context
-                        .lexical_semantics
-                        .as_mut()
-                        .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-                    let identity_domain = context.services.identity_domain();
-                    let result = context.resident_ops.with_term_domain_lease(|lease| {
-                        operation(
-                            process,
-                            terms,
-                            lexical.workspace,
-                            lexical.read_used_this_lease,
-                            request,
-                            published,
-                            lease,
-                            identity_domain,
-                        )
-                    });
-                    Ok(result)
-                })?
-            }
+            NativeLocalCallLexical::Context => Err(NativeLocalCallEntryRefusal::Stale),
         }
     }
 
@@ -886,37 +793,31 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         &mut self,
         word: ProcessWord,
     ) -> Result<NativeIntegerSlot, NativeLocalCallEntryRefusal> {
-        match &mut self.heap {
-            NativeLocalCallHeap::Direct(scope) => {
-                if word == scope.non_value() {
-                    return Ok(NativeIntegerSlot::NonValue);
-                }
-                scope
-                    .with_term_ref(word, |value| {
-                        if let Some(small) = value.as_small() {
-                            Some(NativeIntegerSlot::Small(small))
-                        } else if value.is_nil() {
-                            Some(NativeIntegerSlot::Nil)
-                        } else {
-                            None
-                        }
-                    })
-                    .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
-                    .ok_or(NativeLocalCallEntryRefusal::Slot)
-            }
-            NativeLocalCallHeap::Context(_) => Err(NativeLocalCallEntryRefusal::Stale),
+        let scope = &mut *self.heap;
+        if word == scope.non_value() {
+            return Ok(NativeIntegerSlot::NonValue);
         }
+        scope
+            .with_term_ref(word, |value| {
+                if let Some(small) = value.as_small() {
+                    Some(NativeIntegerSlot::Small(small))
+                } else if value.is_nil() {
+                    Some(NativeIntegerSlot::Nil)
+                } else {
+                    None
+                }
+            })
+            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+            .ok_or(NativeLocalCallEntryRefusal::Slot)
     }
     fn word(&self, slot: NativeIntegerSlot) -> Result<ProcessWord, NativeLocalCallEntryRefusal> {
-        match &self.heap {
-            NativeLocalCallHeap::Direct(scope) => match slot {
-                NativeIntegerSlot::Small(value) => scope
-                    .small(value)
-                    .map_err(|_| NativeLocalCallEntryRefusal::Slot),
-                NativeIntegerSlot::Nil => Ok(scope.nil()),
-                NativeIntegerSlot::NonValue => Ok(scope.non_value()),
-            },
-            NativeLocalCallHeap::Context(_) => Err(NativeLocalCallEntryRefusal::Stale),
+        match slot {
+            NativeIntegerSlot::Small(value) => self
+                .heap
+                .small(value)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot),
+            NativeIntegerSlot::Nil => Ok(self.heap.nil()),
+            NativeIntegerSlot::NonValue => Ok(self.heap.non_value()),
         }
     }
     /// Project canonical current integer slots without exporting words.
@@ -1298,20 +1199,166 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     pub fn with_native_local_call_context<'loan, R>(
         &'loan mut self,
         request: &'loan NativeLocalCallEntryRequest,
-        callback: impl FnOnce(NativeLocalCallLoan<'loan, 'ctx, P>) -> R,
+        callback: impl FnOnce(NativeLocalCallContextLoan<'loan, 'a, 'ctx, P>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         let current_owner = self.cur_module.owner();
+        let process_bif_ctx = self
+            .proc_ctx
+            .as_deref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        self.process
+            .validate_native_local_call_entry_for_owner(request, current_owner)?;
+        ProcessImpl::<P>::validate_native_local_call_context(
+            request,
+            &self.process.pid,
+            process_bif_ctx,
+        )?;
+        Ok(callback(NativeLocalCallContextLoan {
+            dispatcher: self,
+            request,
+            published: false,
+        }))
+    }
+
+    fn with_native_local_call_parts<R>(
+        &mut self,
+        request: &NativeLocalCallEntryRequest,
+        published: &mut bool,
+        operation: impl FnOnce(
+            &mut ProcessImpl<P>,
+            &mut ProcessBifCtx<'ctx>,
+            &NativeLocalCallEntryRequest,
+            &mut bool,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.process
+            .validate_native_local_call_holder_for_owner(request, self.cur_module.owner())?;
         let process = &mut *self.process;
         let process_bif_ctx = self
             .proc_ctx
             .as_deref_mut()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        process.with_native_local_call_process_bif_context_for_owner(
+        ProcessImpl::<P>::validate_native_local_call_context(
             request,
-            current_owner,
+            &process.pid,
             process_bif_ctx,
-            callback,
-        )
+        )?;
+        Ok(operation(process, process_bif_ctx, request, published))
+    }
+}
+
+impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
+    NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
+{
+    fn with_parts<R>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut ProcessImpl<P>,
+            &mut ProcessBifCtx<'heap>,
+            &NativeLocalCallEntryRequest,
+            &mut bool,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.dispatcher
+            .with_native_local_call_parts(self.request, &mut self.published, operation)
+    }
+
+    pub(super) fn with_process<R>(
+        &mut self,
+        operation: impl FnOnce(&mut ProcessImpl<P>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.with_parts(|process, _context, _request, _published| operation(process))
+    }
+
+    pub(super) fn with_process_state<R>(
+        &mut self,
+        operation: impl FnOnce(&mut ProcessImpl<P>, &NativeLocalCallEntryRequest, &mut bool) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.with_parts(|process, _context, request, published| {
+            operation(process, request, published)
+        })
+    }
+
+    pub(super) fn with_term_context<R>(
+        &mut self,
+        operation: impl FnOnce(&mut ProcessImpl<P>, &dreamvm_process::ProcessTermContext<'_>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.with_parts(|process, context, _request, _published| {
+            let terms = context
+                .term_context
+                .as_deref()
+                .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+            Ok(operation(process, terms))
+        })?
+    }
+
+    pub(super) fn with_process_bif_context<R>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut ProcessImpl<P>,
+            &mut ProcessBifCtx<'heap>,
+            &NativeLocalCallEntryRequest,
+            &mut bool,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.with_parts(operation)
+    }
+
+    pub(super) fn with_term_lexical_context<R>(
+        &mut self,
+        operation: impl FnOnce(
+            &mut ProcessImpl<P>,
+            &dreamvm_process::ProcessTermContext<'_>,
+            &mut PreparedLexicalSemanticWorkspace,
+            &mut bool,
+            &NativeLocalCallEntryRequest,
+            &mut bool,
+            &dreamvm_term::SchedulerTermLease,
+            &dreamvm_term::VmIdentityDomain,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.with_parts(|process, context, request, published| {
+            let terms = context
+                .term_context
+                .as_deref()
+                .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+            let lexical = context
+                .lexical_semantics
+                .as_mut()
+                .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+            let identity_domain = context.services.identity_domain();
+            let result = context.resident_ops.with_term_domain_lease(|lease| {
+                operation(
+                    process,
+                    terms,
+                    lexical.workspace,
+                    lexical.read_used_this_lease,
+                    request,
+                    published,
+                    lease,
+                    identity_domain,
+                )
+            });
+            Ok(result)
+        })?
+    }
+}
+
+impl<P: SchedulingPolicy> Drop for NativeLocalCallContextLoan<'_, '_, '_, P> {
+    fn drop(&mut self) {
+        if self.published {
+            return;
+        }
+        let _ = self.with_process(|process| {
+            if process
+                .native_local_call
+                .active
+                .as_ref()
+                .is_some_and(|state| state.resume == 0)
+            {
+                process.native_local_call.active = None;
+            }
+        });
     }
 }
 

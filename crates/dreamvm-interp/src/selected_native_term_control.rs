@@ -359,10 +359,53 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
 /// One sealed term plan borrowed beside its original execution owner.
 /// No term values or independent execution state are retained here.
 #[doc(hidden)]
-pub struct NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy> {
-    original: &'scope mut NativeLocalCallLoan<'loan, 'heap, P>,
+pub struct NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy> {
+    original: NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, P>,
     plan: &'plan dreamvm_native_statepoint::TermControlPlan,
     binding: dreamvm_ir::CompilerExecutionBinding<'loan, 'plan>,
+}
+
+enum NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy> {
+    Direct(&'scope mut NativeLocalCallLoan<'loan, 'heap, P>),
+    Context(&'scope mut NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>),
+}
+
+impl<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy>
+    NativeTermControlOriginal<'scope, 'loan, 'heap, 'dispatch, P>
+{
+    fn with_process<R>(
+        &mut self,
+        operation: impl FnOnce(&mut ProcessImpl<P>, &NativeLocalCallEntryRequest, &mut bool) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        match self {
+            Self::Direct(original) => Ok(operation(
+                &mut *original.process,
+                original.request,
+                &mut original.published,
+            )),
+            Self::Context(original) => original.with_process_state(operation),
+        }
+    }
+
+    fn with_term_lexical_context<R>(
+        &mut self,
+        lexical: &mut NativeLocalCallLexical<'_>,
+        operation: impl FnOnce(
+            &mut ProcessImpl<P>,
+            &dreamvm_process::ProcessTermContext<'_>,
+            &mut PreparedLexicalSemanticWorkspace,
+            &mut bool,
+            &NativeLocalCallEntryRequest,
+            &mut bool,
+            &dreamvm_term::SchedulerTermLease,
+            &dreamvm_term::VmIdentityDomain,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        match self {
+            Self::Direct(original) => original.with_term_lexical_context(lexical, operation),
+            Self::Context(original) => original.with_term_lexical_context(operation),
+        }
+    }
 }
 
 impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
@@ -370,37 +413,136 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
     ///
     /// # Errors
     /// Refuses a different function or module before any operation effects.
-    pub fn with_term_control_plan<'plan, R>(
+    pub fn with_term_control_plan<'plan, 'dispatch, R>(
         &mut self,
         plan: &'plan dreamvm_native_statepoint::TermControlPlan,
-        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'plan, P>) -> R,
+        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan, P>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         let request = self.request;
         let binding = plan
             .execution()
             .bind(request.owner.module())
             .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
-        let state = self
-            .process
-            .native_local_call
-            .active
-            .as_ref()
-            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-        if state.generation != request.generation
-            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
-            || state.source.function != plan.execution().source
-        {
+        let function_matches =
+            self.process
+                .native_local_call
+                .active
+                .as_ref()
+                .is_some_and(|state| {
+                    state.generation == request.generation
+                        && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                        && state.source.function == plan.execution().source
+                });
+        if !function_matches {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         Ok(callback(NativeTermControlLoan {
-            original: self,
+            original: NativeTermControlOriginal::Direct(self),
             plan,
             binding,
         }))
     }
 }
 
-impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
+impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
+    NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
+{
+    /// Bind the exact plan to the Dispatcher-owned original continuation.
+    ///
+    /// # Errors
+    /// Refuses a different function or stale holder before any site executes.
+    pub fn with_term_control_plan<'plan, R>(
+        &mut self,
+        plan: &'plan dreamvm_native_statepoint::TermControlPlan,
+        callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan, P>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        let request = self.request;
+        let binding = plan
+            .execution()
+            .bind(request.owner.module())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let function_matches = self.with_process(|process| {
+            process
+                .native_local_call
+                .active
+                .as_ref()
+                .is_some_and(|state| {
+                    state.generation == request.generation
+                        && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                        && state.source.function == plan.execution().source
+                })
+        })?;
+        if !function_matches {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(callback(NativeTermControlLoan {
+            original: NativeTermControlOriginal::Context(self),
+            plan,
+            binding,
+        }))
+    }
+}
+
+impl<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
+    NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>
+{
+    fn request(&self) -> &NativeLocalCallEntryRequest {
+        match &self.original {
+            NativeTermControlOriginal::Direct(original) => original.request,
+            NativeTermControlOriginal::Context(original) => original.request,
+        }
+    }
+
+    fn published(&self) -> bool {
+        match &self.original {
+            NativeTermControlOriginal::Direct(original) => original.published,
+            NativeTermControlOriginal::Context(original) => original.published,
+        }
+    }
+
+    fn mark_published(&mut self) {
+        match &mut self.original {
+            NativeTermControlOriginal::Direct(original) => original.published = true,
+            NativeTermControlOriginal::Context(original) => original.published = true,
+        }
+    }
+
+    fn with_process<R>(
+        &mut self,
+        operation: impl FnOnce(&mut ProcessImpl<P>, &NativeLocalCallEntryRequest, &mut bool) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.original.with_process(operation)
+    }
+
+    fn with_term_context<R>(
+        &mut self,
+        operation: impl FnOnce(&mut ProcessImpl<P>, &dreamvm_process::ProcessTermContext<'_>) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        match &mut self.original {
+            NativeTermControlOriginal::Direct(original) => original.with_term_context(operation),
+            NativeTermControlOriginal::Context(original) => original.with_term_context(operation),
+        }
+    }
+
+    fn with_term_lexical_context<R>(
+        &mut self,
+        lexical: &mut NativeLocalCallLexical<'_>,
+        operation: impl FnOnce(
+            &mut ProcessImpl<P>,
+            &dreamvm_process::ProcessTermContext<'_>,
+            &mut PreparedLexicalSemanticWorkspace,
+            &mut bool,
+            &NativeLocalCallEntryRequest,
+            &mut bool,
+            &dreamvm_term::SchedulerTermLease,
+            &dreamvm_term::VmIdentityDomain,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        self.original.with_term_lexical_context(lexical, operation)
+    }
+}
+
+impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
     /// Qualify a helper's exact sealed site and phase before effects.
     ///
     /// The debit and poll arguments are observations of the emitted packet,
@@ -409,21 +551,34 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
     /// # Errors
     /// Refuses mismatched constants, source, cost or current holder identity.
     pub fn qualify_site(
-        &self,
+        &mut self,
         ordinal: u32,
         opcode_debit: u32,
         poll_before_operation: bool,
     ) -> Result<&dreamvm_native_statepoint::TermControlSite, NativeLocalCallEntryRefusal> {
-        Self::qualify_site_parts(
-            self.plan,
-            &self.binding,
-            self.original.process,
-            self.original.request,
-            self.original.published,
-            ordinal,
-            opcode_debit,
-            poll_before_operation,
-        )
+        let NativeTermControlLoan {
+            original,
+            plan,
+            binding,
+        } = self;
+        let site = plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        original.with_process(|process, request, published| {
+            Self::qualify_site_parts(
+                plan,
+                binding,
+                process,
+                request,
+                *published,
+                ordinal,
+                opcode_debit,
+                poll_before_operation,
+            )
+            .map(|_| ())
+        })??;
+        Ok(site)
     }
 
     fn qualify_site_parts<'plan>(
@@ -471,7 +626,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
     }
 }
 
-impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
+impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
     /// Consume one sealed operation with the original charge and poll phase.
     ///
     /// Interruption leaves the paid source in the original native holder. A
@@ -714,25 +869,26 @@ pub struct NativeTermControlInvocationScope<
     'scope,
     'loan,
     'heap,
+    'dispatch,
     'plan,
     P: SchedulingPolicy,
 > {
-    loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
+    loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
     lexical: NativeLocalCallLexical<'services>,
     atoms: &'services dreamvm_atom_table::AtomTable,
     escape: NativeTermControlInvocationEscape,
     steps: u32,
     epoch: &'services std::sync::atomic::AtomicU64,
 }
-impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
-    NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'plan, P>
+impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
+    NativeTermControlInvocationScope<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P>
 {
     /// Borrow the original call services for one generated invocation.
     ///
     /// # Errors
     /// Refuses a workspace barrier or foreign VM before any effects.
     pub fn new(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
+        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
         workspace: &'services mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'services mut bool,
         lease: &'services SchedulerTermLease,
@@ -756,7 +912,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
     /// Borrow the same context and sole lexical workspace as slot BIF services.
     #[doc(hidden)]
     pub fn new_with_process_bif_context(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
+        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
         atoms: &'services dreamvm_atom_table::AtomTable,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
@@ -764,12 +920,12 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
     }
 
     fn new_with_lexical(
-        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
+        loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
         mut lexical: NativeLocalCallLexical<'services>,
         atoms: &'services dreamvm_atom_table::AtomTable,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
-        let workspace_ready = loan.original.with_term_lexical_context(
+        let workspace_ready = loan.with_term_lexical_context(
             &mut lexical,
             |process,
              _terms,
@@ -817,30 +973,36 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
     /// Observe the sealed ordinal at the original current instruction.
     /// This is source metadata, not permission to advance or debit it.
     #[must_use]
-    pub fn source_ordinal(&self) -> Option<u32> {
+    pub fn source_ordinal(&mut self) -> Option<u32> {
+        let current_ip = self
+            .loan
+            .with_process(|process, _request, _published| process.ip)
+            .ok()?;
         self.loan
             .plan
             .sites()
             .iter()
             .position(|site| {
-                site.source.offset.index() == self.loan.original.process.ip
+                site.source.offset.index() == current_ip
                     && site.source.function == self.loan.plan.execution().source
             })
             .and_then(|ordinal| u32::try_from(ordinal).ok())
     }
 
-    fn stop_at_direct_source(&mut self, source: InstructionSource) {
-        let state = self
-            .loan
-            .original
-            .process
-            .native_local_call
-            .active
-            .as_mut()
-            .expect("bound original native holder");
-        state.source = source;
-        state.resume = source.offset.index() as u64 + 1;
-        state.paid = Some(0);
+    fn stop_at_direct_source(
+        &mut self,
+        source: InstructionSource,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        self.loan.with_process(|process, _request, _published| {
+            let state = process
+                .native_local_call
+                .active
+                .as_mut()
+                .expect("bound original native holder");
+            state.source = source;
+            state.resume = source.offset.index() as u64 + 1;
+            state.paid = Some(0);
+        })
     }
 
     fn advance_original_direct_sources(
@@ -854,8 +1016,14 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             .get(requested as usize)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?
             .source;
-        while self.loan.original.process.ip != requested_source.offset.index() {
-            let source_ip = self.loan.original.process.ip;
+        while self
+            .loan
+            .with_process(|process, _request, _published| process.ip)?
+            != requested_source.offset.index()
+        {
+            let source_ip = self
+                .loan
+                .with_process(|process, _request, _published| process.ip)?;
             let site = self
                 .loan
                 .plan
@@ -898,29 +1066,26 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
             self.steps = self.steps.saturating_add(1);
-            self.stop_at_direct_source(source);
+            self.stop_at_direct_source(source)?;
+            let fcalls = self
+                .loan
+                .with_process(|process, _request, _published| process.fcalls)?;
             if P::ALLOW_PREEMPTION
-                && (P::YieldStrategy::should_yield(self.loan.original.process.fcalls)
+                && (P::YieldStrategy::should_yield(fcalls)
                     || self.steps >= SLOT_STEP_CAP
                     || dreamvm_gc::young_alloc_pressure())
             {
                 return Ok(Some(NativeTermControlResult::BudgetBeforeInstruction));
             }
-            if self
-                .loan
-                .original
-                .code_epoch()
-                .load(std::sync::atomic::Ordering::Acquire)
-                != self
-                    .loan
-                    .original
-                    .process
+            let observed = self.loan.with_process(|process, _request, _published| {
+                process
                     .native_local_call
                     .active
                     .as_ref()
                     .expect("bound original native holder")
                     .observed
-            {
+            })?;
+            if self.epoch.load(std::sync::atomic::Ordering::Acquire) != observed {
                 return Ok(Some(NativeTermControlResult::EpochBeforeInstruction));
             }
             if matches!(
@@ -929,31 +1094,29 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             ) {
                 return Ok(Some(NativeTermControlResult::BeforeInstructionDeopt));
             }
-            if matches!(instruction, Instruction::Label { .. })
-                && (self.loan.original.process.debugger_entry_pending()
-                    || self
-                        .loan
-                        .original
-                        .process
+            let debugger_entry = self.loan.with_process(|process, _request, _published| {
+                process.debugger_entry_pending()
+                    || process
                         .resident_stateless_bif
                         .as_ref()
                         .is_some_and(|holder| {
                             holder.resume_ip == source_ip
                                 && (holder.site == ResidentStatelessBifSite::NifStartBifIntercept
                                     || holder.target == ResidentBifTarget::RuntimeDebuggerNotify)
-                        }))
-            {
+                        })
+            })?;
+            if matches!(instruction, Instruction::Label { .. }) && debugger_entry {
                 return Ok(Some(NativeTermControlResult::BeforeInstructionDeopt));
             }
-            self.loan.original.process.ip = next_ip;
-            self.loan
-                .original
-                .process
-                .native_local_call
-                .active
-                .as_mut()
-                .expect("bound original native holder")
-                .paid = None;
+            self.loan.with_process(|process, _request, _published| {
+                process.ip = next_ip;
+                process
+                    .native_local_call
+                    .active
+                    .as_mut()
+                    .expect("bound original native holder")
+                    .paid = None;
+            })?;
         }
         Ok(None)
     }
@@ -1064,10 +1227,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         opcode_debit: u32,
         poll_before_operation: bool,
     ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
-        if self.escape.output.is_some()
-            || self.escape.panic.is_some()
-            || self.loan.original.published
-        {
+        if self.escape.output.is_some() || self.escape.panic.is_some() || self.loan.published() {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         if self.loan.plan.read_span(ordinal).is_some() {
@@ -1099,30 +1259,36 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             ) {
                 self.loan
                     .qualify_site(ordinal, opcode_debit, poll_before_operation)?;
-                let process = &mut *self.loan.original.process;
-                let state = process
-                    .native_local_call
-                    .active
-                    .as_mut()
-                    .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-                if state.paid.is_some() {
-                    return Err(NativeLocalCallEntryRefusal::Publication);
-                }
-                state.source = site.source;
-                state.resume = site.source.offset.index() as u64 + 1;
-                // This is the unpaid original call, not a completed helper.
-                state.paid = None;
-                let stop = if P::ALLOW_PREEMPTION
-                    && (P::YieldStrategy::should_yield(process.fcalls)
-                        || self.steps >= SLOT_STEP_CAP
-                        || dreamvm_gc::young_alloc_pressure())
-                {
-                    NativeTermControlResult::BudgetBeforeInstruction
-                } else if self.epoch.load(std::sync::atomic::Ordering::Acquire) != state.observed {
-                    NativeTermControlResult::EpochBeforeInstruction
-                } else {
-                    NativeTermControlResult::BeforeInstructionDeopt
-                };
+                let epoch = self.epoch;
+                let steps = self.steps;
+                let stop = self.loan.with_process(|process, _request, _published| {
+                    let state = process
+                        .native_local_call
+                        .active
+                        .as_mut()
+                        .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+                    if state.paid.is_some() {
+                        return Err(NativeLocalCallEntryRefusal::Publication);
+                    }
+                    state.source = site.source;
+                    state.resume = site.source.offset.index() as u64 + 1;
+                    // This is the unpaid original call, not a completed helper.
+                    state.paid = None;
+                    let observed = state.observed;
+                    let fcalls = process.fcalls;
+                    let stop = if P::ALLOW_PREEMPTION
+                        && (P::YieldStrategy::should_yield(fcalls)
+                            || steps >= SLOT_STEP_CAP
+                            || dreamvm_gc::young_alloc_pressure())
+                    {
+                        NativeTermControlResult::BudgetBeforeInstruction
+                    } else if epoch.load(std::sync::atomic::Ordering::Acquire) != observed {
+                        NativeTermControlResult::EpochBeforeInstruction
+                    } else {
+                        NativeTermControlResult::BeforeInstructionDeopt
+                    };
+                    Ok(stop)
+                })??;
                 let step = match stop {
                     NativeTermControlResult::BudgetBeforeInstruction => {
                         NativeTermControlStep::Yield
@@ -1308,7 +1474,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         poll_before_operation: bool,
     ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
         use dreamvm_native_statepoint::TermControlFlow;
-        let workspace_ready = self.loan.original.with_term_lexical_context(
+        let workspace_ready = self.loan.with_term_lexical_context(
             &mut self.lexical,
             |_process,
              _terms,
@@ -1329,7 +1495,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         )?;
         if self.escape.output.is_some()
             || self.escape.panic.is_some()
-            || self.loan.original.published
+            || self.loan.published()
             || !workspace_ready
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
@@ -1451,39 +1617,51 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         }
         self.loan
             .qualify_site(ordinal, opcode_debit, poll_before_operation)?;
-        let owner = self.loan.original.request.owner.shared_dispatch_borrow();
+        let owner = self.loan.request().owner.shared_dispatch_borrow();
         let epoch = self.epoch;
         self.steps = self.steps.saturating_add(1);
         let word = {
-            let process = &mut *self.loan.original.process;
-            if let Some(stop) = charge_and_poll_term_site(process, epoch, &first, self.steps)? {
-                let step = if matches!(stop, NativeTermControlResult::BudgetBeforeInstruction) {
-                    NativeTermControlStep::Yield
-                } else {
-                    NativeTermControlStep::Interrupt
+            let steps = self.steps;
+            let word = self.loan.with_process(|process, _request, _published| {
+                if let Some(stop) = charge_and_poll_term_site(process, epoch, &first, steps)? {
+                    return Ok(Err(stop));
+                }
+                let word = match source {
+                    Register::X(index) if usize::from(index) < X_REG_COUNT => process
+                        .x_regs
+                        .get(usize::from(index))
+                        .copied()
+                        .unwrap_or(process.nil_word),
+                    Register::Y(index) if usize::from(index) < process.y_top => {
+                        process.y_stack[process.y_top - 1 - usize::from(index)]
+                    }
+                    _ => {
+                        return Ok(Err(NativeTermControlResult::Pending(
+                            InterpError::RegisterOutOfBounds { reg: source },
+                        )));
+                    }
                 };
-                self.escape.output = Some(stop);
-                return Ok(step);
-            }
-            match source {
-                Register::X(index) if usize::from(index) < X_REG_COUNT => process
-                    .x_regs
-                    .get(usize::from(index))
-                    .copied()
-                    .unwrap_or(process.nil_word),
-                Register::Y(index) if usize::from(index) < process.y_top => {
-                    process.y_stack[process.y_top - 1 - usize::from(index)]
+                Ok(Ok(word))
+            })??;
+            match word {
+                Err(stop) => {
+                    let step = match stop {
+                        NativeTermControlResult::BudgetBeforeInstruction => {
+                            NativeTermControlStep::Yield
+                        }
+                        NativeTermControlResult::EpochBeforeInstruction => {
+                            NativeTermControlStep::Interrupt
+                        }
+                        _ => NativeTermControlStep::Terminal,
+                    };
+                    self.escape.output = Some(stop);
+                    return Ok(step);
                 }
-                _ => {
-                    self.escape.output = Some(NativeTermControlResult::Pending(
-                        InterpError::RegisterOutOfBounds { reg: source },
-                    ));
-                    return Ok(NativeTermControlStep::Terminal);
-                }
+                Ok(word) => word,
             }
         };
         let steps = &mut self.steps;
-        let result = self.loan.original.with_term_context(|process, terms| {
+        let result = self.loan.with_term_context(|process, terms| {
             let mut result: Option<Result<(u32, Option<NativeTermControlResult>), InterpError>> =
                 None;
             if terms
@@ -1640,7 +1818,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         if self.escape.output.is_none() && self.escape.panic.is_none() {
             return None;
         }
-        self.loan.original.published = true;
+        self.loan.mark_published();
         Some(core::mem::take(&mut self.escape))
     }
 }
