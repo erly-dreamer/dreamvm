@@ -139,6 +139,7 @@ pub(crate) mod test_observation {
         pub(crate) dispatcher_operation_handoffs: u64,
         pub(crate) dispatcher_operation_opcode_debits: u64,
         pub(crate) last_operation: Option<LastOperation>,
+        pub(crate) first_stop_operation: Option<LastOperation>,
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -159,6 +160,7 @@ pub(crate) mod test_observation {
             dispatcher_operation_handoffs: 0,
             dispatcher_operation_opcode_debits: 0,
             last_operation: None,
+            first_stop_operation: None,
         }) };
     }
 
@@ -177,15 +179,21 @@ pub(crate) mod test_observation {
         result: &'static str,
         target: Option<u32>,
     ) {
+        let current = COUNTS.get();
+        let last_operation = LastOperation {
+            ordinal,
+            source_ip,
+            operation,
+            result,
+            target,
+        };
+        let first_stop_operation = current.first_stop_operation.or_else(|| {
+            (!matches!(result, "success" | "branch_failure")).then_some(last_operation)
+        });
         COUNTS.set(Counts {
-            last_operation: Some(LastOperation {
-                ordinal,
-                source_ip,
-                operation,
-                result,
-                target,
-            }),
-            ..COUNTS.get()
+            last_operation: Some(last_operation),
+            first_stop_operation,
+            ..current
         });
     }
 
