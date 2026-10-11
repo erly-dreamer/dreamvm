@@ -47736,7 +47736,12 @@ impl RegionSetOwner {
         {
             return Err(FragmentHeapCopyRejection::InvalidRoot);
         }
-        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        // Begin with the published direct geometry only. A fitting direct
+        // append leaves the cold directory untouched, so it can validate
+        // retained roots by their exact slot without preparing every record.
+        // Any path that inspects or extends that directory upgrades below.
+        let source =
+            LiveB5Source::open_region_set_detach(self).map_err(map_fragment_relocation_rejection)?;
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
             retain_term_build_identities(&source, lease, &mut plan.nodes)
                 .map_err(map_term_build_fragment_rejection)?;
@@ -47923,6 +47928,7 @@ impl RegionSetOwner {
             })
             && next_direct <= source.descriptor.young_capacity
             && next_descriptor <= source.descriptor.cold_capacity
+            && next_descriptor == source.descriptor.cold_len
             && plans.iter().all(Self::is_fused_term_build_fragment_graph)
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
@@ -48098,6 +48104,12 @@ impl RegionSetOwner {
                 source_root_counts,
             ));
         }
+
+        // Descriptor-adding appends and every replacement retain the full
+        // source qualification and record layout validation they had before.
+        // Only the descriptor-free direct branches above use local slot
+        // validation against an otherwise untouched published prefix.
+        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
 
         if matches!(
             output_plan,
@@ -73767,6 +73779,11 @@ mod tests {
         assert_eq!(
             owner_projection_state(&owner).base_address,
             before.base_address
+        );
+        assert!(before.descriptor.cold_len > 0);
+        assert_eq!(
+            owner_projection_state(&owner).descriptor.cold_len,
+            before.descriptor.cold_len
         );
         assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
         assert_eq!(commit.report.imported_young_binary_words, 0);
