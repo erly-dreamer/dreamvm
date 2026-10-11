@@ -10392,6 +10392,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             target,
             &mut open_source,
             &mut wire_identity,
+            None,
         )? {
             PreparedRootedSemanticChildPreflight::Ready => {}
             progress => return Ok(progress),
@@ -10776,6 +10777,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             target,
             &mut source,
             &mut wire_identity,
+            None,
         )
     }
 
@@ -10792,46 +10794,47 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         target: PreparedMapUpdateSemanticTaskTarget,
         source: &mut Option<LiveB5Source<'owner>>,
         wire_identity: &mut Option<(Atom, u32)>,
+        mut parent_projection_cache: Option<&mut RootedSemanticParentProjectionCache>,
     ) -> Result<PreparedRootedSemanticChildPreflight, PreparedMapUpdateSemanticPlanRejection> {
         // Acquire the reader and wire snapshot after the first child's root
         // role validation, never on a capacity-only return. Both remain local
         // to this immutable invocation and are dropped before any yield.
+        if let Some(family) = self.preflight_hybrid_base_bindings(owner, roots, target)? {
+            return Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(
+                family,
+            ));
+        }
+        let mut children = self
+            .semantic_for_target(target)
+            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+            .pending_rooted_resident_children();
+        if children.iter().all(Option::is_none) {
+            return Ok(PreparedRootedSemanticChildPreflight::Ready);
+        }
+        if source.is_none() {
+            *source = Some(
+                LiveB5Source::open_region_set_detach(owner)
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                    .map_err(map_map_update_plan_rejection)?,
+            );
+        }
+        let opened = source.as_ref().expect("opened resident source");
+        if wire_identity.is_none() {
+            *wire_identity = Some(
+                opened
+                    .marker()
+                    .current_vm_wire_identity()
+                    .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                    .map_err(map_map_update_plan_rejection)?,
+            );
+        }
+        let identity = wire_identity.as_ref().expect("captured wire identity");
         loop {
-            if let Some(family) = self.preflight_hybrid_base_bindings(owner, roots, target)? {
-                return Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(
-                    family,
-                ));
-            }
-            let children = self
-                .semantic_for_target(target)
-                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
-                .pending_rooted_resident_children();
-            if children.iter().all(Option::is_none) {
-                return Ok(PreparedRootedSemanticChildPreflight::Ready);
-            }
             let mut rebound = false;
             for (task, parent_role, field) in children.into_iter().flatten() {
                 let parent_word = roots
                     .word(parent_role)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
-                if source.is_none() {
-                    *source = Some(
-                        LiveB5Source::open_region_set_detach(owner)
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
-                            .map_err(map_map_update_plan_rejection)?,
-                    );
-                }
-                let opened = source.as_ref().expect("opened resident source");
-                if wire_identity.is_none() {
-                    *wire_identity = Some(
-                        opened
-                            .marker()
-                            .current_vm_wire_identity()
-                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
-                            .map_err(map_map_update_plan_rejection)?,
-                    );
-                }
-                let identity = wire_identity.as_ref().expect("captured wire identity");
                 let source = LiveRegionSemanticSource {
                     owner,
                     source: LiveRegionSemanticStorage::Borrowed(opened),
@@ -10839,11 +10842,26 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     local_node: identity.0.clone(),
                     local_creation: identity.1,
                 };
-                let (parent_value, hybrid_descriptor) = source
-                    .root_value_with_hybrid_descriptor()
-                    .map_err(map_map_update_plan_rejection)?;
-                let SemanticValue::Object(parent) = parent_value else {
-                    return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                let project_parent = || {
+                    let (parent_value, hybrid_descriptor) = source
+                        .root_value_with_hybrid_descriptor()
+                        .map_err(map_map_update_plan_rejection)?;
+                    let SemanticValue::Object(parent) = parent_value else {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::SourceChanged);
+                    };
+                    Ok((parent, hybrid_descriptor))
+                };
+                let (parent, hybrid_descriptor) = if let Some(cache) =
+                    parent_projection_cache.as_deref_mut()
+                {
+                    cache.get_or_project(parent_role, parent_word, project_parent, |reference| {
+                        owner
+                            .project_hamt_descriptor_in_source(reference, Some(opened))
+                            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
+                            .map_err(map_map_update_plan_rejection)
+                    })?
+                } else {
+                    project_parent()?
                 };
                 let word = match parent {
                     LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(
@@ -11135,6 +11153,18 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                 return Ok(PreparedRootedSemanticChildPreflight::NeedResidentRoot(need));
             }
             if !rebound {
+                return Ok(PreparedRootedSemanticChildPreflight::Ready);
+            }
+            if let Some(family) = self.preflight_hybrid_base_bindings(owner, roots, target)? {
+                return Ok(PreparedRootedSemanticChildPreflight::NeedBindingCapacity(
+                    family,
+                ));
+            }
+            children = self
+                .semantic_for_target(target)
+                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?
+                .pending_rooted_resident_children();
+            if children.iter().all(Option::is_none) {
                 return Ok(PreparedRootedSemanticChildPreflight::Ready);
             }
         }
@@ -41905,6 +41935,10 @@ impl RegionSetOwner {
         // Requalify both roots on the next invocation, including after movement.
         let mut canonical_roots = None;
         let mut open_source = None;
+        // Reuse rooted parent qualification only across internal turns that
+        // keep this invocation's original reader. The cache drops on every
+        // external return, including root admission and capacity service.
+        let mut parent_projection_cache = RootedSemanticParentProjectionCache::new();
         // Wire identity is one semantic snapshot beside this immutable reader.
         // Neither snapshot is retained across a root-admission return or yield.
         let mut wire_identity = None;
@@ -42541,6 +42575,7 @@ impl RegionSetOwner {
                 PreparedMapUpdateSemanticTaskTarget::Main,
                 &mut open_source,
                 &mut wire_identity,
+                Some(&mut parent_projection_cache),
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                 Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
@@ -49849,6 +49884,74 @@ enum LiveSemanticObject {
     },
 }
 
+#[derive(Clone, Copy)]
+struct RootedHybridParentProjection {
+    role: usize,
+    word: ExecutionWord,
+    reference: DescriptorReference,
+}
+
+/// Reuse the same Hybrid parent across internal turns of one semantic call.
+/// The Hamt descriptor itself is reprojected from that call's reader on a hit.
+struct RootedSemanticParentProjectionCache {
+    entry: Option<RootedHybridParentProjection>,
+}
+
+impl RootedSemanticParentProjectionCache {
+    fn new() -> Self {
+        Self { entry: None }
+    }
+
+    fn get_or_project<'descriptor, Error>(
+        &mut self,
+        role: usize,
+        word: ExecutionWord,
+        project: impl FnOnce()
+            -> Result<(LiveSemanticObject, Option<&'descriptor HamtDescriptor>), Error>,
+        reproject_hybrid: impl FnOnce(DescriptorReference) -> Result<&'descriptor HamtDescriptor, Error>,
+    ) -> Result<(LiveSemanticObject, Option<&'descriptor HamtDescriptor>), Error> {
+        if let Some(entry) = self
+            .entry
+            .filter(|entry| entry.role == role && entry.word == word)
+        {
+            #[cfg(test)]
+            ROOTED_SEMANTIC_PARENT_PROJECTION_HITS.with(|hits| hits.set(hits.get() + 1));
+            let hybrid_descriptor = reproject_hybrid(entry.reference)?;
+            return Ok((
+                LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(
+                    entry.reference,
+                )),
+                Some(hybrid_descriptor),
+            ));
+        }
+
+        #[cfg(test)]
+        ROOTED_SEMANTIC_PARENT_PROJECTION_MISSES.with(|misses| misses.set(misses.get() + 1));
+        let (object, hybrid_descriptor) = project()?;
+        let reference = match (hybrid_descriptor, object) {
+            (
+                Some(_),
+                LiveSemanticObject::Resident(LiveResidentSemanticObject::Descriptor(reference)),
+            ) if reference.kind == DescriptorRecordKind::HamtMap => Some(reference),
+            _ => None,
+        };
+        if let Some(reference) = reference {
+            self.entry = Some(RootedHybridParentProjection {
+                role,
+                word,
+                reference,
+            });
+        }
+        Ok((object, hybrid_descriptor))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ROOTED_SEMANTIC_PARENT_PROJECTION_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ROOTED_SEMANTIC_PARENT_PROJECTION_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Classify only immediate families after the same owner and VM checks used
 /// by semantic projection. Other words retain the full projection path.
 fn qualified_immediate_term_class(
@@ -49966,7 +50069,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
     }
 }
 
-impl LiveRegionSemanticSource<'_> {
+impl<'source> LiveRegionSemanticSource<'source> {
     fn push_children(
         stack: &mut Vec<ExecutionWord>,
         children: &[ExecutionWord],
@@ -50096,7 +50199,7 @@ impl LiveRegionSemanticSource<'_> {
     ) -> Result<
         (
             SemanticValue<'_, LiveSemanticObject>,
-            Option<&HamtDescriptor>,
+            Option<&'source HamtDescriptor>,
         ),
         PersistentMapRejection,
     > {
@@ -102547,6 +102650,7 @@ mod tests {
 
     #[test]
     fn map_update_semantic_pair_orders_hybrid_entries_before_comparison() {
+        const PRODUCTION_SEMANTIC_WORK_BUDGET: usize = 64;
         let domain = Domain::new();
         let qualification = domain
             .lease
@@ -102599,8 +102703,17 @@ mod tests {
         let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
         let mut calls = 0_usize;
         let mut collected_during_order = false;
+        let mut expect_fresh_projection = false;
+        let mut observed_parent_projection_hit = false;
         let equal = loop {
             calls += 1;
+            let work_budget = if expect_fresh_projection || observed_parent_projection_hit {
+                1
+            } else {
+                PRODUCTION_SEMANTIC_WORK_BUDGET
+            };
+            ROOTED_SEMANTIC_PARENT_PROJECTION_HITS.with(|hits| hits.set(0));
+            ROOTED_SEMANTIC_PARENT_PROJECTION_MISSES.with(|misses| misses.set(0));
             let progress = owner.start_or_resume_map_update_semantic_pair(
                 &domain.lease,
                 57,
@@ -102614,8 +102727,25 @@ mod tests {
                 PreparedLexicalSemanticOperandRef::Resident(roots[1]),
                 Some(1),
                 None,
-                1,
+                work_budget,
             );
+            let invocation_hits = ROOTED_SEMANTIC_PARENT_PROJECTION_HITS.with(|hits| hits.get());
+            let invocation_misses =
+                ROOTED_SEMANTIC_PARENT_PROJECTION_MISSES.with(|misses| misses.get());
+            if invocation_hits > 0 {
+                assert_eq!(
+                    work_budget, PRODUCTION_SEMANTIC_WORK_BUDGET,
+                    "a parent projection hit must occur inside one budget-64 invocation"
+                );
+                observed_parent_projection_hit = true;
+            }
+            if expect_fresh_projection {
+                assert!(
+                    invocation_misses > 0,
+                    "collection must force parent requalification on the resumed call"
+                );
+                expect_fresh_projection = false;
+            }
             let progress = progress.unwrap_or_else(|failure| {
                 panic!(
                     "ordered Hybrid equality failed after {calls} calls, main capacity {}, main active {}, schedules {}: {failure:?}",
@@ -102624,30 +102754,52 @@ mod tests {
                     workspace.hybrid_schedules.len(),
                 )
             });
+            let check_work_charged = |work_charged: usize, budget_one_charge: usize| {
+                assert!(work_charged <= work_budget);
+                if work_budget == 1 {
+                    assert_eq!(work_charged, budget_one_charge);
+                }
+            };
             match progress {
-                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 1 } => {}
+                PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
+                    assert!(work_charged > 0);
+                    check_work_charged(work_charged, 1);
+                }
                 PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
-                    work_charged: 0,
+                    work_charged,
                     ..
-                } => workspace.try_reserve_pending_pair_capacity().unwrap(),
+                } => {
+                    check_work_charged(work_charged, 0);
+                    workspace.try_reserve_pending_pair_capacity().unwrap()
+                }
                 PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                    work_charged: 0,
+                    work_charged,
                     ..
-                } => workspace.try_reserve_pending_binding_capacity().unwrap(),
+                } => {
+                    check_work_charged(work_charged, 0);
+                    workspace.try_reserve_pending_binding_capacity().unwrap()
+                }
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
-                    work_charged: 0,
-                } => workspace
-                    .try_reserve_pending_resident_identity_capacity()
-                    .unwrap(),
+                    work_charged,
+                } => {
+                    check_work_charged(work_charged, 0);
+                    workspace
+                        .try_reserve_pending_resident_identity_capacity()
+                        .unwrap()
+                }
                 PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
-                    work_charged: 0,
-                } => workspace
-                    .try_reserve_pending_hybrid_schedule_capacity()
-                    .unwrap(),
+                    work_charged,
+                } => {
+                    check_work_charged(work_charged, 0);
+                    workspace
+                        .try_reserve_pending_hybrid_schedule_capacity()
+                        .unwrap()
+                }
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
-                    work_charged: 0,
+                    work_charged,
                     need,
                 } => {
+                    check_work_charged(work_charged, 0);
                     if !collected_during_order {
                         let state = workspace.hybrid_schedules[0].state;
                         let tasks = workspace.hybrid_schedules[0]
@@ -102675,6 +102827,7 @@ mod tests {
                                 &[],
                             )
                             .unwrap();
+                        expect_fresh_projection = true;
                         assert_eq!(workspace.hybrid_schedules[0].state, state);
                         assert_eq!(
                             workspace.hybrid_schedules[0].order_semantic.pair_tasks,
@@ -102703,9 +102856,12 @@ mod tests {
                     workspace.bind_resident_semantic_root(&need, role).unwrap();
                 }
                 PreparedMapUpdateCandidateSemanticProgress::Ready {
-                    work_charged: 1,
+                    work_charged,
                     equal,
-                } => break equal,
+                } => {
+                    check_work_charged(work_charged, 1);
+                    break equal;
+                }
                 other => panic!("ordered Hybrid equality returned {other:?}"),
             }
         };
@@ -102730,6 +102886,11 @@ mod tests {
             schedule.entries[1].checkpoint,
             PreparedMapUpdateHybridEntryCheckpoint::Base(_)
         ));
+        assert!(
+            observed_parent_projection_hit,
+            "one production-budget call should reuse its parent projection"
+        );
+        assert!(!expect_fresh_projection);
 
         workspace.clear();
         roots.truncate(2);
