@@ -909,6 +909,14 @@ source graph, translates it into generic values/nodes/field buffers/placements,
 prepares a tail stage, preadmits terminal and arrival custody, commits and
 restores or enqueues the receiver.
 
+The successful borrowed ring path traces the incoming message graph and checks
+only the destination cells needed for that append. It does not scan or
+initialize the receiver's unused young capacity or copy a retained root vector.
+Those capacity and root-vector costs belong to single Fragment import, a
+different path. This borrowed copy is shape-gated to nonliteral cons, tuple,
+PID and reference graphs; unsupported shapes and capacity misses can fall back
+through detached/Fragment delivery.
+
 Removing Fragment backing therefore does not remove graph reconstruction.
 Keeping a RunLease alive does not make the publication protocol small. The
 gen_server alias reply is a separate ordered signal path with DOWN and alias
