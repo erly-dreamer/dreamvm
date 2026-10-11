@@ -1137,11 +1137,6 @@ old-generation leases promoted by collection. Source and enclosing-result
 scans use the same suffix boundary; newly imported old-generation leases
 remain an invariant rejection. Complete reachability and owner qualification
 are unchanged, and replacement accounting retains both original base totals.
-Fused imports that fit as descriptor-free direct appends begin from the
-published direct layout and validate referenced cold slots locally. They do
-not build a plan for the unchanged cold-record prefix. Descriptor additions,
-shape misses and replacement still open and validate the complete prefix
-before using the existing installation transaction.
 
 Rootless sealed Small and nil result plans retain the existing scalar writer
 and its exact owner/publication qualification. Fixed scalar validation and

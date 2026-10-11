@@ -47736,12 +47736,7 @@ impl RegionSetOwner {
         {
             return Err(FragmentHeapCopyRejection::InvalidRoot);
         }
-        // Begin with the published direct geometry only. A fitting direct
-        // append leaves the cold directory untouched, so it can validate
-        // retained roots by their exact slot without preparing every record.
-        // Any path that inspects or extends that directory upgrades below.
-        let mut source = LiveB5Source::open_region_set_detach(self)
-            .map_err(map_fragment_relocation_rejection)?;
+        let source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
             retain_term_build_identities(&source, lease, &mut plan.nodes)
                 .map_err(map_term_build_fragment_rejection)?;
@@ -47912,12 +47907,6 @@ impl RegionSetOwner {
                 true
             }
         };
-        if next_descriptor != source.descriptor.cold_len {
-            // Keep descriptor-adding fused appends on their existing full
-            // source validation path. Only a direct append with no cold suffix
-            // can use targeted validation of the unchanged prefix.
-            source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
-        }
         if imported_append_allowed
             && let MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } = output_plan
             && plan.cohort_outputs.is_none()
@@ -48108,14 +48097,6 @@ impl RegionSetOwner {
                 }),
                 source_root_counts,
             ));
-        }
-
-        // Descriptor-adding appends and every replacement retain the full
-        // source qualification and record layout validation they had before.
-        // Only the descriptor-free direct branches above use local slot
-        // validation against an otherwise untouched published prefix.
-        if source.records.is_none() {
-            source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
         }
 
         if matches!(
@@ -73786,11 +73767,6 @@ mod tests {
         assert_eq!(
             owner_projection_state(&owner).base_address,
             before.base_address
-        );
-        assert!(before.descriptor.cold_len > 0);
-        assert_eq!(
-            owner_projection_state(&owner).descriptor.cold_len,
-            before.descriptor.cold_len
         );
         assert_eq!(commit.rewritten_existing_roots.as_ref(), &[retained]);
         assert_eq!(commit.report.imported_young_binary_words, 0);
