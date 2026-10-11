@@ -3802,6 +3802,126 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
     #[test]
+    fn real_scheduler_term_loop_keeps_canonical_call_ext_in_one_invocation() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("callext_bif_loop", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real loop fixture source"),
+        };
+        let head = module
+            .functions
+            .iter()
+            .find(|head| {
+                head.arity == 2
+                    && module
+                        .atom_image
+                        .get(head.name)
+                        .is_some_and(|name| name.as_str() == "run")
+            })
+            .expect("real self-tail loop head");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("original self-tail loop entry");
+
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original service owner");
+        let waiter = pending(service.request_term_head(
+            &module,
+            entry_ip,
+            head.arity,
+            &bifs,
+            declaration(plan.limits()),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("original scheduler construction");
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original loop publication");
+        let run = scheduler.atom_table().intern("run").expect("run atom");
+        let accumulator = Term::List {
+            elements: vec![Term::Atom(Atom::known("seed"))],
+            tail: Box::new(Term::Nil),
+        };
+        let entry = scheduler
+            .prepare_selected_direct_entry(run, &[Term::Integer(3), accumulator.clone()])
+            .expect("real self-tail loop entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("ordinary boot entry");
+
+        execution_word_invocation::observation::begin_term(source, entry_ip, 2);
+        crate::execution_word_lowering::term_invocation::test_observation::begin();
+        let mut finished = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, reason, value) if owner == pid => {
+                    assert!(matches!(reason, SchedulerExitReason::Normal));
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("loop result"),
+                        accumulator
+                    );
+                    finished = true;
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("real CallExt loop raised: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(finished, "original scheduler step bound");
+
+        let term = execution_word_invocation::observation::snapshot();
+        assert_eq!(
+            term.term_calls, 1,
+            "self-tail backedges stay in the original generated invocation: {term:?}"
+        );
+        let operations =
+            crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+        assert_eq!(
+            operations.call_ext_completed, 3,
+            "each loop body runs its original ++/2 CallExt once: {operations:?}"
+        );
+        assert_eq!(
+            operations.call_ext_handoffs, 0,
+            "the synchronous append result remains in the same invocation: {operations:?}"
+        );
+        assert_eq!(
+            operations.call_ext_opcode_debits, 3,
+            "each emitted ++/2 CallExt charges its source once"
+        );
+        assert!(
+            operations.dispatcher_operations_completed > 0,
+            "guards, GcBif2, frame operations and the sealed tail edge use the canonical dispatcher: {operations:?}"
+        );
+        assert_eq!(
+            operations.dispatcher_operation_handoffs, 0,
+            "the loop body does not escape between same-function iterations: {operations:?}"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
     fn real_scheduler_term_control_preserves_compound_return_and_guard_failure() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;

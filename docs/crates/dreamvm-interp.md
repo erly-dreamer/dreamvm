@@ -3198,8 +3198,18 @@ dispatcher used by ordinary execution. The ordinary ordered preflight and
 resolver remain authoritative. A pre-effect refusal retains the paid source
 for ordinary replay; exact same-owner completion advances only to its sealed
 successor, while a produced transfer or pending result leaves the generated
-suffix and returns its original custody to scheduler settlement. This does not
-add generic backward-edge or self-tail execution.
+suffix and returns its original custody to scheduler settlement.
+
+The selected runtime source also has a bounded same-function self-tail loop
+path. Its plan admits source-resolved `Allocate`, `Deallocate`, `IsInteger`,
+`IsGe`, `GcBif2`, and `CallOnly` operations through the same original
+dispatcher and successful-instruction postlude. A backward edge is admitted
+only for the plan-proven adjacent deallocation and tail call to the same
+function entry with matching arity and frame state. Each `CallOnly` still runs
+the canonical trace and local-intercept gates; a transfer or pending outcome
+leaves the generated suffix with the original paid phase and custody. Build,
+real-fixture correctness, and whole-operation performance validation for this
+loop cut remain pending.
 
 The ordered resident tuple read span keeps one qualified immutable source
 through the original tagged-tuple guard, a fitting heap check, and the
