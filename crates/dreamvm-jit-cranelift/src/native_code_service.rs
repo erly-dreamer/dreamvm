@@ -3870,61 +3870,66 @@ mod tests {
             .server
             .admit_current_module(&module_name)
             .expect("ordinary exact-generation callable admission");
-        for (identity, commitment) in selections {
-            let key = identity
-                .canonical
-                .expect("ABI 3.1 identity has its canonical artifact key");
-            let binding = service
-                .bind_counter_loop_callable_head(
-                    &mut harness.server,
-                    &callable,
-                    entry_ip,
-                    head.arity,
-                    key,
-                )
-                .expect("exact canonical identity selects its own ABI 3.1 product");
-            assert!(binding.matches_activation(&callable));
-            let artifact = binding
-                .binding
-                .artifact
-                .as_ref()
-                .expect("binding retains its selected artifact owner");
-            assert_eq!(
-                text_artifact_digest(artifact.text.as_deref().expect("selected text")),
+        // The native generation authority issues one binding grant per
+        // callable generation. Both candidate products remain indexed above,
+        // but one real generation selects one exact key.
+        let (identity, commitment) = selections
+            .into_iter()
+            .next()
+            .expect("both exact source-head products were retained");
+        let key = identity
+            .canonical
+            .expect("ABI 3.1 identity has its canonical artifact key");
+        let binding = service
+            .bind_counter_loop_callable_head(
+                &mut harness.server,
+                &callable,
+                entry_ip,
+                head.arity,
                 key,
-                "binding resolves through the exact canonical product identity"
-            );
-            assert_eq!(
-                artifact
-                    .counter_loop_packet()
-                    .expect("exact ABI 3.1 packet")
-                    .commitment,
-                commitment
-            );
-            drop(binding);
-            let mut mismatched_digest = *key.as_bytes();
-            mismatched_digest[0] ^= 0x80;
-            assert!(matches!(
-                service.bind_counter_loop_callable_head(
-                    &mut harness.server,
-                    &callable,
-                    entry_ip,
-                    head.arity,
-                    ArtifactKeyDigest::new(mismatched_digest),
-                ),
-                Err(SelectedBindingError::Unavailable)
-            ));
-            assert!(matches!(
-                service.bind_counter_loop_callable_head(
-                    &mut harness.server,
-                    &callable,
-                    entry_ip.saturating_add(1),
-                    head.arity,
-                    key,
-                ),
-                Err(SelectedBindingError::Unavailable)
-            ));
-        }
+            )
+            .expect("exact canonical identity selects its own ABI 3.1 product");
+        assert!(binding.matches_activation(&callable));
+        let artifact = binding
+            .binding
+            .artifact
+            .as_ref()
+            .expect("binding retains its selected artifact owner");
+        assert_eq!(
+            text_artifact_digest(artifact.text.as_deref().expect("selected text")),
+            key,
+            "binding resolves through the exact canonical product identity"
+        );
+        assert_eq!(
+            artifact
+                .counter_loop_packet()
+                .expect("exact ABI 3.1 packet")
+                .commitment,
+            commitment
+        );
+        drop(binding);
+        let mut mismatched_digest = *key.as_bytes();
+        mismatched_digest[0] ^= 0x80;
+        assert!(matches!(
+            service.bind_counter_loop_callable_head(
+                &mut harness.server,
+                &callable,
+                entry_ip,
+                head.arity,
+                ArtifactKeyDigest::new(mismatched_digest),
+            ),
+            Err(SelectedBindingError::Unavailable)
+        ));
+        assert!(matches!(
+            service.bind_counter_loop_callable_head(
+                &mut harness.server,
+                &callable,
+                entry_ip.saturating_add(1),
+                head.arity,
+                key,
+            ),
+            Err(SelectedBindingError::Unavailable)
+        ));
 
         drop(callable);
         harness.owner.begin_close();
