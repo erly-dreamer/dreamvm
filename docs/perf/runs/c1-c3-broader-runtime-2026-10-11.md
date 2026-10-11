@@ -1243,3 +1243,67 @@ Raw outputs remain outside Git under `/home/devuser/dream-main-disk/tmp/`:
 `luna-seeded-tail-term-20261012.log`, `luna-seeded-tail-law-20261012.log`,
 `luna-seeded-tail-private-append-20261012.log`, and
 `luna-seeded-tail-miri-20261012.log`.
+
+### Seeded writable-tail integrated Mix screen, 2026-10-12
+
+The fixed screen compares the integrated active-writer COW and seeded-tail
+cuts with the saved ordinary ETS candidate. The candidate runtime source is
+`2a6057dfff766014dc87781d2e88f8751053504b`; the baseline runtime source is
+`cba68ef2d0976d443f50b2e9ee6bb056073ab2b2`. The candidate build began at
+checkout `0b5fa9878171e0a3699db138d317aacfc1f0f0f9`. Documentation-only
+commits advanced the checkout to `ec1588ea5acad3942c732f39417d799c129b1b6b`
+by artifact capture. There are no crate-source differences from the candidate
+runtime source through that capture checkout.
+
+Both saved binaries use Rust 1.95.0 and default features with ordinary release
+settings and no `RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS`. The candidate has
+SHA-256 `d6aa5dce424dd1742e1a22a28fba38f205862dcea3201a47b94161cfa9fff030`
+and ELF Build ID `d06f72fc7b3fca83a75d162acfca2a12f6a22b83`. The baseline
+has SHA-256
+`52c35232aac4963c670e5485299a0297aa46b02f1797ca49af252214f31cd5fe` and
+ELF Build ID `2b54bb311513b9894f8abdc1c676311e1ea3cab5`.
+
+The unchanged `scripts/perf-macro.sh` has SHA-256
+`50394c0700dd808ccd2805c1d84c53d7f36cb1d1225e66aff0058373b3c81a0f`. The
+screen used three interleaved pairs, `B C / C B / B C`, with one round, one
+scheduler, CPU 2 affinity, and pinned OTP 29.0.5. The existing forwarding
+wrapper accepted only the exact DREAM command `mix compile --verbose` and
+recorded user `task-clock`, cycles, and instructions for each complete rebuild
+or no-op command. Setup, OTP runs, and the separate boot proxy did not receive
+counters. The wrapper records at 100 percent for each event on every run.
+
+The table reports whole-command user counters. `B` is the saved baseline and
+`C` is the candidate. Task-clock is in seconds; cycles and instructions are in
+billions.
+
+| Pair | Rebuild task-clock B/C | Rebuild cycles B/C | Rebuild instructions B/C | No-op task-clock B/C | No-op cycles B/C | No-op instructions B/C |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1, B C | 39.339 / 37.531 | 198.303 / 189.108 | 438.226 / 397.864 | 3.498 / 3.215 | 17.558 / 16.063 | 41.295 / 34.918 |
+| 2, C B | 39.264 / 37.511 | 198.017 / 189.083 | 438.241 / 397.898 | 3.500 / 3.222 | 17.565 / 16.132 | 41.286 / 34.909 |
+| 3, B C | 39.363 / 37.546 | 198.458 / 189.301 | 438.239 / 397.882 | 3.508 / 3.220 | 17.569 / 16.117 | 41.300 / 34.918 |
+
+| Row | Task-clock median paired change (range) | Cycles median paired change | Instructions median paired change | Harness elapsed median paired change |
+| --- | ---: | ---: | ---: | ---: |
+| Rebuild | -4.60% (-4.62% to -4.46%) | -4.61% | -9.21% | -4.59% |
+| No-op | -8.09% (-8.23% to -7.93%) | -8.26% | -15.45% | -7.94% |
+
+Paired changes use each candidate and baseline invocation in its declared
+pair; the medians are not ratios of independent medians. Negative changes
+mean lower candidate counters. Neither row regressed against the two-percent
+median task-clock bound. This bounded screen measured the two integrated term
+cuts together, so it does not attribute the changes to the seeded-tail branch
+alone. No broader speed claim follows from this fixed Mix workload.
+
+Every run checked the expected two source compilations and generated module
+filename set, plus a no-op with zero compiled sources and an unchanged DREAM
+artifact manifest. The harness does not require DREAM and OTP BEAM files to
+have identical bytes; its checks are workload and artifact-set checks, while
+the focused term laws and real `writable_binary:build/1` law above provide
+separate behavior evidence. No-op and rebuild CPU totals cover the complete
+DREAM command. The elapsed column is secondary. The boot proxy is a different
+subject and is not subtracted.
+
+The candidate build log, build manifest, both saved binaries, wrapper,
+per-invocation harness logs, perf-stat files, and fixture hashes remain
+outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-seeded-tail-mix-screen-2a6057dff-20261012/`.
