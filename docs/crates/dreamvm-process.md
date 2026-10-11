@@ -201,9 +201,14 @@ the existing bounded worker path and the provider retains reservation cleanup.
 Selected arrival publication reserves its sole cold owner backing before any
 source becomes accepted. The prepared route, notice, routed claim, and resident
 move that same backing through route restamping and FIFO drains without further
-allocation. Routes-disabled local admission reserves before accepting its batch;
+allocation. Owner-local admission reserves before accepting its batch;
 storage refusal returns that unchanged batch. The boxed conversion requires an
 exact one-element capacity, so publication cannot trigger a shrink allocation.
+The ordinary owner-local same-owner sender prepares its one-message FIFO batch
+before changing the receiver's invisible root slot. A prepublication miss
+cancels that exact slot and leaves the sender's message source available for its
+ordinary fallback. Routed same-owner admission retains its recoverable typed
+message batch because its original ingress guard owns that source.
 
 ## Ownership model
 

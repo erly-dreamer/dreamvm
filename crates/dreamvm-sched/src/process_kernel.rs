@@ -4032,7 +4032,7 @@ fn commit_owner_local_send_copy(
             |peer, mut target, front_publication_ready| {
                 let Some((locator, batch)) =
                     peer.inbox
-                        .prepare_same_owner_arrival(target.nil(), priority, from)
+                        .prepare_owner_local_same_owner_arrival(target.nil(), priority, from)
                 else {
                     return (false, false);
                 };
@@ -4042,7 +4042,7 @@ fn commit_owner_local_send_copy(
                             return false;
                         };
                         peer.commit_owner_local_arrival_prepared_with_inbox(
-                            route.owner_local_message_batch(batch),
+                            batch,
                             &mut storage,
                             |inbox| {
                                 let Some(slot) = inbox.prepare_same_owner_arrival_install(&locator)

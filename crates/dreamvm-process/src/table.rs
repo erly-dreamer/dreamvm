@@ -3618,24 +3618,6 @@ impl PreparedResidentDeliveryRoute {
         Some((target.clone(), prepared, Some(storage)))
     }
 
-    /// Convert one original prepared message into its owner-local arrival batch.
-    /// The route retains the destination; this conversion grants no heap access.
-    ///
-    /// # Panics
-    /// Panics if the original route is not owner-local. Callers first consume
-    /// successful owner-local preparation from this same route.
-    #[doc(hidden)]
-    pub fn owner_local_message_batch(
-        &self,
-        message: crate::inbox::PreparedResidentMessageBatch,
-    ) -> crate::PreparedOwnerLocalArrivalBatch {
-        assert!(matches!(
-            self.0,
-            PreparedResidentDeliveryTarget::OwnerLocal(_)
-        ));
-        PreparedResidentDeliveryBatch::Message(message).into_owner_local()
-    }
-
     /// Observe the exact original destination of a local routed arrival.
     #[doc(hidden)]
     pub fn same_owner_arrival_pid(&self) -> Option<&Pid> {

@@ -12826,6 +12826,71 @@ impl Inbox {
         ))
     }
 
+    /// Prepare an owner-local same-owner arrival directly in its final FIFO batch.
+    ///
+    /// The batch capacity is reserved before the receiver slot is changed. This
+    /// variant is for the owner-local producer, which commits
+    /// the prepared batch directly and does not need the recoverable typed
+    /// message wrapper used by routed arrivals.
+    #[doc(hidden)]
+    pub fn prepare_owner_local_same_owner_arrival(
+        &mut self,
+        placeholder: ExecutionWord,
+        priority: bool,
+        from: dreamvm_resources::SelectedMessageFrom,
+    ) -> Option<(SameOwnerInboxArrival, crate::PreparedOwnerLocalArrivalBatch)> {
+        let mut batch = PreparedOwnedBatch::try_with_capacity(1).ok()?;
+        let vacant = self
+            .same_owner_arrivals
+            .iter()
+            .position(|slot| slot.payload.is_none());
+        let (slot, generation, append_slot) = match vacant {
+            Some(slot) => (
+                slot,
+                self.same_owner_arrivals[slot].generation.checked_add(1)?,
+                false,
+            ),
+            None => {
+                self.same_owner_arrivals.try_reserve(1).ok()?;
+                (self.same_owner_arrivals.len(), 1, true)
+            }
+        };
+        let arrival = SameOwnerInboxArrival {
+            inbox: Arc::downgrade(&self.publication_identity.brand),
+            slot,
+            generation,
+        };
+        let entry = StagedEntry::ResidentMessage(ResidentStagedMessage {
+            source: ResidentStagedMessageSource::SameOwner(arrival.clone()),
+            token: ResidentStagedSeqTrace::Reset,
+            priority,
+            from,
+        });
+        // The fresh capacity-one batch cannot reject this push. Keep even an
+        // impossible stale-census refusal before publishing the receiver slot;
+        // the sender's payload remains in its original caller root.
+        if let Err(entry) = batch.try_push_prepared(entry) {
+            drop(entry);
+            return None;
+        }
+        if append_slot {
+            self.same_owner_arrivals.push(SameOwnerInboxArrivalSlot {
+                generation,
+                payload: Some(placeholder),
+                installed: false,
+            });
+        } else {
+            let row = &mut self.same_owner_arrivals[slot];
+            row.generation = generation;
+            row.payload = Some(placeholder);
+            row.installed = false;
+        }
+        Some((
+            arrival,
+            crate::PreparedOwnerLocalArrivalBatch::from_batch(batch, 1, 0, 0, 0),
+        ))
+    }
+
     /// Qualify and lend the exact empty root slot before the copy commit.
     #[doc(hidden)]
     pub fn prepare_same_owner_arrival_install(
@@ -16348,6 +16413,49 @@ mod migration_tests {
         assert!(inbox.cancel_same_owner_arrival(&next));
         assert!(foreign.cancel_same_owner_arrival(&foreign_id));
         drop((next_batch, foreign_batch));
+    }
+
+    #[test]
+    fn owner_local_same_owner_arrival_prepares_its_final_fifo_batch_first() {
+        let proof = dreamvm_term::execution_word_proof();
+        let from =
+            dreamvm_resources::SelectedMessageFrom::Atom(erly_symbols::Atom::known("system"));
+        let mut inbox = Inbox::new();
+        let (arrival, mut batch) = inbox
+            .prepare_owner_local_same_owner_arrival(proof.nil(), true, from)
+            .expect("the queue slot and final owner-local batch are admitted together");
+
+        assert_eq!(inbox.message_len(), 0);
+        assert_eq!(inbox.resident_root_counts(), (1, 0));
+        assert_eq!(batch.batch.len(), 1);
+        assert_eq!(
+            (
+                batch.messages,
+                batch.signals,
+                batch.high_priority_signals,
+                batch.system_task_requests,
+            ),
+            (1, 0, 0, 0)
+        );
+        let StagedEntry::ResidentMessage(message) = batch
+            .batch
+            .pop_prepared()
+            .expect("the final FIFO batch retains its one message")
+        else {
+            panic!("the owner-local FIFO batch contains a user message");
+        };
+        assert!(batch.batch.is_empty());
+        assert!(matches!(
+            message.source,
+            ResidentStagedMessageSource::SameOwner(ref queued)
+                if queued.slot == arrival.slot
+                    && queued.generation == arrival.generation
+                    && std::sync::Weak::ptr_eq(&queued.inbox, &arrival.inbox)
+        ));
+        assert!(matches!(message.token, ResidentStagedSeqTrace::Reset));
+        assert!(message.priority);
+        assert!(inbox.cancel_same_owner_arrival(&arrival));
+        assert_eq!(inbox.resident_root_counts(), (0, 0));
     }
 
     #[test]
