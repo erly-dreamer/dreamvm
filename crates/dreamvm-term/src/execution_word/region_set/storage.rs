@@ -28002,6 +28002,7 @@ impl RegionSetOwner {
                     if descriptor.admits_writer_epoch(source_epoch)
                         && descriptor.owner.accessible_bit_len() == Some(window.bit_len)
                     {
+                        let uniquely_owned = descriptor.owner.active_writable_is_uniquely_owned();
                         let Some(result_epoch) = source_epoch.checked_add(1) else {
                             return Err(reject(
                                 existing_roots,
@@ -28030,6 +28031,7 @@ impl RegionSetOwner {
                             result_epoch,
                             descriptor.generation,
                             descriptor.retained_words(),
+                            uniquely_owned,
                             prepared_growth,
                         ))
                     } else {
@@ -28275,6 +28277,7 @@ impl RegionSetOwner {
             result_epoch,
             generation,
             source_retained_words,
+            uniquely_owned,
             prepared_growth,
         )) = current
         else {
@@ -28311,10 +28314,13 @@ impl RegionSetOwner {
             ));
         };
         // The current descriptor stays in place when the seven-word result
-        // fits the vacant young tail. Shared backing already has its prepared
-        // copy-on-write owner, so tail publication is safe in either case.
+        // fits the vacant young tail and either its backing is unique or its
+        // replacement is prepared for copy-on-write.
         // All fallible preparation precedes both tail publication and append.
         let fitting = (|| -> Result<_, RegionSetTermBuildRejection> {
+            if !uniquely_owned && prepared_growth.is_none() {
+                return Ok(None);
+            }
             let descriptor = source.descriptor;
             let Some(young_end) = descriptor.young_len.checked_add(7) else {
                 return Ok(None);
@@ -94719,6 +94725,7 @@ mod tests {
             .append_active_writable(&bytes, 520, None)
             .unwrap();
         let snapshot = binary_owner.clone_pinned_exact().unwrap();
+        assert!(!binary_owner.active_writable_is_uniquely_owned());
         let descriptor =
             ResidentBinaryLeaseDescriptor::from_seeded_active_writable(binary_owner).unwrap();
         let mut young = FreshDirectInput::empty();
@@ -94775,7 +94782,7 @@ mod tests {
         let mut owner = grown.owner;
         let roots = grown.roots;
         let before = owner.root_scan_identity(&domain.lease).unwrap();
-        assert!(!active_writable_state(&owner, roots[0]).3);
+        assert!(active_writable_state(&owner, roots[0]).3);
 
         arm_active_writable_allocation_fault();
         let failed = owner
