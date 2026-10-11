@@ -57,6 +57,14 @@ term-invocation and native-service test observations can qualify generated
 activity. The deleted ABI 3.1 candidate's activity on the full maintained row
 remains unknown.
 
+The current code-load epoch does not cover every live trace-route or profile
+change. Entry nomination samples those routes, while the original CallOnly
+path checks them on each call. Integer self-tail polling alone therefore does
+not prove equivalent admission for this loop. Retain the original tail gate
+until an equivalent live guard is proved. A scalar decrement and Move span
+after CallExt could remove intermediate callbacks, but retaining the effect,
+frame and tail boundaries leaves its whole-loop profitability unestablished.
+
 Any changed helper graph or scalar publication context needs a distinct
 private product identity and loader receipts. ABI 3.0 commits to per-site
 thunks and does not define scalar-frame publication. ABI 3.1 was rejected and
