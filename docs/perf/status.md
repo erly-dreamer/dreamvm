@@ -249,9 +249,29 @@ strict round-trip oracle or establish complete ETF performance. Logs, raw
 counter files and staged fixtures remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/etf-phase-evidence-20261011/`.
 
+The two phase instruction counts sum to 98.036 B, compared with 286.300 B in
+the earlier full ETF row. This is context only: that row used a separate,
+unrestricted-CPU campaign, so the totals do not identify the work left outside
+the phases or attribute it to copying.
+
+One focused `decode_only(500)` caller capture reused the existing default-feature
+frame-pointer executable and returned `{85316,500,true}` with 4,000 samples
+and no loss. Its inclusive tree puts 34.13% in a root-inventory collection
+branch and 29.35% in `SelectedEtfContinuation::resume`; within the continuation,
+14.44% is recipe planning/build and 6.61% is the ETF decode session. These
+nested percentages must not be added. The capture does not expose a separate
+`copy_binary_window` branch. Its ETF BIF and parser sources match the current
+path, but its term-storage build code predates the current source, so the GC
+and build shares are not qualified for current attribution. This profile does
+not support a copy optimization choice.
+
 The copied binary, fixtures, scripts, toolchain resolution, and raw outputs
 remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/shared-generation-2f1f826d7/`.
+
+The first normal-Executor generated-region law returns the expected result but
+fails its generated-entry assertion. It therefore does not establish generated
+effects or a native backedge; the entry route remains under diagnosis.
 
 The prior integrated scoped-term-control executable measured 77.341 s for
 rebuild, 6.010 s for no-op and 0.133 s for boot proxy, against OTP at 0.351 s,

@@ -340,20 +340,29 @@ equality. The candidate could restart from the original roots if collection
 followed each pending slice; it did not establish a whole-row gain. Compiler
 map/equality callers and service frequency remain unresolved.
 
-**Next bounded measurement:** the current 8.99-percent ETF codec continuation
-combines encoding, decoding and result-plan construction. The opt-in
-`etf_encode` and `etf_decode` rows split those phases over the same nested term;
-decoder includes one setup encode. The encoder consumes the encoded size and
-ETF prefix; the decoder consumes the result's top-level shape. These controls
-are not full-fidelity checks; `run/1` remains the strict CRC and equality
-oracle. Each should return `{85316,500,true}` at the default iteration count
-on pinned OTP. The selected decoder copies the rooted binary into bounded
-windows, parses a term-build recipe, then builds under its root inventory. Only
-if decoding is a material share should the rooted-binary to parser-input copy
-boundary be investigated. The historical full ETF row is 469.923 billion
-current instructions versus 12.773 billion pre-arc; phase measurements do not
-predict recovery of that gap. See the
-[full ETF campaign](runs/c1-c3-broader-runtime-2026-10-11.md#etf-full-authored-row).
+**Bounded phase result:** the strict one-iteration `run/1` oracle returned
+`{85316,2588744882,true}` on DREAM and pinned OTP. Three-repeat `+S1` phase
+rows at 500 iterations returned `{85316,500,true}` for both encoder and
+decoder. The decoder includes one setup encode. It is a material separate
+operation in the phase counter row, but the earlier 8.99-percent inclusive
+codec share combines encoding, decoding and result-plan construction. The
+phase checks only verify the encoder's size and ETF prefix, or the decoder's
+top-level shape; they do not replace the strict CRC and equality oracle. Exact
+counter and raw task-clock qualifications are in the
+[performance status](status.md).
+
+A focused `decode_only(500)` frame-pointer capture returned the same phase
+answer with 4,000 samples and no loss. Its older runtime places 29.35 percent
+inclusive in the ETF continuation, including 14.44 percent in recipe planning
+and build and 6.61 percent in the ETF decode session. A root-inventory GC
+branch accounts for 34.13 percent inclusive. These nested shares are not
+additive. The selected `binary_to_term` continuation and ETF parser are
+unchanged, but the captured term-storage build predates the current source.
+The profile does not expose a separate `copy_binary_window` branch and cannot
+qualify current build or GC cost. It does not select a copy optimization. The
+historical full ETF row is 469.923 billion current instructions versus 12.773
+billion pre-arc; the phase measurement does not predict recovery of that gap.
+See the [full ETF campaign](runs/c1-c3-broader-runtime-2026-10-11.md#etf-full-authored-row).
 
 **Stop condition:** keep the rejected cursor cut closed without a holder-root
 law proving progress when collection follows each pending slice. Keep broader
