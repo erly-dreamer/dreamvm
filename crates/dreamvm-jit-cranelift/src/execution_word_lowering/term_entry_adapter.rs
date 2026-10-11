@@ -19,10 +19,10 @@ use dreamvm_native_statepoint::TermControlPlan;
 /// The helper borrows exactly the contexts supplied to this entry.
 /// Its source, debit and poll inputs are independently joined before codegen.
 pub(crate) type TermOperationHelper =
-    for<'outer, 'services, 'scope, 'loan, 'heap, 'plan> extern "C" fn(
+    for<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan> extern "C" fn(
         *mut TermRuntimePrefix<'outer>,
         *const TermCodePrefix<'plan>,
-        *mut TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan>,
+        *mut TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>,
         u32,
         u32,
         u32,
@@ -43,13 +43,14 @@ pub(crate) struct TermCodePrefix<'plan> {
 }
 
 #[repr(C)]
-pub(crate) struct TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan> {
+pub(crate) struct TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan> {
     pub(crate) header: AbiHeader,
     pub(crate) lender: &'outer mut NativeTermControlInvocationScope<
         'services,
         'scope,
         'loan,
         'heap,
+        'dispatch,
         'plan,
         LatencyPolicy,
     >,
@@ -57,7 +58,7 @@ pub(crate) struct TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan
     pub(crate) source_ordinal: u32,
 }
 
-type ConcreteFrame = TermFramePrefix<'static, 'static, 'static, 'static, 'static, 'static>;
+type ConcreteFrame = TermFramePrefix<'static, 'static, 'static, 'static, 'static, 'static, 'static>;
 
 pub(crate) struct TermPrefixGeometry {
     pub(crate) runtime: AbiLayout,

@@ -10,10 +10,10 @@ pub(crate) struct TermInvocationResult {
     pub(crate) output: Option<NativeTermControlInvocationEscape>,
 }
 
-extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan>(
+extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
     runtime: *mut TermRuntimePrefix<'outer>,
     code: *const TermCodePrefix<'plan>,
-    frame: *mut TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'plan>,
+    frame: *mut TermFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>,
     ordinal: u32,
     debit: u32,
     poll: u32,
@@ -75,7 +75,7 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'plan>(
     clippy::too_many_arguments,
     reason = "retain the original scoped ABI lifetime extents"
 )]
-pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan>(
+pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
     text: Option<&crate::safe_artifact_loader::TextArtifact>,
     packet: &'plan TermControlPlan,
     scope: &mut dreamvm_interp::NativeTermControlInvocationScope<
@@ -83,6 +83,7 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan>(
         'scope,
         'loan,
         'heap,
+        'dispatch,
         'plan,
         dreamvm_interp::LatencyPolicy,
     >,
@@ -123,7 +124,7 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan>(
         header: AbiHeader::new(
             AbiKind::NATIVE_FRAME,
             AbiVersion::new(3, 0),
-            AbiLayout::of::<TermFramePrefix<'_, '_, '_, '_, '_, '_>>(),
+            AbiLayout::of::<TermFramePrefix<'_, '_, '_, '_, '_, '_, '_>>(),
         ),
         lender: scope,
         source_ordinal,
@@ -135,7 +136,7 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan>(
         let entry: unsafe extern "C" fn(
             *mut TermRuntimePrefix<'_>,
             *const TermCodePrefix<'_>,
-            *mut TermFramePrefix<'_, '_, '_, '_, '_, '_>,
+            *mut TermFramePrefix<'_, '_, '_, '_, '_, '_, '_>,
         ) -> u32 = core::mem::transmute(entry.as_ptr());
         entry(&mut runtime, &code, &mut frame)
     };

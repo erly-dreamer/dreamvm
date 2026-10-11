@@ -188,12 +188,13 @@ impl<'store> SelectedNativeRunLease<'store> {
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_interp::TermControlPlan,
-        callback: impl for<'services, 'source, 'loan, 'term> FnOnce(
+        callback: impl for<'services, 'source, 'loan, 'term, 'dispatch> FnOnce(
             &mut dreamvm_interp::NativeTermControlInvocationScope<
                 'services,
                 'source,
-                'loan,
+                'dispatch,
                 'term,
+                'loan,
                 'plan,
                 crate::LatencyPolicy,
             >,
@@ -320,12 +321,13 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_interp::TermControlPlan,
-        callback: impl for<'services, 'source, 'loan, 'term> FnOnce(
+        callback: impl for<'services, 'source, 'loan, 'term, 'dispatch> FnOnce(
             &mut dreamvm_interp::NativeTermControlInvocationScope<
                 'services,
                 'source,
                 'loan,
                 'term,
+                'dispatch,
                 'plan,
                 crate::LatencyPolicy,
             >,

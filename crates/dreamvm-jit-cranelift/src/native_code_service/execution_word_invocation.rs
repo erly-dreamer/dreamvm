@@ -733,7 +733,7 @@ fn run_term<'store>(
     SelectedNativeRunResult::new(lease, outcome)
 }
 #[cfg(feature = "scoped-term-control-jit")]
-fn execute_term<'services, 'scope, 'loan, 'heap, 'plan>(
+fn execute_term<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
     artifact: &SelectedArtifactOwner,
     packet: &'plan dreamvm_native_statepoint::TermControlPlan,
     scope: &mut dreamvm_interp::NativeTermControlInvocationScope<
@@ -741,6 +741,7 @@ fn execute_term<'services, 'scope, 'loan, 'heap, 'plan>(
         'scope,
         'loan,
         'heap,
+        'dispatch,
         'plan,
         dreamvm_interp::LatencyPolicy,
     >,

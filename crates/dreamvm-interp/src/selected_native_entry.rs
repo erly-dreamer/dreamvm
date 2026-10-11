@@ -671,9 +671,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
 impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     /// Run one term operation through this loan's current heap context.
     ///
-    /// The slot-backed form reuses ProcessBifCtx's ProcessTermContext and
-    /// therefore the same heap lender as ResidentOps. The direct form remains
-    /// the integer ABI path and creates only its operation-local view.
+    /// The Direct form borrows its original heap scope to create this
+    /// operation-local term view. Slot-backed term control uses the separate
+    /// context loan and reborrows its existing ProcessTermContext.
     #[doc(hidden)]
     pub(super) fn with_term_context<R>(
         &mut self,
