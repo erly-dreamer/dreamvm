@@ -1527,7 +1527,7 @@ fn native_generation_admission_revalidation_tracks_exact_live_route() {
         .revalidate_native_generation_admission(
             &old_callable,
             &admission,
-            _foreign_backend.prepare_generation_join(),
+            backend.prepare_generation_join(),
         )
         .unwrap_err();
     assert_eq!(refusal.reason, NativeGenerationBindingRejection::ForeignService);
