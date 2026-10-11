@@ -917,17 +917,24 @@ External logs, summary and hashes are under
 The adjacent candidate and comparator manifests record source and binary
 identities. No raw perf output is tracked in Git.
 
-The next bounded candidate removes repeated current-owner directory discovery
-by retaining the canonical arrival-cell pin for one lexical resident scope.
-Each observation still reads fresh locked phase, generation, route epoch and
-home; Store ownership and peer admission checks remain unchanged. Its focused
-migration/close law and existing Store/send laws pass. Performance is not yet
-qualified. Compare matched ordinary release products immediately before and
-after this cut on the same ring and gen_server inputs above, with three
-interleaved pairs. Retain only if median paired total CPU improves by at least
-5% on both rows, with no paired regression above 2%. Otherwise delete the cut
-without further repeats or profiling. This decision does not qualify the
-full maintained basket or restore the overall performance ceiling.
+The canonical current-row pin trial is also rejected and deleted. It removes
+repeated current-owner directory discovery while preserving fresh locked
+phase, generation, route epoch and home checks. Focused migration/close and
+existing Store/send laws pass, but matched ordinary release measurements
+do not provide a useful CPU gain on the same inputs above:
+
+| Pair | Ring total CPU, parent to candidate | Gen_server total CPU, parent to candidate |
+| --- | --- | --- |
+| First | 6.286940 s to 6.358550 s (+1.14%) | 33.077610 s to 33.045580 s (-0.10%) |
+| Second | 6.339580 s to 6.348230 s (+0.14%) | 33.038160 s to 33.896890 s (+2.60%) |
+
+These completed runs exit successfully with pinned OTP answer checks. The
+pre-recorded retain rule requires at least 5% median paired CPU improvement
+on both rows and no paired regression above 2%. The second gen_server pair
+violates the latter condition, so another pair cannot rescue the candidate.
+The screen stops early without further candidate runs or profiling. This
+rejects the cut; it does not establish a precise regression estimate, qualify
+the full maintained basket or restore the overall performance ceiling.
 
 Sources: [ordinary Dispatcher send](../../crates/dreamvm-interp/src/lib.rs),
 [complete local transaction](../../crates/dreamvm-sched/src/process_kernel.rs),
