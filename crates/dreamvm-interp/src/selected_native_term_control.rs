@@ -26,7 +26,11 @@ pub enum NativeTermControlResult {
     Return(NativeTermReturnRequest),
     /// A completed external call changed the current bytecode owner or source.
     /// Retire this generated suffix and continue from the published state.
-    AfterEffectHandoff,
+    AfterEffectHandoff {
+        /// Preserve a target-entry request created after its caller frame and
+        /// current owner were published, so the scheduler can accept it once.
+        pending: Option<InterpError>,
+    },
 }
 
 fn charge_and_poll_term_site<P: SchedulingPolicy>(
@@ -1328,8 +1332,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             Ok(NativeCallExtDispatchOutcome::Completed { next_ip }) => {
                 Ok(NativeTermControlResult::Completed { next_ip })
             }
-            Ok(NativeCallExtDispatchOutcome::Handoff) => {
-                Ok(NativeTermControlResult::AfterEffectHandoff)
+            Ok(NativeCallExtDispatchOutcome::Handoff { pending }) => {
+                Ok(NativeTermControlResult::AfterEffectHandoff { pending })
             }
             Ok(NativeCallExtDispatchOutcome::Pending(error)) => {
                 Ok(NativeTermControlResult::Pending(error))
@@ -1442,7 +1446,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 Ok(NativeTermControlResult::Completed { next_ip })
             }
             NativeZeroFrameDispatchOutcome::Handoff => {
-                Ok(NativeTermControlResult::AfterEffectHandoff)
+                Ok(NativeTermControlResult::AfterEffectHandoff { pending: None })
             }
             NativeZeroFrameDispatchOutcome::Yield => {
                 Ok(NativeTermControlResult::BudgetBeforeInstruction)
@@ -1704,7 +1708,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 }
             }
             NativeTermControlResult::Return(_) => NativeTermControlStep::Return,
-            NativeTermControlResult::AfterEffectHandoff => {
+            NativeTermControlResult::AfterEffectHandoff { .. } => {
                 NativeTermControlStep::AfterEffectHandoff
             }
             NativeTermControlResult::BudgetBeforeInstruction => NativeTermControlStep::Yield,

@@ -269,7 +269,7 @@ pub struct NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P: SchedulingPoli
 
 pub(super) enum NativeCallExtDispatchOutcome {
     Completed { next_ip: usize },
-    Handoff,
+    Handoff { pending: Option<InterpError> },
     Pending(InterpError),
 }
 
@@ -1393,6 +1393,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     }
                 }
             }
+            Err(InterpError::NativeLocalCallEntryRequested(target_request)) => {
+                if self.native_call_ext_target_entry_handoff_is_valid(
+                    request,
+                    source,
+                    success_ip,
+                    &target_request,
+                ) {
+                    return Ok(NativeCallExtDispatchOutcome::Handoff {
+                        pending: Some(InterpError::NativeLocalCallEntryRequested(target_request)),
+                    });
+                }
+                return Ok(NativeCallExtDispatchOutcome::Pending(
+                    InterpError::NativeLocalCallEntryRequested(target_request),
+                ));
+            }
             Err(error) => return Ok(NativeCallExtDispatchOutcome::Pending(error)),
         };
         if matches!(step, DispatchStep::Continue) {
@@ -1419,7 +1434,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 });
             if same_owner && next_ip == success_ip && original_holder_remains {
                 if signal_drained {
-                    return Ok(NativeCallExtDispatchOutcome::Handoff);
+                    return Ok(NativeCallExtDispatchOutcome::Handoff { pending: None });
                 }
                 self.process
                     .native_local_call
@@ -1430,7 +1445,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Ok(NativeCallExtDispatchOutcome::Completed { next_ip });
             }
             if next_ip != source.offset.index() || !same_owner || !original_holder_remains {
-                return Ok(NativeCallExtDispatchOutcome::Handoff);
+                return Ok(NativeCallExtDispatchOutcome::Handoff { pending: None });
             }
             unreachable!("a completed CallExt must advance or transfer its execution owner");
         }
@@ -1443,6 +1458,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Err(error) => Ok(NativeCallExtDispatchOutcome::Pending(error)),
             Ok(_) => unreachable!("CallExt cannot return the process from op_return"),
         }
+    }
+
+    fn native_call_ext_target_entry_handoff_is_valid(
+        &self,
+        caller_request: &NativeLocalCallEntryRequest,
+        source: InstructionSource,
+        success_ip: usize,
+        target_request: &NativeLocalCallEntryRequest,
+    ) -> bool {
+        let Some(frame) = self.process.call_stack.last() else {
+            return false;
+        };
+        !target_request.is_return_resume()
+            && target_request.kind() == NativeLocalCallKind::Call
+            && target_request.entry_ip() == self.process.ip
+            && !caller_request.same_invocation(target_request)
+            && self
+                .process
+                .validate_native_local_call_entry_for_owner(target_request, self.cur_module.owner())
+                .is_ok()
+            && source.offset.index().checked_add(1) == Some(success_ip)
+            && frame.return_ip == success_ip
+            && frame
+                .return_module
+                .as_ref()
+                .is_some_and(|owner| caller_request.owner.same_owner(owner))
     }
 
     fn dispatch_native_zero_frame(
