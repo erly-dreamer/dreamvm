@@ -337,6 +337,24 @@ artifacts remain under
 `/home/devuser/dream-main-disk/tmp/smallvec-parser-cpu-screen-20261011/` and
 are not committed. The full two-hundred-pass parser row remains unqualified.
 
+### BsMatch execution boundary
+
+The interpreter settlement passes one qualified source through command
+evaluation and cohort preparation, then commits the fitting context and
+extracted values together ([settle_running_bs_match](../../../crates/dreamvm-interp/src/lib.rs),
+[source-tail builder](../../../crates/dreamvm-term/src/execution_word/region_set/storage.rs)).
+There is no repeated per-command source projection to remove in that path;
+the interpreter still repeats one source qualification and result transaction
+per `BsMatch`. Cranelift emits one helper call per IR `BsMatch`
+([compiler](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)). The
+recursive consumers in [the parser fixture](../../../crates/dreamvm-test-fixtures/sources/subsys_binparse.erl)
+and [the native bit-match fixture](../../../crates/dreamvm-test-fixtures/sources/jit_bitmatch.erl)
+show this shape, but source support does not prove which route the full parser
+run activates. Revisit only after generic native loop entry is complete. Any
+future owning loop must retain the original roots, reduction polls, and failure
+and deoptimization behavior. This source trace alone does not authorize a
+parser campaign.
+
 ## Full boot is a separate expensive subject
 
 The current `erl +S 1 -noshell -eval 'halt(0).'` baseline uses 7.464 B
