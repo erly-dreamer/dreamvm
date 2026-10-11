@@ -499,47 +499,39 @@ requires every live X argument to be Small. The selected
 lowers the integer body only. It therefore does not deopt once per append
 from generated code; it remains on the bytecode path from entry. The general
 [static compiler's older nil-RHS append helpers](../../crates/dreamvm-jit-cranelift/src/compiler.rs)
-are not the selected production integer provider, and the selected
-[term-control operation set](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
-has no `CallExt` operation. Neither helper proves a current native route.
+are not the selected production integer provider. The scoped term-control
+path now has a generic non-tail `CallExt` route through the original
+Dispatcher. Its focused real-fixture law observes one generated caller
+invocation, one completed `CallExt`, and the expected result, but its
+after-effect handoff assertion still fails. The zero-slot route is therefore
+not qualified for handoff or performance, and neither helper proves a current
+loop route.
 
 The remaining structural boundary is term-rooted complete-loop admission.
-The bounded candidate is a generic `CallExt` operation in the existing scoped
-term-control ABI 3.0 plan, emitter and original interpreter lender. Its
-demonstrated target is generated source control replacing repeated
-interpreter instruction decode and dispatch. A future per-loan qualification
-could bind the exact CallExt site and selected BIF row once, with the loaded
-table and generation checked at entry. The BIF body, its per-call cost, and
-dynamic trace, hook, breakpoint and epoch gates still run each visit. Current
-`consume_site` re-runs `qualify_site` per visit, and no current bridge proves
-that destination/BIF lookup or call admission setup is removed; do not count
-those as savings yet. This extends the current operation set, not the ordinary
-interpreter completion cut described earlier, and adds no product or artifact
-authority.
+The generic `CallExt` operation runs through the original scoped term-control
+plan, emitter, interpreter lender, and Dispatcher. Its demonstrated target is
+generated source control replacing repeated interpreter instruction decode
+and dispatch. A future per-loan qualification could bind the exact CallExt
+site and selected BIF row once, with the loaded table and generation checked
+at entry. The BIF body, its per-call cost, and dynamic trace, hook, breakpoint
+and epoch gates still run each visit. Current `consume_site` re-runs
+`qualify_site` per visit, and no current bridge proves that destination/BIF
+lookup or call admission setup is removed; do not count those as savings yet.
+This extends the current operation set, not the ordinary interpreter
+completion cut described earlier, and adds no product or artifact authority.
 Owners are the [source plan](../../crates/dreamvm-native-statepoint/src/term_control.rs),
 [emitter](../../crates/dreamvm-jit-cranelift/src/execution_word_lowering/term_control.rs),
 and [lender operations](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
 with ordinary call behavior in [`lib.rs`](../../crates/dreamvm-interp/src/lib.rs);
 ADR 0054 and these crate scopes govern the cut.
 
-The scheduler resumes `pending_native_execution` before constructing the
-`ProcessBifCtx` used by `Dispatcher`. The term continuation now conditionally
-creates a `ProcessTermContext` over the slot's heap scope and reborrows that
-sole scope through a higher-ranked callback for native term resume. The borrow
-ends before scheduler settlement and retirement. Integer continuations keep
-the direct heap-scope path, so they do not construct this context. If ordinary
-dispatch follows retirement, it creates a fresh sequential context over the
-same process heap authority; the native context is not reused. This establishes
-the narrow single-owner heap reborrow for term-control resume.
-
-The generic BIF join remains unresolved. The context-aware native entry does
-not yet receive the `ProcessBifCtx`, `ResidentOps`, process-BIF table or other
-slot services consumed by ordinary selected BIF dispatch. Also, the current
-scope borrow excludes `ResidentOps` access through that `ProcessTermContext`
-for the duration of the callback. The per-operation BIF service and heap
-borrowing path must be defined before a `CallExt` operation can be enabled;
-otherwise it declines before debit or callback. No `CallExt` operation or
-performance result is selected here.
+Cold term entry now runs against the original Dispatcher and slot
+`ProcessBifCtx`, whether or not the task already has a lexical workspace. It
+borrows the process heap and `ResidentOps` for each term operation, then
+releases those borrows before BIF services run. Dispatcher ownership, ordered
+preflight, callback attribution, and scheduler settlement remain on their
+existing paths. This makes the generic `CallExt` operation reachable; the
+focused handoff law above still has to pass before the route is qualified.
 
 Keep trace, interception, breakpoint, epoch and admission checks before the
 callback. Bind the source debit to `StandardCost::cost(CallExt)` and charge it
@@ -555,15 +547,30 @@ committed effect is never replayed; if a route cannot provide that exit, it
 must decline before callback entry. No term words cross the native ABI, and
 no heap loan survives suspension.
 
-The `callext_bif_loop:run/2` fixture also needs generic self-tail `CallOnly`
-transfer and a backward edge. Today's plan refuses backward edges and seats
-`CallOnly` for ordinary dispatch before its debit, so adding `CallExt` alone
-does not qualify this full loop. Preserve its tail-call gates and hooks; do not
-add an append-specific opcode. Use the pinned BEAM fixture and maintained
-200-million-iteration row. Require its exact OTP answer, callback-once, debit,
-exit and no-replay behavior, plus a repeatable full-row gain that meets ADR
-0054's performance gate. Otherwise reject the region. Historical loss
-identifies missing capability, not recoverable CPU share.
+The next complete native region is the pinned `callext_bif_loop:run/2` shape:
+`IsInteger`, `IsGe`, `GcBif2` decrement, `Allocate 1`, moves through Y0,
+non-tail `CallExt erlang:'++'/2`, and the lowered atomic `Deallocate 1` plus
+`CallOnly` self-tail edge. Today's plan admits only zero-slot frames, has no
+generic `IsInteger`, `IsGe`, or `GcBif2` operation, refuses backward edges,
+and seats `CallOnly` for ordinary dispatch. Add these as one generic
+same-function loop cut in the existing term-control plan and emitter; an
+isolated frame or backedge opcode cannot execute this fixture. Reuse the
+[existing `IntegerRecursionInitialization` proof](../../crates/dreamvm-native-statepoint/src/integer_recursion_initialization.rs)
+and the [lowered `call_last` provenance law](../../crates/dreamvm-ir/tests/lower_tests.rs)
+rather than adding parallel initialization or lowering authorities.
+
+The loop must keep Y0 as a moving root through the BIF, collection, and any
+suspension; preserve the original guard-failure and decrement-error paths; and
+charge and poll each source operation and selected BIF cost exactly once.
+Bind immutable source and selected-BIF qualification once per original loan,
+while retaining dynamic trace, intercept, breakpoint, and epoch checks on
+every `CallExt`. The self-tail edge must preserve lowered deallocate/call
+provenance and return to the same loan without per-iteration Task entry or
+rebinding. Use the real fixture to prove repeated execution, exact result,
+callback/debit counts, roots, and no replay. Only then measure the maintained
+200-million-iteration row against ADR 0054's performance gate. The current
+zero-slot handoff failure blocks this loop cut; historical loss identifies
+missing capability, not recoverable CPU share.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
