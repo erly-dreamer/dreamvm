@@ -17,6 +17,9 @@ pub enum NativeExecutionProduct {
     /// Scoped canonical term-control product with native ABI 3.0.
     /// Invocation remains gated independently from artifact inspection.
     ScopedTermControlAbi30,
+    /// Scoped whole counter-loop product with native ABI 3.2.
+    /// This is a distinct private experiment identity, not an ABI 3.0 extension.
+    ScopedCounterLoopAbi32,
 }
 
 impl NativeExecutionProduct {
@@ -28,6 +31,7 @@ impl NativeExecutionProduct {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
             Self::ExecutionWordIntegerAbi20 => AbiVersion::new(2, 0),
             Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
+            Self::ScopedCounterLoopAbi32 => AbiVersion::new(3, 2),
         }
     }
 
@@ -36,6 +40,7 @@ impl NativeExecutionProduct {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
             Self::ExecutionWordIntegerAbi20 => 2,
             Self::ScopedTermControlAbi30 => 3,
+            Self::ScopedCounterLoopAbi32 => 5,
         }
     }
 
@@ -44,6 +49,7 @@ impl NativeExecutionProduct {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
             2 => Some(Self::ExecutionWordIntegerAbi20),
             3 => Some(Self::ScopedTermControlAbi30),
+            5 => Some(Self::ScopedCounterLoopAbi32),
             _ => None,
         }
     }
@@ -59,7 +65,8 @@ mod tests {
         match product {
             NativeExecutionProduct::LegacyOwningAbi12 => {}
             NativeExecutionProduct::ExecutionWordIntegerAbi20
-            | NativeExecutionProduct::ScopedTermControlAbi30 => {
+            | NativeExecutionProduct::ScopedTermControlAbi30
+            | NativeExecutionProduct::ScopedCounterLoopAbi32 => {
                 panic!("historical identity changed")
             }
         }
@@ -79,6 +86,14 @@ mod tests {
             3
         );
         assert_eq!(
+            NativeExecutionProduct::ScopedCounterLoopAbi32.abi_version(),
+            AbiVersion::new(3, 2)
+        );
+        assert_eq!(
+            NativeExecutionProduct::ScopedCounterLoopAbi32.artifact_discriminant(),
+            5
+        );
+        assert_eq!(
             NativeExecutionProduct::from_artifact_discriminant(3),
             Some(NativeExecutionProduct::ScopedTermControlAbi30)
         );
@@ -86,6 +101,10 @@ mod tests {
             NativeExecutionProduct::from_artifact_discriminant(4),
             None,
             "the rejected ABI 3.1 identity remains unrecognized"
+        );
+        assert_eq!(
+            NativeExecutionProduct::from_artifact_discriminant(5),
+            Some(NativeExecutionProduct::ScopedCounterLoopAbi32)
         );
     }
 }

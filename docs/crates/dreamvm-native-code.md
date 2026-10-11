@@ -51,6 +51,13 @@ plan, layout and complete object before service admission. This metadata
 boundary grants no invocation or default feature forwarding. The scoped
 bridge and its publication qualification remain separate activation gates.
 
+The passive `ScopedCounterLoopAbi32` identity adds a separate persistent key
+branch and function roles for the maintained whole-loop experiment. Manifest
+decoding recognizes the identity, but validation returns a typed unsupported
+product until the complete plan, emitted graph, loader commitment, and runtime
+consumer are connected. The identity does not change ABI 3.0 or activate native
+execution.
+
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is

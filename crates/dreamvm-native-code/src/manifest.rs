@@ -911,20 +911,28 @@ impl ArtifactManifest {
 
     fn validate_integer_product(&self) -> Result<(), ArtifactManifestError> {
         use crate::NativeExecutionProduct;
-        let word_role = |role| {
+        let selected_product_role = |role| {
             matches!(
                 role,
                 NativeFunctionRole::ExecutionWordIntegerEntry
                     | NativeFunctionRole::ExecutionWordIntegerBody
+                    | NativeFunctionRole::ScopedCounterLoopEntry
+                    | NativeFunctionRole::ScopedCounterLoopBody
+                    | NativeFunctionRole::ScopedCounterLoopCallExtThunk
             )
         };
         match self.key.dimensions().product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {}
+            NativeExecutionProduct::ScopedCounterLoopAbi32 => {
+                return Err(ArtifactManifestError::UnsupportedProduct(
+                    NativeExecutionProduct::ScopedCounterLoopAbi32,
+                ));
+            }
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
                     .iter()
-                    .any(|definition| word_role(definition.identity.role()))
+                    .any(|definition| selected_product_role(definition.identity.role()))
                 {
                     return Err(ArtifactManifestError::IntegerProductGraph);
                 }
@@ -995,6 +1003,9 @@ impl ArtifactManifest {
                 NativeFunctionRole::ScopedTermControlEntry
                     | NativeFunctionRole::ScopedTermControlBody
                     | NativeFunctionRole::ScopedTermControlOperationThunk
+                    | NativeFunctionRole::ScopedCounterLoopEntry
+                    | NativeFunctionRole::ScopedCounterLoopBody
+                    | NativeFunctionRole::ScopedCounterLoopCallExtThunk
             )
         };
         let (entry_role, body_role, thunk_role) = match self.key.dimensions().product {
@@ -1007,6 +1018,11 @@ impl ArtifactManifest {
                     NativeFunctionRole::ScopedTermControlBody,
                     NativeFunctionRole::ScopedTermControlOperationThunk,
                 )
+            }
+            crate::NativeExecutionProduct::ScopedCounterLoopAbi32 => {
+                return Err(ArtifactManifestError::UnsupportedProduct(
+                    crate::NativeExecutionProduct::ScopedCounterLoopAbi32,
+                ));
             }
             crate::NativeExecutionProduct::LegacyOwningAbi12
             | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
@@ -1563,6 +1579,9 @@ impl<'a> ManifestDecoder<'a> {
             9 => NativeFunctionRole::ScopedTermControlEntry,
             10 => NativeFunctionRole::ScopedTermControlBody,
             11 => NativeFunctionRole::ScopedTermControlOperationThunk,
+            12 => NativeFunctionRole::ScopedCounterLoopEntry,
+            13 => NativeFunctionRole::ScopedCounterLoopBody,
+            14 => NativeFunctionRole::ScopedCounterLoopCallExtThunk,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",
@@ -1860,6 +1879,31 @@ mod tests {
             Vec::new(),
         )
         .expect("closed leaf manifest")
+    }
+
+    #[test]
+    fn legacy_product_rejects_scoped_counter_loop_roles() {
+        for role in [
+            NativeFunctionRole::ScopedCounterLoopEntry,
+            NativeFunctionRole::ScopedCounterLoopBody,
+            NativeFunctionRole::ScopedCounterLoopCallExtThunk,
+        ] {
+            let mut manifest = manifest(false);
+            manifest.definitions[0].identity = NativeFunctionIdentity::new(2, role);
+
+            assert!(matches!(
+                manifest.validate_integer_product(),
+                Err(ArtifactManifestError::IntegerProductGraph)
+            ));
+            assert!(matches!(
+                manifest.validate_scoped_term_product(),
+                Err(ArtifactManifestError::ScopedTermProductGraph)
+            ));
+            assert!(matches!(
+                manifest.validate(),
+                Err(ArtifactManifestError::IntegerProductGraph)
+            ));
+        }
     }
 
     fn truncated_with_count(bytes: &[u8], offset: usize, count: usize) -> Vec<u8> {
