@@ -7203,7 +7203,7 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_deleted_modules,
                                     Some(operand_materialization_elapsed),
                                 );
                             }
@@ -7217,7 +7217,7 @@ impl Scheduler {
                                     }),
                                     slot.take_default_message_wakes(),
                                     slot.take_default_signal_wakes(),
-                                    std::mem::take(slot.deleted_modules_scratch),
+                                    iteration_deleted_modules,
                                     Some(operand_materialization_elapsed),
                                 );
                             }
