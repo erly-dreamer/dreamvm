@@ -11348,7 +11348,8 @@ mod tests {
 
         let error = scheduler
             .activate_portable_module_batch(vec![Arc::clone(&module), module])
-            .expect_err("duplicate portable input must be rejected");
+            .err()
+            .expect("duplicate portable input must be rejected");
 
         assert!(matches!(
             error,
