@@ -51614,9 +51614,9 @@ enum PreparedLexicalSemanticSource<'source> {
 }
 
 impl PreparedLexicalSemanticSource<'_> {
-    fn rooted_small_cons_heads_equal(
+    fn rooted_small_cons_heads_equal<'right>(
         &self,
-        right_source: &Self,
+        right_source: &PreparedLexicalSemanticSource<'right>,
         left: PreparedLexicalSemanticObjectLocus,
         right: PreparedLexicalSemanticObjectLocus,
     ) -> Result<Option<bool>, PersistentMapRejection> {
