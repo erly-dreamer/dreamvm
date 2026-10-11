@@ -236,3 +236,163 @@ consumers. Do not delete its proven scalar emitter during the first generic
 cut. Once the new product actually subsumes that emitter with equal source,
 debit, root, lifetime and performance qualification, remove the duplicate
 entry/packet specialization directly rather than keep a runtime selector.
+
+## Bounded follow-on candidate: shared counter tail loop
+
+This is a candidate for an explicit ADR 0054 amendment, not part of the
+currently selected `ScopedTermControlAbi30` contract. ABI 2.0 remains closed
+to terms. The current ABI 3.0 plan rejects open frames, `CallExt`, and backward
+edges, and its invocation remains default-off. Do not change either contract
+or promote that feature by implementation alone.
+
+### Contract
+
+Admit only the complete generated `subsys_counters:add_loop/2` region: its
+zero-count return and nonzero self-tail loop. Recognize it from loaded
+`CompilerExecutionIr`, source actions, initialized-register proof, and the
+resolved BIF table entry, never from module or function name. The plan binds
+the original entry/backedge and `K = 0` edge, two-slot frame allocation, Y0/Y1
+moves, literal X1/X2 values, exact static `counters:add/3`, subtraction,
+deallocation, and tail target. Skip only semantic-free compiler markers.
+Prove no unmodeled branch, write, or effect enters the update interval or
+separates the update from its original no-fail continuation. Resolve the
+loaded BIF identity in the JIT; keep the generic statepoint crate BIF-free.
+Each productive backedge stays inside this generated region instead of
+escaping to interpreter call dispatch. Other uses of `counters:add/3` remain
+interpreted.
+
+Enter under the original `NativeLocalCallLoan`, process term scope, and
+production `RunLease`. Test `K = 0` before qualifying or inspecting `Ref`; it
+returns `ok` even for an invalid handle. For nonzero K, Y0 and Y1 are canonical
+roots only while the ordinary two-slot frame is allocated. The selected BIF
+receives X0/X1/X2 through checked `BifArgs` and the canonical BIF table route,
+preserving validation, bounds checks, atomic update, `ok`, and exception
+semantics. Ordinary deallocation removes the Y roots before `CallOnly`; X0/X1
+carry Ref and the next count over the tail edge, and the next iteration
+allocates a frame and saves them again. No native root bank, copied word, or
+pointer survives the loan. The selected BIF remains the sole update owner.
+
+Retain each original productive-iteration charge: one for `CallExt`, one for
+the selected BIF body, and one for `CallOnly`; `GcBif2`, moves, allocation, and
+deallocation cost zero. Do not hard-code the example's current BIF cost: use
+the exact loaded `BifTable` entry and checked `BifArgs` from the original term
+scope, then apply `P::COST_MULTIPLIER_NUMERATOR` and
+`P::COST_MULTIPLIER_DENOMINATOR` exactly as the selected interpreter route
+does. Charge `NativeCall` extra reductions once after selected dispatch, with
+the same scaling. Preserve `GcBif2`'s current zero fixed arithmetic baseline
+for `erlang:-/2`; do not substitute its ordinary call cost. Keep initial and
+final charges and every original poll and epoch check at the call boundaries.
+
+Preserve each call boundary's runtime hooks. `CallExt` retains selected-call
+trace, ordered interception, and breakpoint dispatch. `CallOnly` retains local
+call trace, breakpoint, save-calls, and callee admission. With no active hook,
+the loop stays in this generated region. If a live hook requires ordinary
+dispatch, exit at that exact source and paid phase: before the BIF for a
+`CallExt` hook, or after the completed effect at the `CallOnly` continuation.
+The latter must not replay the BIF. Before the BIF, only a nonzero Small count
+other than `FIXNUM_MIN` qualifies. Any unsupported value or failed
+qualification declines before the effect to the exact original source and
+paid phase, never raises early. For nonzero K, invalid handles and indices
+take the selected BIF's original pre-update exception path.
+
+The `FIXNUM_MIN` decline preserves integer semantics: in pinned OTP 29.0.5,
+`arith_instrs.tab` sends small-subtraction overflow to `BIF_sminus_2`, and
+`erl_arith.c::erts_mixed_minus` builds a bignum with `small_to_big`. DREAM's
+selected `erlang:-/2` path likewise builds a bignum when the small fast path
+overflows. Ordinary fallback therefore executes this iteration's counter
+update and subtraction once, with the subtraction producing a bignum. For an
+admitted count the decrement stays Small. After the atomic update, any later
+yield or epoch exit publishes canonical words, exact successor, and paid
+phase after the subtraction; resume cannot revisit the completed BIF. Settle
+terminal BIF results through the original exception path.
+
+The ABI 3.0 fingerprints do not describe this frame, effect, or loop. ADR
+0054 must select a distinct closed identity and plan/layout fingerprints
+before source implementation. Keep integer ABI 2.0 and the current scoped-term
+feature default-off. A changed ADR 0050 production route or any default
+opening needs its corresponding coordinated amendment and realistic evidence;
+this candidate alone grants no production promotion.
+
+If selected, keep implementation ownership to these boundaries:
+
+- `dreamvm-native-statepoint/src/term_control.rs` owns source-derived action
+  recognition and sealed per-site obligations;
+- `dreamvm-jit-cranelift/src/execution_word_lowering/term_control.rs`,
+  `execution_word_lowering/term_invocation.rs`,
+  `term_text_provider.rs`, and
+  `native_code_service/execution_word_invocation.rs` own generated control,
+  helper sites, packet production, and selected invocation;
+- `dreamvm-interp/src/selected_native_term_control.rs` and the paired
+  `selected_native_entry.rs` changes own original C1 roots, paid phases,
+  canonical BIF invocation, and fallback; the selected BIF body in
+  `dreamvm-bif-erlang/src/counters.rs` remains the sole update implementation;
+- `dreamvm-native-code/src/product.rs`, `abi.rs`, `artifact.rs`, `manifest.rs`,
+  and `text_artifact.rs`, plus
+  `dreamvm-jit-cranelift/src/safe_artifact_loader.rs`, own exact product and
+  object admission if its identity or encoded contract changes.
+
+Use the existing counter fixture and pinned fixture workflow. Do not add a
+benchmark-MFA route, selector, shadow owner, new unsafe authority, or
+per-iteration interpreter escape. No runtime implementation is authorized
+until the ADR amendment selects this contract.
+
+### Draft amendment to ADR 0054 (not adopted)
+
+The following text is for design review. ADR 0054 remains unchanged until the
+owner accepts an amendment.
+
+> **Proposed decision:** Select `ScopedTermControlCounterLoopAbi31` as the
+> distinct closed product for this bounded qualification, persistent
+> discriminator `4`, ABI `3.1`. Keep `ExecutionWordIntegerAbi20` unchanged.
+> Keep ABI 3.0's encoding and assigned meaning unchanged; it cannot qualify
+> this counter-loop plan and must not be retagged as ABI 3.1. ABI 3.1 consumes
+> only a source-derived complete counter loop plan under the original C1 term
+> and root lender; it adds no term bank, heap, generation, or execution
+> authority. Build it only behind the existing direct default-off
+> `scoped-term-control-jit` feature. Add no feature, runtime selector, or
+> shadow path, and do not enable the feature or promote production execution.
+>
+> Its plan fingerprint uses the distinct domain
+> `DREAM.term-control.counter-loop.plan.v1` followed by a zero byte. It binds
+> the loaded semantic execution, certified zero and nonzero edges, two-slot
+> frame lifetime, canonical Y0/Y1 roles, exact `counters:add/3` BIF identity
+> and selected implementation fingerprint, ordered source actions, loop
+> target, debit and poll phases, and post-effect resume successor. Its layout
+> fingerprint binds the actual ABI prefixes, helper signature, original
+> lender, canonical frame transition, and operation outcome meanings. Artifact
+> admission requires exact product, plan, and layout equality.
+>
+> The zero-count clause returns `ok` before inspecting or validating `Ref`.
+> For nonzero counts, the selected BIF validates the handle and index and
+> performs the sole atomic effect. The bounded generated path admits only a
+> nonzero Small countdown other than `FIXNUM_MIN`; unsupported values or
+> failed qualification decline to the interpreter at the exact original
+> source and paid phase. In particular, `FIXNUM_MIN - 1` is a bignum, not an
+> arithmetic exception. The ordinary interpreter performs `counters:add`
+> once, then the original subtraction builds that bignum.
+>
+> Each productive loop iteration retains the original `CallExt`, selected
+> BIF-body, and `CallOnly` charges and their required polls. The selected BIF
+> debit comes from its exact loaded `BifTable` entry and checked `BifArgs`;
+> apply `P::COST_MULTIPLIER_NUMERATOR` and
+> `P::COST_MULTIPLIER_DENOMINATOR`, then charge `NativeCall` extra reductions
+> once after dispatch with the same scaling. Preserve `GcBif2`'s zero fixed
+> arithmetic baseline for `erlang:-/2`. `CallExt` keeps selected-call trace,
+> ordered interception, and breakpoint dispatch. `CallOnly` keeps local-call
+> trace, breakpoint, save-calls, and callee admission. A live hook exits to
+> ordinary dispatch at its exact source and paid phase; a post-effect exit
+> cannot replay the BIF. Canonical Y roots
+> exist only during each allocated frame. Ordinary deallocation removes them;
+> X0/X1 carry the reference and next count across the tail edge, and the next
+> frame saves those values again. For admitted counts, the decrement stays in
+> the Small range, so the update is not followed by arithmetic failure before
+> the tail transfer. A later required poll or epoch exit publishes the exact
+> successor and paid phase, and cannot repeat the update.
+>
+> This amendment selects a default-off qualification target only. It grants
+> no production promotion. Keep invocation in the existing private audited
+> bridge, require the original C1/C3 owners and production `RunLease`, exact
+> fallback and no-replay proofs, pinned-OTP behavior, integrated checks, and
+> paired realistic performance evidence. Any default change requires a
+> separate evidence-backed decision under ADR 0009 and corresponding
+> amendments to other governing ADRs.
