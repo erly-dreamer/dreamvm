@@ -1252,7 +1252,7 @@ impl SchedulerId {
 
 /// Immutable exact-owner dispatch snapshot acquired from one scheduler VM.
 #[doc(hidden)]
-pub type ModuleDispatchSnapshot = Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>;
+pub type ModuleDispatchSnapshot = Arc<dreamvm_interp::ModuleDispatchTable>;
 type PlacementHomeResolver = Box<dyn Fn(&DreamPid) -> Option<usize> + Send + Sync>;
 
 struct SlotContextCache {
@@ -11231,6 +11231,13 @@ mod tests {
         let first = scheduler
             .activate_portable_module(Arc::new(first))
             .expect("the first generation joins both publication owners");
+        let held_reader = scheduler.acquire_current_dispatch_snapshot();
+        assert!(Arc::ptr_eq(
+            held_reader
+                .get(&name)
+                .expect("held reader has current code"),
+            &first
+        ));
         let first_lease = scheduler
             .env
             .code_server
@@ -11313,6 +11320,19 @@ mod tests {
             .acquire_current_for_dispatch(name.atom())
             .expect("the retry is callable current");
         assert!(Arc::ptr_eq(&callable, &retry));
+        assert!(Arc::ptr_eq(
+            held_reader
+                .get(&name)
+                .expect("old reader retains its published generation"),
+            &first
+        ));
+        let current_reader = scheduler.acquire_current_dispatch_snapshot();
+        assert!(Arc::ptr_eq(
+            current_reader
+                .get(&name)
+                .expect("current reader sees the replacement generation"),
+            &retry
+        ));
     }
 
     #[test]

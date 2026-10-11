@@ -1010,6 +1010,10 @@ funnel preserves native, intercept, and process-BIF precedence before ordinary
 CodeServer current generation. The process module table is only a compatibility
 fallback when no CodeServer is present; an old snapshot cannot execute deleted
 code, suppress autoload, or provide a target-module undefined-function hook.
+That immutable fallback uses fixed module-hash buckets under one snapshot root.
+Unchanged buckets are shared across publication, and a retained root keeps its
+owners alive for that reader. Bucket collisions can increase publication copy
+cost, while lookup performs one shard selection before the local map lookup.
 The dynamic direct-MFA family follows the same authority: `Apply`, `ApplyLast`,
 and the `erlang:apply/3` external entry classify the target as an exact current
 export, an exact current owner missing the export, or an absent module. A

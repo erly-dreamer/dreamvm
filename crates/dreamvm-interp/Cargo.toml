@@ -122,6 +122,7 @@ erly-erl-term = { workspace = true }
 erly-beam-format = { workspace = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
 imbl = { workspace = true }
+triomphe = { version = "0.1.16", default-features = false, features = ["std"] }
 # Inline-backed scratch buffer for the get_map_elements multi-key resolve
 # (dispatch/maps.rs). Same dep dreamvm-term already uses for inline tuples.
 smallvec = { version = "1", features = ["union"] }

@@ -76,6 +76,7 @@
 //! hooks and parked native frames are not part of this runtime boundary.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, RwLock};
 
 use dreamvm_atom_table::AtomTable;
@@ -1011,10 +1012,9 @@ pub struct ProcessBifCtx<'a> {
     /// (same as the atom table sharing pattern).
     ///
     /// OTP: the BEAM emulator has `code_ix` (current/old generation) plus
-    /// a per-module export table. DREAM's `Arc<HashMap>` is the single-
-    /// generation equivalent for v0.4.
-    pub module_table:
-        Option<Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    /// a per-module export table. DREAM's immutable `ModuleDispatchTable` is
+    /// the single-generation equivalent, with module-keyed shared buckets.
+    pub module_table: Option<Arc<ModuleDispatchTable>>,
     /// The node's runtime code server + search path (D1b).
     ///
     /// When `Some`, the dispatch loop intercepts `code:*` external calls
@@ -15127,8 +15127,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// OTP: the C BEAM uses absolute code pointers so closure resolution is
     /// implicit; the closure's `ErlFunEntry` already points at the right
     /// instruction. DREAM's module-relative IP needs an explicit table lookup.
-    pub module_table:
-        Option<Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    pub module_table: Option<Arc<ModuleDispatchTable>>,
     /// Code-generation epoch for this process's VM execution context.
     ///
     /// Scheduled processes receive the `Environment` handle at slot entry.
@@ -55446,6 +55445,137 @@ fn selected_application_env_value(
     }
 }
 
+const MODULE_DISPATCH_SHARD_COUNT: usize = 64;
+
+/// One immutable module-dispatch snapshot with shared module-keyed buckets.
+///
+/// Scheduler publications replace only buckets that contain changed module
+/// keys. Readers keep the snapshot root they acquired, and unchanged buckets
+/// remain shared with it.
+#[doc(hidden)]
+#[derive(Clone)]
+pub struct ModuleDispatchTable {
+    buckets: [Option<triomphe::Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>;
+        MODULE_DISPATCH_SHARD_COUNT],
+    len: usize,
+}
+
+impl Default for ModuleDispatchTable {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| None),
+            len: 0,
+        }
+    }
+}
+
+impl ModuleDispatchTable {
+    /// Look up one exact module key.
+    #[doc(hidden)]
+    pub fn get(&self, module: &AtomIndex) -> Option<&Arc<ActivatedExecutionModule>> {
+        self.buckets[dispatch_shard(module)].as_deref()?.get(module)
+    }
+
+    /// Whether this snapshot contains one exact module key.
+    #[doc(hidden)]
+    pub fn contains_key(&self, module: &AtomIndex) -> bool {
+        self.get(module).is_some()
+    }
+
+    /// Number of module keys in this snapshot.
+    #[doc(hidden)]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Iterate over all activated owners in this snapshot.
+    #[doc(hidden)]
+    pub fn values(&self) -> impl Iterator<Item = &Arc<ActivatedExecutionModule>> {
+        self.buckets
+            .iter()
+            .filter_map(Option::as_deref)
+            .flat_map(|bucket| bucket.values())
+    }
+
+    /// Prepare a successor that replaces or adds these module keys.
+    ///
+    /// The changed standard-library maps and their shared bucket roots are
+    /// allocated fallibly. The caller publishes the returned table only after
+    /// every other part of its composite successor is ready.
+    #[doc(hidden)]
+    pub fn try_insert_modules(
+        &self,
+        additions: &[(AtomIndex, Arc<ActivatedExecutionModule>)],
+    ) -> Result<Self, ()> {
+        let mut changed = [false; MODULE_DISPATCH_SHARD_COUNT];
+        let mut addition_counts = [0usize; MODULE_DISPATCH_SHARD_COUNT];
+        for (module, _) in additions {
+            let shard = dispatch_shard(module);
+            changed[shard] = true;
+            addition_counts[shard] = addition_counts[shard].checked_add(1).ok_or(())?;
+        }
+
+        let mut next = self.clone();
+        for shard in 0..MODULE_DISPATCH_SHARD_COUNT {
+            if !changed[shard] {
+                continue;
+            }
+            let current = self.buckets[shard].as_deref();
+            let capacity = current
+                .map_or(0, HashMap::len)
+                .checked_add(addition_counts[shard])
+                .ok_or(())?;
+            let mut bucket = HashMap::new();
+            bucket.try_reserve(capacity).map_err(|_| ())?;
+            if let Some(current) = current {
+                bucket.extend(
+                    current
+                        .iter()
+                        .map(|(module, owner)| (module.clone(), Arc::clone(owner))),
+                );
+            }
+            for (module, owner) in additions
+                .iter()
+                .filter(|(module, _)| dispatch_shard(module) == shard)
+            {
+                if bucket.insert(module.clone(), Arc::clone(owner)).is_none() {
+                    next.len = next.len.checked_add(1).ok_or(())?;
+                }
+            }
+            next.buckets[shard] = Some(triomphe::Arc::try_new(bucket).map_err(|_| ())?);
+        }
+        Ok(next)
+    }
+
+    /// Build the removal successor used after CodeServer has committed a
+    /// delete. This keeps the existing infallible delete contract.
+    #[doc(hidden)]
+    pub fn without_module(&self, module: &AtomIndex) -> Self {
+        let shard = dispatch_shard(module);
+        let Some(current) = self.buckets[shard].as_deref() else {
+            return self.clone();
+        };
+        let mut bucket = (*current).clone();
+        if bucket.remove(module).is_none() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.len -= 1;
+        next.buckets[shard] = if bucket.is_empty() {
+            None
+        } else {
+            Some(triomphe::Arc::new(bucket))
+        };
+        next
+    }
+}
+
+fn dispatch_shard(module: &AtomIndex) -> usize {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    module.hash(&mut hasher);
+    hasher.finish() as usize & (MODULE_DISPATCH_SHARD_COUNT - 1)
+}
+
 /// VM-owned monotonic code-load epoch.
 ///
 /// Bumped -- RELEASE-ordered, AFTER the new code is installed -- by the
@@ -55492,7 +55622,7 @@ impl CodeLoadEpoch {
 fn resolve_export_call_cached(
     caller_module: &ActiveExecutionModule,
     caller_ip: usize,
-    module_table: &Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>,
+    module_table: &Arc<ModuleDispatchTable>,
     code_load_epoch: &CodeLoadEpoch,
     dest: &ExtFunc,
 ) -> (bool, Option<(Arc<ActivatedExecutionModule>, usize)>) {
@@ -55556,7 +55686,7 @@ enum DirectMfaTargetResolution {
 /// target and otherwise consult their immutable module-table snapshot.
 fn resolve_dynamic_mfa_target(
     running_owner: &ExecutionModuleOwner,
-    module_table: Option<&Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    module_table: Option<&Arc<ModuleDispatchTable>>,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
     target_module: &AtomIndex,
     target_function: &AtomIndex,
@@ -55592,7 +55722,7 @@ fn resolve_dynamic_mfa_target(
 fn resolve_direct_mfa_target(
     caller_module: &ActiveExecutionModule,
     caller_ip: usize,
-    module_table: Option<&Arc<HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    module_table: Option<&Arc<ModuleDispatchTable>>,
     code_load_epoch: &CodeLoadEpoch,
     code_server: Option<&Mutex<dreamvm_code_server::CodeServer>>,
     dest: &ExtFunc,
@@ -55800,7 +55930,7 @@ fn classify_selected_apply_list(
 fn resolve_selected_wire_local_fun(
     mut metadata: SelectedFunDispatchMetadata,
     home_module: &ActivatedExecutionModule,
-    module_table: Option<&Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    module_table: Option<&Arc<ModuleDispatchTable>>,
 ) -> SelectedFunDispatchMetadata {
     if metadata.fun_label != u32::MAX || metadata.kind != dreamvm_term::FunKind::Local {
         return metadata;
@@ -84519,10 +84649,10 @@ mod tests {
             admission.with_initial_term_scope(|scope| Process::new_in_term_scope(pid, scope));
         admission.publish(&mut process_table);
         let mut ctx = ProcessBifCtx::for_test(&mut process_table, &process_bif_table, &atom_table);
-        ctx.module_table = Some(Arc::new(std::collections::HashMap::from([(
-            target_name,
-            target,
-        )])));
+        let module_table = ModuleDispatchTable::default()
+            .try_insert_modules(&[(target_name, target)])
+            .expect("test dispatch bucket allocation");
+        ctx.module_table = Some(Arc::new(module_table));
         ctx.code_server = None;
 
         let dispatcher = test_dispatcher(&mut process, &driver, &bif_table, Some(&mut ctx));
@@ -84534,6 +84664,56 @@ mod tests {
                 .native_target_needs_autoload("prim_tty", "isatty", 1, Some(bif), None)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn dispatch_snapshot_retains_replaced_owner_until_old_reader_releases_it() {
+        let atom_table = Arc::new(make_atom_table());
+        let module_key = atom_table.intern("dispatch_snapshot_retirement").unwrap();
+        let old_owner = activate_test_module(
+            portable_empty_module(
+                module_key.atom().clone(),
+                Vec::new(),
+                dreamvm_ir::LabelOffsets::new(),
+            ),
+            &atom_table,
+        );
+        let old_owner_weak = Arc::downgrade(&old_owner);
+        let old_snapshot = Arc::new(
+            ModuleDispatchTable::default()
+                .try_insert_modules(&[(module_key.clone(), Arc::clone(&old_owner))])
+                .expect("initial dispatch bucket allocation"),
+        );
+        let replacement = activate_test_module(
+            portable_empty_module(
+                module_key.atom().clone(),
+                Vec::new(),
+                dreamvm_ir::LabelOffsets::new(),
+            ),
+            &atom_table,
+        );
+        let current_snapshot = Arc::new(
+            old_snapshot
+                .try_insert_modules(&[(module_key.clone(), Arc::clone(&replacement))])
+                .expect("replacement dispatch bucket allocation"),
+        );
+
+        drop(old_owner);
+        let retained = old_owner_weak
+            .upgrade()
+            .expect("the old reader retains its exact dispatch owner");
+        assert!(Arc::ptr_eq(
+            old_snapshot.get(&module_key).unwrap(),
+            &retained
+        ));
+        assert!(Arc::ptr_eq(
+            current_snapshot.get(&module_key).unwrap(),
+            &replacement
+        ));
+        drop(retained);
+
+        drop(old_snapshot);
+        assert!(old_owner_weak.upgrade().is_none());
     }
 
     // These test-only registrations land in this test binary's inventories, so
@@ -90673,7 +90853,7 @@ pub(crate) struct ProcessImplOwnerFlight<P: SchedulingPolicy> {
     module_catch_stack: Vec<ExecutionModuleCatchOwner>,
     module: Option<Arc<ActivatedExecutionModule>>,
     bif_table: Option<Arc<dreamvm_bif_erlang::BifTable>>,
-    module_table: Option<Arc<std::collections::HashMap<AtomIndex, Arc<ActivatedExecutionModule>>>>,
+    module_table: Option<Arc<ModuleDispatchTable>>,
     code_load_epoch: Option<Arc<CodeLoadEpoch>>,
     pdict: Vec<(ProcessWord, ProcessWord)>,
     resident_persistent_term:
