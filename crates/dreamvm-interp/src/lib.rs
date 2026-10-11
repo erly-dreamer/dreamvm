@@ -193,9 +193,11 @@ pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
-    NativeLocalCallKind, NativeLocalCallLoan, NativeTermControlInvocationEscape,
-    NativeTermControlInvocationScope, NativeTermControlLoan, NativeTermControlResult,
-    NativeTermControlStep, NativeTermReturnRequest,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeCounterLoopBifBinding,
+    NativeCounterLoopInvocationEscape, NativeCounterLoopInvocationScope,
+    NativeCounterLoopLoan, NativeCounterLoopOutcome, NativeCounterLoopStep,
+    NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
+    NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
 
 mod selected_atomic_load;

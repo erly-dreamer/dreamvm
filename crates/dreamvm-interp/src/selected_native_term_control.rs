@@ -106,6 +106,64 @@ impl NativeCounterLoopBifBinding {
     }
 }
 
+/// One source-qualified status returned by the counter-loop lender.
+///
+/// The numeric values are part of the private ABI 3.1 bridge contract.
+#[doc(hidden)]
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeCounterLoopStep {
+    /// The original frame is staged at the selected CallExt or next iteration.
+    Continue = 0,
+    /// The original source must be resumed or settled by its owner.
+    Stop = 1,
+    /// A source, paid phase, workspace, or frame invariant failed.
+    Invalid = 2,
+}
+
+/// Exact original continuation held after the generated entry stops.
+#[doc(hidden)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "once-only interpreter outcomes retain their original move-only custody"
+)]
+pub enum NativeCounterLoopOutcome {
+    /// A guard or live hook declined before any operation effect.
+    BeforeEffect,
+    /// Reduction, step, or allocation pressure stopped before an operation.
+    YieldBeforeEffect,
+    /// The code epoch changed before an operation.
+    InterruptBeforeEffect,
+    /// Reduction or pressure stopped after the selected BIF returned.
+    YieldAfterEffect,
+    /// The code epoch changed after the selected BIF returned.
+    InterruptAfterEffect,
+    /// One canonical request, exception, or terminal settlement is ready.
+    Pending(InterpError),
+    /// The original zero-clause Return belongs to the canonical return path.
+    Return(NativeTermReturnRequest),
+}
+
+/// One-shot output and panic escrow for the generated counter entry.
+#[doc(hidden)]
+#[derive(Default)]
+pub struct NativeCounterLoopInvocationEscape {
+    output: Option<NativeCounterLoopOutcome>,
+    panic: Option<Box<dyn core::any::Any + Send>>,
+}
+
+impl NativeCounterLoopInvocationEscape {
+    /// Transfer both one-shot sources to the original scheduler owner.
+    pub fn into_parts(
+        self,
+    ) -> (
+        Option<NativeCounterLoopOutcome>,
+        Option<Box<dyn core::any::Any + Send>>,
+    ) {
+        (self.output, self.panic)
+    }
+}
+
 /// Result of one original scoped term operation, without a second term bank.
 #[doc(hidden)]
 #[allow(
@@ -501,6 +559,108 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
             binding,
         }))
     }
+
+    /// Bind one closed counter-loop source plan to its loaded BIF row and
+    /// this original local-call owner.
+    ///
+    /// The runtime BifRef is recovered from the source CallExt and remains in
+    /// the temporary loan. The persistent plan retains only the ABI 3.1 row
+    /// commitment supplied by the producer.
+    ///
+    /// # Errors
+    /// Refuses a changed source, callable generation, loaded table, or BIF row
+    /// before any counter operation can run.
+    pub fn with_counter_loop_plan<'plan, 'table, R>(
+        &mut self,
+        plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
+        table: &'table dreamvm_bif_erlang::BifTable,
+        expected: NativeCounterLoopBifBinding,
+        callback: impl FnOnce(
+            NativeCounterLoopLoan<'_, 'loan, 'heap, 'plan, 'table, P>,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        use dreamvm_native_statepoint::CounterLoopSiteRole;
+
+        let request = self.request;
+        let binding = plan
+            .execution()
+            .bind(request.owner.module())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let state = self
+            .process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let call_source = plan.site(CounterLoopSiteRole::CounterCall);
+        let Instruction::CallExt { arity: 3, dest } = binding
+            .resolve_instruction(call_source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let bif = dest
+            .bif_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if expected.bif_index != bif.index()
+            || expected.table_abi != table.abi_fingerprint().ok_or(
+                NativeLocalCallEntryRefusal::Publication,
+            )?
+            || NativeCounterLoopBifBinding::from_table(table, bif) != Some(expected)
+            || state.generation != request.generation
+            || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+            || state.source.function != plan.execution().source
+            || call_source.function != state.source.function
+            || self.published
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        Ok(callback(NativeCounterLoopLoan {
+            original: self,
+            plan,
+            binding,
+            bif,
+            bif_binding: expected,
+            table,
+        }))
+    }
+}
+
+/// One sealed counter-loop plan under its original process and heap lender.
+///
+/// It retains no term word, root pointer, or second execution owner.
+#[doc(hidden)]
+pub struct NativeCounterLoopLoan<'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy> {
+    original: &'scope mut NativeLocalCallLoan<'loan, 'heap, P>,
+    plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
+    binding: dreamvm_ir::CompilerExecutionBinding<'loan, 'plan>,
+    bif: dreamvm_term::BifRef,
+    bif_binding: NativeCounterLoopBifBinding,
+    table: &'table dreamvm_bif_erlang::BifTable,
+}
+
+impl<P: SchedulingPolicy> NativeCounterLoopLoan<'_, '_, '_, '_, '_, P> {
+    /// Check that a code packet names this exact source plan and loaded BIF row.
+    #[must_use]
+    pub fn matches_plan(
+        &self,
+        plan: &dreamvm_native_statepoint::CounterLoopPlan,
+        bif: NativeCounterLoopBifBinding,
+    ) -> bool {
+        core::ptr::eq(self.plan, plan) && self.bif_binding == bif
+    }
+
+    /// Runtime-local selected BifRef, retained only for this invocation.
+    #[must_use]
+    pub const fn bif(&self) -> dreamvm_term::BifRef {
+        self.bif
+    }
+
+    /// Stable row commitment joined to the loaded table for this invocation.
+    #[must_use]
+    pub const fn bif_binding(&self) -> NativeCounterLoopBifBinding {
+        self.bif_binding
+    }
 }
 
 impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
@@ -552,6 +712,161 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, P> {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         Ok(site)
+    }
+}
+
+/// Actual invocation services borrowed beside the original counter-loop loan.
+///
+/// A generated body owns the control-flow backedge. This scope performs the
+/// source-fixed frame and selected BIF operations while retaining all X/Y
+/// roots in the process's existing banks.
+#[doc(hidden)]
+pub struct NativeCounterLoopInvocationScope<
+    'services,
+    'scope,
+    'loan,
+    'heap,
+    'plan,
+    'table,
+    P: SchedulingPolicy,
+> {
+    loan: &'services mut NativeCounterLoopLoan<'scope, 'loan, 'heap, 'plan, 'table, P>,
+    workspace: &'services mut PreparedLexicalSemanticWorkspace,
+    read_used_this_lease: &'services mut bool,
+    lease: &'services SchedulerTermLease,
+    identity_domain: &'services dreamvm_term::VmIdentityDomain,
+    atoms: &'services dreamvm_atom_table::AtomTable,
+    escape: NativeCounterLoopInvocationEscape,
+    steps: u32,
+    epoch: &'services std::sync::atomic::AtomicU64,
+}
+
+impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
+    NativeCounterLoopInvocationScope<'services, 'scope, 'loan, 'heap, 'plan, 'table, P>
+{
+    /// Borrow the original scheduler and term services for one generated entry.
+    ///
+    /// # Errors
+    /// Refuses workspace barriers, a foreign VM, or a different code epoch
+    /// before effects.
+    pub fn new(
+        loan: &'services mut NativeCounterLoopLoan<'scope, 'loan, 'heap, 'plan, 'table, P>,
+        workspace: &'services mut PreparedLexicalSemanticWorkspace,
+        read_used_this_lease: &'services mut bool,
+        lease: &'services SchedulerTermLease,
+        identity_domain: &'services dreamvm_term::VmIdentityDomain,
+        atoms: &'services dreamvm_atom_table::AtomTable,
+        epoch: &'services std::sync::atomic::AtomicU64,
+    ) -> Result<Self, NativeLocalCallEntryRefusal> {
+        if !workspace.is_clear()
+            || workspace.has_instruction_barrier()
+            || !lease.belongs_to_vm(identity_domain)
+            || !core::ptr::eq(epoch, loan.original.code_epoch())
+            || !loan
+                .original
+                .request
+                .owner
+                .activated_module()
+                .belongs_to_vm(identity_domain)
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(Self {
+            loan,
+            workspace,
+            read_used_this_lease,
+            lease,
+            identity_domain,
+            atoms,
+            escape: NativeCounterLoopInvocationEscape::default(),
+            steps: 0,
+            epoch,
+        })
+    }
+
+    /// Borrow the original service epoch independently of invocation control.
+    #[must_use]
+    pub fn code_epoch(&self) -> &'services std::sync::atomic::AtomicU64 {
+        self.epoch
+    }
+
+    /// Check a code packet against the exact plan and selected loaded row.
+    #[must_use]
+    pub fn matches_plan(
+        &self,
+        plan: &dreamvm_native_statepoint::CounterLoopPlan,
+        bif: NativeCounterLoopBifBinding,
+    ) -> bool {
+        self.loan.matches_plan(plan, bif)
+    }
+
+    /// Capture a panic crossing the private generated entry boundary.
+    pub fn capture_panic(&mut self, panic: Box<dyn core::any::Any + Send>) {
+        if self.escape.panic.is_none() {
+            self.escape.panic = Some(panic);
+        }
+    }
+
+    /// Take the one-shot original outcome after the generated body returns.
+    pub fn take_output(&mut self) -> Option<NativeCounterLoopOutcome> {
+        self.escape.output.take()
+    }
+
+    /// Transfer outcome and panic custody after all generated borrows end.
+    pub fn into_parts(
+        self,
+    ) -> (
+        Option<NativeCounterLoopOutcome>,
+        Option<Box<dyn core::any::Any + Send>>,
+    ) {
+        self.escape.into_parts()
+    }
+
+    /// Prepare the original guard and productive frame up to the fixed CallExt.
+    ///
+    /// Every source debit, poll, literal move, and Y-root write remains ordered
+    /// as in the sealed plan. A zero count follows the exact `ok` Return path.
+    pub fn prepare_iteration(
+        &mut self,
+    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+        self.prepare_iteration_inner()
+    }
+
+    /// Invoke the selected CallExt row exactly once from the original X bank.
+    ///
+    /// A successful fixed `ok` result stages the exact unpaid GcBif2 successor.
+    /// Any returned exception or request is retained for canonical one-shot
+    /// settlement and is never offered to ordinary CallExt replay.
+    pub fn counter_call(
+        &mut self,
+    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+        self.counter_call_inner()
+    }
+
+    /// Decrement, restore/deallocate, qualify CallOnly, and stage the next loop
+    /// iteration while retaining the emitted body's direct backedge.
+    pub fn finish_iteration(
+        &mut self,
+    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+        self.finish_iteration_inner()
+    }
+
+    fn prepare_iteration_inner(
+        &mut self,
+    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+        Err(NativeLocalCallEntryRefusal::Publication)
+    }
+
+    fn counter_call_inner(
+        &mut self,
+    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+        Err(NativeLocalCallEntryRefusal::Publication)
+    }
+
+    fn finish_iteration_inner(
+        &mut self,
+    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+        Err(NativeLocalCallEntryRefusal::Publication)
     }
 }
 
