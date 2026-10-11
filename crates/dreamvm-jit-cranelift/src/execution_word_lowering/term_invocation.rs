@@ -50,57 +50,6 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
     }));
     #[cfg(test)]
     if let TermControlFlow::Operation { operation, .. } = site.flow {
-        let operation_tag = match operation {
-            dreamvm_native_statepoint::TermControlOperation::CallExt => {
-                test_observation::OperationKind::CallExt
-            }
-            dreamvm_native_statepoint::TermControlOperation::AllocateZero => {
-                test_observation::OperationKind::AllocateZero
-            }
-            dreamvm_native_statepoint::TermControlOperation::DeallocateZero => {
-                test_observation::OperationKind::DeallocateZero
-            }
-            _ => test_observation::OperationKind::Other,
-        };
-        let outcome_tag = match &invoked {
-            Ok(Ok(NativeTermControlStep::Success { .. })) => {
-                test_observation::OperationOutcome::Success
-            }
-            Ok(Ok(NativeTermControlStep::BranchFailure { .. })) => {
-                test_observation::OperationOutcome::BranchFailure
-            }
-            Ok(Ok(NativeTermControlStep::Pending)) => test_observation::OperationOutcome::Pending,
-            Ok(Ok(NativeTermControlStep::Terminal)) => test_observation::OperationOutcome::Terminal,
-            Ok(Ok(NativeTermControlStep::RepeatOriginalOpcode)) => {
-                test_observation::OperationOutcome::RepeatOriginalOpcode
-            }
-            Ok(Ok(NativeTermControlStep::Return)) => test_observation::OperationOutcome::Return,
-            Ok(Ok(NativeTermControlStep::Yield)) => test_observation::OperationOutcome::Yield,
-            Ok(Ok(NativeTermControlStep::Interrupt)) => {
-                test_observation::OperationOutcome::Interrupt
-            }
-            Ok(Ok(NativeTermControlStep::BeforeInstructionDeopt)) => {
-                test_observation::OperationOutcome::BeforeInstructionDeopt
-            }
-            Ok(Ok(NativeTermControlStep::AfterEffectHandoff)) => {
-                test_observation::OperationOutcome::AfterEffectHandoff
-            }
-            Ok(Err(dreamvm_interp::NativeLocalCallEntryRefusal::Stale)) => {
-                test_observation::OperationOutcome::RefusedStale
-            }
-            Ok(Err(dreamvm_interp::NativeLocalCallEntryRefusal::Slot)) => {
-                test_observation::OperationOutcome::RefusedSlot
-            }
-            Ok(Err(dreamvm_interp::NativeLocalCallEntryRefusal::Allocation)) => {
-                test_observation::OperationOutcome::RefusedAllocation
-            }
-            Ok(Err(dreamvm_interp::NativeLocalCallEntryRefusal::Publication)) => {
-                test_observation::OperationOutcome::RefusedPublication
-            }
-            Err(_) => test_observation::OperationOutcome::Panicked,
-        };
-        test_observation::record_first_operation(ordinal, operation_tag, outcome_tag);
-        test_observation::record_last_operation(ordinal, operation_tag, outcome_tag);
         match operation {
             dreamvm_native_statepoint::TermControlOperation::CallExt => match &invoked {
                 Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(*ordinal) == success => {
@@ -151,33 +100,6 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
 pub(crate) mod test_observation {
     use std::cell::Cell;
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum OperationKind {
-        CallExt,
-        AllocateZero,
-        DeallocateZero,
-        Other,
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub(crate) enum OperationOutcome {
-        Success,
-        BranchFailure,
-        Pending,
-        Terminal,
-        RepeatOriginalOpcode,
-        Return,
-        Yield,
-        Interrupt,
-        BeforeInstructionDeopt,
-        AfterEffectHandoff,
-        RefusedStale,
-        RefusedSlot,
-        RefusedAllocation,
-        RefusedPublication,
-        Panicked,
-    }
-
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub(crate) struct Counts {
         pub(crate) call_ext_completed: u64,
@@ -186,8 +108,6 @@ pub(crate) mod test_observation {
         pub(crate) zero_frame_completed: u64,
         pub(crate) zero_frame_handoffs: u64,
         pub(crate) zero_frame_opcode_debits: u64,
-        pub(crate) first_operation: Option<(u32, OperationKind, OperationOutcome)>,
-        pub(crate) last_operation: Option<(u32, OperationKind, OperationOutcome)>,
     }
 
     std::thread_local! {
@@ -198,8 +118,6 @@ pub(crate) mod test_observation {
             zero_frame_completed: 0,
             zero_frame_handoffs: 0,
             zero_frame_opcode_debits: 0,
-            first_operation: None,
-            last_operation: None,
         }) };
     }
 
@@ -209,30 +127,6 @@ pub(crate) mod test_observation {
 
     pub(crate) fn snapshot() -> Counts {
         COUNTS.get()
-    }
-
-    /// Preserve the first source-bound operation result for an activation law.
-    pub(super) fn record_first_operation(
-        ordinal: u32,
-        operation: OperationKind,
-        outcome: OperationOutcome,
-    ) {
-        let mut counts = COUNTS.get();
-        if counts.first_operation.is_none() {
-            counts.first_operation = Some((ordinal, operation, outcome));
-            COUNTS.set(counts);
-        }
-    }
-
-    /// Preserve the latest source-bound operation result at an invocation exit.
-    pub(super) fn record_last_operation(
-        ordinal: u32,
-        operation: OperationKind,
-        outcome: OperationOutcome,
-    ) {
-        let mut counts = COUNTS.get();
-        counts.last_operation = Some((ordinal, operation, outcome));
-        COUNTS.set(counts);
     }
 
     pub(super) fn record_call_ext_completed(debit: u32) {

@@ -145,23 +145,21 @@ brief, and require a real completion and handoff law before qualification.
 Freeze dependency files as well as the tested crate when authors share a
 checkout, then let the sole operator compile the complete join.
 
-On the first effect fixture, inspect the first native operation outcome before
-trusting aggregate invocation or handoff counters. The diagnostic found the
-initial local-call entry using a cold Direct scope and deopting at AllocateZero
-before CallExt; the retained continuation later has the live Context. More
-proof counters would not repair that entry-ownership gap. Reuse the real
+The first CallExt fixture showed why aggregate counters and source review are
+not enough: first and last runtime operation outcomes prevented a false
+diagnosis of where the generated suffix exited. Check the compiler plan as
+well as pinned disassembly. The bounded fixture shape can move value
+validation to the target while preserving effect order. Its real law now
+proves the completed result, one generated caller, one CallExt completion,
+one after-effect handoff and two CallExt opcode debits. Reuse the real
 positive-cost `list_to_tuple/1` pending-build law for canonical Dispatcher BIF
 debit and no-replay evidence, and the `++/2` law for the zero-cost
-continuation-owned case. Reserve Sol medium for the original active-slot join,
-where context and owner custody cross crate boundaries.
+continuation-owned case. The generic loop and performance remain separate,
+unqualified work.
 
-The bounded Sol review then finds a distinct generated-code defect: the
-handoff helper returns a new outcome code, but the emitted branch table
-still routes it to protocol failure. Compilation and the existing compound
-law both pass without exercising this outcome. Keep a cross-crate emitted
-outcome and custody review with Sol for this kind of join until actual
-effect laws cover it. This evidence supports Luna for implementation and
-routine review, but does not yet justify dropping that risky-boundary check.
+Keep bounded Sol review for original-slot ownership and emitted outcome
+mapping until real effect laws cover those joins. Routine fixture and
+container changes stay with Luna.
 
 When a native callback bypasses the ordinary dispatch loop, trace its produced
 request through the actual consumer before changing an ordinary-loop gate.

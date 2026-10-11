@@ -501,11 +501,13 @@ from generated code; it remains on the bytecode path from entry. The general
 [static compiler's older nil-RHS append helpers](../../crates/dreamvm-jit-cranelift/src/compiler.rs)
 are not the selected production integer provider. The scoped term-control
 path now has a generic non-tail `CallExt` route through the original
-Dispatcher. Its focused real-fixture law observes one generated caller
-invocation, one completed `CallExt`, and the expected result, but its
-after-effect handoff assertion still fails. The zero-slot route is therefore
-not qualified for handoff or performance, and neither helper proves a current
-loop route.
+Dispatcher. Its focused zero-slot real-fixture law returns `complete` with one
+term invocation, one completed `CallExt`, one user `CallExt` handoff and two
+`CallExt` opcode debits. The law does not assert zero-frame counters. This
+qualifies bounded completion and after-effect handoff for this fixture.
+`scoped-term-control-jit` remains default-off; generic loop coverage and
+performance remain unqualified, and the fixture does not prove a current
+repeated-append route.
 
 The remaining structural boundary is term-rooted complete-loop admission.
 The generic `CallExt` operation runs through the original scoped term-control
@@ -531,7 +533,9 @@ borrows the process heap and `ResidentOps` for each term operation, then
 releases those borrows before BIF services run. Dispatcher ownership, ordered
 preflight, callback attribution, and scheduler settlement remain on their
 existing paths. This makes the generic `CallExt` operation reachable; the
-focused handoff law above still has to pass before the route is qualified.
+focused law above qualifies one bounded `CallExt` completion and handoff
+through this route. It does not qualify a repeated loop or product
+performance.
 
 Keep trace, interception, breakpoint, epoch and admission checks before the
 callback. Bind the source debit to `StandardCost::cost(CallExt)` and charge it
@@ -568,9 +572,10 @@ every `CallExt`. The self-tail edge must preserve lowered deallocate/call
 provenance and return to the same loan without per-iteration Task entry or
 rebinding. Use the real fixture to prove repeated execution, exact result,
 callback/debit counts, roots, and no replay. Only then measure the maintained
-200-million-iteration row against ADR 0054's performance gate. The current
-zero-slot handoff failure blocks this loop cut; historical loss identifies
-missing capability, not recoverable CPU share.
+200-million-iteration row against ADR 0054's performance gate. The bounded
+zero-slot completion and handoff law now passes; the generic loop cut and its
+performance remain unqualified. Historical loss identifies missing
+capability, not recoverable CPU share.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
