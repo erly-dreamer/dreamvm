@@ -6779,6 +6779,7 @@ impl Scheduler {
                                         process, &mut heap_scope, workspace, &mut lexical_semantic_read_used,
                                         active_kernel.native_term_lease(), active_kernel.identity_domain(),
                                         &slot.env.atom_table, &slot.env.bifs.bif_table,
+                                        &slot.env.vm_registries,
                                         slot.env.code_load_epoch.as_atomic(),
                                     )).into_parts()
                                 },
