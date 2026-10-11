@@ -2526,8 +2526,9 @@ impl NativeCodeService {
                         binding: Arc::clone(binding),
                     });
                 }
-                generation = Some(Arc::clone(owner));
-                break;
+                if generation.is_none() {
+                    generation = Some(Arc::clone(owner));
+                }
             }
             let slot = state
                 .bindings
@@ -4096,6 +4097,34 @@ mod tests {
                 .commitment,
             second_commitment
         );
+        let before_repeat = service.snapshot();
+        let owned_slots_before_repeat = lock(&service.inner.state)
+            .bindings
+            .iter()
+            .filter(|slot| matches!(slot, BindingSlot::Owned(_)))
+            .count();
+        let repeated_second = service
+            .bind_counter_loop_callable_head(
+                &mut harness.server,
+                &callable,
+                entry_ip,
+                head.arity,
+                second_key,
+            )
+            .expect("repeating artifact B reuses its exact view after artifact A");
+        assert!(Arc::ptr_eq(&second.binding, &repeated_second.binding));
+        let after_repeat = service.snapshot();
+        let owned_slots_after_repeat = lock(&service.inner.state)
+            .bindings
+            .iter()
+            .filter(|slot| matches!(slot, BindingSlot::Owned(_)))
+            .count();
+        assert_eq!(owned_slots_after_repeat, owned_slots_before_repeat);
+        assert_eq!(after_repeat.reservation, before_repeat.reservation);
+        assert_eq!(
+            after_repeat.product_accounting,
+            before_repeat.product_accounting
+        );
         let attached = service.snapshot().product_accounting;
         assert_eq!(
             attached.generation_owner_metadata_bytes_created,
@@ -4121,6 +4150,7 @@ mod tests {
         );
         drop(first);
         drop(second);
+        drop(repeated_second);
         let mut mismatched_digest = *first_key.as_bytes();
         mismatched_digest[0] ^= 0x80;
         assert!(matches!(

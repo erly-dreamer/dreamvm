@@ -79,6 +79,10 @@ finds exact artifact/head selection defects, while the targeted Sol review
 identifies the module-generation grant conflict beneath per-artifact bindings.
 That distinction changes the ownership design; successful local emission tests
 do not establish multi-artifact generation custody or runtime behavior.
+For the shared generation-owner cut, Luna review finds no confirmed defect,
+but Sol medium catches a lookup that stops at the first different artifact
+and allocates duplicate views. Require repeated exact-view reuse and unchanged
+accounting in that regression law, and retain targeted review for custody cuts.
 
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
