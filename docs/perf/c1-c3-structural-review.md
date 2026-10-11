@@ -345,6 +345,22 @@ useful for the complete operation. Reject it if the debit/retry join cannot be
 made exact, promotion can fail after effect, or the complete workload does not
 improve beyond measurement spread.
 
+**Bounded diagnostic result:** three interleaved pairs of the existing
+five-million-call `callext_bif` row passed its pinned OTP answer check. The
+candidate is an ordinary default-feature release with direct synchronous
+non-tail `CallExt` completion; the baseline is the nearest retained ordinary product
+before that cut. Both binaries, hashes, commands, and raw output remain in the
+external recovery freeze. DREAM total task-clock medians were 6.870320 seconds
+for baseline and 5.398030 seconds for candidate, a 21.4% reduction. The three
+paired reductions were 21.3%, 22.1%, and 21.4%. Boot-subtracted task-clock
+medians were 6.780350 and 5.307620 seconds. Net instructions fell from
+92.594B to 75.620B and net cycles from 34.780B to 27.273B. CPU 2 was pinned
+but not isolated; each displayed row is the `perf stat` average of three
+repetitions. OTP task-clock was 75% to 95% boot time for this diagnostic row,
+so it is not a reliable CPU denominator here. This repeated complete-operation
+gain supports continuing the fallback proof. The maintained 200M row and
+overall recovery goal remain unqualified.
+
 ### P0: semantic safety is expressed at too many possible boundaries
 
 The predecessor compares existing borrowed terms directly. Current compound
