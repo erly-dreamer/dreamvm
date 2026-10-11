@@ -47740,8 +47740,8 @@ impl RegionSetOwner {
         // append leaves the cold directory untouched, so it can validate
         // retained roots by their exact slot without preparing every record.
         // Any path that inspects or extends that directory upgrades below.
-        let source =
-            LiveB5Source::open_region_set_detach(self).map_err(map_fragment_relocation_rejection)?;
+        let mut source = LiveB5Source::open_region_set_detach(self)
+            .map_err(map_fragment_relocation_rejection)?;
         if let MultiFragmentOutputPlan::ImportedTermBuild { plan, .. } = output_plan {
             retain_term_build_identities(&source, lease, &mut plan.nodes)
                 .map_err(map_term_build_fragment_rejection)?;
@@ -47912,6 +47912,12 @@ impl RegionSetOwner {
                 true
             }
         };
+        if next_descriptor != source.descriptor.cold_len {
+            // Keep descriptor-adding fused appends on their existing full
+            // source validation path. Only a direct append with no cold suffix
+            // can use targeted validation of the unchanged prefix.
+            source = LiveB5Source::open(self).map_err(map_fragment_relocation_rejection)?;
+        }
         if imported_append_allowed
             && let MultiFragmentOutputPlan::ImportedTermBuild { roles, plan } = output_plan
             && plan.cohort_outputs.is_none()
@@ -47928,7 +47934,6 @@ impl RegionSetOwner {
             })
             && next_direct <= source.descriptor.young_capacity
             && next_descriptor <= source.descriptor.cold_capacity
-            && next_descriptor == source.descriptor.cold_len
             && plans.iter().all(Self::is_fused_term_build_fragment_graph)
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
