@@ -514,49 +514,48 @@ and each `CallExt` source debit, and verifies a native guard failure reaches
 and its guard-failure handoff, but does not qualify the maintained long-running
 CPU row.
 
-The remaining acceptance questions are live-root movement and long-running
-CPU. Per-loan call qualification and setup are possible optimization targets,
-but no reduction is measured. The generic `CallExt` operation runs through the
-original scoped term-control plan, emitter, interpreter lender, and Dispatcher.
-Its demonstrated target is
-generated source control replacing repeated interpreter instruction decode
-and dispatch. A future per-loan qualification could bind the exact CallExt
-site and selected BIF row once, with the loaded table and generation checked
-at entry. The BIF body, its per-call cost, and dynamic trace, hook, breakpoint
-and epoch gates still run each visit. Current `consume_site` re-runs
-`qualify_site` per visit, and no current bridge proves that destination/BIF
-lookup or call admission setup is removed; do not count those as savings yet.
-This extends the current operation set, not the ordinary interpreter
-completion cut described earlier, and adds no product or artifact authority.
-Owners are the [source plan](../../crates/dreamvm-native-statepoint/src/term_control.rs),
-[emitter](../../crates/dreamvm-jit-cranelift/src/execution_word_lowering/term_control.rs),
-and [lender operations](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
-with ordinary call behavior in [`lib.rs`](../../crates/dreamvm-interp/src/lib.rs);
-ADR 0054 and these crate scopes govern the cut.
+The same-source five-million counter row now fails the CPU gate: the candidate
+took 3.2525 times the ordinary task-clock and retired 2.9716 times as many
+instructions. The exact comparison and limits are in the
+[performance record](runs/c1-c3-broader-runtime-2026-10-11.md#scoped-term-control-loop-screen-2026-10-11).
+The maintained 200-million row remains unrun. This is the observed whole-row
+regression; no profile attributes a fraction of it to any individual helper.
 
-Cold term entry now runs against the original Dispatcher and slot
-`ProcessBifCtx`, whether or not the task already has a lexical workspace. It
-borrows the process heap and `ResidentOps` for each term operation, then
+The source shows the extra work in the current shape. Each operation block in
+the [emitter](../../crates/dreamvm-jit-cranelift/src/execution_word_lowering/term_control.rs)
+calls a helper, the emitted body calls a local thunk, and that thunk calls the
+runtime helper. The [lender](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
+qualifies each source; the Dispatcher helper then rechecks the original
+instruction and debit before sending most operations through canonical
+`dispatch_instr` in
+[`selected_native_entry.rs`](../../crates/dreamvm-interp/src/selected_native_entry.rs).
+The generated CFG replaces the ordinary `run_slot` source-order loop for its
+bounded region, but it does not remove the canonical per-operation match; it
+adds a call chain before it. ADR 0054 says that reopening this callback for
+every guard is enabling code, not acceptance of the intended structural
+region. This call chain is source-observed additional work, not a measured
+explanation of the 3.25 times task-clock regression.
+
+Do not enlarge the operation inventory or isolate the three Move sites as the
+next intervention. A future candidate must bind immutable source and selected
+BIF service qualification once for a complete loop under the original loan
+and reduce crossings across each semantic run. It must retain per-operation
+debit and polls, the BIF body's per-call cost, dynamic trace, interception,
+breakpoint and epoch gates, owner checks, and after-effect custody. No speed
+estimate follows from this design criterion. The scoped ABI 3 remains a
+private, default-off enabling core; this measurement does not promote it.
+
+Cold term entry runs against the original Dispatcher and slot `ProcessBifCtx`.
+It borrows the process heap and `ResidentOps` for each term operation, then
 releases those borrows before BIF services run. Dispatcher ownership, ordered
-preflight, callback attribution, and scheduler settlement remain on their
-existing paths. This makes the generic `CallExt` operation reachable; the
-focused laws above qualify one bounded `CallExt` completion and handoff and a
-three-iteration generated loop through this route. They do not qualify
-collection or suspension, or product performance.
-
-Keep trace, interception, breakpoint, epoch and admission checks before the
-callback. Bind the source debit to `StandardCost::cost(CallExt)` and charge it
-once before the native budget and epoch poll. Preserve the original phase at
-each refusal: pre-debit fallback keeps unpaid `CallExt`, while an interruption
-after charging retains the paid source. The canonical invocation runs once
-and charges BIF cost and extra reductions once;
-the lender owns X/Y and frame roots and performs the destination write. Plain
-synchronous completion follows the sealed successor. Pending, exception,
-trap, yield and other retained outcomes leave through the existing one-shot
-terminal after borrower restoration, with exact source and paid phase. A
-committed effect is never replayed; if a route cannot provide that exit, it
-must decline before callback entry. No term words cross the native ABI, and
-no heap loan survives suspension.
+preflight, callback attribution and scheduler settlement remain on their
+existing paths. The focused laws qualify bounded completion, handoff and a
+three-iteration generated loop, but do not qualify collection or suspension.
+The original lender owns X/Y and frame roots and performs destination writes.
+Pending, exception, trap, yield and other retained outcomes leave through the
+existing one-shot terminal after borrower restoration, with exact source and
+paid phase. A committed effect is never replayed. No term words cross the
+native ABI, and no heap loan survives suspension.
 
 The implemented bounded native region is the pinned `callext_bif_loop:run/2` shape:
 `IsInteger`, `IsGe`, `GcBif2` decrement, `Allocate 1`, moves through Y0,
