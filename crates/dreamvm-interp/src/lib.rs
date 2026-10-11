@@ -86184,42 +86184,50 @@ mod tests {
         use core::convert::Infallible;
         use core::num::NonZeroU64;
         use dreamvm_term::{
-            PreparedLexicalSemanticOperandRef, PreparedLexicalSemanticPurpose,
-            PreparedMapUpdateCandidateSemanticProgress as Progress,
-            PreparedMapUpdateResidentRootSet, PreparedTermBuildPlan, TermBuildRootMap,
-            atom_registry,
+            PreparedMapUpdateCandidateSemanticProgress as Progress, PreparedTermBuildPlan,
+            TermBuildRootMap, atom_registry,
         };
 
         fn start_pair<'scope>(
             scope: &mut dreamvm_gc::ProcessTermScope<'scope>,
             lease: &dreamvm_term::SchedulerTermLease,
-            capability: &dreamvm_term::ActivatedModuleLiteralSemanticCapability<'_>,
             process: &mut Process,
-            left: dreamvm_term::ExecutionWord,
-            right: dreamvm_term::ExecutionWord,
-        ) -> Result<Progress, dreamvm_term::PreparedMapUpdateCandidateSemanticFailure> {
-            let pair = &mut process.yielding_bif.as_mut().unwrap().semantic_pair;
-            scope.start_or_resume_yielding_map_update_semantic_pair(
+            left: dreamvm_error::YieldingRootId,
+            right: dreamvm_error::YieldingRootId,
+        ) -> Result<Progress, dreamvm_error::YieldingResumeFailure> {
+            let terms = dreamvm_process::ProcessTermContext::new(scope);
+            process.start_or_resume_resident_yielding_semantic_pair(
+                &terms,
                 lease,
-                9,
-                &mut pair.semantics,
-                PreparedMapUpdateResidentRootSet::new(&[left, right], &pair.semantic_roots),
-                capability,
-                PreparedLexicalSemanticPurpose::ExactEquality,
-                PreparedLexicalSemanticOperandRef::Resident(left),
-                Some(0),
-                None,
-                PreparedLexicalSemanticOperandRef::Resident(right),
-                Some(1),
-                None,
+                left,
+                right,
+                dreamvm_error::YieldingSemanticPurpose::ExactEquality,
                 64,
             )
         }
 
-        let domain = dreamvm_term::VmIdentityDomain::new();
-        let runtime = dreamvm_term::VmIdentityRuntimeOwner::new(domain);
-        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
-        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let atoms = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(atoms);
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = portable_empty_module(
+            erly_symbols::Atom::from_utf8(b"yield_pair_holder_test")
+                .expect("test module name is a canonical atom"),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let info = dreamvm_loader::LoadedModuleInfo {
+            name: portable.module_name().clone(),
+            md5: [0; 16],
+            on_load: None,
+        };
+        let module = activation.publish(Arc::new(portable), info, None);
+        let lease = &activation.lease;
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
         let proof = dreamvm_term::execution_word_proof();
         let mut left = proof.nil();
         let mut right = proof.nil();
@@ -86238,7 +86246,7 @@ mod tests {
             .unwrap();
             let left_built = scope
                 .prepare_term_build(
-                    &lease,
+                    lease,
                     left_plan,
                     TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
                     |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
@@ -86264,7 +86272,7 @@ mod tests {
             .unwrap();
             let right_built = scope
                 .prepare_term_build(
-                    &lease,
+                    lease,
                     right_plan,
                     TermBuildRootMap::from_complete_inventory_ordinals(1, Box::new([])).unwrap(),
                     |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
@@ -86283,18 +86291,9 @@ mod tests {
             right_built.publish_into(&mut right);
         });
 
-        let literals = lease
-            .activate_module_literal_image(
-                &[dreamvm_term::ModuleLiteralInput::etf(&erly_etf::Term::Nil)],
-                dreamvm_term::ModuleLiteralActivationIdentity::new(
-                    NonZeroU64::MIN,
-                    NonZeroU64::MIN,
-                ),
-                |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
-            )
-            .unwrap();
-        let capability = literals.lexical_semantic_capability();
-        let mut process = make_process();
+        let capability = module.lexical_semantic_capability();
+        let mut process = test_process(domain.mint_pid(0, 0).unwrap());
+        process.seed_activated_dispatch_module(Arc::clone(&module));
         let wrapper_generation = NonZeroU64::new(9).unwrap();
         let slot_generation = NonZeroU64::MIN;
         let roots = ResidentYieldingRootSlab::from_slots(
@@ -86344,23 +86343,11 @@ mod tests {
             1,
             slot_generation,
         );
-        process
-            .yielding_bif
-            .as_mut()
-            .unwrap()
-            .semantic_pair
-            .identity = Some((
-            left_id,
-            right_id,
-            dreamvm_error::YieldingSemanticPurpose::ExactEquality,
-        ));
-
         heap.with_term_scope(|mut scope| {
             let mut singleton_source_roles = Vec::new();
             let mut pair_needs = None;
             for _ in 0..32 {
-                match start_pair(&mut scope, &lease, &capability, &mut process, left, right)
-                    .unwrap()
+                match start_pair(&mut scope, lease, &mut process, left_id, right_id).unwrap()
                 {
                     Progress::NeedResidentSemanticRootPair { needs, .. } => {
                         pair_needs = Some(needs);
@@ -86524,7 +86511,7 @@ mod tests {
                 .finish_resident_yielding_semantic_pair_root(first)
                 .unwrap();
 
-            let second_need = match start_pair(&mut scope, &lease, &capability, &mut process, left, right)
+            let second_need = match start_pair(&mut scope, lease, &mut process, left_id, right_id)
                 .unwrap()
             {
                 Progress::NeedResidentSemanticRoot { need, .. } => need,
@@ -86561,7 +86548,7 @@ mod tests {
                 .finish_resident_yielding_semantic_pair_root(second)
                 .unwrap();
 
-            let equal = match start_pair(&mut scope, &lease, &capability, &mut process, left, right)
+            let equal = match start_pair(&mut scope, lease, &mut process, left_id, right_id)
                 .unwrap()
             {
                 Progress::Ready { equal, .. } => equal,
