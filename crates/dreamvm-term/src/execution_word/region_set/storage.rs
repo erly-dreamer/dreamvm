@@ -75,8 +75,8 @@ use crate::binary_storage::{
     arm_active_writable_allocation_fault, arm_prepared_owner_allocation_fault,
 };
 use crate::{
-    AtomIndex, FunKind, MagicPayload, OwnerDescriptorFamilyCode, Pid, Port, Ref, ResourceRef,
-    TermFamily, VmIdentityDomain,
+    ActivatedModuleLiteralSemanticCapability, AtomIndex, FunKind, MagicPayload,
+    OwnerDescriptorFamilyCode, Pid, Port, Ref, ResourceRef, TermFamily, VmIdentityDomain,
 };
 use crate::{BinaryBuilder, BuildError, BuildFlags};
 
@@ -7120,6 +7120,24 @@ type PreparedMapUpdateCandidateRoute<'receipt> = (
 );
 
 impl RegionSetOwner {
+    /// Run one yielding map semantic pair under a single immutable owner loan.
+    ///
+    /// The loan retains only an immutable B5 source and private parent
+    /// projection state. Root inventories and VM wire identities remain
+    /// caller-provided and are refreshed for each advance and fulfillment.
+    #[doc(hidden)]
+    pub fn with_yielding_semantic_pair_loan<R>(
+        &self,
+        visit: impl for<'loan> FnOnce(&mut RegionSetSemanticPairLoan<'loan>) -> R,
+    ) -> R {
+        let mut loan = RegionSetSemanticPairLoan {
+            owner: self,
+            open_source: None,
+            parent_projection_cache: RootedSemanticParentProjectionCache::new(),
+        };
+        visit(&mut loan)
+    }
+
     /// Start one portable-hash session over an exact resident root.
     ///
     /// The source remains inside the returned root inventory. Construction
@@ -42013,6 +42031,9 @@ impl RegionSetOwner {
         work_budget: usize,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
+        let mut open_source = None;
+        let mut parent_projection_cache = RootedSemanticParentProjectionCache::new();
+        let mut wire_identity = None;
         self.start_or_resume_map_update_semantic_pair_inner(
             lease,
             update_generation,
@@ -42028,6 +42049,9 @@ impl RegionSetOwner {
             right_activated_ordinal,
             work_budget,
             false,
+            &mut open_source,
+            &mut parent_projection_cache,
+            &mut wire_identity,
         )
     }
 
@@ -42052,6 +42076,9 @@ impl RegionSetOwner {
         work_budget: usize,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
+        let mut open_source = None;
+        let mut parent_projection_cache = RootedSemanticParentProjectionCache::new();
+        let mut wire_identity = None;
         self.start_or_resume_map_update_semantic_pair_inner(
             lease,
             update_generation,
@@ -42067,12 +42094,15 @@ impl RegionSetOwner {
             right_activated_ordinal,
             work_budget,
             true,
+            &mut open_source,
+            &mut parent_projection_cache,
+            &mut wire_identity,
         )
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn start_or_resume_map_update_semantic_pair_inner(
-        &self,
+    fn start_or_resume_map_update_semantic_pair_inner<'owner>(
+        &'owner self,
         lease: &SchedulerTermLease,
         update_generation: u64,
         workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
@@ -42087,6 +42117,9 @@ impl RegionSetOwner {
         right_activated_ordinal: Option<usize>,
         work_budget: usize,
         allow_root_pair: bool,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+        parent_projection_cache: &mut RootedSemanticParentProjectionCache,
+        wire_identity: &mut Option<(erly_symbols::Atom, u32)>,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
         if matches!(
@@ -42295,14 +42328,10 @@ impl RegionSetOwner {
         // a duplicate-role rebind returns before the upper holder can change.
         // Requalify both roots on the next invocation, including after movement.
         let mut canonical_roots = None;
-        let mut open_source = None;
-        // Reuse rooted parent qualification only across internal turns that
-        // keep this invocation's original reader. The cache drops on every
-        // external return, including root admission and capacity service.
-        let mut parent_projection_cache = RootedSemanticParentProjectionCache::new();
-        // Wire identity is one semantic snapshot beside this immutable reader.
-        // Neither snapshot is retained across a root-admission return or yield.
-        let mut wire_identity = None;
+        // The ordinary call owns these values locally. A scoped pair loan may
+        // instead retain the immutable source and projection cache across
+        // nonmoving root admissions. Wire identity is refreshed per advance.
+        *wire_identity = None;
         loop {
             // A paired root admission publishes both exact roles together.
             // Drain their canonicalization receipts before advancing the
@@ -42313,7 +42342,7 @@ impl RegionSetOwner {
                     self,
                     roots,
                     role,
-                    &mut open_source,
+                    open_source,
                 ) {
                     Ok(PreparedResidentRoleCanonicalization::Canonical(canonical))
                         if canonical != role =>
@@ -42370,7 +42399,7 @@ impl RegionSetOwner {
                 > {
                     match identity {
                         PreparedMapUpdateSemanticReceiptSource::ResidentRole(role) => {
-                            match workspace.canonicalize_resident_role_with_open_source(self, roots, role, &mut open_source)? {
+                            match workspace.canonicalize_resident_role_with_open_source(self, roots, role, open_source)? {
                                 PreparedResidentRoleCanonicalization::Scalar => Ok(Some(role)),
                                 PreparedResidentRoleCanonicalization::Canonical(role) => {
                                     Ok(Some(role))
@@ -42516,7 +42545,7 @@ impl RegionSetOwner {
                         );
                     }
                     if wire_identity.is_none() {
-                        wire_identity =
+                        *wire_identity =
                             Some(source.marker().current_vm_wire_identity().map_err(|_| {
                                 map_lexical_semantic_rejection(
                                     PersistentMapRejection::InvalidFragmentProjection,
@@ -42790,7 +42819,7 @@ impl RegionSetOwner {
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
                         open_source.as_ref(),
-                        &mut wire_identity,
+                        wire_identity,
                     )
                     .map_err(map_lexical_semantic_rejection)?;
                     self.map_update_semantic_operand_source(
@@ -42801,7 +42830,7 @@ impl RegionSetOwner {
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
                         open_source.as_ref(),
-                        &mut wire_identity,
+                        wire_identity,
                     )
                     .map_err(map_lexical_semantic_rejection)?;
                     let observed = self
@@ -42938,9 +42967,9 @@ impl RegionSetOwner {
                 PreparedMapUpdateSemanticTaskTarget::Main,
                 allow_root_pair
                     && work_budget >= work_charged.max(1).saturating_add(1),
-                &mut open_source,
-                &mut wire_identity,
-                Some(&mut parent_projection_cache),
+                open_source,
+                wire_identity,
+                Some(&mut *parent_projection_cache),
             ) {
                 Ok(PreparedRootedSemanticChildPreflight::Ready) => {}
                 Ok(PreparedRootedSemanticChildPreflight::AdvancedHybridSchedule) => {
@@ -43027,7 +43056,7 @@ impl RegionSetOwner {
                     || matches!(right, PreparedLexicalSemanticOperandRef::Resident(_)))
             {
                 match LiveB5Source::open_region_set_detach(self) {
-                    Ok(source) => open_source = Some(source),
+                    Ok(source) => *open_source = Some(source),
                     Err(_) => {
                         workspace.clear();
                         return Err(PreparedMapUpdateCandidateSemanticFailure {
@@ -43051,7 +43080,7 @@ impl RegionSetOwner {
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
                         open_source.as_ref(),
-                        &mut wire_identity,
+                        wire_identity,
                     )?,
                     self.map_update_semantic_operand_source(
                         roots,
@@ -43061,7 +43090,7 @@ impl RegionSetOwner {
                         &workspace.hybrid_schedules,
                         &workspace.hybrid_schedule_indices,
                         open_source.as_ref(),
-                        &mut wire_identity,
+                        wire_identity,
                     )?,
                 ))
             })();
@@ -50316,6 +50345,63 @@ impl RootedSemanticParentProjectionCache {
             });
         }
         Ok((object, hybrid_descriptor))
+    }
+}
+
+/// One nonmoving owner loan for a yielding map semantic pair.
+///
+/// The loan keeps an immutable source projection and a private parent cache.
+/// It never retains semantic root slices or VM wire identity across calls.
+#[doc(hidden)]
+pub struct RegionSetSemanticPairLoan<'owner> {
+    owner: &'owner RegionSetOwner,
+    open_source: Option<LiveB5Source<'owner>>,
+    parent_projection_cache: RootedSemanticParentProjectionCache,
+}
+
+impl RegionSetSemanticPairLoan<'_> {
+    /// Advance the existing pair workspace through this owner's source loan.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn advance(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticProgress,
+        PreparedMapUpdateCandidateSemanticFailure,
+    > {
+        let mut wire_identity = None;
+        self.owner.start_or_resume_map_update_semantic_pair_inner(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            purpose,
+            left,
+            left_resident_role,
+            left_activated_ordinal,
+            right,
+            right_resident_role,
+            right_activated_ordinal,
+            work_budget,
+            true,
+            &mut self.open_source,
+            &mut self.parent_projection_cache,
+            &mut wire_identity,
+        )
     }
 }
 

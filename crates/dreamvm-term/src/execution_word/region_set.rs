@@ -84,6 +84,7 @@ pub use storage::{
     RegionSetPinnedTermTransfer, RegionSetPinnedTermTransferRejection,
     RegionSetPortableHashAlgorithm, RegionSetPortableHashCapacityNeed,
     RegionSetPortableHashProgress, RegionSetPortableHashRejection,
+    RegionSetSemanticPairLoan,
     RegionSetPortableHashSemanticRootAdmission, RegionSetPortableHashSession,
     RegionSetPortableHashSessionOwnerRestoreStorage,
     RegionSetPortableHashSessionOwnerTransferStorage, RegionSetPortableHashSessionTransfer,

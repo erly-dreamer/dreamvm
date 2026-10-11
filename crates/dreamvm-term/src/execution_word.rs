@@ -219,6 +219,7 @@ pub use region_set::{
     RegionSetPinnedTermTransferRejection, RegionSetPortableHashAlgorithm,
     RegionSetPortableHashCapacityNeed, RegionSetPortableHashProgress,
     RegionSetPortableHashRejection, RegionSetPortableHashSemanticRootAdmission,
+    RegionSetSemanticPairLoan,
     RegionSetPortableHashSession, RegionSetPortableHashSessionOwnerRestoreStorage,
     RegionSetPortableHashSessionOwnerTransferStorage, RegionSetPortableHashSessionTransfer,
     RegionSetResidentListCell, RegionSetRootAdmissionView,
