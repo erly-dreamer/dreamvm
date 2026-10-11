@@ -218,6 +218,15 @@ the pair. The focused laws then preceded the bounded interleaved full-row
 measurement; the retained result is a useful local CPU gain, not overall
 performance recovery.
 
+For scoped semantic-source cuts, Luna source reviews establish that nonmoving
+root fulfillment only writes the separate holder placeholder. Bounded Sol
+review catches a different owner: a physical heap loan does not freeze mutable
+VM wire identity. Preserve its existing snapshot boundaries while sharing the
+physical source. Ask the author to derive a purpose-specific callback under
+one backend borrow, including hidden source-opening helpers; reentering the
+current context would conflict with its `RefCell` loan. Review the actual
+producer and consumer before claiming a setup reduction.
+
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
 adjudicates conflicting findings, and verifies the combined result.
