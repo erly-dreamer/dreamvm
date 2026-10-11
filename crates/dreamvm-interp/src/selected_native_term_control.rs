@@ -578,10 +578,14 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
         use dreamvm_native_statepoint::CounterLoopSiteRole;
 
         let request = self.request;
-        let binding = plan
-            .execution()
-            .bind(request.owner.module())
-            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let binding = match plan.execution().bind(request.owner.module()) {
+            Ok(binding) => binding,
+            Err(_) => {
+                #[cfg(feature = "scoped-term-control-jit")]
+                eprintln!("counter-loop diagnostic: plan source bind rejected");
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        };
         let state = self
             .process
             .native_local_call
@@ -589,20 +593,28 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
             .as_ref()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         let call_source = plan.site(CounterLoopSiteRole::CounterCall);
-        let Instruction::CallExt { arity: 3, dest } = binding
-            .resolve_instruction(call_source)
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?
-        else {
+        let Some(instruction) = binding.resolve_instruction(call_source) else {
+            #[cfg(feature = "scoped-term-control-jit")]
+            eprintln!("counter-loop diagnostic: selected CallExt source unresolved");
             return Err(NativeLocalCallEntryRefusal::Publication);
         };
-        let bif = dest
-            .bif_ref()
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let Instruction::CallExt { arity: 3, dest } = instruction else {
+            #[cfg(feature = "scoped-term-control-jit")]
+            eprintln!("counter-loop diagnostic: selected source is not CallExt/3");
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let Some(bif) = dest.bif_ref() else {
+            #[cfg(feature = "scoped-term-control-jit")]
+            eprintln!("counter-loop diagnostic: selected CallExt has no BifRef");
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
         if expected.bif_index != bif.index()
             || expected.table_abi
-                != table
-                    .abi_fingerprint()
-                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?
+                != table.abi_fingerprint().map_err(|_| {
+                    #[cfg(feature = "scoped-term-control-jit")]
+                    eprintln!("counter-loop diagnostic: loaded table fingerprint failed");
+                    NativeLocalCallEntryRefusal::Publication
+                })?
             || NativeCounterLoopBifBinding::from_table(table, bif) != Some(expected)
             || state.generation != request.generation
             || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
@@ -610,6 +622,23 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
             || call_source.function != state.source.function
             || self.published
         {
+            #[cfg(feature = "scoped-term-control-jit")]
+            {
+                let table_matches = table.abi_fingerprint().ok() == Some(expected.table_abi);
+                let row_matches =
+                    NativeCounterLoopBifBinding::from_table(table, bif) == Some(expected);
+                eprintln!(
+                    "counter-loop diagnostic: final plan join rejected: index={} table={} row={} generation={} owner={} function={} call_source={} published={}",
+                    expected.bif_index == bif.index(),
+                    table_matches,
+                    row_matches,
+                    state.generation == request.generation,
+                    Arc::ptr_eq(&state.owner.0, &request.owner.0),
+                    state.source.function == plan.execution().source,
+                    call_source.function == state.source.function,
+                    self.published,
+                );
+            }
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         Ok(callback(NativeCounterLoopLoan {
@@ -778,7 +807,11 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             .selected_nonreplayable_fixed_return_atom(loan.bif)
             .filter(|atom| atom.as_str() == "ok")
             .and_then(|atom| atoms.intern(atom.as_str()).ok())
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            .ok_or_else(|| {
+                #[cfg(feature = "scoped-term-control-jit")]
+                eprintln!("counter-loop diagnostic: selected fixed ok atom unavailable");
+                NativeLocalCallEntryRefusal::Publication
+            })?;
         Ok(Self {
             loan,
             workspace,
