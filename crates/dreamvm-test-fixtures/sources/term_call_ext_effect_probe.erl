@@ -15,6 +15,5 @@ run(Left, Right) ->
                 undefined -> complete;
                 _ -> caller_suffix_replayed
             end;
-        unexpected_append -> unexpected_append;
         _ -> target_replayed
     end.
