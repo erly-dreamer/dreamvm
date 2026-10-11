@@ -379,6 +379,35 @@ separately sampled symbol, so this recording does not isolate its cost. The
 dispatch, projection, and export-lookup work remains visible; no next
 optimization candidate or gain is selected from this profile.
 
+The bounded B5 trace-queue trial was measured with a normal release built
+from source revision `724f4f0c5b30bed767bb9cc7079ddc2c3e6e555c` and the
+preserved `2f1f826d7` normal release as the comparison. The baseline and
+candidate use the same staged ETF fixture, pinned toolchain, CPU 2, and `+S
+1`; each `decode_only(500)` row has three grouped repetitions. At the
+pre-trial tip, `execution_word.rs` and the GC heap matched the preserved
+baseline sources exactly, while `storage.rs` differed only in formatting. The
+candidate changes `execution_word.rs` and `storage.rs`; the full products are
+not source-identical, so this remains a bounded integrated comparison rather
+than isolated attribution.
+
+| Row | Boot instructions / cycles | Decode instructions / cycles after boot | Raw task-clock per run |
+| --- | ---: | ---: | ---: |
+| Preserved baseline | 7.064 B / 3.042 B | 57.534 B / 15.266 B | 3,738 ms |
+| Queue-skip candidate | 7.062 B / 3.066 B | 56.626 B / 14.849 B | 3,587 ms |
+
+All decode rows returned `{85316,500,true}`. The candidate's boot-subtracted
+instruction count was 1.58% lower and cycle count 2.74% lower; raw task-clock,
+which includes boot, was 4.05% lower. The candidate also passed the unchanged
+full ETF oracle `{85316,2588744882,true}` against pinned OTP 29.0.5. This is
+directional evidence from one grouped three-repeat campaign, not an
+interleaved or whole-product causal comparison and not a general gain claim.
+The integrator retains the bounded queue-skip cut as safe removal of canonical
+no-op trace work; it does not establish broader performance recovery.
+Focused B5 trace, FIFO failure-order, worklist-bound, collection-closure,
+lease, fault, and stopped-collection tests passed. The executable, fixture,
+commands, manifests, and raw counters remain outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/b5-queue-skip-dfb2c4198/`.
+
 The copied binary, fixtures, scripts, toolchain resolution, and raw outputs
 remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/shared-generation-2f1f826d7/`.
