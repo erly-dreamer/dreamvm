@@ -1930,7 +1930,10 @@ This inline admission uses `BifTable::selected_once_only_resource_bif` and
 `selected_nonreplayable_fixed_return_atom` as the retry boundary. Once-only
 rows without a fixed result, including counters construction, reads and info,
 atomics construction, reads, info, and prior-value updates, `prim_buffer:skip/2`,
-and `prim_socket:nif_setopt/5`, stay on the canonical scheduler path. Fixed-result
+`prim_socket:nif_setopt/5`, and `erts_internal:trace_session_destroy/1` stay on
+the canonical scheduler path. Destroy retires its session after staging a
+rootless boolean result, so the once-terminal owner preserves `true`, `false`,
+or its value-free validation exception across destination refusal. Fixed-result
 effects (`erlang:set_cookie/1,2`, counters `add/3`, `sub/3`, and `put/3`,
 `prim_buffer:unlock/1`, and atomics `add/3`, `put/3`, and
 the successful `atomics:compare_exchange/4` branch) prepare the atom and

@@ -1921,8 +1921,11 @@ held until all lifecycle producers and original Home removal fences compose.
 Session-scoped tracing BIFs resolve only live custom sessions. Invalid terms
 and destroyed handles raise `badarg` before they can touch legacy trace state;
 `trace_session_destroy/1` separately recognizes an already-destroyed strong
-handle and returns `false`. Custom-session writes also refuse to lazily insert
-missing registry entries, closing the teardown race at the write boundary.
+handle and returns `false`. Destroy stages its boolean result before retiring
+the session, so its selected dispatch row retains either that result or a
+value-free validation exception across a caller destination retry.
+Custom-session writes also refuse to lazily insert missing registry entries,
+closing the teardown race at the write boundary.
 The `trace/4` producer qualifies immutable session metadata and admits original
 handle custody before upgrading. Its native cleanup source protects the handle
 through early target or How projection errors, then the yielding seed retains

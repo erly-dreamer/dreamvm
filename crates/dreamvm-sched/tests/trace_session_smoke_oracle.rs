@@ -80,6 +80,18 @@ fn run_session_smoke() -> Term {
 /// Load `trace_session_smoke.beam` and run a 0-arity exported entry, returning
 /// its value.
 fn run_entry(entry_fn: &str) -> Term {
+    run_entry_with_retry_observation(entry_fn, false).0
+}
+
+#[cfg(feature = "test-observability")]
+fn run_entry_with_once_terminal_refusal(entry_fn: &str) -> (Term, bool) {
+    run_entry_with_retry_observation(entry_fn, true)
+}
+
+fn run_entry_with_retry_observation(
+    entry_fn: &str,
+    force_once_terminal_refusal: bool,
+) -> (Term, bool) {
     let bytes = dreamvm_test_fixtures::fixture_bytes("trace_session_smoke");
     let repr = dreamvm_loader::parse_beam(bytes).expect("parse beam");
     let atom_table = AtomTable::default();
@@ -103,6 +115,13 @@ fn run_entry(entry_fn: &str) -> Term {
         .activate_portable_module(Arc::new(module))
         .expect("activate exact fixture owner");
 
+    #[cfg(feature = "test-observability")]
+    if force_once_terminal_refusal {
+        sched.test_force_selected_once_terminal_settlement_retry_after(0);
+    }
+    #[cfg(not(feature = "test-observability"))]
+    let _ = force_once_terminal_refusal;
+
     let run_fn = sched.atom_table().intern(entry_fn).expect("intern entry");
     let entry = sched.spawn_activated_module(
         module,
@@ -114,8 +133,17 @@ fn run_entry(entry_fn: &str) -> Term {
     );
 
     let mut result: Option<Term> = None;
+    #[cfg(feature = "test-observability")]
+    let mut saw_once_terminal = false;
+    #[cfg(not(feature = "test-observability"))]
+    let saw_once_terminal = false;
     for _ in 0..1_000_000 {
-        match sched.run_one() {
+        let run_result = sched.run_one();
+        #[cfg(feature = "test-observability")]
+        if sched.test_selected_once_terminal_observation(&entry).is_some() {
+            saw_once_terminal = true;
+        }
+        match run_result {
             RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
                 result =
                     Some(dreamvm_etf::owned_to_etf(value).expect("portable trace-session result"));
@@ -146,7 +174,10 @@ fn run_entry(entry_fn: &str) -> Term {
         }
     }
 
-    result.expect("trace_session_smoke entry never returned")
+    (
+        result.expect("trace_session_smoke entry never returned"),
+        saw_once_terminal,
+    )
 }
 
 /// Materialise a proper Erlang list term into a `Vec<Term>`.
@@ -317,6 +348,39 @@ fn trace_session_smoke_matches_otp_29() {
     assert_receive_event(&msgs[0]);
     assert_call_event(&msgs[1]);
     assert_send_event(&msgs[2]);
+}
+
+/// A refused destination after session retirement must replay the original
+/// boolean result from the resident once terminal, without invoking destroy
+/// again and observing the now-destroyed session as `false`.
+#[cfg(feature = "test-observability")]
+#[test]
+fn trace_session_destroy_true_survives_destination_refusal() {
+    let (result, saw_once_terminal) = run_entry_with_once_terminal_refusal("run");
+    assert!(saw_once_terminal, "destroy result was not retained for retry");
+    let top = tuple_elems(&result);
+    assert_eq!(top.len(), 4);
+    assert_atom(&top[2], "true");
+}
+
+/// A refused destination after `trace_session_destroy/1` rejects a malformed
+/// handle must replay the original `badarg`, rather than executing the BIF
+/// again on the retry.
+#[cfg(feature = "test-observability")]
+#[test]
+fn trace_session_destroy_badarg_survives_destination_refusal() {
+    let (result, saw_once_terminal) =
+        run_entry_with_once_terminal_refusal("session_handle_errors");
+    assert!(saw_once_terminal, "destroy error was not retained for retry");
+    let outcomes = term_list_to_vec(&result);
+    assert_eq!(outcomes.len(), 14, "fixture result shape: {result:?}");
+    for (index, outcome) in outcomes[..13].iter().enumerate() {
+        assert!(
+            matches!(outcome, Term::Atom(a) if a.as_str() == "badarg"),
+            "refused trace-session destroy error changed at {index}: {outcome:?}"
+        );
+    }
+    assert_atom(&outcomes[13], "false");
 }
 
 /// Assert a `{Name, Index}` session identity tuple.

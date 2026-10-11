@@ -969,10 +969,10 @@ impl BifTable {
 
     /// Whether one resource callback result must survive destination retry.
     ///
-    /// Every selected cookie, counters, and atomics row charges and executes once.
-    /// A term-building row retains a rootless build plan, invalid arguments
-    /// retain a value-free exception, and fixed-atom mutations use the
-    /// separately prepared word.
+    /// Every selected cookie, counters, atomics, and trace-session destruction
+    /// row charges and executes once. A term-building row retains a rootless
+    /// build plan, invalid arguments retain a value-free exception, and
+    /// fixed-atom mutations use the separately prepared word.
     #[doc(hidden)]
     pub fn selected_once_only_resource_bif(&self, bif: BifRef) -> bool {
         self.entry_view(bif).is_some_and(|entry| {
@@ -989,6 +989,9 @@ impl BifTable {
                 || (entry.module == "prim_socket"
                     && entry.function == "nif_setopt"
                     && entry.arity == 5)
+                || (entry.module == "erts_internal"
+                    && entry.function == "trace_session_destroy"
+                    && entry.arity == 1)
                 || (entry.module == "erts_internal"
                     && entry.function == "atomics_new"
                     && entry.arity == 2)
