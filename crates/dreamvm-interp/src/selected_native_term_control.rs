@@ -784,7 +784,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         let workspace_ready = loan.original.with_term_lexical_context(
             &mut lexical,
-            |_process, _terms, workspace, _read_used_this_lease| {
+            |_process, _terms, workspace, _read_used_this_lease, _request, _published| {
                 workspace.is_clear() && !workspace.has_instruction_barrier()
             },
         )?;
@@ -1040,7 +1040,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             match resolve_label(owner.module(), fail) {
                 Ok(ip) => ip,
                 Err(error) => return Ok(NativeTermControlResult::Pending(error)),
-            }
+            }?
         };
         if ![success, failure].into_iter().flatten().any(|ordinal| {
             plan.sites()
@@ -1228,7 +1228,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                         )
                     },
                 )?
-            }
+            }?
         };
         let step = match &result {
             NativeTermControlResult::Completed { next_ip } => {
@@ -1243,7 +1243,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                         .plan
                         .sites()
                         .get(ordinal as usize)
-                        .is_some_and(|site| site.source.offset.index() == *next_ip)
+                        .is_some_and(|site| site.source.offset.index() == next_ip)
                 };
                 if let Some(ordinal) = success.filter(|ordinal| names(*ordinal)) {
                     return Ok(NativeTermControlStep::Success { ordinal });
