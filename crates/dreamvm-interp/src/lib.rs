@@ -31185,7 +31185,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         request: &mut ResidentStatelessBifRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        let Some(mut admission) = request.inline_admission.take() else {
+        let Some(admission) = request.inline_admission.as_ref() else {
             return Ok(());
         };
         if self.resident_stateless_bif.is_some()
@@ -31200,6 +31200,10 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
+        let mut admission = request
+            .inline_admission
+            .take()
+            .expect("the validated inline admission remains request-owned");
         admission
             .arguments
             .copy_from_slice(&self.x_regs[..admission.arguments.len()]);
@@ -45113,7 +45117,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     )]
     fn invoke_resident_stateless_bif_in_context(
         &mut self,
-        request: &ResidentStatelessBifRequest,
+        request: &mut ResidentStatelessBifRequest,
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::BifTable,
         atom_table: &dreamvm_atom_table::AtomTable,
@@ -45156,29 +45160,87 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             None if table.selected_once_only_resource_bif(bif) => return Ok(None),
             None => None,
         };
-        let target = self.prepare_resident_stateless_bif(request)?;
-        let holder = self
-            .resident_stateless_bif
-            .as_mut()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let holder: &mut ResidentStatelessBifCohort = holder;
-        if !holder.literals_ready || holder.terminal.is_some() || holder.once_terminal.is_some() {
-            return Ok(None);
-        }
-        let term_backend = DirectProcessBifTermBackend {
-            arguments: &holder.arguments,
-            context,
+        let inline = request.inline_admission.is_some();
+        let target = if inline {
+            let admission = request
+                .inline_admission
+                .as_ref()
+                .expect("inline admission was selected above");
+            let arity = table.entry_view(bif).map(|entry| usize::from(entry.arity));
+            if request.site != ResidentStatelessBifSite::CallExt
+                || request.tail
+                || request.resume_ip != self.ip
+                || self.resident_stateless_bif.is_some()
+                || arity != Some(admission.arguments.len())
+                || admission.arguments.iter().any(|word| *word != self.nil_word)
+                || self.x_regs.len() < admission.arguments.len()
+            {
+                return Ok(None);
+            }
+            PreparedResidentStatelessBifTarget {
+                generation: request.generation,
+                _thread_bound: core::marker::PhantomData,
+            }
+        } else {
+            self.prepare_resident_stateless_bif(request)?
         };
-        let invocation = Self::invoke_resident_stateless_body(
-            holder.target,
-            holder.site,
-            &mut holder.retirement_incident,
-            &mut holder.trace_session_retirement,
-            &mut self.fcalls,
-            &term_backend,
-            table,
-            prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
-        )?;
+        let invocation = if inline {
+            let outcome = {
+                let admission = request
+                    .inline_admission
+                    .as_mut()
+                    .expect("validated inline admission remains request-owned");
+                let arguments = self
+                    .x_regs
+                    .get(..admission.arguments.len())
+                    .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+                let term_backend = DirectProcessBifTermBackend { arguments, context };
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    Self::invoke_resident_stateless_body(
+                        request.target,
+                        request.site,
+                        &mut admission.retirement_incident,
+                        &mut admission.trace_session_retirement,
+                        &mut self.fcalls,
+                        &term_backend,
+                        table,
+                        prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                    )
+                }))
+            };
+            // X registers remain the process root source through the callback.
+            // Promote the preallocated fallback only after the callback has
+            // stopped borrowing them and before any outcome leaves this slot.
+            self.publish_resident_stateless_bif_inline_admission(request)?;
+            match outcome {
+                Ok(result) => result?,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        } else {
+            let holder = self
+                .resident_stateless_bif
+                .as_mut()
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            let holder: &mut ResidentStatelessBifCohort = holder;
+            if !holder.literals_ready || holder.terminal.is_some() || holder.once_terminal.is_some()
+            {
+                return Ok(None);
+            }
+            let term_backend = DirectProcessBifTermBackend {
+                arguments: &holder.arguments,
+                context,
+            };
+            Self::invoke_resident_stateless_body(
+                holder.target,
+                holder.site,
+                &mut holder.retirement_incident,
+                &mut holder.trace_session_retirement,
+                &mut self.fcalls,
+                &term_backend,
+                table,
+                prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+            )?
+        };
         Ok(Some((target, invocation, prepared_fixed_atom)))
     }
 
@@ -59228,9 +59290,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     mut request,
                 })) => {
                     self.process.fcalls = fcalls_before_instruction;
-                    self.process
-                        .publish_resident_stateless_bif_inline_admission(&mut request)
-                        .map_err(InterpError::StatelessBifDispatchFailed)?;
                     #[allow(
                         clippy::large_enum_variant,
                         reason = "completed move-only invocation must leave the lender without allocating"
@@ -59252,7 +59311,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             let invocation = self
                                 .process
                                 .invoke_resident_stateless_bif_in_context(
-                                    &request,
+                                    &mut request,
                                     context,
                                     self.bif_table,
                                     ctx.atom_table,
@@ -59390,15 +59449,21 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             });
                         }
                         Err(error) => {
+                            self.process
+                                .publish_resident_stateless_bif_inline_admission(&mut request)
+                                .map_err(InterpError::StatelessBifDispatchFailed)?;
                             self.save_dispatch_module();
                             return Err(error);
                         }
                         Ok(InlineSettlement::Declined) => {}
                     }
+                    self.process
+                        .publish_resident_stateless_bif_inline_admission(&mut request)
+                        .map_err(InterpError::StatelessBifDispatchFailed)?;
                     // The holder is prepublication: no callback, retained BIF
-                    // cost, destination, semantic effect, or IP advance has
-                    // committed. Restore the lexical opcode cost so same-IP
-                    // replay bears it exactly once after terminal settlement.
+                    // effect, destination, or IP advance has committed. Restore
+                    // the lexical opcode cost so same-IP replay bears it exactly
+                    // once after terminal settlement.
                     self.process.fcalls = fcalls_before_instruction;
                     self.save_dispatch_module();
                     return Err(InterpError::StatelessBifDispatchRequested { request });
@@ -90534,7 +90599,7 @@ mod tests {
                 process.x_regs[0] = scope.small(left).unwrap();
                 process.x_regs[1] = scope.small(right).unwrap();
             });
-            let request = heap.with_term_scope(|mut scope| {
+            let mut request = heap.with_term_scope(|mut scope| {
                 let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
                 let mut ctx = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
                 ctx.term_context = Some(&terms);
@@ -90567,7 +90632,12 @@ mod tests {
             heap.with_term_scope(|mut scope| {
                 let context = dreamvm_process::ProcessTermContext::new(&mut scope);
                 let (target, invocation, _prepared_fixed_atom) = process
-                    .invoke_resident_stateless_bif_in_context(&request, &context, &bifs, &atoms)
+                    .invoke_resident_stateless_bif_in_context(
+                        &mut request,
+                        &context,
+                        &bifs,
+                        &atoms,
+                    )
                     .unwrap()
                     .unwrap();
                 if immediate {
