@@ -1223,7 +1223,8 @@ validation proof survives append preparation.
 
 The B5 trace omits only canonical small, in-range atom, nil, and non-value
 words from its pending worklist because those words have no reachability effect.
-Malformed words remain queued at their original locations for FIFO rejection.
+Malformed words are not skipped; checked rejection retains their original
+locations and traversal order.
 The reservation and traversal bound still cover the complete root and edge
 upper bound, and the rewritten candidate retains its complete closure check.
 
