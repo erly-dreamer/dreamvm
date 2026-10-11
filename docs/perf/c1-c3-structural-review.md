@@ -459,6 +459,19 @@ and qualify fresh sources after root admission. Reusing those borrowed views
 across holder-vector growth or collection would violate the current root
 contract, so this review selects no reader cache or root-scan shortcut.
 
+Completed comparison roles also retain the identity needed for DAG memoization.
+The pair table records `Active` and `Done` object-locus pairs; rooted resident
+loci name holder slot ordinals. Recycling a completed slot while retaining its
+memo key can identify a different object pair. After collection, the current
+workspace rebuilds identities from those retained roots. An active-frontier-only
+algorithm would release completed roots but lose `Done` reuse, potentially
+re-expanding shared DAGs. It still needs child qualification and admission.
+This is no supported optimization of the attributed child-processing cost;
+postcollection refresh itself has no materiality evidence. Preserving memo
+reuse with fewer roots would require a separately justified relocation or
+identity contract. A yielding-pair-only change would also miss the separate
+holder used by `shared_selected_equality`.
+
 **Bounded phase result:** the strict one-iteration `run/1` oracle returned
 `{85316,2588744882,true}` on DREAM and pinned OTP. Three-repeat `+S1` phase
 rows at 500 iterations returned `{85316,500,true}` for both encoder and
