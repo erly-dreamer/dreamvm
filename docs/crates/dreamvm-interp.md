@@ -33,6 +33,11 @@ generation, module ownership and destination coordinates. It exposes no
 arguments or executable words, and restoration still requires the original
 resident consumer's validation before use.
 
+Stateless BIF request custody uses the same typed transfer contract for its
+nested inline admission. The scheduler prepares forward and source-rollback
+storage while the request remains live, then restores the same request flight
+against the installed original heap before dispatch can resume.
+
 Selected `code:get_object_code/1` reads the canonical code-path source without
 loading or activating a module. Its retained code-service reply owns the raw
 bytes and absolute filename through complete-root result publication. Missing

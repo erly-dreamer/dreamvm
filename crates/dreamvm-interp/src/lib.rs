@@ -99774,6 +99774,123 @@ impl ResidentProcessBifCallTransfer {
     }
 }
 
+/// Preadmitted transfer custody for one exact stateless-BIF request.
+///
+/// This carrier exposes no operands or invocation authority. The scheduler
+/// must restore it with storage prepared for the same original heap scope.
+#[doc(hidden)]
+#[must_use = "original stateless-BIF request custody must restore or retire"]
+pub struct ResidentStatelessBifRequestTransfer {
+    inner: crate::resident_owner_transfer::Flight<ResidentStatelessBifRequest>,
+}
+
+/// Forward and source-local inverse storage prepared before request withdrawal.
+#[doc(hidden)]
+#[must_use = "prepared storage must withdraw its unchanged stateless-BIF request"]
+pub struct ResidentStatelessBifRequestTransferStorage {
+    forward: crate::resident_owner_transfer::Forward<ResidentStatelessBifRequest>,
+    inverse: crate::resident_owner_transfer::Inverse<ResidentStatelessBifRequest>,
+}
+
+/// Exact inverse storage for restoring the original stateless-BIF request.
+#[doc(hidden)]
+#[must_use = "request restore storage must restore its exact flight"]
+pub struct ResidentStatelessBifRequestRestoreStorage {
+    inverse: crate::resident_owner_transfer::Inverse<ResidentStatelessBifRequest>,
+}
+
+impl ResidentStatelessBifRequest {
+    /// Prepare forward and rollback storage while the original request is live.
+    ///
+    /// No interpreter or process state may execute or collect between this
+    /// admission and `into_prepared_owner_transfer`.
+    ///
+    /// # Errors
+    /// Returns the original term-owner transfer refusal without changing the
+    /// request.
+    #[doc(hidden)]
+    pub fn prepare_owner_transfer_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentStatelessBifRequestTransferStorage,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let (forward, inverse) =
+            crate::resident_owner_transfer::Custody::prepare(self, scope, lease)?;
+        Ok(ResidentStatelessBifRequestTransferStorage { forward, inverse })
+    }
+
+    /// Withdraw the request using its preadmitted owner-transfer storage.
+    ///
+    /// # Panics
+    /// Panics if its source shape changed after storage admission.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_transfer(
+        self,
+        storage: ResidentStatelessBifRequestTransferStorage,
+    ) -> (
+        ResidentStatelessBifRequestTransfer,
+        ResidentStatelessBifRequestRestoreStorage,
+    ) {
+        let ResidentStatelessBifRequestTransferStorage { forward, inverse } = storage;
+        let inner = crate::resident_owner_transfer::Custody::withdraw(self, forward);
+        (
+            ResidentStatelessBifRequestTransfer { inner },
+            ResidentStatelessBifRequestRestoreStorage { inverse },
+        )
+    }
+}
+
+impl ResidentStatelessBifRequestTransfer {
+    /// Prepare target storage without consuming the original request flight.
+    ///
+    /// # Errors
+    /// Returns the original term-owner restore refusal and retains this flight.
+    #[doc(hidden)]
+    pub fn prepare_owner_restore_storage(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<
+        ResidentStatelessBifRequestRestoreStorage,
+        dreamvm_term::RegionSetSemanticWorkspaceTransferRejection,
+    > {
+        let inverse = crate::resident_owner_transfer::Custody::prepare_restore(
+            &self.inner,
+            scope,
+            lease,
+        )?;
+        Ok(ResidentStatelessBifRequestRestoreStorage { inverse })
+    }
+
+    /// Validate the exact flight against its prospective original owner.
+    ///
+    /// # Errors
+    /// Returns the original term-owner restore refusal and retains this flight.
+    #[doc(hidden)]
+    pub fn validate_owner_restore(
+        &self,
+        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &dreamvm_term::SchedulerTermLease,
+    ) -> Result<(), dreamvm_term::RegionSetSemanticWorkspaceTransferRejection> {
+        crate::resident_owner_transfer::Custody::validate_restore(&self.inner, scope, lease)
+    }
+
+    /// Restore the exact request after its target owner has been installed.
+    ///
+    /// # Panics
+    /// Panics if the inverse does not match the original request flight.
+    #[doc(hidden)]
+    pub fn into_prepared_owner_restore(
+        self,
+        storage: ResidentStatelessBifRequestRestoreStorage,
+    ) -> ResidentStatelessBifRequest {
+        crate::resident_owner_transfer::Custody::restore(self.inner, storage.inverse)
+    }
+}
+
 /// Inert custody of one exact original rootless process-call coordinate.
 ///
 /// The carrier preserves the original operation generation and code ownership.
