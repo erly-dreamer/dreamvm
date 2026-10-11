@@ -131,6 +131,53 @@ The historical eleven-round throughput row is a separate boundary and is not
 directly compared here. Commands and raw outputs remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
 
+A further integrated release snapshot reuses the same copied Plug+Bandit
+fixture and three-round +S1 harness. The ordinary release measured 40.095 s
+for rebuild, 4.394 s for no-op and 0.127 s for the boot proxy; pinned OTP
+measured 0.350 s, 0.240 s and 0.088 s. Rebuilds compiled both application
+modules and matched the oracle artifact set. Every no-op compiled no source
+and preserved the immediately preceding manifest. Relative to the separate
+publication snapshot, rebuild is directionally 4.8% lower, while the 0.9%
+no-op increase shows no gain. These campaigns were not paired. The ordinary
+rows remain 8.8 times and 4.1 times above their 4.539 s and 1.078 s recovery
+ceilings. Boot proxies are different subjects and are not subtracted from
+Mix.
+
+The scoped-term-control executable measured 77.341 s for rebuild, 6.010 s for
+no-op and 0.133 s for boot proxy, against OTP at 0.351 s, 0.238 s and 0.085 s.
+Its artifact and no-op checks passed. These sequential campaigns are not
+paired, but the feature build is 93% slower on rebuild and 37% slower on no-op
+than the ordinary build, which blocks promotion. The narrowed 10,000-call
+gen_server row returned 10,000 on both VMs. The ordinary release measured
+1,049.48 ms DREAM compute against 10.40 ms OTP, or 100.88x; the scoped build
+measured 1,408.87 ms against 11.16 ms, or 126.19x. The ordinary result is
+within 0.4% of the prior publication snapshot's DREAM compute in a separate
+campaign, so it shows no meaningful lookup change. Neither executable is
+close to the OTP reference.
+
+One default-feature frame-pointer diagnostic supplies current caller shape,
+not a timing comparison. At 99 Hz on CPU 2, the ring answer was 50 with 79
+samples and no losses. Its overlapping inclusive chain includes Dispatcher
+execution at 54.19%, `op_send` at 40.51%, owner-local send admission at 37.27%,
+copy commit at 30.41%, prepared graph copy at 13.59% and same-owner front
+publication at 12.06%. The `ring.erl` fixture sends its token between local
+PIDs, so this is the current owner-local PID route through stopped-peer
+staging, direct copy and front publication.
+
+The gen_server answer was 10,000 with 147 samples and no losses. Its sampled
+caller tree includes Dispatcher execution at 34.60%, resolved-MFA dispatch at
+13.99%, `try_intercept_send` at 6.54%, selected send at 5.91%, owner-local send
+at 5.01% and prepared graph copy at 3.74%. These inclusive shares overlap and
+the short recordings do not establish precise percentages. The route is also
+different from ring: pinned OTP 29 `gen_server:call/2` uses `gen:call/3` with a
+finite timeout, which creates a monitor alias, sends the request to the server
+PID and receives the alias-tagged reply. DREAM decodes the reply alias as an
+alias send target and resolves it through `Destination::LocalAlias`. The
+profile does not separate the request PID send from the alias reply, so ring's
+PID-only caller share does not attribute gen_server alias work. Raw captures
+and reports remain outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
+
 ETF and counters have material useful-work gaps after same-subject boot
 subtraction. Smaller append/parser diagnostics retain boot qualifications;
 they do not qualify their larger authored rows. Full `erl halt` startup uses
