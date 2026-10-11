@@ -1065,3 +1065,57 @@ DREAM task-clock comparison remains the stated evidence; no larger run or
 rescue repetition was added. Build logs, preserved executables, and all nine
 invocation logs remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-scoped-localpid-screen-20261011/`.
+
+### Current Mix no-op startup caller capture, 2026-10-11
+
+One default-feature release build at checkout
+`ab23b7fe6667bdf48eb6f7d9868055bac9322323` used ordinary Cargo release
+settings plus `RUSTFLAGS='-C force-frame-pointers=yes'`. The runtime source
+was `9e1a40653aa94bc8a90f0cdcb85f24574bf64f78`. Its saved executable has
+SHA-256 `ed497723ae793ea344777ccf66686b30cfc9f2f87a1e5c9d22e2bac500b8f869`
+and ELF BuildID `1e46c4735e896a51616d4289f97248a2b8980aeb`. Rust symbols
+resolve from the ELF symbol table. Cargo release defaults strip DWARF debug
+information; this is not an unstripped debug build.
+
+The unchanged `scripts/perf-macro.sh` has SHA-256
+`50394c0700dd808ccd2805c1d84c53d7f36cb1d1225e66aff0058373b3c81a0f`. One
+round with one scheduler ran the pinned Plug Bandit fixture. An external
+wrapper verified both Mix subjects were exactly `mix compile --verbose`,
+passed the setup compile unprofiled, and recorded only the second compile
+with `perf record -F 99 -e cycles:u --call-graph fp` on CPU 2. The setup
+rebuild passed the harness's expected-module checks. The profiled no-op
+compiled zero source files, and its three-row application ebin manifest
+matched the before-capture manifest. The harness completed successfully. No
+timing comparison is drawn from this one-round run.
+
+The no-op profile contains 394 `cycles:u` samples and zero lost samples, with
+an approximate event count of 19.87 billion. Its largest self rows are
+`LiveB5Source::rewrite_execution_word` (6.89%), unresolved libc addresses
+(5.14% and 3.60%), `origin_index::Index::remove` (2.57%),
+`Task::with_lexical_semantic_workspace_slot` (2.32%),
+`Dispatcher::run_slot` (2.32%), allocator deallocation (2.29%), and
+`Dispatcher::dispatch_instr` (2.04%). These are sampled instruction locations,
+not exclusive operation totals for the full workload.
+
+The inclusive callchains identify several distinct startup paths. The
+lexical semantic workspace path is 29.84% inclusive and runs through
+`ProcessBifCtx::with_lexical_semantics`, the native-term dispatcher, and
+`Dispatcher::dispatch_instr` (14.87% within that nested path). Non-send
+materialization is 12.09% inclusive; its ETS settlement branch is 9.30%,
+including `advance_ets_match_candidate` at 7.51% and trace-match capacity
+reservation at 5.18%. Writable term construction is 7.69% inclusive and
+passes through `RegionSetOwner::prepare_term_build_candidate`; its nested
+`LiveB5Source::rewrite_execution_word` path is 5.11%. This is append/build
+relocation, not a measured collection path. Yielding-BIF resumption is 6.65%
+inclusive. The separate boot-script caller is 11.71%. Smaller visible paths
+include same-VM owned-term inbox import (about 1.02%) and module-literal
+materialization (about 0.26%). These inclusive shares overlap by ancestry and
+must not be summed. The sparse profile does not establish invocation counts
+or a precise recoverable share for any caller.
+
+No changed-bucket code-publication operation was separately visible in this
+capture, so its current cost remains unmeasured here. The absence of a
+publication symbol does not prove that publication is cheap. Raw
+data, reports, wrapper logs, build identity, and manifests remain outside Git
+under
+`/home/devuser/dream-main-disk/tmp/luna-current-mix-noop-fp-ab23b7fe6/`.
