@@ -417,7 +417,11 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
         &mut self,
         plan: &'plan dreamvm_native_statepoint::TermControlPlan,
         callback: impl FnOnce(NativeTermControlLoan<'_, 'loan, 'heap, 'dispatch, 'plan, P>) -> R,
-    ) -> Result<R, NativeLocalCallEntryRefusal> {
+    ) -> Result<R, NativeLocalCallEntryRefusal>
+    where
+        'heap: 'dispatch,
+        'dispatch: 'loan,
+    {
         let request = self.request;
         let binding = plan
             .execution()
