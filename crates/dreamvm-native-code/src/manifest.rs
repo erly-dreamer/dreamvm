@@ -1019,7 +1019,7 @@ impl ArtifactManifest {
                 }
                 return Ok(());
             }
-        }
+        };
         if self.definitions.len() != 3 || self.relocations.len() < 2 {
             return Err(ArtifactManifestError::ScopedTermProductGraph);
         }
