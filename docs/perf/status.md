@@ -194,6 +194,13 @@ removing that recipe would require a shared planner refactor. Raw captures
 and reports remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/`.
 
+Current evidence supports no bounded messaging deletion. Ring attribution spans
+admission, receiver copy and publication, while their self shares are small and
+the capture has no separate restoration attribution. Gen_server does not
+separate request-PID delivery from alias-reply handling, and its resolved-MFA
+self share is small. These captures do not establish that a remaining
+lifecycle step is redundant.
+
 ETF and counters have material useful-work gaps after same-subject boot
 subtraction. Smaller append/parser diagnostics retain boot qualifications;
 they do not qualify their larger authored rows. Full `erl halt` startup uses

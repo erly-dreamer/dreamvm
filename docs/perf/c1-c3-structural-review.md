@@ -658,6 +658,26 @@ indexed allocations or repeatedly establish unchanged context? Attribute the
 producers through the same caller capture. Separate known-origin and opaque
 allocation routes; do not claim that all temporary storage uses the index.
 
+`VmGlobalGuard` retains the System scope across scheduler turns, and the
+ordinary scheduler enters one Processes scope for the full resident slot
+([run loop](../../crates/dreamvm-sched/src/run_loop/mod.rs)). Atom, binary,
+code and ETS producer scopes change the actual category and must restore it at
+the original boundary. Do not extend a process scope across scheduler service
+work or another slot. VM-origin opaque standard-library allocations can outlive
+their producer scope, cross threads, and release after VM shutdown, so their
+exact origin and final release remain per-allocation index work
+([origin tracking](../../crates/dreamvm-alloc/src/origin.rs)). The selected
+`OriginAllocator` handles already bypass that index for private buffers when
+their existing owner can retain the original handle. Current allocator samples
+do not identify a compiler scratch producer whose complete lifetime can move to
+that route. The current counter-path capture assigns 3.95 percent of self
+samples to origin admission and 3.74 percent to removal, but it is not compiler
+attribution and does not identify such a producer. Preserve these boundaries
+and stop context or index tuning here; there is no bounded source-backed
+deletion in this slice. The broader allocation finding remains unresolved:
+an owned scratch producer or a revised complete-operation interface could
+reduce indexed allocation work while preserving those contracts.
+
 **Stop condition:** preserve exact origin/final-release and dynamic tracing
 semantics. Remove redundant producer work first. Stop allocator/context tuning
 if its actual cost cannot materially change the row.
