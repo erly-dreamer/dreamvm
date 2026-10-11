@@ -5848,6 +5848,8 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspace {
     candidate: Option<usize>,
     pending_resident_root: Option<PreparedMapUpdateResidentSemanticRootNeed>,
     pending_resident_role: Option<usize>,
+    pending_resident_root_after_pair: Option<PreparedMapUpdateResidentSemanticRootNeed>,
+    pending_resident_role_after_pair: Option<usize>,
     resident_publication: Option<RegionRootScanIdentity>,
     resident_identities: HashMap<LiveSemanticObject, usize>,
     resident_roles: Vec<usize>,
@@ -5887,6 +5889,8 @@ pub struct PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
     candidate: Option<usize>,
     pending_resident_root: Option<PreparedMapUpdateResidentSemanticRootNeed>,
     pending_resident_role: Option<usize>,
+    pending_resident_root_after_pair: Option<PreparedMapUpdateResidentSemanticRootNeed>,
+    pending_resident_role_after_pair: Option<usize>,
     resident_publication: Option<RegionRootScanIdentity>,
     resident_identities: HashMap<LiveSemanticObject, usize>,
     resident_roles: Vec<usize>,
@@ -6015,6 +6019,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             candidate,
             pending_resident_root,
             pending_resident_role,
+            pending_resident_root_after_pair,
+            pending_resident_role_after_pair,
             resident_publication,
             resident_identities,
             resident_roles,
@@ -6056,6 +6062,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             candidate,
             pending_resident_root,
             pending_resident_role,
+            pending_resident_root_after_pair,
+            pending_resident_role_after_pair,
             resident_publication,
             resident_identities,
             resident_roles,
@@ -6175,6 +6183,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
             candidate,
             pending_resident_root,
             pending_resident_role,
+            pending_resident_root_after_pair,
+            pending_resident_role_after_pair,
             resident_publication,
             resident_identities,
             resident_roles,
@@ -6216,6 +6226,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspaceTransfer {
             candidate,
             pending_resident_root,
             pending_resident_role,
+            pending_resident_root_after_pair,
+            pending_resident_role_after_pair,
             resident_publication,
             resident_identities,
             resident_roles,
@@ -6273,6 +6285,10 @@ pub enum PreparedMapUpdateCandidateSemanticProgress {
     NeedResidentSemanticRoot {
         work_charged: usize,
         need: PreparedMapUpdateResidentSemanticRootNeed,
+    },
+    NeedResidentSemanticRootPair {
+        work_charged: usize,
+        needs: [PreparedMapUpdateResidentSemanticRootNeed; 2],
     },
     NeedResidentIdentityCapacity {
         work_charged: usize,
@@ -9319,6 +9335,7 @@ enum PreparedRootedSemanticChildPreflight {
     NeedHybridScheduleCapacity,
     NeedBindingCapacity(PreparedMapUpdateSemanticBindingCapacity),
     NeedResidentRoot(PreparedMapUpdateResidentSemanticRootNeed),
+    NeedResidentRootPair([PreparedMapUpdateResidentSemanticRootNeed; 2]),
 }
 
 enum PreparedHybridScheduleStep {
@@ -9346,6 +9363,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             candidate: None,
             pending_resident_root: None,
             pending_resident_role: None,
+            pending_resident_root_after_pair: None,
+            pending_resident_role_after_pair: None,
             resident_publication: None,
             resident_identities: HashMap::new(),
             resident_roles: Vec::new(),
@@ -9380,6 +9399,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.candidate = None;
         self.pending_resident_root = None;
         self.pending_resident_role = None;
+        self.pending_resident_root_after_pair = None;
+        self.pending_resident_role_after_pair = None;
         self.resident_publication = None;
         self.resident_identities.clear();
         self.resident_roles.clear();
@@ -9413,6 +9434,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.candidate.is_none()
             && self.pending_resident_root.is_none()
             && self.pending_resident_role.is_none()
+            && self.pending_resident_root_after_pair.is_none()
+            && self.pending_resident_role_after_pair.is_none()
             && self.resident_publication.is_none()
             && self.resident_identities.is_empty()
             && self.resident_roles.is_empty()
@@ -9433,6 +9456,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         self.candidate = None;
         self.pending_resident_root = None;
         self.pending_resident_role = None;
+        self.pending_resident_root_after_pair = None;
+        self.pending_resident_role_after_pair = None;
         self.resident_publication = None;
         self.resident_identities.clear();
         self.resident_roles.clear();
@@ -9665,6 +9690,23 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             && self.resident_roles.len() < self.resident_roles.capacity();
         self.pending_resident_identity_capacity = !has_spare;
         has_spare
+    }
+
+    fn resident_identity_has_spare_for(&self, additional: usize) -> bool {
+        self.resident_identities
+            .len()
+            .checked_add(additional)
+            .is_some_and(|required| required <= self.resident_identities.capacity())
+            && self
+                .resident_roles
+                .len()
+                .checked_add(additional)
+                .is_some_and(|required| required <= self.resident_roles.capacity())
+    }
+
+    fn advance_pending_resident_role_after_pair(&mut self) {
+        self.pending_resident_root = self.pending_resident_root_after_pair.take();
+        self.pending_resident_role = self.pending_resident_role_after_pair.take();
     }
 
     fn live_object_for_role(
@@ -10831,7 +10873,7 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         let identity = wire_identity.as_ref().expect("captured wire identity");
         loop {
             let mut rebound = false;
-            for (task, parent_role, field) in children.into_iter().flatten() {
+            for (task, parent_role, field) in children.iter().flatten().copied() {
                 let parent_word = roots
                     .word(parent_role)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
@@ -11136,6 +11178,78 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
                     rebound = true;
                     break;
                 }
+                if target == PreparedMapUpdateSemanticTaskTarget::Main
+                    && task == PreparedMapUpdateResidentSemanticTaskSide::PairLeft
+                    && work_budget
+                        >= work_charged
+                            .max(1)
+                            .saturating_add(1)
+                    && matches!(object, LiveSemanticObject::Resident(_))
+                    && self.resident_identity_has_spare_for(2)
+                    && children[2].is_none()
+                    && let Some((PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                        sibling_parent_role, sibling_field)) = children
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .find(|(sibling_task, _, _)| {
+                            *sibling_task
+                                == PreparedMapUpdateResidentSemanticTaskSide::PairRight
+                        })
+                    && let Some(sibling_object) = roots
+                        .word(sibling_parent_role)
+                        .and_then(|sibling_parent_word| {
+                            let sibling_source = LiveRegionSemanticSource {
+                                owner,
+                                source: LiveRegionSemanticStorage::Borrowed(opened),
+                                root: sibling_parent_word,
+                                local_node: identity.0.clone(),
+                                local_creation: identity.1,
+                            };
+                            let (parent, _) =
+                                sibling_source.root_value_with_hybrid_descriptor().ok()?;
+                            let SemanticValue::Object(LiveSemanticObject::Resident(
+                                sibling_resident,
+                            )) = parent
+                            else {
+                                return None;
+                            };
+                            let sibling_word = sibling_source
+                                .resident_field_word(sibling_resident, sibling_field)
+                                .ok()?;
+                            match sibling_source.word_value(sibling_word).ok()? {
+                                SemanticValue::Object(object) => Some(object),
+                                _ => None,
+                            }
+                        })
+                    && matches!(sibling_object, LiveSemanticObject::Resident(_))
+                    && sibling_object != object
+                    && !self.resident_identities.contains_key(&sibling_object)
+                {
+                    let left_need = PreparedMapUpdateResidentSemanticRootNeed {
+                        update_generation,
+                        source_role: parent_role,
+                        locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                            parent_role,
+                            field,
+                            task,
+                            target,
+                        },
+                    };
+                    let right_need = PreparedMapUpdateResidentSemanticRootNeed {
+                        update_generation,
+                        source_role: sibling_parent_role,
+                        locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                            parent_role: sibling_parent_role,
+                            field: sibling_field,
+                            task: PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                            target,
+                        },
+                    };
+                    return Ok(PreparedRootedSemanticChildPreflight::NeedResidentRootPair(
+                        [left_need, right_need],
+                    ));
+                }
                 if !self.resident_identity_has_spare() {
                     return Err(PreparedMapUpdateSemanticPlanRejection::Allocation);
                 }
@@ -11180,6 +11294,130 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
             .as_ref()
             .is_some_and(|pending| pending.matches(need))
             && self.pending_resident_role.is_none()
+            && self.pending_resident_root_after_pair.is_none()
+            && self.pending_resident_role_after_pair.is_none()
+    }
+
+    /// Report whether these two exact immediate children are the pending
+    /// left and right values of the same resident comparison task.
+    #[must_use]
+    pub fn expects_resident_semantic_root_pair(
+        &self,
+        needs: &[PreparedMapUpdateResidentSemanticRootNeed; 2],
+    ) -> bool {
+        if self.pending_resident_root.is_some()
+            || self.pending_resident_role.is_some()
+            || self.pending_resident_root_after_pair.is_some()
+            || self.pending_resident_role_after_pair.is_some()
+            || self.pending_resident_identity_capacity
+        {
+            return false;
+        }
+        let children = self.semantic.pending_rooted_resident_children();
+        let [
+            Some((PreparedMapUpdateResidentSemanticTaskSide::PairLeft, left_parent, left_field)),
+            Some((PreparedMapUpdateResidentSemanticTaskSide::PairRight, right_parent, right_field)),
+            None,
+        ] = children
+        else {
+            return false;
+        };
+        let matches_need = |need: &PreparedMapUpdateResidentSemanticRootNeed,
+                            parent_role: usize,
+                            field: usize,
+                            task: PreparedMapUpdateResidentSemanticTaskSide| {
+            need.source_role == parent_role
+                && matches!(
+                    &need.locus,
+                    PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                        parent_role: need_parent,
+                        field: need_field,
+                        task: need_task,
+                        target: PreparedMapUpdateSemanticTaskTarget::Main,
+                    } if *need_parent == parent_role
+                        && *need_field == field
+                        && *need_task == task
+                )
+        };
+        needs[0].update_generation == needs[1].update_generation
+            && matches_need(
+                &needs[0],
+                left_parent,
+                left_field,
+                PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+            )
+            && matches_need(
+                &needs[1],
+                right_parent,
+                right_field,
+                PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+            )
+    }
+
+    /// Bind both children of one exact Values task after paired root admission.
+    ///
+    /// The needs must be the source-ordered left and right `ObjectField`
+    /// children returned by one pending comparison, and the child roles must
+    /// be the two contiguous semantic-root slots admitted for them.
+    pub fn bind_resident_semantic_root_pair(
+        &mut self,
+        needs: &[PreparedMapUpdateResidentSemanticRootNeed; 2],
+        child_roles: [usize; 2],
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        if !self.expects_resident_semantic_root_pair(needs)
+            || child_roles[0] < 2
+            || child_roles[0].checked_add(1) != Some(child_roles[1])
+        {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        let [
+            PreparedMapUpdateResidentSemanticRootNeed {
+                locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                    parent_role: left_parent,
+                    field: left_field,
+                    task: PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+                    target: PreparedMapUpdateSemanticTaskTarget::Main,
+                },
+                ..
+            },
+            PreparedMapUpdateResidentSemanticRootNeed {
+                locus: PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
+                    parent_role: right_parent,
+                    field: right_field,
+                    task: PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                    target: PreparedMapUpdateSemanticTaskTarget::Main,
+                },
+                ..
+            },
+        ] = needs
+        else {
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        };
+        let left_bound = self
+            .semantic
+            .bind_rooted_resident_child(
+                PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+                *left_parent,
+                *left_field,
+                child_roles[0],
+            );
+        let right_bound = self
+            .semantic
+            .bind_rooted_resident_child(
+                PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                *right_parent,
+                *right_field,
+                child_roles[1],
+            );
+        if !left_bound || !right_bound {
+            self.clear();
+            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+        }
+        self.pending_resident_root = Some(needs[0].clone());
+        self.pending_resident_role = Some(child_roles[0]);
+        self.pending_resident_root_after_pair = Some(needs[1].clone());
+        self.pending_resident_role_after_pair = Some(child_roles[1]);
+        Ok(())
     }
 
     /// Bind one fulfilled descendant root to the exact unchanged semantic task.
@@ -11199,6 +11437,8 @@ impl PreparedMapUpdateCandidateSemanticWorkspace {
         child_role: usize,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         if self.pending_resident_role.is_some()
+            || self.pending_resident_root_after_pair.is_some()
+            || self.pending_resident_role_after_pair.is_some()
             || self
                 .pending_resident_root
                 .as_ref()
@@ -40800,6 +41040,14 @@ impl RegionSetOwner {
                         },
                     );
                 }
+                Ok(PreparedRootedSemanticChildPreflight::NeedResidentRootPair(needs)) => {
+                    return Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                            work_charged,
+                            needs,
+                        },
+                    );
+                }
                 Err(PreparedMapUpdateSemanticPlanRejection::Allocation) => {
                     return Ok(
                         PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
@@ -41961,8 +42209,7 @@ impl RegionSetOwner {
                                 work_charged,
                             });
                         }
-                        workspace.pending_resident_role = None;
-                        workspace.pending_resident_root = None;
+                        workspace.advance_pending_resident_role_after_pair();
                         return Ok(
                             PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
                                 work_charged,
@@ -41975,8 +42222,7 @@ impl RegionSetOwner {
                         PreparedResidentRoleCanonicalization::Scalar
                         | PreparedResidentRoleCanonicalization::Canonical(_),
                     ) => {
-                        workspace.pending_resident_role = None;
-                        workspace.pending_resident_root = None;
+                        workspace.advance_pending_resident_role_after_pair();
                     }
                     Ok(PreparedResidentRoleCanonicalization::NeedCapacity) => {
                         return Ok(
