@@ -91042,35 +91042,44 @@ mod tests {
             let mut observed = None;
             terms
                 .with_term_ref(final_word, &mut |outer| {
-                    let outer_arity = outer.tuple_arity().unwrap();
+                    let outer_arity = outer.tuple_arity().unwrap().expect("outer result tuple");
                     let tuple_arity = outer
-                        .with_tuple_element(1, |tuple| tuple.tuple_arity().unwrap())
-                        .unwrap();
+                        .with_tuple_element(1, |tuple| {
+                            tuple.tuple_arity().unwrap().expect("list tuple")
+                        })
+                        .unwrap()
+                        .expect("result tuple exists");
                     let first = outer
                         .with_tuple_element(1, |tuple| {
                             tuple
-                                .with_tuple_element(0, |value| value.as_small().unwrap())
+                                .with_tuple_element(0, |value| {
+                                    value.as_small().expect("first tuple element is small")
+                                })
                                 .unwrap()
+                                .expect("first tuple element exists")
                         })
-                        .unwrap();
+                        .unwrap()
+                        .expect("result tuple exists");
                     let last = outer
                         .with_tuple_element(1, |tuple| {
                             tuple
                                 .with_tuple_element(INPUT_LENGTH - 1, |value| {
-                                    value.as_small().unwrap()
+                                    value.as_small().expect("last tuple element is small")
                                 })
                                 .unwrap()
+                                .expect("last tuple element exists")
                         })
-                        .unwrap();
+                        .unwrap()
+                        .expect("result tuple exists");
                     observed = Some((outer_arity, tuple_arity, first, last));
                 })
                 .unwrap();
             observed.unwrap()
         });
-        assert_eq!(outer_arity, Some(2));
-        assert_eq!(tuple_arity, Some(Some(INPUT_LENGTH)));
-        assert_eq!(first, Some(Some(0)));
-        assert_eq!(last, Some(Some((INPUT_LENGTH - 1) as i64)));
+        assert_eq!(outer_arity, 2);
+        assert_eq!(tuple_arity, INPUT_LENGTH);
+        assert_eq!(first, 0);
+        assert_eq!(last, (INPUT_LENGTH - 1) as i64);
     }
 
     #[test]
