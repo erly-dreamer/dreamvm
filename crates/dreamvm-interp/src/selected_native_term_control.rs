@@ -573,9 +573,7 @@ impl<'loan, 'heap, P: SchedulingPolicy> NativeLocalCallLoan<'loan, 'heap, P> {
         plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
         table: &'table dreamvm_bif_erlang::BifTable,
         expected: NativeCounterLoopBifBinding,
-        callback: impl FnOnce(
-            NativeCounterLoopLoan<'_, 'loan, 'heap, 'plan, 'table, P>,
-        ) -> R,
+        callback: impl FnOnce(NativeCounterLoopLoan<'_, 'loan, 'heap, 'plan, 'table, P>) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         use dreamvm_native_statepoint::CounterLoopSiteRole;
 
@@ -881,10 +879,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         Ok(NativeCounterLoopStep::Stop)
     }
 
-    fn counter_boundary_outcome(
-        &self,
-        interrupted: bool,
-    ) -> NativeCounterLoopOutcome {
+    fn counter_boundary_outcome(&self, interrupted: bool) -> NativeCounterLoopOutcome {
         match (self.effect_committed, interrupted) {
             (false, false) => NativeCounterLoopOutcome::YieldBeforeEffect,
             (false, true) => NativeCounterLoopOutcome::InterruptBeforeEffect,
@@ -901,7 +896,8 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         use std::sync::atomic::Ordering;
 
         let debit = P::CostModel::cost(instruction);
-        let debit_i32 = i32::try_from(debit).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let debit_i32 =
+            i32::try_from(debit).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
         let process = &mut *self.loan.original.process;
         let state = process
             .native_local_call
@@ -952,11 +948,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         target: dreamvm_ir::InstructionSource,
     ) -> Result<Option<NativeCounterLoopStep>, NativeLocalCallEntryRefusal> {
         loop {
-            let current = self
-                .loan
-                .original
-                .process
-                .ip;
+            let current = self.loan.original.process.ip;
             if current == target.offset.index() {
                 return Ok(None);
             }
@@ -971,7 +963,34 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
                 .cloned()
                 .ok_or(NativeLocalCallEntryRefusal::Publication)?;
             match instruction {
-                Instruction::Label { .. } | Instruction::Line { .. } => {
+                Instruction::Label { .. } => {
+                    if let Some(outcome) = self.enter_counter_source(source, &instruction)? {
+                        return self.stop_counter_boundary(outcome).map(Some);
+                    }
+                    let process = &self.loan.original.process;
+                    if process.debugger_entry_pending()
+                        || process
+                            .resident_stateless_bif
+                            .as_ref()
+                            .is_some_and(|holder| {
+                                holder.resume_ip == current
+                                    && (holder.site
+                                        == ResidentStatelessBifSite::NifStartBifIntercept
+                                        || holder.target
+                                            == ResidentBifTarget::RuntimeDebuggerNotify)
+                            })
+                    {
+                        // The paid Label still owns debugger entry or its
+                        // canonical BIF interception. Ordinary dispatch must
+                        // perform that marker before the counter region moves on.
+                        return self
+                            .stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect)
+                            .map(Some);
+                    }
+                    let next = self.counter_source(current + 1)?;
+                    self.mark_counter_position(next, None)?;
+                }
+                Instruction::Line { .. } => {
                     if let Some(outcome) = self.enter_counter_source(source, &instruction)? {
                         return self.stop_counter_boundary(outcome).map(Some);
                     }
@@ -993,7 +1012,8 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
     fn begin_counter_role(
         &mut self,
         role: dreamvm_native_statepoint::CounterLoopSiteRole,
-    ) -> Result<Option<(dreamvm_ir::InstructionSource, Instruction)>, NativeLocalCallEntryRefusal> {
+    ) -> Result<Option<(dreamvm_ir::InstructionSource, Instruction)>, NativeLocalCallEntryRefusal>
+    {
         let source = self.loan.plan.site(role);
         if self.advance_counter_markers_to(source)?.is_some() {
             return Ok(None);
@@ -1022,9 +1042,9 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             .resolve_instruction(source)
             .is_none_or(|actual| actual != instruction)
         {
-            return Ok(Err(self.stop_counter_boundary(
-                NativeCounterLoopOutcome::BeforeEffect,
-            )?));
+            return Ok(Err(
+                self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect)?
+            ));
         }
         if let Some(outcome) = self.enter_counter_source(source, instruction)? {
             return Ok(Err(self.stop_counter_boundary(outcome)?));
@@ -1054,9 +1074,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
     ///
     /// Until the one-shot callback join is complete, the scope transfers this
     /// boundary to ordinary bytecode before the BIF body runs.
-    pub fn counter_call(
-        &mut self,
-    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+    pub fn counter_call(&mut self) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
         self.counter_call_inner()
     }
 
@@ -1238,13 +1256,18 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
                 return Ok(step);
             }
             match (&instruction, role) {
-                (Instruction::Allocate { stack_need: 2, live }, Role::FrameAllocate) => {
+                (
+                    Instruction::Allocate {
+                        stack_need: 2,
+                        live,
+                    },
+                    Role::FrameAllocate,
+                ) => {
                     let process = &mut *self.loan.original.process;
                     process.record_gc_live(u32::from(*live));
                     if P::ALLOW_PREEMPTION && !dreamvm_gc::request_young_capacity(3) {
-                        return self.stop_counter_boundary(
-                            NativeCounterLoopOutcome::YieldBeforeEffect,
-                        );
+                        return self
+                            .stop_counter_boundary(NativeCounterLoopOutcome::YieldBeforeEffect);
                     }
                     process.open_y_frame(2);
                 }
@@ -1321,9 +1344,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         Ok(NativeCounterLoopStep::Continue)
     }
 
-    fn counter_call_inner(
-        &mut self,
-    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+    fn counter_call_inner(&mut self) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
         use dreamvm_native_statepoint::CounterLoopSiteRole::CounterCall;
 
         let Some((source, instruction)) = self.begin_counter_role(CounterCall)? else {
