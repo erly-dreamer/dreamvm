@@ -1015,6 +1015,19 @@ has little current cost to remove. Reconsider the selected copying model when
 its required work is the leading residual; do not restore the old owner as a
 parallel runtime authority.
 
+Eligible routes-disabled sends now prepare their final Inbox slot and receive
+trace custody before graph-copy commit, then publish directly under the exact
+stopped receiver loan. An absent arrival owner preserves older accepted work;
+other receivers keep staged delivery. This deletes intermediate arrival
+storage from the successful eligible operation without changing heap or
+ordering authority. The fixed paired whole-command screen measures median
+CPU reductions of 9.90% for ring and 1.76% for gen_server, with matching pinned
+OTP answers and no measured regression. See the
+[broader runtime record](runs/c1-c3-broader-runtime-2026-10-11.md).
+These immediate-baseline gains do not establish historical recovery or cover
+the alias reply path. Current rebuild caller attribution and profitable
+complete native regions remain separate open priorities.
+
 The [restored-runtime ring capture](runs/c1-c3-broader-runtime-2026-10-11.md#current-generic-ring-caller-capture)
 narrows the copying question. The sampled vector-copy body accounts for about
 13.5% of the recording's period. Its ancestry mostly implicates direct

@@ -1343,6 +1343,81 @@ These are attribution samples from one short run, not stable cost estimates
 or evidence of a CPU gain. Raw data and reports remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-ring-directbatch-caller-profile-20261012/`.
 
+### Direct Inbox ring and gen_server screen, 2026-10-12
+
+The owner-local direct Inbox change passed four focused laws:
+`owner_local_same_owner_arrival_prepares_its_final_fifo_batch_first`,
+`same_owner_arrival_preparation_retains_invisible_roots_and_rejects_stale_slots`,
+`owner_local_self_send_round_trips_without_installing_ingress`, and
+`owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order`.
+The first three process and scheduler laws passed in one selection. The new
+real scheduler law passed after a test-only correction to its post-drain
+Action expectation. Its pre-drain assertion checks that an older arrival or
+trace work retains the Action.
+
+Fresh Luna review confirmed the production eligibility conditions: the CLI
+has one persistent Scheduler, the withdrawn peer excludes competing direct
+producers, and `RoutesDisabled` plus the absent arrival owner prevents
+bypassing older arrivals. Sol medium review found no custody or concurrency
+blocker. It verified admission of Inbox, root, bookmark, and trace credit
+before copy; stopped peer and heap loans protect temporary root custody; tail
+installation and publication allocate nothing; and the published flag and
+original Action preserve accepted delivery when restoration refuses or
+panics. A declined graph copy goes through ordinary fallback without another
+borrowed copy. These reviews do not establish a speedup or workspace
+acceptance.
+
+Affected `dreamvm-process` and `dreamvm-sched` library Clippy passed with
+`test-observability` and `-D warnings`. The typed hidden refusal error
+replaced a unit error for the fallible arrival storage constructor. The
+11-argument helper has a narrow lint allowance, and the fallback uses `?`.
+No broader lint or test sweep was run.
+
+The fixed screen compared normal release binaries with default features and
+no `RUSTFLAGS`: baseline runtime source
+`2a6057dfff766014dc87781d2e88f8751053504b`, SHA-256
+`d6aa5dce424dd1742e1a22a28fba38f205862dcea3201a47b94161cfa9fff030`; and
+candidate runtime source `5d94c2c56cc205e1a1bada1e506e4b9899da985c`,
+built at docs-only checkout `2e986f593e5dc2b66de79ca0e634cce3a1234266`,
+SHA-256
+`ba1f1de2609f0046a0c5f8f8ad2eb50a26b008cade296dfcf7d09a82eeecf9d3`.
+The candidate ELF Build ID is
+`0b64584f52533665baa3cb93b51679bcd758dc12`.
+
+Three paired runs used CPU 2, `REPEAT=1`, and `WORKLOADS='ring gen_server'`
+in baseline/candidate, candidate/baseline, baseline/candidate order. Ring
+ran `ring:run(1000,750000)` and ping-pong ran
+`ping_pong_bench:run(300000)`. All six invocations matched pinned OTP
+29.0.5 answers: `750` and `300000`, respectively, with OTP `+S 1:1
++sbwt none`. The task-clock, cycle, and instruction counters below are
+whole-command DREAM raw counters, not boot-subtracted values. Negative
+candidate changes mean lower counters.
+
+| Workload and counter | Pair 1 | Pair 2 | Pair 3 | Paired median |
+| --- | ---: | ---: | ---: | ---: |
+| Ring task-clock | -9.90% | -9.80% | -9.93% | -9.90% |
+| Ring cycles | -10.12% | -10.03% | -10.10% | -10.10% |
+| Ring instructions | -11.41% | -11.43% | -11.45% | -11.43% |
+| gen_server task-clock | -1.76% | -3.42% | -0.52% | -1.76% |
+| gen_server cycles | -1.80% | -3.52% | -0.32% | -1.80% |
+| gen_server instructions | -1.05% | -1.08% | -1.09% | -1.08% |
+
+The median paired whole-command task-clock improves 9.90% for ring. The
+gen_server median is also lower and stays within the two percent bound for
+calling a result materially regressive. This evidence covers these workloads
+and the owner-local Inbox change; it is not a full BEAM compatibility claim
+or restoration of a historical performance ceiling.
+
+The tracked harness was `scripts/perf-counters.sh`, SHA-256
+`b335e2670ed5fffe130c65fa3afdbac03da26b1772523f3f1ef6b5005dad7735`. An
+external copy changed only its cleanup trap to preserve raw perf-stat CSVs;
+that copy has SHA-256
+`d025cf84cde343b43097b8413f51dce79faa09d35034ed3cee6ef21214b5425c`.
+The external manifest records commands, settings, and binary identities.
+Build logs, saved binaries, all six invocation logs, and raw CSVs remain
+outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-ring-direct-inbox-screen-5d94c2c56-20261012/`.
+
 ### Native remote trace publication barrier qualification, 2026-10-12
 
 The focused JIT trace selection passed both
