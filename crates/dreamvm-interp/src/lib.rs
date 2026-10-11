@@ -7662,6 +7662,7 @@ pub struct ResidentStatelessBifRequest {
     target: ResidentBifTarget,
     disposition: ResidentStatelessBifDisposition,
     direct_process: Option<Pid>,
+    direct_exception: Option<ExceptionSpec>,
     site: ResidentStatelessBifSite,
     destination: Register,
     fail: Label,
@@ -7687,6 +7688,7 @@ impl core::fmt::Debug for ResidentStatelessBifRequest {
             .field("target", &self.target)
             .field("disposition", &self.disposition)
             .field("direct_process", &self.direct_process)
+            .field("direct_exception", &self.direct_exception)
             .field("site", &self.site)
             .field("destination", &self.destination)
             .field("fail", &self.fail)
@@ -31258,6 +31260,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 target,
                 disposition: ResidentStatelessBifDisposition::Retained,
                 direct_process: None,
+                direct_exception: None,
                 site,
                 destination,
                 fail,
@@ -31292,6 +31295,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 target: ResidentBifTarget::Stateless(bif),
                 disposition: ResidentStatelessBifDisposition::DirectCountersAdd,
                 direct_process: Some(self.pid.clone()),
+                direct_exception: None,
                 site: ResidentStatelessBifSite::CallExt,
                 destination: Register::X(0),
                 fail: Label::NO_FAIL,
@@ -31311,6 +31315,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         request: ResidentStatelessBifRequest,
     ) -> Result<ResidentStatelessBifRequest, ResidentStatelessBifFailure> {
         if !request.is_direct_counters_add()
+            || request.direct_exception.is_some()
             || self.ip != request.resume_ip
             || self.resident_stateless_bif.is_some()
             || self.x_regs.len() < 3
@@ -32763,6 +32768,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     target,
                     disposition: ResidentStatelessBifDisposition::Retained,
                     direct_process: None,
+                    direct_exception: None,
                     site,
                     destination: Register::X(0),
                     fail: Label::NO_FAIL,
@@ -33036,6 +33042,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     target,
                     disposition: ResidentStatelessBifDisposition::Retained,
                     direct_process: None,
+                    direct_exception: None,
                     site,
                     destination: Register::X(0),
                     fail: Label::NO_FAIL,
@@ -47256,6 +47263,31 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
     }
 
+    /// Retain a value-free once-only exception on the direct request baton.
+    #[doc(hidden)]
+    pub fn retain_direct_counters_add_exception(
+        &self,
+        request: &mut ResidentStatelessBifRequest,
+        spec: ExceptionSpec,
+    ) -> Result<(), ResidentStatelessBifFailure> {
+        self.validate_direct_counters_add_request(request)?;
+        if request.direct_exception.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
+        request.direct_exception = Some(spec);
+        Ok(())
+    }
+
+    /// Read an already-produced direct exception without reopening the body.
+    #[doc(hidden)]
+    pub fn direct_counters_add_exception(
+        &self,
+        request: &ResidentStatelessBifRequest,
+    ) -> Result<Option<ExceptionSpec>, ResidentStatelessBifFailure> {
+        self.validate_direct_counters_add_request(request)?;
+        Ok(request.direct_exception)
+    }
+
     /// Install one direct counters:add exception without admitting a holder.
     #[doc(hidden)]
     pub fn finish_direct_counters_add_exception(
@@ -47264,6 +47296,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         exception: ResidentException,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_counters_add_request(request)?;
+        if request.direct_exception.is_none() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         self.install_resident_exception(exception);
         Ok(())
     }
@@ -47276,6 +47311,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         result: ExecutionWord,
     ) -> Result<(), ResidentStatelessBifFailure> {
         self.validate_direct_counters_add_request(request)?;
+        if request.direct_exception.is_some() {
+            return Err(ResidentStatelessBifFailure::StaleRequest);
+        }
         let successor = request
             .resume_ip
             .checked_add(1)

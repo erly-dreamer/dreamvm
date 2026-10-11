@@ -37358,6 +37358,119 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         )
     }
 
+    /// Finish a direct counters callback exception from the original X roots.
+    fn install_running_direct_counters_add_exception(
+        &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
+        heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+        table: &dreamvm_bif_erlang::BifTable,
+        mut request: dreamvm_interp::ResidentStatelessBifRequest,
+        inline_invocation: Option<dreamvm_interp::ResidentStatelessBifInvocation>,
+    ) -> RunningResidentMaterialization<
+        dreamvm_interp::ResidentStatelessBifRequest,
+        dreamvm_interp::ResidentStatelessBifFailure,
+    > {
+        use dreamvm_interp::{ResidentStatelessBifFailure as Failure, ResidentStatelessBifInvocation as Invocation, ResidentStatelessBifStagedTerminal as Terminal};
+
+        let dreamvm_interp::ResidentBifTarget::Stateless(bif) = request.target() else {
+            return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+        };
+        let Some(entry) = table.entry_view(bif) else {
+            return RunningResidentMaterialization::Fatal(Failure::Dispatch);
+        };
+        if !table.is_selected_counters_add(bif)
+            || entry.module != "counters"
+            || entry.function != "add"
+            || entry.arity != 3
+            || entry.visibility != dreamvm_bif_traits::BifVisibility::Public
+            || entry.native_impl != "dreamvm-bif-erlang"
+            || entry.cost_model.constant() != Some(1)
+            || entry.resolved_cost_provenance
+                != dreamvm_bif_traits::ResolvedBifCostProvenance::SourceExplicit
+        {
+            return RunningResidentMaterialization::Fatal(Failure::Dispatch);
+        }
+        let saved_exception = match task.interp.direct_counters_add_exception(&request) {
+            Ok(exception) => exception,
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
+        if saved_exception.is_none() {
+            let Some(Invocation::Synchronous {
+                terminal: Terminal::Exception { spec, value: None },
+                retained_pins,
+            }) = inline_invocation
+            else {
+                return RunningResidentMaterialization::Fatal(Failure::Dispatch);
+            };
+            if !retained_pins.is_empty()
+                || !matches!(
+                    spec,
+                    dreamvm_bif_traits::ExceptionSpec::Badarg
+                        | dreamvm_bif_traits::ExceptionSpec::SystemLimit
+                        | dreamvm_bif_traits::ExceptionSpec::RustPanic
+                )
+            {
+                return RunningResidentMaterialization::Fatal(Failure::Dispatch);
+            }
+            if let Err(failure) = task
+                .interp
+                .retain_direct_counters_add_exception(&mut request, spec)
+            {
+                return RunningResidentMaterialization::Fatal(failure);
+            }
+        } else if inline_invocation.is_some() {
+            return RunningResidentMaterialization::Fatal(Failure::StaleRequest);
+        }
+
+        let spec = match task.interp.direct_counters_add_exception(&request) {
+            Ok(Some(spec)) => spec,
+            Ok(None) => return RunningResidentMaterialization::Fatal(Failure::StaleRequest),
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
+        let mut selected = Vec::new();
+        if selected.try_reserve_exact(3).is_err() {
+            return RunningResidentMaterialization::Retry(request);
+        }
+        for index in 0..3 {
+            match task
+                .interp
+                .pin_direct_counters_add_argument(&request, heap_scope, index)
+            {
+                Ok(value) => selected.push(value),
+                Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+            }
+        }
+        let (exception, retirement_incident) = match self.build_running_selected_exception(
+            task,
+            heap_scope,
+            spec,
+            None,
+            selected,
+            erly_symbols::Atom::known("counters"),
+            erly_symbols::Atom::known("add"),
+            3,
+            false,
+            false,
+        ) {
+            Ok(built) => built,
+            Err(Failure::HolderAllocation | Failure::RootInventory) => {
+                return RunningResidentMaterialization::Retry(request);
+            }
+            Err(failure) => return RunningResidentMaterialization::Fatal(failure),
+        };
+        report_running_resident_stateless_build_retirement(
+            retirement_incident,
+            "direct-counters-add-exception",
+        );
+        match task
+            .interp
+            .finish_direct_counters_add_exception(&request, exception)
+        {
+            Ok(()) => RunningResidentMaterialization::Installed,
+            Err(failure) => RunningResidentMaterialization::Fatal(failure),
+        }
+    }
+
     /// Materialize, invoke, and settle one selected stateless BIF while its
     /// process remains withdrawn from the scheduler store.
     pub(crate) fn install_running_resident_stateless_bif(
@@ -37405,6 +37518,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             ResidentStatelessBifFailure, ResidentStatelessBifInvocation,
             ResidentStatelessBifOnceTerminal, ResidentStatelessBifStagedTerminal,
         };
+
+        if request.is_direct_counters_add() {
+            return self.install_running_direct_counters_add_exception(
+                task,
+                heap_scope,
+                table,
+                request,
+                inline_invocation,
+            );
+        }
 
         if request.target() == dreamvm_interp::ResidentBifTarget::CodeAtomicLoad {
             let target = match task.interp.prepare_resident_stateless_bif(&request) {
