@@ -3971,7 +3971,7 @@ pub(crate) fn try_dispatcher_owner_local_send(
     let Ok(Some(route)) = context.state.prepare_resident_delivery_route(target) else {
         return Outcome::Miss;
     };
-    let Some((target, action, storage)) = route.prepare_owner_local_message_copy(context) else {
+    let Some((target, action)) = route.prepare_owner_local_message_copy(context) else {
         return Outcome::Miss;
     };
     let Ok(mut containment) =
@@ -3990,7 +3990,6 @@ pub(crate) fn try_dispatcher_owner_local_send(
         vm,
         target,
         action,
-        storage,
     ) {
         Ok(_) => Outcome::Miss,
         Err(()) if containment.terminal.holder_drop_panic.is_none() => Outcome::Published,
@@ -4018,18 +4017,42 @@ fn commit_owner_local_send_copy(
     vm_registries: Option<&dreamvm_bif_erlang::VmRegistries>,
     target_pid: DreamPid,
     action: PreparedPendingResident,
-    mut storage: Option<dreamvm_process::PreparedOwnerLocalArrivalStorage>,
 ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
     let from = dreamvm_resources::SelectedMessageFrom::Process(sender.clone());
     let atoms = context.state.arc_atom_table();
     let receive_vm = vm_registries;
     let lease = context.state.term_domain_lease();
     let mut published = false;
+    let mut storage: Option<dreamvm_process::PreparedOwnerLocalArrivalStorage> = None;
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let result = context.residents.with_stopped_send_peer_terms(
             &target_pid,
             action,
             |peer, mut target, front_publication_ready| {
+                let placeholder = target.nil();
+                if let Some(completed) = peer.with_empty_owner_local_arrival_frontier(|peer| {
+                    try_commit_owner_local_direct_message(
+                        peer,
+                        &mut target,
+                        source,
+                        lease,
+                        message,
+                        priority,
+                        placeholder,
+                        front_publication_ready,
+                        &from,
+                        receive_vm,
+                        &mut published,
+                    )
+                }) {
+                    return (true, completed);
+                }
+                if storage.is_none() {
+                    storage = dreamvm_process::PreparedOwnerLocalArrivalStorage::try_new().ok();
+                }
+                let Some(storage) = storage.as_mut() else {
+                    return (false, false);
+                };
                 let Some((locator, batch)) =
                     peer.inbox
                         .prepare_owner_local_same_owner_arrival(target.nil(), priority, from)
@@ -4043,7 +4066,7 @@ fn commit_owner_local_send_copy(
                         };
                         peer.commit_owner_local_arrival_prepared_with_inbox(
                             batch,
-                            &mut storage,
+                            storage,
                             |inbox| {
                                 let Some(slot) = inbox.prepare_same_owner_arrival_install(&locator)
                                 else {
@@ -4105,6 +4128,80 @@ fn commit_owner_local_send_copy(
             Err(())
         }
     }
+}
+
+/// Preadmit the final Inbox operation, then publish one copied root directly
+/// while the exact routes-disabled owner remains exclusively stopped.
+#[cfg(feature = "beam")]
+fn try_commit_owner_local_direct_message(
+    process: &mut dreamvm_process::Process,
+    target: &mut dreamvm_gc::ProcessTermScope<'_>,
+    source: &dreamvm_gc::ProcessTermScope<'_>,
+    lease: &dreamvm_term::SchedulerTermLease,
+    message: dreamvm_term::ExecutionWord,
+    priority: bool,
+    placeholder: dreamvm_term::ExecutionWord,
+    front_publication_ready: bool,
+    from: &dreamvm_resources::SelectedMessageFrom,
+    vm: Option<&dreamvm_bif_erlang::VmRegistries>,
+    published: &mut bool,
+) -> Option<bool> {
+    if !front_publication_ready
+        || process.has_selected_receive_trace_holder()
+        || process.has_pending_signals()
+        || process.flags.is_fiber
+        || process.trap_wants_mailbox
+        || !matches!(
+            process.status,
+            ProcessStatus::Waiting | ProcessStatus::Runnable
+        )
+    {
+        return None;
+    }
+    let mut prepared = process
+        .inbox
+        .prepare_owner_local_direct_message(placeholder, priority)
+        .ok()?;
+    let bookmark = prepared.selected_message_bookmark();
+    let routes = prepare_selected_receive_trace_routes(vm, process).ok()?;
+    let receive_trace = if routes.is_empty() {
+        None
+    } else {
+        Some(dreamvm_process::SelectedPendingReceiveTrace {
+            bookmark,
+            from: from.clone(),
+            routes,
+            message_source: None,
+            batch_prepared: false,
+        })
+    };
+    let completes_without_trace = receive_trace.is_none();
+    target
+        .with_prepared_resident_graph_copy(source, lease, &[message], |copy| {
+            let Some(copy) = copy else {
+                return None;
+            };
+            let Ok(built) = copy.commit() else {
+                return None;
+            };
+            // The graph-copy commit has consumed the original source. If an
+            // invariant fails in the sealed publication tail, contain it
+            // without retrying the sender's accepted effect.
+            *published = true;
+            if prepared.install(built).is_err() {
+                unreachable!("one prequalified graph copy fills its direct Inbox root");
+            }
+            // All fallible reservation, trace, and copy work has completed.
+            // The following publication tail allocates no new storage.
+            process.inbox.publish_owner_local_direct_message(prepared);
+            if let Some(receive_trace) = receive_trace {
+                process.install_selected_receive_trace_holder(receive_trace);
+            }
+            process.status = ProcessStatus::Runnable;
+            Some(completes_without_trace)
+        })
+        .ok()
+        .flatten()
 }
 
 /// Prevalidated owner-exit authority held across one visible direct-BIF effect.
@@ -24807,7 +24904,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         priority: bool,
         message: dreamvm_term::ExecutionWord,
     ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
-        if let Some((target_pid, action, storage)) =
+        if let Some((target_pid, action)) =
             route.prepare_owner_local_message_copy(&mut self.context)
         {
             let sender = self.process().pid.clone();
@@ -24822,7 +24919,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 self.vm_registries,
                 target_pid,
                 action,
-                storage,
             );
         }
         if route.same_owner_arrival_pid().is_none() {
@@ -98400,8 +98496,8 @@ mod tests {
 
     #[cfg(all(feature = "beam", feature = "test-observability"))]
     #[test]
-    fn owner_local_copied_front_publishes_before_action_without_passing_an_older_arrival() {
-        for older_arrival in [false, true] {
+    fn owner_local_direct_inbox_keeps_empty_frontier_and_older_arrival_order() {
+        for (older_arrival, trace_receive) in [(false, false), (false, true), (true, false)] {
             let mut bifs = dreamvm_bif_erlang::BifTable::new();
             bifs.extend_process_bif_resolver();
             let mut scheduler = crate::Scheduler::new(AtomTable::default(), bifs).unwrap();
@@ -98432,6 +98528,34 @@ mod tests {
                 }
             }
             assert!(waiting, "the original BEAM receiver parks before arrival");
+            let tracer = if !trace_receive {
+                None
+            } else {
+                use dreamvm_trace::flags::TRACE_RECEIVE;
+                use dreamvm_trace::registry::{
+                    SESSION_DEFAULT, SelectedTraceDestination, SelectedTraceeAssociation,
+                };
+
+                let tracer = scheduler.spawn_resident(SpawnOpts::default());
+                let vm = scheduler.vm_registries();
+                let mut sessions = vm.trace.write().expect("test trace registry");
+                let reservation = sessions
+                    .reserve_selected_tracee(SESSION_DEFAULT, 1)
+                    .expect("test receive membership reserves");
+                sessions
+                    .publish_selected_tracee(
+                        &reservation,
+                        receiver.clone(),
+                        dreamvm_trace::registry::SelectedTraceePublication::Set {
+                            flags: TRACE_RECEIVE,
+                            association: SelectedTraceeAssociation::Direct(
+                                SelectedTraceDestination::Process(tracer.clone()),
+                            ),
+                        },
+                    )
+                    .expect("test receive membership publishes");
+                Some(tracer)
+            };
             if older_arrival {
                 assert!(scheduler.kernel.test_deliver_owned_message(
                     &receiver,
@@ -98519,6 +98643,23 @@ mod tests {
                                     "the original Inbox retains the accepted root"
                                 );
                                 assert_eq!(process.has_staged_arrival(), older_arrival);
+                                assert_eq!(
+                                    process.has_selected_receive_trace_holder(),
+                                    tracer.is_some(),
+                                    "direct publication installs its preadmitted receive trace"
+                                );
+                                if tracer.is_some() {
+                                    let trace = process
+                                        .selected_receive_trace_holder()
+                                        .expect("direct message retains its receive event");
+                                    assert_eq!(
+                                        trace.from,
+                                        dreamvm_resources::SelectedMessageFrom::Process(
+                                            sender.clone()
+                                        )
+                                    );
+                                    assert_eq!(trace.routes.len(), 1);
+                                }
                             })
                             .unwrap()
                             .unwrap();
@@ -98530,9 +98671,32 @@ mod tests {
             assert!(driven.prepared_terminal.is_none());
             assert_eq!(
                 scheduler.kernel.test_resident_has_pending_action(&receiver),
-                older_arrival,
-                "only an exact empty suffix completes the newly nominated Action"
+                older_arrival || trace_receive,
+                "older work or a pending receive trace retains the original Action"
             );
+            if let Some(tracer) = &tracer {
+                assert!(matches!(
+                    scheduler
+                        .kernel
+                        .service_selected_receive_trace(&receiver, None, None, None),
+                    SelectedReceiveTraceService::Completed
+                ));
+                assert!(matches!(
+                    scheduler
+                        .kernel
+                        .drain_selected_resident_staging(tracer, None),
+                    ResidentStagedDrainOutcome::Drained {
+                        retirement_incident: false
+                    }
+                ));
+                assert_eq!(
+                    scheduler
+                        .kernel
+                        .with_resident(tracer, |process| process.inbox.message_len()),
+                    Some(1),
+                    "direct receive tracing publishes one event to its original tracer"
+                );
+            }
             assert!(matches!(
                 scheduler
                     .kernel
@@ -98547,7 +98711,11 @@ mod tests {
                 }),
                 Some((1 + usize::from(older_arrival), false))
             );
-            assert!(!scheduler.kernel.test_resident_has_pending_action(&receiver));
+            assert_eq!(
+                scheduler.kernel.test_resident_has_pending_action(&receiver),
+                trace_receive,
+                "a direct receive trace keeps its original Action until trace service resumes it"
+            );
         }
     }
 

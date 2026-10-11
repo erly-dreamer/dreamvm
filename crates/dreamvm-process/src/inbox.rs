@@ -6263,6 +6263,54 @@ pub struct InboxMessageInsertionReservation {
     root_count: usize,
 }
 
+/// One routes-disabled copied message reserved for direct final Inbox entry.
+///
+/// The payload stays inline in this carrier while the receiver graph copy is
+/// prepared. Its exact Inbox lane, counters, and publication epoch are already
+/// reserved, so consuming the built root publishes without another allocation.
+#[derive(Debug)]
+#[doc(hidden)]
+#[must_use = "a prepared owner-local message must publish or cancel"]
+pub struct PreparedOwnerLocalDirectMessage {
+    reservation: InboxMessageInsertionReservation,
+    payload: ExecutionWord,
+    installed: bool,
+}
+
+impl PreparedOwnerLocalDirectMessage {
+    /// Exact bookmark available before the receiver graph copy commits.
+    #[doc(hidden)]
+    pub fn selected_message_bookmark(&self) -> SelectedInboxMessageBookmark {
+        self.reservation.selected_message_bookmark()
+    }
+
+    /// Consume the one-root graph-copy result into its reserved final root.
+    ///
+    /// # Errors
+    /// Returns the original result if it did not contain exactly one output.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal retains the complete unpublished graph-copy result"
+    )]
+    pub fn install(
+        &mut self,
+        built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), dreamvm_gc::ProcessBuiltTerm> {
+        if built.cohort_len() != Some(1) {
+            return Err(built);
+        }
+        let cohort = built.into_cohort().expect("one root is an output cohort");
+        let value = cohort
+            .into_values()
+            .next()
+            .expect("one copied payload has one output");
+        value.publish_into(&mut self.payload);
+        self.installed = true;
+        Ok(())
+    }
+}
+
 impl InboxMessageInsertionReservation {
     /// Identity of the message this exact reservation will publish.
     #[doc(hidden)]
@@ -13017,6 +13065,26 @@ impl Inbox {
         self.reserve_message_insertion_with_monitor(token, None, priority, root_count)
     }
 
+    /// Reserve one reset-token message root directly in its final Inbox lane.
+    ///
+    /// This is the routes-disabled owner-local send boundary. The returned
+    /// carrier owns the exact queue slot, root credit, publication epoch, and
+    /// inline payload seat before a receiver graph copy is committed.
+    #[doc(hidden)]
+    pub fn prepare_owner_local_direct_message(
+        &mut self,
+        placeholder: ExecutionWord,
+        priority: bool,
+    ) -> Result<PreparedOwnerLocalDirectMessage, InboxMessageInsertionReservationRejection> {
+        let reservation =
+            self.reserve_message_insertion(InboxMessageTokenPurpose::Reset, priority, 1)?;
+        Ok(PreparedOwnerLocalDirectMessage {
+            reservation,
+            payload: placeholder,
+            installed: false,
+        })
+    }
+
     /// Reserve one delivered monitor `DOWN` message with its exact reference.
     ///
     /// The private scalar carrier is allocated before publication authority is
@@ -13119,53 +13187,92 @@ impl Inbox {
         roots: Box<[ExecutionWord]>,
         _unused: Option<()>,
     ) {
-        assert_eq!(roots.len(), reservation.root_count);
-        reservation
-            .credit
-            .reservation
-            .validate(
-                self,
-                reservation.credit.final_state,
-                reservation
-                    .credit
-                    .reservation
-                    .rollback
-                    .and_then(|rollback| {
-                        rollback
-                            .snapshot
-                            .after_message(reservation.priority, reservation.credit.after_counts)
-                    }),
-            )
-            .expect("an exclusive destination retains its mailbox reservation");
+        let InboxMessageInsertionReservation {
+            credit,
+            token: token_purpose,
+            monitor_down,
+            priority,
+            root_count,
+        } = reservation;
+        assert_eq!(roots.len(), root_count);
         let term = roots[0];
-        let token = match reservation.token {
+        let token = match token_purpose {
             InboxMessageTokenPurpose::Preserve => ResidentInboxMsgToken::Undefined,
             InboxMessageTokenPurpose::Reset => ResidentInboxMsgToken::Nil,
             InboxMessageTokenPurpose::Install(metadata) => {
                 ResidentInboxMsgToken::Token(metadata.into_resident(roots[1]))
             }
         };
-        let mut token = match reservation.monitor_down {
+        let token = match monitor_down {
             Some(monitor_down) => {
                 ResidentInboxMsgToken::MonitorDown(monitor_down.install_token(token))
             }
             None => token,
         };
+        self.publish_reserved_message_entry(credit, priority, term, token);
+    }
+
+    /// Publish one inline owner-local root into its exact preadmitted lane.
+    #[doc(hidden)]
+    pub fn publish_owner_local_direct_message(
+        &mut self,
+        prepared: PreparedOwnerLocalDirectMessage,
+    ) -> SelectedInboxMessageBookmark {
+        let PreparedOwnerLocalDirectMessage {
+            reservation,
+            payload,
+            installed,
+        } = prepared;
+        assert!(installed, "a direct Inbox message retains its copied root");
+        let bookmark = reservation.selected_message_bookmark();
+        let InboxMessageInsertionReservation {
+            credit,
+            token,
+            monitor_down,
+            priority,
+            root_count,
+        } = reservation;
+        assert_eq!(root_count, 1);
+        assert!(matches!(token, InboxMessageTokenPurpose::Reset));
+        assert!(monitor_down.is_none());
+        self.publish_reserved_message_entry(credit, priority, payload, ResidentInboxMsgToken::Nil);
+        bookmark
+    }
+
+    fn publish_reserved_message_entry(
+        &mut self,
+        credit: ResidentInboxPublicationCredit,
+        priority: bool,
+        term: ExecutionWord,
+        mut token: ResidentInboxMsgToken,
+    ) {
+        credit
+            .reservation
+            .validate(
+                self,
+                credit.final_state,
+                credit.reservation.rollback.and_then(|rollback| {
+                    rollback
+                        .snapshot
+                        .after_message(priority, credit.after_counts)
+                }),
+            )
+            .expect("an exclusive destination retains its mailbox reservation");
         if let Some(service) = &self.seq_trace_generation {
             token.admit_seq_trace_destination(service);
         }
         let entry = InboxEntry::Message {
             term,
             token,
-            publication_epoch: Some(reservation.credit.reservation.epoch),
+            publication_epoch: Some(credit.reservation.epoch),
         };
-        if reservation.priority {
+        if priority {
             self.priority_messages.push_back(entry);
         } else {
             self.entries.push_back(entry);
         }
-        let final_state = reservation.credit.final_state;
-        reservation.credit.reservation.finish();
+        let final_state = credit.final_state;
+        credit.reservation.finish();
         self.save_ptr = final_state.save_ptr;
         self.priority_save_ptr = final_state.priority_save_ptr;
         self.message_counts.0 = final_state.message_counts;

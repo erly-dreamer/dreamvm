@@ -6365,28 +6365,21 @@ and permits no collection or yield within the loans, so it preserves that
 zero additional work charge and the original send completion debit. Extending
 the graph families must retain their original charged progress protocol.
 
-An ordinary owner-local same-owner send can stage the selected fitting
-graph copy under one stopped-peer loan. Original local arrival storage and the
-receiver's Action ticket are admitted before that loan. The original arrival
-callback qualifies its claim and frontiers before committing the copied Inbox
-root and its prebuilt FIFO message batch. This owner-local path constructs the
-batch in its final queue storage; routed same-owner sends retain their typed
-batch for ingress-guard recovery. After that guard releases, an ordinary
-stopped BEAM peer can publish the exact newly accepted FIFO front under the
-same process and heap loan. The original Message preparation and postcommit
-retain mailbox credit, bookmark, token reset and freshly selected receive-trace
-routes. An older arrival, signal, active receive candidate or unsupported
-receiver state retains the ordinary front consumer. Every postacceptance
-refusal keeps the copied row and Action; it cannot replay the sender. The peer
-is restored before the exact Action commits. That Action still owns the
-ordinary signal fold, trace service, quiescence and wake disposition. Routed
-arrivals retain their original post-restoration claim qualification and staged
-consumer.
-A preparation or fitting miss cancels the empty Inbox row and retains the
-original route for detached fallback. An accepted arrival is never replayed
-following a seat incident. Self sends, unsupported graphs and active sequential
-trace propagation retain the existing fallback; this join does not enable
-shared routing or change the graph-copy ownership contract.
+An ordinary owner-local same-owner send can copy one fitting graph directly
+into the final Inbox under the original stopped-peer loan when the receiver's
+arrival-owner frontier is empty and the existing Action, status, signal, trap,
+fiber, and trace gates pass. Inbox lane capacity, root counters, publication
+epoch, bookmark, and any receive-trace holder are prepared before graph-copy
+commit. The original Process borrow keeps the empty frontier reserved through
+the allocation-free Inbox publication. This removes the temporary same-owner
+arrival root and batch from the eligible complete operation. An older arrival
+or any guard, reservation, trace, or graph-copy miss retains the original
+staged path before graph-copy commit; routed same-owner sends retain their
+typed batch for ingress-guard recovery. The existing Action still owns signal
+fold, trace service, quiescence, and wake disposition. Every accepted message
+is retained if peer restoration refuses, so the sender cannot replay it.
+Self sends, unsupported graphs, and active sequential trace propagation keep
+the existing fallback; this cut adds no ordering authority or shared routing.
 
 Owner evacuation preadmits graph, timer, inverse and transport storage before
 joining the original halt action mutex. That narrow admission checks the sole
@@ -6402,11 +6395,12 @@ offline execution gate.
 
 The slot callback borrows its original resident context, heap lender, host and
 fiber cleanup authorities. The same canonical OwnerLocal graph-copy transaction
-serves both Dispatcher fitting sends and owning settlement. It preadmits original
-arrival storage, Action and containment, publishes under one stopped-peer loan,
-restores that peer and commits the original Action. The run loop retains caught
-containment until the original slot terminal. No second mutable kernel owner or
-request/result carrier is created on a successful fitting send.
+serves both Dispatcher fitting sends and owning settlement. It preadmits the
+Action and containment, then reserves the final Inbox and trace publication only
+for an eligible empty arrival-owner frontier. Older accepted work falls through
+to the original staged path before graph-copy commit. The run loop retains
+caught containment until the original slot terminal. No second mutable kernel
+owner or request/result carrier is created on a successful fitting send.
 
 The borrowed local PID consumer also accepts a ready non-tail send/3 request.
 It uses the same exact current route and preserves the options parser's priority

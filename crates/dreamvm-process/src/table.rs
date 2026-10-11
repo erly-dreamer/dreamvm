@@ -3599,23 +3599,18 @@ impl SameOwnerMessageArrivalCommitLoan<'_> {
 }
 
 impl PreparedResidentDeliveryRoute {
-    /// Prepare the original owner-local arrival storage and exact resident action.
+    /// Prepare the exact owner-local resident action.
     /// This does not publish a message or qualify a receiver heap.
     #[doc(hidden)]
     pub fn prepare_owner_local_message_copy<O: ResidentOwner>(
         &self,
         owner: &mut O,
-    ) -> Option<(
-        Pid,
-        O::PreparedOwnerLocalArrival,
-        Option<crate::PreparedOwnerLocalArrivalStorage>,
-    )> {
+    ) -> Option<(Pid, O::PreparedOwnerLocalArrival)> {
         let PreparedResidentDeliveryTarget::OwnerLocal(target) = &self.0 else {
             return None;
         };
-        let storage = crate::PreparedOwnerLocalArrivalStorage::try_new().ok()?;
         let prepared = owner.prepare_owner_local_arrival(target).ok()??;
-        Some((target.clone(), prepared, Some(storage)))
+        Some((target.clone(), prepared))
     }
 
     /// Observe the exact original destination of a local routed arrival.

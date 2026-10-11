@@ -2627,12 +2627,14 @@ and commits that same batch without allocation. Refusal recovers the original
 route and batch. Wake and claim qualification occur after the peer is restored;
 no heap word or independently reusable ingress receipt leaves this borrow.
 
-The routes-disabled owner-local graph-copy send uses the original local
-arrival storage and exact resident Action admission. Its publication callback
-borrows the original Inbox after the same status, claim and frontier checks as
-ordinary local delivery. Receiver-root installation and batch acceptance occur
-under that one receiver borrow. The old callback signature delegates to the
-same implementation, so no alternate arrival policy or ingress is introduced.
+The routes-disabled owner-local graph-copy send may publish its copied root
+directly into the final Inbox when the stopped receiver has no original
+arrival-owner claim and passes the existing Action, status, signal, trap,
+fiber, and trace gates. The Inbox lane, root credit, publication epoch, bookmark,
+and any receive-trace holder are prepared before graph-copy commit. The lexical
+Process borrow keeps the empty arrival frontier reserved through publication.
+An occupied frontier or any precommit miss retains the original staged arrival
+path; no alternate ingress or ordering authority is introduced.
 
 The existing ProcessTermContext forwards fitting cons and tuple preparation
 through purpose-specific callbacks on its original current heap backend. The

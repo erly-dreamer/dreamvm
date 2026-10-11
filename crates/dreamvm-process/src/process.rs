@@ -5066,6 +5066,29 @@ impl Process {
             .is_some_and(crate::ArrivalOwnerClaim::has_staged)
     }
 
+    /// Hold the exact empty arrival-owner frontier through one owner-local
+    /// publication attempt.
+    ///
+    /// A routes-disabled direct Inbox send may use this only when no original
+    /// ArrivalIngress claim has been accepted by the process. The caller keeps
+    /// the stopped Process borrow for the whole callback, so no local producer
+    /// can claim an older position between this check and final publication.
+    #[doc(hidden)]
+    pub fn with_empty_owner_local_arrival_frontier<R>(
+        &mut self,
+        publish: impl FnOnce(&mut Process) -> Option<R>,
+    ) -> Option<R> {
+        if self.arrival_owner.is_some() {
+            return None;
+        }
+        let result = publish(self);
+        assert!(
+            self.arrival_owner.is_none(),
+            "a direct owner-local Inbox publication retains the empty arrival frontier"
+        );
+        result
+    }
+
     /// Observe whether a claimed arrival must run a high-priority signal first.
     #[doc(hidden)]
     #[must_use]
