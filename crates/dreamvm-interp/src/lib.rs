@@ -34936,6 +34936,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Err(_) => Err(GetMapElementsSettlementFailure::StaleRequest),
                 }
             }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(GetMapElementsSettlementFailure::StaleRequest)
+            }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
                 need,
@@ -35019,6 +35022,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             } => {
                 self.finish_get_map_elements_membership(request, terms, lease, work_charged, found)
             }
+            // The generic semantic-pair entrypoint keeps this route on the
+            // existing single-root preflight. Only the dedicated yielding
+            // entrypoint can produce paired root progress.
             PreparedMapUpdateCandidateSemanticProgress::Ready { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyHash { .. }
             | PreparedMapUpdateCandidateSemanticProgress::ReadyOrder { .. } => {
@@ -36520,6 +36526,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                     }
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                } => Err(MapUpdateSettlementFailure::InvalidInstruction),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                     work_charged,
                     need,
@@ -36788,6 +36797,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                     }
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                } => Err(MapUpdateSettlementFailure::InvalidInstruction),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                     work_charged,
                     need,
@@ -37035,6 +37047,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                     }
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                } => Err(MapUpdateSettlementFailure::InvalidInstruction),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                     work_charged,
                     need,
@@ -37340,6 +37355,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
@@ -37673,6 +37691,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                     }
                 }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                } => Err(MapUpdateSettlementFailure::InvalidInstruction),
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                     work_charged,
                     need,
@@ -38043,6 +38064,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
             }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
+            }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
                 need,
@@ -38301,6 +38325,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
@@ -38657,6 +38684,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
@@ -39373,6 +39403,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
             }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
+            }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
                 need,
@@ -39637,6 +39670,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
@@ -39911,6 +39947,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     }
                     Err(rejection) => Err(map_map_update_semantic_plan_failure(rejection)),
                 }
+            }
+            PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair { .. } => {
+                Err(MapUpdateSettlementFailure::InvalidInstruction)
             }
             PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
@@ -52012,7 +52051,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     PreparedLexicalSemanticPurpose::TotalOrder
                 }
             };
-            terms.start_or_resume_map_update_semantic_pair(
+            terms.start_or_resume_yielding_map_update_semantic_pair(
                 lease,
                 wrapper.roots.wrapper_generation.get(),
                 &mut wrapper.semantic_pair.semantics,
@@ -57836,6 +57875,14 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                     allocation_retry,
                 })
             }
+            Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                ..
+            }) => {
+                process.finish_resident_lexical_semantic();
+                Err(InterpError::LexicalSemanticFailure(
+                    PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                ))
+            }
             Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                 work_charged,
                 need,
@@ -60637,6 +60684,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         resume_ip: ip,
                         allocation_retry,
                     })
+                }
+                Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    ..
+                }) => {
+                    process.finish_resident_lexical_semantic();
+                    Err(InterpError::LexicalSemanticFailure(
+                        PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch,
+                    ))
                 }
                 Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
                     work_charged,
