@@ -1372,7 +1372,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         };
         if !matches!(
             operation,
-            TermControlOperation::Allocate
+            TermControlOperation::Move
+                | TermControlOperation::Allocate
                 | TermControlOperation::Deallocate
                 | TermControlOperation::IsInteger
                 | TermControlOperation::IsGe
@@ -1439,7 +1440,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     poll_before_operation,
                 )?;
                 let expected = match (operation, binding.resolve_instruction(site.source)) {
-                    (TermControlOperation::Allocate, Some(Instruction::Allocate { .. }))
+                    (TermControlOperation::Move, Some(Instruction::Move { .. }))
+                    | (TermControlOperation::Allocate, Some(Instruction::Allocate { .. }))
                     | (TermControlOperation::Deallocate, Some(Instruction::Deallocate { .. }))
                     | (TermControlOperation::IsInteger, Some(Instruction::IsInteger { .. }))
                     | (TermControlOperation::IsGe, Some(Instruction::IsGe { .. }))
@@ -1595,7 +1597,13 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                         | dreamvm_native_statepoint::TermControlOperation::CallOnly,
                     ..
                 }
-            ) {
+            ) || (matches!(
+                site.flow,
+                dreamvm_native_statepoint::TermControlFlow::Operation {
+                    operation: dreamvm_native_statepoint::TermControlOperation::Move,
+                    ..
+                }
+            ) && self.loan.original.has_dispatcher_context()) {
                 self.invoke_dispatcher_operation_site(
                     ordinal,
                     site,
@@ -1727,6 +1735,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     site.flow,
                     dreamvm_native_statepoint::TermControlFlow::Operation {
                         operation: dreamvm_native_statepoint::TermControlOperation::CallExt
+                            | dreamvm_native_statepoint::TermControlOperation::Move
                             | dreamvm_native_statepoint::TermControlOperation::Allocate
                             | dreamvm_native_statepoint::TermControlOperation::Deallocate
                             | dreamvm_native_statepoint::TermControlOperation::IsInteger

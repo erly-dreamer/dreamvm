@@ -1573,7 +1573,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         let matches_operation = matches!(
             (operation, instruction),
-            (Operation::Allocate, Instruction::Allocate { .. })
+            (Operation::Move, Instruction::Move { .. })
+                | (Operation::Allocate, Instruction::Allocate { .. })
                 | (Operation::Deallocate, Instruction::Deallocate { .. })
                 | (Operation::IsInteger, Instruction::IsInteger { .. })
                 | (Operation::IsGe, Instruction::IsGe { .. })
