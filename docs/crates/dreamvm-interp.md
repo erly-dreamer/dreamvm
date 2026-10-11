@@ -1910,16 +1910,6 @@ services retain roots, exception behavior, mailbox operations and send
 publication. Exact binding and active callable leases qualify invocation;
 offline compilation and object inspection alone grant no runtime entry.
 
-The private ABI 3.1 counter-loop invocation also borrows the original VM
-registry in its interpreter scope. That reference stays outside the generated
-ABI and lives only for the invocation; it is the input for exact selected-call
-hook checks, not a new registry owner. In the direct default-off
-`scoped-term-control-jit` composition, active CallExt trace, ordered
-interception, or breakpoint hooks decline at the original pre-effect source;
-CallOnly trace, breakpoint, save-calls, and callee-admission hooks decline at
-their original post-effect boundary. The candidate does not claim equivalence
-for an active hook and never replays a completed BIF.
-
 Selected stateless BIF routes withdraw one exact resident request before
 calling native code. The request preserves its generation, instruction
 position, `BifRef`, active module owner, route, destination, failure label,

@@ -12,7 +12,9 @@ admission owner with exact artifact views beneath it. Current service code
 now retains one admission owner and exact artifact views, with later view
 attachments revalidated through the code server. This source change and its
 multi-view laws are still unqualified pending focused checks and independent
-review. ABI 3.1 remains closed. Cold observations now retain exact product
+review. The former ABI 3.1 counter-loop product has been deleted after its
+bounded whole-row evaluation did not show a useful gain; it has no current
+selector or invocation path. Cold observations now retain exact product
 identity; their focused laws also await verification. The default scalar
 external-caller park and re-entry route exists, but its qualification remains
 open under ADR 0053.

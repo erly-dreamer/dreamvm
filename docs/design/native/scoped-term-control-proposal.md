@@ -237,113 +237,12 @@ cut. Once the new product actually subsumes that emitter with equal source,
 debit, root, lifetime and performance qualification, remove the duplicate
 entry/packet specialization directly rather than keep a runtime selector.
 
-## Bounded counter-loop qualification
+## Rejected counter-loop extension
 
-ADR 0054's 2026-10-11 amendment selects this complete generated region as a
-default-off qualification target. ABI 2.0 and ABI 3.0 retain their exact
-meanings; the ABI 3.0 plan still rejects this open frame, static BIF action,
-and backward edge. Invocation and performance acceptance remain pending.
-
-### Contract
-
-Admit the complete source-action shape exercised by the
-`subsys_counters:add_loop/2` fixture: its zero-count return and nonzero
-self-tail loop. The fixture name is an example, never an admission condition.
-Recognize the region from loaded `CompilerExecutionIr`, source actions,
-initialized-register proof, and the resolved BIF table entry. The plan binds
-the original entry/backedge and `K = 0` edge, two-slot frame allocation,
-X1 (the count) saved in Y0 and X0 (the reference) saved in Y1, literal X1/X2
-values, exact static `counters:add/3`, `Y0 - 1` into X1, restoration of Y1 to
-X0, deallocation, and tail target. Skip only semantic-free compiler markers.
-Prove no unmodeled branch, write, or effect enters the update interval or
-separates the update from its original no-fail continuation. Resolve the
-loaded BIF identity in the JIT; keep the generic statepoint crate BIF-free.
-Each productive backedge stays inside this generated region instead of
-escaping to interpreter call dispatch. Other uses of `counters:add/3` remain
-interpreted.
-
-Enter under the original `NativeLocalCallLoan`, process term scope, and
-production `RunLease`. Test `K = 0` before qualifying or inspecting `Ref`; it
-returns `ok` even for an invalid handle. For nonzero K, Y0 and Y1 are canonical
-roots only while the ordinary two-slot frame is allocated. The selected BIF
-receives X0/X1/X2 through checked `BifArgs` and the canonical BIF table route,
-preserving validation, bounds checks, atomic update, `ok`, and exception
-semantics. Ordinary deallocation removes the Y roots before `CallOnly`; X0/X1
-carry Ref and the next count over the tail edge, and the next iteration
-allocates a frame and saves them again. No native root bank, copied word, or
-pointer survives the loan. The selected BIF remains the sole update owner.
-
-Retain each original productive-iteration charge: one for `CallExt`, one for
-the selected BIF body, and one for `CallOnly`; `GcBif2`, moves, allocation, and
-deallocation cost zero. Do not hard-code the example's current BIF cost: use
-`BifTable::reduction_cost(bif, args)` for the exact loaded entry and checked
-`BifArgs` from the original term scope, then apply
-`P::COST_MULTIPLIER_NUMERATOR` and
-`P::COST_MULTIPLIER_DENOMINATOR` exactly as the selected interpreter route
-does. Charge `NativeCall` extra reductions once with
-`call.take_extra_reductions()` after selected dispatch, using the same
-scaling. Preserve `GcBif2`'s current zero fixed arithmetic baseline for
-`erlang:-/2`; do not substitute its ordinary call cost. With the current
-default scaling and table row, this example costs one `CallExt`, one selected
-`counters:add/3` body reduction, and one `CallOnly`. Derive these charges from
-their current owners; do not hard-code them or claim to close the recorded OTP
-BIF-through-`CallExt` parity gap. Keep initial/final charges and every
-original poll and epoch check at the call boundaries.
-
-Preserve each call boundary's runtime hooks. `CallExt` retains selected-call
-trace, ordered interception, and breakpoint dispatch. `CallOnly` retains local
-call trace, breakpoint, save-calls, and callee admission. With no active hook,
-the loop stays in this generated region. If a live hook requires ordinary
-dispatch, exit at that exact source and paid phase: before the BIF for a
-`CallExt` hook, or after the completed effect at the `CallOnly` continuation.
-The latter must not replay the BIF. Before the BIF, only a nonzero Small count
-other than `FIXNUM_MIN` qualifies. Any unsupported value or failed
-qualification declines before the effect to the exact original source and
-paid phase, never raises early. For nonzero K, invalid handles and indices
-take the selected BIF's original pre-update exception path.
-
-The `FIXNUM_MIN` decline preserves integer semantics: in pinned OTP 29.0.5,
-`arith_instrs.tab` sends small-subtraction overflow to `BIF_sminus_2`, and
-`erl_arith.c::erts_mixed_minus` builds a bignum with `small_to_big`. DREAM's
-selected `erlang:-/2` path likewise builds a bignum when the small fast path
-overflows. Ordinary fallback therefore executes this iteration's counter
-update and subtraction once, with the subtraction producing a bignum. For an
-admitted count the decrement stays Small. Any yield or epoch exit after the
-atomic effect publishes canonical words, exact successor, and paid phase. If
-it occurs before subtraction, resumption starts at that subtraction; if it
-occurs after subtraction, resumption starts at the later original source.
-Neither path revisits the completed BIF. Settle terminal BIF results through
-the original exception path.
-
-The ABI 3.0 fingerprints do not describe this frame, effect, or loop. ADR
-0054 selects `ScopedTermControlCounterLoopAbi31`, ABI 3.1, product
-discriminator 4, and distinct plan and layout domains for this contract. Keep
-integer ABI 2.0 and the existing scoped-term feature default-off. The
-coordinated ADR 0050 amendment retains its service and scheduled local-call
-route. This qualification does not grant production promotion; activation
-requires the recorded correctness and realistic performance gates.
-
-Keep implementation ownership to these boundaries:
-
-- `dreamvm-native-statepoint/src/term_control.rs` owns source-derived action
-  recognition and sealed per-site obligations;
-- `dreamvm-jit-cranelift/src/execution_word_lowering/term_control.rs`,
-  `execution_word_lowering/term_invocation.rs`,
-  `term_text_provider.rs`, and
-  `native_code_service/execution_word_invocation.rs` own generated control,
-  helper sites, packet production, and selected invocation;
-- `dreamvm-interp/src/selected_native_term_control.rs` and the paired
-  `selected_native_entry.rs` changes own original C1 roots, paid phases,
-  canonical BIF invocation, and fallback; the selected BIF body in
-  `dreamvm-bif-erlang/src/counters.rs` remains the sole update implementation;
-- `dreamvm-native-code/src/product.rs`, `abi.rs`, `artifact.rs`, `manifest.rs`,
-  and `text_artifact.rs`, plus
-  `dreamvm-jit-cranelift/src/safe_artifact_loader.rs`, own exact product and
-  object admission if its identity or encoded contract changes.
-
-Use the existing counter fixture and pinned fixture workflow. Do not add a
-benchmark-MFA route, selector, shadow owner, new unsafe authority, or
-per-iteration interpreter escape. Runtime implementation and activation remain
-subject to the operator freeze and ADR 0054's correctness and performance
-gates. See [ADR 0054](../../decisions/0054-scoped-term-control-native-product.md)
-for the selected product and governing contract.
+The 2026 ABI 3.1 extension to generate the `subsys_counters:add_loop/2`
+region was removed. Its bounded whole-row evaluation did not show a useful
+performance gain, so the product, lender and invocation are no longer current
+runtime behavior. The ordinary interpreter `CallExt` path for
+`counters:add/3` is independent of that extension and is documented with the
+interpreter contract. The maintained benchmark still exercises the same
+`add_loop/2` source; only its ABI31-only `add_loop_entry/2` helper was removed.

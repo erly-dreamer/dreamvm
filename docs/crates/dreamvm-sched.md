@@ -35,15 +35,6 @@ validated. Generic standalone slot entry lacks this runtime-owner borrow and
 keeps ordinary identity lifecycle checks. This availability distinction changes
 neither backing identity nor execution policy.
 
-The private ABI 3.1 counter-loop seam borrows the same resident lease, process
-heap scope, lexical workspace, loaded BIF table, identity domain, atom table,
-and code epoch into the interpreter-owned invocation scope. The scope binds
-the sealed source plan to the original ProcessImpl and retains all X/Y and
-frame access. Generated code receives only scalar operation status; it does
-not receive terms, roots, or a second register bank. The wrapper does not route
-runtime execution; activation still requires the producer, loader, and lender
-proofs to pass focused checks and independent review.
-
 Fired receive, fiber and mailbox-await deadlines remain owned by the original
 arming wheel until one current-home control admission succeeds. The receiving owner compares and
 clears the exact retained timer Ref before recording the resume IP; duplicate

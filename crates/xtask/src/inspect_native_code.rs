@@ -686,9 +686,6 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
             NativeExecutionProduct::LegacyOwningAbi12 => "LegacyOwningAbi12",
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => "ExecutionWordIntegerAbi20",
             NativeExecutionProduct::ScopedTermControlAbi30 => "ScopedTermControlAbi30",
-            NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-                "ScopedTermControlCounterLoopAbi31"
-            }
         },
     );
     let provider_abi = dimensions.product.abi_version();
@@ -1036,11 +1033,6 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::ScopedTermControlBody => "scoped-term-control-body",
         NativeFunctionRole::ScopedTermControlOperationThunk => {
             "scoped-term-control-operation-thunk"
-        }
-        NativeFunctionRole::ScopedTermCounterLoopEntry => "scoped-term-counter-loop-entry",
-        NativeFunctionRole::ScopedTermCounterLoopBody => "scoped-term-counter-loop-body",
-        NativeFunctionRole::ScopedTermCounterLoopOperationThunk => {
-            "scoped-term-counter-loop-operation-thunk"
         }
     }
 }
