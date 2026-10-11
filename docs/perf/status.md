@@ -230,6 +230,25 @@ loop crosses a post-effect yield without replaying an update. A fresh Sol
 medium review found no additional risky-join defect. These are correctness
 results only; no performance claim follows.
 
+The ETF phase controls were measured with the frozen shared-generation
+executable and pinned OTP 29.0.5 on CPU 2, with three repetitions at `+S1`.
+Before timing, the strict one-iteration round trip returned
+`{85316,2588744882,true}` on both runtimes. Each 500-iteration phase returned
+`{85316,500,true}` on both runtimes. The boot-subtracted instruction and cycle
+averages, followed by raw average task-clock per repetition, were:
+
+| Row | DREAM ins / cyc | OTP ins / cyc | Ratio, ins / cyc | Task-clock, DREAM / OTP |
+| --- | ---: | ---: | ---: | ---: |
+| ETF encode | 40.505 B / 15.725 B | 1.404 B / 0.239 B | 28.84x / 65.69x | 3,703 / 120 ms |
+| ETF decode | 57.531 B / 15.314 B | 0.907 B / 0.187 B | 63.42x / 81.76x | 3,685 / 117 ms |
+
+The decoder includes one setup encode. OTP boot share was 34% for encode and
+44% for decode, so the counter rows are flagged boot-dominated; task-clock is
+raw and does not subtract startup. These phase controls do not replace the
+strict round-trip oracle or establish complete ETF performance. Logs, raw
+counter files and staged fixtures remain outside Git under
+`/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/etf-phase-evidence-20261011/`.
+
 The copied binary, fixtures, scripts, toolchain resolution, and raw outputs
 remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/shared-generation-2f1f826d7/`.
