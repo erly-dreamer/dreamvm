@@ -1255,6 +1255,12 @@ breakpoint mutation; DREAM's equivalent is failing the JIT's per-site epoch
 guards so native code compiled before the mutation deopts and the interpreter
 honors the updated registry.
 
+The same barrier follows completed live tracee-row publication from `trace/3`,
+each live visit in trace-disable-all, and existing-target link inheritance. It
+runs after the trace row and resident flags are visible and the registry guard
+has ended. Absent-row removals, child birth defaults, and future-process policy
+do not interrupt active native work.
+
 Selected call tracing parks a running task at its unchanged call instruction
 while the exact tracer route prepares and commits one resident call recipe.
 Publication revalidates the provider generation before withdrawing the recipe,

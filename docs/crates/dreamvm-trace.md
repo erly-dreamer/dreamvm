@@ -21,6 +21,9 @@ receipt before consuming a retained callback result. Replacement keeps route
 ordering unchanged, while replacement, removal/reinsertion, and one-shot flag
 clearing invalidate prior snapshots. Revision space is admitted before effects. Exhaustion is a distinct terminal
 rejection; it cannot be retried as allocation refusal.
+Prepared link-target changes expose whether their admitted row cohort is
+nonempty, so scheduler consumers can invalidate native execution after a live
+inherited target publication without inspecting private row state.
 
 Future-process flags and their exact tracer association live only in
 `selected_new_process_trace`. Its original session reservation qualifies

@@ -5036,6 +5036,186 @@ mod tests {
         panic!("actual trace readback did not finish within bounded slots");
     }
 
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_native_remote_trace_route_interrupt() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let tracer_module = lowered_fixture_module("selected_call_trace", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider
+            .upgrade()
+            .expect("original construction retains service");
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("qualified real scheduler");
+        for name in ["otp/erlang", "otp/erts_internal"] {
+            let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
+                .expect("parse pinned tracing wrapper");
+            let module =
+                dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .expect("lower pinned tracing wrapper");
+            scheduler
+                .activate_portable_module(Arc::new(module))
+                .expect("activate pinned tracing wrapper");
+        }
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original joined callable publication");
+        let tracer_owner = scheduler
+            .activate_portable_module(tracer_module)
+            .expect("real mailbox tracer publication");
+        let tracer_entry = scheduler
+            .atom_table()
+            .intern("barrier_mailbox")
+            .expect("mailbox tracer atom");
+        let tracer = scheduler.spawn_activated_module(
+            tracer_owner,
+            scheduler
+                .prepare_selected_direct_entry(tracer_entry, &[])
+                .expect("real mailbox tracer entry"),
+            Default::default(),
+        );
+        let fib = scheduler.atom_table().intern("fib").expect("fib atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(fib, &[erly_etf::Term::Integer(28)])
+            .expect("original direct entry");
+        let target = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original CLI boot-driver entry");
+        execution_word_invocation::observation::begin(source, 256);
+        for _ in 0..1000 {
+            scheduler.run_one();
+            if execution_word_invocation::observation::snapshot().exits[1] > 0 {
+                break;
+            }
+        }
+        let initial = execution_word_invocation::observation::snapshot();
+        assert!(initial.exits[1] > 0, "native fib body entered: {initial:?}");
+        assert_eq!(initial.exits[2], 0, "target has not been interrupted yet");
+
+        let env = scheduler.arc_environment();
+        let epoch_before_route = env.code_load_epoch.load();
+        let erlang = scheduler
+            .code_server()
+            .acquire_current_for_dispatch(&erly_symbols::Atom::known("erlang"))
+            .expect("actual pinned erlang wrapper owner");
+        let trace = scheduler.atom_table().intern("trace").expect("trace atom");
+        let options = erly_etf::Term::List {
+            elements: vec![
+                erly_etf::Term::Atom(erly_symbols::Atom::known("call")),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("tracer")),
+                    erly_etf::Term::Pid(tracer.to_erly()),
+                ]),
+            ],
+            tail: Box::new(erly_etf::Term::Nil),
+        };
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                trace,
+                &[
+                    erly_etf::Term::Pid(target.to_erly()),
+                    erly_etf::Term::Atom(erly_symbols::Atom::known("true")),
+                    options,
+                ],
+            )
+            .expect("actual remote trace route argument cohort");
+        let driver =
+            scheduler.spawn_activated_module(Arc::clone(&erlang), entry, Default::default());
+        let mut route_enabled = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == driver => {
+                    assert!(matches!(
+                        dreamvm_etf::owned_to_etf(value).expect("trace route result"),
+                        erly_etf::Term::SmallInteger(1) | erly_etf::Term::Integer(1)
+                    ));
+                    route_enabled = true;
+                }
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == target => {
+                    panic!("native fib finished before its route barrier: {value:?}")
+                }
+                RunResult::Exception(owner, error) if owner == driver || owner == target => {
+                    panic!("remote trace route failed: {error:?}")
+                }
+                _ => {}
+            }
+            if route_enabled {
+                break;
+            }
+        }
+        assert!(
+            route_enabled,
+            "remote trace route commits within bounded slots"
+        );
+        let epoch_after_route = env.code_load_epoch.load();
+        assert!(
+            epoch_after_route > epoch_before_route,
+            "completed live tracee-row publication advances the original epoch"
+        );
+        for _ in 0..1000 {
+            if execution_word_invocation::observation::snapshot().exits[2] > 0 {
+                break;
+            }
+            scheduler.run_one();
+        }
+        let interrupted = execution_word_invocation::observation::snapshot();
+        assert!(
+            interrupted.exits[2] > 0,
+            "the live route publication interrupts generated fib: {interrupted:?}"
+        );
+        assert!(
+            scheduler.test_contains_resident(&target),
+            "the interrupted original process continues from its paid source"
+        );
+
+        let mut target_result = None;
+        for _ in 0..20000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == target => {
+                    target_result = Some(dreamvm_etf::owned_to_etf(value).expect("fib result"));
+                }
+                RunResult::Exception(owner, error) if owner == target => {
+                    panic!("remote trace continuation failed: {error:?}")
+                }
+                _ => {}
+            }
+            if target_result.is_some() {
+                break;
+            }
+        }
+        assert_eq!(
+            target_result,
+            Some(erly_etf::Term::Integer(317811)),
+            "the original fib computation resumes to its expected result"
+        );
+        assert!(
+            execution_word_invocation::observation::snapshot().resumes > 0,
+            "the original generated invocation resumes through its canonical source"
+        );
+    }
+
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn cold_integer_observations_are_exact_weak_and_budgeted() {

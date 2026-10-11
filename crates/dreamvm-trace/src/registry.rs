@@ -1182,6 +1182,16 @@ pub struct PreparedSelectedLinkTraceTarget {
 }
 
 impl PreparedSelectedLinkTraceTarget {
+    /// Whether target rows were admitted for publication.
+    ///
+    /// The scheduler uses this receipt to distinguish a live target update
+    /// from an untraced link before consuming the prepared changes.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_changes(&self) -> bool {
+        !self.changes.is_empty()
+    }
+
     /// Withdraw the prepared immutable route cohort before lexical publication.
     /// The caller retains these original sources until its registry and
     /// lifecycle publication loans end, including terminal refusal.

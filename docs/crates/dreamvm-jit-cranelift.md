@@ -357,6 +357,10 @@ cannot jump through a stale native address. Retired callees stay alive until
 the cache is cleared because already-generated callers may still reference
 them.
 
+The scheduler also bumps this epoch after live trace-route publication and
+trace-pattern publication. Existing native polls then return to the interpreter
+with the committed tracing registry visible before the next call site.
+
 That epoch is VM-global and every module publication bumps it, including a lazy
 autoload of a module the cache holds nothing for, so the clear is much wider
 than the cache key requires: `CacheKey` already carries the SHA-256 of the

@@ -87849,6 +87849,10 @@ impl ProcessKernel {
                     })
                     .map_err(|_| Outcome::Retired)?
             };
+            let trace_route_published = applied.flatten().is_some() && displaced.is_some();
+            if trace_route_published && let Some(barrier) = self.state.trace_code_barrier() {
+                barrier();
+            }
             // These owners are declared before both guards. Even refusal or
             // takeover retires unchanged preparation only after those guards end.
             retain_first_panic(
@@ -88650,6 +88654,7 @@ impl ProcessKernel {
         let mut session_pin = None;
         let mut prepared = None;
         let mut displaced = None;
+        let mut trace_route_published = false;
         let domain = self.state.identity_domain().clone();
         let mut first = None;
         let outcome = {
@@ -88796,6 +88801,7 @@ impl ProcessKernel {
                         .expect("the prepared target change is retained");
                     let changed = change.changed;
                     let aggregate = change.aggregate_process_flags;
+                    let effective_session_flags = change.effective_session_flags;
                     let applied = self.with_resident_ops(|ops| {
                         ops.with_selected_tracee_aggregate(target, aggregate, || {
                             let change = prepared
@@ -88811,6 +88817,7 @@ impl ProcessKernel {
                         })
                     });
                     if applied.is_some() {
+                        trace_route_published = effective_session_flags != 0 || displaced.is_some();
                         Outcome::Applied { changed }
                     } else {
                         Outcome::TargetGone
@@ -88838,6 +88845,9 @@ impl ProcessKernel {
                 None => transaction(),
             }
         };
+        if trace_route_published && let Some(barrier) = self.state.trace_code_barrier() {
+            barrier();
+        }
         retain_first_panic(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(prepared))),
             &mut first,
@@ -89628,6 +89638,10 @@ impl ProcessKernel {
                 }
                 Signal::Link { from, .. } => {
                     #[cfg(feature = "beam")]
+                    let trace_route_published = prepared_inheritance.as_ref().is_some_and(
+                        dreamvm_trace::registry::PreparedSelectedLinkTraceTarget::has_changes,
+                    );
+                    #[cfg(feature = "beam")]
                     let retired_inheritance = if let Some(prepared) = prepared_inheritance {
                         let (flags, retired) = trace_sessions
                             .as_mut()
@@ -89644,6 +89658,11 @@ impl ProcessKernel {
                     #[cfg(feature = "beam")]
                     {
                         drop(trace_sessions.take());
+                        if trace_route_published
+                            && let Some(barrier) = self.state.trace_code_barrier()
+                        {
+                            barrier();
+                        }
                         if let Some(prepared) = prepared_target_trace {
                             let publication = if target_trace_deferred {
                                 let mut source = Some(prepared);
