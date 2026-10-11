@@ -230,6 +230,18 @@ loop crosses a post-effect yield without replaying an update. A fresh Sol
 medium review found no additional risky-join defect. These are correctness
 results only; no performance claim follows.
 
+An additional scoped-feature filter passes the cold-refusal directory lookup,
+production Executor, and ABI 3.0/3.1 cold-row identity laws. The executor law
+waits for natural ABI 3.1 publication, resets its observations, then verifies
+that the warm seven-update call commits seven generated effects, returns, and
+completes a generated backedge. This run covers the admission lookup and
+DirectCountersAdd exception-custody composition. It predates the guarded
+direct-exception debit now being prepared in `dreamvm-interp`; that edit has
+not been compiled by this run. The build emitted the existing unused-field
+warning for `NativeCounterLoopInvocationScope` and the unused
+`ArtifactObjectError::UnsupportedProduct` warning. No direct-helper warning
+appeared. These remain focused correctness results, not a performance result.
+
 The ETF phase controls were measured with the frozen shared-generation
 executable and pinned OTP 29.0.5 on CPU 2, with three repetitions at `+S1`.
 Before timing, the strict one-iteration round trip returned
