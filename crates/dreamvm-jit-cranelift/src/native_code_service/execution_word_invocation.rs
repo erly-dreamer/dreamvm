@@ -140,6 +140,42 @@ impl NativeLocalCallEntryProbe for Executor {
         ready
     }
 }
+
+fn bind_requested_entry(
+    service: &NativeCodeService,
+    server: &mut dreamvm_code_server::CodeServer,
+    bifs: &BifTable,
+    request: &NativeLocalCallEntryRequest,
+) -> Option<CodeBindingLease> {
+    if let Ok(binding) = service.bind_callable_head(
+        server,
+        request.callable(),
+        Some((request.entry_ip(), request.arity())),
+    ) {
+        return Some(binding);
+    }
+    let declaration = service
+        .inner
+        .plan
+        .limits()
+        .artifact()
+        .prebuild_declaration();
+    match service.request_module(request.callable().module().module(), bifs, declaration) {
+        NativeTextRequest::Owned => service
+            .bind_callable_head(
+                server,
+                request.callable(),
+                Some((request.entry_ip(), request.arity())),
+            )
+            .ok(),
+        NativeTextRequest::Pending(waiter) => {
+            drop(waiter);
+            None
+        }
+        NativeTextRequest::Bypass(_) => None,
+    }
+}
+
 impl SelectedNativeExecutor for Executor {
     fn execution_available(&self) -> bool {
         if !cfg!(all(
@@ -171,39 +207,7 @@ impl SelectedNativeExecutor for Executor {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
         };
         let binding = lease.with_native_binding(|server, bifs| {
-            // An owned artifact has already completed preparation. Do not
-            // rebuild its compiler Context on an ordinary native entry hit.
-            if let Ok(binding) = service.bind_callable_head(
-                server,
-                request.callable(),
-                Some((request.entry_ip(), request.arity())),
-            ) {
-                return Some(binding);
-            }
-            let declaration = service
-                .inner
-                .plan
-                .limits()
-                .artifact()
-                .prebuild_declaration();
-            match service.request_module(
-                request.callable().module().module(),
-                bifs.as_ref(),
-                declaration,
-            ) {
-                NativeTextRequest::Owned => service
-                    .bind_callable_head(
-                        server,
-                        request.callable(),
-                        Some((request.entry_ip(), request.arity())),
-                    )
-                    .ok(),
-                NativeTextRequest::Pending(waiter) => {
-                    drop(waiter);
-                    None
-                }
-                NativeTextRequest::Bypass(_) => None,
-            }
+            bind_requested_entry(&service, server, bifs, &request)
         });
         drop(service);
         let Some(binding) = binding else {
@@ -230,6 +234,42 @@ impl SelectedNativeExecutor for Executor {
                 external: None,
             }),
         )
+    }
+
+    fn enter_in_scope(
+        &self,
+        mut scope: SelectedNativeRunScope<'_, '_, '_>,
+        request: NativeLocalCallEntryRequest,
+    ) -> Option<SelectedNativeScopedRunResult> {
+        #[cfg(feature = "scoped-term-control-jit")]
+        {
+            if request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl
+                || request.is_return_resume()
+            {
+                return None;
+            }
+            let service = self.service.upgrade()?;
+            let binding = scope
+                .with_native_binding(|server, bifs| {
+                    bind_requested_entry(&service, server, bifs, &request)
+                })
+                .flatten()?;
+            drop(service);
+            let term_entry = binding
+                .binding
+                .artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.term_packet().is_some());
+            if !term_entry {
+                return None;
+            }
+            Some(Box::new(TermContinuation { request, binding }).resume_in_scope(scope))
+        }
+        #[cfg(not(feature = "scoped-term-control-jit"))]
+        {
+            let _ = (scope, request);
+            None
+        }
     }
 }
 struct Continuation {

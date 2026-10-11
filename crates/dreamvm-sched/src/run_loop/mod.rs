@@ -990,6 +990,53 @@ fn settle_restored_native_outcome(
     }
 }
 
+enum DispatcherSlotOutcome {
+    Interpreter(Result<dreamvm_term::ProcessWord, InterpError>),
+    Native(crate::SelectedNativeScopedRunResult),
+}
+
+fn run_dispatcher_with_native_term_entry(
+    dispatcher: &mut Dispatcher<'_, '_, LatencyPolicy>,
+    executor: Option<&dyn crate::SelectedNativeExecutor>,
+    atoms: &dreamvm_atom_table::AtomTable,
+    epoch: &AtomicU64,
+    async_bif_vm_state: &async_bif::AsyncBifVmState,
+    pid: &DreamPid,
+) -> DispatcherSlotOutcome {
+    let Some(executor) = executor else {
+        return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
+    };
+
+    loop {
+        let request = match dispatcher.run_for_native_term_entry() {
+            Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
+            result => return DispatcherSlotOutcome::Interpreter(result),
+        };
+        if request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl
+            || request.is_return_resume()
+        {
+            return DispatcherSlotOutcome::Interpreter(Err(
+                InterpError::NativeLocalCallEntryRequested(request),
+            ));
+        }
+
+        let entered = dispatcher.with_native_term_entry(|dispatcher| {
+            let _attribution =
+                ProcessSlotAttributionGuard::install(async_bif_vm_state, pid.clone());
+            executor.enter_in_scope(
+                crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
+                request,
+            )
+        });
+        if let Some(entered) = entered {
+            return DispatcherSlotOutcome::Native(entered);
+        }
+        // The original dispatcher and owner remain installed on decline. Let
+        // ordinary dispatch execute the target entry, including any new cold
+        // request it naturally reaches.
+    }
+}
+
 fn selected_native_step_from_outcome(
     task: &mut crate::task::Task<crate::LatencyPolicy>,
     outcome: crate::SelectedNativeOutcome,
@@ -7135,13 +7182,35 @@ impl Scheduler {
                                                 workspace,
                                                 &mut lexical_semantic_read_used,
                                                 |proc_ctx| {
-                                                    Dispatcher::new(
+                                                    let mut dispatcher = Dispatcher::new(
                                                         interp,
                                                         home_module.as_ref(),
                                                         &slot.env.bifs.bif_table,
                                                         Some(proc_ctx),
-                                                    )
-                                                    .run()
+                                                    );
+                                                    let native_started =
+                                                        std::time::Instant::now();
+                                                    match run_dispatcher_with_native_term_entry(
+                                                        &mut dispatcher,
+                                                        slot.env.native_executor.as_deref(),
+                                                        &slot.env.atom_table,
+                                                        slot.env.code_load_epoch.as_atomic(),
+                                                        slot.async_bif_vm_state,
+                                                        &erl_pid,
+                                                    ) {
+                                                        DispatcherSlotOutcome::Interpreter(
+                                                            outcome,
+                                                        ) => outcome,
+                                                        DispatcherSlotOutcome::Native(result) => {
+                                                            context_native_result = Some((
+                                                                result,
+                                                                native_started.elapsed(),
+                                                            ));
+                                                            Err(InterpError::Yielded {
+                                                                resume_ip: interp.ip,
+                                                            })
+                                                        }
+                                                    }
                                                 },
                                             ),
                                             None => Dispatcher::new(

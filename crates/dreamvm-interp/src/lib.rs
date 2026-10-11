@@ -58629,6 +58629,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ///   discipline; see each variant's own doc for the specific
     ///   precondition it guards.
     pub fn run(mut self) -> Result<ProcessWord, InterpError> {
+        self.run_in_place()
+    }
+
+    /// Run the ordinary slot while retaining the dispatcher value for a
+    /// scheduler-owned cold entry attempt.
+    #[doc(hidden)]
+    pub fn run_in_place(&mut self) -> Result<ProcessWord, InterpError> {
         let result = self.run_slot();
         if result.is_err() {
             // Prologue signal drains can request resident service before the

@@ -1228,6 +1228,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    /// Run a cold native entry against this dispatcher's original context.
+    ///
+    /// A declined entry leaves the dispatcher and module owner installed so
+    /// ordinary bytecode can continue in this same slot. A produced result or
+    /// unwind saves the current owner before it leaves the dispatcher.
+    #[doc(hidden)]
+    pub fn with_native_term_entry<R>(
+        &mut self,
+        enter: impl FnOnce(&mut Self) -> Option<R>,
+    ) -> Option<R> {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enter(self)));
+        match result {
+            Ok(Some(result)) => {
+                self.save_dispatch_module();
+                Some(result)
+            }
+            Ok(None) => None,
+            Err(payload) => {
+                self.save_dispatch_module();
+                std::panic::resume_unwind(payload)
+            }
+        }
+    }
+
+    /// Borrow the original code server and BIF table for one selected entry.
+    #[doc(hidden)]
+    pub fn with_native_binding<R>(
+        &mut self,
+        callback: impl FnOnce(&mut dreamvm_code_server::CodeServer, &dreamvm_bif_erlang::BifTable) -> R,
+    ) -> Option<R> {
+        let context = self.proc_ctx.as_deref_mut()?;
+        let code_server = context.code_server.as_ref()?;
+        let mut server = code_server
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Some(callback(&mut server, self.bif_table))
+    }
+
     fn dispatch_native_call_ext(
         &mut self,
         request: &NativeLocalCallEntryRequest,

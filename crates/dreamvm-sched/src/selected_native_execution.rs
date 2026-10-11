@@ -313,6 +313,23 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             epoch,
         }
     }
+
+    /// Borrow the selected entry's original code server and BIF table.
+    ///
+    /// Dispatcher-backed entry uses its live slot context. A direct lease has
+    /// no slot dispatcher and therefore declines this cold-entry operation.
+    #[doc(hidden)]
+    pub fn with_native_binding<R>(
+        &mut self,
+        callback: impl FnOnce(&mut dreamvm_code_server::CodeServer, &dreamvm_bif_erlang::BifTable) -> R,
+    ) -> Option<R> {
+        match &mut self.source {
+            SelectedNativeRunScopeSource::Direct { .. } => None,
+            SelectedNativeRunScopeSource::Dispatcher(dispatcher) => {
+                dispatcher.with_native_binding(callback)
+            }
+        }
+    }
     /// Lend the sealed term invocation with this quantum's original services.
     ///
     /// # Errors
@@ -460,6 +477,20 @@ pub trait SelectedNativeExecutor: dreamvm_interp::NativeLocalCallEntryProbe {
         lease: SelectedNativeRunLease<'store>,
         request: dreamvm_interp::NativeLocalCallEntryRequest,
     ) -> SelectedNativeRunResult<'store>;
+
+    /// Try a cold term entry inside the original dispatcher's live slot.
+    ///
+    /// `None` declines without consuming interpreter state; the dispatcher
+    /// continues ordinary bytecode with its current owner. A result means the
+    /// entry ran and its outcome must cross the scheduler's native settlement
+    /// boundary.
+    fn enter_in_scope(
+        &self,
+        _scope: SelectedNativeRunScope<'_, '_, '_>,
+        _request: dreamvm_interp::NativeLocalCallEntryRequest,
+    ) -> Option<SelectedNativeScopedRunResult> {
+        None
+    }
 }
 
 /// Preadmitted custody for one generated caller, with no retained term banks.
