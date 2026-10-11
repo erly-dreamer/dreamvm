@@ -3501,9 +3501,8 @@ fn artifact_abi_requirements(
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
         NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
-            return Err(ArtifactObjectError::UnsupportedProduct(
-                NativeExecutionProduct::ScopedTermControlCounterLoopAbi31,
-            ));
+            crate::execution_word_lowering::counter_loop_entry_adapter::
+                counter_loop_provider_requirements()
         }
     })
 }
@@ -18858,6 +18857,111 @@ mod tests {
     }
 
     #[test]
+    fn abi31_counter_loop_provider_emits_its_closed_generated_backedge() {
+        let bifs = BifTable::new();
+        let module = lowered_fixture_module("subsys_counters", &bifs);
+        let head = portable_function_named(&module, "add_loop", 2);
+        let runtime = persistent_test_key(module.metadata.source_identity)
+            .dimensions()
+            .runtime
+            .clone();
+        let prepared =
+            counter_loop_text_provider::PreparedCounterLoopTextArtifactBuild::prepare(
+                &module, head, &bifs, runtime,
+            )
+            .expect("the real counters fixture joins its selected loaded BIF row");
+        assert_eq!(
+            prepared.entry_shape(),
+            (
+                *module
+                    .label_offsets
+                    .get(&head.entry)
+                    .expect("counter loop head label resolves"),
+                2
+            )
+        );
+        let emitted = prepared
+            .emit(1 << 20)
+            .expect("ABI 3.1 product emits within the bounded test object size");
+        let manifest = emitted.artifact.manifest();
+        assert_eq!(
+            manifest.key().dimensions().product,
+            NativeExecutionProduct::ScopedTermControlCounterLoopAbi31
+        );
+        manifest
+            .validate_object(emitted.artifact.object())
+            .expect("closed ABI 3.1 manifest identifies the emitted object");
+        assert_eq!(manifest.definitions().len(), 3);
+        let body = NativeFunctionIdentity::new(
+            head.entry.0,
+            NativeFunctionRole::ScopedTermCounterLoopBody,
+        );
+        let thunk = NativeFunctionIdentity::new(
+            head.entry.0,
+            NativeFunctionRole::ScopedTermCounterLoopOperationThunk,
+        );
+        assert_eq!(
+            manifest
+                .relocations()
+                .iter()
+                .filter(|relocation| relocation.source() == body && relocation.target() == thunk)
+                .count(),
+            3,
+            "prepare, CallExt, and finish are the three generated helper sites"
+        );
+        let roles = [
+            dreamvm_native_statepoint::CounterLoopSiteRole::EntryGuard,
+            dreamvm_native_statepoint::CounterLoopSiteRole::ZeroResult,
+            dreamvm_native_statepoint::CounterLoopSiteRole::ZeroReturn,
+            dreamvm_native_statepoint::CounterLoopSiteRole::FrameAllocate,
+            dreamvm_native_statepoint::CounterLoopSiteRole::SaveReference,
+            dreamvm_native_statepoint::CounterLoopSiteRole::SaveCount,
+            dreamvm_native_statepoint::CounterLoopSiteRole::SetCounterIndex,
+            dreamvm_native_statepoint::CounterLoopSiteRole::SetDelta,
+            dreamvm_native_statepoint::CounterLoopSiteRole::CounterCall,
+            dreamvm_native_statepoint::CounterLoopSiteRole::Decrement,
+            dreamvm_native_statepoint::CounterLoopSiteRole::RestoreReference,
+            dreamvm_native_statepoint::CounterLoopSiteRole::FrameDeallocate,
+            dreamvm_native_statepoint::CounterLoopSiteRole::TailCall,
+        ];
+        let offsets = roles.map(|role| emitted.packet.plan.site(role).offset.index());
+        assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+    }
+
+    #[test]
+    fn abi31_counter_loop_provider_rejects_a_wrong_loaded_bif_row() {
+        let bifs = BifTable::new();
+        let mut module = lowered_fixture_module("subsys_counters", &bifs);
+        let source_plan = dreamvm_native_statepoint::prepare_counter_loop_plan(
+            &module,
+            portable_function_named(&module, "add_loop", 2),
+        )
+        .expect("generic source shape is valid before loaded-BIF matching");
+        let call_offset = source_plan
+            .site(dreamvm_native_statepoint::CounterLoopSiteRole::CounterCall)
+            .offset
+            .index();
+        let wrong_row = test_bif(&bifs, "+");
+        let Some(Instruction::CallExt { dest, .. }) = module.instructions.get_mut(call_offset)
+        else {
+            panic!("the selected source role is the real CallExt instruction");
+        };
+        dest.set_bif_ref(wrong_row);
+        let head = portable_function_named(&module, "add_loop", 2);
+        let runtime = persistent_test_key(module.metadata.source_identity)
+            .dimensions()
+            .runtime
+            .clone();
+        let result = counter_loop_text_provider::PreparedCounterLoopTextArtifactBuild::prepare(
+            &module, head, &bifs, runtime,
+        );
+        let Err(error) = result else {
+            panic!("provider must reject a source handle bound to another row");
+        };
+        assert!(matches!(error, counter_loop_text_provider::CounterLoopTextProviderError::Bif));
+    }
+
+    #[test]
     fn offline_aot_projection_reports_recursive_object_shape_deterministically() {
         let bif_table = BifTable::new();
         let module = lowered_fixture_module("rec_mutual", &bif_table);
@@ -20182,3 +20286,5 @@ mod tests {
 pub(crate) mod integer_text_provider;
 #[path = "term_text_provider.rs"]
 pub(crate) mod term_text_provider;
+#[path = "counter_loop_text_provider.rs"]
+pub(crate) mod counter_loop_text_provider;

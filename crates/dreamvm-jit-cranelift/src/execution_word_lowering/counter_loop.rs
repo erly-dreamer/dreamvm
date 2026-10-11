@@ -131,6 +131,9 @@ impl CounterLoopDraft {
                 return Err(CounterLoopRejection::Semantic);
             }
             let args = function.dfg.inst_args(receipt.call);
+            // CallIndirect includes its callee pointer in instruction inputs;
+            // the direct-thunk rewrite turns that same first operand into the
+            // thunk's first ordinary parameter.
             if args.len() != 5
                 || args[..4] != [parameters[3], parameters[0], parameters[1], parameters[2]]
                 || constant(args[4]) != Some(receipt.operation)

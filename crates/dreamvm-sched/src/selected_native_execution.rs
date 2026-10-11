@@ -220,6 +220,7 @@ impl<'store> SelectedNativeRunLease<'store> {
                         term_lease,
                         identity_domain,
                         &environment.atom_table,
+                        &environment.bifs.bif_table,
                         environment.code_load_epoch.as_atomic(),
                     )
                     .with_native_term_control_entry(request, plan, callback)
@@ -263,6 +264,7 @@ pub struct SelectedNativeRunScope<'scope, 'heap> {
     term_lease: &'scope dreamvm_term::SchedulerTermLease,
     identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     atoms: &'scope dreamvm_atom_table::AtomTable,
+    bifs: &'scope dreamvm_bif_erlang::BifTable,
     epoch: &'scope std::sync::atomic::AtomicU64,
 }
 impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
@@ -278,6 +280,7 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
         term_lease: &'scope dreamvm_term::SchedulerTermLease,
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
         atoms: &'scope dreamvm_atom_table::AtomTable,
+        bifs: &'scope dreamvm_bif_erlang::BifTable,
         epoch: &'scope std::sync::atomic::AtomicU64,
     ) -> Self {
         Self {
@@ -288,6 +291,7 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             term_lease,
             identity_domain,
             atoms,
+            bifs,
             epoch,
         }
     }

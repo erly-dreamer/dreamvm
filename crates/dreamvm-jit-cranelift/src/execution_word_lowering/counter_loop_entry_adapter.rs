@@ -10,7 +10,9 @@ use core::sync::atomic::AtomicU64;
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I16, I32, I64};
-use cranelift_codegen::ir::{AbiParam, Inst, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{
+    AbiParam, Inst, InstBuilder, InstructionData, MemFlagsData, Value, ValueDef,
+};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
@@ -303,10 +305,25 @@ pub(crate) fn emit_counter_loop_entry_adapter(
             )
         })
         .collect();
+    let body_arguments = function_ir.dfg.inst_args(body_call);
+    let helper_load = body_arguments
+        .get(3)
+        .and_then(|value| match function_ir.dfg.value_def(*value) {
+            ValueDef::Result(instruction, _) => Some(instruction),
+            _ => None,
+        });
+    let helper_load_matches = helper_load.is_some_and(|instruction| {
+        let InstructionData::Load { arg, offset, .. } = function_ir.dfg.insts[instruction] else {
+            return false;
+        };
+        arguments.first().is_some_and(|runtime| arg == *runtime)
+            && i32::from(offset) == geometry.operation as i32
+    });
     if arguments.len() != 3
         || calls != [body_call]
-        || function_ir.dfg.inst_args(body_call) != [arguments[0], arguments[1], arguments[2],
-            function_ir.dfg.inst_args(body_call)[3]]
+        || body_arguments.len() != 4
+        || body_arguments[..3] != arguments
+        || !helper_load_matches
     {
         return Err(CounterLoopEntryAdapterError::UnsupportedSignature);
     }

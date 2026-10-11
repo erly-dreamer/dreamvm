@@ -1094,10 +1094,20 @@ impl ArtifactManifest {
         {
             return Err(ArtifactManifestError::ScopedTermProductGraph);
         }
+        let frame_layout = if self.key.dimensions().product
+            == crate::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31
+        {
+            // ABI 3.1 carries only the original loop lender in its frame.
+            // Unlike ABI 3.0, source-role ordinals are fixed by the generated
+            // body protocol and are not copied into a second frame field.
+            AbiLayout::new(32, 8)
+        } else {
+            AbiLayout::new(40, 8)
+        };
         for (actual, expected) in [
             (self.abi.runtime_ctx.minimum_layout, AbiLayout::new(40, 8)),
             (self.abi.code_ctx.minimum_layout, AbiLayout::new(32, 8)),
-            (self.abi.native_frame.minimum_layout, AbiLayout::new(40, 8)),
+            (self.abi.native_frame.minimum_layout, frame_layout),
         ] {
             if actual != expected {
                 return Err(ArtifactManifestError::ScopedTermProductGraph);
