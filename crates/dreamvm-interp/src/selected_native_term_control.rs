@@ -719,8 +719,6 @@ pub struct NativeTermControlInvocationScope<
 > {
     loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
     lexical: NativeLocalCallLexical<'services>,
-    lease: &'services SchedulerTermLease,
-    identity_domain: &'services dreamvm_term::VmIdentityDomain,
     atoms: &'services dreamvm_atom_table::AtomTable,
     escape: NativeTermControlInvocationEscape,
     steps: u32,
@@ -747,9 +745,9 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             NativeLocalCallLexical::Direct {
                 workspace,
                 read_used_this_lease,
+                lease,
+                identity_domain,
             },
-            lease,
-            identity_domain,
             atoms,
             epoch,
         )
@@ -759,52 +757,44 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
     #[doc(hidden)]
     pub fn new_with_process_bif_context(
         loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
-        lease: &'services SchedulerTermLease,
-        identity_domain: &'services dreamvm_term::VmIdentityDomain,
         atoms: &'services dreamvm_atom_table::AtomTable,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
-        Self::new_with_lexical(
-            loan,
-            NativeLocalCallLexical::Context,
-            lease,
-            identity_domain,
-            atoms,
-            epoch,
-        )
+        Self::new_with_lexical(loan, NativeLocalCallLexical::Context, atoms, epoch)
     }
 
     fn new_with_lexical(
         loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'plan, P>,
         mut lexical: NativeLocalCallLexical<'services>,
-        lease: &'services SchedulerTermLease,
-        identity_domain: &'services dreamvm_term::VmIdentityDomain,
         atoms: &'services dreamvm_atom_table::AtomTable,
         epoch: &'services std::sync::atomic::AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
         let workspace_ready = loan.original.with_term_lexical_context(
             &mut lexical,
-            |_process, _terms, workspace, _read_used_this_lease, _request, _published| {
-                workspace.is_clear() && !workspace.has_instruction_barrier()
+            |process,
+             _terms,
+             workspace,
+             _read_used_this_lease,
+             request,
+             _published,
+             lease,
+             identity_domain| {
+                workspace.is_clear()
+                    && !workspace.has_instruction_barrier()
+                    && lease.belongs_to_vm(identity_domain)
+                    && core::ptr::eq(epoch, process.code_load_epoch().as_atomic())
+                    && request
+                        .owner
+                        .activated_module()
+                        .belongs_to_vm(identity_domain)
             },
         )?;
-        if !workspace_ready
-            || !lease.belongs_to_vm(identity_domain)
-            || !core::ptr::eq(epoch, loan.original.code_epoch())
-            || !loan
-                .original
-                .request
-                .owner
-                .activated_module()
-                .belongs_to_vm(identity_domain)
-        {
+        if !workspace_ready {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
         Ok(Self {
             loan,
             lexical,
-            lease,
-            identity_domain,
             atoms,
             escape: NativeTermControlInvocationEscape::default(),
             steps: 0,
@@ -1155,8 +1145,6 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             ) {
                 let epoch = self.epoch;
                 let steps = self.steps;
-                let lease = self.lease;
-                let identity_domain = self.identity_domain;
                 let NativeTermControlLoan {
                     original,
                     plan,
@@ -1166,7 +1154,14 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 let binding = &*binding;
                 original.with_term_lexical_context(
                     &mut self.lexical,
-                    |process, terms, workspace, read_used, request, published| {
+                    |process,
+                     terms,
+                     workspace,
+                     read_used,
+                     request,
+                     published,
+                     lease,
+                     identity_domain| {
                         NativeTermControlLoan::qualify_site_parts(
                             plan,
                             binding,
@@ -1196,8 +1191,6 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
             } else {
                 let epoch = self.epoch;
                 let steps = self.steps;
-                let lease = self.lease;
-                let identity_domain = self.identity_domain;
                 let atoms = self.atoms;
                 let NativeTermControlLoan {
                     original,
@@ -1208,7 +1201,14 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
                 let binding = &*binding;
                 original.with_term_lexical_context(
                     &mut self.lexical,
-                    |process, terms, workspace, _read_used, request, published| {
+                    |process,
+                     terms,
+                     workspace,
+                     _read_used,
+                     request,
+                     published,
+                     lease,
+                     identity_domain| {
                         NativeTermControlLoan::consume_site_with_context(
                             plan,
                             binding,
@@ -1310,15 +1310,27 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, P: SchedulingPolicy>
         use dreamvm_native_statepoint::TermControlFlow;
         let workspace_ready = self.loan.original.with_term_lexical_context(
             &mut self.lexical,
-            |_process, _terms, workspace, _read_used, _request, _published| {
-                workspace.is_clear() && !workspace.has_instruction_barrier()
+            |_process,
+             _terms,
+             workspace,
+             _read_used,
+             request,
+             _published,
+             lease,
+             identity_domain| {
+                workspace.is_clear()
+                    && !workspace.has_instruction_barrier()
+                    && lease.belongs_to_vm(identity_domain)
+                    && request
+                        .owner
+                        .activated_module()
+                        .belongs_to_vm(identity_domain)
             },
         )?;
         if self.escape.output.is_some()
             || self.escape.panic.is_some()
             || self.loan.original.published
             || !workspace_ready
-            || !self.lease.belongs_to_vm(self.identity_domain)
         {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }

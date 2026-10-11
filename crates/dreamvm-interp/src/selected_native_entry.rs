@@ -249,6 +249,8 @@ pub(super) enum NativeLocalCallLexical<'loan> {
     Direct {
         workspace: &'loan mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'loan mut bool,
+        lease: &'loan dreamvm_term::SchedulerTermLease,
+        identity_domain: &'loan dreamvm_term::VmIdentityDomain,
     },
     Context,
 }
@@ -711,12 +713,16 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             &mut bool,
             &NativeLocalCallEntryRequest,
             &mut bool,
+            &dreamvm_term::SchedulerTermLease,
+            &dreamvm_term::VmIdentityDomain,
         ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         match lexical {
             NativeLocalCallLexical::Direct {
                 workspace,
                 read_used_this_lease,
+                lease,
+                identity_domain,
             } => {
                 let NativeLocalCallLoan {
                     process,
@@ -734,6 +740,8 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                             read_used_this_lease,
                             request,
                             published,
+                            lease,
+                            identity_domain,
                         ))
                     }
                     NativeLocalCallHeap::Context(_) => Err(NativeLocalCallEntryRefusal::Stale),
@@ -749,14 +757,20 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                         .lexical_semantics
                         .as_mut()
                         .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-                    Ok(operation(
-                        process,
-                        terms,
-                        lexical.workspace,
-                        lexical.read_used_this_lease,
-                        request,
-                        published,
-                    ))
+                    let identity_domain = context.services.identity_domain();
+                    let result = context.resident_ops.with_term_domain_lease(|lease| {
+                        operation(
+                            process,
+                            terms,
+                            lexical.workspace,
+                            lexical.read_used_this_lease,
+                            request,
+                            published,
+                            lease,
+                            identity_domain,
+                        )
+                    });
+                    Ok(result)
                 })?
             }
         }
