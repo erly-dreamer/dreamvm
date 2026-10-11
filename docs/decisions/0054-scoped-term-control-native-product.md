@@ -125,15 +125,19 @@ Terminal `2`, ProtocolFailure `3`, BeforeInstructionDeopt `4`, Budget `5`,
 Epoch `6` and entry Refused `7`. The two result vocabularies are distinct.
 Unknown outcomes terminate through the original protocol-failure path.
 
-The generated CFG chooses the original clause edges. The lender independently
-qualifies canonical IP through sealed direct edges before each primitive. A
-branch-free operation span executes its original members in source order and
-stops at the first non-success result, retaining that member's exact source and
-paid phase. Each member still uses canonical dispatch and its own owner, IP,
-generation, debit, poll and postlude checks. Debugger instrumentation and
-unsupported direct semantics deopt at their original source before effects.
-Source advancement is never an arbitrary IP setter. Every fitting result must
-name an original sealed successor.
+The generated CFG chooses the original clause edges. When the original
+Dispatcher-backed term loan binds its plan, the interpreter resolves its
+dispatcher-backed source sites and checks primitive family and opcode cost
+against the bound module once. A branch-free operation span executes its
+original members in source order and stops at the first non-success result,
+retaining that member's exact source and paid phase. Each member still checks
+its live owner, IP, generation, debit and poll, then goes through canonical
+dispatch, which validates the current instruction and runs the ordinary
+postlude. Each CallExt still uses the canonical per-call BIF service, trace
+and intercept lookup. Debugger instrumentation and unsupported direct
+semantics deopt at their original source before effects. Source advancement is
+never an arbitrary IP setter. Every fitting result must name an original
+sealed successor.
 
 Exact equality guards and register swaps consume the same canonical
 interpreter operations and original semantic holder. A terminal `CallOnly`

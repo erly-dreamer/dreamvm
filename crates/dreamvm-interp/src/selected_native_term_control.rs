@@ -522,6 +522,7 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
         if !function_matches {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        NativeTermControlLoan::<P>::validate_dispatcher_site_bindings(plan, &binding)?;
         Ok(callback(NativeTermControlLoan {
             original: NativeTermControlOriginal::Context(self),
             plan,
@@ -590,6 +591,105 @@ impl<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
 }
 
 impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
+    // Join immutable dispatcher sites to the exact bound module before the
+    // original generated invocation starts. Later visits still qualify the
+    // live owner, source coordinate, request generation and receipt, and the
+    // canonical Dispatcher rechecks its current instruction before effects.
+    fn validate_dispatcher_site_bindings(
+        plan: &dreamvm_native_statepoint::TermControlPlan,
+        binding: &dreamvm_ir::CompilerExecutionBinding<'_, '_>,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        use dreamvm_native_statepoint::{TermControlFlow, TermControlOperation as Operation};
+
+        for site in plan.sites() {
+            let operation = match site.flow {
+                TermControlFlow::Operation { operation, .. }
+                    if matches!(
+                        operation,
+                        Operation::Move
+                            | Operation::Allocate
+                            | Operation::Deallocate
+                            | Operation::IsInteger
+                            | Operation::IsGe
+                            | Operation::GcBif2
+                            | Operation::CallOnly
+                            | Operation::CallExt
+                    ) =>
+                {
+                    operation
+                }
+                TermControlFlow::BeforeInstructionEscape => {
+                    let instruction = binding
+                        .resolve_instruction(site.source)
+                        .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                    if site.opcode_debit != 0
+                        || !matches!(instruction, Instruction::CallOnly { .. })
+                    {
+                        return Err(NativeLocalCallEntryRefusal::Publication);
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            let instruction = binding
+                .resolve_instruction(site.source)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            let family_matches = matches!(
+                (operation, instruction),
+                (Operation::Move, Instruction::Move { .. })
+                    | (Operation::Allocate, Instruction::Allocate { .. })
+                    | (Operation::Deallocate, Instruction::Deallocate { .. })
+                    | (Operation::IsInteger, Instruction::IsInteger { .. })
+                    | (Operation::IsGe, Instruction::IsGe { .. })
+                    | (Operation::GcBif2, Instruction::GcBif2 { .. })
+                    | (Operation::CallOnly, Instruction::CallOnly { .. })
+                    | (Operation::CallExt, Instruction::CallExt { .. })
+            );
+            if !family_matches || site.opcode_debit != P::CostModel::cost(instruction) {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        }
+
+        let mut previous_end = None;
+        for span in plan.operation_spans() {
+            let start = usize::try_from(span.start)
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            let end =
+                usize::try_from(span.end).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            if end <= start + 1
+                || end >= plan.sites().len()
+                || previous_end.is_some_and(|previous| previous > start)
+            {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            for ordinal in start..end {
+                let site = plan
+                    .sites()
+                    .get(ordinal)
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                let next = plan
+                    .sites()
+                    .get(ordinal + 1)
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                if !matches!(
+                    site.flow,
+                    TermControlFlow::Operation {
+                        operation:
+                            Operation::Move | Operation::Allocate | Operation::Deallocate,
+                        success: Some(success),
+                        failure: None,
+                    } if success as usize == ordinal + 1
+                ) || site.source.function != next.source.function
+                    || site.source.offset.index().checked_add(1) != Some(next.source.offset.index())
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+            }
+            previous_end = Some(end);
+        }
+        Ok(())
+    }
+
     /// Qualify a helper's exact sealed site and phase before effects.
     ///
     /// The debit and poll arguments are observations of the emitted packet,
@@ -639,12 +739,45 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
         poll_before_operation: bool,
     ) -> Result<&'plan dreamvm_native_statepoint::TermControlSite, NativeLocalCallEntryRefusal>
     {
+        let site = Self::qualify_dynamic_site_parts(
+            plan,
+            process,
+            request,
+            published,
+            ordinal,
+            opcode_debit,
+            poll_before_operation,
+        )?;
+        let instruction = binding
+            .resolve_instruction(site.source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let cost_matches = if matches!(
+            site.flow,
+            dreamvm_native_statepoint::TermControlFlow::BeforeInstructionEscape
+        ) {
+            opcode_debit != 0 || !matches!(instruction, Instruction::CallOnly { .. })
+        } else {
+            opcode_debit != P::CostModel::cost(instruction)
+        };
+        if !cost_matches {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        Ok(site)
+    }
+
+    fn qualify_dynamic_site_parts<'plan>(
+        plan: &'plan dreamvm_native_statepoint::TermControlPlan,
+        process: &ProcessImpl<P>,
+        request: &NativeLocalCallEntryRequest,
+        published: bool,
+        ordinal: u32,
+        opcode_debit: u32,
+        poll_before_operation: bool,
+    ) -> Result<&'plan dreamvm_native_statepoint::TermControlSite, NativeLocalCallEntryRefusal>
+    {
         let site = plan
             .sites()
             .get(ordinal as usize)
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let instruction = binding
-            .resolve_instruction(site.source)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         let state = process
             .native_local_call
@@ -653,14 +786,6 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
         if site.opcode_debit != opcode_debit
             || site.poll_before_operation != poll_before_operation
-            || (if matches!(
-                site.flow,
-                dreamvm_native_statepoint::TermControlFlow::BeforeInstructionEscape
-            ) {
-                opcode_debit != 0 || !matches!(instruction, Instruction::CallOnly { .. })
-            } else {
-                opcode_debit != P::CostModel::cost(instruction)
-            })
             || site.source.offset.index() != process.ip
             || site.source.function != state.source.function
             || state.generation != request.generation
@@ -1294,19 +1419,13 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
 
         let epoch = self.epoch;
         let steps = self.steps;
-        let NativeTermControlLoan {
-            original,
-            plan,
-            binding,
-        } = &mut *self.loan;
+        let NativeTermControlLoan { original, plan, .. } = &mut *self.loan;
         let plan = *plan;
-        let binding = &*binding;
         let stop = original.with_term_lexical_context(
             &mut self.lexical,
             |process, _terms, workspace, _read_used, request, published, lease, identity_domain| {
-                NativeTermControlLoan::<P>::qualify_site_parts(
+                NativeTermControlLoan::<P>::qualify_dynamic_site_parts(
                     plan,
-                    binding,
                     process,
                     request,
                     *published,
@@ -1314,12 +1433,6 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     opcode_debit,
                     poll_before_operation,
                 )?;
-                if !matches!(
-                    binding.resolve_instruction(site.source),
-                    Some(Instruction::CallExt { .. })
-                ) {
-                    return Err(NativeLocalCallEntryRefusal::Publication);
-                }
                 if !workspace.is_clear()
                     || workspace.has_instruction_barrier()
                     || !lease.belongs_to_vm(identity_domain)
@@ -1419,19 +1532,13 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         }
         let epoch = self.epoch;
         let steps = self.steps;
-        let NativeTermControlLoan {
-            original,
-            plan,
-            binding,
-        } = &mut *self.loan;
+        let NativeTermControlLoan { original, plan, .. } = &mut *self.loan;
         let plan = *plan;
-        let binding = &*binding;
         let stop = original.with_term_lexical_context(
             &mut self.lexical,
             |process, _terms, workspace, _read_used, request, published, lease, identity_domain| {
-                NativeTermControlLoan::<P>::qualify_site_parts(
+                NativeTermControlLoan::<P>::qualify_dynamic_site_parts(
                     plan,
-                    binding,
                     process,
                     request,
                     *published,
@@ -1439,19 +1546,6 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     opcode_debit,
                     poll_before_operation,
                 )?;
-                let expected = match (operation, binding.resolve_instruction(site.source)) {
-                    (TermControlOperation::Move, Some(Instruction::Move { .. }))
-                    | (TermControlOperation::Allocate, Some(Instruction::Allocate { .. }))
-                    | (TermControlOperation::Deallocate, Some(Instruction::Deallocate { .. }))
-                    | (TermControlOperation::IsInteger, Some(Instruction::IsInteger { .. }))
-                    | (TermControlOperation::IsGe, Some(Instruction::IsGe { .. }))
-                    | (TermControlOperation::GcBif2, Some(Instruction::GcBif2 { .. }))
-                    | (TermControlOperation::CallOnly, Some(Instruction::CallOnly { .. })) => true,
-                    _ => false,
-                };
-                if !expected {
-                    return Err(NativeLocalCallEntryRefusal::Publication);
-                }
                 if !workspace.is_clear()
                     || workspace.has_instruction_barrier()
                     || !lease.belongs_to_vm(identity_domain)
