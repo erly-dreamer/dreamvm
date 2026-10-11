@@ -78,15 +78,10 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan, 'table>(
         'table,
         dreamvm_interp::LatencyPolicy,
     >,
-) -> CounterLoopInvocationResult {
+    ) -> u32 {
     let entry = text.and_then(|text| text.qualified_counter_loop_entry(packet));
     if entry.is_none() || !scope.matches_plan(&packet.plan, packet.bif) {
-        let (outcome, panic) = scope.into_parts();
-        return CounterLoopInvocationResult {
-            status: NativeCounterLoopStep::Invalid as u32,
-            outcome,
-            panic,
-        };
+        return NativeCounterLoopStep::Invalid as u32;
     }
 
     let entry = entry.expect("qualified selected ABI 3.1 counter-loop entry");
@@ -132,10 +127,5 @@ pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'plan, 'table>(
         entry(&mut runtime, &code, &mut frame)
     };
     drop(frame);
-    let (outcome, panic) = scope.into_parts();
-    CounterLoopInvocationResult {
-        status,
-        outcome,
-        panic,
-    }
+    status
 }

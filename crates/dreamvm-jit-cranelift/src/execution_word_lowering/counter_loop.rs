@@ -7,10 +7,12 @@
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{AbiParam, Block, FuncRef, Inst, InstBuilder, InstructionData, Opcode};
+use cranelift_codegen::ir::{
+    AbiParam, Block, BlockArg, FuncRef, Inst, InstBuilder, InstructionData, Opcode,
+};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{FuncId, Linkage, Module, ModuleError};
+use cranelift_module::{Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
 use dreamvm_native_code::AbiVersion;
 use dreamvm_native_statepoint::{CounterLoopPlan, CounterLoopRejection};
@@ -184,7 +186,7 @@ impl CounterLoopDraft {
             return Err(CounterLoopRejection::Semantic);
         }
         let exit_param = function.dfg.block_params(self.exit_block);
-        if exit_param.len() != 1 || exit_param[0].ty() != I32 {
+        if exit_param.len() != 1 || function.dfg.value_type(exit_param[0]) != I32 {
             return Err(CounterLoopRejection::Semantic);
         }
         let exit_return = function
@@ -269,7 +271,13 @@ pub(crate) fn lower_counter_loop(
         let continue_loop = builder
             .ins()
             .icmp_imm(IntCC::Equal, status, BODY_CONTINUE);
-        let branch = builder.ins().brif(continue_loop, next, &[], exit, &[status]);
+        let branch = builder.ins().brif(
+            continue_loop,
+            next,
+            &[],
+            exit,
+            &[BlockArg::Value(status)],
+        );
         calls.push(CounterLoopCall {
             operation,
             call,

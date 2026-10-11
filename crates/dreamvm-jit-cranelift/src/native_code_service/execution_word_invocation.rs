@@ -842,6 +842,13 @@ fn run_counter_loop<'store>(
                 )
             },
         )
+        .map(|(status, outcome, panic)| {
+            crate::execution_word_lowering::counter_loop_invocation::CounterLoopInvocationResult {
+                status,
+                outcome,
+                panic,
+            }
+        })
     };
     let outcome = finish_counter_loop_invocation(result);
     SelectedNativeRunResult::new(lease, outcome)

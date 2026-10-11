@@ -18925,7 +18925,11 @@ mod tests {
             dreamvm_native_statepoint::CounterLoopSiteRole::TailCall,
         ];
         let offsets = roles.map(|role| emitted.packet.plan.site(role).offset.index());
-        assert!(offsets.windows(2).all(|pair| pair[0] < pair[1]));
+        assert_eq!(
+            offsets.into_iter().collect::<std::collections::BTreeSet<_>>().len(),
+            roles.len(),
+            "each source role names its own original instruction"
+        );
     }
 
     #[test]

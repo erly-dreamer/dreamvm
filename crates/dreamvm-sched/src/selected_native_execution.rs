@@ -251,7 +251,14 @@ impl<'store> SelectedNativeRunLease<'store> {
                 crate::LatencyPolicy,
             >,
         ) -> R,
-    ) -> Result<R, SelectedNativeLoanRefusal> {
+    ) -> Result<
+        (
+            R,
+            Option<dreamvm_interp::NativeCounterLoopOutcome>,
+            Option<Box<dyn core::any::Any + Send>>,
+        ),
+        SelectedNativeLoanRefusal,
+    > {
         let environment = &self.environment;
         let term_lease = self.term_lease;
         let identity_domain = self.identity_domain;
@@ -414,7 +421,14 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
                 crate::LatencyPolicy,
             >,
         ) -> R,
-    ) -> Result<R, SelectedNativeLoanRefusal>
+    ) -> Result<
+        (
+            R,
+            Option<dreamvm_interp::NativeCounterLoopOutcome>,
+            Option<Box<dyn core::any::Any + Send>>,
+        ),
+        SelectedNativeLoanRefusal,
+    >
     where
         'scope: 'table,
     {
@@ -437,7 +451,9 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
                         self.atoms,
                         self.epoch,
                     )?;
-                    Ok(callback(&mut invocation))
+                    let result = callback(&mut invocation);
+                    let (outcome, panic) = invocation.into_parts();
+                    Ok((result, outcome, panic))
                 })?
             })
             .map_err(SelectedNativeLoanRefusal::Entry)?

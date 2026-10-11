@@ -2386,6 +2386,7 @@ dependencies = [
  "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-native-code",
+ "dreamvm-native-statepoint",
  "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-persistent-term",

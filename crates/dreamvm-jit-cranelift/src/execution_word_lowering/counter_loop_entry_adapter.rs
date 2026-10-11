@@ -332,7 +332,7 @@ pub(crate) fn emit_counter_loop_entry_adapter(
     if arguments.len() != 3
         || calls != [body_call]
         || body_arguments.len() != 4
-        || body_arguments[..3] != arguments
+        || body_arguments[..3] != arguments[..]
         || !helper_load_matches
     {
         return Err(CounterLoopEntryAdapterError::UnsupportedSignature);
