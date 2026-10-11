@@ -1280,7 +1280,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         let stop = original.with_term_lexical_context(
             &mut self.lexical,
             |process, _terms, workspace, _read_used, request, published, lease, identity_domain| {
-                Self::qualify_site_parts(
+                NativeTermControlLoan::<P>::qualify_site_parts(
                     plan,
                     binding,
                     process,
