@@ -7745,11 +7745,20 @@ impl ResidentStore {
             Err(error) => return Err(ResidentSeatError::Route(error)),
         };
         match route.as_ref() {
-            Some(route) => route
-                .validate_current_live_route(pid, address.directory, address.route, self.home)
-                .map_err(ResidentSeatError::Route)?,
+            Some(route) => {
+                let Some(epoch) = address.route else {
+                    return Err(ResidentSeatError::StaleDirectory);
+                };
+                route
+                    .validate_current_live_route(pid, address.directory, epoch, self.home)
+                    .map_err(ResidentSeatError::Route)?;
+            }
             None => {
-                self.validate_route_with_runtime(pid, address.directory, None, runtime_owner)?;
+                if self.validate_route_with_runtime(pid, address.directory, None, runtime_owner)?
+                    != address.route
+                {
+                    return Err(ResidentSeatError::StaleDirectory);
+                }
             }
         }
         Ok(route)
@@ -10693,14 +10702,16 @@ impl ActiveBeamResidentScope<'_> {
 
     fn prevalidate(&self) -> Result<(), ResidentSeatError> {
         let current_owner_matches = match (&self.current_directory_route, self.closing) {
-            (Some(route), None) => route
-                .validate_current_live_route(
-                    &self.process.pid,
-                    self.address.directory,
-                    self.address.route,
-                    self.store.home,
-                )
-                .is_ok(),
+            (Some(route), None) => self.address.route.is_some_and(|epoch| {
+                route
+                    .validate_current_live_route(
+                        &self.process.pid,
+                        self.address.directory,
+                        epoch,
+                        self.store.home,
+                    )
+                    .is_ok()
+            }),
             (Some(_), Some(_)) => false,
             (None, closing) => {
                 let directory_matches = match closing {
