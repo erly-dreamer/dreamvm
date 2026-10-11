@@ -1006,15 +1006,12 @@ active error-handler stub. Repeated admission of an already active or staged
 ETF export is checked against the current snapshot under the same publication
 writer. It leaves that snapshot unchanged without copying global metadata;
 admitting a new export retains the existing complete successor publication.
-The dispatch table uses fixed module-hash buckets behind the same snapshot
-root. Export, function, and ETF entry sets use a lazily allocated 64 by 64
-module-hash directory: a publication copies changed entry leaves and the
-directory paths that point to them, while sharing untouched paths with prior
-roots. A reader that retains an older root also retains its exact activated
-owners until that reader releases it. Hash collisions can enlarge a changed
-leaf. Entry queries also follow both directory levels, so complete publication
-and lookup costs are measured together before this reversible layout is
-accepted for performance.
+The dispatch table and export/function/ETF sets use fixed module-hash buckets
+behind the same snapshot root. A publication allocates only changed buckets
+and shares untouched buckets with prior roots. A reader that retains an older
+root also retains its exact activated owners until that reader releases it.
+Hash collisions can enlarge a changed bucket and add one shard selection to
+dispatch lookup, so publication and lookup costs are measured together.
 
 Facade and low-level seed assembly publish portable modules as one validated
 batch. Portable owners are only preactivation input. The scheduler activates

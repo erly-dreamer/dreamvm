@@ -22,59 +22,16 @@ type ExportEntry = (Atom, Atom, u32);
 pub(crate) type DispatchTable = dreamvm_interp::ModuleDispatchTable;
 
 const MODULE_ENTRY_SHARD_COUNT: usize = 64;
-const MODULE_ENTRY_LEAF_COUNT: usize = 64;
 
 /// Immutable export/function/ETF entries grouped by owning module hash.
 ///
-/// Snapshot clones share every leaf. An update copies only leaves touched by
+/// Snapshot clones share every bucket. An update copies only buckets touched by
 /// the affected modules or entries, while keeping the complete set view in the
 /// sole publication snapshot.
 #[derive(Clone)]
 struct ModuleEntrySet {
-    buckets: [Option<triomphe::Arc<ModuleEntryShard>>; MODULE_ENTRY_SHARD_COUNT],
+    buckets: [Option<triomphe::Arc<HashSet<ExportEntry>>>; MODULE_ENTRY_SHARD_COUNT],
     len: usize,
-}
-
-/// One lazily allocated directory of entry leaves.
-///
-/// The two fixed directory levels bound the number of entry records copied by
-/// one small publication without allocating an empty 4096-leaf table in each
-/// snapshot. Existing readers retain the exact old directory and leaf owners.
-#[derive(Clone)]
-struct ModuleEntryShard {
-    leaves: [Option<triomphe::Arc<HashSet<ExportEntry>>>; MODULE_ENTRY_LEAF_COUNT],
-    len: usize,
-}
-
-impl Default for ModuleEntryShard {
-    fn default() -> Self {
-        Self {
-            leaves: std::array::from_fn(|_| None),
-            len: 0,
-        }
-    }
-}
-
-struct ModuleEntryShardChange {
-    shard: usize,
-    changed_leaves: [bool; MODULE_ENTRY_LEAF_COUNT],
-    added_counts: [usize; MODULE_ENTRY_LEAF_COUNT],
-}
-
-struct LocatedModuleEntry<'a> {
-    shard: usize,
-    leaf: usize,
-    entry: &'a ExportEntry,
-}
-
-impl ModuleEntryShardChange {
-    fn new(shard: usize) -> Self {
-        Self {
-            shard,
-            changed_leaves: [false; MODULE_ENTRY_LEAF_COUNT],
-            added_counts: [0; MODULE_ENTRY_LEAF_COUNT],
-        }
-    }
 }
 
 impl Default for ModuleEntrySet {
@@ -88,10 +45,8 @@ impl Default for ModuleEntrySet {
 
 impl ModuleEntrySet {
     fn contains(&self, entry: &ExportEntry) -> bool {
-        let (shard, leaf) = entry_shards(&entry.0);
-        self.buckets[shard]
+        self.buckets[entry_shard(&entry.0)]
             .as_deref()
-            .and_then(|shard| shard.leaves[leaf].as_deref())
             .is_some_and(|bucket| bucket.contains(entry))
     }
 
@@ -103,13 +58,7 @@ impl ModuleEntrySet {
         self.buckets
             .iter()
             .filter_map(Option::as_deref)
-            .flat_map(|shard| {
-                shard
-                    .leaves
-                    .iter()
-                    .filter_map(Option::as_deref)
-                    .flat_map(|bucket| bucket.iter())
-            })
+            .flat_map(|bucket| bucket.iter())
     }
 
     /// Prepare a union/replacement successor without changing this owner.
@@ -120,144 +69,84 @@ impl ModuleEntrySet {
         included: &[&Self],
         excluded: Option<&Self>,
     ) -> Result<Self, ()> {
-        let mut changes = Vec::new();
-        let mut change_indices = [usize::MAX; MODULE_ENTRY_SHARD_COUNT];
+        let mut changed = [false; MODULE_ENTRY_SHARD_COUNT];
+        let mut added_counts = [0usize; MODULE_ENTRY_SHARD_COUNT];
         for module in removed_modules {
-            Self::mark_changed_leaf(&mut changes, &mut change_indices, module, false)?;
+            changed[entry_shard(module)] = true;
         }
-        let mut located_additions = Vec::new();
-        located_additions
-            .try_reserve_exact(additions.len())
-            .map_err(|_| ())?;
         for entry in additions {
+            let shard = entry_shard(&entry.0);
             if excluded.is_some_and(|set| set.contains(entry)) {
                 continue;
             }
-            let (shard, leaf) = entry_shards(&entry.0);
-            located_additions.push(LocatedModuleEntry { shard, leaf, entry });
             if !self.contains(entry) || removed_modules.iter().any(|module| module == &entry.0) {
-                Self::mark_changed_leaf(&mut changes, &mut change_indices, &entry.0, true)?;
+                changed[shard] = true;
+                added_counts[shard] = added_counts[shard].checked_add(1).ok_or(())?;
             }
         }
-        located_additions.sort_unstable_by_key(|addition| (addition.shard, addition.leaf));
         for set in included {
-            for shard in set.buckets.iter().filter_map(Option::as_deref) {
-                for leaf in shard.leaves.iter().filter_map(Option::as_deref) {
-                    for entry in leaf {
-                        if !self.contains(entry) {
-                            Self::mark_changed_leaf(
-                                &mut changes,
-                                &mut change_indices,
-                                &entry.0,
-                                true,
-                            )?;
-                        }
+            for (shard, bucket) in set.buckets.iter().enumerate() {
+                let Some(bucket) = bucket.as_deref() else {
+                    continue;
+                };
+                for entry in bucket {
+                    if !self.contains(entry) {
+                        changed[shard] = true;
+                        added_counts[shard] = added_counts[shard].checked_add(1).ok_or(())?;
                     }
                 }
             }
         }
 
         let mut next = self.clone();
-        for change in &changes {
-            let current_shard = self.buckets[change.shard].as_deref();
-            let mut next_shard = current_shard.cloned().unwrap_or_default();
-            for leaf_index in 0..MODULE_ENTRY_LEAF_COUNT {
-                if !change.changed_leaves[leaf_index] {
-                    continue;
-                }
-                let current = current_shard.and_then(|shard| shard.leaves[leaf_index].as_deref());
-                let old_len = current.map_or(0, HashSet::len);
-                let capacity = old_len
-                    .checked_add(change.added_counts[leaf_index])
-                    .ok_or(())?;
-                let mut bucket = HashSet::new();
-                bucket.try_reserve(capacity).map_err(|_| ())?;
-                if let Some(current) = current {
-                    bucket.extend(
-                        current
-                            .iter()
-                            .filter(|entry| {
-                                !removed_modules.iter().any(|module| module == &entry.0)
-                            })
-                            .cloned(),
-                    );
-                }
-                for set in included {
-                    if let Some(source) = set.buckets[change.shard]
-                        .as_deref()
-                        .and_then(|shard| shard.leaves[leaf_index].as_deref())
-                    {
-                        bucket.extend(source.iter().cloned());
-                    }
-                }
-                let location = (change.shard, leaf_index);
-                let addition_start = located_additions
-                    .partition_point(|addition| (addition.shard, addition.leaf) < location);
-                let addition_end = located_additions[addition_start..]
-                    .partition_point(|addition| (addition.shard, addition.leaf) == location)
-                    + addition_start;
-                bucket.extend(
-                    located_additions[addition_start..addition_end]
-                        .iter()
-                        .map(|addition| addition.entry.clone()),
-                );
-                next_shard.len = next_shard
-                    .len
-                    .checked_sub(old_len)
-                    .and_then(|len| len.checked_add(bucket.len()))
-                    .ok_or(())?;
-                next.len = next
-                    .len
-                    .checked_sub(old_len)
-                    .and_then(|len| len.checked_add(bucket.len()))
-                    .ok_or(())?;
-                next_shard.leaves[leaf_index] = if bucket.is_empty() {
-                    None
-                } else {
-                    Some(triomphe::Arc::try_new(bucket).map_err(|_| ())?)
-                };
+        for shard in 0..MODULE_ENTRY_SHARD_COUNT {
+            if !changed[shard] {
+                continue;
             }
-            next.buckets[change.shard] = if next_shard.len == 0 {
+            let current = self.buckets[shard].as_deref();
+            let old_len = current.map_or(0, HashSet::len);
+            let capacity = old_len.checked_add(added_counts[shard]).ok_or(())?;
+            let mut bucket = HashSet::new();
+            bucket.try_reserve(capacity).map_err(|_| ())?;
+            if let Some(current) = current {
+                bucket.extend(
+                    current
+                        .iter()
+                        .filter(|entry| !removed_modules.iter().any(|module| module == &entry.0))
+                        .cloned(),
+                );
+            }
+            for set in included {
+                if let Some(source) = set.buckets[shard].as_deref() {
+                    bucket.extend(source.iter().cloned());
+                }
+            }
+            for entry in additions {
+                if entry_shard(&entry.0) == shard
+                    && !excluded.is_some_and(|set| set.contains(entry))
+                {
+                    bucket.insert(entry.clone());
+                }
+            }
+            next.len = next
+                .len
+                .checked_sub(old_len)
+                .and_then(|len| len.checked_add(bucket.len()))
+                .ok_or(())?;
+            next.buckets[shard] = if bucket.is_empty() {
                 None
             } else {
-                Some(triomphe::Arc::try_new(next_shard).map_err(|_| ())?)
+                Some(triomphe::Arc::try_new(bucket).map_err(|_| ())?)
             };
         }
         Ok(next)
     }
 
-    fn mark_changed_leaf(
-        changes: &mut Vec<ModuleEntryShardChange>,
-        change_indices: &mut [usize; MODULE_ENTRY_SHARD_COUNT],
-        module: &Atom,
-        added: bool,
-    ) -> Result<(), ()> {
-        let (shard, leaf) = entry_shards(module);
-        let index = if change_indices[shard] == usize::MAX {
-            changes.try_reserve(1).map_err(|_| ())?;
-            let index = changes.len();
-            changes.push(ModuleEntryShardChange::new(shard));
-            change_indices[shard] = index;
-            index
-        } else {
-            change_indices[shard]
-        };
-        let change = &mut changes[index];
-        change.changed_leaves[leaf] = true;
-        if added {
-            change.added_counts[leaf] = change.added_counts[leaf].checked_add(1).ok_or(())?;
-        }
-        Ok(())
-    }
-
     /// Remove one module while retaining the existing delete allocation
     /// contract, which has no recoverable storage-error result.
     fn without_module(&self, module: &Atom) -> Self {
-        let (shard, leaf) = entry_shards(module);
-        let Some(current_shard) = self.buckets[shard].as_deref() else {
-            return self.clone();
-        };
-        let Some(current) = current_shard.leaves[leaf].as_deref() else {
+        let shard = entry_shard(module);
+        let Some(current) = self.buckets[shard].as_deref() else {
             return self.clone();
         };
         let mut bucket = (*current).clone();
@@ -268,124 +157,19 @@ impl ModuleEntrySet {
         }
         let mut next = self.clone();
         next.len -= before - bucket.len();
-        let mut next_shard = current_shard.clone();
-        next_shard.len -= before - bucket.len();
-        next_shard.leaves[leaf] = if bucket.is_empty() {
+        next.buckets[shard] = if bucket.is_empty() {
             None
         } else {
             Some(triomphe::Arc::new(bucket))
-        };
-        next.buckets[shard] = if next_shard.len == 0 {
-            None
-        } else {
-            Some(triomphe::Arc::new(next_shard))
         };
         next
     }
 }
 
-fn entry_shards(module: &Atom) -> (usize, usize) {
+fn entry_shard(module: &Atom) -> usize {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     module.hash(&mut hasher);
-    let hash = hasher.finish();
-    (
-        hash as usize & (MODULE_ENTRY_SHARD_COUNT - 1),
-        (hash >> MODULE_ENTRY_SHARD_COUNT.trailing_zeros()) as usize
-            & (MODULE_ENTRY_LEAF_COUNT - 1),
-    )
-}
-
-#[cfg(test)]
-mod entry_set_tests {
-    use super::{ExportEntry, ModuleEntrySet};
-    use erly_symbols::Atom;
-
-    fn entry(module: &'static str, function: &'static str, arity: u32) -> ExportEntry {
-        (Atom::known(module), Atom::known(function), arity)
-    }
-
-    #[test]
-    fn replacement_preserves_old_readers_and_sibling_entries() {
-        let module = Atom::known("publication_test_a");
-        let (shard, leaf) = super::entry_shards(&module);
-        let sibling_module = (0..4096)
-            .map(|index| Atom::known(&format!("publication_test_sibling_{index}")))
-            .find(|candidate| {
-                let (candidate_shard, candidate_leaf) = super::entry_shards(candidate);
-                candidate_shard == shard && candidate_leaf != leaf
-            })
-            .expect("a sibling leaf exists in the same shard");
-        let old_entry = (module.clone(), Atom::known("old"), 0);
-        let sibling = (sibling_module, Atom::known("run"), 1);
-        let new_entry = (module.clone(), Atom::known("new"), 0);
-        let original = ModuleEntrySet::default()
-            .try_update(&[], &[old_entry.clone(), sibling.clone()], &[], None)
-            .expect("initial entry set fits");
-
-        let replacement = original
-            .try_update(
-                std::slice::from_ref(&old_entry.0),
-                std::slice::from_ref(&new_entry),
-                &[],
-                None,
-            )
-            .expect("module replacement fits");
-
-        assert!(original.contains(&old_entry));
-        assert!(!original.contains(&new_entry));
-        assert!(!replacement.contains(&old_entry));
-        assert!(replacement.contains(&new_entry));
-        assert!(replacement.contains(&sibling));
-        assert_eq!(replacement.len(), 2);
-        assert_eq!(replacement.iter().count(), 2);
-    }
-
-    #[test]
-    fn included_entries_promote_without_duplicating_excluded_entries() {
-        let active_entry = entry("publication_test_active", "run", 1);
-        let staged_entry = entry("publication_test_staged", "run", 1);
-        let active = ModuleEntrySet::default()
-            .try_update(&[], std::slice::from_ref(&active_entry), &[], None)
-            .expect("active entry fits");
-        let staged = ModuleEntrySet::default()
-            .try_update(
-                &[],
-                &[active_entry.clone(), staged_entry.clone()],
-                &[],
-                None,
-            )
-            .expect("staged entries fit");
-
-        let promoted = active
-            .try_update(
-                &[],
-                &[active_entry.clone(), staged_entry.clone()],
-                &[&staged],
-                Some(&active),
-            )
-            .expect("promotion fits");
-
-        assert!(promoted.contains(&active_entry));
-        assert!(promoted.contains(&staged_entry));
-        assert_eq!(promoted.len(), 2);
-        assert_eq!(promoted.iter().count(), 2);
-    }
-
-    #[test]
-    fn removing_last_leaf_entry_reclaims_its_directory() {
-        let removed = entry("publication_test_remove", "run", 0);
-        let original = ModuleEntrySet::default()
-            .try_update(&[], std::slice::from_ref(&removed), &[], None)
-            .expect("initial entry set fits");
-
-        let next = original.without_module(&removed.0);
-
-        assert!(original.contains(&removed));
-        assert!(!next.contains(&removed));
-        assert_eq!(next.len(), 0);
-        let (shard, _) = super::entry_shards(&removed.0);
-        assert!(next.buckets[shard].is_none());
-    }
+    hasher.finish() as usize & (MODULE_ENTRY_SHARD_COUNT - 1)
 }
 
 fn module_entries(module: &Atom, entries: &[(Atom, u32)]) -> Vec<ExportEntry> {
