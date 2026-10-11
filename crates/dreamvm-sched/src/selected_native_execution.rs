@@ -259,7 +259,7 @@ impl<'store> SelectedNativeRunLease<'store> {
 #[doc(hidden)]
 pub struct SelectedNativeRunScope<'scope, 'heap> {
     process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
-    heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
+    heap: SelectedNativeHeap<'scope, 'heap>,
     workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
     read_used_this_lease: &'scope mut bool,
     term_lease: &'scope dreamvm_term::SchedulerTermLease,
@@ -269,6 +269,11 @@ pub struct SelectedNativeRunScope<'scope, 'heap> {
     vm_registries: &'scope dreamvm_bif_erlang::vm_registries::VmRegistries,
     epoch: &'scope std::sync::atomic::AtomicU64,
 }
+enum SelectedNativeHeap<'scope, 'heap> {
+    Direct(&'scope mut dreamvm_gc::ProcessTermScope<'heap>),
+    Context(&'scope dreamvm_process::ProcessTermContext<'heap>),
+}
+
 impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
     #[allow(
         clippy::too_many_arguments,
@@ -288,7 +293,37 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
     ) -> Self {
         Self {
             process,
-            heap,
+            heap: SelectedNativeHeap::Direct(heap),
+            workspace,
+            read_used_this_lease,
+            term_lease,
+            identity_domain,
+            atoms,
+            bifs,
+            vm_registries,
+            epoch,
+        }
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "reborrow the original slot context for term-control continuation"
+    )]
+    pub(crate) fn with_process_term_context(
+        process: &'scope mut dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+        term_context: &'scope dreamvm_process::ProcessTermContext<'heap>,
+        workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
+        read_used_this_lease: &'scope mut bool,
+        term_lease: &'scope dreamvm_term::SchedulerTermLease,
+        identity_domain: &'scope dreamvm_term::VmIdentityDomain,
+        atoms: &'scope dreamvm_atom_table::AtomTable,
+        bifs: &'scope dreamvm_bif_erlang::BifTable,
+        vm_registries: &'scope dreamvm_bif_erlang::vm_registries::VmRegistries,
+        epoch: &'scope std::sync::atomic::AtomicU64,
+    ) -> Self {
+        Self {
+            process,
+            heap: SelectedNativeHeap::Context(term_context),
             workspace,
             read_used_this_lease,
             term_lease,
@@ -324,23 +359,35 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             .ok_or(SelectedNativeLoanRefusal::Entry(
                 dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
             ))?;
-        self.process
-            .with_native_local_call_entry(request, self.heap, |mut original| {
-                original.with_term_control_plan(plan, |mut sealed| {
-                    let mut invocation = dreamvm_interp::NativeTermControlInvocationScope::new(
-                        &mut sealed,
-                        workspace,
-                        self.read_used_this_lease,
-                        self.term_lease,
-                        self.identity_domain,
-                        self.atoms,
-                        self.epoch,
-                    )?;
-                    Ok(callback(&mut invocation))
-                })?
-            })
-            .map_err(SelectedNativeLoanRefusal::Entry)?
-            .map_err(SelectedNativeLoanRefusal::Entry)
+        let process = &mut *self.process;
+        let read_used_this_lease = &mut *self.read_used_this_lease;
+        let term_lease = self.term_lease;
+        let identity_domain = self.identity_domain;
+        let atoms = self.atoms;
+        let epoch = self.epoch;
+        let run = |heap: &mut dreamvm_gc::ProcessTermScope<'_>| {
+            process
+                .with_native_local_call_entry(request, heap, |mut original| {
+                    original.with_term_control_plan(plan, |mut sealed| {
+                        let mut invocation = dreamvm_interp::NativeTermControlInvocationScope::new(
+                            &mut sealed,
+                            workspace,
+                            read_used_this_lease,
+                            term_lease,
+                            identity_domain,
+                            atoms,
+                            epoch,
+                        )?;
+                        Ok(callback(&mut invocation))
+                    })?
+                })
+                .map_err(SelectedNativeLoanRefusal::Entry)?
+                .map_err(SelectedNativeLoanRefusal::Entry)
+        };
+        match &mut self.heap {
+            SelectedNativeHeap::Direct(heap) => run(heap),
+            SelectedNativeHeap::Context(term_context) => term_context.with_process_term_scope(run),
+        }
     }
 
     /// Lend the original accepted invocation in this already active quantum.
@@ -354,8 +401,16 @@ impl<'scope, 'heap> SelectedNativeRunScope<'scope, 'heap> {
             dreamvm_interp::NativeLocalCallLoan<'loan, 'term, crate::LatencyPolicy>,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
+        let heap = match &mut self.heap {
+            SelectedNativeHeap::Direct(heap) => heap,
+            SelectedNativeHeap::Context(_) => {
+                return Err(SelectedNativeLoanRefusal::Entry(
+                    dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+                ));
+            }
+        };
         self.process
-            .with_native_local_call_entry(request, self.heap, callback)
+            .with_native_local_call_entry(request, heap, callback)
             .map_err(SelectedNativeLoanRefusal::Entry)
     }
 }

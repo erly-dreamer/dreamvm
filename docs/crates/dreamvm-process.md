@@ -337,6 +337,12 @@ value-shaped binding exists for that, and it keeps every guarantee the scoped
 one has: the backend stays opaque, exposes no resident storage, and cannot
 outlive the context it borrows.
 
+The slot context can reborrow its sole `ProcessTermScope` for a nested
+continuation through a higher-ranked callback. The callback cannot retain the
+scope, and its dynamic borrow excludes `ResidentOps` access for the duration.
+This lets a same-slot continuation and ordinary dispatcher fallback use the
+same context without holding two mutable heap owners.
+
 One seam operation carries an owner the reference implementation does not
 need. A custom monitor DOWN tag belongs to the resident that established the
 monitor. The standalone table keeps one scheduler-global map and finds a tag
