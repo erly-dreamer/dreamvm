@@ -29431,9 +29431,12 @@ impl RegionSetOwner {
         if young_end > descriptor.young_capacity || cold_end > descriptor.cold_capacity {
             return Ok(None);
         }
-        let record_end = if imported.is_none() && plan.nodes.is_empty() {
-            // A header-only owner has no physical descriptor layout. No-op
-            // publication reserves no record tail and never enters its writer.
+        let has_imported_records =
+            imported.is_some_and(|(_, _, _, records)| !records.is_empty());
+        let record_end = if plan.cold_descriptors == 0 && !has_imported_records {
+            // Preserve the exact extent when neither side appends typed
+            // records. A header-only owner's virtual direct layout is larger
+            // than its allocation; no record pointer is needed for this tail.
             source.allocation.size()
         } else {
             let source_record_end = if source.descriptor.cold_len == 0 {
@@ -47012,6 +47015,45 @@ impl RegionSetOwner {
             })
     }
 
+    fn is_fused_term_build_fragment_graph(plan: &FragmentCopyPlan) -> bool {
+        plan.descriptor_inputs.iter().all(|input| {
+            matches!(
+                input,
+                Some(PreparedFragmentDescriptor::FlatMap(_))
+                    | Some(PreparedFragmentDescriptor::Resident(
+                        ResidentDescriptorInput::Pid(_) | ResidentDescriptorInput::Ref(_)
+                    ))
+            )
+        }) && plan.binary_inputs.iter().all(Option::is_none)
+            && plan.direct_starts.len() == plan.direct_words
+            && plan.objects().iter().all(|object| {
+                object.reused.is_some()
+                    || (object.binary_lease_slot.is_none()
+                        && matches!(
+                            (object.root.shape(), object.placement),
+                            (
+                                FragmentObjectShape::Tuple,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Boxed,
+                                    ..
+                                }
+                            ) | (
+                                FragmentObjectShape::Cons,
+                                FragmentCopyPlacement::Direct {
+                                    kind: DirectKind::Cons,
+                                    ..
+                                }
+                            ) | (
+                                FragmentObjectShape::FlatMap,
+                                FragmentCopyPlacement::Cold { .. }
+                            ) | (
+                                FragmentObjectShape::Pid | FragmentObjectShape::Ref,
+                                FragmentCopyPlacement::Cold { .. }
+                            )
+                        ))
+            })
+    }
+
     #[allow(
         clippy::type_complexity,
         reason = "one checked tail retains packed starts and exported words until the sole writer commits"
@@ -47473,7 +47515,7 @@ impl RegionSetOwner {
             })
             && next_direct <= source.descriptor.young_capacity
             && next_descriptor <= source.descriptor.cold_capacity
-            && plans.iter().all(Self::is_identity_fragment_graph)
+            && plans.iter().all(Self::is_fused_term_build_fragment_graph)
             && let Some(record_plans) = Self::prepare_fragment_tail_record_layout(
                 &source,
                 &plans,
