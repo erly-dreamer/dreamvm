@@ -164,6 +164,15 @@ debit and no-replay evidence, and the `++/2` law for the zero-cost
 continuation-owned case. The generic loop and performance remain separate,
 unqualified work.
 
+The immutable/dynamic qualification split also inverted a cost refusal
+predicate, rejecting valid zero-debit sites. Luna implementation and review
+missed the inversion. The focused real loop law caught the regression, and
+bounded Sol-medium review traced it to the negated
+predicate before it was corrected. For similar shared native-proof changes,
+compare refusal conditions explicitly before and after the edit, including
+their truth tables, and retain bounded Sol-medium cross-review for that shared
+boundary.
+
 Keep bounded Sol review for original-slot ownership and emitted outcome
 mapping until real effect laws cover those joins. Routine fixture and
 container changes stay with Luna.
