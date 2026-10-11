@@ -145,6 +145,16 @@ brief, and require a real completion and handoff law before qualification.
 Freeze dependency files as well as the tested crate when authors share a
 checkout, then let the sole operator compile the complete join.
 
+On the first effect fixture, inspect the first native operation outcome before
+trusting aggregate invocation or handoff counters. The diagnostic found the
+initial local-call entry using a cold Direct scope and deopting at AllocateZero
+before CallExt; the retained continuation later has the live Context. More
+proof counters would not repair that entry-ownership gap. Reuse the real
+positive-cost `list_to_tuple/1` pending-build law for canonical Dispatcher BIF
+debit and no-replay evidence, and the `++/2` law for the zero-cost
+continuation-owned case. Reserve Sol medium for the original active-slot join,
+where context and owner custody cross crate boundaries.
+
 The bounded Sol review then finds a distinct generated-code defect: the
 handoff helper returns a new outcome code, but the emitted branch table
 still routes it to protocol failure. Compilation and the existing compound
