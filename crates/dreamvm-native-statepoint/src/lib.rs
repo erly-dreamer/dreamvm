@@ -58,9 +58,14 @@ pub use integer_recursion_initialization::{
     InitializedIntegerWords, IntegerRecursionInitialization,
     IntegerRecursionInitializationRejection, prove_integer_recursion_initialization,
 };
+mod counter_loop;
 mod integer_recursion_parents;
 mod liveness;
 mod term_control;
+pub use counter_loop::{
+    CounterLoopPlan, CounterLoopRejection, CounterLoopRole, CounterLoopSite,
+    prepare_counter_loop_plan,
+};
 pub use integer_recursion_parents::{
     IntegerRecursionParentRejection, IntegerRecursionParentSchema,
     VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,
