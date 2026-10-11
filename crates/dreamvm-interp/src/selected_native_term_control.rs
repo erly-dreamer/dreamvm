@@ -751,7 +751,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
         let instruction = binding
             .resolve_instruction(site.source)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let cost_matches = if matches!(
+        let cost_mismatch = if matches!(
             site.flow,
             dreamvm_native_statepoint::TermControlFlow::BeforeInstructionEscape
         ) {
@@ -759,7 +759,7 @@ impl<P: SchedulingPolicy> NativeTermControlLoan<'_, '_, '_, '_, '_, P> {
         } else {
             opcode_debit != P::CostModel::cost(instruction)
         };
-        if !cost_matches {
+        if cost_mismatch {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         Ok(site)
