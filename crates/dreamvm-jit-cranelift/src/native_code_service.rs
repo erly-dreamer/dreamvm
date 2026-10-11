@@ -3891,12 +3891,12 @@ mod tests {
         assert!(finished, "original scheduler step bound");
 
         let term = execution_word_invocation::observation::snapshot();
-        assert_eq!(
-            term.term_calls, 1,
-            "self-tail backedges stay in the original generated invocation: {term:?}"
-        );
         let operations =
             crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+        assert_eq!(
+            term.term_calls, 1,
+            "self-tail backedges stay in the original generated invocation: {term:?}; operations: {operations:?}"
+        );
         assert_eq!(
             operations.call_ext_completed, 3,
             "each loop body runs its original ++/2 CallExt once: {operations:?}"
