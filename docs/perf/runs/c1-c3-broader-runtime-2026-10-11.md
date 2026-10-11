@@ -1342,3 +1342,33 @@ must not be added. The receive-removal path is separate:
 These are attribution samples from one short run, not stable cost estimates
 or evidence of a CPU gain. Raw data and reports remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-ring-directbatch-caller-profile-20261012/`.
+
+### Native remote trace publication barrier qualification, 2026-10-12
+
+The focused JIT trace selection passed both
+`real_scheduler_native_remote_trace_route_interrupt` and the existing
+`real_scheduler_native_trace_interrupt` with `execution-word-jit`. The
+scheduler trace link-inheritance laws passed with `test-observability`, the
+`fprof_call_graph_counts_match_otp` real-beam differential passed against the
+pinned OTP, and the trace owner receipt law passed. The first link-inheritance
+compile omitted `test-observability`, which supplies its test-only mailbox
+helper; the corrected feature composition passed both selected laws.
+
+A one-file counterfactual restored only `process_kernel.rs` to its parent
+version and reran the new remote-route law. It failed at the expected
+`completed live tracee-row publication advances the original epoch` assertion.
+The current `process_kernel.rs` was restored byte-for-byte afterward, and the
+worktree was clean. This confirms that the new publication barrier is required
+for this law; it is not a broader trace or performance qualification.
+
+The exact JIT library Clippy commands were run with default features and with
+the direct `scoped-term-control-jit` feature, both using `-D warnings`. Both
+stopped in the `dreamvm-interp` dependency on the same 14 lints: three
+`too_many_arguments`, two `needless_option_as_deref`, four `needless_borrow`,
+one each of `match_like_matches_macro`, `type_complexity`,
+`len_without_is_empty`, `result_unit_err`, and `collapsible_if`. No lint
+cleanup or broader suite was included in this qualification.
+
+Nextest and Clippy logs, the parent-source snapshot, restored-source hash, and
+counterfactual manifest remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-trace-route-tests-20261012/`.
