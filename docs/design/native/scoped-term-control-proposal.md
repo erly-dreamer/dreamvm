@@ -237,20 +237,20 @@ cut. Once the new product actually subsumes that emitter with equal source,
 debit, root, lifetime and performance qualification, remove the duplicate
 entry/packet specialization directly rather than keep a runtime selector.
 
-## Bounded follow-on candidate: shared counter tail loop
+## Bounded counter-loop qualification
 
-This is a candidate for an explicit ADR 0054 amendment, not part of the
-currently selected `ScopedTermControlAbi30` contract. ABI 2.0 remains closed
-to terms. The current ABI 3.0 plan rejects open frames, `CallExt`, and backward
-edges, and its invocation remains default-off. Do not change either contract
-or promote that feature by implementation alone.
+ADR 0054's 2026-10-11 amendment selects this complete generated region as a
+default-off qualification target. ABI 2.0 and ABI 3.0 retain their exact
+meanings; the ABI 3.0 plan still rejects this open frame, static BIF action,
+and backward edge. Invocation and performance acceptance remain pending.
 
 ### Contract
 
-Admit only the complete generated `subsys_counters:add_loop/2` region: its
-zero-count return and nonzero self-tail loop. Recognize it from loaded
-`CompilerExecutionIr`, source actions, initialized-register proof, and the
-resolved BIF table entry, never from module or function name. The plan binds
+Admit the complete source-action shape exercised by the
+`subsys_counters:add_loop/2` fixture: its zero-count return and nonzero
+self-tail loop. The fixture name is an example, never an admission condition.
+Recognize the region from loaded `CompilerExecutionIr`, source actions,
+initialized-register proof, and the resolved BIF table entry. The plan binds
 the original entry/backedge and `K = 0` edge, two-slot frame allocation, Y0/Y1
 moves, literal X1/X2 values, exact static `counters:add/3`, subtraction,
 deallocation, and tail target. Skip only semantic-free compiler markers.
@@ -275,13 +275,19 @@ pointer survives the loan. The selected BIF remains the sole update owner.
 Retain each original productive-iteration charge: one for `CallExt`, one for
 the selected BIF body, and one for `CallOnly`; `GcBif2`, moves, allocation, and
 deallocation cost zero. Do not hard-code the example's current BIF cost: use
-the exact loaded `BifTable` entry and checked `BifArgs` from the original term
-scope, then apply `P::COST_MULTIPLIER_NUMERATOR` and
+`BifTable::reduction_cost(bif, args)` for the exact loaded entry and checked
+`BifArgs` from the original term scope, then apply
+`P::COST_MULTIPLIER_NUMERATOR` and
 `P::COST_MULTIPLIER_DENOMINATOR` exactly as the selected interpreter route
-does. Charge `NativeCall` extra reductions once after selected dispatch, with
-the same scaling. Preserve `GcBif2`'s current zero fixed arithmetic baseline
-for `erlang:-/2`; do not substitute its ordinary call cost. Keep initial and
-final charges and every original poll and epoch check at the call boundaries.
+does. Charge `NativeCall` extra reductions once with
+`call.take_extra_reductions()` after selected dispatch, using the same
+scaling. Preserve `GcBif2`'s current zero fixed arithmetic baseline for
+`erlang:-/2`; do not substitute its ordinary call cost. With the current
+default scaling and table row, this example costs one `CallExt`, one selected
+`counters:add/3` body reduction, and one `CallOnly`. Derive these charges from
+their current owners; do not hard-code them or claim to close the recorded OTP
+BIF-through-`CallExt` parity gap. Keep initial/final charges and every
+original poll and epoch check at the call boundaries.
 
 Preserve each call boundary's runtime hooks. `CallExt` retains selected-call
 trace, ordered interception, and breakpoint dispatch. `CallOnly` retains local
@@ -301,19 +307,22 @@ The `FIXNUM_MIN` decline preserves integer semantics: in pinned OTP 29.0.5,
 selected `erlang:-/2` path likewise builds a bignum when the small fast path
 overflows. Ordinary fallback therefore executes this iteration's counter
 update and subtraction once, with the subtraction producing a bignum. For an
-admitted count the decrement stays Small. After the atomic update, any later
-yield or epoch exit publishes canonical words, exact successor, and paid
-phase after the subtraction; resume cannot revisit the completed BIF. Settle
-terminal BIF results through the original exception path.
+admitted count the decrement stays Small. Any yield or epoch exit after the
+atomic effect publishes canonical words, exact successor, and paid phase. If
+it occurs before subtraction, resumption starts at that subtraction; if it
+occurs after subtraction, resumption starts at the later original source.
+Neither path revisits the completed BIF. Settle terminal BIF results through
+the original exception path.
 
 The ABI 3.0 fingerprints do not describe this frame, effect, or loop. ADR
-0054 must select a distinct closed identity and plan/layout fingerprints
-before source implementation. Keep integer ABI 2.0 and the current scoped-term
-feature default-off. A changed ADR 0050 production route or any default
-opening needs its corresponding coordinated amendment and realistic evidence;
-this candidate alone grants no production promotion.
+0054 selects `ScopedTermControlCounterLoopAbi31`, ABI 3.1, product
+discriminator 4, and distinct plan and layout domains for this contract. Keep
+integer ABI 2.0 and the existing scoped-term feature default-off. The
+coordinated ADR 0050 amendment retains its service and scheduled local-call
+route. This qualification does not grant production promotion; activation
+requires the recorded correctness and realistic performance gates.
 
-If selected, keep implementation ownership to these boundaries:
+Keep implementation ownership to these boundaries:
 
 - `dreamvm-native-statepoint/src/term_control.rs` owns source-derived action
   recognition and sealed per-site obligations;
@@ -333,66 +342,7 @@ If selected, keep implementation ownership to these boundaries:
 
 Use the existing counter fixture and pinned fixture workflow. Do not add a
 benchmark-MFA route, selector, shadow owner, new unsafe authority, or
-per-iteration interpreter escape. No runtime implementation is authorized
-until the ADR amendment selects this contract.
-
-### Draft amendment to ADR 0054 (not adopted)
-
-The following text is for design review. ADR 0054 remains unchanged until the
-owner accepts an amendment.
-
-> **Proposed decision:** Select `ScopedTermControlCounterLoopAbi31` as the
-> distinct closed product for this bounded qualification, persistent
-> discriminator `4`, ABI `3.1`. Keep `ExecutionWordIntegerAbi20` unchanged.
-> Keep ABI 3.0's encoding and assigned meaning unchanged; it cannot qualify
-> this counter-loop plan and must not be retagged as ABI 3.1. ABI 3.1 consumes
-> only a source-derived complete counter loop plan under the original C1 term
-> and root lender; it adds no term bank, heap, generation, or execution
-> authority. Build it only behind the existing direct default-off
-> `scoped-term-control-jit` feature. Add no feature, runtime selector, or
-> shadow path, and do not enable the feature or promote production execution.
->
-> Its plan fingerprint uses the distinct domain
-> `DREAM.term-control.counter-loop.plan.v1` followed by a zero byte. It binds
-> the loaded semantic execution, certified zero and nonzero edges, two-slot
-> frame lifetime, canonical Y0/Y1 roles, exact `counters:add/3` BIF identity
-> and selected implementation fingerprint, ordered source actions, loop
-> target, debit and poll phases, and post-effect resume successor. Its layout
-> fingerprint binds the actual ABI prefixes, helper signature, original
-> lender, canonical frame transition, and operation outcome meanings. Artifact
-> admission requires exact product, plan, and layout equality.
->
-> The zero-count clause returns `ok` before inspecting or validating `Ref`.
-> For nonzero counts, the selected BIF validates the handle and index and
-> performs the sole atomic effect. The bounded generated path admits only a
-> nonzero Small countdown other than `FIXNUM_MIN`; unsupported values or
-> failed qualification decline to the interpreter at the exact original
-> source and paid phase. In particular, `FIXNUM_MIN - 1` is a bignum, not an
-> arithmetic exception. The ordinary interpreter performs `counters:add`
-> once, then the original subtraction builds that bignum.
->
-> Each productive loop iteration retains the original `CallExt`, selected
-> BIF-body, and `CallOnly` charges and their required polls. The selected BIF
-> debit comes from its exact loaded `BifTable` entry and checked `BifArgs`;
-> apply `P::COST_MULTIPLIER_NUMERATOR` and
-> `P::COST_MULTIPLIER_DENOMINATOR`, then charge `NativeCall` extra reductions
-> once after dispatch with the same scaling. Preserve `GcBif2`'s zero fixed
-> arithmetic baseline for `erlang:-/2`. `CallExt` keeps selected-call trace,
-> ordered interception, and breakpoint dispatch. `CallOnly` keeps local-call
-> trace, breakpoint, save-calls, and callee admission. A live hook exits to
-> ordinary dispatch at its exact source and paid phase; a post-effect exit
-> cannot replay the BIF. Canonical Y roots
-> exist only during each allocated frame. Ordinary deallocation removes them;
-> X0/X1 carry the reference and next count across the tail edge, and the next
-> frame saves those values again. For admitted counts, the decrement stays in
-> the Small range, so the update is not followed by arithmetic failure before
-> the tail transfer. A later required poll or epoch exit publishes the exact
-> successor and paid phase, and cannot repeat the update.
->
-> This amendment selects a default-off qualification target only. It grants
-> no production promotion. Keep invocation in the existing private audited
-> bridge, require the original C1/C3 owners and production `RunLease`, exact
-> fallback and no-replay proofs, pinned-OTP behavior, integrated checks, and
-> paired realistic performance evidence. Any default change requires a
-> separate evidence-backed decision under ADR 0009 and corresponding
-> amendments to other governing ADRs.
+per-iteration interpreter escape. Runtime implementation and activation remain
+subject to the operator freeze and ADR 0054's correctness and performance
+gates. See [ADR 0054](../../decisions/0054-scoped-term-control-native-product.md)
+for the selected product and governing contract.

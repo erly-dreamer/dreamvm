@@ -5,8 +5,12 @@ Date: 2026-08-08
 
 ADRs 0053 and 0054 select distinct execution-word integer and scoped
 term-control products with exact source and provider-layout commitments.
-They retain the original service and generation authorities. Their separate
-invocation and performance gates do not grant historical products admission.
+ADR 0054's 2026-10-11 amendment adds
+`ScopedTermControlCounterLoopAbi31`, discriminator 4 and ABI 3.1, with
+domain-separated plan and layout fingerprints. ABI 2.0 and ABI 3.0 meanings
+remain exact. All products retain the original service and generation
+authorities; separate invocation and performance gates do not grant historical
+products admission.
 
 Amended 2026-08-09 by ADR 0050: one VM-local `NativeCodeService` becomes the
 sole P3 artifact store and P4 binding-directory owner. The code server retains

@@ -8,6 +8,11 @@ this same VM-local service. They preserve its single artifact and binding
 owner, original code-server generation authority and production RunLease.
 Each product retains its own invocation and performance acceptance gates.
 
+Amended 2026-10-11 by ADR 0054: the bounded counter-loop qualification adds
+one source-certified static-BIF operation inside an admitted local region.
+It keeps this service, C1/C3 owners, and `RunLease`; activation and performance
+acceptance remain pending.
+
 Amends: ADR 0024 (default-on legacy JIT), ADR 0038 (AOT native artifacts), ADR
 0042 (native execution products and generation bindings), and ADR 0044
 (per-artifact native text ownership).
@@ -166,6 +171,11 @@ definitions reached through:
   call; and
 - same-binding fused recursion that preserves the exact binding lease and
   scheduled process authority.
+
+Within the ABI 3.1 counter-loop plan, the exact loaded static
+`counters:add/3` BIF may execute through the selected operation helper inside
+that local region. This does not admit generated calls to arbitrary external
+code or any dynamic-call route.
 
 Admission requires exact equality with that selected C1- and C3-compatible
 product, manifest and provider validation, a verified minimum statepoint
