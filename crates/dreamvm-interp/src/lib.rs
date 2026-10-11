@@ -91068,9 +91068,9 @@ mod tests {
             observed.unwrap()
         });
         assert_eq!(outer_arity, Some(2));
-        assert_eq!(tuple_arity, Some(INPUT_LENGTH));
-        assert_eq!(first, Some(0));
-        assert_eq!(last, Some((INPUT_LENGTH - 1) as i64));
+        assert_eq!(tuple_arity, Some(Some(INPUT_LENGTH)));
+        assert_eq!(first, Some(Some(0)));
+        assert_eq!(last, Some(Some((INPUT_LENGTH - 1) as i64)));
     }
 
     #[test]
