@@ -1912,9 +1912,13 @@ composition allocates no observation directory. The paired service preadmits
 a fixed directory bounded by its existing entry ceiling; each row observes an
 exact callable generation weakly
 and records source, head, arity and a count saturated at eight. Ready sealed
-entries bypass this policy. Expired observations are pruned; directory
-capacity or storage refusal leaves execution in bytecode. These rows grant
-no eligibility, binding or invocation authority. A completed exhaustive
+entries bypass this policy. Each new observation miss checks at most 32 weak
+generations from the directory's persistent cursor. A live full-directory miss
+advances the cursor and stays in bytecode; repeated misses do not repeat a
+full prune. When a checked slice finds an expired generation, one stable pass
+removes all currently expired rows and restores the sorted prefix. Directory
+capacity or storage refusal leaves execution in bytecode. These rows grant no
+eligibility, binding or invocation authority. A completed exhaustive
 structural refusal, or an owned sealed artifact without this exact head,
 records interpreter-only preparation policy for the observed generation.
 Pending observations poll original source ownership without reserving another
@@ -1934,9 +1938,17 @@ The continuation contains scalar control and exact code owners; heap roots
 stay in the interpreter's original inventory below the native frame base.
 
 Cold observation lookup compares source, entry and arity before exact weak
-callable identity. Existing rows do not scan generation expiry; a lookup miss
-prunes expired rows before bounded directory admission. This changes no row
-policy or accounting. Ready-entry lookup first requires the original owned
+callable identity. Existing rows do not scan generation expiry. A lookup miss
+checks a bounded slice from the persistent cursor and advances it when all
+checked generations remain live. Discovering expiry triggers one stable pass
+that removes all currently dead rows; repeated full live misses remain bounded,
+and successive misses eventually visit every row. This changes no row policy
+or accounting. Term-head lookup uses a derived count of admitted scoped entries
+to return in constant time while that directory is empty, including when
+integer artifacts occupy the shared slot vector. The count follows scoped entry
+admission and removal; canonical artifact identity remains in the original
+source index and each binding rechecks the exact artifact. Ready-entry lookup
+first requires the original owned
 production packet and text, then uses the module's indexed function lookup
 with exact entry-label offset and arity checks. Positive eligibility still
 comes only from that retained text's selected entry definition.

@@ -488,6 +488,8 @@ pub(crate) enum SelectedBindingError {
 #[cfg(feature = "execution-word-jit")]
 const INTEGER_COLD_OBSERVATIONS: u8 = 8;
 #[cfg(feature = "execution-word-jit")]
+const COLD_ENTRY_RECLAIM_BATCH: usize = 32;
+#[cfg(feature = "execution-word-jit")]
 #[derive(Clone, Copy)]
 enum ColdEntryPolicy {
     Observing,
@@ -743,6 +745,8 @@ struct StoreState {
     free_outcome_slots: Vec<usize>,
     source_index: HashMap<AdmissionIdentity, usize>,
     artifact_index: HashMap<ArtifactKeyDigest, usize>,
+    #[cfg(feature = "scoped-term-control-jit")]
+    occupied_term_entries: usize,
     initial_source_index_capacity: usize,
     initial_artifact_index_capacity: usize,
     live_permits: usize,
@@ -752,6 +756,8 @@ struct StoreState {
     binding_directory_bytes: u64,
     #[cfg(feature = "execution-word-jit")]
     cold_entries: Box<[Option<ColdEntryObservation>]>,
+    #[cfg(feature = "execution-word-jit")]
+    cold_prune_cursor: usize,
     #[cfg(feature = "execution-word-jit")]
     cold_directory_bytes: u64,
     reservation: VmNativeTextReservation,
@@ -805,6 +811,8 @@ impl StoreState {
             free_outcome_slots,
             source_index,
             artifact_index,
+            #[cfg(feature = "scoped-term-control-jit")]
+            occupied_term_entries: 0,
             initial_source_index_capacity,
             initial_artifact_index_capacity,
             live_permits: 0,
@@ -814,6 +822,8 @@ impl StoreState {
             binding_directory_bytes: 0,
             #[cfg(feature = "execution-word-jit")]
             cold_entries: Box::new([]),
+            #[cfg(feature = "execution-word-jit")]
+            cold_prune_cursor: 0,
             #[cfg(feature = "execution-word-jit")]
             cold_directory_bytes: 0,
             reservation: VmNativeTextReservation::empty(),
@@ -830,8 +840,51 @@ impl StoreState {
         self.source_index.get(&identity).copied()
     }
 
+    #[cfg(feature = "execution-word-jit")]
+    fn reclaim_expired_cold_entries(&mut self) -> usize {
+        let occupied = self.cold_entries.partition_point(|slot| slot.is_some());
+        if occupied == 0 {
+            self.cold_prune_cursor = 0;
+            return 0;
+        }
+
+        let start = self.cold_prune_cursor.min(occupied - 1);
+        let end = start.saturating_add(COLD_ENTRY_RECLAIM_BATCH).min(occupied);
+        let found_expired = self.cold_entries[start..end]
+            .iter()
+            .flatten()
+            .any(|row| !row.generation.is_alive());
+        if !found_expired {
+            self.cold_prune_cursor = if end == occupied { 0 } else { end };
+            return occupied;
+        }
+
+        // Live misses check only a fixed slice. Once that slice proves expiry,
+        // one stable pass removes all currently dead rows and restores the
+        // sorted occupied prefix. This full compaction is paid only when an
+        // expired weak generation was actually found.
+        let mut live = 0;
+        for index in 0..occupied {
+            let Some(row) = self.cold_entries[index].take() else {
+                unreachable!("cold observations occupy a sorted prefix");
+            };
+            if row.generation.is_alive() {
+                self.cold_entries[live] = Some(row);
+                live += 1;
+            }
+        }
+        for slot in self.cold_entries.iter_mut().take(occupied).skip(live) {
+            *slot = None;
+        }
+        self.cold_prune_cursor = 0;
+        live
+    }
+
     #[cfg(feature = "scoped-term-control-jit")]
     fn find_term_head(&self, source: RawBeamSha256, entry_ip: usize, arity: u32) -> Option<usize> {
+        if self.occupied_term_entries == 0 {
+            return None;
+        }
         self.entries.iter().position(|slot| {
             slot.as_ref().is_some_and(|entry| {
                 entry.identity.source == source
@@ -864,6 +917,13 @@ impl StoreState {
         let entry = self.entries[slot]
             .take()
             .expect("indexed entry slot remains populated");
+        #[cfg(feature = "scoped-term-control-jit")]
+        if entry.identity.term_head.is_some() {
+            self.occupied_term_entries = self
+                .occupied_term_entries
+                .checked_sub(1)
+                .expect("one admitted term entry is being removed");
+        }
         assert_eq!(
             self.source_index.remove(&entry.identity),
             Some(slot),
@@ -965,6 +1025,13 @@ impl StoreState {
                 outcome_slot,
             },
         });
+        #[cfg(feature = "scoped-term-control-jit")]
+        if identity.term_head.is_some() {
+            self.occupied_term_entries = self
+                .occupied_term_entries
+                .checked_add(1)
+                .expect("admitted term entries are bounded by the entry ceiling");
+        }
         assert_eq!(
             self.source_index.insert(identity, entry_slot),
             None,
@@ -1233,9 +1300,14 @@ impl StoreState {
     }
 
     fn finish_close(&mut self) {
+        #[cfg(feature = "scoped-term-control-jit")]
+        let term_entries_drained = self.occupied_term_entries == 0;
+        #[cfg(not(feature = "scoped-term-control-jit"))]
+        let term_entries_drained = true;
         if self.lifecycle == ServiceLifecycle::Closing
             && self.source_index.is_empty()
             && self.artifact_index.is_empty()
+            && term_entries_drained
             && self.live_permits == 0
             && self.retiring_products == 0
             && self.retiring_bindings == 0
@@ -1255,6 +1327,7 @@ impl StoreState {
             if self.cold_directory_bytes != 0 {
                 let bytes = self.cold_directory_bytes;
                 self.cold_entries = Box::new([]);
+                self.cold_prune_cursor = 0;
                 self.cold_directory_bytes = 0;
                 self.reservation = self
                     .reservation
@@ -2019,8 +2092,7 @@ impl NativeCodeService {
             + state.cold_entries[start..]
                 .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source == source));
         if state.cold_entries[start..end].iter().flatten().any(|row| {
-            product == dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
-                && row.product() == product
+            row.product() == product
                 && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
                 && row.generation.matches(callable)
         }) {
@@ -2048,18 +2120,10 @@ impl NativeCodeService {
                 return row.count == INTEGER_COLD_OBSERVATIONS;
             }
         }
-        // Known rows retain their exact weak identity without scanning expiry.
-        // Only a new observation needs reclaimed directory capacity.
-        let mut live = 0;
-        for index in 0..state.cold_entries.len() {
-            let Some(row) = state.cold_entries[index].take() else {
-                break;
-            };
-            if row.generation.is_alive() {
-                state.cold_entries[live] = Some(row);
-                live += 1;
-            }
-        }
+        // A miss checks a bounded portion of the weak directory. If every row
+        // remains live at capacity, repeated misses advance the cursor instead
+        // of repeating a full-directory prune.
+        let live = state.reclaim_expired_cold_entries();
         if live == state.cold_entries.len() {
             return false;
         }
@@ -2962,6 +3026,13 @@ mod tests {
         assert_eq!(building.counters.build_joiners, 1);
         assert_eq!(building.counters.duplicate_builds_avoided, 1);
         assert_eq!(building.building_entries, 1);
+        #[cfg(feature = "scoped-term-control-jit")]
+        {
+            let state = lock(&service.inner.state);
+            assert_eq!(state.entries.iter().flatten().count(), 1);
+            assert_eq!(state.occupied_term_entries, 0);
+            assert!(state.find_term_head(source(1), 9, 1).is_none());
+        }
 
         release_build(&release);
         assert_eq!(await_terminal(&first), NativeTextTerminal::Owned);
@@ -3384,6 +3455,7 @@ mod tests {
         {
             let state = lock(&service.inner.state);
             assert_eq!(state.entries.iter().flatten().count(), 2);
+            assert_eq!(state.occupied_term_entries, 2);
             assert_eq!(state.source_index.len(), 2);
             assert_eq!(state.artifact_index.len(), 2);
             let identities: Vec<_> = state
@@ -3403,6 +3475,7 @@ mod tests {
                 .iter()
                 .all(Option::is_none)
         );
+        assert_eq!(lock(&service.inner.state).occupied_term_entries, 0);
         drop(construction);
     }
 
@@ -4550,6 +4623,105 @@ mod tests {
             after.physical.cold_directory_bytes_created,
             after.physical.cold_directory_bytes_released
         );
+    }
+
+    #[cfg(all(
+        feature = "execution-word-jit",
+        feature = "scoped-term-control-jit",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    #[test]
+    fn cold_term_full_misses_advance_bounded_sweep_and_reclaim_expired_rows() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let product = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
+
+        let mut old = real_binding_harness(&plan);
+        let service = old.provider.upgrade().expect("original paired owner");
+        publish_real_binding_module(&mut old, Arc::clone(&module));
+        let old_generation = old
+            .server
+            .admit_current_module(module.module_name())
+            .expect("original callable generation");
+
+        let mut live = real_binding_harness(&plan);
+        publish_real_binding_module(&mut live, Arc::clone(&module));
+        let live_generation = live
+            .server
+            .admit_current_module(module.module_name())
+            .expect("independent live callable generation");
+        let source = match live_generation.module().module().metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            BeamSourceIdentity::Synthetic => panic!("committed fixture has raw source identity"),
+        };
+
+        let capacity = {
+            let mut state = lock(&service.inner.state);
+            let capacity = state.cold_entries.len();
+            assert!(capacity > COLD_ENTRY_RECLAIM_BATCH * 2);
+            for (entry_ip, slot) in state.cold_entries.iter_mut().enumerate() {
+                *slot = Some(ColdEntryObservation {
+                    product,
+                    generation: if entry_ip == 0 {
+                        old_generation.observe()
+                    } else {
+                        live_generation.observe()
+                    },
+                    source,
+                    entry_ip,
+                    arity: 1,
+                    count: 1,
+                    policy: ColdEntryPolicy::Observing,
+                });
+            }
+            state.cold_prune_cursor = 0;
+            capacity
+        };
+
+        for _ in 0..2 {
+            assert!(!service.observe_cold_product_entry(&live_generation, capacity, 1, product,));
+        }
+        assert_eq!(
+            lock(&service.inner.state).cold_prune_cursor,
+            COLD_ENTRY_RECLAIM_BATCH * 2
+        );
+
+        drop(old_generation);
+        drop(old.server);
+        let mut reclaimed = false;
+        for _ in 0..=capacity.div_ceil(COLD_ENTRY_RECLAIM_BATCH) + 2 {
+            assert!(!service.observe_cold_product_entry(&live_generation, capacity, 1, product,));
+            let state = lock(&service.inner.state);
+            if !state
+                .cold_entries
+                .iter()
+                .flatten()
+                .any(|row| row.entry_ip == 0)
+            {
+                reclaimed = true;
+                break;
+            }
+        }
+        assert!(reclaimed, "the cursor eventually reaches the expired row");
+        {
+            let state = lock(&service.inner.state);
+            let rows: Vec<_> = state.cold_entries.iter().flatten().collect();
+            assert_eq!(rows.len(), capacity);
+            assert_eq!(rows.first().map(|row| row.entry_ip), Some(1));
+            assert_eq!(rows.last().map(|row| row.entry_ip), Some(capacity));
+            assert!(
+                rows.iter()
+                    .all(|row| row.generation.matches(&live_generation))
+            );
+            assert!(
+                rows.windows(2)
+                    .all(|pair| pair[0].entry_ip < pair[1].entry_ip)
+            );
+        }
+        service.close();
     }
 
     #[cfg(feature = "execution-word-jit")]
