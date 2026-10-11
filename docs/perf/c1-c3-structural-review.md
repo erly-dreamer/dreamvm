@@ -494,37 +494,59 @@ has no `CallExt` operation. Neither helper proves a current native route.
 
 The remaining structural boundary is term-rooted complete-loop admission.
 The bounded candidate is a generic `CallExt` operation in the existing scoped
-term-control ABI 3.0 plan, emitter and original interpreter lender. Bind its
-source, successor, opcode debit and pre-effect poll; keep BIF selection and
-callback identity runtime-bound to the loaded table and existing selected
-ordinary invocation. This extends the current operation set, not the ordinary
-interpreter completion cut below, and adds no product or artifact authority.
+term-control ABI 3.0 plan, emitter and original interpreter lender. Its
+demonstrated target is generated source control replacing repeated
+interpreter instruction decode and dispatch. A future per-loan qualification
+could bind the exact CallExt site and selected BIF row once, with the loaded
+table and generation checked at entry. The BIF body, its per-call cost, and
+dynamic trace, hook, breakpoint and epoch gates still run each visit. Current
+`consume_site` re-runs `qualify_site` per visit, and no current bridge proves
+that destination/BIF lookup or call admission setup is removed; do not count
+those as savings yet. This extends the current operation set, not the ordinary
+interpreter completion cut described earlier, and adds no product or artifact
+authority.
 Owners are the [source plan](../../crates/dreamvm-native-statepoint/src/term_control.rs),
 [emitter](../../crates/dreamvm-jit-cranelift/src/execution_word_lowering/term_control.rs),
 and [lender operations](../../crates/dreamvm-interp/src/selected_native_term_control.rs)
 with ordinary call behavior in [`lib.rs`](../../crates/dreamvm-interp/src/lib.rs);
 ADR 0054 and these crate scopes govern the cut.
 
+One bridge prerequisite is unresolved in current source. The scheduler
+resumes `pending_native_execution` before constructing the `ProcessBifCtx`
+used by `Dispatcher`; `SelectedNativeRunScope` receives a BIF table and
+registries, but not that slot context. The ordinary selected BIF path needs
+the exact `ProcessBifCtx`, including `ProcessTermContext` and `ResidentOps`.
+The only candidate join is a term-only entry under the same higher-ranked slot
+callback: construct and lend that exact context, use one typed reborrow of its
+original `ProcessTermScope`, then reuse the context for ordinary dispatch if
+native execution declines. Do not hold the context and heap scope as
+simultaneous mutable owners, and do not construct this context for integer
+native resumes. Current APIs do not provide that reborrow, so this remains a
+feasibility gate rather than an implementation claim. If it cannot be proved,
+decline before debit or callback.
+
 Keep trace, interception, breakpoint, epoch and admission checks before the
-callback. Preserve the source phase: pre-effect fallback restores unpaid
-`CallExt`, while an interruption after charging retains the paid source. The
-canonical invocation runs once and charges BIF cost and extra reductions once;
+callback. Bind the source debit to `StandardCost::cost(CallExt)` and charge it
+once before the native budget and epoch poll. Preserve the original phase at
+each refusal: pre-debit fallback keeps unpaid `CallExt`, while an interruption
+after charging retains the paid source. The canonical invocation runs once
+and charges BIF cost and extra reductions once;
 the lender owns X/Y and frame roots and performs the destination write. Plain
 synchronous completion follows the sealed successor. Pending, exception,
 trap, yield and other retained outcomes leave through the existing one-shot
 terminal after borrower restoration, with exact source and paid phase. A
 committed effect is never replayed; if a route cannot provide that exit, it
-must decline before callback entry. No term words cross the native ABI or
-heap loan survive suspension.
+must decline before callback entry. No term words cross the native ABI, and
+no heap loan survives suspension.
 
 The `callext_bif_loop:run/2` fixture also needs generic self-tail `CallOnly`
 transfer and a backward edge. Today's plan refuses backward edges and seats
 `CallOnly` for ordinary dispatch before its debit, so adding `CallExt` alone
 does not qualify this full loop. Preserve its tail-call gates and hooks; do not
 add an append-specific opcode. Use the pinned BEAM fixture and maintained
-five-million-iteration row. Require its exact OTP answer, callback-once,
-debit, exit and no-replay behavior, plus a repeatable full-row gain that meets
-ADR 0054's performance gate. Otherwise reject the region. Historical loss
+200-million-iteration row. Require its exact OTP answer, callback-once, debit,
+exit and no-replay behavior, plus a repeatable full-row gain that meets ADR
+0054's performance gate. Otherwise reject the region. Historical loss
 identifies missing capability, not recoverable CPU share.
 
 ### P1: construction and import lack a uniform inexpensive success path
