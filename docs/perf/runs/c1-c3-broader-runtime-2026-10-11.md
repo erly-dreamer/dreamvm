@@ -211,6 +211,40 @@ products do not admit that complete region. Both lost coverage and the current
 general continuation protocol are concrete mechanisms. A graph-copy-only
 explanation is insufficient.
 
+### Scoped term-control loop screen, 2026-10-11
+
+The three focused source and real-runtime laws pass. On frozen source
+`7715c68a002f824cad711d482290df230024aec8`, the ordinary release binary
+(`320e4ad5fe771e394e86658485d9b87a42c439f79b71f87d6192c2b5f5b84535`) and a
+same-source candidate with only the direct default-off
+`dreamvm-jit-cranelift/scoped-term-control-jit` feature
+(`148fc4e6f4190a83a21d0bfa4a58c6de4dd87ed18c5e9c6c7747409561b8620e`) ran the
+existing `callext_bif_loop:run(5000000, [0])` counter row. The exact command per
+sample was:
+
+```console
+taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-counter-7715c68a002/ordinary/dreamvm CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+taskset -c 2 env DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-loop-counter-7715c68a002/candidate/dreamvm CALLEXT_BIF_N=5000000 REPEAT=3 WORKLOADS=callext_bif bash scripts/perf-counters.sh
+```
+
+Pinned OTP 29.0.5 (`+S 1:1 +sbwt none`) and both DREAM binaries returned `[0]`;
+all six harness oracle checks passed. CPU 2 was pinned but not isolated.
+
+| Pair | Ordinary total/net s | Ordinary instructions/cycles B | Candidate total/net s | Candidate instructions/cycles B | Total change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 5.429970 / 5.338830 | 77.784 / 27.444 | 17.660710 / 17.567880 | 231.143 / 89.954 | +225.25% |
+| 2 | 5.406950 / 5.316290 | 77.851 / 27.318 | 17.628790 / 17.537690 | 231.147 / 89.824 | +226.04% |
+| 3 | 5.444040 / 5.354100 | 77.753 / 27.508 | 17.696690 / 17.603220 | 231.185 / 90.187 | +225.07% |
+
+The median paired total task-clock increase is 225.25%; the candidate takes
+3.2525 times as much task-clock. Median paired net task-clock, net instructions
+and net cycles also regress by 229.0586%, 197.1601% and 227.8574%. The fixed
+20% improvement gate fails. The bounded no-suspension loop and guard failure
+laws pass, while CPU acceptance fails. The maintained 200-million-iteration
+row was not run, and this result does not support product promotion. Raw logs,
+binary copies and the full manifest remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-loop-counter-7715c68a002/`.
+
 ### Current append callers
 
 A separate same-source release with `RUSTFLAGS='-C force-frame-pointers=yes'`

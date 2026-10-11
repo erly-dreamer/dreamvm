@@ -579,10 +579,12 @@ provenance and return to the same loan without per-iteration Task entry or
 rebinding. The current law proves three repeated executions, exact result,
 CallExt debit count, one generated invocation and guard-failure handoff. It
 does not prove root movement or no replay across collection and suspension.
-Measure the maintained 200-million-iteration row against ADR 0054's
-performance gate before making a product performance claim. The bounded
-zero-slot completion and handoff law also passes. Historical loss identifies
-missing capability, not recoverable CPU share.
+The same-source 5-million-iteration counter screen completed on 2026-10-11 and
+regressed median paired whole-command task-clock by 225.2451%, failing ADR
+0054's 20% improvement gate. The maintained 200-million-iteration row was not
+run. The bounded zero-slot completion and handoff law also passes, but no
+product performance claim or promotion follows from this regression.
+Historical loss identifies missing capability, not recoverable CPU share.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
