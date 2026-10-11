@@ -1,14 +1,11 @@
-%% subsys_etf: term_to_binary / binary_to_term round-trip for the perf rig.
+%% subsys_etf: ETF round-trip and codec phase controls for the perf rig.
 %%
-%% Builds one deep-list + nested-tuple + large-map term, then makes `Iters`
-%% encode/decode passes over it. The gated answer folds crc32 over the ETF
-%% bytes: the external term format is a wire standard, so a conforming VM
-%% reproduces term_to_binary byte-for-byte -- crc32(term_to_binary(T)) is a
-%% strict differential (a map-key-ordering or tag divergence changes the crc).
-%% The round-trip equality check guards decode fidelity in the same pass.
-%% Answer {EtfSize, EtfCrc, RoundTripOk}.
+%% `run/1` encodes, decodes, checks equality, and folds crc32 over each ETF
+%% binary. The CRC is a strict byte-level differential. `encode_only/1` and
+%% `decode_only/1` use the same nested term to separate the codec phases; the
+%% full round-trip remains the fidelity oracle.
 -module(subsys_etf).
--export([run/1]).
+-export([run/1, encode_only/1, decode_only/1]).
 
 run(Iters) ->
     Term = build_term(),
@@ -24,8 +21,37 @@ loop(N, Term, {_Crc, OkAcc}) ->
     Ok = OkAcc andalso (Back =:= Term),
     loop(N - 1, Term, {erlang:crc32(Bin), Ok}).
 
+encode_only(Iters) ->
+    encode_loop(Iters, build_term(), 0, 0, true).
+
+encode_loop(0, _Term, Size, Done, PrefixOk) ->
+    {Size, Done, PrefixOk};
+encode_loop(N, Term, _Size, Done, PrefixOkAcc) ->
+    Bin = term_to_binary(Term),
+    PrefixOk = case Bin of
+        <<131, _/binary>> -> true;
+        _ -> false
+    end,
+    encode_loop(N - 1, Term, byte_size(Bin), Done + 1,
+                PrefixOkAcc andalso PrefixOk).
+
+decode_only(Iters) ->
+    Term = build_term(),
+    Bin = term_to_binary(Term),
+    decode_loop(Iters, Bin, 0, true).
+
+decode_loop(0, Bin, Done, ShapeOk) ->
+    {byte_size(Bin), Done, ShapeOk};
+decode_loop(N, Bin, Done, ShapeOkAcc) ->
+    Decoded = binary_to_term(Bin),
+    ShapeOk = case Decoded of
+        [_First, _Second] -> true;
+        _ -> false
+    end,
+    decode_loop(N - 1, Bin, Done + 1, ShapeOkAcc andalso ShapeOk).
+
 %% A term built only from ETF shapes whose byte encoding is deterministic
-%% across conforming VMs -- deep proper lists, a large proplist (list of
+%% across conforming VMs. It uses deep proper lists, a large proplist (list of
 %% {int, binary, bignum} tuples), nested tuples, binaries, bignums, and atoms.
 %% MAPS ARE DELIBERATELY EXCLUDED from the crc'd term: DREAM and OTP order
 %% flatmap/hashmap pairs differently in the ETF (integer keys match, but

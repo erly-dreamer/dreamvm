@@ -28,6 +28,8 @@
 #   scripts/perf-subsystems.sh                      # default row set
 #   REPEAT=7 scripts/perf-subsystems.sh
 #   SUBSYSTEM_ROWS=counters_add scripts/perf-subsystems.sh
+#   SUBSYSTEM_ROWS=etf_encode,etf_decode scripts/perf-subsystems.sh
+#   SUBSYSTEM_ROWS=all scripts/perf-subsystems.sh  # include ETF phase controls
 #   CPU_SET_S1=0 CPU_SET_S4=0-3 scripts/perf-subsystems.sh
 #   DREAM_CLI_BIN=/path/dreamvm scripts/perf-subsystems.sh
 #   SOCK_COUNT=40 ETF_ITERS=2000 ... (per-row size overrides, see below)
@@ -43,7 +45,8 @@ cd "$ROOT"
 
 DREAM_CLI_BIN="${DREAM_CLI_BIN:-$ROOT/target/release/dreamvm}"
 REPEAT="${REPEAT:-5}"
-SUBSYSTEM_ROWS="${SUBSYSTEM_ROWS:-all}"
+DEFAULT_SUBSYSTEM_ROWS="socket_recv_binary socket_recv_list tls_record binary_parse zlib_codec etf_roundtrip timer_churn counters_add"
+SUBSYSTEM_ROWS="${SUBSYSTEM_ROWS:-$DEFAULT_SUBSYSTEM_ROWS}"
 FIXTURES="$ROOT/crates/dreamvm-test-fixtures/fixtures"
 
 # Resolve the pinned OTP install through mise so an OTP bump does not require
@@ -91,7 +94,7 @@ fail=0
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-ALL_ROWS="socket_recv_binary socket_recv_list tls_record binary_parse zlib_codec etf_roundtrip timer_churn counters_add"
+ALL_ROWS="$DEFAULT_SUBSYSTEM_ROWS etf_encode etf_decode"
 
 row_enabled() { # <name>
     local name="$1" selected
@@ -254,6 +257,8 @@ TLS_EXPR="io:format(\"~p~n\", [subsys_tls:run(passive, \"$CERT\", \"$KEY\", $TLS
 BINPARSE_EXPR="io:format(\"~p~n\", [subsys_binparse:run($BINPARSE_BYTES, $BINPARSE_ITERS)]), halt(0)."
 ZLIB_EXPR="io:format(\"~p~n\", [subsys_zlib:run($ZLIB_BYTES, $ZLIB_CHUNK, $ZLIB_ITERS)]), halt(0)."
 ETF_EXPR="io:format(\"~p~n\", [subsys_etf:run($ETF_ITERS)]), halt(0)."
+ETF_ENCODE_EXPR="io:format(\"~p~n\", [subsys_etf:encode_only($ETF_ITERS)]), halt(0)."
+ETF_DECODE_EXPR="io:format(\"~p~n\", [subsys_etf:decode_only($ETF_ITERS)]), halt(0)."
 TIMER_EXPR="io:format(\"~p~n\", [subsys_timers:run($TIMER_N)]), halt(0)."
 COUNTER_EXPR="io:format(\"~p~n\", [subsys_counters:run($COUNTER_WORKERS, $COUNTER_PER)]), halt(0)."
 
@@ -265,6 +270,10 @@ row tls_record         1 "$TLS_EXPR"
 row binary_parse       1 "$BINPARSE_EXPR"
 row zlib_codec         1 "$ZLIB_EXPR"
 row etf_roundtrip      1 "$ETF_EXPR"
+# Opt-in phase controls use the same term. The decoder row includes one
+# encoding pass to prepare its immutable input binary.
+row etf_encode         1 "$ETF_ENCODE_EXPR"
+row etf_decode         1 "$ETF_DECODE_EXPR"
 # Timers and counters. Compare the same counter workload at +S1 and +S4;
 # qualify the wider row with actual owner placement and scaling evidence.
 row timer_churn        1 "$TIMER_EXPR"

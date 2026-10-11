@@ -32,6 +32,21 @@ full sweep. A comma or space separates multiple names:
 SUBSYSTEM_ROWS=counters_add REPEAT=7 scripts/perf-subsystems.sh
 ```
 
+The opt-in ETF phase rows use the same nested term as `etf_roundtrip`:
+
+```console
+SUBSYSTEM_ROWS=etf_encode,etf_decode REPEAT=5 scripts/perf-subsystems.sh
+```
+
+`etf_encode` repeats `term_to_binary/1` and checks the output size and ETF
+version prefix. `etf_decode` prepares one encoded binary, then repeats
+`binary_to_term/1` and checks the decoded top-level shape. Both report the
+iteration count. These are phase controls, not full-fidelity oracles; the
+unchanged `etf_roundtrip` row retains the strict CRC and equality check. The
+phase rows are excluded from the default sweep; `SUBSYSTEM_ROWS=all` includes
+them. With the default `ETF_ITERS=500`, each phase row should print
+`{85316,500,true}` on pinned OTP.
+
 Pin both the correctness and counter processes when collecting a focused
 host-local comparison. Each scheduler count has an independent CPU set so the
 four-scheduler control can use distinct physical cores:
@@ -55,6 +70,8 @@ the report marks rows whose boot share is too large for a useful comparison.
 | `binary_parse` | Bit-syntax field traversal and binary search | `+S 1` |
 | `zlib_codec` | One-shot and streaming compression over iodata | `+S 1` |
 | `etf_roundtrip` | `term_to_binary` and `binary_to_term` over nested terms | `+S 1` |
+| `etf_encode` | Repeated `term_to_binary/1` over the ETF fixture term | `+S 1` |
+| `etf_decode` | Repeated `binary_to_term/1` over its encoded fixture term | `+S 1` |
 | `timer_churn` | Start, cancel, and deliver many short timers | `+S 1` |
 | `counters_add` | Contended updates to one shared counter | `+S 1`, `+S 4` |
 

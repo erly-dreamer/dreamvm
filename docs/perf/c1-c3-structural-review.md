@@ -243,7 +243,7 @@ percentage of the entire recovery goal.
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
 | P0 | Ordinary synchronous BIFs prepare general invocation, roots and retirement around tiny results | Current append/counter callers and source | Define an inexpensive complete synchronous operation, with suspension machinery at actual need |
-| P0 | Compound semantics repeat source/root qualification and bounded service around useful traversal | Current ETF and Mix callers plus source | Separate repeated qualification and service frequency from required comparison work |
+| P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
 | P1 | Historical generated counter/append loops are outside current admission | Matched product regressions and exact source comparison | Restore useful complete regions with safe handles and effects, after generic operation costs are understood |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
 | P1 | Code publication copies existing collections into each successor snapshot | Current no-op/boot callers and source | Keep atomic publication without preparing the complete existing state for each small addition |
@@ -302,10 +302,12 @@ later claim the resident again. Map lookup/update have separate retained
 drivers; their successful outcomes can also continue in the same loan.
 
 Bounded work, exact reduction accounting, suspension roots and malformed
-payload rejection are required. The unresolved interface choice is preparing
-the general suspension protocol before knowing whether a synchronous compound
-operation needs it, and repeating source qualification within an already
-qualified immutable lender.
+payload rejection are required. For the inspected ETF exact-equality path, the
+term layer reuses one reader and parent projection cache within an invocation;
+each external resume reacquires and requalifies roots after possible
+collection. The attempted scalar-cons span had no safe cursor reuse across a
+yielding slice under the existing root contract. This does not explain all
+compound-comparison cost.
 
 Current ETF callers make the compound-equality boundary a material target
 without maps, dominant GC or imported-result replacement. Its BIF continuation
@@ -315,15 +317,11 @@ route and service processing surround these bounded resumes. The useful
 traversal and its repeated qualification must remain distinct from the
 frequency of this surrounding work.
 
-**Question:** For the current compiler's comparisons/map operations and ETF's
-equality, how much work is actual traversal, how much is source/root
-preparation, and how often does service really end the execution slot? Current
-callers select this question. Inspect actual paths before assigning a
-workspace's inclusive descendants to workspace overhead. Changing the slice
-budget without understanding its debit, suspension and interrupt contract is
-not the proposed investigation.
+This source review tested only exact ETF equality over scalar-headed cons
+spans. Compiler map/equality callers and complete service frequency remain
+unresolved by this bounded finding.
 
-**Movement constraint:** an equality span cannot retain an interior
+**Movement constraint:** an ETF scalar-cons span cannot retain an interior
 `Resident` tail locus across a yielding slice. The holder may be collected
 between resumptions: GC rewrites retained root roles and refreshes semantic
 state. The attempted candidate's refresh branch cleared continuation whenever
@@ -337,29 +335,40 @@ a mutable-root handoff that this interface does not provide. The source-only
 span candidate was rejected on this reachable progress failure, before any
 full-row gain was established.
 
-**Likely design consequence:** retain one original qualified lender across a
-complete useful operation/span, creating resumable state only at actual
-suspension where the contract permits. Static source facts may be reused,
-while owner movement, publication changes and required interrupt observations
-still demand fresh checks. This remains a design direction, not a measured
-whole-operation gain or a solution to the movement constraint above.
+**Review outcome:** keep the generic rooted traversal for ETF scalar-cons
+equality. The candidate could restart from the original roots if collection
+followed each pending slice; it did not establish a whole-row gain. Compiler
+map/equality callers and service frequency remain unresolved.
 
-**Next bounded investigation:** use the existing ETF caller and frozen
-profile/harness to separate semantic traversal from source/root preparation
-and service exits across the complete operation. Any later span candidate
-must first demonstrate forward progress when collection follows every pending
-slice, using the existing holder roots. Do not infer savings from the
-comparison's inclusive share alone.
+**Next bounded measurement:** the current 8.99-percent ETF codec continuation
+combines encoding, decoding and result-plan construction. The opt-in
+`etf_encode` and `etf_decode` rows split those phases over the same nested term;
+decoder includes one setup encode. The encoder consumes the encoded size and
+ETF prefix; the decoder consumes the result's top-level shape. These controls
+are not full-fidelity checks; `run/1` remains the strict CRC and equality
+oracle. Each should return `{85316,500,true}` at the default iteration count
+on pinned OTP. The selected decoder copies the rooted binary into bounded
+windows, parses a term-build recipe, then builds under its root inventory. Only
+if decoding is a material share should the rooted-binary to parser-input copy
+boundary be investigated. The historical full ETF row is 469.923 billion
+current instructions versus 12.773 billion pre-arc; phase measurements do not
+predict recovery of that gap. See the
+[full ETF campaign](runs/c1-c3-broader-runtime-2026-10-11.md#etf-full-authored-row).
 
-**Stop condition:** if source preparation and service escapes are minor and
-genuine semantic traversal dominates, investigate the traversal algorithm.
-Do not remove validation because a parent symbol appears large.
+**Stop condition:** keep the rejected cursor cut closed without a holder-root
+law proving progress when collection follows each pending slice. Keep broader
+compiler semantic and service costs open.
 
 Sources: [`ProcessImpl` semantic consumers](../../crates/dreamvm-interp/src/lib.rs)
 (`shared_selected_semantic_pair`, `release_completed_lexical_semantic_read`,
 running map consumers), [`storage.rs` semantic sources](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs),
 the [GC holder-root refresh](../../crates/dreamvm-gc/src/heap.rs), and
-[scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs).
+[scheduler settlement](../../crates/dreamvm-sched/src/run_loop/mod.rs). The
+codec boundary is implemented by
+[`term_to_binary.rs`](../../crates/dreamvm-bif-erlang/src/term_to_binary.rs),
+[`dreamvm-etf`](../../docs/crates/dreamvm-etf.md), the existing
+[`subsys_etf` fixture](../../crates/dreamvm-test-fixtures/sources/subsys_etf.erl),
+and [`subsystem harness`](../../scripts/perf-subsystems.sh).
 
 ### P1: complete generated regions need handles, calls and effects
 
