@@ -81,6 +81,96 @@ pub(super) fn build_selected_counter_loop_test(
 }
 
 #[cfg(all(test, feature = "scoped-term-control-jit"))]
+std::thread_local! {
+    static COUNTER_LOOP_PROBE_CALLS: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COUNTER_LOOP_TARGET_PROBES: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COUNTER_LOOP_PROBE_MATCHES: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COUNTER_LOOP_EXECUTOR_ENTRIES: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COUNTER_LOOP_KEY_MATCHES: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COUNTER_LOOP_BINDING_SUCCESSES: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COUNTER_LOOP_RUN_INVOCATIONS: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COUNTER_LOOP_SCOPE_SUCCESSES: std::cell::Cell<u64> = const {
+        std::cell::Cell::new(0)
+    };
+    static COUNTER_LOOP_SCOPE_REFUSAL: std::cell::RefCell<Option<String>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+#[derive(Debug, Clone)]
+pub(crate) struct CounterLoopTestObservation {
+    probe_calls: u64,
+    target_probes: u64,
+    probe_matches: u64,
+    executor_entries: u64,
+    key_matches: u64,
+    binding_successes: u64,
+    run_invocations: u64,
+    scope_successes: u64,
+    scope_refusal: Option<String>,
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+pub(crate) fn reset_counter_loop_test_observation() {
+    COUNTER_LOOP_PROBE_CALLS.set(0);
+    COUNTER_LOOP_TARGET_PROBES.set(0);
+    COUNTER_LOOP_PROBE_MATCHES.set(0);
+    COUNTER_LOOP_EXECUTOR_ENTRIES.set(0);
+    COUNTER_LOOP_KEY_MATCHES.set(0);
+    COUNTER_LOOP_BINDING_SUCCESSES.set(0);
+    COUNTER_LOOP_RUN_INVOCATIONS.set(0);
+    COUNTER_LOOP_SCOPE_SUCCESSES.set(0);
+    COUNTER_LOOP_SCOPE_REFUSAL.with(|refusal| refusal.replace(None));
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+pub(crate) fn counter_loop_test_observation() -> CounterLoopTestObservation {
+    CounterLoopTestObservation {
+        probe_calls: COUNTER_LOOP_PROBE_CALLS.get(),
+        target_probes: COUNTER_LOOP_TARGET_PROBES.get(),
+        probe_matches: COUNTER_LOOP_PROBE_MATCHES.get(),
+        executor_entries: COUNTER_LOOP_EXECUTOR_ENTRIES.get(),
+        key_matches: COUNTER_LOOP_KEY_MATCHES.get(),
+        binding_successes: COUNTER_LOOP_BINDING_SUCCESSES.get(),
+        run_invocations: COUNTER_LOOP_RUN_INVOCATIONS.get(),
+        scope_successes: COUNTER_LOOP_SCOPE_SUCCESSES.get(),
+        scope_refusal: COUNTER_LOOP_SCOPE_REFUSAL.with(|refusal| refusal.borrow().clone()),
+    }
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
+fn is_counter_loop_test_target(
+    callable: &dreamvm_code_server::CallableGenerationLease,
+    entry_ip: usize,
+    arity: u32,
+) -> bool {
+    let module = callable.module().module();
+    module.module_name().as_str() == "subsys_counters"
+        && module.function_at_ip(entry_ip).is_some_and(|head| {
+            head.arity == arity
+                && module
+                    .atom_image
+                    .get(head.name)
+                    .is_some_and(|name| name.as_str() == "add_loop")
+        })
+}
+
+#[cfg(all(test, feature = "scoped-term-control-jit"))]
 struct CounterLoopTestExecutor {
     service: Weak<NativeCodeService>,
 }
@@ -104,10 +194,20 @@ impl NativeLocalCallEntryProbe for CounterLoopTestExecutor {
         arity: u32,
         _bifs: &BifTable,
     ) -> bool {
-        self.service
+        COUNTER_LOOP_PROBE_CALLS.set(COUNTER_LOOP_PROBE_CALLS.get().saturating_add(1));
+        let is_target = is_counter_loop_test_target(callable, entry_ip, arity);
+        if is_target {
+            COUNTER_LOOP_TARGET_PROBES.set(COUNTER_LOOP_TARGET_PROBES.get().saturating_add(1));
+        }
+        let matched = self
+            .service
             .upgrade()
             .and_then(|service| counter_loop_artifact_key(&service, callable, entry_ip, arity))
-            .is_some()
+            .is_some();
+        if matched {
+            COUNTER_LOOP_PROBE_MATCHES.set(COUNTER_LOOP_PROBE_MATCHES.get().saturating_add(1));
+        }
+        matched
     }
 }
 
@@ -139,6 +239,7 @@ impl SelectedNativeExecutor for CounterLoopTestExecutor {
         mut lease: SelectedNativeRunLease<'store>,
         request: NativeLocalCallEntryRequest,
     ) -> SelectedNativeRunResult<'store> {
+        COUNTER_LOOP_EXECUTOR_ENTRIES.set(COUNTER_LOOP_EXECUTOR_ENTRIES.get().saturating_add(1));
         let Some(service) = self.service.upgrade() else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
         };
@@ -148,6 +249,9 @@ impl SelectedNativeExecutor for CounterLoopTestExecutor {
             request.entry_ip(),
             request.arity(),
         );
+        if key.is_some() {
+            COUNTER_LOOP_KEY_MATCHES.set(COUNTER_LOOP_KEY_MATCHES.get().saturating_add(1));
+        }
         let binding = key.and_then(|key| {
             lease.with_native_binding(|server, _bifs| {
                 service
@@ -161,6 +265,10 @@ impl SelectedNativeExecutor for CounterLoopTestExecutor {
                     .ok()
             })
         });
+        if binding.is_some() {
+            COUNTER_LOOP_BINDING_SUCCESSES
+                .set(COUNTER_LOOP_BINDING_SUCCESSES.get().saturating_add(1));
+        }
         drop(service);
         let Some(binding) = binding else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
@@ -971,6 +1079,8 @@ fn run_counter_loop<'store>(
     request: NativeLocalCallEntryRequest,
     binding: CodeBindingLease,
 ) -> SelectedNativeRunResult<'store> {
+    #[cfg(test)]
+    COUNTER_LOOP_RUN_INVOCATIONS.set(COUNTER_LOOP_RUN_INVOCATIONS.get().saturating_add(1));
     let result = {
         let Some(artifact) = binding.binding.artifact.as_ref() else {
             return SelectedNativeRunResult::new(
@@ -1008,6 +1118,15 @@ fn run_counter_loop<'store>(
             }
         })
     };
+    #[cfg(test)]
+    match &result {
+        Ok(_) => {
+            COUNTER_LOOP_SCOPE_SUCCESSES.set(COUNTER_LOOP_SCOPE_SUCCESSES.get().saturating_add(1))
+        }
+        Err(refusal) => {
+            COUNTER_LOOP_SCOPE_REFUSAL.with(|slot| slot.replace(Some(format!("{refusal:?}"))))
+        }
+    }
     let outcome = finish_counter_loop_invocation(result);
     SelectedNativeRunResult::new(lease, outcome)
 }

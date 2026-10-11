@@ -3996,6 +3996,7 @@ mod tests {
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("original CLI boot-driver entry");
 
+        execution_word_invocation::reset_counter_loop_test_observation();
         crate::execution_word_lowering::counter_loop_invocation::
             reset_generated_counter_loop_entries();
         for _ in 0..10_000 {
@@ -4011,11 +4012,12 @@ mod tests {
                             erly_etf::Term::SmallInteger(7),
                         ])
                     );
+                    let admission = execution_word_invocation::counter_loop_test_observation();
                     assert!(
                         crate::execution_word_lowering::counter_loop_invocation::
                             generated_counter_loop_entries()
                             > 0,
-                        "the scheduler entered the sealed generated ABI 3.1 graph"
+                        "the scheduler entered the sealed generated ABI 3.1 graph; admission {admission:?}"
                     );
                     assert_eq!(
                         crate::execution_word_lowering::counter_loop_invocation::
@@ -4046,13 +4048,14 @@ mod tests {
                         other => format!("{other:?}"),
                     };
                     panic!(
-                        "real generated counter fixture raised {terminal}; generated entries {}, committed calls {}, backedges {}",
+                        "real generated counter fixture raised {terminal}; generated entries {}, committed calls {}, backedges {}, admission {:?}",
                         crate::execution_word_lowering::counter_loop_invocation::
                             generated_counter_loop_entries(),
                         crate::execution_word_lowering::counter_loop_invocation::
                             committed_counter_loop_calls(),
                         crate::execution_word_lowering::counter_loop_invocation::
                             completed_counter_loop_backedges(),
+                        execution_word_invocation::counter_loop_test_observation(),
                     )
                 }
                 _ => {}
