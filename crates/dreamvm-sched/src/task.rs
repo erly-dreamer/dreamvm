@@ -4534,10 +4534,14 @@ impl<P: SchedulingPolicy> Task<P> {
             }
             exact.push(PreparedLexicalSemanticWorkspace::new());
             let boxed = exact.into_boxed_slice();
-            let boxed: Box<[PreparedLexicalSemanticWorkspace; 1]> = boxed
+            let mut boxed: Box<[PreparedLexicalSemanticWorkspace; 1]> = boxed
                 .try_into()
                 .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Capacity)?;
+            boxed[0].try_reserve_pair_capacity(1, 0)?;
             *slot = Some(boxed);
+            return Ok(&mut slot
+                .as_deref_mut()
+                .expect("a successfully materialized semantic workspace remains installed")[0]);
         }
         let workspace = &mut slot
             .as_deref_mut()

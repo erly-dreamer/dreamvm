@@ -1000,10 +1000,6 @@ fn run_dispatcher_with_native_term_entry(
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
-    mut workspace_slot: Option<
-        &mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
-    >,
-    read_used_this_lease: &mut bool,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
         return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
@@ -1023,33 +1019,12 @@ fn run_dispatcher_with_native_term_entry(
         }
 
         let native_started = std::time::Instant::now();
-        let entered = match workspace_slot.as_deref_mut() {
-            Some(workspace_slot) => {
-                match Task::<LatencyPolicy>::try_prepare_lexical_semantic_workspace_slot(
-                    workspace_slot,
-                ) {
-                    Ok(workspace) => dispatcher.with_native_term_entry_lexical(
-                        workspace,
-                        read_used_this_lease,
-                        |dispatcher| {
-                            executor.enter_in_scope(
-                                crate::SelectedNativeRunScope::with_dispatcher(
-                                    dispatcher, atoms, epoch,
-                                ),
-                                request,
-                            )
-                        },
-                    ),
-                    Err(_) => None,
-                }
-            }
-            None => dispatcher.with_native_term_entry(|dispatcher| {
-                executor.enter_in_scope(
-                    crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
-                    request,
-                )
-            }),
-        };
+        let entered = dispatcher.with_native_term_entry(|dispatcher| {
+            executor.enter_in_scope(
+                crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
+                request,
+            )
+        });
         if let Some(entered) = entered {
             return DispatcherSlotOutcome::Native(entered, native_started.elapsed());
         }
@@ -1057,6 +1032,59 @@ fn run_dispatcher_with_native_term_entry(
         // ordinary dispatch execute the target entry, including any new cold
         // request it naturally reaches.
     }
+}
+
+fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
+    dispatcher: &mut Dispatcher<'_, 'ctx, LatencyPolicy>,
+    executor: Option<&dyn crate::SelectedNativeExecutor>,
+    atoms: &dreamvm_atom_table::AtomTable,
+    epoch: &AtomicU64,
+    workspace_slot: &'ctx mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
+    read_used_this_lease: &'ctx mut bool,
+) -> DispatcherSlotOutcome {
+    let Some(executor) = executor else {
+        return DispatcherSlotOutcome::Interpreter(dispatcher.run_in_place());
+    };
+    let request = match dispatcher.run_for_native_term_entry() {
+        Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
+        result => return DispatcherSlotOutcome::Interpreter(result),
+    };
+    if request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl
+        || request.is_return_resume()
+    {
+        return DispatcherSlotOutcome::Interpreter(Err(
+            InterpError::NativeLocalCallEntryRequested(request),
+        ));
+    }
+
+    let native_started = std::time::Instant::now();
+    let workspace =
+        match Task::<LatencyPolicy>::try_prepare_lexical_semantic_workspace_slot(workspace_slot) {
+            Ok(workspace) => workspace,
+            Err(_) => {
+                // Admission failed before native entry. Keep the dispatcher at the
+                // callee and let ordinary bytecode handle this call.
+                return run_dispatcher_with_native_term_entry(
+                    dispatcher,
+                    Some(executor),
+                    atoms,
+                    epoch,
+                );
+            }
+        };
+
+    dispatcher.with_native_term_entry_lexical(workspace, read_used_this_lease, |dispatcher| {
+        if let Some(entered) = executor.enter_in_scope(
+            crate::SelectedNativeRunScope::with_dispatcher(dispatcher, atoms, epoch),
+            request,
+        ) {
+            return DispatcherSlotOutcome::Native(entered, native_started.elapsed());
+        }
+        // The Task workspace stays attached for the remainder of this
+        // ordinary dispatcher turn, so later cold requests reuse the same
+        // lease-local read allowance and lender.
+        run_dispatcher_with_native_term_entry(dispatcher, Some(executor), atoms, epoch)
+    })
 }
 
 fn selected_native_step_from_outcome(
@@ -7202,11 +7230,11 @@ impl Scheduler {
                                         // Preserve the completed interpreter handoff without
                                         // allocating after an effect or refusal.
                                         #[allow(clippy::result_large_err)]
-                                        let outcome = match workspace_slot
-                                            .as_deref_mut()
-                                            .map(|workspace| &mut workspace[0])
-                                        {
-                                            Some(workspace) => proc_ctx.with_lexical_semantics(
+                                        let outcome = if workspace_slot.is_some() {
+                                            let workspace = &mut workspace_slot
+                                                .as_deref_mut()
+                                                .expect("the checked workspace slot remains present")[0];
+                                            proc_ctx.with_lexical_semantics(
                                                 workspace,
                                                 &mut lexical_semantic_read_used,
                                                 |proc_ctx| {
@@ -7221,8 +7249,6 @@ impl Scheduler {
                                                         slot.env.native_executor.as_deref(),
                                                         &slot.env.atom_table,
                                                         slot.env.code_load_epoch.as_atomic(),
-                                                        None,
-                                                        &mut lexical_semantic_read_used,
                                                     ) {
                                                         DispatcherSlotOutcome::Interpreter(
                                                             outcome,
@@ -7241,37 +7267,36 @@ impl Scheduler {
                                                         }
                                                     }
                                                 },
-                                            ),
-                                            None => {
-                                                let mut dispatcher = Dispatcher::new(
-                                                    interp,
-                                                    home_module.as_ref(),
-                                                    &slot.env.bifs.bif_table,
-                                                    Some(&mut proc_ctx),
-                                                );
-                                                match run_dispatcher_with_native_term_entry(
-                                                    &mut dispatcher,
-                                                    slot.env.native_executor.as_deref(),
-                                                    &slot.env.atom_table,
-                                                    slot.env.code_load_epoch.as_atomic(),
-                                                    Some(workspace_slot),
-                                                    &mut lexical_semantic_read_used,
-                                                ) {
-                                                    DispatcherSlotOutcome::Interpreter(
-                                                        outcome,
-                                                    ) => outcome,
-                                                    DispatcherSlotOutcome::Native(
+                                            )
+                                        } else {
+                                            let mut dispatcher = Dispatcher::new(
+                                                interp,
+                                                home_module.as_ref(),
+                                                &slot.env.bifs.bif_table,
+                                                Some(&mut proc_ctx),
+                                            );
+                                            match run_dispatcher_with_lazy_native_term_workspace(
+                                                &mut dispatcher,
+                                                slot.env.native_executor.as_deref(),
+                                                &slot.env.atom_table,
+                                                slot.env.code_load_epoch.as_atomic(),
+                                                workspace_slot,
+                                                &mut lexical_semantic_read_used,
+                                            ) {
+                                                DispatcherSlotOutcome::Interpreter(outcome) => {
+                                                    outcome
+                                                }
+                                                DispatcherSlotOutcome::Native(
+                                                    result,
+                                                    native_elapsed,
+                                                ) => {
+                                                    context_native_result = Some((
                                                         result,
                                                         native_elapsed,
-                                                    ) => {
-                                                        context_native_result = Some((
-                                                            result,
-                                                            native_elapsed,
-                                                        ));
-                                                        Err(InterpError::Yielded {
-                                                            resume_ip: interp.ip,
-                                                        })
-                                                    }
+                                                    ));
+                                                    Err(InterpError::Yielded {
+                                                        resume_ip: interp.ip,
+                                                    })
                                                 }
                                             }
                                         };

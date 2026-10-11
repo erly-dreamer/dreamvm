@@ -1261,9 +1261,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         workspace: &'ctx mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'ctx mut bool,
-        enter: impl FnOnce(&mut Self) -> Option<R>,
-    ) -> Option<R> {
-        let context = self.proc_ctx.as_deref_mut()?;
+        enter: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let context = self
+            .proc_ctx
+            .as_deref_mut()
+            .expect("scheduler native term entry retains its original ProcessBifCtx");
         assert!(
             context.lexical_semantics.is_none(),
             "cold term entry attaches the Task workspace only once"
@@ -1280,11 +1283,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .lexical_semantics = None;
 
         match result {
-            Ok(Some(result)) => {
+            Ok(result) => {
                 self.save_dispatch_module();
-                Some(result)
+                result
             }
-            Ok(None) => None,
             Err(payload) => {
                 self.save_dispatch_module();
                 std::panic::resume_unwind(payload)
