@@ -1435,8 +1435,12 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             .selected_nonreplayable_fixed_return_atom(self.loan.bif)
             .filter(|atom| atom.as_str() == "ok")
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let ok_atom_index = self
+            .atoms
+            .intern(ok_atom.as_str())
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
         let ok_word = dreamvm_process::ProcessTermContext::new(self.loan.original.scope)
-            .atom_word(&ok_atom)
+            .atom_word(&ok_atom_index)
             .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
 
         let lender = self.loan.original.request.owner.shared_dispatch_borrow();
