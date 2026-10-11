@@ -454,10 +454,17 @@ The repeated-resume source check found no growing role-prefix scan to remove.
 `lexical_root_scan_identity` reads the current owner stamp in constant time;
 new resident roles are canonicalized incrementally. The only pass over all
 retained roles is the explicit post-collection identity refresh, which must
-rebuild raw object keys after movement. Each external resume still has to open
-and qualify fresh sources after root admission. Reusing those borrowed views
-across holder-vector growth or collection would violate the current root
-contract, so this review selects no reader cache or root-scan shortcut.
+rebuild raw object keys after movement. Reader reuse applies to one lower term
+invocation, not necessarily the scheduler's whole 64-work slice. A child-root
+request ends that invocation; `advance_semantic_pair` services admission and
+loops within the remaining slice budget, opening a fresh source and projection
+cache on the next invocation. Paired admission reduces those crossings but
+does not eliminate them. The existing borrowed root view must end before its
+holder vector grows, and no reader can survive collection. A scoped reader
+across nonmoving root service would need a narrower borrowing contract and
+fresh root views, preserving current ordinals, receipts and memoization. This
+source finding identifies a testable boundary; the profile does not isolate
+the cost of each source reopen or establish expected savings.
 
 Completed comparison roles also retain the identity needed for DAG memoization.
 The pair table records `Active` and `Done` object-locus pairs; rooted resident
