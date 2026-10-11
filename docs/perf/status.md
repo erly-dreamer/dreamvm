@@ -222,6 +222,14 @@ generated `counters:add/3` calls, and completes a generated backedge. This is
 a narrow invocation proof on a test build, not a performance result or an
 integrated acceptance gate.
 
+The follow-up `real_scheduler_counter_loop_` filter passes its three real
+scheduler laws. They cover zero and unsupported counts with an invalid
+reference, preserve the ordinary `Error` and `badarg` result when a positive
+count reaches the invalid-reference callback, and verify that a 5,000-update
+loop crosses a post-effect yield without replaying an update. A fresh Sol
+medium review found no additional risky-join defect. These are correctness
+results only; no performance claim follows.
+
 The copied binary, fixtures, scripts, toolchain resolution, and raw outputs
 remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/shared-generation-2f1f826d7/`.
