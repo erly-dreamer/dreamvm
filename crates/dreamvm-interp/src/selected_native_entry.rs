@@ -1809,6 +1809,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             )
                         })
             });
+            #[cfg(feature = "test-observability")]
+            if let Some(fail) = function_clause_fail_label {
+                eprintln!(
+                    "native function-clause target: operation={operation:?} source={source:?} ip={ip} fail={fail:?} matched={is_original_function_target} target={:?} next={:?} request_entry={} entry_function={:?} owner_module={:?}",
+                    module.module().instructions.get(ip),
+                    ip.checked_add(1)
+                        .and_then(|func_info_ip| module.module().instructions.get(func_info_ip)),
+                    request.entry_ip,
+                    module.module().function_at_ip(request.entry_ip),
+                    module.module().module_name(),
+                );
+            }
             if is_original_function_target {
                 // This operation completed on its exact fail label, whose
                 // next source instruction is this function's FuncInfo. Leave
