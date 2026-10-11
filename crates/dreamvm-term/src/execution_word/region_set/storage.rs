@@ -27715,10 +27715,11 @@ impl RegionSetOwner {
     /// The complete root inventory remains caller-owned on every rejection.
     /// Checked zero append returns the exact source without relocating or
     /// touching its epoch. A current writer prepares every fallible growth and
-    /// replacement allocation first. A uniquely owned current backing publishes
-    /// its new epoch-qualified window in a fitting vacant tail; otherwise the
-    /// complete owner relocates before descriptor mutation. Existing windows
-    /// retain their prior epoch and extent. Stale and pinned sources copy.
+    /// replacement allocation first. A current backing publishes its new
+    /// epoch-qualified window in a fitting vacant tail when it is unique or its
+    /// copy-on-write replacement is prepared; otherwise the complete owner
+    /// relocates before descriptor mutation. Existing windows retain their
+    /// prior epoch and extent. Stale and pinned sources copy.
     #[doc(hidden)]
     pub fn install_active_writable_append(
         &mut self,
@@ -27743,8 +27744,10 @@ impl RegionSetOwner {
         }
     }
 
-    /// Try only the exact current writer's nonmoving append transaction.
-    /// A capacity or copying miss returns the unchanged local roots and tail.
+    /// Try only the exact current writer's nonmoving B5 append transaction.
+    /// Shared binary backing may use a prepared copy-on-write replacement
+    /// without relocating the B5 roots. A capacity or qualification miss
+    /// returns the unchanged local roots and tail.
     ///
     /// # Errors
     ///
