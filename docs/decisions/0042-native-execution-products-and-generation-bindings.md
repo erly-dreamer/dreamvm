@@ -5,10 +5,10 @@ Date: 2026-08-08
 
 ADRs 0053 and 0054 select distinct execution-word integer and scoped
 term-control products with exact source and provider-layout commitments.
-ADR 0054's 2026-10-11 amendment adds
-`ScopedTermControlCounterLoopAbi31`, discriminator 4 and ABI 3.1, with
-domain-separated plan and layout fingerprints. ABI 2.0 and ABI 3.0 meanings
-remain exact. All products retain the original service and generation
+ADR 0054's counter-loop amendment is rejected after its full-workload CPU
+gate fails; its ABI 3.1 product, discriminator and consumers are deleted.
+ABI 2.0 and ABI 3.0 meanings remain exact.
+All products retain the original service and generation
 authorities; separate invocation and performance gates do not grant historical
 products admission.
 

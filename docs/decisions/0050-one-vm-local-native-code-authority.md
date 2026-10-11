@@ -181,10 +181,10 @@ definitions reached through:
 - same-binding fused recursion that preserves the exact binding lease and
   scheduled process authority.
 
-Within the ABI 3.1 counter-loop plan, the exact loaded static
-`counters:add/3` BIF may execute through the selected operation helper inside
-that local region. This does not admit generated calls to arbitrary external
-code or any dynamic-call route.
+The ABI 3.1 counter-loop amendment is rejected under ADR 0054 after its
+full-workload CPU gate fails. Its generated static `counters:add/3` operation
+helper is deleted and grants no remaining admission. External and dynamic
+call routes retain their existing product-specific boundaries.
 
 Admission requires exact equality with that selected C1- and C3-compatible
 product, manifest and provider validation, a verified minimum statepoint

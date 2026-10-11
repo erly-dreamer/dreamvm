@@ -7667,9 +7667,6 @@ pub struct ResidentStatelessBifRequest {
     generation: core::num::NonZeroU64,
     resume_ip: usize,
     target: ResidentBifTarget,
-    disposition: ResidentStatelessBifDisposition,
-    direct_process: Option<Pid>,
-    direct_exception: Option<ExceptionSpec>,
     site: ResidentStatelessBifSite,
     destination: Register,
     fail: Label,
@@ -7680,12 +7677,6 @@ pub struct ResidentStatelessBifRequest {
     _thread_bound: core::marker::PhantomData<std::cell::Cell<()>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ResidentStatelessBifDisposition {
-    Retained,
-    DirectCountersAdd,
-}
-
 impl core::fmt::Debug for ResidentStatelessBifRequest {
     fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         formatter
@@ -7693,9 +7684,6 @@ impl core::fmt::Debug for ResidentStatelessBifRequest {
             .field("generation", &self.generation)
             .field("resume_ip", &self.resume_ip)
             .field("target", &self.target)
-            .field("disposition", &self.disposition)
-            .field("direct_process", &self.direct_process)
-            .field("direct_exception", &self.direct_exception)
             .field("site", &self.site)
             .field("destination", &self.destination)
             .field("fail", &self.fail)
@@ -7715,12 +7703,6 @@ impl ResidentStatelessBifRequest {
     #[must_use]
     pub const fn target(&self) -> ResidentBifTarget {
         self.target
-    }
-
-    /// Whether this request borrows the original X-prefix without a holder.
-    #[must_use]
-    pub const fn is_direct_counters_add(&self) -> bool {
-        matches!(self.disposition, ResidentStatelessBifDisposition::DirectCountersAdd)
     }
 
     /// Prepare the exact literal coordinate cohort under the run lease.
@@ -8424,18 +8406,6 @@ impl<'call> ResidentStatelessBifCallBackend<'call> {
             terminal: None,
             direct_fixed_atoms: false,
             prepared_fixed_atom,
-        }
-    }
-
-    fn direct_prepared_fixed_atom(value: erly_symbols::Atom) -> Self {
-        Self {
-            direct_retirement: None,
-            trace_session_retirement: None,
-            retirement_incident: None,
-            retained_pins: Vec::new(),
-            terminal: None,
-            direct_fixed_atoms: false,
-            prepared_fixed_atom: Some(value),
         }
     }
 }
@@ -31265,9 +31235,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 generation,
                 resume_ip,
                 target,
-                disposition: ResidentStatelessBifDisposition::Retained,
-                direct_process: None,
-                direct_exception: None,
                 site,
                 destination,
                 fail,
@@ -31278,95 +31245,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 _thread_bound: core::marker::PhantomData,
             },
         })
-    }
-
-    fn prepare_direct_counters_add_x_prefix(
-        &mut self,
-        bif: BifRef,
-        owner: ExecutionModuleDispatchBorrow,
-    ) -> Result<DispatchStep, InterpError> {
-        if self.resident_stateless_bif.is_some() || self.x_regs.len() < 3 {
-            return Err(ResidentStatelessBifFailure::StaleRequest.into());
-        }
-        let generation = self
-            .next_resident_stateless_bif_generation
-            .ok_or(ResidentStatelessBifFailure::GenerationExhausted)?;
-        self.next_resident_stateless_bif_generation = generation
-            .get()
-            .checked_add(1)
-            .and_then(core::num::NonZeroU64::new);
-        Err(InterpError::StatelessBifDispatchRequested {
-            request: ResidentStatelessBifRequest {
-                generation,
-                resume_ip: self.ip,
-                target: ResidentBifTarget::Stateless(bif),
-                disposition: ResidentStatelessBifDisposition::DirectCountersAdd,
-                direct_process: Some(self.pid.clone()),
-                direct_exception: None,
-                site: ResidentStatelessBifSite::CallExt,
-                destination: Register::X(0),
-                fail: Label::NO_FAIL,
-                tail: false,
-                owner,
-                activated: Box::default(),
-                literal_slots: Box::default(),
-                _thread_bound: core::marker::PhantomData,
-            },
-        })
-    }
-
-    /// Promote a direct source loan before its callback has run.
-    #[doc(hidden)]
-    pub fn promote_direct_counters_add_request(
-        &mut self,
-        request: ResidentStatelessBifRequest,
-    ) -> Result<ResidentStatelessBifRequest, ResidentStatelessBifFailure> {
-        if !request.is_direct_counters_add()
-            || request.direct_exception.is_some()
-            || self.ip != request.resume_ip
-            || self.resident_stateless_bif.is_some()
-            || self.x_regs.len() < 3
-            || !matches!(request.target, ResidentBifTarget::Stateless(_))
-            || request.site != ResidentStatelessBifSite::CallExt
-            || request.destination != Register::X(0)
-            || request.fail != Label::NO_FAIL
-            || request.tail
-        {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
-        let ResidentBifTarget::Stateless(bif) = request.target else {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        };
-        let mut arguments = Vec::new();
-        arguments
-            .try_reserve_exact(3)
-            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-        if arguments.capacity() != 3 {
-            return Err(ResidentStatelessBifFailure::HolderAllocation);
-        }
-        arguments.extend_from_slice(&self.x_regs[..3]);
-        let ResidentStatelessBifRequest {
-            owner,
-            activated,
-            literal_slots,
-            ..
-        } = request;
-        match self.reserve_resident_stateless_bif(
-            ResidentBifTarget::Stateless(bif),
-            ResidentStatelessBifSite::CallExt,
-            Register::X(0),
-            Label::NO_FAIL,
-            false,
-            owner,
-            arguments,
-            activated.into_vec(),
-            literal_slots.into_vec(),
-            None,
-        ) {
-            Err(InterpError::StatelessBifDispatchRequested { request }) => Ok(request),
-            Err(InterpError::StatelessBifDispatchFailed(failure)) => Err(failure),
-            Err(_) | Ok(()) => Err(ResidentStatelessBifFailure::StaleRequest),
-        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -32773,9 +32651,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     generation: holder.generation,
                     resume_ip: holder.resume_ip,
                     target,
-                    disposition: ResidentStatelessBifDisposition::Retained,
-                    direct_process: None,
-                    direct_exception: None,
                     site,
                     destination: Register::X(0),
                     fail: Label::NO_FAIL,
@@ -33047,9 +32922,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     generation: holder.generation,
                     resume_ip: holder.resume_ip,
                     target,
-                    disposition: ResidentStatelessBifDisposition::Retained,
-                    direct_process: None,
-                    direct_exception: None,
                     site,
                     destination: Register::X(0),
                     fail: Label::NO_FAIL,
@@ -44244,9 +44116,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &self,
         request: &ResidentStatelessBifRequest,
     ) -> Result<(), ResidentStatelessBifFailure> {
-        if request.disposition != ResidentStatelessBifDisposition::Retained {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
         let holder = self
             .resident_stateless_bif
             .as_ref()
@@ -44265,35 +44134,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 .literal_slots
                 .iter()
                 .any(|index| *index >= self.resident_bif_argument_count(holder))
-        {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
-        Ok(())
-    }
-
-    fn validate_direct_counters_add_request(
-        &self,
-        request: &ResidentStatelessBifRequest,
-    ) -> Result<(), ResidentStatelessBifFailure> {
-        if !request.is_direct_counters_add()
-            || request.direct_process.as_ref() != Some(&self.pid)
-            || request.generation.get().checked_add(1)
-                .and_then(core::num::NonZeroU64::new)
-                != self.next_resident_stateless_bif_generation
-            || self
-                .dispatch_module
-                .as_ref()
-                .is_some_and(|owner| !request.owner.same_owner(owner))
-            || !matches!(request.target, ResidentBifTarget::Stateless(_))
-            || request.resume_ip != self.ip
-            || request.site != ResidentStatelessBifSite::CallExt
-            || request.destination != Register::X(0)
-            || request.fail != Label::NO_FAIL
-            || request.tail
-            || self.x_regs.len() < 3
-            || self.resident_stateless_bif.is_some()
-            || !request.activated.is_empty()
-            || !request.literal_slots.is_empty()
         {
             return Err(ResidentStatelessBifFailure::StaleRequest);
         }
@@ -44928,14 +44768,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Self::invoke_resident_stateless_body(
             holder.target,
             holder.site,
+            &mut holder.retirement_incident,
+            &mut holder.trace_session_retirement,
             fcalls,
             &term_backend,
             table,
-            ResidentStatelessBifCallBackend::with_prepared_fixed_atom(
-                prepared_fixed_atom,
-                &mut holder.retirement_incident,
-                &mut holder.trace_session_retirement,
-            ),
+            prepared_fixed_atom,
         )
     }
 
@@ -44946,10 +44784,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     fn invoke_resident_stateless_body(
         target: ResidentBifTarget,
         site: ResidentStatelessBifSite,
+        retirement_incident: &mut Option<Box<dyn core::any::Any + Send>>,
+        trace_session_retirement: &mut Vec<
+            dreamvm_trace::registry::SelectedTraceSessionRetirementSource,
+        >,
         fcalls: &mut i32,
         term_backend: &dyn TermScopeBackend,
         table: &dreamvm_bif_erlang::BifTable,
-        mut call_backend: ResidentStatelessBifCallBackend<'_>,
+        prepared_fixed_atom: Option<erly_symbols::Atom>,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let brand = NativeCallBrand::new();
         let term_scope = TermScope::from_backend(&brand, term_backend);
@@ -45000,6 +44842,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .min(i32::MAX as u32) as i32;
         *fcalls = fcalls.saturating_sub(scaled);
 
+        let mut call_backend = ResidentStatelessBifCallBackend::with_prepared_fixed_atom(
+            prepared_fixed_atom,
+            retirement_incident,
+            trace_session_retirement,
+        );
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let dispatch = table.dispatch(bif, &mut call, args);
         let extra = call.take_extra_reductions();
@@ -45096,41 +44943,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             None if table.selected_once_only_resource_bif(bif) => return Ok(None),
             None => None,
         };
-        if request.is_direct_counters_add() {
-            let Some((prepared, _)) = prepared_fixed_atom.as_ref() else {
-                return Ok(None);
-            };
-            if request.site != ResidentStatelessBifSite::CallExt
-                || !table.is_selected_counters_add(bif)
-                || prepared != &erly_symbols::Atom::known("ok")
-            {
-                return Ok(None);
-            }
-            self.validate_direct_counters_add_request(request)?;
-            let arguments = self
-                .x_regs
-                .get(..3)
-                .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
-            let term_backend = DirectProcessBifTermBackend { arguments, context };
-            let invocation = Self::invoke_resident_stateless_body(
-                request.target,
-                request.site,
-                &mut self.fcalls,
-                &term_backend,
-                table,
-                ResidentStatelessBifCallBackend::direct_prepared_fixed_atom(
-                    erly_symbols::Atom::known("ok"),
-                ),
-            )?;
-            return Ok(Some((
-                PreparedResidentStatelessBifTarget {
-                    generation: request.generation,
-                    _thread_bound: core::marker::PhantomData,
-                },
-                invocation,
-                prepared_fixed_atom,
-            )));
-        }
         let target = self.prepare_resident_stateless_bif(request)?;
         let holder = self
             .resident_stateless_bif
@@ -45147,14 +44959,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let invocation = Self::invoke_resident_stateless_body(
             holder.target,
             holder.site,
+            &mut holder.retirement_incident,
+            &mut holder.trace_session_retirement,
             &mut self.fcalls,
             &term_backend,
             table,
-            ResidentStatelessBifCallBackend::with_prepared_fixed_atom(
-                prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
-                &mut holder.retirement_incident,
-                &mut holder.trace_session_retirement,
-            ),
+            prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
         )?;
         Ok(Some((target, invocation, prepared_fixed_atom)))
     }
@@ -47246,88 +47056,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             })
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
-    }
-
-    /// Pin one argument from a holderless counters:add request's original X root.
-    #[doc(hidden)]
-    pub fn pin_direct_counters_add_argument(
-        &self,
-        request: &ResidentStatelessBifRequest,
-        scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        index: usize,
-    ) -> Result<RegionSetPinnedTerm, ResidentStatelessBifFailure> {
-        self.validate_direct_counters_add_request(request)?;
-        let word = *self
-            .x_regs
-            .get(index)
-            .filter(|_| index < 3)
-            .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
-        scope
-            .with_term_ref(word, |value| {
-                dreamvm_gc::ProcessTermScope::pin_term_ref(&value)
-            })
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)
-    }
-
-    /// Retain a value-free once-only exception on the direct request baton.
-    #[doc(hidden)]
-    pub fn retain_direct_counters_add_exception(
-        &self,
-        request: &mut ResidentStatelessBifRequest,
-        spec: ExceptionSpec,
-    ) -> Result<(), ResidentStatelessBifFailure> {
-        self.validate_direct_counters_add_request(request)?;
-        if request.direct_exception.is_some() {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
-        request.direct_exception = Some(spec);
-        Ok(())
-    }
-
-    /// Read an already-produced direct exception without reopening the body.
-    #[doc(hidden)]
-    pub fn direct_counters_add_exception(
-        &self,
-        request: &ResidentStatelessBifRequest,
-    ) -> Result<Option<ExceptionSpec>, ResidentStatelessBifFailure> {
-        self.validate_direct_counters_add_request(request)?;
-        Ok(request.direct_exception)
-    }
-
-    /// Install one direct counters:add exception without admitting a holder.
-    #[doc(hidden)]
-    pub fn finish_direct_counters_add_exception(
-        &mut self,
-        request: &ResidentStatelessBifRequest,
-        exception: ResidentException,
-    ) -> Result<(), ResidentStatelessBifFailure> {
-        self.validate_direct_counters_add_request(request)?;
-        if request.direct_exception.is_none() {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
-        self.install_resident_exception(exception);
-        Ok(())
-    }
-
-    /// Publish the fixed result and successor for one direct counters:add call.
-    #[doc(hidden)]
-    pub fn finish_direct_counters_add_return(
-        &mut self,
-        request: &ResidentStatelessBifRequest,
-        result: ExecutionWord,
-    ) -> Result<(), ResidentStatelessBifFailure> {
-        self.validate_direct_counters_add_request(request)?;
-        if request.direct_exception.is_some() {
-            return Err(ResidentStatelessBifFailure::StaleRequest);
-        }
-        let successor = request
-            .resume_ip
-            .checked_add(1)
-            .ok_or(ResidentStatelessBifFailure::TerminalInstall)?;
-        self.x_regs[0] = result;
-        self.ip = successor;
-        Ok(())
     }
 
     /// Publish a synchronous argument return without exposing its word.
@@ -58974,7 +58702,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     )]
                     enum InlineSettlement {
                         Replay,
-                        DirectComplete,
                         Pending(ResidentStatelessBifInvocation),
                         Declined,
                     }
@@ -58997,25 +58724,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 )
                                 .map_err(InterpError::StatelessBifDispatchFailed)?;
                             if let Some((target, invocation, prepared_fixed_atom)) = invocation {
-                                if request.is_direct_counters_add() {
-                                    if matches!(
-                                        &invocation,
-                                        ResidentStatelessBifInvocation::Synchronous {
-                                            terminal:
-                                                ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
-                                            retained_pins,
-                                        } if retained_pins.is_empty()
-                                            && atom == &erly_symbols::Atom::known("ok")
-                                    ) && let Some((prepared, word)) = prepared_fixed_atom.as_ref()
-                                        && prepared == &erly_symbols::Atom::known("ok")
-                                    {
-                                        self.process
-                                            .finish_direct_counters_add_return(&request, *word)
-                                            .map_err(InterpError::StatelessBifDispatchFailed)?;
-                                        return Ok(InlineSettlement::DirectComplete);
-                                    }
-                                    return Ok(InlineSettlement::Pending(invocation));
-                                }
                                 match invocation {
                                     ResidentStatelessBifInvocation::Synchronous {
                                         terminal:
@@ -59139,56 +58847,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             fcalls = self.process.fcalls;
                             continue;
                         }
-                        Ok(InlineSettlement::DirectComplete) => {
-                            // The direct lender paid the BIF cost before its
-                            // once-only body. It now commits the suspended
-                            // CallExt debit and successor without same-IP
-                            // replay through a retained holder.
-                            fcalls = self.process.fcalls.saturating_sub(cost as i32);
-                            ip = self.process.ip;
-                            if self.preemptible
-                                && P::ALLOW_PREEMPTION
-                                && (P::YieldStrategy::should_yield(fcalls)
-                                    || steps >= SLOT_STEP_CAP
-                                    || dreamvm_gc::young_alloc_pressure())
-                            {
-                                self.process.ip = ip;
-                                self.process.fcalls = fcalls;
-                                let receive_candidate_active =
-                                    self.process.has_active_resident_receive_candidate();
-                                if !receive_candidate_active
-                                    && let Some(ctx) = self.proc_ctx.as_deref_mut()
-                                {
-                                    let caller_erl_pid = self.process.pid.clone();
-                                    drain_signals(ctx, &caller_erl_pid)?;
-                                }
-                                self.save_dispatch_module();
-                                return Err(InterpError::Yielded { resume_ip: ip });
-                            }
-                            continue;
-                        }
                         Ok(InlineSettlement::Pending(invocation)) => {
-                            if request.is_direct_counters_add() {
-                                // Direct completion installs an exception at
-                                // this CallExt without same-IP replay. Commit
-                                // its source opcode debit here, exactly once;
-                                // the scheduler may retry materialization but
-                                // it never re-enters this lender or callback.
-                                let before_source_debit = self.process.fcalls;
-                                let after_source_debit =
-                                    before_source_debit.saturating_sub(cost as i32);
-                                self.process.fcalls = after_source_debit;
-                                #[cfg(feature = "test-observability")]
-                                TEST_DIRECT_COUNTERS_ADD_EXCEPTION_OPCODE_DEBIT.with(
-                                    |observation| {
-                                        observation.set(Some((
-                                            before_source_debit,
-                                            after_source_debit,
-                                            cost as i32,
-                                        )));
-                                    },
-                                );
-                            }
                             self.save_dispatch_module();
                             return Err(InterpError::StatelessBifSettlementReady {
                                 request,
@@ -59206,17 +58865,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // committed. Restore the lexical opcode cost so same-IP
                     // replay bears it exactly once after terminal settlement.
                     self.process.fcalls = fcalls_before_instruction;
-                    let request = if request.is_direct_counters_add() {
-                        match self.process.promote_direct_counters_add_request(request) {
-                            Ok(request) => request,
-                            Err(failure) => {
-                                self.save_dispatch_module();
-                                return Err(InterpError::StatelessBifDispatchFailed(failure));
-                            }
-                        }
-                    } else {
-                        request
-                    };
                     self.save_dispatch_module();
                     return Err(InterpError::StatelessBifDispatchRequested { request });
                 }
@@ -76867,32 +76515,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             )? {
                 return Ok(step);
             }
-        }
-        let direct_counters_add = selected_site == ResidentStatelessBifSite::CallExt
-            && arg_count == 3
-            && arity == 3
-            && !is_tail
-            && self.bif_table.is_selected_counters_add(bif_ref)
-            && self.bif_table.entry_view(bif_ref).is_some_and(|entry| {
-                entry.module == "counters"
-                    && entry.function == "add"
-                    && entry.arity == 3
-                    && entry.visibility == dreamvm_bif_traits::BifVisibility::Public
-                    && entry.native_impl == "dreamvm-bif-erlang"
-                    && entry.cost_model.constant() == Some(1)
-                    && entry.resolved_cost_provenance
-                        == dreamvm_bif_traits::ResolvedBifCostProvenance::SourceExplicit
-            })
-            && self.process.trace_flags & dreamvm_trace::flags::TRACE_CALLS == 0
-            && self.process.selected_call_trace.is_none()
-            && self.process.selected_completed_call_trace_entry.is_none()
-            && !dreamvm_bif_erlang::breakpoint::any_breakpoint_active()
-            && !dreamvm_bif_erlang::debugger::attached();
-        if direct_counters_add {
-            return self.process.prepare_direct_counters_add_x_prefix(
-                bif_ref,
-                self.cur_module.owner().dispatch_borrow(),
-            );
         }
         self.process.prepare_resident_stateless_bif_x_prefix(
             bif_ref,
