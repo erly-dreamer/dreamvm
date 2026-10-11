@@ -101,9 +101,9 @@ is `system_limit`, and neither query changes code-server state.
 The selected `erlang:'++'/2` provider retains its lexical input roots and
 copies bounded cons chunks into the destination heap. Empty-right validation
 returns the exact retained left root. A singleton proper left list uses a
-synchronous original-argument terminal when the right side is nil; longer or
-declined probes use the existing continuation. Empty-left append returns the
-exact right root, and other appends preserve the right tail.
+synchronous original-argument terminal when the right side is nil; multi-cell,
+improper, or declined probes use the existing continuation. Empty-left append
+returns the exact right root, and other appends preserve the right tail.
 Ordinary `call_ext` uses the canonical resident BIF request and settlement path.
 The old owning-list helpers and direct interpreter append shortcut are absent.
 
