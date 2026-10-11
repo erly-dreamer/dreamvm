@@ -163,6 +163,16 @@ outcome and custody review with Sol for this kind of join until actual
 effect laws cover it. This evidence supports Luna for implementation and
 routine review, but does not yet justify dropping that risky-boundary check.
 
+When a native callback bypasses the ordinary dispatch loop, trace its produced
+request through the actual consumer before changing an ordinary-loop gate.
+An inline admission can own fallback custody without publishing the holder
+that scheduler materialization expects, so handing the bare request to that
+consumer produces a typed stale-request refusal. Keep eligible invocation and
+fitting settlement in the original Dispatcher loan; when canonical scheduler
+settlement is needed, promote the admission once and carry the produced
+invocation with it. Require an end-to-end producer-to-consumer law, since
+ordinary dispatch tests and successful compilation do not exercise this join.
+
 After the behavior law passes, measure the maintained workload on frozen
 ordinary and candidate products against pinned OTP. Put the CPU threshold and
 deletion stop condition in the outcome brief. A green narrow law does not
