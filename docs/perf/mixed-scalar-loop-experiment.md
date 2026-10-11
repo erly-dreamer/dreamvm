@@ -57,13 +57,16 @@ term-invocation and native-service test observations can qualify generated
 activity. The deleted ABI 3.1 candidate's activity on the full maintained row
 remains unknown.
 
-The current code-load epoch does not cover every live trace-route or profile
-change. Entry nomination samples those routes, while the original CallOnly
-path checks them on each call. Integer self-tail polling alone therefore does
-not prove equivalent admission for this loop. Retain the original tail gate
-until an equivalent live guard is proved. A scalar decrement and Move span
-after CallExt could remove intermediate callbacks, but retaining the effect,
-frame and tail boundaries leaves its whole-loop profitability unestablished.
+The previously missing live trace-route publications now advance the existing
+code-load epoch after publishing their selected-target rows; trace-pattern and
+profile publication already use that epoch. A generated loop can observe the
+same atomic at each original source poll. This closes the known route-coverage
+gap, but does not by itself qualify a general CallOnly replacement: the
+counter-specific plan must still prove the exact same-entry target and rule
+out the code-query, runtime-debugger and local-BIF intercepts. It must also
+preserve the CallOnly source and paid phase on an epoch stop. A scalar
+decrement and Move span alone would retain most of the loop boundary graph and
+does not establish whole-loop profitability.
 
 Any changed helper graph or scalar publication context needs a distinct
 private product identity and loader receipts. ABI 3.0 commits to per-site
