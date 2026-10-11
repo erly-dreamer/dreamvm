@@ -125,7 +125,8 @@ pub enum NativeCounterLoopStep {
     reason = "once-only interpreter outcomes retain their original move-only custody"
 )]
 pub enum NativeCounterLoopOutcome {
-    /// A guard or live hook declined before any operation effect.
+    /// The exact current boundary has not started. Earlier region effects,
+    /// if any, remain committed at the retained source and paid phase.
     BeforeEffect,
     /// Reduction, step, or allocation pressure stopped before an operation.
     YieldBeforeEffect,
@@ -737,6 +738,7 @@ pub struct NativeCounterLoopInvocationScope<
     escape: NativeCounterLoopInvocationEscape,
     steps: u32,
     epoch: &'services std::sync::atomic::AtomicU64,
+    effect_committed: bool,
 }
 
 impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
@@ -779,6 +781,7 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
             escape: NativeCounterLoopInvocationEscape::default(),
             steps: 0,
             epoch,
+            effect_committed: false,
         })
     }
 
@@ -820,6 +823,223 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         self.escape.into_parts()
     }
 
+    fn counter_source(
+        &self,
+        offset: usize,
+    ) -> Result<dreamvm_ir::InstructionSource, NativeLocalCallEntryRefusal> {
+        let source = dreamvm_ir::InstructionSource {
+            function: self.loan.plan.execution().source,
+            offset: dreamvm_ir::InstructionOffset::new(offset),
+        };
+        self.loan
+            .binding
+            .resolve_instruction(source)
+            .map(|_| source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)
+    }
+
+    fn mark_counter_position(
+        &mut self,
+        source: dreamvm_ir::InstructionSource,
+        paid: Option<u32>,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let index = source.offset.index();
+        self.loan
+            .binding
+            .resolve_instruction(source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let state = self
+            .loan
+            .original
+            .process
+            .native_local_call
+            .active
+            .as_mut()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if state.generation != self.loan.original.request.generation
+            || !Arc::ptr_eq(&state.owner.0, &self.loan.original.request.owner.0)
+            || state.source.function != source.function
+            || self.loan.original.published
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        self.loan.original.process.ip = index;
+        state.source = source;
+        state.resume = index as u64 + 1;
+        state.paid = paid;
+        Ok(())
+    }
+
+    fn stop_counter_boundary(
+        &mut self,
+        outcome: NativeCounterLoopOutcome,
+    ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
+        if self.escape.output.is_some() {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        self.escape.output = Some(outcome);
+        Ok(NativeCounterLoopStep::Stop)
+    }
+
+    fn counter_boundary_outcome(
+        &self,
+        interrupted: bool,
+    ) -> NativeCounterLoopOutcome {
+        match (self.effect_committed, interrupted) {
+            (false, false) => NativeCounterLoopOutcome::YieldBeforeEffect,
+            (false, true) => NativeCounterLoopOutcome::InterruptBeforeEffect,
+            (true, false) => NativeCounterLoopOutcome::YieldAfterEffect,
+            (true, true) => NativeCounterLoopOutcome::InterruptAfterEffect,
+        }
+    }
+
+    fn enter_counter_source(
+        &mut self,
+        source: dreamvm_ir::InstructionSource,
+        instruction: &Instruction,
+    ) -> Result<Option<NativeCounterLoopOutcome>, NativeLocalCallEntryRefusal> {
+        use std::sync::atomic::Ordering;
+
+        let debit = P::CostModel::cost(instruction);
+        let debit_i32 = i32::try_from(debit).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let process = &mut *self.loan.original.process;
+        let state = process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if state.generation != self.loan.original.request.generation
+            || !Arc::ptr_eq(&state.owner.0, &self.loan.original.request.owner.0)
+            || state.source.function != source.function
+            || source.function != self.loan.plan.execution().source
+            || self.loan.original.published
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let already_paid = match state.paid {
+            None => false,
+            Some(paid) if state.source == source && paid == debit => true,
+            Some(_) => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        process.ip = source.offset.index();
+        if !already_paid {
+            process.fcalls = process.fcalls.saturating_sub(debit_i32);
+        }
+        let state = process
+            .native_local_call
+            .active
+            .as_mut()
+            .expect("qualified original native holder");
+        state.source = source;
+        state.resume = source.offset.index() as u64 + 1;
+        state.paid = Some(debit);
+        self.steps = self.steps.saturating_add(1);
+        if P::ALLOW_PREEMPTION
+            && (P::YieldStrategy::should_yield(process.fcalls)
+                || self.steps >= SLOT_STEP_CAP
+                || dreamvm_gc::young_alloc_pressure())
+        {
+            return Ok(Some(self.counter_boundary_outcome(false)));
+        }
+        if self.epoch.load(Ordering::Acquire) != state.observed {
+            return Ok(Some(self.counter_boundary_outcome(true)));
+        }
+        Ok(None)
+    }
+
+    fn advance_counter_markers_to(
+        &mut self,
+        target: dreamvm_ir::InstructionSource,
+    ) -> Result<Option<NativeCounterLoopStep>, NativeLocalCallEntryRefusal> {
+        loop {
+            let current = self
+                .loan
+                .original
+                .process
+                .ip;
+            if current == target.offset.index() {
+                return Ok(None);
+            }
+            if current > target.offset.index() {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            let source = self.counter_source(current)?;
+            let instruction = self
+                .loan
+                .binding
+                .resolve_instruction(source)
+                .cloned()
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            match instruction {
+                Instruction::Label { .. } | Instruction::Line { .. } => {
+                    if let Some(outcome) = self.enter_counter_source(source, &instruction)? {
+                        return self.stop_counter_boundary(outcome).map(Some);
+                    }
+                    let next = self.counter_source(current + 1)?;
+                    self.mark_counter_position(next, None)?;
+                }
+                _ => {
+                    if let Some(outcome) = self.enter_counter_source(source, &instruction)? {
+                        return self.stop_counter_boundary(outcome).map(Some);
+                    }
+                    return self
+                        .stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect)
+                        .map(Some);
+                }
+            }
+        }
+    }
+
+    fn begin_counter_role(
+        &mut self,
+        role: dreamvm_native_statepoint::CounterLoopSiteRole,
+    ) -> Result<Option<(dreamvm_ir::InstructionSource, Instruction)>, NativeLocalCallEntryRefusal> {
+        let source = self.loan.plan.site(role);
+        if self.advance_counter_markers_to(source)?.is_some() {
+            return Ok(None);
+        }
+        let instruction = self
+            .loan
+            .binding
+            .resolve_instruction(source)
+            .cloned()
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        Ok(Some((source, instruction)))
+    }
+
+    fn charge_counter_role(
+        &mut self,
+        role: dreamvm_native_statepoint::CounterLoopSiteRole,
+        instruction: &Instruction,
+    ) -> Result<
+        Result<dreamvm_ir::InstructionSource, NativeCounterLoopStep>,
+        NativeLocalCallEntryRefusal,
+    > {
+        let source = self.loan.plan.site(role);
+        if self
+            .loan
+            .binding
+            .resolve_instruction(source)
+            .is_none_or(|actual| actual != instruction)
+        {
+            return Ok(Err(self.stop_counter_boundary(
+                NativeCounterLoopOutcome::BeforeEffect,
+            )?));
+        }
+        if let Some(outcome) = self.enter_counter_source(source, instruction)? {
+            return Ok(Err(self.stop_counter_boundary(outcome)?));
+        }
+        Ok(Ok(source))
+    }
+
+    fn complete_counter_source(
+        &mut self,
+        source: dreamvm_ir::InstructionSource,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let next = self.counter_source(source.offset.index() + 1)?;
+        self.mark_counter_position(next, None)
+    }
+
     /// Prepare the original guard and productive frame up to the fixed CallExt.
     ///
     /// Every source debit, poll, literal move, and Y-root write remains ordered
@@ -830,11 +1050,10 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         self.prepare_iteration_inner()
     }
 
-    /// Invoke the selected CallExt row exactly once from the original X bank.
+    /// Enter the selected CallExt at its exact paid source phase.
     ///
-    /// A successful fixed `ok` result stages the exact unpaid GcBif2 successor.
-    /// Any returned exception or request is retained for canonical one-shot
-    /// settlement and is never offered to ordinary CallExt replay.
+    /// Until the one-shot callback join is complete, the scope transfers this
+    /// boundary to ordinary bytecode before the BIF body runs.
     pub fn counter_call(
         &mut self,
     ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
@@ -852,13 +1071,278 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
     fn prepare_iteration_inner(
         &mut self,
     ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
-        Err(NativeLocalCallEntryRefusal::Publication)
+        use dreamvm_native_statepoint::CounterLoopSiteRole as Role;
+
+        if self.escape.output.is_some() || self.loan.original.published {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        // Unsupported or nonpositive values stay in ordinary bytecode before
+        // the guard is charged. Zero is handled without reading X0, matching
+        // the source clause even when its reference argument is invalid.
+        let count_word = match self
+            .loan
+            .original
+            .process
+            .resident_process_word(Register::X(1))
+        {
+            Ok(word) => word,
+            Err(_) => {
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+            }
+        };
+        let count = match self.loan.original.read(count_word) {
+            Ok(NativeIntegerSlot::Small(value)) if value >= 0 => value,
+            _ => {
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+            }
+        };
+
+        let entry_guard = self.loan.plan.site(Role::EntryGuard);
+        if self.advance_counter_markers_to(entry_guard)?.is_some() {
+            return Ok(NativeCounterLoopStep::Stop);
+        }
+        let instruction = self
+            .loan
+            .binding
+            .resolve_instruction(entry_guard)
+            .cloned()
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let guard_supported = match &instruction {
+            Instruction::IsEqExact { a, b, .. } => {
+                matches!(
+                    (a, b),
+                    (Operand::Register(Register::X(1)), Operand::Literal(value))
+                        | (Operand::Literal(value), Operand::Register(Register::X(1)))
+                        if matches!(value.as_ref(), ModuleValue::Small(0))
+                )
+            }
+            Instruction::SelectVal { src, cases, .. } => {
+                src == &Operand::Register(Register::X(1))
+                    && cases.len() == 1
+                    && matches!(cases.first(), Some((ModuleValue::Small(0), _)))
+            }
+            _ => false,
+        };
+        if !guard_supported {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        }
+        if let Some(outcome) = self.enter_counter_source(entry_guard, &instruction)? {
+            return self.stop_counter_boundary(outcome);
+        }
+        let is_zero = count == 0;
+        let branch_start = match &instruction {
+            Instruction::IsEqExact { fail, .. } => {
+                if is_zero {
+                    entry_guard.offset.index() + 1
+                } else {
+                    *self
+                        .loan
+                        .binding
+                        .module()
+                        .label_offsets
+                        .get(fail)
+                        .ok_or(NativeLocalCallEntryRefusal::Publication)?
+                }
+            }
+            Instruction::SelectVal { fail, cases, .. } => {
+                if is_zero {
+                    let (_, label) = cases
+                        .first()
+                        .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                    *self
+                        .loan
+                        .binding
+                        .module()
+                        .label_offsets
+                        .get(label)
+                        .ok_or(NativeLocalCallEntryRefusal::Publication)?
+                } else {
+                    *self
+                        .loan
+                        .binding
+                        .module()
+                        .label_offsets
+                        .get(fail)
+                        .ok_or(NativeLocalCallEntryRefusal::Publication)?
+                }
+            }
+            _ => return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect),
+        };
+        let branch_start = self.counter_source(branch_start)?;
+        self.mark_counter_position(branch_start, None)?;
+
+        if is_zero {
+            let Some((source, instruction)) = self.begin_counter_role(Role::ZeroResult)? else {
+                return Ok(NativeCounterLoopStep::Stop);
+            };
+            let Instruction::Move {
+                src: Operand::Literal(value),
+                dst: Register::X(0),
+            } = &instruction
+            else {
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+            };
+            let ModuleValue::Atom(atom) = value.as_ref() else {
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+            };
+            if self
+                .loan
+                .binding
+                .module()
+                .atom(*atom)
+                .is_none_or(|name| name.as_str() != "ok")
+            {
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+            }
+            if let Err(step) = self.charge_counter_role(Role::ZeroResult, &instruction)? {
+                return Ok(step);
+            }
+            let atom = self
+                .atoms
+                .intern("ok")
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            let word = dreamvm_process::ProcessTermContext::new(self.loan.original.scope)
+                .atom_word(&atom)
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            self.loan
+                .original
+                .process
+                .write_process_word(Register::X(0), word)
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+            self.complete_counter_source(source)?;
+
+            let Some((_, instruction)) = self.begin_counter_role(Role::ZeroReturn)? else {
+                return Ok(NativeCounterLoopStep::Stop);
+            };
+            if !matches!(&instruction, Instruction::Return) {
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+            }
+            if let Err(step) = self.charge_counter_role(Role::ZeroReturn, &instruction)? {
+                return Ok(step);
+            }
+            let request = self.loan.original.prepare_paid_term_return()?;
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::Return(request));
+        }
+
+        for role in [
+            Role::FrameAllocate,
+            Role::SaveCount,
+            Role::SaveReference,
+            Role::SetDelta,
+            Role::SetCounterIndex,
+        ] {
+            let Some((source, instruction)) = self.begin_counter_role(role)? else {
+                return Ok(NativeCounterLoopStep::Stop);
+            };
+            if let Err(step) = self.charge_counter_role(role, &instruction)? {
+                return Ok(step);
+            }
+            match (&instruction, role) {
+                (Instruction::Allocate { stack_need: 2, live }, Role::FrameAllocate) => {
+                    let process = &mut *self.loan.original.process;
+                    process.record_gc_live(u32::from(*live));
+                    if P::ALLOW_PREEMPTION && !dreamvm_gc::request_young_capacity(3) {
+                        return self.stop_counter_boundary(
+                            NativeCounterLoopOutcome::YieldBeforeEffect,
+                        );
+                    }
+                    process.open_y_frame(2);
+                }
+                (
+                    Instruction::Move {
+                        src: Operand::Register(Register::X(1)),
+                        dst: Register::Y(0),
+                    },
+                    Role::SaveCount,
+                ) => {
+                    let word = self
+                        .loan
+                        .original
+                        .process
+                        .resident_process_word(Register::X(1))
+                        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                    self.loan
+                        .original
+                        .process
+                        .write_process_word(Register::Y(0), word)
+                        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                }
+                (
+                    Instruction::Move {
+                        src: Operand::Register(Register::X(0)),
+                        dst: Register::Y(1),
+                    },
+                    Role::SaveReference,
+                ) => {
+                    let word = self
+                        .loan
+                        .original
+                        .process
+                        .resident_process_word(Register::X(0))
+                        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                    self.loan
+                        .original
+                        .process
+                        .write_process_word(Register::Y(1), word)
+                        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                }
+                (
+                    Instruction::Move {
+                        src: Operand::Literal(value),
+                        dst: Register::X(destination),
+                    },
+                    Role::SetDelta | Role::SetCounterIndex,
+                ) if matches!(value.as_ref(), ModuleValue::Small(1))
+                    && ((*destination == 2 && role == Role::SetDelta)
+                        || (*destination == 1 && role == Role::SetCounterIndex)) =>
+                {
+                    let word = self
+                        .loan
+                        .original
+                        .scope
+                        .small(1)
+                        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                    self.loan
+                        .original
+                        .process
+                        .write_process_word(Register::X(*destination), word)
+                        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                }
+                _ => return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect),
+            }
+            self.complete_counter_source(source)?;
+        }
+
+        let call_source = self.loan.plan.site(Role::CounterCall);
+        if let Some(step) = self.advance_counter_markers_to(call_source)? {
+            return Ok(step);
+        }
+        self.mark_counter_position(call_source, None)?;
+        Ok(NativeCounterLoopStep::Continue)
     }
 
     fn counter_call_inner(
         &mut self,
     ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
-        Err(NativeLocalCallEntryRefusal::Publication)
+        use dreamvm_native_statepoint::CounterLoopSiteRole::CounterCall;
+
+        let Some((source, instruction)) = self.begin_counter_role(CounterCall)? else {
+            return Ok(NativeCounterLoopStep::Stop);
+        };
+        let Instruction::CallExt { arity: 3, dest } = &instruction else {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        };
+        if dest.arity != 3 {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        }
+        if let Err(step) = self.charge_counter_role(CounterCall, &instruction)? {
+            return Ok(step);
+        }
+        // The selected body and canonical settlement join are the next slice.
+        // Charge this exact CallExt once, then resume ordinary bytecode before
+        // its effect. It can run the selected callback exactly once.
+        let _ = source;
+        self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect)
     }
 
     fn finish_iteration_inner(
