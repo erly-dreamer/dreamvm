@@ -70,6 +70,16 @@ bounded safe implementation and review. Keep Sol for risky custody work and
 new ABI design. This is a handoff fit observation, not a performance or general
 reliability claim.
 
+The writable-copy handoff supplied the current caller profile and requested
+one complete construction cut, without prescribing functions to edit. Luna
+located the unnecessary full-owner replacement and reused the existing tail
+transaction. Fresh Luna and Sol medium agreed on custody. Root review caught
+a partial-byte kind expectation and strengthened the retained-root law;
+execution then caught a setup assumption that tuple construction always
+relocates. Both fixes stayed in the test. This supports delegating discovery
+as well as implementation, while checking the proposed behavioral proof and
+running it before performance measurement.
+
 ## Evidence
 
 The final singleton candidate passes all three focused nextest tests across
