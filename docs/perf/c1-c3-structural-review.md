@@ -567,10 +567,13 @@ backedge. This loop is exercised by the bounded real-fixture law above. Reuse th
 and the [lowered `call_last` provenance law](../../crates/dreamvm-ir/tests/lower_tests.rs)
 rather than adding parallel initialization or lowering authorities.
 
-Further qualification must show Y0 remains a moving root through collection
-and suspension, preserve the decrement-error path, and charge and poll each
-source operation and selected BIF cost exactly once. The real guard-failure
-case is covered by the current law.
+Further qualification must preserve live X/Y roots through collection and
+suspension, the decrement-error path, and charge and poll each source
+operation and selected BIF cost exactly once. In this fixture Y0 holds the
+decremented small integer, while the heap accumulator is in X0 at the BIF
+poll and X1 at the tail poll. The short loop law therefore does not prove a
+moving heap value in Y0. The real guard-failure case is covered by the
+current law.
 Bind immutable source and selected-BIF qualification once per original loan,
 while retaining dynamic trace, intercept, breakpoint, and epoch checks on
 every `CallExt`. The self-tail edge must preserve lowered deallocate/call
