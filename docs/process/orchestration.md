@@ -91,6 +91,13 @@ refusals when binding succeeds but invocation does not. Keep shared source
 holds bounded to the affected binary build, then release independent writers
 even when the runtime law remains red.
 
+For closed-loop recovery, verify where the real wrapper nominates native
+entry before asserting operation counts or native error coverage. Preserve
+the first stop in temporary diagnostics; a later successful Return can hide
+it. Compile early to resolve actual API types, and let Luna handle mechanical
+repairs. Passing loop coverage does not justify more opcode work when paired
+CPU shows the per-site bridge still wraps ordinary semantic dispatch.
+
 For moving-heap cursors, ask fresh Luna review to prove forward progress as
 well as memory safety across collection between production-sized slices.
 The scalar cons-span review finds reachable starvation when collection
