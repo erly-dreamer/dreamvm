@@ -7209,13 +7209,36 @@ impl Scheduler {
                                                     }
                                                 },
                                             ),
-                                            None => Dispatcher::new(
-                                                interp,
-                                                home_module.as_ref(),
-                                                &slot.env.bifs.bif_table,
-                                                Some(&mut proc_ctx),
-                                            )
-                                            .run(),
+                                            None => {
+                                                let mut dispatcher = Dispatcher::new(
+                                                    interp,
+                                                    home_module.as_ref(),
+                                                    &slot.env.bifs.bif_table,
+                                                    Some(&mut proc_ctx),
+                                                );
+                                                match run_dispatcher_with_native_term_entry(
+                                                    &mut dispatcher,
+                                                    slot.env.native_executor.as_deref(),
+                                                    &slot.env.atom_table,
+                                                    slot.env.code_load_epoch.as_atomic(),
+                                                ) {
+                                                    DispatcherSlotOutcome::Interpreter(
+                                                        outcome,
+                                                    ) => outcome,
+                                                    DispatcherSlotOutcome::Native(
+                                                        result,
+                                                        native_elapsed,
+                                                    ) => {
+                                                        context_native_result = Some((
+                                                            result,
+                                                            native_elapsed,
+                                                        ));
+                                                        Err(InterpError::Yielded {
+                                                            resume_ip: interp.ip,
+                                                        })
+                                                    }
+                                                }
+                                            }
                                         };
                                         resource_registry::clear_current_process();
                                         async_bif::clear_slot_pid_only(slot.async_bif_vm_state);
