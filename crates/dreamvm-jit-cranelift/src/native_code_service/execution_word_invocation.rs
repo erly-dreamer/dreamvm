@@ -380,6 +380,8 @@ impl Scratch {
         let capacity = capacity.min(observation::capacity(
             binding
                 .binding
+                .generation
+                .as_ref()?
                 .admission
                 .as_ref()?
                 .module()
