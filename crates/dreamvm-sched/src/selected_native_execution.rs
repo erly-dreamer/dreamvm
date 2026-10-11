@@ -321,13 +321,13 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_interp::TermControlPlan,
-        callback: impl for<'services, 'source, 'loan, 'term, 'dispatch> FnOnce(
+        callback: impl for<'services, 'source, 'loan, 'term, 'native_dispatch> FnOnce(
             &mut dreamvm_interp::NativeTermControlInvocationScope<
                 'services,
                 'source,
                 'loan,
                 'term,
-                'dispatch,
+                'native_dispatch,
                 'plan,
                 crate::LatencyPolicy,
             >,
