@@ -57002,6 +57002,10 @@ pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
     bif_table: &'a dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     preemptible: bool,
+    #[cfg(test)]
+    test_inline_stateless_bif_invocations: usize,
+    #[cfg(test)]
+    test_inline_stateless_bif_direct_completions: usize,
     /// RAII guard for the dispatch-trace pid thread-local. Dropped after
     /// every other field on `Dispatcher` -- struct fields drop in
     /// declaration order, so listing this last means it tears down last,
@@ -58530,6 +58534,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             bif_table,
             proc_ctx,
             preemptible: true,
+            #[cfg(test)]
+            test_inline_stateless_bif_invocations: 0,
+            #[cfg(test)]
+            test_inline_stateless_bif_direct_completions: 0,
             _trace_pid_guard: trace_pid_guard,
         }
     }
@@ -59383,6 +59391,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                     ctx.atom_table,
                                 )
                                 .map_err(InterpError::StatelessBifDispatchFailed)?;
+                            #[cfg(test)]
+                            if request.inline_admission.is_some() && invocation.is_some() {
+                                self.test_inline_stateless_bif_invocations =
+                                    self.test_inline_stateless_bif_invocations.saturating_add(1);
+                            }
                             if let Some((target, invocation, prepared_fixed_atom)) = invocation {
                                 if self
                                     .process
@@ -59517,6 +59530,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     })();
                     match inline {
                         Ok(InlineSettlement::Direct) => {
+                            #[cfg(test)]
+                            {
+                                self.test_inline_stateless_bif_direct_completions = self
+                                    .test_inline_stateless_bif_direct_completions
+                                    .saturating_add(1);
+                            }
                             let opcode_debit = cost as i32;
                             fcalls = self.process.fcalls.saturating_sub(opcode_debit);
                             ip = ip
@@ -90652,6 +90671,90 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn real_call_ext_rootless_inline_completion_invokes_once_and_charges_once() {
+        let atoms = Arc::new(make_atom_table());
+        let bifs = BifTable::new();
+        let mut activation = TestCodeActivation::new(Arc::clone(&atoms));
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("logger_olp_probe"),
+            &bifs,
+        );
+        let name = portable.module_name().clone();
+        let module = activation.publish(
+            Arc::new(portable),
+            dreamvm_loader::LoadedModuleInfo {
+                name,
+                md5: [0; 16],
+                on_load: None,
+            },
+            None,
+        );
+        let mut table = ProcessTable::new_with_runtime_limits_in_term_domain(
+            Arc::clone(&atoms),
+            Arc::new(dreamvm_process::SpawnDefaultsStore::new()),
+            Arc::new(dreamvm_process::PendingWorkDefaultsStore::new()),
+            dreamvm_process::ProcessLimit::DEFAULT,
+            domain.clone(),
+            activation._term_owner.acquire_scheduler_lease().unwrap(),
+        );
+        let providers = ProcessBifTable::new();
+        let mut heap =
+            dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(&activation.lease, 128).unwrap();
+        let mut process = heap.with_term_scope(|scope| {
+            Process::new_in_term_scope(domain.mint_pid(1, 0).unwrap(), scope)
+        });
+        process.ip = module
+            .module()
+            .resolve_function(&erly_symbols::Atom::known("probe_monotonic_time"), 0)
+            .unwrap();
+        process.seed_activated_dispatch_module(Arc::clone(&module));
+        process.fcalls = 100;
+
+        let (final_fcalls, inline_invocations, direct_completions) =
+            heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let expected = terms
+                    .atom_word(&atoms.intern("ok").unwrap())
+                    .expect("fixture result atom belongs to the active VM");
+                let mut context = ProcessBifCtx::for_test(&mut table, &providers, &atoms);
+                context.term_context = Some(&terms);
+                let mut dispatcher = test_dispatcher::<LatencyPolicy>(
+                    &mut process,
+                    &module,
+                    &bifs,
+                    Some(&mut context),
+                )
+                .with_preemptible(false);
+                let result = dispatcher
+                    .run_slot()
+                    .expect("the real CallExt fixture returns normally");
+                assert_eq!(result, expected);
+                (
+                    dispatcher.process.fcalls,
+                    dispatcher.test_inline_stateless_bif_invocations,
+                    dispatcher.test_inline_stateless_bif_direct_completions,
+                )
+            });
+
+        assert_eq!(inline_invocations, 1, "the selected BIF body runs once");
+        assert_eq!(
+            direct_completions, 1,
+            "the rootless CallExt takes the direct completion branch"
+        );
+        assert_eq!(
+            100 - final_fcalls,
+            3,
+            "CallExt, monotonic_time/1, and Return each debit one reduction"
+        );
     }
 
     #[test]
