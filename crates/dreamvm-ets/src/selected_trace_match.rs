@@ -3458,10 +3458,7 @@ impl SelectedTraceMatchCompileWorkspace {
         &mut self,
         matcher: SelectedEtsPatternMatchWorkspace,
     ) -> bool {
-        if !self.is_completed_ets_object()
-            || !matcher.terminal
-            || !matcher.object.ets_object
-        {
+        if !self.is_completed_ets_object() || !matcher.terminal || !matcher.object.ets_object {
             return false;
         }
 
@@ -6461,8 +6458,7 @@ mod tests {
             .capacity();
         let owner_capacity = first_program.ets_node_owners.capacity();
         let pattern = synthetic_ets_program(vec![atom("_")], true);
-        let mut matcher =
-            SelectedEtsPatternMatchWorkspace::new(pattern, first_program).unwrap();
+        let mut matcher = SelectedEtsPatternMatchWorkspace::new(pattern, first_program).unwrap();
         assert!(resume_object_match(&mut matcher));
 
         assert!(compiler.recycle_completed_ets_object(matcher));
@@ -6490,8 +6486,7 @@ mod tests {
         let shared_program = resume_object_compile(&mut shared_compiler);
         let observer = Arc::clone(&shared_program);
         let pattern = synthetic_ets_program(vec![atom("_")], true);
-        let mut matcher =
-            SelectedEtsPatternMatchWorkspace::new(pattern, shared_program).unwrap();
+        let mut matcher = SelectedEtsPatternMatchWorkspace::new(pattern, shared_program).unwrap();
         assert!(resume_object_match(&mut matcher));
         assert!(!shared_compiler.recycle_completed_ets_object(matcher));
         assert_eq!(observer.node_count(), 1);
