@@ -1721,6 +1721,32 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Ok(NativeTermOperationDispatchOutcome::Handoff { pending: None });
         }
         if success_ip != Some(ip) && failure_ip != Some(ip) {
+            let unsealed_failure_ip = if failure_ip.is_none() {
+                match (operation, instruction) {
+                    (Operation::IsInteger, Instruction::IsInteger { fail, .. })
+                    | (Operation::IsGe, Instruction::IsGe { fail, .. })
+                    | (Operation::GcBif2, Instruction::GcBif2 { fail, .. })
+                        if *fail != Label::NO_FAIL =>
+                    {
+                        resolve_label(module.module(), *fail).ok()
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let is_original_function_target = unsealed_failure_ip == Some(ip)
+                && matches!(
+                    module.module().instructions.get(ip),
+                    Some(Instruction::FuncInfo { .. })
+                );
+            if is_original_function_target {
+                // This operation completed on its exact original fail label,
+                // but that destination is outside the sealed native suffix.
+                // Continue through ordinary dispatch from the published
+                // target without retrying the guard or BIF.
+                return Ok(NativeTermOperationDispatchOutcome::Handoff { pending: None });
+            }
             return Ok(NativeTermOperationDispatchOutcome::Pending(
                 InterpError::MalformedLexicalOperand,
             ));

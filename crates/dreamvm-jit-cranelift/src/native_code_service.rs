@@ -3865,7 +3865,7 @@ mod tests {
             .prepare_selected_direct_entry(run, &[Term::Integer(3), accumulator.clone()])
             .expect("real self-tail loop entry");
         let pid = scheduler
-            .try_spawn_activated_boot_driver(activated, entry)
+            .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
             .expect("ordinary boot entry");
 
         execution_word_invocation::observation::begin_term(source, entry_ip, 2);
@@ -3916,6 +3916,66 @@ mod tests {
         assert_eq!(
             operations.dispatcher_operation_handoffs, 0,
             "the loop body does not escape between same-function iterations: {operations:?}"
+        );
+
+        let bad_entry = scheduler
+            .prepare_selected_direct_entry(
+                run,
+                &[Term::Atom(Atom::known("not_an_integer")), accumulator],
+            )
+            .expect("real guard-failure entry");
+        let bad_pid = scheduler
+            .try_spawn_activated_boot_driver(activated, bad_entry)
+            .expect("ordinary guard-failure boot entry");
+        execution_word_invocation::observation::begin_term(source, entry_ip, 2);
+        crate::execution_word_lowering::term_invocation::test_observation::begin();
+        let mut guard_failed = false;
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Abnormal(reason), _)
+                    if owner == bad_pid =>
+                {
+                    let reason = dreamvm_etf::owned_to_etf(reason).expect("guard failure reason");
+                    let Term::Tuple(fields) = reason else {
+                        panic!("function_clause reason shape")
+                    };
+                    assert_eq!(
+                        fields.first(),
+                        Some(&Term::Atom(Atom::known("function_clause")))
+                    );
+                    guard_failed = true;
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == bad_pid => {
+                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                    else {
+                        panic!("real guard failure terminal: {error:?}")
+                    };
+                    let (_, _, reason, _) = exception.into_parts();
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(reason).expect("guard failure reason"),
+                        Term::Atom(Atom::known("function_clause"))
+                    );
+                    guard_failed = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            guard_failed,
+            "ordinary guard failure reaches function_clause"
+        );
+        let term = execution_word_invocation::observation::snapshot();
+        assert_eq!(
+            term.term_calls, 1,
+            "native guard attempt retains one original invocation: {term:?}"
+        );
+        let operations =
+            crate::execution_word_lowering::term_invocation::test_observation::snapshot();
+        assert!(
+            operations.dispatcher_operation_handoffs > 0,
+            "the exact out-of-plan guard failure hands off once: {operations:?}"
         );
     }
 
