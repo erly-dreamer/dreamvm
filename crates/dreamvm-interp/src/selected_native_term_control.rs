@@ -1066,6 +1066,51 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         self.mark_counter_position(next, None)
     }
 
+    fn counter_call_has_live_hooks(
+        &self,
+        sessions: &dreamvm_trace::registry::SessionMap,
+    ) -> bool {
+        let process = &*self.loan.original.process;
+        if process.trace_flags & dreamvm_trace::flags::TRACE_CALLS != 0
+            || process.save_calls_depth.is_some()
+            || process.selected_call_trace.is_some()
+            || process.selected_completed_call_trace_entry.is_some()
+        {
+            return true;
+        }
+
+        let covers_counter_call = |key: &dreamvm_trace::registry::MfaKey| {
+            (key.module == "counters" || key.module == "$all$")
+                && (key.function == "add" || key.function == "$all$")
+                && (key.arity == 3 || key.arity == u32::MAX)
+        };
+        sessions.0.values().any(|registry| {
+            registry.meta_patterns.keys().any(covers_counter_call)
+                || (registry
+                    .selected_tracees
+                    .get(&process.pid)
+                    .is_some_and(|(flags, _, _)| {
+                        flags & dreamvm_trace::flags::TRACE_CALLS != 0
+                    })
+                    && (registry.local_patterns.keys().any(covers_counter_call)
+                        || registry.patterns.keys().any(covers_counter_call)))
+        }) || self
+            ._vm_registries
+            .sessions_with_call_count
+            .load(std::sync::atomic::Ordering::Relaxed)
+            != 0
+            || self
+                ._vm_registries
+                .sessions_with_call_time
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+            || self
+                ._vm_registries
+                .sessions_with_call_memory
+                .load(std::sync::atomic::Ordering::Relaxed)
+                != 0
+    }
+
     /// Prepare the original guard and productive frame up to the fixed CallExt.
     ///
     /// Every source debit, poll, literal move, and Y-root write remains ordered
@@ -1078,8 +1123,10 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
 
     /// Enter the selected CallExt at its exact paid source phase.
     ///
-    /// Until the one-shot callback join is complete, the scope transfers this
-    /// boundary to ordinary bytecode before the BIF body runs.
+    /// The exact loaded BIF runs once through the original stateless holder.
+    /// Its ordinary fixed `ok` result is consumed and the same holder storage
+    /// is recycled for the next generated iteration. Other callback outcomes
+    /// transfer their original one-shot invocation to canonical settlement.
     pub fn counter_call(&mut self) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
         self.counter_call_inner()
     }
@@ -1359,17 +1406,180 @@ impl<'services, 'scope, 'loan, 'heap, 'plan, 'table, P: SchedulingPolicy>
         let Instruction::CallExt { arity: 3, dest } = &instruction else {
             return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
         };
-        if dest.arity != 3 {
+        if dest.arity != 3
+            || dest.bif_ref() != Some(self.loan.bif)
+            || dest.process_bif_index().is_some()
+            || self.loan.table.requires_wrapper(self.loan.bif)
+        {
             return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
         }
         if let Err(step) = self.charge_counter_role(CounterCall, &instruction)? {
             return Ok(step);
         }
-        // The selected body and canonical settlement join are the next slice.
-        // Charge this exact CallExt once, then resume ordinary bytecode before
-        // its effect. It can run the selected callback exactly once.
-        let _ = source;
-        self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect)
+        let vm = self._vm_registries;
+        let trace_sessions = vm
+            .trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if self.counter_call_has_live_hooks(&trace_sessions) {
+            drop(trace_sessions);
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+        }
+
+        // `counters` is outside the fixed ordered-intercept module set. Keep
+        // the static-row, wrapper, trace and save-calls checks above at the
+        // original CallExt boundary before creating the ordinary holder.
+        let ok_atom = self
+            .loan
+            .table
+            .selected_nonreplayable_fixed_return_atom(self.loan.bif)
+            .filter(|atom| atom.as_str() == "ok")
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let ok_word = dreamvm_process::ProcessTermContext::new(self.loan.original.scope)
+            .atom_word(&ok_atom)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+
+        let lender = self.loan.original.request.owner.shared_dispatch_borrow();
+        let operands = [
+            Operand::Register(Register::X(0)),
+            Operand::Register(Register::X(1)),
+            Operand::Register(Register::X(2)),
+        ];
+        let request = match self.loan.original.process.prepare_resident_stateless_bif_operands(
+            self.loan.bif,
+            ResidentStatelessBifSite::CallExt,
+            Register::X(0),
+            Label::NO_FAIL,
+            false,
+            lender.shared(),
+            &operands,
+            None,
+        ) {
+            Err(InterpError::StatelessBifDispatchRequested { request }) => request,
+            Err(error) => {
+                drop(trace_sessions);
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(error));
+            }
+            Ok(()) => {
+                drop(trace_sessions);
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::BeforeEffect);
+            }
+        };
+        if request.target() != ResidentBifTarget::Stateless(self.loan.bif)
+            || request.site() != ResidentStatelessBifSite::CallExt
+            || request.destination != Register::X(0)
+            || request.fail != Label::NO_FAIL
+            || request.tail
+            || !request.literal_slots().is_empty()
+        {
+            drop(trace_sessions);
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
+                InterpError::StatelessBifDispatchRequested { request },
+            ));
+        }
+        let process = &mut *self.loan.original.process;
+        let target = match process.prepare_resident_stateless_bif(&request) {
+            Ok(target) => target,
+            Err(failure) => {
+                drop(trace_sessions);
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
+                    InterpError::StatelessBifDispatchFailed(failure),
+                ));
+            }
+        };
+        let invocation = match process.invoke_resident_stateless_bif(
+            target,
+            self.loan.original.scope,
+            self.loan.table,
+            Some(ok_atom),
+        ) {
+            Ok(invocation) => invocation,
+            Err(failure) => {
+                // The exact selected row cannot return a dispatch refusal
+                // after its counter update. Treat an unexpected refusal as a
+                // terminal dispatch failure, never as permission to replay.
+                drop(trace_sessions);
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
+                    InterpError::StatelessBifDispatchFailed(failure),
+                ));
+            }
+        };
+        // A returned callback outcome is already post-effect for this
+        // nonreplayable row, including exception, trap, and retained
+        // outcomes. Every such outcome must leave at the exact successor
+        // source and settle from this invocation without replaying CallExt.
+        self.effect_committed = true;
+        drop(trace_sessions);
+
+        let successful_return = matches!(
+            &invocation,
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(atom),
+                retained_pins,
+            } if atom.as_str() == "ok" && retained_pins.is_empty()
+        );
+        if !successful_return {
+            self.mark_counter_position(
+                self.counter_source(source.offset.index() + 1)?,
+                None,
+            )?;
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
+                InterpError::StatelessBifSettlementReady {
+                    request,
+                    invocation,
+                },
+            ));
+        }
+
+        let owner = process
+            .resident_stateless_bif
+            .take()
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let vacant = match owner.try_retire_counter_loop_success(
+            request.generation,
+            self.loan.bif,
+            source.offset.index(),
+            &lender,
+        ) {
+            Ok(vacant) => vacant,
+            Err(owner) => {
+                process.resident_stateless_bif = Some(owner);
+                self.mark_counter_position(
+                    self.counter_source(source.offset.index() + 1)?,
+                    None,
+                )?;
+                return self.stop_counter_boundary(NativeCounterLoopOutcome::Pending(
+                    InterpError::StatelessBifSettlementReady {
+                        request,
+                        invocation,
+                    },
+                ));
+            }
+        };
+        process.stateless_vacant = Some(vacant);
+        process
+            .write_process_word(Register::X(0), ok_word)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+
+        let successor = self.counter_source(source.offset.index() + 1)?;
+        self.mark_counter_position(successor, None)?;
+        use std::sync::atomic::Ordering;
+        let active = process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        if P::ALLOW_PREEMPTION
+            && (P::YieldStrategy::should_yield(process.fcalls)
+                || self.steps >= SLOT_STEP_CAP
+                || dreamvm_gc::young_alloc_pressure())
+        {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::YieldAfterEffect);
+        }
+        if self.epoch.load(Ordering::Acquire) != active.observed {
+            return self.stop_counter_boundary(NativeCounterLoopOutcome::InterruptAfterEffect);
+        }
+        Ok(NativeCounterLoopStep::Continue)
     }
 
     fn finish_iteration_inner(

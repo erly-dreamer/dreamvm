@@ -61,6 +61,40 @@ impl ResidentStatelessBifOwner {
     ) -> Result<StatelessVacantStorage, Self> {
         self.try_retire_nonfinal_qualified(|owner| owner.same_dispatch_owner(lender))
     }
+
+    /// Recycle the exact plain CallExt holder after one selected counter
+    /// callback returned its fixed `ok` atom. The caller has consumed that
+    /// one-shot callback terminal and accepted the result; this method only
+    /// returns the existing holder and argument backing to the original
+    /// process when every retirement invariant still holds.
+    pub(super) fn try_retire_counter_loop_success(
+        self,
+        generation: core::num::NonZeroU64,
+        bif: dreamvm_term::BifRef,
+        resume_ip: usize,
+        lender: &ExecutionModuleDispatchBorrow,
+    ) -> Result<StatelessVacantStorage, Self> {
+        let Some(holder) = self.0.first() else {
+            return Err(self);
+        };
+        if holder.generation != generation
+            || holder.resume_ip != resume_ip
+            || holder.target != ResidentBifTarget::Stateless(bif)
+            || holder.site != ResidentStatelessBifSite::CallExt
+            || holder.destination != Register::X(0)
+            || holder.fail != Label::NO_FAIL
+            || holder.tail
+            || holder.arguments.len() != 3
+            || !holder.literals_ready
+            || !holder.owner.same_dispatch_owner(lender)
+            || holder.terminal.is_some()
+            || holder.exception.is_some()
+            || holder.once_terminal.is_some()
+        {
+            return Err(self);
+        }
+        self.try_retire_nonfinal_dispatch(lender)
+    }
     fn try_retire_nonfinal_qualified(
         self,
         same_lender: impl FnOnce(&ExecutionModuleDispatchBorrow) -> bool,
