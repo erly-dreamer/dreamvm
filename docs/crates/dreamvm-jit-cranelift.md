@@ -45,10 +45,11 @@ bounded service directory with one weak-callable generation owner and multiple
 exact artifact views when needed. The owner consumes the sole generation
 admission; each later view reserves its own metadata and revalidates that
 admission against the paired service and live route. Only active invocation
-retains an ordinary callable lease. This owner/view recovery is not yet
-implemented: current `NativeCodeService` stores one `SelectedBinding` per
-admission, so distinct artifacts cannot share one generation admission. The
-code-server revalidation API is available for the later-view path. The direct
+retains an ordinary callable lease. `NativeCodeService` now stores one
+generation admission owner beneath distinct exact artifact views and
+revalidates the retained admission when adding a view. The focused multi-view
+laws and independent lifetime review are pending, so this source cut is not
+qualified yet. The direct
 `execution-word-jit` feature compiles the private resident execution bridge and
 fresh paired factory. It is the bounded default candidate under ADR 0053;
 the same-source measurement is qualified and integrated acceptance is pending.
@@ -56,12 +57,10 @@ the same-source measurement is qualified and integrated acceptance is pending.
 Portable literal coordinates already remain pointer-free until an exact
 activated module binds them for the legacy product.
 
-ABI 3.1 remains closed for runtime binding. The current cold-product lookup
-groups ABI 3.0 and ABI 3.1 by major version, and its entry lookup treats every
-non-ABI-3.0 product as the integer product. Exact product identity and the
-original range bounds must be retained before any future route can open. The
-default scalar external-caller park and re-entry path exists, but its
-qualification remains open under ADR 0053.
+ABI 3.1 remains closed for runtime binding. Cold observation lookup now uses
+exact product identity and product-specific source entries; its focused laws
+are pending verification. The default scalar external-caller park and
+re-entry path exists, but its qualification remains open under ADR 0053.
 
 The execution-word compiler emits complete fused small-integer recursion
 bodies and cold publication operations for the existing recursion selection.
@@ -1805,9 +1804,8 @@ an owned sealed artifact; it grants no invocation or generation authority.
 
 ### Selected shared artifacts and exact generation binding contract
 
-The following is the selected owner/view contract. The current service
-implementation still creates one admission owner per artifact binding, so
-multi-artifact recovery remains pending.
+The following is the selected owner/view contract, now present in service
+source. Focused checks and independent lifetime review remain pending.
 
 A shared selected owner retains the original statepoint packet and sole safely
 loaded text owner. Its physical accounting ends only after its final holder

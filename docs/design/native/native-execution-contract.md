@@ -9,11 +9,13 @@ scheduled execution consumes the production C3 `RunLease` and selected C1
 heap and roots. Integrated native acceptance and performance recovery remain
 open. The selected P4 contract gives each generation one service-owned
 admission owner with exact artifact views beneath it. Current service code
-still consumes one generation admission for each artifact binding, so the
-shared owner and view recovery is not implemented yet. ABI 3.1 remains closed,
-and the ABI 3.0/3.1 cold policy still groups products by major version. The
-default scalar external-caller park and re-entry route exists, but its
-qualification remains open under ADR 0053.
+now retains one admission owner and exact artifact views, with later view
+attachments revalidated through the code server. This source change and its
+multi-view laws are still unqualified pending focused checks and independent
+review. ABI 3.1 remains closed. Cold observations now retain exact product
+identity; their focused laws also await verification. The default scalar
+external-caller park and re-entry route exists, but its qualification remains
+open under ADR 0053.
 ADR 0054 separately selects the scoped term-control product; its source plan
 and physical producer are implemented, with actual invocation pending.
 The [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md)
@@ -113,8 +115,8 @@ and the retained committed seal. The selected service owns the binding
 directory and one admission owner per exact generation. Its construction
 pairing cannot query or extract that seal. An idle admission retains no
 callable activation count. Every executable product still needs its own
-statepoint and literal/material-owner qualification. Current service code
-does not yet share one admission owner across distinct artifact bindings.
+statepoint and literal/material-owner qualification. The current owner/view
+source path is not yet qualified by its focused checks and independent review.
 The private consumer validates the unpublished draft into a declared
 `TextArtifactDescriptor`, then joins every field to the closed `TextArtifact`
 and actual maps. It moves both maps and the final-owner terminal into one outer
@@ -325,9 +327,9 @@ narrow seal/open boundary.
 | Consume open | Revalidate binding table, VM, generation owner, callable route, product, runtime fingerprints, and provider prefixes, then atomically publish the complete exact view and its entry/context pair | A stale result may retain text but cannot publish; the token is consumed or abandoned once |
 | Execute and purge | Entry consumes production `RunLease`; every active, helper, exit, statepoint, parent, and suspended use owns the required binding lease. Yield returns the run lease before publication, and resume consumes a fresh one. The code server closes generation admission before the service closes the binding and waits for leases | Text retires only after all activation- and continuation-owned binding leases and text leases are gone |
 
-Scheduler-owned native execution acceptance remains open, and the current
-service binding path does not yet implement the selected shared generation
-owner and exact artifact views. Single and batch load routes prevalidate staged
+Scheduler-owned native execution acceptance remains open while the new shared
+generation-owner and exact artifact-view source path is reviewed. Single and
+batch load routes prevalidate staged
 tokens and reserve exact generation records, container capacity, and
 complete-batch metadata before opening NIF resource rows or performing the
 first interpreter mutation. A precommit failure rolls

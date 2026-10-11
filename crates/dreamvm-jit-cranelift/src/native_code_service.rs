@@ -273,8 +273,10 @@ impl StorePhysicalAccounting {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct BuildProductAccountingSnapshot {
-    binding_metadata_bytes_created: u64,
-    binding_metadata_bytes_released: u64,
+    generation_owner_metadata_bytes_created: u64,
+    generation_owner_metadata_bytes_released: u64,
+    binding_view_metadata_bytes_created: u64,
+    binding_view_metadata_bytes_released: u64,
     saturated: bool,
     products_created: u64,
     products_released: u64,
@@ -328,19 +330,36 @@ impl BuildProductAccounting {
         );
     }
 
-    fn record_binding_creation(&self, bytes: u64) {
+    fn record_generation_owner_creation(&self, bytes: u64) {
         let mut snapshot = lock(&self.snapshot);
         add_product_accounting(
             &mut snapshot,
-            |state| &mut state.binding_metadata_bytes_created,
+            |state| &mut state.generation_owner_metadata_bytes_created,
             bytes,
         );
     }
-    fn record_binding_release(&self, bytes: u64) {
+    fn record_generation_owner_release(&self, bytes: u64) {
         let mut snapshot = lock(&self.snapshot);
         add_product_accounting(
             &mut snapshot,
-            |state| &mut state.binding_metadata_bytes_released,
+            |state| &mut state.generation_owner_metadata_bytes_released,
+            bytes,
+        );
+    }
+
+    fn record_binding_view_creation(&self, bytes: u64) {
+        let mut snapshot = lock(&self.snapshot);
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.binding_view_metadata_bytes_created,
+            bytes,
+        );
+    }
+    fn record_binding_view_release(&self, bytes: u64) {
+        let mut snapshot = lock(&self.snapshot);
+        add_product_accounting(
+            &mut snapshot,
+            |state| &mut state.binding_view_metadata_bytes_released,
             bytes,
         );
     }
@@ -548,27 +567,15 @@ fn cold_product_range(
     arity: u32,
     product: dreamvm_native_code::NativeExecutionProduct,
 ) -> core::ops::Range<usize> {
-    let key = (source, entry_ip, arity, product.abi_version().major());
+    let key = (source, entry_ip, arity, product);
     let start = entries.partition_point(|slot| {
-        slot.as_ref().is_some_and(|row| {
-            (
-                row.source,
-                row.entry_ip,
-                row.arity,
-                row.product().abi_version().major(),
-            ) < key
-        })
+        slot.as_ref()
+            .is_some_and(|row| (row.source, row.entry_ip, row.arity, row.product()) < key)
     });
     let end = start
         + entries[start..].partition_point(|slot| {
-            slot.as_ref().is_some_and(|row| {
-                (
-                    row.source,
-                    row.entry_ip,
-                    row.arity,
-                    row.product().abi_version().major(),
-                ) <= key
-            })
+            slot.as_ref()
+                .is_some_and(|row| (row.source, row.entry_ip, row.arity, row.product()) <= key)
         });
     start..end
 }
@@ -579,9 +586,39 @@ enum BindingSlot {
     Owned(Arc<SelectedBinding>),
     Retiring,
 }
+struct GenerationBindingOwner {
+    admission: Option<dreamvm_code_server::NativeGenerationAdmissionLease>,
+    control_bytes: u64,
+    accounting: BuildProductAccounting,
+    retirement: Mutex<Option<Arc<ServiceInner>>>,
+}
+impl GenerationBindingOwner {
+    fn arm_retirement(&self, inner: Arc<ServiceInner>) {
+        let mut retirement = lock(&self.retirement);
+        if let Some(existing) = retirement.as_ref() {
+            assert!(
+                Arc::ptr_eq(existing, &inner),
+                "one owner retires in its service"
+            );
+            return;
+        }
+        *retirement = Some(inner);
+    }
+}
+impl Drop for GenerationBindingOwner {
+    fn drop(&mut self) {
+        drop(self.admission.take());
+        self.accounting
+            .record_generation_owner_release(self.control_bytes);
+        if let Some(inner) = lock(&self.retirement).take() {
+            let mut state = lock(&inner.state);
+            state.release_binding_metadata(self.control_bytes);
+        }
+    }
+}
 struct SelectedBinding {
     artifact: Option<Arc<SelectedArtifactOwner>>,
-    admission: Option<dreamvm_code_server::NativeGenerationAdmissionLease>,
+    generation: Option<Arc<GenerationBindingOwner>>,
     slot: usize,
     control_bytes: u64,
     accounting: BuildProductAccounting,
@@ -596,9 +633,12 @@ impl SelectedBinding {
 }
 impl Drop for SelectedBinding {
     fn drop(&mut self) {
-        drop(self.admission.take());
         drop(self.artifact.take());
-        self.accounting.record_binding_release(self.control_bytes);
+        // The generation owner must release its metadata before the last view
+        // releases the retiring slot and lets service close finish.
+        drop(self.generation.take());
+        self.accounting
+            .record_binding_view_release(self.control_bytes);
         if let Some(inner) = lock(&self.retirement).take() {
             let mut state = lock(&inner.state);
             state.release_binding_slot(self.slot, self.control_bytes);
@@ -616,9 +656,12 @@ impl CodeBindingLease {
         callable: &dreamvm_code_server::CallableGenerationLease,
     ) -> bool {
         self.binding
+            .generation
+            .as_ref()
+            .expect("live binding generation owner")
             .admission
             .as_ref()
-            .expect("live binding admission")
+            .expect("live generation admission")
             .matches_callable_activation(callable)
     }
 }
@@ -626,15 +669,24 @@ struct BindingOpen {
     identity: AdmissionIdentity,
     inner: Arc<ServiceInner>,
     artifact: Arc<SelectedArtifactOwner>,
+    generation: Option<Arc<GenerationBindingOwner>>,
     slot: usize,
-    bytes: u64,
+    owner_bytes: u64,
+    view_bytes: u64,
     committed: bool,
 }
 impl Drop for BindingOpen {
     fn drop(&mut self) {
         if !self.committed {
+            // An unpublished owner keeps its reservation in this open. An
+            // existing owner may be the final reference only after close has
+            // extracted and armed its published views.
+            drop(self.generation.take());
             let mut state = lock(&self.inner.state);
-            state.release_binding_slot(self.slot, self.bytes);
+            if self.owner_bytes != 0 {
+                state.release_binding_metadata(self.owner_bytes);
+            }
+            state.release_binding_slot(self.slot, self.view_bytes);
         }
     }
 }
@@ -915,6 +967,22 @@ impl StoreState {
                 entry.identity.source == source
                     && entry.identity.canonical.is_some()
                     && entry.identity.term_head == Some((entry_ip, arity))
+            })
+        })
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn find_counter_loop_head(
+        &self,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<usize> {
+        self.entries.iter().position(|slot| {
+            slot.as_ref().is_some_and(|entry| {
+                entry.identity.source == source
+                    && entry.identity.canonical.is_some()
+                    && entry.identity.counter_loop_head == Some((entry_ip, arity))
             })
         })
     }
@@ -1307,6 +1375,10 @@ impl StoreState {
             }
             _ => panic!("only an open or extracted binding releases its slot"),
         }
+        self.release_binding_metadata(bytes);
+    }
+
+    fn release_binding_metadata(&mut self, bytes: u64) {
         self.reservation = self
             .reservation
             .release_binding_metadata(bytes)
@@ -1523,6 +1595,11 @@ impl ServiceInner {
             (bindings, state.begin_close())
         };
         for binding in bindings {
+            binding
+                .generation
+                .as_ref()
+                .expect("admitted view retains its generation owner")
+                .arm_retirement(Arc::clone(self));
             binding.arm_retirement(Arc::clone(self));
             drop(binding);
         }
@@ -2157,12 +2234,18 @@ impl NativeCodeService {
             return false;
         }
         #[cfg(feature = "scoped-term-control-jit")]
-        let source_slot =
-            if product == dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 {
-                state.find_term_head(source, entry_ip, arity)
-            } else {
+        let source_slot = match product {
+            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                 state.find_entry(source)
-            };
+            }
+            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
+                state.find_term_head(source, entry_ip, arity)
+            }
+            dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31 => {
+                state.find_counter_loop_head(source, entry_ip, arity)
+            }
+            dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
+        };
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let source_slot = state.find_entry(source);
         let source_status =
@@ -2417,29 +2500,48 @@ impl NativeCodeService {
             if counter_loop_key.is_some() && artifact.counter_loop_packet().is_none() {
                 return Err(Error::Unavailable);
             }
+            let mut generation = None;
             for slot in &state.bindings {
-                if let BindingSlot::Owned(binding) = slot
-                    && binding
-                        .artifact
-                        .as_ref()
-                        .is_some_and(|owned| Arc::ptr_eq(owned, &artifact))
-                    && binding
-                        .admission
-                        .as_ref()
-                        .expect("live exact admission")
-                        .matches_callable_activation(callable)
+                let BindingSlot::Owned(binding) = slot else {
+                    continue;
+                };
+                let owner = binding
+                    .generation
+                    .as_ref()
+                    .expect("admitted binding view retains its generation owner");
+                if !owner
+                    .admission
+                    .as_ref()
+                    .expect("live generation admission")
+                    .matches_callable_activation(callable)
+                {
+                    continue;
+                }
+                if binding
+                    .artifact
+                    .as_ref()
+                    .is_some_and(|owned| Arc::ptr_eq(owned, &artifact))
                 {
                     return Ok(CodeBindingLease {
                         binding: Arc::clone(binding),
                     });
                 }
+                generation = Some(Arc::clone(owner));
+                break;
             }
             let slot = state
                 .bindings
                 .iter()
                 .position(|slot| matches!(slot, BindingSlot::Free))
                 .ok_or(Error::Capacity)?;
-            let bytes = u64::try_from(size_of::<SelectedBinding>()).map_err(|_| Error::Capacity)?;
+            let owner_bytes = if generation.is_some() {
+                0
+            } else {
+                u64::try_from(size_of::<GenerationBindingOwner>()).map_err(|_| Error::Capacity)?
+            };
+            let view_bytes =
+                u64::try_from(size_of::<SelectedBinding>()).map_err(|_| Error::Capacity)?;
+            let bytes = owner_bytes.checked_add(view_bytes).ok_or(Error::Capacity)?;
             let reservation = state
                 .reservation
                 .reserve_binding_metadata(state.limits, bytes)
@@ -2450,8 +2552,10 @@ impl NativeCodeService {
                 identity,
                 inner: Arc::clone(&self.inner),
                 artifact,
+                generation,
                 slot,
-                bytes,
+                owner_bytes,
+                view_bytes,
                 committed: false,
             }
         };
@@ -2464,16 +2568,39 @@ impl NativeCodeService {
             drop(refusal.request);
             Error::Generation(refusal.reason)
         };
-        let claim = code_server
-            .prepare_native_generation_binding(callable, pairing.prepare_generation_join())
-            .map_err(reject)?;
-        let admission = code_server
-            .finish_native_generation_binding(claim)
-            .map_err(reject)?;
-        if !admission.matches_callable_activation(callable) {
-            return Err(Error::Source);
-        }
         let mut open = open;
+        if let Some(generation) = open.generation.as_ref() {
+            let admission = generation
+                .admission
+                .as_ref()
+                .expect("retained generation owner has its admission");
+            code_server
+                .revalidate_native_generation_admission(
+                    callable,
+                    admission,
+                    pairing.prepare_generation_join(),
+                )
+                .map_err(reject)?;
+        } else {
+            let claim = code_server
+                .prepare_native_generation_binding(callable, pairing.prepare_generation_join())
+                .map_err(reject)?;
+            let admission = code_server
+                .finish_native_generation_binding(claim)
+                .map_err(reject)?;
+            if !admission.matches_callable_activation(callable) {
+                return Err(Error::Source);
+            }
+            self.inner
+                .product_accounting
+                .record_generation_owner_creation(open.owner_bytes);
+            open.generation = Some(Arc::new(GenerationBindingOwner {
+                admission: Some(admission),
+                control_bytes: open.owner_bytes,
+                accounting: self.inner.product_accounting.clone(),
+                retirement: Mutex::new(None),
+            }));
+        }
         let mut state = lock(&self.inner.state);
         if state.lifecycle != ServiceLifecycle::Open {
             return Err(Error::Closed);
@@ -2492,16 +2619,17 @@ impl NativeCodeService {
         }
         let binding = Arc::new(SelectedBinding {
             artifact: Some(Arc::clone(&open.artifact)),
-            admission: Some(admission),
+            generation: open.generation.take(),
             slot: open.slot,
-            control_bytes: open.bytes,
+            control_bytes: open.view_bytes,
             accounting: self.inner.product_accounting.clone(),
             retirement: Mutex::new(None),
         });
         self.inner
             .product_accounting
-            .record_binding_creation(open.bytes);
+            .record_binding_view_creation(open.view_bytes);
         state.bindings[open.slot] = BindingSlot::Owned(Arc::clone(&binding));
+        open.owner_bytes = 0;
         open.committed = true;
         drop(state);
         Ok(CodeBindingLease { binding })
@@ -3870,45 +3998,130 @@ mod tests {
             .server
             .admit_current_module(&module_name)
             .expect("ordinary exact-generation callable admission");
-        // The native generation authority issues one binding grant per
-        // callable generation. Both candidate products remain indexed above,
-        // but one real generation selects one exact key.
-        let (identity, commitment) = selections
-            .into_iter()
-            .next()
-            .expect("both exact source-head products were retained");
-        let key = identity
+        // One native generation owner retains the sole grant while distinct
+        // exact artifact views select their own keys and packets.
+        let mut selections = selections.into_iter();
+        let (first_identity, first_commitment) =
+            selections.next().expect("first source-head product");
+        let (second_identity, second_commitment) =
+            selections.next().expect("second source-head product");
+        let first_key = first_identity
             .canonical
-            .expect("ABI 3.1 identity has its canonical artifact key");
-        let binding = service
+            .expect("first ABI 3.1 identity has its canonical artifact key");
+        let second_key = second_identity
+            .canonical
+            .expect("second ABI 3.1 identity has its canonical artifact key");
+        let first = service
             .bind_counter_loop_callable_head(
                 &mut harness.server,
                 &callable,
                 entry_ip,
                 head.arity,
-                key,
+                first_key,
             )
-            .expect("exact canonical identity selects its own ABI 3.1 product");
-        assert!(binding.matches_activation(&callable));
-        let artifact = binding
+            .expect("first exact canonical identity selects its ABI 3.1 product");
+        let mut foreign = real_binding_harness(&plan);
+        let before_foreign_view = service.snapshot();
+        assert!(matches!(
+            service.bind_counter_loop_callable_head(
+                &mut foreign.server,
+                &callable,
+                entry_ip,
+                head.arity,
+                second_key,
+            ),
+            Err(SelectedBindingError::Generation(
+                dreamvm_code_server::NativeGenerationBindingRejection::ForeignService
+            ))
+        ));
+        let after_foreign_view = service.snapshot();
+        assert_eq!(
+            after_foreign_view.reservation,
+            before_foreign_view.reservation
+        );
+        assert_eq!(
+            after_foreign_view.product_accounting,
+            before_foreign_view.product_accounting
+        );
+        let second = service
+            .bind_counter_loop_callable_head(
+                &mut harness.server,
+                &callable,
+                entry_ip,
+                head.arity,
+                second_key,
+            )
+            .expect("second exact canonical identity adds a view to the generation owner");
+        assert!(first.matches_activation(&callable));
+        assert!(second.matches_activation(&callable));
+        assert!(!Arc::ptr_eq(&first.binding, &second.binding));
+        assert!(
+            Arc::ptr_eq(
+                first.binding.generation.as_ref().unwrap(),
+                second.binding.generation.as_ref().unwrap()
+            ),
+            "exact artifacts share one generation owner"
+        );
+        let first_artifact = first
             .binding
             .artifact
             .as_ref()
-            .expect("binding retains its selected artifact owner");
+            .expect("first binding retains its selected artifact owner");
         assert_eq!(
-            text_artifact_digest(artifact.text.as_deref().expect("selected text")),
-            key,
-            "binding resolves through the exact canonical product identity"
+            text_artifact_digest(first_artifact.text.as_deref().expect("selected text")),
+            first_key,
+            "first view resolves through its exact canonical product identity"
         );
         assert_eq!(
-            artifact
+            first_artifact
                 .counter_loop_packet()
-                .expect("exact ABI 3.1 packet")
+                .expect("first exact ABI 3.1 packet")
                 .commitment,
-            commitment
+            first_commitment
         );
-        drop(binding);
-        let mut mismatched_digest = *key.as_bytes();
+        let second_artifact = second
+            .binding
+            .artifact
+            .as_ref()
+            .expect("second binding retains its selected artifact owner");
+        assert_eq!(
+            text_artifact_digest(second_artifact.text.as_deref().expect("selected text")),
+            second_key,
+            "second view resolves through its exact canonical product identity"
+        );
+        assert_eq!(
+            second_artifact
+                .counter_loop_packet()
+                .expect("second exact ABI 3.1 packet")
+                .commitment,
+            second_commitment
+        );
+        let attached = service.snapshot().product_accounting;
+        assert_eq!(
+            attached.generation_owner_metadata_bytes_created,
+            u64::try_from(size_of::<GenerationBindingOwner>()).unwrap(),
+            "the two artifact views consume one generation-owner admission"
+        );
+        assert_eq!(
+            attached.binding_view_metadata_bytes_created,
+            2 * u64::try_from(size_of::<SelectedBinding>()).unwrap(),
+            "each exact artifact view reserves separate metadata"
+        );
+        assert_eq!(
+            harness
+                .server
+                .prepare_native_generation_binding(
+                    &callable,
+                    service._pairing.as_ref().unwrap().prepare_generation_join(),
+                )
+                .unwrap_err()
+                .reason,
+            dreamvm_code_server::NativeGenerationBindingRejection::AlreadyIssued,
+            "the second artifact view does not consume another generation grant"
+        );
+        drop(first);
+        drop(second);
+        let mut mismatched_digest = *first_key.as_bytes();
         mismatched_digest[0] ^= 0x80;
         assert!(matches!(
             service.bind_counter_loop_callable_head(
@@ -3926,7 +4139,7 @@ mod tests {
                 &callable,
                 entry_ip.saturating_add(1),
                 head.arity,
-                key,
+                first_key,
             ),
             Err(SelectedBindingError::Unavailable)
         ));
@@ -3934,6 +4147,15 @@ mod tests {
         drop(callable);
         harness.owner.begin_close();
         await_closed(&service);
+        let released = service.snapshot().product_accounting;
+        assert_eq!(
+            released.generation_owner_metadata_bytes_created,
+            released.generation_owner_metadata_bytes_released
+        );
+        assert_eq!(
+            released.binding_view_metadata_bytes_created,
+            released.binding_view_metadata_bytes_released
+        );
     }
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
@@ -5305,6 +5527,90 @@ mod tests {
         await_closed(&service);
     }
 
+    #[cfg(all(feature = "execution-word-jit", feature = "scoped-term-control-jit"))]
+    #[test]
+    fn cold_observations_keep_abi30_and_abi31_product_identity() {
+        let bifs = BifTable::new();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("fib", &bifs);
+        let mut harness = real_binding_harness(&plan);
+        let service = harness.provider.upgrade().expect("original paired owner");
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            BeamSourceIdentity::Synthetic => panic!("fixture has raw source identity"),
+        };
+        let head = module.functions.first().expect("fixture has an entry");
+        let entry_ip = *module
+            .label_offsets
+            .get(&head.entry)
+            .expect("fixture entry has an exact instruction pointer");
+        let waiter = pending(service.submit(
+            source,
+            declaration(plan.limits()),
+            WorkerBuild::Test(TestBuild::Complete {
+                actual: actual(),
+                drops: Arc::new(AtomicUsize::new(0)),
+                panic_before_insert: false,
+            }),
+        ));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        publish_real_binding_module(&mut harness, Arc::clone(&module));
+        let callable = harness
+            .server
+            .admit_current_module(module.module_name())
+            .expect("original exact callable");
+        let abi30 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
+        let abi31 = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlCounterLoopAbi31;
+        assert!(!service.observe_cold_product_entry(&callable, entry_ip, head.arity, abi30));
+        assert!(!service.observe_cold_product_entry(&callable, entry_ip, head.arity, abi31));
+        {
+            let mut state = lock(&service.inner.state);
+            assert_eq!(
+                cold_product_range(&state.cold_entries, source, entry_ip, head.arity, abi30).len(),
+                1
+            );
+            assert_eq!(
+                cold_product_range(&state.cold_entries, source, entry_ip, head.arity, abi31).len(),
+                1
+            );
+            assert!(
+                state
+                    .cold_entries
+                    .iter()
+                    .flatten()
+                    .any(|row| { row.product() == abi30 && row.generation.matches(&callable) })
+            );
+            let abi31_index =
+                cold_product_range(&state.cold_entries, source, entry_ip, head.arity, abi31).start;
+            state.cold_entries[abi31_index]
+                .as_mut()
+                .expect("ABI 3.1 retains its own row")
+                .policy = ColdEntryPolicy::Pending;
+        }
+        assert!(!service.observe_cold_product_entry(&callable, entry_ip, head.arity, abi31));
+        {
+            let state = lock(&service.inner.state);
+            let row = state.cold_entries[cold_product_range(
+                &state.cold_entries,
+                source,
+                entry_ip,
+                head.arity,
+                abi31,
+            )
+            .start]
+                .as_ref()
+                .expect("ABI 3.1 row remains present");
+            assert_eq!(row.count, 2);
+            assert!(matches!(row.policy, ColdEntryPolicy::Observing));
+            assert!(row.generation.matches(&callable));
+        }
+        drop(callable);
+        drop(harness.server);
+        service.close();
+        await_closed(&service);
+    }
+
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn cold_unsupported_heads_stop_preparation_but_transient_refusals_retry() {
@@ -5545,6 +5851,10 @@ mod tests {
             first.binding.artifact.as_ref().unwrap(),
             second.binding.artifact.as_ref().unwrap()
         ));
+        assert!(!Arc::ptr_eq(
+            first.binding.generation.as_ref().unwrap(),
+            second.binding.generation.as_ref().unwrap()
+        ));
         assert!(first.matches_activation(&first_callable));
         assert!(!first.matches_activation(&second_callable));
         assert!(second.matches_activation(&second_callable));
@@ -5617,8 +5927,20 @@ mod tests {
         assert_eq!(closed.product_accounting.products_created, 1);
         assert_eq!(closed.product_accounting.products_released, 1);
         assert_eq!(
-            closed.product_accounting.binding_metadata_bytes_created,
-            closed.product_accounting.binding_metadata_bytes_released
+            closed
+                .product_accounting
+                .generation_owner_metadata_bytes_created,
+            closed
+                .product_accounting
+                .generation_owner_metadata_bytes_released
+        );
+        assert_eq!(
+            closed
+                .product_accounting
+                .binding_view_metadata_bytes_created,
+            closed
+                .product_accounting
+                .binding_view_metadata_bytes_released
         );
         assert_eq!(
             closed.physical.binding_directory_bytes_created,
