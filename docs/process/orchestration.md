@@ -68,6 +68,12 @@ Keep resource retirement review bounded to the changed custody boundary.
 For source-derived native qualifiers, ask the operator to run the real fixture
 acceptance law early. Source inspection alone misses register ordering and
 instruction-shape assumptions, even after review.
+For generated runtime laws, reuse the fixture's scheduler bootstrap, including
+its pinned OTP wrapper dependencies. Require actual native effects and a
+backedge, not merely artifact binding or generated entry. Inspect typed lender
+refusals when binding succeeds but invocation does not. Keep shared source
+holds bounded to the affected binary build, then release independent writers
+even when the runtime law remains red.
 
 Use the production work budget in an integration law before designing a
 semantic cache. A helper-only cache law can pass while the real operation has
