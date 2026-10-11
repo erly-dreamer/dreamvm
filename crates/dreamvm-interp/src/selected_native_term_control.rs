@@ -430,14 +430,23 @@ impl<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy>
         }
     }
 
-    fn dispatch_zero_frame(
+    fn dispatch_term_operation(
         &mut self,
         source: dreamvm_ir::InstructionSource,
         opcode_debit: u32,
-    ) -> Result<NativeZeroFrameDispatchOutcome, NativeLocalCallEntryRefusal> {
+        operation: dreamvm_native_statepoint::TermControlOperation,
+        success_ip: Option<usize>,
+        failure_ip: Option<usize>,
+    ) -> Result<NativeTermOperationDispatchOutcome, NativeLocalCallEntryRefusal> {
         match self {
             Self::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
-            Self::Context(original) => original.dispatch_zero_frame(source, opcode_debit),
+            Self::Context(original) => original.dispatch_term_operation(
+                source,
+                opcode_debit,
+                operation,
+                success_ip,
+                failure_ip,
+            ),
         }
     }
 }
@@ -1345,7 +1354,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         }
     }
 
-    fn invoke_zero_frame_site(
+    fn invoke_dispatcher_operation_site(
         &mut self,
         ordinal: u32,
         site: dreamvm_native_statepoint::TermControlSite,
@@ -1354,26 +1363,59 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
         use dreamvm_native_statepoint::{TermControlFlow, TermControlOperation};
         let TermControlFlow::Operation {
-            operation:
-                operation @ (TermControlOperation::AllocateZero | TermControlOperation::DeallocateZero),
-            success: Some(success),
-            failure: None,
+            operation,
+            success,
+            failure,
         } = site.flow
         else {
             return Err(NativeLocalCallEntryRefusal::Publication);
         };
+        if !matches!(
+            operation,
+            TermControlOperation::Allocate
+                | TermControlOperation::Deallocate
+                | TermControlOperation::IsInteger
+                | TermControlOperation::IsGe
+                | TermControlOperation::GcBif2
+                | TermControlOperation::CallOnly
+        ) {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
         if !self.loan.original.has_dispatcher_context() {
             return Ok(NativeTermControlResult::BeforeInstructionDeopt);
         }
-        let success_ip = self
-            .loan
-            .plan
-            .sites()
-            .get(success as usize)
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?
-            .source
-            .offset
-            .index();
+        let success_ip = success
+            .map(|success| {
+                self.loan
+                    .plan
+                    .sites()
+                    .get(success as usize)
+                    .map(|site| site.source.offset.index())
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)
+            })
+            .transpose()?;
+        let failure_ip = failure
+            .map(|failure| {
+                self.loan
+                    .plan
+                    .sites()
+                    .get(failure as usize)
+                    .map(|site| site.source.offset.index())
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)
+            })
+            .transpose()?;
+        if success_ip.is_none()
+            || (operation == TermControlOperation::CallOnly
+                && (failure_ip.is_some()
+                    || success_ip
+                        != Some(
+                            self.loan
+                                .original
+                                .with_process(|_process, request, _published| request.entry_ip)?,
+                        )))
+        {
+            return Ok(NativeTermControlResult::BeforeInstructionDeopt);
+        }
         let epoch = self.epoch;
         let steps = self.steps;
         let NativeTermControlLoan {
@@ -1396,17 +1438,13 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     opcode_debit,
                     poll_before_operation,
                 )?;
-                let expected = match operation {
-                    TermControlOperation::AllocateZero => binding
-                        .resolve_instruction(site.source)
-                        .is_some_and(|instruction| {
-                            matches!(instruction, Instruction::Allocate { stack_need: 0, .. })
-                        }),
-                    TermControlOperation::DeallocateZero => binding
-                        .resolve_instruction(site.source)
-                        .is_some_and(|instruction| {
-                            matches!(instruction, Instruction::Deallocate { n: 0 })
-                        }),
+                let expected = match (operation, binding.resolve_instruction(site.source)) {
+                    (TermControlOperation::Allocate, Some(Instruction::Allocate { .. }))
+                    | (TermControlOperation::Deallocate, Some(Instruction::Deallocate { .. }))
+                    | (TermControlOperation::IsInteger, Some(Instruction::IsInteger { .. }))
+                    | (TermControlOperation::IsGe, Some(Instruction::IsGe { .. }))
+                    | (TermControlOperation::GcBif2, Some(Instruction::GcBif2 { .. }))
+                    | (TermControlOperation::CallOnly, Some(Instruction::CallOnly { .. })) => true,
                     _ => false,
                 };
                 if !expected {
@@ -1428,31 +1466,24 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         if let Some(stop) = stop {
             return Ok(stop);
         }
-        match original.dispatch_zero_frame(site.source, opcode_debit)? {
-            NativeZeroFrameDispatchOutcome::Completed { next_ip } => {
-                if next_ip != success_ip {
-                    return Ok(NativeTermControlResult::Pending(
-                        InterpError::MalformedLexicalOperand,
-                    ));
-                }
-                original.with_process(|process, _request, _published| {
-                    process
-                        .native_local_call
-                        .active
-                        .as_mut()
-                        .expect("original holder survives frame operation")
-                        .paid = None;
-                })?;
+        match original.dispatch_term_operation(
+            site.source,
+            opcode_debit,
+            operation,
+            success_ip,
+            failure_ip,
+        )? {
+            NativeTermOperationDispatchOutcome::Completed { next_ip } => {
                 Ok(NativeTermControlResult::Completed { next_ip })
             }
-            NativeZeroFrameDispatchOutcome::Handoff => {
-                Ok(NativeTermControlResult::AfterEffectHandoff { pending: None })
+            NativeTermOperationDispatchOutcome::Handoff { pending } => {
+                Ok(NativeTermControlResult::AfterEffectHandoff { pending })
             }
-            NativeZeroFrameDispatchOutcome::Yield => {
-                Ok(NativeTermControlResult::BudgetBeforeInstruction)
-            }
-            NativeZeroFrameDispatchOutcome::Pending(error) => {
+            NativeTermOperationDispatchOutcome::Pending(error) => {
                 Ok(NativeTermControlResult::Pending(error))
+            }
+            NativeTermOperationDispatchOutcome::Declined => {
+                Ok(NativeTermControlResult::BeforeInstructionDeopt)
             }
         }
     }
@@ -1556,12 +1587,21 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             } else if matches!(
                 site.flow,
                 dreamvm_native_statepoint::TermControlFlow::Operation {
-                    operation: dreamvm_native_statepoint::TermControlOperation::AllocateZero
-                        | dreamvm_native_statepoint::TermControlOperation::DeallocateZero,
+                    operation: dreamvm_native_statepoint::TermControlOperation::Allocate
+                        | dreamvm_native_statepoint::TermControlOperation::Deallocate
+                        | dreamvm_native_statepoint::TermControlOperation::IsInteger
+                        | dreamvm_native_statepoint::TermControlOperation::IsGe
+                        | dreamvm_native_statepoint::TermControlOperation::GcBif2
+                        | dreamvm_native_statepoint::TermControlOperation::CallOnly,
                     ..
                 }
             ) {
-                self.invoke_zero_frame_site(ordinal, site, opcode_debit, poll_before_operation)
+                self.invoke_dispatcher_operation_site(
+                    ordinal,
+                    site,
+                    opcode_debit,
+                    poll_before_operation,
+                )
             } else if matches!(
                 site.flow,
                 dreamvm_native_statepoint::TermControlFlow::Operation {
@@ -1687,8 +1727,12 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     site.flow,
                     dreamvm_native_statepoint::TermControlFlow::Operation {
                         operation: dreamvm_native_statepoint::TermControlOperation::CallExt
-                            | dreamvm_native_statepoint::TermControlOperation::AllocateZero
-                            | dreamvm_native_statepoint::TermControlOperation::DeallocateZero,
+                            | dreamvm_native_statepoint::TermControlOperation::Allocate
+                            | dreamvm_native_statepoint::TermControlOperation::Deallocate
+                            | dreamvm_native_statepoint::TermControlOperation::IsInteger
+                            | dreamvm_native_statepoint::TermControlOperation::IsGe
+                            | dreamvm_native_statepoint::TermControlOperation::GcBif2
+                            | dreamvm_native_statepoint::TermControlOperation::CallOnly,
                         ..
                     }
                 ) || matches!(

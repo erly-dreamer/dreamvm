@@ -273,11 +273,11 @@ pub(super) enum NativeCallExtDispatchOutcome {
     Pending(InterpError),
 }
 
-pub(super) enum NativeZeroFrameDispatchOutcome {
+pub(super) enum NativeTermOperationDispatchOutcome {
     Completed { next_ip: usize },
-    Handoff,
-    Yield,
+    Handoff { pending: Option<InterpError> },
     Pending(InterpError),
+    Declined,
 }
 
 pub(super) enum NativeLocalCallLexical<'loan> {
@@ -1486,13 +1486,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .is_some_and(|owner| caller_request.owner.same_owner(owner))
     }
 
-    fn dispatch_native_zero_frame(
+    fn dispatch_native_term_operation(
         &mut self,
         request: &NativeLocalCallEntryRequest,
         published: bool,
         source: InstructionSource,
         opcode_debit: u32,
-    ) -> Result<NativeZeroFrameDispatchOutcome, NativeLocalCallEntryRefusal> {
+        operation: dreamvm_native_statepoint::TermControlOperation,
+        success_ip: Option<usize>,
+        failure_ip: Option<usize>,
+    ) -> Result<NativeTermOperationDispatchOutcome, NativeLocalCallEntryRefusal> {
+        use dreamvm_native_statepoint::TermControlOperation as Operation;
+
         self.process
             .validate_native_local_call_entry_for_owner(request, self.cur_module.owner())?;
         if published {
@@ -1522,51 +1527,205 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if P::CostModel::cost(instruction) != opcode_debit {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let step = match instruction {
-            Instruction::Allocate {
-                stack_need: 0,
-                live,
-            } => self.op_allocate(&0, live, module.module()),
-            Instruction::Deallocate { n: 0 } => self.op_deallocate(&0, module.module()),
-            _ => return Err(NativeLocalCallEntryRefusal::Publication),
-        };
-        match step {
-            Ok(DispatchStep::Continue) => {
-                let mut postlude_ip = self.process.ip;
-                let mut postlude_fcalls = self.process.fcalls;
-                let signal_drained = match self
-                    .finish_successful_instruction_postlude(&mut postlude_ip, &mut postlude_fcalls)
+        let matches_operation = matches!(
+            (operation, instruction),
+            (Operation::Allocate, Instruction::Allocate { .. })
+                | (Operation::Deallocate, Instruction::Deallocate { .. })
+                | (Operation::IsInteger, Instruction::IsInteger { .. })
+                | (Operation::IsGe, Instruction::IsGe { .. })
+                | (Operation::GcBif2, Instruction::GcBif2 { .. })
+                | (Operation::CallOnly, Instruction::CallOnly { .. })
+        );
+        if !matches_operation {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+
+        let mut ip = source.offset.index();
+        let mut fcalls = self.process.fcalls;
+        let mut force_handoff = false;
+        let mut pending_step = None;
+        if let Instruction::CallOnly { arity, label } = instruction {
+            let entry_ip = success_ip.ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            if failure_ip.is_some() || entry_ip != request.entry_ip {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            match self.op_call_only_with_native_entry(arity, label, module.module(), Some(entry_ip))
+            {
+                Ok(NativeTermCallOnlyStep::Declined) => {
+                    return Ok(NativeTermOperationDispatchOutcome::Declined);
+                }
+                Ok(NativeTermCallOnlyStep::SameEntry { target_ip }) => {
+                    if target_ip != entry_ip {
+                        return Ok(NativeTermOperationDispatchOutcome::Pending(
+                            InterpError::MalformedLexicalOperand,
+                        ));
+                    }
+                    ip = target_ip;
+                }
+                Ok(NativeTermCallOnlyStep::Dispatch(DispatchStep::Continue)) => {
+                    // Canonical trace or an ordinary local intercept changed
+                    // the tail-call state, so retire this suffix after its
+                    // original successful-instruction postlude.
+                    force_handoff = true;
+                    ip = self.process.ip;
+                }
+                Ok(NativeTermCallOnlyStep::Dispatch(step)) => {
+                    pending_step = Some(step);
+                    ip = self.process.ip;
+                }
+                Err(InterpError::NativeLocalCallEntryRequested(target_request))
+                    if target_request.entry_ip == self.process.ip
+                        && target_request.kind == NativeLocalCallKind::Only
+                        && self
+                            .process
+                            .validate_native_local_call_entry_for_owner(
+                                &target_request,
+                                self.cur_module.owner(),
+                            )
+                            .is_ok() =>
                 {
-                    Ok(signal_drained) => signal_drained,
-                    Err(error) => return Ok(NativeZeroFrameDispatchOutcome::Pending(error)),
-                };
-                let next_ip = self.process.ip;
-                let same_owner = request.owner.same_owner(self.cur_module.owner());
-                let original_holder_remains = self
-                    .process
-                    .native_local_call
-                    .active
-                    .as_ref()
-                    .is_some_and(|state| {
-                        state.generation == request.generation
-                            && Arc::ptr_eq(&state.owner.0, &request.owner.0)
-                            && state.source == source
-                            && state.paid == Some(opcode_debit)
+                    return Ok(NativeTermOperationDispatchOutcome::Handoff {
+                        pending: Some(InterpError::NativeLocalCallEntryRequested(target_request)),
                     });
-                if same_owner
-                    && next_ip == source.offset.index() + 1
-                    && original_holder_remains
-                    && !signal_drained
-                {
-                    Ok(NativeZeroFrameDispatchOutcome::Completed { next_ip })
-                } else {
-                    Ok(NativeZeroFrameDispatchOutcome::Handoff)
+                }
+                Err(error) => {
+                    return Ok(NativeTermOperationDispatchOutcome::Pending(error));
                 }
             }
-            Ok(DispatchStep::Yield { .. }) => Ok(NativeZeroFrameDispatchOutcome::Yield),
-            Ok(_) => unreachable!("zero-slot frame op has no terminal dispatch outcome"),
-            Err(error) => Ok(NativeZeroFrameDispatchOutcome::Pending(error)),
+            // CallOnly uses canonical process state for trace, intercept and
+            // frame publication. Pull its resulting reduction count back into
+            // the local dispatcher state before the shared postlude.
+            fcalls = self.process.fcalls;
+        } else {
+            match self.dispatch_instr(instruction, &module, fcalls, &mut ip, &mut fcalls) {
+                Ok(()) => {}
+                Err(DispatchStop::Step(step)) => pending_step = Some(step),
+                Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
+                    mut request,
+                })) if request.inline_admission.is_some() && operation == Operation::GcBif2 => {
+                    match self.try_inline_stateless_bif_request(&mut request, true) {
+                        Ok(InlineStatelessBifSettlement::Direct) => {
+                            let Some(next_ip) = success_ip else {
+                                return Ok(NativeTermOperationDispatchOutcome::Pending(
+                                    InterpError::MalformedLexicalOperand,
+                                ));
+                            };
+                            self.process.ip = next_ip;
+                            ip = next_ip;
+                            fcalls = self.process.fcalls;
+                        }
+                        Ok(InlineStatelessBifSettlement::Replay) => {
+                            match self
+                                .finish_resident_stateless_bif_replay_with_lender(Some(&module))
+                            {
+                                Ok(DispatchStep::Continue) => {
+                                    ip = self.process.ip;
+                                    fcalls = self.process.fcalls;
+                                }
+                                Ok(step) => pending_step = Some(step),
+                                Err(error) => {
+                                    return Ok(NativeTermOperationDispatchOutcome::Pending(error));
+                                }
+                            }
+                        }
+                        Ok(InlineStatelessBifSettlement::Pending(invocation)) => {
+                            return Ok(NativeTermOperationDispatchOutcome::Pending(
+                                InterpError::StatelessBifSettlementReady {
+                                    request,
+                                    invocation,
+                                },
+                            ));
+                        }
+                        Ok(InlineStatelessBifSettlement::Declined) => {
+                            self.process
+                                .publish_resident_stateless_bif_inline_admission(&mut request)
+                                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                            return Ok(NativeTermOperationDispatchOutcome::Pending(
+                                InterpError::StatelessBifDispatchRequested { request },
+                            ));
+                        }
+                        Err(error) => {
+                            if let Err(failure) = self
+                                .process
+                                .publish_resident_stateless_bif_inline_admission(&mut request)
+                            {
+                                return Ok(NativeTermOperationDispatchOutcome::Pending(
+                                    InterpError::StatelessBifDispatchFailed(failure),
+                                ));
+                            }
+                            return Ok(NativeTermOperationDispatchOutcome::Pending(error));
+                        }
+                    }
+                }
+                Err(DispatchStop::Error(error)) => {
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
+                    return Ok(NativeTermOperationDispatchOutcome::Pending(error));
+                }
+            }
         }
+
+        if let Some(step) = pending_step {
+            self.process.ip = ip;
+            self.process.fcalls = fcalls;
+            return match self.finalize_step(step) {
+                Err(error) => Ok(NativeTermOperationDispatchOutcome::Pending(error)),
+                Ok(_) => unreachable!("term-control operations cannot halt the process"),
+            };
+        }
+
+        self.process.ip = ip;
+        self.process.fcalls = fcalls;
+        let holder = self
+            .process
+            .native_local_call
+            .active
+            .as_mut()
+            .filter(|state| {
+                state.generation == request.generation
+                    && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                    && state.source == source
+                    && state.paid == Some(opcode_debit)
+            });
+        if let Some(holder) = holder {
+            // This source has completed. The next same-loan operation pays its
+            // own debit, including when this operation transfers control back
+            // to the sealed loop entry.
+            holder.paid = None;
+        }
+
+        let signal_drained = match self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)
+        {
+            Ok(signal_drained) => signal_drained,
+            Err(error) => return Ok(NativeTermOperationDispatchOutcome::Pending(error)),
+        };
+        self.process.ip = ip;
+        self.process.fcalls = fcalls;
+
+        if force_handoff || signal_drained {
+            return Ok(NativeTermOperationDispatchOutcome::Handoff { pending: None });
+        }
+        let same_owner = request.owner.same_owner(self.cur_module.owner());
+        let original_holder_remains =
+            self.process
+                .native_local_call
+                .active
+                .as_ref()
+                .is_some_and(|state| {
+                    state.generation == request.generation
+                        && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                        && state.source == source
+                        && state.paid.is_none()
+                });
+        if !same_owner || !original_holder_remains {
+            return Ok(NativeTermOperationDispatchOutcome::Handoff { pending: None });
+        }
+        if success_ip != Some(ip) && failure_ip != Some(ip) {
+            return Ok(NativeTermOperationDispatchOutcome::Pending(
+                InterpError::MalformedLexicalOperand,
+            ));
+        }
+        Ok(NativeTermOperationDispatchOutcome::Completed { next_ip: ip })
     }
 
     /// Lend a term continuation the exact slot BIF context and current
@@ -1630,6 +1789,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
     NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
 {
+    pub(super) fn dispatch_term_operation(
+        &mut self,
+        source: InstructionSource,
+        opcode_debit: u32,
+        operation: dreamvm_native_statepoint::TermControlOperation,
+        success_ip: Option<usize>,
+        failure_ip: Option<usize>,
+    ) -> Result<NativeTermOperationDispatchOutcome, NativeLocalCallEntryRefusal> {
+        let NativeLocalCallContextLoan {
+            dispatcher,
+            request,
+            published,
+        } = self;
+        dispatcher.dispatch_native_term_operation(
+            request,
+            *published,
+            source,
+            opcode_debit,
+            operation,
+            success_ip,
+            failure_ip,
+        )
+    }
+
     pub(super) fn dispatch_call_ext(
         &mut self,
         source: InstructionSource,
@@ -1642,19 +1825,6 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             published,
         } = self;
         dispatcher.dispatch_native_call_ext(request, *published, source, success_ip, opcode_debit)
-    }
-
-    pub(super) fn dispatch_zero_frame(
-        &mut self,
-        source: InstructionSource,
-        opcode_debit: u32,
-    ) -> Result<NativeZeroFrameDispatchOutcome, NativeLocalCallEntryRefusal> {
-        let NativeLocalCallContextLoan {
-            dispatcher,
-            request,
-            published,
-        } = self;
-        dispatcher.dispatch_native_zero_frame(request, *published, source, opcode_debit)
     }
 
     fn with_parts<R>(

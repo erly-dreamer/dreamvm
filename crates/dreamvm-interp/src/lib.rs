@@ -3026,6 +3026,17 @@ pub enum DispatchStep {
     },
 }
 
+/// Result of the shared local tail-call gates when a selected term loop may
+/// keep its original invocation at the exact same callable entry.
+pub(super) enum NativeTermCallOnlyStep {
+    /// The native loop must leave before the ordinary operation has effects.
+    Declined,
+    /// Continue the canonical ordinary tail-call route.
+    Dispatch(DispatchStep),
+    /// The canonical gates declined and the same sealed entry may be resumed.
+    SameEntry { target_ip: usize },
+}
+
 // Load-bearing for per-opcode dispatch cost: the hot `Continue` path must pay
 // nothing to drop a `DispatchStep`. This fails to compile if a future change
 // adds a droppable payload (a `Term`, `Vec`, `Arc`-backed atom, ...) to any
@@ -64957,24 +64968,51 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         label: &Label,
         module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
+        match self.op_call_only_with_native_entry(arity, label, module, None)? {
+            NativeTermCallOnlyStep::Dispatch(step) => Ok(step),
+            NativeTermCallOnlyStep::SameEntry { .. } | NativeTermCallOnlyStep::Declined => {
+                unreachable!("ordinary call_only never requests native-loop continuation")
+            }
+        }
+    }
+
+    /// Run the original call_only gates, allowing only an exact same-entry
+    /// term continuation to bypass fresh native-entry nomination.
+    fn op_call_only_with_native_entry(
+        &mut self,
+        arity: &u32,
+        label: &Label,
+        module: &DreamModule,
+        native_entry: Option<usize>,
+    ) -> Result<NativeTermCallOnlyStep, InterpError> {
         let _ = module;
         let target_ip = resolve_label(&self.cur_module, *label)?;
+
+        if let Some(entry_ip) = native_entry
+            && (entry_ip != target_ip
+                || !self.native_term_call_only_entry_is_current(*arity, target_ip))
+        {
+            return Ok(NativeTermCallOnlyStep::Declined);
+        }
 
         let mark = {
             let callee_module = self.cur_module.owner().dispatch_borrow();
             self.selected_call_trace_preflight(&callee_module, target_ip, true)?
         };
+        let has_trace_mark = mark.is_some();
 
         self.push_tail_trace_return_frame(mark);
         self.process.ip = target_ip;
         if let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip) {
-            return result;
+            return result.map(NativeTermCallOnlyStep::Dispatch);
         }
         if let Some(result) = self.try_intercept_local_runtime_debugger(*arity, *label, target_ip) {
-            return result;
+            return result.map(NativeTermCallOnlyStep::Dispatch);
         }
         if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
-            return self.op_nif_start_bif_intercept(bif, *arity);
+            return self
+                .op_nif_start_bif_intercept(bif, *arity)
+                .map(NativeTermCallOnlyStep::Dispatch);
         }
         // Ordinary callee entry consumes only its argument prefix. Trace and
         // native-entry retries above retain the original register bank until
@@ -64984,7 +65022,57 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         for slot in self.process.x_regs.iter_mut().skip(*arity as usize) {
             *slot = self.process.nil_word;
         }
+        if native_entry == Some(target_ip) {
+            return if has_trace_mark {
+                Ok(NativeTermCallOnlyStep::Dispatch(DispatchStep::Continue))
+            } else {
+                Ok(NativeTermCallOnlyStep::SameEntry { target_ip })
+            };
+        }
         self.selected_native_local_call_entry(*arity, target_ip, NativeLocalCallKind::Only)
+            .map(NativeTermCallOnlyStep::Dispatch)
+    }
+
+    fn native_term_call_only_entry_is_current(&self, arity: u32, entry_ip: usize) -> bool {
+        let Some(source_ip) = self.process.ip.checked_sub(1) else {
+            return false;
+        };
+        let Some(previous) = self.cur_module.owner().module().instructions.get(source_ip) else {
+            return false;
+        };
+        let Instruction::Deallocate { .. } = previous else {
+            return false;
+        };
+        if !self
+            .cur_module
+            .owner()
+            .module()
+            .is_source_atomic_tail_call_deallocation(source_ip)
+        {
+            return false;
+        }
+        let Some(function) = self.cur_module.owner().function_at_ip(entry_ip) else {
+            return false;
+        };
+        let Some(state) = self.process.native_local_call.active.as_ref() else {
+            return false;
+        };
+        let source = self.process.ip;
+        let Some(instruction) = self.cur_module.owner().module().instructions.get(source) else {
+            return false;
+        };
+        let debit = P::CostModel::cost(instruction);
+        state.entry_mode == NativeLocalCallEntryMode::TermControl
+            && state.entry_ip == entry_ip
+            && state.arity == arity
+            && function.entry == entry_ip
+            && function.arity == arity
+            && state.source.offset.index() == source
+            && state.paid == Some(debit)
+            && state.owner.same_owner(self.cur_module.owner())
+            && state.base_y == self.process.y_top
+            && state.base_words == self.process.stack_words
+            && state.base_calls == self.process.call_stack.len()
     }
 
     /// Whether `(erlang, func_name, arity)` is one of the process-dictionary

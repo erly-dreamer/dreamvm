@@ -554,11 +554,11 @@ no heap loan survives suspension.
 The next complete native region is the pinned `callext_bif_loop:run/2` shape:
 `IsInteger`, `IsGe`, `GcBif2` decrement, `Allocate 1`, moves through Y0,
 non-tail `CallExt erlang:'++'/2`, and the lowered atomic `Deallocate 1` plus
-`CallOnly` self-tail edge. Today's plan admits only zero-slot frames, has no
-generic `IsInteger`, `IsGe`, or `GcBif2` operation, refuses backward edges,
-and seats `CallOnly` for ordinary dispatch. Add these as one generic
-same-function loop cut in the existing term-control plan and emitter; an
-isolated frame or backedge opcode cannot execute this fixture. Reuse the
+`CallOnly` self-tail edge. The source plan now admits these operations,
+frames of at most one slot, and only the provenance-qualified same-function
+backedge. Its real-fixture emitter proof remains unrun, and runtime
+integration remains unqualified. Complete these as one generic loop cut;
+an isolated frame or backedge opcode cannot execute this fixture. Reuse the
 [existing `IntegerRecursionInitialization` proof](../../crates/dreamvm-native-statepoint/src/integer_recursion_initialization.rs)
 and the [lowered `call_last` provenance law](../../crates/dreamvm-ir/tests/lower_tests.rs)
 rather than adding parallel initialization or lowering authorities.

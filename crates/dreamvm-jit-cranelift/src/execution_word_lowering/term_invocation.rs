@@ -60,13 +60,17 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
                 }
                 _ => {}
             },
-            dreamvm_native_statepoint::TermControlOperation::AllocateZero
-            | dreamvm_native_statepoint::TermControlOperation::DeallocateZero => match &invoked {
+            dreamvm_native_statepoint::TermControlOperation::Allocate
+            | dreamvm_native_statepoint::TermControlOperation::Deallocate
+            | dreamvm_native_statepoint::TermControlOperation::IsInteger
+            | dreamvm_native_statepoint::TermControlOperation::IsGe
+            | dreamvm_native_statepoint::TermControlOperation::GcBif2
+            | dreamvm_native_statepoint::TermControlOperation::CallOnly => match &invoked {
                 Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(*ordinal) == success => {
-                    test_observation::record_zero_frame_completed(debit);
+                    test_observation::record_dispatcher_operation_completed(debit);
                 }
                 Ok(Ok(NativeTermControlStep::AfterEffectHandoff)) => {
-                    test_observation::record_zero_frame_handoff(debit);
+                    test_observation::record_dispatcher_operation_handoff(debit);
                 }
                 _ => {}
             },
@@ -105,9 +109,9 @@ pub(crate) mod test_observation {
         pub(crate) call_ext_completed: u64,
         pub(crate) call_ext_handoffs: u64,
         pub(crate) call_ext_opcode_debits: u64,
-        pub(crate) zero_frame_completed: u64,
-        pub(crate) zero_frame_handoffs: u64,
-        pub(crate) zero_frame_opcode_debits: u64,
+        pub(crate) dispatcher_operations_completed: u64,
+        pub(crate) dispatcher_operation_handoffs: u64,
+        pub(crate) dispatcher_operation_opcode_debits: u64,
     }
 
     std::thread_local! {
@@ -115,9 +119,9 @@ pub(crate) mod test_observation {
             call_ext_completed: 0,
             call_ext_handoffs: 0,
             call_ext_opcode_debits: 0,
-            zero_frame_completed: 0,
-            zero_frame_handoffs: 0,
-            zero_frame_opcode_debits: 0,
+            dispatcher_operations_completed: 0,
+            dispatcher_operation_handoffs: 0,
+            dispatcher_operation_opcode_debits: 0,
         }) };
     }
 
@@ -153,23 +157,29 @@ pub(crate) mod test_observation {
         });
     }
 
-    pub(super) fn record_zero_frame_completed(debit: u32) {
+    pub(super) fn record_dispatcher_operation_completed(debit: u32) {
         COUNTS.set(Counts {
-            zero_frame_completed: COUNTS.get().zero_frame_completed.saturating_add(1),
-            zero_frame_opcode_debits: COUNTS
+            dispatcher_operations_completed: COUNTS
                 .get()
-                .zero_frame_opcode_debits
+                .dispatcher_operations_completed
+                .saturating_add(1),
+            dispatcher_operation_opcode_debits: COUNTS
+                .get()
+                .dispatcher_operation_opcode_debits
                 .saturating_add(u64::from(debit)),
             ..COUNTS.get()
         });
     }
 
-    pub(super) fn record_zero_frame_handoff(debit: u32) {
+    pub(super) fn record_dispatcher_operation_handoff(debit: u32) {
         COUNTS.set(Counts {
-            zero_frame_handoffs: COUNTS.get().zero_frame_handoffs.saturating_add(1),
-            zero_frame_opcode_debits: COUNTS
+            dispatcher_operation_handoffs: COUNTS
                 .get()
-                .zero_frame_opcode_debits
+                .dispatcher_operation_handoffs
+                .saturating_add(1),
+            dispatcher_operation_opcode_debits: COUNTS
+                .get()
+                .dispatcher_operation_opcode_debits
                 .saturating_add(u64::from(debit)),
             ..COUNTS.get()
         });
