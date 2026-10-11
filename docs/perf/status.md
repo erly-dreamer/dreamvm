@@ -302,6 +302,17 @@ holderless `DirectCountersAdd` cut are rejected. Binary hashes, exact replay
 commands, frozen inputs and raw measurements remain outside Git under
 `/home/devuser/dream-main-disk/tmp/c1-c3-recovery-freeze/counters-direct-6a7f256a6-20261011/`.
 
+After deleting both candidates, `cargo xtask gen-fixtures` against pinned OTP
+29.0.5 changed only `subsys_counters.beam`,
+`selected_counters_magic_ref.beam`, and fixture provenance. Focused checks on
+the integrated cleanup passed: native-code lib 78/78, native-statepoint lib
+31/31, the scoped JIT refusal/head/generation/Pending filter 5/5, and the
+selected counters oracle with `test-observability` 9/9. The oracle includes
+all six counters MFAs, pinned error frames, retry, snapshot, GC, and teardown
+laws. The builds still report the scheduler's unused `SelectedNativeRunScope`
+fields and the JIT's unused `ArtifactObjectError::UnsupportedProduct`; no
+deleted counter-scope warning remains.
+
 The ETF phase controls were measured with the frozen shared-generation
 executable and pinned OTP 29.0.5 on CPU 2, with three repetitions at `+S1`.
 Before timing, the strict one-iteration round trip returned
