@@ -6414,6 +6414,11 @@ and next-quantum qualification remain unchanged. Cold artifact binding and
 restored external-caller preparation retain their post-lease consumer. A retained
 native resume no longer restores and reacquires the same resident around its
 synchronous body or reopens that quantum solely to settle its outcome.
+The term-control continuation conditionally reborrows a `ProcessTermContext`
+for its scope callback; integer continuations keep the direct heap-scope path.
+The context borrow ends before scheduler settlement accesses the heap directly.
+If ordinary fallback runs after native retirement, Dispatcher creates its
+normal sequential context over the same slot heap authority.
 Nonretained scoped outcomes carry the original rootless continuation as deferred
 retirement custody. The original same-slot cleanup stop restores all resident
 and heap borrowers before dropping that control, catches retirement panic in

@@ -533,6 +533,12 @@ impl Drop for ExternalCallerRetirement {
 pub trait SelectedNativeContinuation: Send + Sync {
     /// Borrow its original invocation solely for an exact restored-frame join.
     fn invocation(&self) -> &dreamvm_interp::NativeLocalCallEntryRequest;
+    /// Whether resume needs the original slot's shared term context.
+    ///
+    /// Integer continuations keep the direct heap-scope entry path.
+    fn requires_process_term_context(&self) -> bool {
+        false
+    }
     /// Resume retained control within the scheduler's original active quantum.
     /// All original interpreter publication completes before the outcome returns.
     fn resume_in_scope(

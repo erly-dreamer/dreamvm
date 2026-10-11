@@ -522,19 +522,24 @@ and [lender operations](../../crates/dreamvm-interp/src/selected_native_term_con
 with ordinary call behavior in [`lib.rs`](../../crates/dreamvm-interp/src/lib.rs);
 ADR 0054 and these crate scopes govern the cut.
 
-One bridge prerequisite is unresolved in current source. The scheduler
-resumes `pending_native_execution` before constructing the `ProcessBifCtx`
-used by `Dispatcher`; `SelectedNativeRunScope` receives a BIF table and
-registries, but not that slot context. The ordinary selected BIF path needs
-the exact `ProcessBifCtx`, including `ProcessTermContext` and `ResidentOps`.
-The only candidate join is a term-only entry under the same higher-ranked slot
-callback: construct and lend that exact context, use one typed reborrow of its
-original `ProcessTermScope`, then reuse the context for ordinary dispatch if
-native execution declines. Do not hold the context and heap scope as
-simultaneous mutable owners, and do not construct this context for integer
-native resumes. Current APIs do not provide that reborrow, so this remains a
-feasibility gate rather than an implementation claim. If it cannot be proved,
-decline before debit or callback.
+The scheduler resumes `pending_native_execution` before constructing the
+`ProcessBifCtx` used by `Dispatcher`. The term continuation now conditionally
+creates a `ProcessTermContext` over the slot's heap scope and reborrows that
+sole scope through a higher-ranked callback for native term resume. The borrow
+ends before scheduler settlement and retirement. Integer continuations keep
+the direct heap-scope path, so they do not construct this context. If ordinary
+dispatch follows retirement, it creates a fresh sequential context over the
+same process heap authority; the native context is not reused. This establishes
+the narrow single-owner heap reborrow for term-control resume.
+
+The generic BIF join remains unresolved. The context-aware native entry does
+not yet receive the `ProcessBifCtx`, `ResidentOps`, process-BIF table or other
+slot services consumed by ordinary selected BIF dispatch. Also, the current
+scope borrow excludes `ResidentOps` access through that `ProcessTermContext`
+for the duration of the callback. The per-operation BIF service and heap
+borrowing path must be defined before a `CallExt` operation can be enabled;
+otherwise it declines before debit or callback. No `CallExt` operation or
+performance result is selected here.
 
 Keep trace, interception, breakpoint, epoch and admission checks before the
 callback. Bind the source debit to `StandardCost::cost(CallExt)` and charge it

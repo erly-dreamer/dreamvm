@@ -642,6 +642,9 @@ impl SelectedNativeContinuation for TermContinuation {
     fn invocation(&self) -> &NativeLocalCallEntryRequest {
         &self.request
     }
+    fn requires_process_term_context(&self) -> bool {
+        true
+    }
     fn resume_in_scope(
         self: Box<Self>,
         mut scope: SelectedNativeRunScope<'_, '_>,

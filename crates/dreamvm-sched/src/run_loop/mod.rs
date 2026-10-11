@@ -6773,19 +6773,55 @@ impl Scheduler {
                             && let Some(continuation) = task.pending_native_execution.take()
                         {
                             let native_started = std::time::Instant::now();
-                            let (outcome, retirement) = task.with_optional_lexical_semantic_workspace(
-                                |process, workspace, _home| {
-                                    continuation.resume_in_scope(crate::SelectedNativeRunScope::new(
-                                        process, &mut heap_scope, workspace, &mut lexical_semantic_read_used,
-                                        active_kernel.native_term_lease(), active_kernel.identity_domain(),
-                                        &slot.env.atom_table, &slot.env.bifs.bif_table,
-                                        &slot.env.vm_registries,
-                                        slot.env.code_load_epoch.as_atomic(),
-                                    )).into_parts()
-                                },
-                            );
+                            let (outcome, retirement) = if continuation
+                                .requires_process_term_context()
+                            {
+                                let term_context =
+                                    dreamvm_process::ProcessTermContext::new(&mut heap_scope);
+                                let result = task.with_optional_lexical_semantic_workspace(
+                                    |process, workspace, _home| {
+                                        continuation
+                                            .resume_in_scope(
+                                                crate::SelectedNativeRunScope::with_process_term_context(
+                                                    process,
+                                                    &term_context,
+                                                    workspace,
+                                                    &mut lexical_semantic_read_used,
+                                                    active_kernel.native_term_lease(),
+                                                    active_kernel.identity_domain(),
+                                                    &slot.env.atom_table,
+                                                    &slot.env.bifs.bif_table,
+                                                    &slot.env.vm_registries,
+                                                    slot.env.code_load_epoch.as_atomic(),
+                                                ),
+                                            )
+                                            .into_parts()
+                                    },
+                                );
+                                drop(term_context);
+                                result
+                            } else {
+                                task.with_optional_lexical_semantic_workspace(
+                                    |process, workspace, _home| {
+                                        continuation
+                                            .resume_in_scope(crate::SelectedNativeRunScope::new(
+                                                process,
+                                                &mut heap_scope,
+                                                workspace,
+                                                &mut lexical_semantic_read_used,
+                                                active_kernel.native_term_lease(),
+                                                active_kernel.identity_domain(),
+                                                &slot.env.atom_table,
+                                                &slot.env.bifs.bif_table,
+                                                &slot.env.vm_registries,
+                                                slot.env.code_load_epoch.as_atomic(),
+                                            ))
+                                            .into_parts()
+                                    },
+                                )
+                            };
                             operand_materialization_elapsed += native_started.elapsed();
-                            native_settlement = Some(match outcome {
+                            let step = match outcome {
                                 crate::SelectedNativeOutcome::Yield(continuation) => {
                                     task.pending_native_execution = Some(continuation);
                                     crate::process_kernel::NativeStepOutcome::Yield
@@ -6822,7 +6858,8 @@ impl Scheduler {
                                         displaced,
                                     }
                                 }
-                            });
+                            };
+                            native_settlement = Some(step);
                             if retirement.is_some() || matches!(native_settlement,
                                 Some(crate::process_kernel::NativeStepOutcome::FrameworkPanic { .. } | crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: Some(_) })) {
                                 native_retirement.replace(Some((
