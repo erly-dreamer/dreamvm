@@ -338,25 +338,24 @@ pub(crate) fn emit_counter_loop_entry_adapter(
     builder.ins().brif(valid, fields, &[], refused, &[]);
 
     builder.switch_to_block(fields);
-    let mut present = builder.ins().iconst(I32, 1);
-    let mut pointer_fields = Vec::new();
-    pointer_fields
-        .try_reserve_exact(6)
-        .map_err(|_| CounterLoopEntryAdapterError::UnsupportedSignature)?;
-    for (address, offset) in [
+    let mut pointer_fields = [
         (runtime, geometry.call_ext),
         (runtime, geometry.boundary),
         (runtime, geometry.code_epoch),
         (runtime, geometry.selected_trace_generation),
         (code, geometry.packet),
         (frame, geometry.lender),
-    ] {
+    ]
+    .into_iter();
+    let (address, offset) = pointer_fields.next().expect("fixed pointer field set");
+    let pointer = builder
+        .ins()
+        .load(I64, MemFlagsData::new(), address, offset as i32);
+    let mut present = builder.ins().icmp_imm(IntCC::NotEqual, pointer, 0);
+    for (address, offset) in pointer_fields {
         let pointer = builder
             .ins()
             .load(I64, MemFlagsData::new(), address, offset as i32);
-        pointer_fields.push(pointer);
-    }
-    for pointer in pointer_fields {
         let non_null = builder.ins().icmp_imm(IntCC::NotEqual, pointer, 0);
         present = builder.ins().band(present, non_null);
     }
