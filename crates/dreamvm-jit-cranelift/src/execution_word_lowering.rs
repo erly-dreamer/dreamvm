@@ -22,6 +22,10 @@ use dreamvm_ir::{
     InstructionReachability, Label, Register,
 };
 
+#[cfg(feature = "borrowed-loop-jit")]
+mod borrowed_loop;
+#[cfg(feature = "borrowed-loop-jit")]
+mod borrowed_loop_entry_adapter;
 pub(crate) mod entry_adapter;
 mod integer_body;
 pub(crate) mod term_control;
