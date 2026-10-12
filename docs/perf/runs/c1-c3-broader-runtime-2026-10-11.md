@@ -463,7 +463,12 @@ Sources: [`stdlib.rs`](../../../crates/dreamvm-bif-erlang/src/stdlib.rs)
 [`run_loop/mod.rs`](../../../crates/dreamvm-sched/src/run_loop/mod.rs)
 (`ResidentSourceRetirementRequired`, `drive_same_beam_slot`).
 
-### Current-source BIF term-reader callers, 2026-10-12
+### Earlier-source BIF term-reader callers, 2026-10-12
+
+This earlier diagnostic used Rust checkout
+`8603129925ea00d9f4593b6ba55242a963620fd6`. The newer profile below
+supersedes its current-source caller shares; retain these rows only as the
+record of that earlier source state.
 
 A release diagnostic was built from Rust checkout
 `8603129925ea00d9f4593b6ba55242a963620fd6`, with the default release profile
@@ -525,6 +530,136 @@ above describe the earlier source only.
 The binary, build output, exact commands, answers, fixture hashes, perf data,
 and self/inclusive reports remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-8603129925-20261012/`.
+
+### Current ordinary BIF callers, 2026-10-12
+
+This one-capture diagnostic uses the ordinary default release from clean DREAM
+checkout `f401bf340e37a4cb61e59b8409078b4b3d755812` and clean sibling erly
+checkout `1493771451d02e677afb7aaac6495ae8a9438cd1`. Cargo received no
+`--features` override, so the default feature set was used. Rust is 1.95.0
+with LLVM 22.1.2 on x86_64 Linux. The release build uses only frame-pointer
+flags:
+
+```sh
+env -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp RUSTFLAGS="-C force-frame-pointers=yes" mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm
+```
+
+The diagnostic binary is
+`/home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/dreamvm`,
+SHA-256 `e949434961e14bb121cfb384a95024913c7d85390a00adae8613af09b7d36529`,
+Build ID `1bdb515fd1dd94bf3c57628a57bc4c0066eb8833`. The frame-pointer build
+is for caller attribution, not timing comparison.
+
+Each DREAM command was recorded once at 99 Hz for `cycles:u` with frame-pointer
+call chains, pinned to CPU 2 and one scheduler. The counter command was:
+
+```sh
+env TMPDIR=/home/devuser/dream-main-disk/tmp taskset -c 2 /usr/sbin/perf record -F 99 -e cycles:u --call-graph fp -o /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/counters-add-s1.data -- /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/dreamvm erl +S 1:1 -noshell -pz /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/subsystem-ebin -eval 'io:format("~p~n", [subsys_counters:run(4,3000000)]), erlang:halt(0).'
+```
+
+It returned `{4,3000000,12000000}` and captured 1,739 samples with none lost.
+The adjacent pinned OTP 29.0.5 command was:
+
+```sh
+mise exec -- erl +S 1 +sbwt none -noshell -pz /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/subsystem-ebin -eval 'io:format("~p~n", [subsys_counters:run(4,3000000)]), halt(0).'
+```
+
+It returned the same value. The fixture, `subsys_counters.beam`, has SHA-256
+`def6d2a80d8503e5137f57ae8d137d0e2f0544b71c2f3eb86c73e2d12ba29b5a`.
+
+The append command was:
+
+```sh
+env TMPDIR=/home/devuser/dream-main-disk/tmp taskset -c 2 /usr/sbin/perf record -F 99 -e cycles:u --call-graph fp -o /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/identity-append-5m.data -- /home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/dreamvm run /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures/callext_bif_loop.beam callext_bif_loop:run/2 5000000 '[0]' --pa /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures
+```
+
+DREAM returned `[0]` and the capture contains 561 samples with none lost. The
+adjacent pinned OTP 29.0.5 command was:
+
+```sh
+mise exec -- erl +S 1 +sbwt none -noshell -pz /home/devuser/projects/dreamvm/crates/dreamvm-test-fixtures/fixtures -eval 'io:format("~p~n", [callext_bif_loop:run(5000000, [0])]), halt(0).'
+```
+
+It also returned `[0]`. The fixture, `callext_bif_loop.beam`, has SHA-256
+`b58b464958df29151758a0b83cdab7d85346e6ea07053d6bf91c8af70439ed04`.
+
+The principal sampled rows are:
+
+| Counter workload function | Inclusive | Self |
+| --- | ---: | ---: |
+| `Dispatcher::dispatch_instr` | 53.52% | 12.13% |
+| `Dispatcher::try_inline_stateless_bif_request` | 30.78% | 1.11% |
+| `ProcessImpl::prepare_resident_stateless_bif_x_prefix` | 0.74% | 0.41% |
+| `ProcessTermContext::with_term_read_loan` | 19.73% | 0.00% |
+| `ProcessImpl::invoke_resident_stateless_body` | 18.15% | 3.20% |
+| `BifTable::dispatch` | 14.95% | 0.47% |
+| `bif_counters_add_selected_shim` | 14.49% | 0.29% |
+| `DirectProcessBifTermBackend::with_argument` | 14.08% | 0.00% |
+| `RegionSetTermReadLoan::with_term_ref` | 14.08% | 2.15% |
+| `BifArgs::with_term_ref` | 10.47% | 0.06% |
+| `BifArgs::with_term_ref` visitor | 9.78% | 0.00% |
+| `ProcessTermContext::with_term_ref` | 2.33% | 0.00% |
+| `RegionSetOwner::with_owner_term_ref` | 2.09% | 1.40% |
+
+| Append workload function | Inclusive | Self |
+| --- | ---: | ---: |
+| `Dispatcher::dispatch_instr` | 69.84% | 18.40% |
+| `Dispatcher::try_inline_stateless_bif_request` | 16.07% | 0.50% |
+| `ProcessTermContext::with_term_read_loan` | 11.76% | 0.00% |
+| `ProcessImpl::invoke_resident_stateless_body` | 9.05% | 1.43% |
+| `BifTable::dispatch` | 7.62% | 0.37% |
+| `bif_append_op_selected_shim` | 7.07% | 0.37% |
+| `DirectProcessBifTermBackend::with_argument` | 6.70% | 0.00% |
+| `RegionSetTermReadLoan::with_term_ref` | 6.52% | 3.44% |
+| `BifArgs::with_term_ref` visitor | 3.07% | 1.29% |
+| `ProcessTermContext::with_term_ref` | 4.55% | 0.00% |
+| `RegionSetOwner::with_owner_term_ref` | 4.36% | 3.07% |
+
+The tables mix sibling branches with nested inclusive shares; their totals
+must not be summed indiscriminately. `dispatch_instr` and
+`try_inline_stateless_bif_request` are separate children of `run_slot` in this
+capture. Within the inline branch, the counter call chain runs through the
+process term read loan, selected body and BIF table to the counter shim and
+term reader. Source confirms that an ordinary non-tail `CallExt` prepares an
+inline request, then handles it inside the dispatcher. The BIF table marks
+`counters:add/3` with its fixed `ok` result; the dispatcher can complete that
+prepared result directly after the callback. The scheduler's
+`install_running_resident_stateless_bif_with_invocation` is used for declined,
+pending or other non-direct results, and is not on this sampled successful
+counter path. The generic X-prefix preparation is 0.74% inclusive and 0.41%
+self; the specialized inline preparation has no distinct report row. These
+samples therefore do not support treating scheduler installation or inline
+setup as the main counter cost.
+
+The source path is in [`interp/lib.rs`](../../../crates/dreamvm-interp/src/lib.rs)
+(`prepare_resident_stateless_bif_x_prefix`,
+`invoke_resident_stateless_bif_in_context`,
+`try_inline_stateless_bif_request`,
+and `try_finish_inline_stateless_bif_rootless_return`). Fixed-atom selection is in
+[`bif-erlang/dispatch.rs`](../../../crates/dreamvm-bif-erlang/src/dispatch.rs)
+(`selected_nonreplayable_fixed_return_atom`); fallback installation is in
+[`sched/run_loop/mod.rs`](../../../crates/dreamvm-sched/src/run_loop/mod.rs).
+
+The similarly named `ProcessTermContext::with_term_ref` rows are now 2.33%
+inclusive for counter and 4.55% for append, not the 22.74% and 20.48% from the
+earlier source capture. Their current caller trees show
+`selected_native_local_call_entry` and `with_lexical_operand`; append also has
+`selected_arithmetic_order`. `RegionSetOwner::with_owner_term_ref` follows
+those lexical callers, at 2.09% inclusive / 1.40% self for counter and 4.36%
+inclusive / 3.07% self for append. These lexical projection branches are
+distinct from the BIF's `ProcessTermContext::with_term_read_loan` and
+`RegionSetTermReadLoan::with_term_ref` chain. No distinct reader-open or full
+directory-preparation share was recovered. The old `with_term_ref` totals
+must not be assigned to the BIF callback or treated as admission/setup cost.
+
+The source and profile identify the current reader and callback ancestry, not
+a timing gain or a causal savings estimate. Inclusive rows contain descendants
+and overlap. The full build and source identities, capture commands, OTP
+answers, raw profiles (`counters-add-s1.data` and `identity-append-5m.data`),
+and separate inclusive/self reports (`counters-inclusive.txt`,
+`counters-self.txt`, `append-inclusive.txt`, and `append-self.txt`) remain
+outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-f401bf340-20261012/`.
 
 ## Binary parser: bounded diagnostic, full row still unqualified
 
@@ -1761,7 +1896,7 @@ the same bytes at this checkout as at the recorded source revision: the
 `callext_bif_loop.beam` is
 `b58b464958df29151758a0b83cdab7d85346e6ea07053d6bf91c8af70439ed04`. The
 same fixture identities and pinned OTP answers are also recorded in the
-[current-source BIF caller evidence](#current-source-bif-term-reader-callers-2026-10-12).
+[current-source BIF caller evidence](#current-ordinary-bif-callers-2026-10-12).
 
 The maintained `counters_add` subsystem rows used the same saved executable,
 four workers with 3,000,000 increments per worker, and pinned OTP 29.0.5. The

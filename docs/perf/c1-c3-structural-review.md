@@ -312,12 +312,26 @@ observable atomic update. Neither operation justifies work proportional to the
 existing graph. The current counter evidence and the append entry refusal below
 show that compact storage alone does not make these operations inexpensive.
 
-**Question:** which parts of synchronous admission, argument qualification,
-result preparation and retirement are necessary before an operation knows it
-will suspend, grow or escape? Inspect one complete successful operation under
-the already qualified original lender. Keep the older append source-retirement
-profile separate from the direct singleton BIF and from counter settlement's
-same-loan completion.
+The newer current source counter profile confirms that ordinary
+`counters:add/3` already uses the inline non-tail `CallExt` route. The dispatcher
+prepares an inline request, invokes the selected BIF under
+`ProcessTermContext::with_term_read_loan`, and can complete its prepared `ok`
+result directly. Scheduler installation is for declined, pending or other
+non-direct outcomes; it is not on the sampled successful counter path. Generic
+X-prefix preparation is 0.74% inclusive and 0.41% self in that diagnostic, so
+moving this successful call from scheduler installation into inline dispatch
+is not an open optimization. The larger question is which proof and effect
+boundaries remain necessary across the complete synchronous operation. See the
+[current BIF caller capture](runs/c1-c3-broader-runtime-2026-10-11.md#current-ordinary-bif-callers-2026-10-12).
+This local direct completion does not qualify the broader scoped redesign of
+proof and effect boundaries, which remains open.
+
+**Question:** beyond the current inline path that completes directly, which
+parts of synchronous admission, argument qualification, result preparation and
+retirement are necessary before an operation knows it will suspend, grow or
+escape? Inspect one complete successful operation under the already qualified
+original lender. Keep the older append source-retirement profile separate from
+the direct singleton BIF and from counter settlement's same-loan completion.
 
 **Likely design consequence:** an ordinary success should validate the
 touched arguments, execute once and publish its small/root result through the
