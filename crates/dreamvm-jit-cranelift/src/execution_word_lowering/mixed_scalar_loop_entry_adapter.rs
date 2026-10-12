@@ -14,7 +14,10 @@ use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
 use cranelift_module::{FuncId, Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
-use dreamvm_interp::{LatencyPolicy, NativeMixedScalarLoopInvocationScope};
+use dreamvm_interp::{
+    LatencyPolicy, NATIVE_SLOT_STEP_CAP, NativeMixedScalarLoopExit,
+    NativeMixedScalarLoopInvocationScope,
+};
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::MixedScalarLoopPlan;
 
@@ -24,15 +27,7 @@ pub(crate) type MixedScalarLoopSiteHelper =
     for<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan> extern "C" fn(
         *mut MixedScalarLoopRuntimePrefix<'outer>,
         *const MixedScalarLoopCodePrefix<'plan>,
-        *mut MixedScalarLoopFramePrefix<
-            'outer,
-            'services,
-            'scope,
-            'loan,
-            'heap,
-            'dispatch,
-            'plan,
-        >,
+        *mut MixedScalarLoopFramePrefix<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>,
         u32,
         u32,
     ) -> u32;
@@ -90,15 +85,8 @@ pub(crate) struct MixedScalarLoopFramePrefix<
     pub(crate) small_y1: i64,
 }
 
-type ConcreteFrame = MixedScalarLoopFramePrefix<
-    'static,
-    'static,
-    'static,
-    'static,
-    'static,
-    'static,
-    'static,
->;
+type ConcreteFrame =
+    MixedScalarLoopFramePrefix<'static, 'static, 'static, 'static, 'static, 'static, 'static>;
 
 pub(crate) struct MixedScalarLoopPrefixGeometry {
     pub(crate) runtime: AbiLayout,
@@ -167,8 +155,16 @@ pub(crate) const MIXED_STATUS_EPOCH: u32 = 6;
 pub(crate) const MIXED_STATUS_REFUSED: u32 = 7;
 pub(crate) const MIXED_STATUS_AFTER_EFFECT: u32 = 8;
 
-pub(crate) fn mixed_scalar_loop_provider_requirements(
-) -> dreamvm_native_code::ArtifactAbiRequirements {
+pub(crate) const MIXED_EXIT_DEOPT: u32 = 0;
+pub(crate) const MIXED_EXIT_BUDGET: u32 = 1;
+pub(crate) const MIXED_EXIT_EPOCH: u32 = 2;
+
+const _: () = assert!(MIXED_EXIT_DEOPT == NativeMixedScalarLoopExit::Deopt as u32);
+const _: () = assert!(MIXED_EXIT_BUDGET == NativeMixedScalarLoopExit::Budget as u32);
+const _: () = assert!(MIXED_EXIT_EPOCH == NativeMixedScalarLoopExit::Epoch as u32);
+
+pub(crate) fn mixed_scalar_loop_provider_requirements()
+-> dreamvm_native_code::ArtifactAbiRequirements {
     use dreamvm_native_code::{AbiRequirement, HELPER_CATALOG_VERSION, NativeHelper};
     let geometry = mixed_scalar_loop_prefix_geometry();
     let requirement = |kind, minimum_layout| AbiRequirement {
@@ -185,8 +181,7 @@ pub(crate) fn mixed_scalar_loop_provider_requirements(
     )
 }
 
-pub(crate) fn mixed_scalar_loop_provider_layout_fingerprint(
-) -> dreamvm_native_code::Fingerprint {
+pub(crate) fn mixed_scalar_loop_provider_layout_fingerprint() -> dreamvm_native_code::Fingerprint {
     use sha2::{Digest, Sha256};
     let mut digest = Sha256::new();
     digest.update(b"DREAM.mixed-scalar-canonical-callext.provider-layout.v1\0");
@@ -259,11 +254,16 @@ pub(crate) fn mixed_scalar_loop_provider_layout_fingerprint(
         MIXED_STATUS_EPOCH as u64,
         MIXED_STATUS_REFUSED as u64,
         MIXED_STATUS_AFTER_EFFECT as u64,
+        MIXED_EXIT_DEOPT as u64,
+        MIXED_EXIT_BUDGET as u64,
+        MIXED_EXIT_EPOCH as u64,
+        NATIVE_SLOT_STEP_CAP as u64,
     ] {
         digest.update(value.to_le_bytes());
     }
     for protocol in [
-        b"body:entry-once,source-debit-step-poll-in-SSA,canonical-operation-boundary,exact-exit".as_slice(),
+        b"body:entry-once,source-debit-step-poll-in-SSA,canonical-operation-boundary,exact-exit"
+            .as_slice(),
         b"small-shadows:X0,X1,Y0,Y1;no-term-word-or-register-pointer-crosses-ABI".as_slice(),
         b"site-helper:entry,canonical-source,before-instruction-exit,call-ext".as_slice(),
         b"call-ext-thunk:one-canonical-dispatch-per-dynamic-site".as_slice(),
@@ -291,7 +291,10 @@ pub(crate) enum MixedScalarLoopEntryAdapterError {
     Module(#[from] ModuleError),
 }
 
-#[allow(clippy::result_large_err, reason = "preserve the original object-module error")]
+#[allow(
+    clippy::result_large_err,
+    reason = "preserve the original object-module error"
+)]
 pub(crate) fn emit_mixed_scalar_loop_entry_adapter(
     object: &mut ObjectModule,
     body: FuncId,
@@ -358,9 +361,12 @@ pub(crate) fn emit_mixed_scalar_loop_entry_adapter(
     let site = builder
         .ins()
         .load(I64, MemFlagsData::new(), runtime, geometry.site as i32);
-    let epoch = builder
-        .ins()
-        .load(I64, MemFlagsData::new(), runtime, geometry.code_epoch as i32);
+    let epoch = builder.ins().load(
+        I64,
+        MemFlagsData::new(),
+        runtime,
+        geometry.code_epoch as i32,
+    );
     let packet = builder
         .ins()
         .load(I64, MemFlagsData::new(), code, geometry.packet as i32);
@@ -409,11 +415,10 @@ fn check_header(
         address,
         AbiHeader::magic_offset() as i32,
     );
-    let mut valid = builder.ins().icmp_imm(
-        IntCC::Equal,
-        magic,
-        u64::from_le_bytes(ABI_MAGIC) as i64,
-    );
+    let mut valid =
+        builder
+            .ins()
+            .icmp_imm(IntCC::Equal, magic, u64::from_le_bytes(ABI_MAGIC) as i64);
     for (offset, ty, expected) in [
         (AbiHeader::kind_offset(), I32, i64::from(kind.get())),
         (
