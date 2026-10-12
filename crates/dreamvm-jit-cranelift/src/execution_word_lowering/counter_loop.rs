@@ -8,7 +8,7 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, FuncRef, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Signature,
+    AbiParam, Block, BlockArg, FuncRef, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode,
     Value, ValueDef,
 };
 use cranelift_codegen::isa::CallConv;
@@ -472,10 +472,10 @@ impl CounterLoopDraft {
                         .ok_or(CounterLoopLoweringError::Semantic)?;
                     if !matches!(
                         function.dfg.insts[operation],
-                        InstructionData::UnaryImm {
-                            opcode: Opcode::IaddImm,
-                            imm
-                        } if imm.bits() == u64::MAX
+                        InstructionData::Binary {
+                            opcode: Opcode::Iadd,
+                            args,
+                        } if constant_i64(function, args[1]) == Some(-1)
                     ) || function
                         .dfg
                         .inst_results(operation)
@@ -622,7 +622,10 @@ impl CounterLoopDraft {
             }
         }
         if function.dfg.insts[self.call_only_backedge].opcode() != Opcode::Jump
-            || function.dfg.inst_block(self.call_only_backedge).is_none()
+            || function
+                .layout
+                .inst_block(self.call_only_backedge)
+                .is_none()
         {
             return Err(CounterLoopLoweringError::Semantic);
         }
@@ -781,18 +784,21 @@ impl CounterLoopDraft {
         let Some(subtract) = value_result_inst(function, subtract_value) else {
             return false;
         };
-        let InstructionData::UnaryImm { opcode, imm } = function.dfg.insts[subtract] else {
+        let InstructionData::Binary {
+            opcode,
+            args: add_args,
+        } = function.dfg.insts[subtract]
+        else {
             return false;
         };
-        let subtract_args = function.dfg.inst_args(subtract);
-        opcode == Opcode::IaddImm
-            && imm.bits() == (-(i64::from(debit))) as u64
-            && subtract_args.len() == 1
+        opcode == Opcode::Iadd
+            && add_args.len() == 2
+            && constant_i64(function, add_args[1]) == Some(-i64::from(debit))
             && compare_immediate(
                 function,
                 args[0],
                 IntCC::SignedLessThan,
-                subtract_args[0],
+                add_args[0],
                 i64::from(i32::MIN) + i64::from(debit),
             )
     }
@@ -812,16 +818,15 @@ impl CounterLoopDraft {
         let Some(add) = value_result_inst(function, args[2]) else {
             return false;
         };
-        let InstructionData::UnaryImm {
-            opcode: Opcode::IaddImm,
-            imm,
+        let InstructionData::Binary {
+            opcode: Opcode::Iadd,
+            args: add_args,
         } = function.dfg.insts[add]
         else {
             return false;
         };
-        let add_args = function.dfg.inst_args(add);
-        imm.bits() == 1
-            && add_args.len() == 1
+        add_args.len() == 2
+            && constant_i64(function, add_args[1]) == Some(1)
             && compare_immediate(
                 function,
                 args[0],
@@ -1254,7 +1259,7 @@ pub(crate) fn lower_counter_loop(
         let poll_branch = builder.ins().brif(
             stop_poll,
             stop_before_source,
-            &[source_ordinal],
+            &[BlockArg::from(source_ordinal)],
             epoch_blocks[ordinal].ok_or(CounterLoopLoweringError::Semantic)?,
             &[],
         );
@@ -1274,7 +1279,7 @@ pub(crate) fn lower_counter_loop(
         let _epoch_branch = builder.ins().brif(
             epoch_changed,
             stop_before_source,
-            &[source_ordinal],
+            &[BlockArg::from(source_ordinal)],
             operation_block,
             &[],
         );
@@ -1362,7 +1367,7 @@ pub(crate) fn lower_counter_loop(
                         .ins()
                         .brif(continue_status, allocate_initial, &[], noncontinue, &[]);
                 builder.switch_to_block(noncontinue);
-                builder.ins().jump(propagate, &[status]);
+                builder.ins().jump(propagate, &[BlockArg::from(status)]);
                 boundaries.push(CounterLoopBoundaryReceipt {
                     mode: COUNTER_BOUNDARY_ENTRY_ALLOCATE,
                     block: first_path,
@@ -1420,7 +1425,7 @@ pub(crate) fn lower_counter_loop(
                         .ins()
                         .brif(continue_status, call_ext_continue, &[], noncontinue, &[]);
                 builder.switch_to_block(noncontinue);
-                builder.ins().jump(propagate, &[status]);
+                builder.ins().jump(propagate, &[BlockArg::from(status)]);
                 builder.switch_to_block(call_ext_continue);
                 callback_scalar_reloads = Some(reload_scalars(
                     &mut builder,
@@ -1477,7 +1482,7 @@ pub(crate) fn lower_counter_loop(
                 let trace_branch = builder.ins().brif(
                     trace_changed,
                     stop_before_source,
-                    &[ordinal_value],
+                    &[BlockArg::from(ordinal_value)],
                     call_only_edge,
                     &[],
                 );
@@ -1670,7 +1675,7 @@ pub(crate) fn emit_prepared_counter_loop_definitions(
     draft.verify_prepared_call_ext(call_ext, ordinal)?;
 
     let body = object.declare_function(body_name, Linkage::Local, &draft.context.func.signature)?;
-    let entry = super::counter_loop_entry_adapter::emit_counter_loop_entry_adapter(
+    let mut entry = super::counter_loop_entry_adapter::emit_counter_loop_entry_adapter(
         object, body, entry_name, version,
     )?;
 
