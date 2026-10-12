@@ -59300,9 +59300,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     }
 
     /// Run the ordinary slot while retaining its original owner for one cold
-    /// term-control entry request.
+    /// dispatcher-backed native entry request.
     ///
-    /// The scheduler uses this boundary to run a selected term entry before
+    /// The scheduler uses this boundary to run a selected native entry before
     /// the active slot's Dispatcher and ProcessBifCtx are released. Every
     /// other exit follows the normal owner-save path.
     #[doc(hidden)]
@@ -59312,10 +59312,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Err(InterpError::NativeLocalCallEntryRequested(request))
                 if !request.is_return_resume() =>
             {
-                match request.entry_mode() {
-                    NativeLocalCallEntryMode::TermControl => true,
-                    NativeLocalCallEntryMode::Direct => false,
-                }
+                request.entry_mode().retains_dispatcher()
             }
             _ => false,
         };
@@ -60107,7 +60104,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return Err(e);
                 }
                 Err(DispatchStop::Error(mut e @ InterpError::NativeLocalCallEntryRequested(_))) => {
-                    // A cold term entry is completed by the scheduler while
+                    // A dispatcher-backed cold entry is completed by the scheduler while
                     // this exact Dispatcher and its ProcessBifCtx are still
                     // live. Integer entries and returned callers retain the
                     // ordinary post-slot owner-save path.
@@ -60116,10 +60113,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         InterpError::NativeLocalCallEntryRequested(request)
                             if !request.is_return_resume() =>
                         {
-                            match request.entry_mode() {
-                                NativeLocalCallEntryMode::TermControl => true,
-                                NativeLocalCallEntryMode::Direct => false,
-                            }
+                            request.entry_mode().retains_dispatcher()
                         }
                         _ => false,
                     };

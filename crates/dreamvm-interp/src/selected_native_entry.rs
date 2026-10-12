@@ -33,6 +33,19 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Observe an exact ready prepared-effect loop, independently of the
+    /// scoped term-control product.
+    #[cfg(feature = "prepared-effect-loop-jit")]
+    fn should_nominate_prepared_effect_loop(
+        &self,
+        _callable: &CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+        _bifs: &dreamvm_bif_erlang::BifTable,
+    ) -> bool {
+        false
+    }
 }
 
 /// Canonical scalar value of one selected integer slot.
@@ -110,6 +123,19 @@ pub enum NativeLocalCallEntryMode {
     Direct,
     /// The accepted entry needs the current slot Dispatcher and BIF context.
     TermControl,
+    /// The accepted entry uses the original Dispatcher for a prepared effect.
+    #[cfg(feature = "prepared-effect-loop-jit")]
+    PreparedEffectLoop,
+}
+impl NativeLocalCallEntryMode {
+    pub(crate) fn retains_dispatcher(&self) -> bool {
+        match self {
+            Self::Direct => false,
+            Self::TermControl => true,
+            #[cfg(feature = "prepared-effect-loop-jit")]
+            Self::PreparedEffectLoop => true,
+        }
+    }
 }
 /// Exact accepted local call. This retains its original callable owner.
 #[doc(hidden)]
@@ -414,7 +440,7 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
         ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
         let request = self.request;
-        if request.entry_mode != NativeLocalCallEntryMode::TermControl
+        if request.entry_mode != NativeLocalCallEntryMode::PreparedEffectLoop
             || request.return_resume
             || request.arity != plan.shape().arity
         {
@@ -594,7 +620,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         let shape = self.plan.shape();
         self.original
             .with_process_state(|process, request, _published| {
-                if request.entry_mode != NativeLocalCallEntryMode::TermControl
+                if request.entry_mode != NativeLocalCallEntryMode::PreparedEffectLoop
                     || request.return_resume
                     || request.arity != shape.arity
                     || self.plan.execution().source.module
@@ -675,7 +701,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         self.original
             .with_process_state(|process, request, published| {
                 if *published
-                    || request.entry_mode != NativeLocalCallEntryMode::TermControl
+                    || request.entry_mode != NativeLocalCallEntryMode::PreparedEffectLoop
                     || request.return_resume
                     || request.arity != self.plan.shape().arity
                     || self.plan.execution().source.module
@@ -1127,8 +1153,28 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(probe) = ctx.native_local_entry_probe else {
             return Ok(DispatchStep::Continue);
         };
+        #[cfg(feature = "prepared-effect-loop-jit")]
+        let prepared_effect_ready = {
+            let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+            else {
+                return Ok(DispatchStep::Continue);
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            let Some(function) = owner.function_at_ip(target_ip) else {
+                return Ok(DispatchStep::Continue);
+            };
+            if function.arity != arity {
+                return Ok(DispatchStep::Continue);
+            }
+            probe.should_nominate_prepared_effect_loop(callable, target_ip, arity, self.bif_table)
+        };
+        #[cfg(not(feature = "prepared-effect-loop-jit"))]
+        let prepared_effect_ready = false;
+
         #[cfg(feature = "scoped-term-control-jit")]
-        let term_ready = {
+        let term_ready = if prepared_effect_ready {
+            false
+        } else {
             let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
             else {
                 return Ok(DispatchStep::Continue);
@@ -1145,7 +1191,8 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         };
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let term_ready = false;
-        if !term_ready {
+        let context_ready = prepared_effect_ready || term_ready;
+        if !context_ready {
             // With term control absent this retains the original integer fast
             // refusal before callable lookup or any readiness observation.
             if !(1..=2).contains(&arity) {
@@ -1179,11 +1226,21 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             return Ok(DispatchStep::Continue);
         };
         if function.arity != arity
-            || (!term_ready && !probe.should_nominate(callable, target_ip, arity, self.bif_table))
+            || (!context_ready
+                && !probe.should_nominate(callable, target_ip, arity, self.bif_table))
         {
             return Ok(DispatchStep::Continue);
         }
-        let entry_mode = if term_ready {
+        let entry_mode = if prepared_effect_ready {
+            #[cfg(feature = "prepared-effect-loop-jit")]
+            {
+                NativeLocalCallEntryMode::PreparedEffectLoop
+            }
+            #[cfg(not(feature = "prepared-effect-loop-jit"))]
+            {
+                unreachable!("prepared effect readiness is feature-gated")
+            }
+        } else if term_ready {
             NativeLocalCallEntryMode::TermControl
         } else {
             NativeLocalCallEntryMode::Direct

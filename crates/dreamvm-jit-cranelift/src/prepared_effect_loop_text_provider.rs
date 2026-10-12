@@ -45,6 +45,7 @@ pub(crate) struct PreparedEffectLoopTextArtifactBuild {
     prepared: PreparedTextArtifactBuild,
     key: PersistentArtifactKey,
     draft: PreparedEffectLoopDraft,
+    source: dreamvm_ir::BeamSourceIdentity,
     entry: NativeFunctionIdentity,
     body: NativeFunctionIdentity,
     callout: NativeFunctionIdentity,
@@ -57,6 +58,14 @@ pub(crate) struct EmittedPreparedEffectLoopArtifact {
 }
 
 impl PreparedEffectLoopTextArtifactBuild {
+    pub(crate) fn entry_shape(&self) -> (usize, u32) {
+        let plan = self.draft.plan();
+        (
+            plan.sites()[plan.entry() as usize].source.offset.index(),
+            plan.execution().function.arity,
+        )
+    }
+
     pub(crate) fn prepare(
         module: &DreamModule,
         head: &FunctionIr,
@@ -144,6 +153,7 @@ impl PreparedEffectLoopTextArtifactBuild {
             prepared,
             key,
             draft,
+            source: module.metadata.source_identity,
             entry,
             body,
             callout,
@@ -156,7 +166,6 @@ impl PreparedEffectLoopTextArtifactBuild {
 
     pub(crate) fn emit(
         self,
-        module: &DreamModule,
         max_object_bytes: usize,
     ) -> Result<EmittedPreparedEffectLoopArtifact, PreparedEffectLoopTextProviderError> {
         use PreparedEffectLoopTextProviderError as Error;
@@ -165,6 +174,7 @@ impl PreparedEffectLoopTextArtifactBuild {
             prepared,
             key,
             draft,
+            source,
             entry,
             body,
             callout,
@@ -179,7 +189,7 @@ impl PreparedEffectLoopTextArtifactBuild {
         {
             return Err(Error::Commitment);
         }
-        if module.metadata.source_identity != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
+        if source != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
             return Err(Error::Commitment);
         }
 
@@ -359,7 +369,7 @@ mod tests {
         };
         let artifact = PreparedEffectLoopTextArtifactBuild::prepare(&module, head, &bifs, runtime)
             .expect("real source plan prepares")
-            .emit(&module, 1 << 20)
+            .emit(1 << 20)
             .expect("closed object and manifest emit");
 
         let definitions = artifact.artifact.manifest.definitions();
