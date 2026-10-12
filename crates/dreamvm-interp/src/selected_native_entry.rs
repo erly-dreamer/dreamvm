@@ -484,8 +484,8 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             || target.module() != "counters"
             || target.function() != "add"
             || target.arity() != 3
-            || *arity != shape.arity
-            || dest.arity != shape.arity
+            || *arity != target.arity()
+            || dest.arity != target.arity()
             || dest.bif_ref() != Some(expected_bif)
             || !self
                 .dispatcher
@@ -683,10 +683,9 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
             .copied()
             .filter(|site| site.ordinal == receipt.ordinal)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let expected_steps = receipt
-            .slot_steps_before
-            .checked_add(1)
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        // The canonical Dispatcher increments source steps with saturation.
+        // Keep the generated receipt identical at the u32 limit too.
+        let expected_steps = receipt.slot_steps_before.saturating_add(1);
         if receipt.slot_steps_after != expected_steps || receipt.frame != site.pre_frame {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
