@@ -5089,6 +5089,7 @@ impl Scheduler {
             bool,
             std::time::Duration,
             u32,
+            usize,
         )> = None;
         let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
         let mut same_slot_native_settlement = None;
@@ -6333,7 +6334,8 @@ impl Scheduler {
                 .and_then(|pending| pending.owned_return_value.take());
 
                 let mut lexical_semantic_read_used = false;
-                let mut zero_charge_lexical_root_admissions = 0usize;
+                let mut zero_charge_lexical_root_admissions =
+                    resuming_slot.as_ref().map_or(0, |state| state.6);
 
                 let mut selected_native_fiber_wait =
                     gc_retry_seat.as_ref().expect("an admitted GC seat")[0]
@@ -9318,6 +9320,7 @@ impl Scheduler {
                             .map_or(std::time::Duration::ZERO, |state| state.4)
                             + slot_elapsed.unwrap_or_default(),
                         slot_steps,
+                        zero_charge_lexical_root_admissions,
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
@@ -9355,6 +9358,7 @@ impl Scheduler {
                         schedule_trace_armed,
                         prior_elapsed + slot_elapsed.unwrap_or_default(),
                         resuming_slot.as_ref().map_or(0, |state| state.5),
+                        zero_charge_lexical_root_admissions,
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
@@ -11166,6 +11170,7 @@ impl Scheduler {
                             continuation.1,
                             Arc::clone(query_environment),
                             request,
+                            &mut continuation.6,
                         )
                         .expect("a native boundary retains its exact selected resident");
                     drop(scope);

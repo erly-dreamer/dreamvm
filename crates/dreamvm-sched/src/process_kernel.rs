@@ -61653,6 +61653,7 @@ impl ProcessKernel {
         address: crate::resident_store::ResidentAddress,
         environment: Arc<crate::Environment>,
         request: dreamvm_interp::NativeLocalCallEntryRequest,
+        zero_charge_lexical_root_admissions: &mut usize,
     ) -> Result<(i32, NativeStepOutcome), ResidentSeatError> {
         let executor = environment
             .native_executor
@@ -61695,6 +61696,7 @@ impl ProcessKernel {
             environment,
             self.state.term_domain_lease(),
             self.state.identity_domain(),
+            zero_charge_lexical_root_admissions,
         );
         let result = match continuation {
             Some(continuation) if returned => {

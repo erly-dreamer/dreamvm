@@ -92,6 +92,7 @@ pub struct SelectedNativeRunLease<'store> {
     environment: Arc<crate::Environment>,
     term_lease: &'store dreamvm_term::SchedulerTermLease,
     identity_domain: &'store dreamvm_term::VmIdentityDomain,
+    zero_charge_lexical_root_admissions: &'store mut usize,
 }
 
 impl<'store> SelectedNativeRunLease<'store> {
@@ -100,12 +101,14 @@ impl<'store> SelectedNativeRunLease<'store> {
         environment: Arc<crate::Environment>,
         term_lease: &'store dreamvm_term::SchedulerTermLease,
         identity_domain: &'store dreamvm_term::VmIdentityDomain,
+        zero_charge_lexical_root_admissions: &'store mut usize,
     ) -> Self {
         Self {
             lease,
             environment,
             term_lease,
             identity_domain,
+            zero_charge_lexical_root_admissions,
         }
     }
 
@@ -203,6 +206,8 @@ impl<'store> SelectedNativeRunLease<'store> {
         let environment = &self.environment;
         let term_lease = self.term_lease;
         let identity_domain = self.identity_domain;
+        let zero_charge_lexical_root_admissions =
+            &mut *self.zero_charge_lexical_root_admissions;
         self.lease
             .with_active_beam(|scope| {
                 let (task, mut heap, _store, _resident) = scope.into_parts();
@@ -212,7 +217,6 @@ impl<'store> SelectedNativeRunLease<'store> {
                     )
                 })?;
                 let mut lexical_semantic_read_used = false;
-                let mut zero_charge_lexical_root_admissions = 0;
                 task.with_optional_lexical_semantic_workspace(|process, workspace, _home| {
                     SelectedNativeRunScope::new(
                         process,
