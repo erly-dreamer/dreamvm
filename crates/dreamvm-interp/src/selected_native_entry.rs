@@ -466,6 +466,414 @@ pub struct NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan, 
     plan: &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan,
     binding: dreamvm_ir::CompilerExecutionBinding<'scope, 'plan>,
     last_published_steps: u32,
+    /// Source role map matching the canonical Process X/Y banks.
+    materialized_ordinal: u32,
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+#[derive(Clone, Copy)]
+struct PreparedEffectLoopRootMove {
+    source: Register,
+    destination: Register,
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+#[derive(Clone, Copy)]
+struct PreparedEffectLoopImmediateWrite {
+    destination: Register,
+    value: dreamvm_native_statepoint::PreparedEffectLoopValue,
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+struct PreparedEffectLoopMaterialization {
+    ordinal: u32,
+    from_frame: FrameState,
+    to_frame: FrameState,
+    root_moves: Vec<PreparedEffectLoopRootMove>,
+    immediate_writes: Vec<PreparedEffectLoopImmediateWrite>,
+    scratch: Register,
+    close_atomic_tail_frame: bool,
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+fn prepared_effect_loop_registers() -> impl Iterator<Item = Register> {
+    (0..16).map(Register::X).chain((0..2).map(Register::Y))
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+fn prepared_effect_loop_frame_slots(frame: FrameState) -> Option<u16> {
+    match frame {
+        FrameState::NoFrame => Some(0),
+        FrameState::Open { slots: 2 } => Some(2),
+        FrameState::Open { .. } => None,
+    }
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+fn prepared_effect_loop_physical_frame_matches<P: SchedulingPolicy>(
+    process: &ProcessImpl<P>,
+    request: &NativeLocalCallEntryRequest,
+    frame: FrameState,
+) -> bool {
+    let Some(state) = process.native_local_call.active.as_ref() else {
+        return false;
+    };
+    let Some(slots) = prepared_effect_loop_frame_slots(frame) else {
+        return false;
+    };
+    let slots = usize::from(slots);
+    state.generation == request.generation
+        && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+        && usize::from(state.frame_words) == slots
+        && state.base_y.checked_add(slots) == Some(process.y_top)
+        && state.base_words.checked_add(slots.saturating_add(1)) == Some(process.stack_words)
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+fn prepared_effect_loop_immediate_word<P: SchedulingPolicy>(
+    process: &ProcessImpl<P>,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    request: &NativeLocalCallEntryRequest,
+    plan: &dreamvm_native_statepoint::PreparedEffectLoopPlan,
+    value: dreamvm_native_statepoint::PreparedEffectLoopValue,
+    counter: i64,
+) -> Result<ProcessWord, NativeLocalCallEntryRefusal> {
+    use dreamvm_native_statepoint::PreparedEffectLoopValue as Value;
+
+    match value {
+        Value::Small(value) => terms
+            .small_word(value)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication),
+        Value::Atom(atom) => terms
+            .atom_word(request.owner.atom(atom))
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication),
+        Value::Nil => Ok(process.nil_word),
+        Value::CounterMinusOne(argument) if argument == plan.shape().count_argument => terms
+            .small_word(counter)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication),
+        Value::Argument(_) | Value::EffectResult | Value::CounterMinusOne(_) => {
+            Err(NativeLocalCallEntryRefusal::Publication)
+        }
+    }
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+fn prepare_prepared_effect_loop_materialization<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    request: &NativeLocalCallEntryRequest,
+    plan: &dreamvm_native_statepoint::PreparedEffectLoopPlan,
+    current: dreamvm_native_statepoint::PreparedEffectLoopSite,
+    target: dreamvm_native_statepoint::PreparedEffectLoopSite,
+    receipt: NativePreparedEffectLoopSourceReceipt,
+    dispatcher_steps: u32,
+) -> Result<PreparedEffectLoopMaterialization, NativeLocalCallEntryRefusal> {
+    use dreamvm_native_statepoint::PreparedEffectLoopValue as Value;
+
+    if receipt.ordinal != target.ordinal
+        || receipt.frame != target.pre_frame
+        || receipt.slot_steps_after != receipt.slot_steps_before.saturating_add(1)
+        || receipt.slot_steps_before < dispatcher_steps
+        || current.source.function != target.source.function
+        || !prepared_effect_loop_physical_frame_matches(process, request, current.pre_frame)
+    {
+        return Err(NativeLocalCallEntryRefusal::Publication);
+    }
+
+    let Some(from_slots) = prepared_effect_loop_frame_slots(current.pre_frame) else {
+        return Err(NativeLocalCallEntryRefusal::Publication);
+    };
+    let Some(to_slots) = prepared_effect_loop_frame_slots(target.pre_frame) else {
+        return Err(NativeLocalCallEntryRefusal::Publication);
+    };
+    let opening = from_slots == 0 && to_slots != 0;
+    let closing = from_slots != 0 && to_slots == 0;
+    if closing {
+        let deallocate = plan
+            .sites()
+            .get(
+                usize::try_from(plan.shape().deallocate)
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+            )
+            .copied()
+            .filter(|site| site.ordinal == plan.shape().deallocate)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let instruction = request
+            .owner
+            .module()
+            .instructions
+            .get(deallocate.source.offset.index())
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if target.ordinal != plan.shape().backedge
+            || target.operation != dreamvm_native_statepoint::PreparedEffectLoopOperation::CallOnly
+            || deallocate.operation
+                != dreamvm_native_statepoint::PreparedEffectLoopOperation::Deallocate
+            || !matches!(
+                instruction,
+                Instruction::Deallocate { n } if *n == plan.shape().frame_slots
+            )
+            || !request
+                .owner
+                .module()
+                .is_source_atomic_tail_call_deallocation(deallocate.source.offset.index())
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+    }
+
+    let mut root_moves = Vec::new();
+    let mut immediate_writes = Vec::new();
+    root_moves
+        .try_reserve_exact(18)
+        .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+    immediate_writes
+        .try_reserve_exact(18)
+        .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+
+    for destination in prepared_effect_loop_registers() {
+        if !target.initialized.contains(destination) {
+            continue;
+        }
+        let value = target
+            .registers_before
+            .value(destination)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        match value {
+            Value::Small(_) | Value::Atom(_) | Value::Nil | Value::CounterMinusOne(_) => {
+                let _ = prepared_effect_loop_immediate_word(
+                    process,
+                    terms,
+                    request,
+                    plan,
+                    value,
+                    receipt.counter,
+                )?;
+                immediate_writes.push(PreparedEffectLoopImmediateWrite { destination, value });
+            }
+            Value::Argument(_) | Value::EffectResult => {
+                let source = prepared_effect_loop_registers()
+                    .find(|register| {
+                        current.initialized.contains(*register)
+                            && current.registers_before.value(*register) == Some(value)
+                    })
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                process
+                    .resident_process_word(source)
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+                if source != destination {
+                    root_moves.push(PreparedEffectLoopRootMove {
+                        source,
+                        destination,
+                    });
+                }
+            }
+        }
+    }
+
+    let scratch = prepared_effect_loop_registers()
+        .filter(|register| matches!(register, Register::X(_)))
+        .find(|register| {
+            !current.initialized.contains(*register)
+                && !target.initialized.contains(*register)
+                && current.registers_before.value(*register).is_none()
+                && target.registers_before.value(*register).is_none()
+                && root_moves.iter().all(|movement| {
+                    movement.source != *register && movement.destination != *register
+                })
+                && immediate_writes
+                    .iter()
+                    .all(|write| write.destination != *register)
+        })
+        .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+
+    // Turn the simultaneous root assignment into an owner-local copy schedule.
+    // Cycles use one dead X register. No term word enters this schedule.
+    let mut pending = root_moves;
+    let mut ordered = Vec::new();
+    ordered
+        .try_reserve_exact(36)
+        .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+    while !pending.is_empty() {
+        let ready = pending.iter().position(|movement| {
+            pending
+                .iter()
+                .all(|other| other.source != movement.destination)
+        });
+        if let Some(index) = ready {
+            ordered.push(pending.remove(index));
+            continue;
+        }
+
+        let save = pending[0].source;
+        ordered.push(PreparedEffectLoopRootMove {
+            source: save,
+            destination: scratch,
+        });
+        for movement in &mut pending {
+            if movement.source == save {
+                movement.source = scratch;
+            }
+        }
+    }
+
+    let x_required = prepared_effect_loop_registers()
+        .filter_map(|register| match register {
+            Register::X(index) => Some(index),
+            Register::Y(_) => None,
+        })
+        .filter(|index| {
+            target.initialized.contains(Register::X(*index))
+                || *index
+                    == match scratch {
+                        Register::X(index) => index,
+                        Register::Y(_) => unreachable!(),
+                    }
+        })
+        .max()
+        .map(|index| usize::from(index) + 1)
+        .unwrap_or(0);
+    if x_required > process.x_regs.len() {
+        process
+            .x_regs
+            .try_reserve_exact(x_required - process.x_regs.len())
+            .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+        if process.x_regs.capacity() < x_required {
+            return Err(NativeLocalCallEntryRefusal::Allocation);
+        }
+    }
+
+    if opening {
+        let state = process
+            .native_local_call
+            .active
+            .as_ref()
+            .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let new_top = state
+            .base_y
+            .checked_add(usize::from(to_slots))
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if new_top > process.y_stack.len() {
+            process
+                .y_stack
+                .try_reserve_exact(new_top - process.y_stack.len())
+                .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+            if process.y_stack.capacity() < new_top {
+                return Err(NativeLocalCallEntryRefusal::Allocation);
+            }
+        }
+    }
+
+    Ok(PreparedEffectLoopMaterialization {
+        ordinal: target.ordinal,
+        from_frame: current.pre_frame,
+        to_frame: target.pre_frame,
+        root_moves: ordered,
+        immediate_writes,
+        scratch,
+        close_atomic_tail_frame: closing,
+    })
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+fn apply_prepared_effect_loop_materialization<P: SchedulingPolicy>(
+    process: &mut ProcessImpl<P>,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    request: &NativeLocalCallEntryRequest,
+    plan: &dreamvm_native_statepoint::PreparedEffectLoopPlan,
+    receipt: NativePreparedEffectLoopSourceReceipt,
+    materialization: &mut PreparedEffectLoopMaterialization,
+) -> Result<(), NativeLocalCallEntryRefusal> {
+    let Some(state) = process.native_local_call.active.as_ref() else {
+        return Err(NativeLocalCallEntryRefusal::Stale);
+    };
+    if receipt.ordinal != materialization.ordinal
+        || !prepared_effect_loop_physical_frame_matches(
+            process,
+            request,
+            materialization.from_frame,
+        )
+        || state.frame_words
+            != prepared_effect_loop_frame_slots(materialization.from_frame)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?
+    {
+        return Err(NativeLocalCallEntryRefusal::Stale);
+    }
+
+    if materialization.from_frame == FrameState::NoFrame
+        && materialization.to_frame != FrameState::NoFrame
+    {
+        let slots = usize::from(
+            prepared_effect_loop_frame_slots(materialization.to_frame)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?,
+        );
+        process.open_y_frame(slots);
+        process
+            .native_local_call
+            .active
+            .as_mut()
+            .expect("validated prepared-effect owner remains present")
+            .frame_words =
+            u16::try_from(slots).map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+    }
+
+    for movement in &materialization.root_moves {
+        process
+            .copy_resident_register_word(movement.source, movement.destination)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+    }
+    for write in &materialization.immediate_writes {
+        let word = prepared_effect_loop_immediate_word(
+            process,
+            terms,
+            request,
+            plan,
+            write.value,
+            receipt.counter,
+        )
+        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        process
+            .write_process_word(write.destination, word)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+    }
+
+    process
+        .write_process_word(materialization.scratch, process.nil_word)
+        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+
+    if materialization.close_atomic_tail_frame {
+        let deallocate = plan
+            .sites()
+            .get(
+                usize::try_from(plan.shape().deallocate)
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+            )
+            .copied()
+            .filter(|site| site.ordinal == plan.shape().deallocate)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if !request
+            .owner
+            .module()
+            .is_source_atomic_tail_call_deallocation(deallocate.source.offset.index())
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let slots = usize::from(plan.shape().frame_slots);
+        process.retire_atomic_tail_y_slots(slots);
+        process.y_top = process.y_top.saturating_sub(slots);
+        process.scrub_unrestorable_y_tail();
+        process.shrink_stack_words(slots.saturating_add(1));
+        process
+            .native_local_call
+            .active
+            .as_mut()
+            .expect("validated prepared-effect owner remains present")
+            .frame_words = 0;
+    }
+
+    if !prepared_effect_loop_physical_frame_matches(process, request, materialization.to_frame) {
+        return Err(NativeLocalCallEntryRefusal::Publication);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "prepared-effect-loop-jit")]
@@ -568,6 +976,7 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             plan,
             binding,
             last_published_steps: initial_steps,
+            materialized_ordinal: plan.entry(),
         };
         Ok(callback(&mut bound))
     }
@@ -580,6 +989,67 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     /// Exact source plan bound once to the original callable.
     pub fn plan(&self) -> &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan {
         self.plan
+    }
+
+    /// Validate and reserve a source-role materialization before publishing
+    /// the paid source into the original Dispatcher.
+    fn prepare_materialization(
+        &mut self,
+        receipt: NativePreparedEffectLoopSourceReceipt,
+        site: dreamvm_native_statepoint::PreparedEffectLoopSite,
+    ) -> Result<PreparedEffectLoopMaterialization, NativeLocalCallEntryRefusal> {
+        let plan = self.plan;
+        let from_ordinal = self.materialized_ordinal;
+        let current_site = plan
+            .sites()
+            .get(
+                usize::try_from(from_ordinal)
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+            )
+            .copied()
+            .filter(|current| current.ordinal == from_ordinal)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let published_steps = self.last_published_steps;
+        if self.original.dispatcher.slot_steps != published_steps {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        let request = self.original.request;
+        self.original.with_term_context(|process, terms| {
+            prepare_prepared_effect_loop_materialization(
+                process,
+                terms,
+                request,
+                plan,
+                current_site,
+                site,
+                receipt,
+                published_steps,
+            )
+        })??
+    }
+
+    /// Apply a previously validated role/frame update using only Process-owned
+    /// roots. The temporary plan contains register coordinates and roles, no
+    /// BEAM words.
+    fn apply_materialization(
+        &mut self,
+        receipt: NativePreparedEffectLoopSourceReceipt,
+        mut materialization: PreparedEffectLoopMaterialization,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let plan = self.plan;
+        let request = self.original.request;
+        self.original.with_term_context(|process, terms| {
+            apply_prepared_effect_loop_materialization(
+                process,
+                terms,
+                request,
+                plan,
+                receipt,
+                &mut materialization,
+            )
+        })??;
+        self.materialized_ordinal = materialization.ordinal;
+        Ok(())
     }
 
     /// Capture the original scalar entry, frame, and capacity facts.
@@ -744,6 +1214,9 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         let previous_steps = self.last_published_steps;
+        if self.original.dispatcher.slot_steps != previous_steps {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
         self.original
             .with_process_state(|process, request, published| {
                 if *published

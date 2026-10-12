@@ -20182,6 +20182,24 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Ok(())
     }
 
+    /// Copy one resident root directly between canonical process registers.
+    ///
+    /// The word is borrowed only inside the Process owner and never enters an
+    /// adapter receipt or an invocation-side root bank.
+    fn copy_resident_register_word(
+        &mut self,
+        source: Register,
+        destination: Register,
+    ) -> Result<(), InterpError> {
+        if source == destination {
+            return Ok(());
+        }
+        let destination = self.reserve_operand_destination(destination)?;
+        let word = self.resident_process_word(source)?;
+        *self.prepared_operand_destination_slot(destination) = word;
+        Ok(())
+    }
+
     fn code_load_epoch(&self) -> &Arc<CodeLoadEpoch> {
         self.code_load_epoch
             .as_ref()
