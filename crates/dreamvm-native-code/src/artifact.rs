@@ -527,10 +527,6 @@ enum PersistentProductInputs {
         plan: Fingerprint,
         layout: Fingerprint,
     },
-    MixedScalarCallExt {
-        plan: Fingerprint,
-        layout: Fingerprint,
-    },
     ExecutionWordInteger {
         reconstruction: Fingerprint,
         layout: Fingerprint,
@@ -608,8 +604,7 @@ impl PersistentArtifactKey {
                 layout,
             } => Ok((reconstruction, layout)),
             PersistentProductInputs::Legacy
-            | PersistentProductInputs::ScopedTermControl { .. }
-            | PersistentProductInputs::MixedScalarCallExt { .. } => {
+            | PersistentProductInputs::ScopedTermControl { .. } => {
                 Err(PersistentArtifactError::WrongProduct)
             }
         }
@@ -651,44 +646,6 @@ impl PersistentArtifactKey {
         }
     }
 
-    /// Construct a mixed scalar and canonical CallExt key from its exact source
-    /// plan and generated-prefix layout commitments.
-    ///
-    /// # Errors
-    /// Rejects synthetic source or a different execution product.
-    pub fn try_new_mixed_scalar_call_ext(
-        source: BeamSourceIdentity,
-        dimensions: ArtifactDimensions,
-        plan: Fingerprint,
-        layout: Fingerprint,
-    ) -> Result<Self, PersistentArtifactError> {
-        if dimensions.product != NativeExecutionProduct::MixedScalarCallExtAbi33 {
-            return Err(PersistentArtifactError::WrongProduct);
-        }
-        match source {
-            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
-                beam,
-                dimensions,
-                inputs: PersistentProductInputs::MixedScalarCallExt { plan, layout },
-            }),
-            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
-        }
-    }
-
-    /// Return the mixed scalar product's mandatory source-plan and prefix-layout
-    /// commitments.
-    ///
-    /// # Errors
-    /// Rejects every other execution product.
-    pub fn mixed_scalar_call_ext_fingerprints(
-        &self,
-    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
-        match self.inputs {
-            PersistentProductInputs::MixedScalarCallExt { plan, layout } => Ok((plan, layout)),
-            _ => Err(PersistentArtifactError::WrongProduct),
-        }
-    }
-
     /// Return the exact raw BEAM identity.
     pub const fn beam(&self) -> RawBeamSha256 {
         self.beam
@@ -711,10 +668,6 @@ impl PersistentArtifactKey {
         out.u8(self.dimensions.product.artifact_discriminant());
         match self.inputs {
             PersistentProductInputs::ScopedTermControl { plan, layout } => {
-                out.fixed(plan.as_bytes());
-                out.fixed(layout.as_bytes());
-            }
-            PersistentProductInputs::MixedScalarCallExt { plan, layout } => {
                 out.fixed(plan.as_bytes());
                 out.fixed(layout.as_bytes());
             }
@@ -829,12 +782,6 @@ impl PersistentArtifactKey {
         let inputs = match product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {
                 PersistentProductInputs::ScopedTermControl {
-                    plan: Fingerprint::new(decoder.array()?),
-                    layout: Fingerprint::new(decoder.array()?),
-                }
-            }
-            NativeExecutionProduct::MixedScalarCallExtAbi33 => {
-                PersistentProductInputs::MixedScalarCallExt {
                     plan: Fingerprint::new(decoder.array()?),
                     layout: Fingerprint::new(decoder.array()?),
                 }
@@ -1395,55 +1342,6 @@ mod tests {
     }
 
     #[test]
-    fn mixed_scalar_key_commits_plan_and_layout_without_reusing_old_tags() {
-        let mut selected = dimensions(false);
-        selected.product = NativeExecutionProduct::MixedScalarCallExtAbi33;
-        let plan = Fingerprint::new([0x81; 32]);
-        let layout = Fingerprint::new([0x82; 32]);
-        assert_eq!(
-            PersistentArtifactKey::try_new(fixture_source(), selected.clone()),
-            Err(PersistentArtifactError::RequiredProductFingerprints)
-        );
-        assert_eq!(
-            PersistentArtifactKey::try_new_scoped_term_control(
-                fixture_source(),
-                selected.clone(),
-                plan,
-                layout,
-            ),
-            Err(PersistentArtifactError::WrongProduct)
-        );
-        let key = PersistentArtifactKey::try_new_mixed_scalar_call_ext(
-            fixture_source(),
-            selected,
-            plan,
-            layout,
-        )
-        .expect("mixed product requires its own exact commitments");
-        assert_eq!(key.mixed_scalar_call_ext_fingerprints(), Ok((plan, layout)));
-        assert_eq!(
-            key.scoped_term_control_fingerprints(),
-            Err(PersistentArtifactError::WrongProduct)
-        );
-        assert_eq!(
-            key.execution_word_integer_fingerprints(),
-            Err(PersistentArtifactError::WrongProduct)
-        );
-        let bytes = key.canonical_bytes();
-        assert_eq!(bytes[42], 6);
-        assert_eq!(&bytes[43..75], plan.as_bytes());
-        assert_eq!(&bytes[75..107], layout.as_bytes());
-        assert_eq!(PersistentArtifactKey::decode_canonical(&bytes), Ok(key));
-
-        let mut retired_32 = bytes.clone();
-        retired_32[42] = 4;
-        assert!(PersistentArtifactKey::decode_canonical(&retired_32).is_err());
-        let mut retired_33 = bytes;
-        retired_33[42] = 5;
-        assert!(PersistentArtifactKey::decode_canonical(&retired_33).is_err());
-    }
-
-    #[test]
     fn integer_product_key_requires_both_closed_fingerprint_fields() {
         let mut selected_dimensions = dimensions(false);
         selected_dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
@@ -1572,15 +1470,17 @@ mod tests {
             Ok(key.clone())
         );
 
-        let mut rejected_counter_product = bytes.clone();
-        rejected_counter_product[42] = 5;
-        assert_eq!(
-            PersistentArtifactKey::decode_canonical(&rejected_counter_product),
-            Err(ArtifactKeyDecodeError::UnknownTag {
-                kind: "native execution product",
-                tag: 5,
-            })
-        );
+        for tag in [4, 5, 6] {
+            let mut rejected_product = bytes.clone();
+            rejected_product[42] = tag;
+            assert_eq!(
+                PersistentArtifactKey::decode_canonical(&rejected_product),
+                Err(ArtifactKeyDecodeError::UnknownTag {
+                    kind: "native execution product",
+                    tag,
+                })
+            );
+        }
 
         let mut wrong_magic = bytes.clone();
         wrong_magic[0] ^= 0xff;

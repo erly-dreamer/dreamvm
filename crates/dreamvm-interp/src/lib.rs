@@ -194,8 +194,6 @@ pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
     NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan,
-    NativeMixedScalarLoopExit, NativeMixedScalarLoopFrame,
-    NativeMixedScalarLoopInvocationScope,
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
@@ -1419,15 +1417,9 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 /// It does bound a slot even when the budget would allow more, and a caller
 /// that seeds an artificially large `fcalls` can see that: a `fib(25)` at a
 /// hundred-million-reduction budget ends its slot here rather than on the
-/// counter. Integer native loops need no equivalent for the shape this guards:
-/// they compile acyclic regions and self-tail loops, and their self-tail
-/// backedge charges a reduction. The mixed scalar loop mirrors this same
-/// per-source bound because its admitted region can contain zero-cost cycles.
+/// counter. Integer native loops compile acyclic regions and self-tail loops,
+/// whose backedge charges a reduction.
 const SLOT_STEP_CAP: u32 = 500_000;
-
-/// The interpreter's source-attempt bound for generated mixed scalar loops.
-#[doc(hidden)]
-pub const NATIVE_SLOT_STEP_CAP: u32 = SLOT_STEP_CAP;
 
 // ---------------------------------------------------------------------------
 // Standard cost model: one reduction per call boundary.

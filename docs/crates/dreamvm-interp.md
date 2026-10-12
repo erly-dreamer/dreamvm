@@ -226,17 +226,6 @@ Unsupported operations retain bytecode execution. Overall performance
 recovery and final acceptance remain pending. `fconv` delegates bignum coercion to `dreamvm-term`'s
 shared OTP-compatible machine-word limb conversion.
 
-The ADR 0055 mixed scalar-loop adapter lends the same original Dispatcher and
-term-control owner to generated code. Its ABI contains only source coordinates,
-paid-debit phase, slot accounting, frame baselines and typed Small shadows.
-Generated scalar sources keep the original debit, yield gate, source-step cap,
-allocation-pressure check and required Acquire epoch poll. Canonical frame and
-CallExt sources run once through the original Dispatcher, while exact guards
-use the existing owner-qualified term path. The adapter publishes a completed
-source count before refreshing the next sealed source. Budget exits publish
-the charged source count before the same signal drain used by ordinary
-dispatch. No term word or register pointer crosses the ABI.
-
 Local `call` and `call_only` to a function entry select its registered public
 process or stateless BIF after preparing ordinary local tracing and return frames.
 The lowered `call_last` uses the same tail path after deallocation. Argument

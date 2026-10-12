@@ -60,15 +60,10 @@ pub use integer_recursion_initialization::{
 };
 mod integer_recursion_parents;
 mod liveness;
-mod mixed_scalar_loop;
 mod term_control;
 pub use integer_recursion_parents::{
     IntegerRecursionParentRejection, IntegerRecursionParentSchema,
     VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,
-};
-pub use mixed_scalar_loop::{
-    MixedScalarCandidate, MixedScalarFlowTarget, MixedScalarLoopPlan, MixedScalarLoopRejection,
-    MixedScalarLoopSite, prepare_mixed_scalar_loop_plan,
 };
 pub use term_control::{
     TermControlFlow, TermControlOperation, TermControlPlan, TermControlReadSpan,

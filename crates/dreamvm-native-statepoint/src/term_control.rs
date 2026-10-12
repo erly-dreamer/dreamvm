@@ -184,22 +184,12 @@ pub fn prepare_term_control_plan(
     module: &DreamModule,
     function: &FunctionIr,
 ) -> Result<TermControlPlan, TermControlRejection> {
-    prepare_term_control_plan_inner(module, function, 1)
-}
-
-/// Build the mixed-loop source plan with its bounded two-slot frame shape.
-/// The existing scoped term-control product retains its one-slot bound.
-pub(crate) fn prepare_mixed_scalar_term_control_plan(
-    module: &DreamModule,
-    function: &FunctionIr,
-) -> Result<TermControlPlan, TermControlRejection> {
-    prepare_term_control_plan_inner(module, function, 2)
+    prepare_term_control_plan_inner(module, function)
 }
 
 fn prepare_term_control_plan_inner(
     module: &DreamModule,
     function: &FunctionIr,
-    max_frame_slots: u16,
 ) -> Result<TermControlPlan, TermControlRejection> {
     let facts = module
         .analyze_function(function)
@@ -236,7 +226,7 @@ fn prepare_term_control_plan_inner(
         };
         let frame_within_bound = match state.frame {
             dreamvm_ir::FrameState::NoFrame => true,
-            dreamvm_ir::FrameState::Open { slots } => slots <= max_frame_slots,
+            dreamvm_ir::FrameState::Open { slots } => slots <= 1,
         };
         if state.active_handler.is_some() || !frame_within_bound {
             return Err(TermControlRejection::Unsupported);
@@ -277,7 +267,7 @@ fn prepare_term_control_plan_inner(
                     });
                     match deallocate {
                         Some((deallocate_ip, Instruction::Deallocate { n }))
-                            if *n <= max_frame_slots
+                            if *n <= 1
                                 && module
                                     .is_source_atomic_tail_call_deallocation(deallocate_ip) =>
                         {
@@ -313,13 +303,13 @@ fn prepare_term_control_plan_inner(
                 self_tail_target.map(|_| TermControlOperation::CallOnly)
             }
             Instruction::CallExt { .. } => Some(TermControlOperation::CallExt),
-            Instruction::Allocate { stack_need, .. } if *stack_need <= max_frame_slots => {
+            Instruction::Allocate { stack_need, .. } if *stack_need <= 1 => {
                 if state.frame != dreamvm_ir::FrameState::NoFrame {
                     return Err(TermControlRejection::Unsupported);
                 }
                 Some(TermControlOperation::Allocate)
             }
-            Instruction::Deallocate { n } if *n <= max_frame_slots => {
+            Instruction::Deallocate { n } if *n <= 1 => {
                 if state.frame != (dreamvm_ir::FrameState::Open { slots: *n }) {
                     return Err(TermControlRejection::Unsupported);
                 }

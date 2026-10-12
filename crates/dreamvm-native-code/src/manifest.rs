@@ -920,15 +920,6 @@ impl ArtifactManifest {
         };
         match self.key.dimensions().product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {}
-            NativeExecutionProduct::MixedScalarCallExtAbi33 => {
-                if self
-                    .definitions
-                    .iter()
-                    .any(|definition| selected_product_role(definition.identity.role()))
-                {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-            }
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -1006,14 +997,6 @@ impl ArtifactManifest {
                     | NativeFunctionRole::ScopedTermControlOperationThunk
             )
         };
-        let mixed_role = |role| {
-            matches!(
-                role,
-                NativeFunctionRole::MixedScalarCallExtEntry
-                    | NativeFunctionRole::MixedScalarCallExtBody
-                    | NativeFunctionRole::MixedScalarCallExtThunk
-            )
-        };
         let (entry_role, body_role, thunk_role, graph_error, fixed_layouts) =
             match self.key.dimensions().product {
                 crate::NativeExecutionProduct::ScopedTermControlAbi30 => {
@@ -1032,25 +1015,10 @@ impl ArtifactManifest {
                         ]),
                     )
                 }
-                crate::NativeExecutionProduct::MixedScalarCallExtAbi33 => {
-                    self.key
-                        .mixed_scalar_call_ext_fingerprints()
-                        .map_err(|_| ArtifactManifestError::MixedScalarCallExtProductGraph)?;
-                    (
-                        NativeFunctionRole::MixedScalarCallExtEntry,
-                        NativeFunctionRole::MixedScalarCallExtBody,
-                        NativeFunctionRole::MixedScalarCallExtThunk,
-                        ArtifactManifestError::MixedScalarCallExtProductGraph,
-                        None,
-                    )
-                }
                 crate::NativeExecutionProduct::LegacyOwningAbi12
                 | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                     for definition in &self.definitions {
                         let role = definition.identity.role();
-                        if mixed_role(role) {
-                            return Err(ArtifactManifestError::MixedScalarCallExtProductGraph);
-                        }
                         if scoped_role(role) {
                             return Err(ArtifactManifestError::ScopedTermProductGraph);
                         }
@@ -1186,8 +1154,6 @@ pub enum ArtifactManifestError {
     IntegerProductGraph,
     /// The scoped term product lacks its exact entry/body/thunk graph.
     ScopedTermProductGraph,
-    /// The mixed scalar CallExt product lacks its exact entry/body/thunk graph.
-    MixedScalarCallExtProductGraph,
     /// The fixed manifest prefix did not match.
     InvalidMagic,
     /// Only the exact current pre-1.0 schema is accepted.
@@ -1608,9 +1574,6 @@ impl<'a> ManifestDecoder<'a> {
             9 => NativeFunctionRole::ScopedTermControlEntry,
             10 => NativeFunctionRole::ScopedTermControlBody,
             11 => NativeFunctionRole::ScopedTermControlOperationThunk,
-            15 => NativeFunctionRole::MixedScalarCallExtEntry,
-            16 => NativeFunctionRole::MixedScalarCallExtBody,
-            17 => NativeFunctionRole::MixedScalarCallExtThunk,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",
@@ -1806,44 +1769,8 @@ mod tests {
         .expect("raw fixture has a persistent key")
     }
 
-    fn mixed_key() -> PersistentArtifactKey {
-        let legacy = key();
-        let mut dimensions = legacy.dimensions().clone();
-        dimensions.product = crate::NativeExecutionProduct::MixedScalarCallExtAbi33;
-        PersistentArtifactKey::try_new_mixed_scalar_call_ext(
-            dreamvm_loader::BeamSourceIdentity::RawBeam(legacy.beam()),
-            dimensions,
-            Fingerprint::new([0x41; 32]),
-            Fingerprint::new([0x42; 32]),
-        )
-        .expect("mixed product has both persistent commitments")
-    }
-
     fn abi() -> ArtifactAbiRequirements {
         let version = crate::NativeExecutionProduct::LegacyOwningAbi12.abi_version();
-        ArtifactAbiRequirements::new(
-            AbiRequirement {
-                kind: AbiKind::RUNTIME_CTX,
-                minimum_version: version,
-                minimum_layout: AbiLayout::new(48, 8),
-            },
-            AbiRequirement {
-                kind: AbiKind::CODE_CTX,
-                minimum_version: version,
-                minimum_layout: AbiLayout::new(72, 8),
-            },
-            AbiRequirement {
-                kind: AbiKind::NATIVE_FRAME,
-                minimum_version: version,
-                minimum_layout: AbiLayout::new(96, 8),
-            },
-            HELPER_CATALOG_VERSION,
-            NativeHelper::COUNT as u32,
-        )
-    }
-
-    fn mixed_abi() -> ArtifactAbiRequirements {
-        let version = crate::NativeExecutionProduct::MixedScalarCallExtAbi33.abi_version();
         ArtifactAbiRequirements::new(
             AbiRequirement {
                 kind: AbiKind::RUNTIME_CTX,
@@ -1994,87 +1921,6 @@ mod tests {
                 "_e00000002_r00_o00000000_k01"
             )
         );
-    }
-
-    #[test]
-    fn mixed_scalar_manifest_accepts_only_its_closed_entry_body_thunk_graph() {
-        let entry = NativeFunctionIdentity::new(17, NativeFunctionRole::MixedScalarCallExtEntry);
-        let body = NativeFunctionIdentity::new(17, NativeFunctionRole::MixedScalarCallExtBody);
-        let thunk = NativeFunctionIdentity::new(17, NativeFunctionRole::MixedScalarCallExtThunk);
-        let definitions = vec![
-            ArtifactDefinition::new(
-                entry,
-                ArtifactDefinitionLinkage::CatalogEntry,
-                ArtifactCallConvention::SystemV,
-                16,
-                vec![body],
-                Vec::new(),
-            ),
-            ArtifactDefinition::new(
-                body,
-                ArtifactDefinitionLinkage::InternalBody,
-                ArtifactCallConvention::SystemV,
-                16,
-                vec![thunk],
-                Vec::new(),
-            ),
-            ArtifactDefinition::new(
-                thunk,
-                ArtifactDefinitionLinkage::InternalBody,
-                ArtifactCallConvention::SystemV,
-                16,
-                Vec::new(),
-                Vec::new(),
-            ),
-        ];
-        let relocations = vec![
-            ArtifactRelocation::new(
-                entry,
-                4,
-                body,
-                ArtifactRelocationKind::PltRelative,
-                ArtifactRelocationEncoding::X86Branch,
-                32,
-                -4,
-            ),
-            ArtifactRelocation::new(
-                body,
-                8,
-                thunk,
-                ArtifactRelocationKind::PltRelative,
-                ArtifactRelocationEncoding::X86Branch,
-                32,
-                -4,
-            ),
-        ];
-        let manifest = ArtifactManifest::try_new(
-            mixed_key(),
-            ArtifactObjectIdentity::from_bytes(b"mixed scalar object"),
-            mixed_abi(),
-            definitions.clone(),
-            Vec::new(),
-            relocations.clone(),
-        )
-        .expect("mixed product graph has one entry, body, and thunk");
-        assert_eq!(
-            ArtifactManifest::decode(
-                &manifest.canonical_bytes(),
-                ArtifactManifestDecodeLimits::default(),
-            ),
-            Ok(manifest)
-        );
-
-        assert!(matches!(
-            ArtifactManifest::try_new(
-                mixed_key(),
-                ArtifactObjectIdentity::from_bytes(b"mixed scalar object"),
-                mixed_abi(),
-                definitions,
-                Vec::new(),
-                vec![relocations[0]],
-            ),
-            Err(ArtifactManifestError::MixedScalarCallExtProductGraph)
-        ));
     }
 
     #[test]
@@ -2376,7 +2222,7 @@ mod tests {
         let key_len = u64::from_le_bytes(bytes[16..24].try_into().expect("key length")) as usize;
         let definition_start = 24 + key_len + 40 + (3 * 16) + 8 + 8;
 
-        for role_tag in 12..=14 {
+        for role_tag in [12, 13, 14, 15, 16, 17] {
             let mut unknown_role = bytes.clone();
             unknown_role[definition_start + 4] = role_tag;
             assert!(matches!(

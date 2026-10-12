@@ -38,12 +38,6 @@ pub enum NativeFunctionRole {
     ScopedTermControlBody = 10,
     /// Sole local thunk calling the runtime-installed operation pointer.
     ScopedTermControlOperationThunk = 11,
-    /// Three-context entry for the mixed scalar and canonical CallExt product.
-    MixedScalarCallExtEntry = 15,
-    /// Source-derived Small-control body with canonical term slots.
-    MixedScalarCallExtBody = 16,
-    /// Sole local thunk routing sealed CallExt sites through the dispatcher.
-    MixedScalarCallExtThunk = 17,
 }
 
 impl NativeFunctionRole {
@@ -192,24 +186,6 @@ mod tests {
             .collect();
 
         assert_eq!(names.len(), roles.len() + 2);
-    }
-
-    #[test]
-    fn mixed_scalar_roles_use_the_new_reserved_product_vocabulary() {
-        let roles = [
-            NativeFunctionRole::MixedScalarCallExtEntry,
-            NativeFunctionRole::MixedScalarCallExtBody,
-            NativeFunctionRole::MixedScalarCallExtThunk,
-        ];
-        assert_eq!(roles.map(NativeFunctionRole::code), [15, 16, 17]);
-        assert_eq!(
-            roles
-                .map(|role| symbol(0x71, 9, role))
-                .into_iter()
-                .collect::<BTreeSet<_>>()
-                .len(),
-            3
-        );
     }
 
     #[test]

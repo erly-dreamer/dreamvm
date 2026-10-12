@@ -51,16 +51,6 @@ plan, layout and complete object before service admission. This metadata
 boundary grants no invocation or default feature forwarding. The scoped
 bridge and its publication qualification remain separate activation gates.
 
-[ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md) selects
-the distinct `MixedScalarCallExtAbi33` product with artifact tag 6 and roles
-15 through 17. Its persistent key requires both the source-plan and provider-
-layout fingerprints. The manifest accepts only the same-source entry, body and
-CallExt thunk graph, with a single entry-to-body relocation and one or more
-body-to-thunk relocations, without materials or external targets. The key's
-layout commitment must be recomputed from the producer's concrete context
-types and generated signatures; the passive graph does not grant invocation.
-Runtime admission and performance qualification remain separate gates.
-
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -202,9 +192,8 @@ implemented generation-seal prerequisite without creating a service request.
 - Runtime classification rejects the historical product before concrete
   `AbiHeader` prefix validation. Passive prefix checks preserve historical
   layout compatibility without granting execution authority.
-- Product discriminators 4 and 5 remain unrecognized. Manifest role codes 12
-  through 14 remain unknown. Mixed-loop role codes 15 through 17 are admitted
-  only under the ABI 3.3 product graph.
+- Product discriminators 4 through 6 remain unrecognized. Manifest role codes
+  12 through 17 remain unknown.
 - Artifact-key-v2 carries the exact product once. Manifest-v1 embeds the
   complete key and remains the sole owner of one `ArtifactAbiRequirements`
   record; the key does not duplicate runtime/code/frame prefix requirements.

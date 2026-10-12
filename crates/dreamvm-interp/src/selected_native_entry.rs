@@ -2115,8 +2115,6 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallContextLoan<'_, '_, '_, P> {
 #[path = "selected_native_term_control.rs"]
 mod term_control;
 pub use term_control::{
-    NativeMixedScalarLoopExit, NativeMixedScalarLoopFrame,
-    NativeMixedScalarLoopInvocationScope,
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
