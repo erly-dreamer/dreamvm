@@ -227,7 +227,6 @@ impl<'store> SelectedNativeRunLease<'store> {
                         identity_domain,
                         &environment.atom_table,
                         environment.code_load_epoch.as_atomic(),
-                        &environment.vm_registries.selected_trace_pattern_generation,
                     )
                     .with_native_term_control_entry(request, plan, callback)
                 })
