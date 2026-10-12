@@ -1017,6 +1017,8 @@ fn run_dispatcher_with_native_term_entry(
         };
         let supported_entry = match request.entry_mode() {
             dreamvm_interp::NativeLocalCallEntryMode::TermControl => true,
+            #[cfg(feature = "prepared-effect-loop-jit")]
+            dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop => true,
             dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
         };
         if !supported_entry || request.is_return_resume() {
@@ -1073,12 +1075,44 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     };
     let supported_entry = match request.entry_mode() {
         dreamvm_interp::NativeLocalCallEntryMode::TermControl => true,
+        #[cfg(feature = "prepared-effect-loop-jit")]
+        dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop => true,
         dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
     };
     if !supported_entry || request.is_return_resume() {
         return DispatcherSlotOutcome::Interpreter(Err(
             InterpError::NativeLocalCallEntryRequested(request),
         ));
+    }
+
+    #[cfg(feature = "prepared-effect-loop-jit")]
+    if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop {
+        let native_started = std::time::Instant::now();
+        let entered = dispatcher.with_native_term_entry(|dispatcher| {
+            executor.enter_in_scope(
+                crate::SelectedNativeRunScope::with_dispatcher(
+                    dispatcher,
+                    atoms,
+                    epoch,
+                    Some(identity_runtime_owner),
+                ),
+                request,
+            )
+        });
+        if let Some(entered) = entered {
+            return DispatcherSlotOutcome::Native(
+                entered,
+                native_started.elapsed(),
+                dispatcher.slot_steps(),
+            );
+        }
+        return run_dispatcher_with_native_term_entry(
+            dispatcher,
+            Some(executor),
+            atoms,
+            epoch,
+            identity_runtime_owner,
+        );
     }
 
     let native_started = std::time::Instant::now();
