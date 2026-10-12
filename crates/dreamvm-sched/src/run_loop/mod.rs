@@ -1048,6 +1048,10 @@ fn run_dispatcher_with_native_term_entry(
     }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the dispatcher, slot workspace, lexical flags and VM owner keep independent lifetimes"
+)]
 fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     dispatcher: &mut Dispatcher<'_, 'ctx, LatencyPolicy>,
     executor: Option<&dyn crate::SelectedNativeExecutor>,
