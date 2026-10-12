@@ -232,10 +232,11 @@ impl PreparedEffectLoopDraft {
             return Err(PreparedEffectLoopError::Binding);
         }
 
+        // `plan.entry()` is the function entry instruction, which can include
+        // a label/marker prefix before the zero-count guard. The body follows
+        // that complete source graph and must not assume the guard is ordinal
+        // zero.
         let shape = plan.shape();
-        if plan.entry() != shape.entry_guard {
-            return Err(PreparedEffectLoopError::Binding);
-        }
         let ordinal_is = |ordinal: u32, expected: PreparedEffectLoopOperation| {
             plan.sites()
                 .get(ordinal as usize)
@@ -270,7 +271,8 @@ impl PreparedEffectLoopDraft {
                 let Instruction::CallExt { arity, dest } = instruction else {
                     return Err(PreparedEffectLoopError::Binding);
                 };
-                if *arity != shape.arity || dest.arity != shape.arity {
+                if *arity != plan.call_target().arity() || dest.arity != plan.call_target().arity()
+                {
                     return Err(PreparedEffectLoopError::Binding);
                 }
                 let bif = dest.bif_ref().ok_or(PreparedEffectLoopError::SelectedBif)?;
