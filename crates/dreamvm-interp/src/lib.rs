@@ -52687,6 +52687,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     | dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Candidate(
                         _,
                     ) => Err(dreamvm_error::YieldingResumeFailure::Projection),
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission(
+                        _,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
+                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::Allocation),
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
+                        _,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::RootInventory),
                 }
             }
         }

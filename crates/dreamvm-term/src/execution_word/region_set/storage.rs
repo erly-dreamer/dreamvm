@@ -6345,6 +6345,10 @@ pub enum PreparedMapUpdateCandidateSemanticRootBankFailure {
     Candidate(PreparedMapUpdateCandidateSemanticFailure),
     /// The root bank could not admit or publish the requested child roots.
     Plan(PreparedMapUpdateSemanticPlanRejection),
+    /// The semantic workspace or source-role admission rejected a root need.
+    RootAdmission(PreparedMapUpdateSemanticPlanRejection),
+    /// An exact child root could not be projected from owner storage.
+    RootFulfillment(PreparedMapUpdateSemanticPlanRejection),
 }
 
 impl From<PreparedMapUpdateSemanticPlanRejection>
@@ -51016,27 +51020,42 @@ impl RegionSetSemanticPairLoan<'_> {
                     let receipt = step_receipt(work_charged);
                     let source_role = need.source_role();
                     if !workspace.expects_resident_semantic_root(&need) {
-                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate.into());
+                        return Err(
+                            PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission(
+                                PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            ),
+                        );
                     }
                     let source =
-                        resident_semantic_root_word(&seed_roots, semantic_roots, source_role)?;
+                        resident_semantic_root_word(&seed_roots, semantic_roots, source_role)
+                            .map_err(
+                                PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission,
+                            )?;
                     if !allow_root_reservation(1) || semantic_roots.try_reserve(1).is_err() {
                         return Err(PreparedMapUpdateSemanticPlanRejection::Allocation.into());
                     }
                     let ordinal = semantic_roots.len();
                     semantic_roots.push(ExecutionWord::nil());
-                    let resolved = self.fulfill_lexical_root_bank_child(
-                        &identity,
-                        source,
-                        update_generation,
-                        source_role,
-                        &need,
-                        &mut semantic_roots[ordinal],
-                    );
+                    let resolved = self
+                        .fulfill_lexical_root_bank_child(
+                            &identity,
+                            source,
+                            update_generation,
+                            source_role,
+                            &need,
+                            &mut semantic_roots[ordinal],
+                        )
+                        .map_err(
+                            PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment,
+                        );
                     if let Err(rejection) = resolved {
                         semantic_roots[ordinal] = ExecutionWord::nil();
                         semantic_roots.truncate(ordinal);
-                        if rejection == PreparedMapUpdateSemanticPlanRejection::Allocation {
+                        if rejection
+                            == PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
+                                PreparedMapUpdateSemanticPlanRejection::Allocation,
+                            )
+                        {
                             return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
                                 progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
                                     work_charged,
@@ -51066,12 +51085,22 @@ impl RegionSetSemanticPairLoan<'_> {
                     needs,
                 } => {
                     if !workspace.expects_resident_semantic_root_pair(&needs) {
-                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate.into());
+                        return Err(
+                            PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission(
+                                PreparedMapUpdateSemanticPlanRejection::Candidate,
+                            ),
+                        );
                     }
                     let source_roles = [needs[0].source_role(), needs[1].source_role()];
                     let sources = [
-                        resident_semantic_root_word(&seed_roots, semantic_roots, source_roles[0])?,
-                        resident_semantic_root_word(&seed_roots, semantic_roots, source_roles[1])?,
+                        resident_semantic_root_word(&seed_roots, semantic_roots, source_roles[0])
+                            .map_err(
+                            PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission,
+                        )?,
+                        resident_semantic_root_word(&seed_roots, semantic_roots, source_roles[1])
+                            .map_err(
+                            PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission,
+                        )?,
                     ];
                     let receipt = step_receipt(work_charged);
                     if !allow_root_reservation(2) || semantic_roots.try_reserve(2).is_err() {
@@ -51080,24 +51109,35 @@ impl RegionSetSemanticPairLoan<'_> {
                             .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Candidate)?;
                         let source_role = first.source_role();
                         let source =
-                            resident_semantic_root_word(&seed_roots, semantic_roots, source_role)?;
+                            resident_semantic_root_word(&seed_roots, semantic_roots, source_role)
+                                .map_err(
+                                PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission,
+                            )?;
                         if !allow_root_reservation(1) || semantic_roots.try_reserve(1).is_err() {
                             return Err(PreparedMapUpdateSemanticPlanRejection::Allocation.into());
                         }
                         let ordinal = semantic_roots.len();
                         semantic_roots.push(ExecutionWord::nil());
-                        let resolved = self.fulfill_lexical_root_bank_child(
-                            &identity,
-                            source,
-                            update_generation,
-                            source_role,
-                            &first,
-                            &mut semantic_roots[ordinal],
-                        );
+                        let resolved = self
+                            .fulfill_lexical_root_bank_child(
+                                &identity,
+                                source,
+                                update_generation,
+                                source_role,
+                                &first,
+                                &mut semantic_roots[ordinal],
+                            )
+                            .map_err(
+                                PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment,
+                            );
                         if let Err(rejection) = resolved {
                             semantic_roots[ordinal] = ExecutionWord::nil();
                             semantic_roots.truncate(ordinal);
-                            if rejection == PreparedMapUpdateSemanticPlanRejection::Allocation {
+                            if rejection
+                                == PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
+                                    PreparedMapUpdateSemanticPlanRejection::Allocation,
+                                )
+                            {
                                 return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
                                     progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
                                         work_charged,
@@ -51128,14 +51168,18 @@ impl RegionSetSemanticPairLoan<'_> {
                             .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
                         semantic_roots.push(ExecutionWord::nil());
                         semantic_roots.push(ExecutionWord::nil());
-                        let first = self.fulfill_lexical_root_bank_child(
-                            &identity,
-                            sources[0],
-                            update_generation,
-                            source_roles[0],
-                            &needs[0],
-                            &mut semantic_roots[first_ordinal],
-                        );
+                        let first = self
+                            .fulfill_lexical_root_bank_child(
+                                &identity,
+                                sources[0],
+                                update_generation,
+                                source_roles[0],
+                                &needs[0],
+                                &mut semantic_roots[first_ordinal],
+                            )
+                            .map_err(
+                                PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment,
+                            );
                         let (attempts, failure) = match first {
                             Err(rejection) => (1usize, Some(rejection)),
                             Ok(()) => match self.fulfill_lexical_root_bank_child(
@@ -51145,6 +51189,9 @@ impl RegionSetSemanticPairLoan<'_> {
                                 source_roles[1],
                                 &needs[1],
                                 &mut semantic_roots[second_ordinal],
+                            )
+                            .map_err(
+                                PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment,
                             ) {
                                 Ok(()) => (2, None),
                                 Err(rejection) => (2, Some(rejection)),
@@ -51154,7 +51201,11 @@ impl RegionSetSemanticPairLoan<'_> {
                             semantic_roots[first_ordinal..=second_ordinal]
                                 .fill(ExecutionWord::nil());
                             semantic_roots.truncate(first_ordinal);
-                            if rejection == PreparedMapUpdateSemanticPlanRejection::Allocation {
+                            if rejection
+                                == PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment(
+                                    PreparedMapUpdateSemanticPlanRejection::Allocation,
+                                )
+                            {
                                 return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
                                     progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
                                         work_charged,
