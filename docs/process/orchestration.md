@@ -200,6 +200,15 @@ deletion stop condition in the outcome brief. A green narrow law does not
 establish full-workload activation or performance; reject and delete the
 candidate when paired complete-operation evidence does not meet that threshold.
 
+For a complete native loop brief, require the worker to identify which selected
+scalar sources actually remain in generated code. A passing entry and backedge
+law can still send the decrement, frame work and tail edge through canonical
+callbacks. Review that small call shape before describing the structural cut
+as complete. Let Luna diagnose emission and harness defects, then use bounded
+Sol review for the unsafe ABI and actual owner-restoration consumer. Measure
+before expanding qualification, and preserve failed evidence without retaining
+the rejected engine.
+
 Use the production work budget in an integration law before designing a
 semantic cache. A helper-only cache law can pass while the real operation has
 no reuse. Ask the worker to demonstrate the hit within one original loan and
