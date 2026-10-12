@@ -3432,12 +3432,22 @@ mod tests {
         let ordinary_environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(String, String)>(),
         ));
+        let ordinary_stdlib = ["otp/erlang", "otp/erts_internal", "otp/lists"]
+            .map(|name| (name, lowered_fixture_module(name, &ordinary_bifs)));
         let mut ordinary_scheduler = Scheduler::with_environment(
             dreamvm_atom_table::AtomTable::default(),
             ordinary_bifs,
             ordinary_environment,
         )
         .expect("ordinary control scheduler construction");
+        let mut _ordinary_stdlib_activated = Vec::new();
+        for (name, module) in ordinary_stdlib {
+            _ordinary_stdlib_activated.push(
+                ordinary_scheduler
+                    .activate_portable_module(module)
+                    .unwrap_or_else(|error| panic!("pinned {name} module loads: {error:?}")),
+            );
+        }
         let ordinary_activated = ordinary_scheduler
             .activate_portable_module(Arc::clone(&module))
             .expect("ordinary control fixture publication");
@@ -3528,6 +3538,8 @@ mod tests {
         let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(String, String)>(),
         ));
+        let stdlib = ["otp/erlang", "otp/erts_internal", "otp/lists"]
+            .map(|name| (name, lowered_fixture_module(name, &bifs)));
         let mut scheduler = Scheduler::with_environment_and_native_code_service(
             dreamvm_atom_table::AtomTable::default(),
             bifs,
@@ -3535,6 +3547,14 @@ mod tests {
             construction,
         )
         .expect("scheduler construction");
+        let mut _stdlib_activated = Vec::new();
+        for (name, module) in stdlib {
+            _stdlib_activated.push(
+                scheduler
+                    .activate_portable_module(module)
+                    .unwrap_or_else(|error| panic!("pinned {name} module loads: {error:?}")),
+            );
+        }
         let activated = scheduler
             .activate_portable_module(module)
             .expect("maintained counter fixture publication");
