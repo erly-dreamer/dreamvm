@@ -71,6 +71,11 @@ cannot substitute for OTP's allocation quantity.
 
 ## Purpose
 
+The hidden young-capacity snapshot forwards the term owner's original slot
+facts without reserving storage or changing pressure. It supplies no heap,
+frame or collection authority; native consumers must preserve the original
+source refusal and complete-root publication boundaries.
+
 `dreamvm-gc` owns the per-process heap, generational collection policy, mutable
 root contract, and GC accounting. Collection is
 synchronous for one process; it does not stop sibling processes or scheduler
