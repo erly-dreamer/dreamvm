@@ -1175,3 +1175,105 @@ pub(crate) enum PreparedEffectLoopBodyError {
     #[error("prepared-effect body exceeded bounded compiler storage")]
     Storage,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cranelift_codegen::ir::Opcode;
+    use cranelift_codegen::settings;
+    use cranelift_module::{Linkage, Module, default_libcall_names};
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::lower;
+    use dreamvm_loader::parse_beam;
+
+    #[test]
+    fn real_counter_prepared_effect_loop_verifies_and_emits_all_three_functions() {
+        let bifs = BifTable::new();
+        let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
+            .expect("committed pinned counter BEAM fixture");
+        let module = lower(&representation, &bifs).expect("counter fixture lowering");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 2
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "add_loop")
+            })
+            .expect("counter loop function");
+        let source = super::super::prepared_effect_loop::PreparedEffectLoopDraft::prepare(
+            &module, function, &bifs,
+        )
+        .expect("actual source-derived counter loop");
+        let plan = source.plan();
+        assert_eq!(plan.call_target().module(), "counters");
+        assert_eq!(plan.call_target().function(), "add");
+        assert_eq!(plan.call_target().arity(), 3);
+        assert!(matches!(
+            plan.sites()[plan.shape().effect_call as usize].operation,
+            PreparedEffectLoopOperation::CallExt
+        ));
+
+        let body = lower_prepared_effect_loop_body(&module, &source)
+            .expect("source-bound scalar loop lowering");
+        let entry = super::super::prepared_effect_loop::lower_prepared_effect_loop_entry();
+        let boundary = super::super::prepared_effect_loop::lower_prepared_effect_loop_boundary();
+        let flags = settings::Flags::new(settings::builder());
+        for context in [&body.context, &entry.context, &boundary.context] {
+            cranelift_codegen::verify_function(&context.func, &flags)
+                .expect("prepared loop CLIF verifies before object emission");
+        }
+        let count_indirect = |context: &Context| {
+            context
+                .func
+                .dfg
+                .insts
+                .values()
+                .filter(|instruction| instruction.opcode() == Opcode::CallIndirect)
+                .count()
+        };
+        assert_eq!(
+            count_indirect(&body.context),
+            1,
+            "body has one gateway edge"
+        );
+        assert_eq!(
+            count_indirect(&entry.context),
+            1,
+            "entry has one local-edge placeholder"
+        );
+        assert_eq!(
+            count_indirect(&boundary.context),
+            1,
+            "thunk owns the Rust callback edge"
+        );
+
+        let isa = cranelift_native::builder()
+            .expect("supported fixture target")
+            .finish(flags)
+            .expect("native fixture ISA");
+        let mut object = ObjectModule::new(
+            ObjectBuilder::new(isa, "prepared-effect-loop", default_libcall_names())
+                .expect("object backend"),
+        );
+        let mut body_context = body.context;
+        let mut entry_context = entry.context;
+        let mut boundary_context = boundary.context;
+        for (name, context) in [
+            ("prepared_effect_loop_body", &mut body_context),
+            ("prepared_effect_loop_entry", &mut entry_context),
+            ("prepared_effect_loop_boundary", &mut boundary_context),
+        ] {
+            let function_id = object
+                .declare_function(name, Linkage::Local, &context.func.signature)
+                .expect("closed local function declaration");
+            object
+                .define_function(function_id, context)
+                .expect("actual native code generation");
+        }
+        let bytes = object.finish().emit().expect("actual object emission");
+        assert!(!bytes.is_empty(), "fixture machine object is nonempty");
+    }
+}
