@@ -205,7 +205,11 @@ scalar sources actually remain in generated code. A passing entry and backedge
 law can still send the decrement, frame work and tail edge through canonical
 callbacks. Review that small call shape before describing the structural cut
 as complete. Let Luna diagnose emission and harness defects, then use bounded
-Sol review for the unsafe ABI and actual owner-restoration consumer. Measure
+Sol review for pointer provenance, owner restoration and loop-carried role
+generations. Shared callback inputs must stay shared in Rust. An identity
+effect can hide stale argument bindings after roots receive new role labels;
+use one admitted nonidentity transfer with a suffix exit to verify that join.
+Keep exhaustive enum and feature-composition repairs with Luna. Measure
 before expanding qualification, and preserve failed evidence without retaining
 the rejected engine.
 
