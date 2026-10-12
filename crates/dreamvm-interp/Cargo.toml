@@ -10,6 +10,8 @@ description = "DREAM's BEAM bytecode interpreter and scheduler handoff layer"
 # Private consumer wiring for the owning backend's scoped term component.
 # This admits no invocation without its exact ready sealed artifact.
 scoped-term-control-jit = []
+# Private complete-loop lender for the owning default-off JIT product.
+borrowed-loop-jit = []
 unsafe-jit = []
 # Compile focused binary-match dispatch counters. The normal interpreter and
 # shipped JIT omit both the counters and their hot-path recording calls. The

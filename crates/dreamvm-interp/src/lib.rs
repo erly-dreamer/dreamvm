@@ -197,6 +197,13 @@ pub use selected_native_entry::{
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
+#[cfg(feature = "borrowed-loop-jit")]
+#[doc(hidden)]
+pub use selected_native_entry::{
+    NativeBorrowedLoopEntryReceipt, NativeBorrowedLoopExit, NativeBorrowedLoopFrame,
+    NativeBorrowedLoopInvocationScope, NativeBorrowedLoopSmallState,
+    NativeBorrowedLoopSourceReceipt, NativeBorrowedLoopStep,
+};
 
 mod selected_atomic_load;
 mod selected_atomic_load_input;
@@ -1420,6 +1427,11 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 /// counter. Integer native loops compile acyclic regions and self-tail loops,
 /// whose backedge charges a reduction.
 const SLOT_STEP_CAP: u32 = 500_000;
+
+/// Maximum source-step count polled by the private borrowed-loop backend.
+#[cfg(feature = "borrowed-loop-jit")]
+#[doc(hidden)]
+pub const NATIVE_SLOT_STEP_CAP: u32 = SLOT_STEP_CAP;
 
 // ---------------------------------------------------------------------------
 // Standard cost model: one reduction per call boundary.
@@ -59166,12 +59178,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     #[doc(hidden)]
     pub fn run_for_native_term_entry(&mut self) -> Result<ProcessWord, InterpError> {
         let result = self.run_slot();
-        if !matches!(
-            &result,
+        let retain_dispatch_owner = match &result {
             Err(InterpError::NativeLocalCallEntryRequested(request))
-                if request.entry_mode() == NativeLocalCallEntryMode::TermControl
-                    && !request.is_return_resume()
-        ) {
+                if !request.is_return_resume() =>
+            {
+                match request.entry_mode() {
+                    NativeLocalCallEntryMode::TermControl => true,
+                    #[cfg(feature = "borrowed-loop-jit")]
+                    NativeLocalCallEntryMode::BorrowedLoop => true,
+                    NativeLocalCallEntryMode::Direct => false,
+                }
+            }
+            _ => false,
+        };
+        if !retain_dispatch_owner {
             self.save_dispatch_module();
         }
         result
@@ -59961,12 +59981,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     // live. Integer entries and returned callers retain the
                     // ordinary post-slot owner-save path.
                     self.process.fcalls = fcalls;
-                    if matches!(
-                        &e,
+                    let retains_dispatch = match &e {
                         InterpError::NativeLocalCallEntryRequested(request)
-                            if request.entry_mode() == NativeLocalCallEntryMode::TermControl
-                                && !request.is_return_resume()
-                    ) {
+                            if !request.is_return_resume() =>
+                        {
+                            match request.entry_mode() {
+                                NativeLocalCallEntryMode::TermControl => true,
+                                #[cfg(feature = "borrowed-loop-jit")]
+                                NativeLocalCallEntryMode::BorrowedLoop => true,
+                                NativeLocalCallEntryMode::Direct => false,
+                            }
+                        }
+                        _ => false,
+                    };
+                    if retains_dispatch {
                         if let InterpError::NativeLocalCallEntryRequested(request) = &mut e {
                             request.set_slot_steps(steps);
                         }

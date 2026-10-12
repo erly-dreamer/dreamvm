@@ -31,6 +31,20 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Observe an exact complete borrowed-loop product or submit its cold
+    /// source. This capability is present only in the direct borrowed-loop
+    /// feature and does not imply the older scoped term product.
+    #[cfg(feature = "borrowed-loop-jit")]
+    fn should_nominate_borrowed_loop(
+        &self,
+        _callable: &CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+        _bifs: &dreamvm_bif_erlang::BifTable,
+    ) -> bool {
+        false
+    }
 }
 
 /// Canonical scalar value of one selected integer slot.
@@ -108,6 +122,10 @@ pub enum NativeLocalCallEntryMode {
     Direct,
     /// The accepted entry needs the current slot Dispatcher and BIF context.
     TermControl,
+    /// The accepted entry uses the complete source-qualified borrowed-loop
+    /// lender while retaining the current slot Dispatcher and BIF context.
+    #[cfg(feature = "borrowed-loop-jit")]
+    BorrowedLoop,
 }
 /// Exact accepted local call. This retains its original callable owner.
 #[doc(hidden)]
@@ -252,6 +270,8 @@ pub(super) struct NativeLocalCallState {
     resume: u64,
     source: InstructionSource,
     observed: u64,
+    #[cfg(feature = "borrowed-loop-jit")]
+    observed_trace_pattern_generation: u64,
     paid: Option<u32>,
     returned_x_clobber: bool,
 }
@@ -638,7 +658,24 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         };
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let term_ready = false;
-        let scoped_ready = term_ready;
+        #[cfg(feature = "borrowed-loop-jit")]
+        let borrowed_loop_ready = {
+            let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+            else {
+                return Ok(DispatchStep::Continue);
+            };
+            let owner = self.cur_module.owner().dispatch_borrow();
+            let Some(function) = owner.function_at_ip(target_ip) else {
+                return Ok(DispatchStep::Continue);
+            };
+            if function.arity != arity {
+                return Ok(DispatchStep::Continue);
+            }
+            probe.should_nominate_borrowed_loop(callable, target_ip, arity, self.bif_table)
+        };
+        #[cfg(not(feature = "borrowed-loop-jit"))]
+        let borrowed_loop_ready = false;
+        let scoped_ready = term_ready || borrowed_loop_ready;
         if !scoped_ready {
             // With term control absent this retains the original integer fast
             // refusal before callable lookup or any readiness observation.
@@ -706,6 +743,10 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 .sessions_with_call_memory
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != 0;
+        #[cfg(feature = "borrowed-loop-jit")]
+        let observed_trace_pattern_generation = vm
+            .selected_trace_pattern_generation
+            .load(std::sync::atomic::Ordering::Acquire);
         drop(sessions);
         if call_routes
             || profiles
@@ -739,7 +780,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             entry_ip: target_ip,
             arity,
             kind,
-            entry_mode: if term_ready {
+            entry_mode: if borrowed_loop_ready {
+                NativeLocalCallEntryMode::BorrowedLoop
+            } else if term_ready {
                 NativeLocalCallEntryMode::TermControl
             } else {
                 NativeLocalCallEntryMode::Direct
@@ -753,6 +796,8 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             resume: 0,
             source,
             observed,
+            #[cfg(feature = "borrowed-loop-jit")]
+            observed_trace_pattern_generation,
             paid: None,
             returned_x_clobber: false,
         });
@@ -763,7 +808,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 entry_ip: target_ip,
                 arity,
                 kind,
-                entry_mode: if term_ready {
+                entry_mode: if borrowed_loop_ready {
+                    NativeLocalCallEntryMode::BorrowedLoop
+                } else if term_ready {
                     NativeLocalCallEntryMode::TermControl
                 } else {
                     NativeLocalCallEntryMode::Direct
@@ -2078,6 +2125,16 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallContextLoan<'_, '_, '_, P> {
         });
     }
 }
+
+#[cfg(feature = "borrowed-loop-jit")]
+#[path = "selected_native_entry/borrowed_loop.rs"]
+mod borrowed_loop;
+#[cfg(feature = "borrowed-loop-jit")]
+pub use borrowed_loop::{
+    NativeBorrowedLoopEntryReceipt, NativeBorrowedLoopExit, NativeBorrowedLoopFrame,
+    NativeBorrowedLoopInvocationScope, NativeBorrowedLoopSmallState,
+    NativeBorrowedLoopSourceReceipt, NativeBorrowedLoopStep,
+};
 
 #[path = "selected_native_term_control.rs"]
 mod term_control;

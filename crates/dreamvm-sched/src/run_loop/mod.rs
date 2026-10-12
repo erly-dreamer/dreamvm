@@ -1004,6 +1004,7 @@ fn run_dispatcher_with_native_term_entry(
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
+    trace_patterns: &AtomicU64,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
@@ -1015,9 +1016,13 @@ fn run_dispatcher_with_native_term_entry(
             Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
             result => return DispatcherSlotOutcome::Interpreter(result),
         };
-        if request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl
-            || request.is_return_resume()
-        {
+        let supported_entry = match request.entry_mode() {
+            dreamvm_interp::NativeLocalCallEntryMode::TermControl => true,
+            #[cfg(feature = "borrowed-loop-jit")]
+            dreamvm_interp::NativeLocalCallEntryMode::BorrowedLoop => true,
+            dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
+        };
+        if !supported_entry || request.is_return_resume() {
             return DispatcherSlotOutcome::Interpreter(Err(
                 InterpError::NativeLocalCallEntryRequested(request),
             ));
@@ -1030,6 +1035,7 @@ fn run_dispatcher_with_native_term_entry(
                     dispatcher,
                     atoms,
                     epoch,
+                    trace_patterns,
                     Some(identity_runtime_owner),
                 ),
                 request,
@@ -1057,6 +1063,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
+    trace_patterns: &AtomicU64,
     workspace_slot: &'ctx mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
     read_used_this_lease: &'ctx mut bool,
     zero_charge_lexical_root_admissions: &'ctx mut usize,
@@ -1069,9 +1076,13 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         Err(InterpError::NativeLocalCallEntryRequested(request)) => request,
         result => return DispatcherSlotOutcome::Interpreter(result),
     };
-    if request.entry_mode() != dreamvm_interp::NativeLocalCallEntryMode::TermControl
-        || request.is_return_resume()
-    {
+    let supported_entry = match request.entry_mode() {
+        dreamvm_interp::NativeLocalCallEntryMode::TermControl => true,
+        #[cfg(feature = "borrowed-loop-jit")]
+        dreamvm_interp::NativeLocalCallEntryMode::BorrowedLoop => true,
+        dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
+    };
+    if !supported_entry || request.is_return_resume() {
         return DispatcherSlotOutcome::Interpreter(Err(
             InterpError::NativeLocalCallEntryRequested(request),
         ));
@@ -1089,6 +1100,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     Some(executor),
                     atoms,
                     epoch,
+                    trace_patterns,
                     identity_runtime_owner,
                 );
             }
@@ -1104,6 +1116,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                 dispatcher,
                 atoms,
                 epoch,
+                trace_patterns,
                 Some(identity_runtime_owner),
             ),
             request,
@@ -1122,6 +1135,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             Some(executor),
             atoms,
             epoch,
+            trace_patterns,
             identity_runtime_owner,
         )
         },
@@ -6974,6 +6988,7 @@ impl Scheduler {
                                                 active_kernel.identity_domain(),
                                                 &slot.env.atom_table,
                                                 slot.env.code_load_epoch.as_atomic(),
+                                                &slot.env.vm_registries.selected_trace_pattern_generation,
                                             ))
                                             .into_parts()
                                     },
@@ -7226,6 +7241,7 @@ impl Scheduler {
                                                                         dispatcher,
                                                                         &slot.env.atom_table,
                                                                         slot.env.code_load_epoch.as_atomic(),
+                                                                        &slot.env.vm_registries.selected_trace_pattern_generation,
                                                                         Some(slot.identity_runtime_owner),
                                                                     ),
                                                                 )
@@ -7250,6 +7266,7 @@ impl Scheduler {
                                                                 dispatcher,
                                                                 &slot.env.atom_table,
                                                                 slot.env.code_load_epoch.as_atomic(),
+                                                                &slot.env.vm_registries.selected_trace_pattern_generation,
                                                                 Some(slot.identity_runtime_owner),
                                                             ),
                                                         )
@@ -7315,6 +7332,7 @@ impl Scheduler {
                                                         slot.env.native_executor.as_deref(),
                                                         &slot.env.atom_table,
                                                         slot.env.code_load_epoch.as_atomic(),
+                                                        &slot.env.vm_registries.selected_trace_pattern_generation,
                                                         slot.identity_runtime_owner,
                                                     ) {
                                                         DispatcherSlotOutcome::Interpreter(
@@ -7352,6 +7370,7 @@ impl Scheduler {
                                                 slot.env.native_executor.as_deref(),
                                                 &slot.env.atom_table,
                                                 slot.env.code_load_epoch.as_atomic(),
+                                                &slot.env.vm_registries.selected_trace_pattern_generation,
                                                 workspace_slot,
                                                 &mut lexical_semantic_read_used,
                                                 &mut zero_charge_lexical_root_admissions,
