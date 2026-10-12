@@ -1197,7 +1197,6 @@ pub(crate) fn lower_counter_loop(
         let source_block = blocks[ordinal].ok_or(CounterLoopLoweringError::Semantic)?;
         builder.switch_to_block(source_block);
         let source_ordinal = builder.ins().iconst(I32, ordinal as i64);
-        let current_counter = builder.use_var(counter);
         let current_fcalls = builder.use_var(reductions);
         let current_steps = builder.use_var(step_count);
         builder.ins().store(
@@ -1327,14 +1326,10 @@ pub(crate) fn lower_counter_loop(
                 return Err(CounterLoopLoweringError::Semantic);
             }
             CounterLoopRole::Allocate => {
-                let closed =
-                    builder
-                        .ins()
-                        .icmp_imm(IntCC::Equal, builder.use_var(logical_frame_open), 0);
-                let is_first =
-                    builder
-                        .ins()
-                        .icmp_imm(IntCC::Equal, builder.use_var(first_allocate), 1);
+                let frame_open = builder.use_var(logical_frame_open);
+                let closed = builder.ins().icmp_imm(IntCC::Equal, frame_open, 0);
+                let first_allocation = builder.use_var(first_allocate);
+                let is_first = builder.ins().icmp_imm(IntCC::Equal, first_allocation, 1);
                 let first_path = builder.create_block();
                 let reopen_path = builder.create_block();
                 let check_first = builder.create_block();
@@ -1398,10 +1393,8 @@ pub(crate) fn lower_counter_loop(
                 role_operation = Some(status_branch);
             }
             CounterLoopRole::CallExt => {
-                let open =
-                    builder
-                        .ins()
-                        .icmp_imm(IntCC::Equal, builder.use_var(logical_frame_open), 1);
+                let frame_open = builder.use_var(logical_frame_open);
+                let open = builder.ins().icmp_imm(IntCC::Equal, frame_open, 1);
                 let call_block = builder.create_block();
                 builder
                     .ins()
@@ -1441,7 +1434,8 @@ pub(crate) fn lower_counter_loop(
                 role_operation = Some(status_branch);
             }
             CounterLoopRole::Decrement => {
-                let value = builder.ins().iadd_imm(builder.use_var(counter), -1);
+                let current_counter = builder.use_var(counter);
+                let value = builder.ins().iadd_imm(current_counter, -1);
                 let instruction = value_result_inst(builder.func, value)
                     .ok_or(CounterLoopLoweringError::Semantic)?;
                 builder.def_var(counter, value);
@@ -1449,10 +1443,8 @@ pub(crate) fn lower_counter_loop(
                 role_operation = Some(instruction);
             }
             CounterLoopRole::Deallocate => {
-                let open =
-                    builder
-                        .ins()
-                        .icmp_imm(IntCC::Equal, builder.use_var(logical_frame_open), 1);
+                let frame_open = builder.use_var(logical_frame_open);
+                let open = builder.ins().icmp_imm(IntCC::Equal, frame_open, 1);
                 let close = builder.create_block();
                 builder.ins().brif(open, close, &[], protocol_failure, &[]);
                 builder.switch_to_block(close);
@@ -1465,10 +1457,8 @@ pub(crate) fn lower_counter_loop(
                 builder.ins().jump(next_block(&blocks, ordinal)?, &[]);
             }
             CounterLoopRole::CallOnly => {
-                let closed =
-                    builder
-                        .ins()
-                        .icmp_imm(IntCC::Equal, builder.use_var(logical_frame_open), 0);
+                let frame_open = builder.use_var(logical_frame_open);
+                let closed = builder.ins().icmp_imm(IntCC::Equal, frame_open, 0);
                 let trace_block = builder.create_block();
                 builder
                     .ins()
