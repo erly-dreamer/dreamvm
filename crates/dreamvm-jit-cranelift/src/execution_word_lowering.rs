@@ -22,10 +22,6 @@ use dreamvm_ir::{
     InstructionReachability, Label, Register,
 };
 
-#[cfg(feature = "scoped-term-control-jit")]
-pub(crate) mod counter_loop;
-#[cfg(feature = "scoped-term-control-jit")]
-pub(crate) mod counter_loop_entry_adapter;
 pub(crate) mod entry_adapter;
 mod integer_body;
 pub(crate) mod term_control;
