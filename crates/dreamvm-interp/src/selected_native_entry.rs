@@ -635,31 +635,31 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             if arity != 2 {
                 false
             } else {
-                let Some(terms) = ctx.term_context else {
+                let owner = self.cur_module.owner().dispatch_borrow();
+                let Some(function) = owner.function_at_ip(target_ip) else {
                     return Ok(DispatchStep::Continue);
                 };
-                let Ok(word) = self.process.resident_process_word(Register::X(1)) else {
-                    return Ok(DispatchStep::Continue);
-                };
-                let mut counter = None;
-                if terms
-                    .with_term_ref(word, &mut |term| counter = term.as_small())
-                    .is_err()
-                    || !counter.is_some_and(|counter| counter > 0)
+                if function.arity != arity
+                    || !probe.should_nominate_counter_loop(
+                        callable,
+                        target_ip,
+                        arity,
+                        self.bif_table,
+                    )
                 {
                     false
                 } else {
-                    let owner = self.cur_module.owner().dispatch_borrow();
-                    let Some(function) = owner.function_at_ip(target_ip) else {
+                    let Some(terms) = ctx.term_context else {
                         return Ok(DispatchStep::Continue);
                     };
-                    function.arity == arity
-                        && probe.should_nominate_counter_loop(
-                            callable,
-                            target_ip,
-                            arity,
-                            self.bif_table,
-                        )
+                    let Ok(word) = self.process.resident_process_word(Register::X(1)) else {
+                        return Ok(DispatchStep::Continue);
+                    };
+                    let mut counter = None;
+                    !terms
+                        .with_term_ref(word, &mut |term| counter = term.as_small())
+                        .is_err()
+                        && counter.is_some_and(|counter| counter > 0)
                 }
             }
         };
