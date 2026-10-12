@@ -2792,7 +2792,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         }
         if exit != NativeMixedScalarLoopExit::Deopt {
             let source_steps = frame.slot_steps.saturating_add(1);
-            if !frame.paid_present || frame.paid_debit != site.opcode_debit {
+            if !frame.paid_present {
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
             match exit {
@@ -2812,7 +2812,11 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 _ => {}
             }
         }
-        if !frame.paid_present && frame.paid_debit != 0 {
+        if frame.paid_present {
+            if frame.paid_debit != site.opcode_debit {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        } else if frame.paid_debit != 0 {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         let state_result = self.inner.loan.with_term_lexical_context(
