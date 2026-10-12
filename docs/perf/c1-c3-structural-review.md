@@ -542,27 +542,28 @@ See the [full ETF campaign](runs/c1-c3-broader-runtime-2026-10-11.md#etf-full-au
 law proving progress when collection follows each pending slice. Keep broader
 compiler semantic and service costs open.
 
-The next bounded interface cut lends the existing collector-visible semantic
+The selected bounded interface lends the existing collector-visible semantic
 root vector exclusively to the term operation for one current work slice.
-Qualify the holder, generation, purpose and seed root IDs once under that
-borrow; resolve descendant needs and bind their ordinals inside the operation.
-This replaces repeated interpreter prepare, slot-lending and finish handoffs.
-Exact child projection and payload checks remain required. The root vector,
+It qualifies the holder, generation, purpose and seed root IDs once under that
+borrow, then resolves descendant needs and binds their ordinals inside the
+operation. This removes repeated interpreter prepare, slot-lending and finish
+handoffs. Exact child projection and payload checks remain. The root vector,
 Active/Done memo and post-collection identity refresh remain the canonical
-authorities. End the borrow before Pending, preserve the current work receipts
-and pair-to-single capacity fallback, and roll back only an incomplete child
-transaction on failure.
+authorities. The borrow ends before Pending, current work receipts and the
+pair-to-single capacity fallback are preserved, and an incomplete child
+transaction rolls back on failure.
 
-This is a generic root-admission boundary, not the rejected scalar-cons cursor
-or another source-cache change. Its CPU benefit is unqualified. A 20% whole
-ETF reduction would require removing about 70% of the attributed comparison
-branch, which current samples do not establish. Measure the unchanged ETF row
-against a frozen ordinary parent, then check affected Mix work. A reviewed
-simplification may remain without that speedup if it removes duplicated
-machinery and avoids material regression; record it as a design improvement,
-not structural performance recovery. Reject a relocation of the same checks
-or added complexity without a demonstrated benefit. Do not extend or retune
-the trial to chase the threshold.
+The unchanged full ETF row improved by a median 5.25 percent in whole-command
+task-clock over three interleaved pairs. Net instructions fell 2.78 percent
+and net cycles fell 5.46 percent. The affected Plug+Bandit Mix screen was
+neutral: median rebuild task-clock fell 0.23 percent and no-op fell 0.29
+percent. This is a reviewed simplification with a modest local result and no
+material Mix regression. It does not recover the broader structural gap or
+establish a general semantic performance win. Retain the root-bank interface
+without further tuning from these measurements. The focused laws cover
+capacity downgrade, distinct-child rebinding after collection, semantic
+receipts, real comparison and pinned OTP equality. Exact source, binary,
+paired values and review limits are in the [run record](runs/c1-c3-broader-runtime-2026-10-11.md#bounded-semantic-pair-root-bank-screen-2026-10-12).
 
 Sources: [`ProcessImpl` semantic consumers](../../crates/dreamvm-interp/src/lib.rs)
 (`shared_selected_semantic_pair`, `release_completed_lexical_semantic_read`,

@@ -2111,3 +2111,102 @@ The raw profile, report and script output remain under
 `/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/candidate-counters-profile/`;
 the paired screen, logs, copied harnesses and binaries remain under
 `/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/`.
+
+## Bounded semantic-pair root-bank screen (2026-10-12)
+
+The selected root-bank interface is retained as a reviewed simplification.
+The unchanged full ETF row improved locally, while the affected Mix rows were
+neutral. This does not establish structural recovery of the broader runtime
+gap and did not trigger further tuning.
+
+The parent is ordinary release source
+`093502ac4e6be73b4fc8559689e19ebf8d428466`; its executable SHA-256 is
+`42cdbaa7dd07a37b52db84fb8a939713815fced431ea43a844152f87e9e79abc` and ELF
+Build ID is `e95acf19e9be28becf59979ee51311a2e3089a29`. The candidate is
+ordinary default source `51d51ca48c056b9c2c1a2649210a360a2713853d`; its
+executable SHA-256 is
+`4b6967d11aedf6f6d14712cd6fb8cffe5a9890abef58b76a5aac3da29a00d7a6` and ELF
+Build ID is `0cea30ce8c57ba09bbf0cdb6c3dad131f5724b71`. Both use Rust 1.95.0,
+default features, ordinary release settings and unset `RUSTFLAGS` and
+`CARGO_ENCODED_RUSTFLAGS`. The sibling erly source was clean at
+`1493771451d02e677afb7aaac6495ae8a9438cd1`. Both executable copies and these
+identities are retained outside Git. The oracle is pinned OTP 29.0.5.
+
+Three interleaved pairs used the existing harnesses and fixtures, in
+baseline/candidate, candidate/baseline, baseline/candidate order. Each ETF
+invocation ran `subsys_etf:run(500)` at CPU 2 with one scheduler and `REPEAT=1`,
+and checked the pinned OTP answer `{85316,2588744882,true}` before measurement.
+Its fixture SHA-256
+is `a861ba008bc490ad6b32f0e757ffe092a7294ec663adaa0ab7cfde1ce380d631` and
+`scripts/perf-subsystems.sh` SHA-256 is
+`3101c3760264c0e915a8fbd69cc7d3245eee1e76abf17b0e3f25e4214e9a6341`.
+
+| Pair | ETF whole task-clock ms, baseline/candidate | Candidate change |
+| --- | ---: | ---: |
+| 1 | 20074.70 / 19035.44 | -5.177% |
+| 2 | 20203.87 / 19018.74 | -5.866% |
+| 3 | 20143.29 / 19085.89 | -5.249% |
+
+The median ETF whole-command task-clock change was -5.2494%, with a paired
+range from -5.8659% to -5.1770%. Boot-subtracted instructions changed by a
+median -2.7794%, and boot-subtracted cycles by -5.4578%. The task-clock is
+whole-command and includes VM startup; the harness's same-scheduler boot
+subtraction applies only to its instruction and cycle totals.
+
+The affected Mix screen used the unchanged Plug+Bandit fixture with
+`scripts/perf-macro.sh`, `ROUNDS=1`, one scheduler and CPU 2. Its wrapper records
+user task-clock, cycles and instructions only around each DREAM
+`mix compile --verbose` command. Each of the six invocations passed the OTP
+artifact-set check; each no-op compiled zero source files and preserved the
+preceding application manifest. The fixture file hashes match the earlier
+qualified campaign, including mix.lock SHA-256
+`4633a3799d8f2b046c1547b7a69cfd23e3dab657a4f67d01f31d00a3247fb106`. The
+harness SHA-256 is
+`50394c0700dd808ccd2805c1d84c53d7f36cb1d1225e66aff0058373b3c81a0f`; the
+whole-command forwarder SHA-256 is
+`1d9aca77bf9e3a0478dea7b829c6401228d09667320f477e365d0e3b764d535a`.
+
+| Pair | Mix row | Whole task-clock ms, baseline/candidate | Candidate change |
+| --- | --- | ---: | ---: |
+| 1 | Rebuild | 36204.50 / 36184.92 | -0.054% |
+| 2 | Rebuild | 36351.10 / 36048.13 | -0.834% |
+| 3 | Rebuild | 36329.21 / 36245.08 | -0.232% |
+| 1 | No-op | 3130.28 / 3146.80 | +0.528% |
+| 2 | No-op | 3151.35 / 3142.13 | -0.293% |
+| 3 | No-op | 3134.24 / 3122.84 | -0.364% |
+
+Median Mix task-clock changes were -0.2316% for rebuild and -0.2927% for
+no-op. The paired ranges were -0.8335% to -0.0541% and -0.3639% to +0.5277%.
+Median wall changes were -0.2467% for rebuild and +0.1830% for no-op. Median
+whole cycles changed by -0.2990% and -0.2613%; whole instructions changed by
+0.0597% and -0.1068%, respectively. Wall time is reported separately from
+perf task-clock. The macro boot proxy is a different subject and is not
+subtracted from either Mix row.
+
+The focused root-bank laws passed: interpreter capacity downgrade,
+`yielding_semantic_pair_root_bank_downgrades_on_capacity`; term child-root
+rebind after collection,
+`yielding_semantic_pair_rebinds_distinct_children_after_collection`; and these
+four scheduler checks:
+
+- `selected_nested_hybrid_comparison_accounts_semantic_slice_receipts`
+- `selected_nested_hybrid_comparison_survives_collection_while_pair_is_live`
+- `selected_compare_fixture_matches_beam_equivalent_equality`
+- `compare_cases_match_pinned_otp`
+
+These establish the bounded behavior exercised by those laws, not a
+whole-workspace gate. The source review accepted the existing root vector as
+authority, exact work receipts and rollback, and ending the borrow before
+Pending or collection.
+
+Mechanical lint cleanup after measurement removes identity error conversions
+and redundant callback closures and preserves conditional polling. Affected
+term, interpreter and scheduler library clippy passes with warnings denied at
+`30f076fd8`; its log remains at
+`/home/devuser/dream-main-disk/tmp/luna-root-bank-clippy-30f076fd8-20261012.log`.
+This does not qualify a whole-workspace gate or the remaining workload basket.
+
+Raw ETF results and binary/harness provenance remain under
+`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-etf-screen-51d51ca48-20261012/`.
+Raw Mix logs, perf CSVs, commands and artifact manifests remain under
+`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-mix-screen-51d51ca48-20261012/`.
