@@ -58306,6 +58306,7 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 rejection: PreparedLexicalSemanticWorkspaceRejection,
             },
             RootFailure(PreparedLexicalSemanticWorkspaceRejection),
+            OperandFailure(InterpError),
         }
 
         let loan_outcome = terms.with_yielding_semantic_pair_loan(|loan| {
@@ -58341,6 +58342,10 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                         right_role,
                         work_budget,
                     )
+                };
+                let progress = match progress {
+                    Ok(progress) => progress,
+                    Err(error) => return LoanOutcome::OperandFailure(error),
                 };
                 let retained_work = match &progress {
                     Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
@@ -58486,6 +58491,10 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 process.finish_resident_lexical_semantic();
                 context.workspace.finish_instruction_barrier();
                 return Err(InterpError::LexicalSemanticFailure(rejection));
+            }
+            LoanOutcome::OperandFailure(error) => {
+                process.finish_resident_lexical_semantic();
+                return Err(error);
             }
         };
         return match progress {
@@ -87034,11 +87043,13 @@ mod tests {
             ip: usize,
             fcalls: &mut i32,
         ) -> Result<PreparedLexicalSemanticResult, InterpError> {
+            let mut zero_charge_lexical_root_admissions = 0;
             heap.with_term_scope(|mut scope| {
                 let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
                 let mut context = ProcessBifLexicalSemantics {
                     workspace,
                     read_used_this_lease,
+                    zero_charge_lexical_root_admissions: &mut zero_charge_lexical_root_admissions,
                 };
                 shared_selected_semantic_pair(
                     process,
@@ -87072,6 +87083,7 @@ mod tests {
             lease: &dreamvm_term::SchedulerTermLease,
             workspace: &mut PreparedLexicalSemanticWorkspace,
             read_used_this_lease: &mut bool,
+            zero_charge_lexical_root_admissions: &mut usize,
             activated_left: &Operand,
             resident_right: ProcessWord,
             ip: usize,
@@ -87082,6 +87094,7 @@ mod tests {
                 let mut context = ProcessBifLexicalSemantics {
                     workspace,
                     read_used_this_lease,
+                    zero_charge_lexical_root_admissions,
                 };
                 shared_selected_semantic_pair(
                     process,
@@ -87098,41 +87111,6 @@ mod tests {
                     PreparedLexicalSemanticPurpose::ExactEquality,
                 )
             })
-        }
-
-        fn fulfill_semantic_root_request(
-            process: &mut Process,
-            module: &ActivatedExecutionModule,
-            heap: &mut dreamvm_gc::ProcessHeap,
-            lease: &dreamvm_term::SchedulerTermLease,
-            mut admission: LexicalSemanticRootAdmission,
-        ) {
-            let capability = module.lexical_semantic_capability();
-            let outcome = heap
-                .with_term_scope(|scope| {
-                    process.with_resident_lexical_semantic_root_slots(
-                        &mut admission,
-                        |generation, role, need, source, target| {
-                            scope.fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                lease,
-                                &capability,
-                                source,
-                                generation,
-                                role,
-                                need,
-                                target,
-                            )
-                        },
-                    )
-                })
-                .expect("the lexical root admission matches the retained cursor");
-            assert!(
-                matches!(outcome, Ok(())),
-                "semantic root projection succeeds"
-            );
-            process
-                .finish_resident_lexical_semantic_root(admission)
-                .expect("the exact root is bound to the retained cursor");
         }
 
         fn build_tuple(
@@ -87268,6 +87246,7 @@ mod tests {
 
         let mut mixed_workspace = PreparedLexicalSemanticWorkspace::new();
         let mut mixed_read_used = false;
+        let mut mixed_zero_charge_admissions = 0;
         let mut mixed_fcalls = 64;
         let activated_left = Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(17)));
         let resident_right = proof.small(17).unwrap();
@@ -87278,6 +87257,7 @@ mod tests {
             lease,
             &mut mixed_workspace,
             &mut mixed_read_used,
+            &mut mixed_zero_charge_admissions,
             &activated_left,
             resident_right,
             11,
@@ -87447,6 +87427,7 @@ mod tests {
         let mut warmed_mixed = false;
         for _ in 0..8 {
             mixed_compound_read = false;
+            let mut warm_zero_charge_admissions = 0;
             let mut warm_mixed_fcalls = 64;
             match call_activated_resident_pair(
                 &mut process,
@@ -87455,6 +87436,7 @@ mod tests {
                 lease,
                 &mut mixed_compound_workspace,
                 &mut mixed_compound_read,
+                &mut warm_zero_charge_admissions,
                 &activated_left,
                 mixed_right,
                 14,
@@ -87468,15 +87450,6 @@ mod tests {
                     allocation_retry: false,
                     ..
                 }) => {}
-                Err(InterpError::LexicalSemanticRootRequested { admission, .. }) => {
-                    fulfill_semantic_root_request(
-                        &mut process,
-                        &module,
-                        &mut heap,
-                        lease,
-                        admission,
-                    );
-                }
                 other => panic!("mixed fixture comparison admits workspace capacity: {other:?}"),
             }
         }
@@ -87486,6 +87459,7 @@ mod tests {
         );
         assert!(process.resident_lexical_semantic.identity.is_none());
         mixed_compound_read = false;
+        let mut mixed_zero_charge_admissions = 0;
         let mut mixed_compound_fcalls = 1;
         let initial_mixed_right = process.x_regs[1];
         match call_activated_resident_pair(
@@ -87495,6 +87469,7 @@ mod tests {
             lease,
             &mut mixed_compound_workspace,
             &mut mixed_compound_read,
+            &mut mixed_zero_charge_admissions,
             &activated_left,
             initial_mixed_right,
             15,
@@ -87504,9 +87479,6 @@ mod tests {
                 allocation_retry: false,
                 ..
             }) => {}
-            Err(InterpError::LexicalSemanticRootRequested { admission, .. }) => {
-                fulfill_semantic_root_request(&mut process, &module, &mut heap, lease, admission);
-            }
             other => panic!("mixed comparison yields with its exact cursor: {other:?}"),
         }
         assert_eq!(
@@ -87589,6 +87561,7 @@ mod tests {
         let mut mixed_resumed = false;
         for _ in 0..8 {
             mixed_compound_read = false;
+            let mut resume_zero_charge_admissions = 0;
             mixed_compound_fcalls = 64;
             match call_activated_resident_pair(
                 &mut process,
@@ -87597,6 +87570,7 @@ mod tests {
                 lease,
                 &mut mixed_compound_workspace,
                 &mut mixed_compound_read,
+                &mut resume_zero_charge_admissions,
                 &activated_left,
                 rewritten_mixed_right,
                 15,
@@ -87610,15 +87584,6 @@ mod tests {
                     allocation_retry: false,
                     ..
                 }) => {}
-                Err(InterpError::LexicalSemanticRootRequested { admission, .. }) => {
-                    fulfill_semantic_root_request(
-                        &mut process,
-                        &module,
-                        &mut heap,
-                        lease,
-                        admission,
-                    );
-                }
                 other => panic!("mixed comparison resumes after collection: {other:?}"),
             }
         }

@@ -212,12 +212,14 @@ impl<'store> SelectedNativeRunLease<'store> {
                     )
                 })?;
                 let mut lexical_semantic_read_used = false;
+                let mut zero_charge_lexical_root_admissions = 0;
                 task.with_optional_lexical_semantic_workspace(|process, workspace, _home| {
                     SelectedNativeRunScope::new(
                         process,
                         &mut heap,
                         workspace,
                         &mut lexical_semantic_read_used,
+                        &mut zero_charge_lexical_root_admissions,
                         term_lease,
                         identity_domain,
                         &environment.atom_table,
@@ -267,6 +269,7 @@ enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
         workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
         read_used_this_lease: &'scope mut bool,
+        zero_charge_lexical_root_admissions: &'scope mut usize,
         term_lease: &'scope dreamvm_term::SchedulerTermLease,
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
     },
@@ -288,6 +291,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         heap: &'scope mut dreamvm_gc::ProcessTermScope<'heap>,
         workspace: Option<&'scope mut dreamvm_term::PreparedLexicalSemanticWorkspace>,
         read_used_this_lease: &'scope mut bool,
+        zero_charge_lexical_root_admissions: &'scope mut usize,
         term_lease: &'scope dreamvm_term::SchedulerTermLease,
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
         atoms: &'scope dreamvm_atom_table::AtomTable,
@@ -299,6 +303,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 heap,
                 workspace,
                 read_used_this_lease,
+                zero_charge_lexical_root_admissions,
                 term_lease,
                 identity_domain,
             },
@@ -369,6 +374,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 heap,
                 workspace,
                 read_used_this_lease,
+                zero_charge_lexical_root_admissions,
                 term_lease,
                 identity_domain,
             } => {
@@ -385,6 +391,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                                     &mut sealed,
                                     workspace,
                                     read_used_this_lease,
+                                    zero_charge_lexical_root_admissions,
                                     term_lease,
                                     identity_domain,
                                     atoms,

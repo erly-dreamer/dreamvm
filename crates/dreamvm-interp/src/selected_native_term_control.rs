@@ -402,6 +402,7 @@ impl<'scope, 'loan, 'heap, 'dispatch, P: SchedulingPolicy>
             &dreamvm_process::ProcessTermContext<'_>,
             &mut PreparedLexicalSemanticWorkspace,
             &mut bool,
+            &mut usize,
             &NativeLocalCallEntryRequest,
             &mut bool,
             &dreamvm_term::SchedulerTermLease,
@@ -579,6 +580,7 @@ impl<'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             &dreamvm_process::ProcessTermContext<'_>,
             &mut PreparedLexicalSemanticWorkspace,
             &mut bool,
+            &mut usize,
             &NativeLocalCallEntryRequest,
             &mut bool,
             &dreamvm_term::SchedulerTermLease,
@@ -944,6 +946,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
         workspace: &'services mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'services mut bool,
+        zero_charge_lexical_root_admissions: &'services mut usize,
         lease: &'services SchedulerTermLease,
         identity_domain: &'services dreamvm_term::VmIdentityDomain,
         atoms: &'services dreamvm_atom_table::AtomTable,
@@ -954,6 +957,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             NativeLocalCallLexical::Direct {
                 workspace,
                 read_used_this_lease,
+                zero_charge_lexical_root_admissions,
                 lease,
                 identity_domain,
             },
@@ -984,6 +988,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
              _terms,
              workspace,
              _read_used_this_lease,
+             _zero_charge_lexical_root_admissions,
              request,
              _published,
              lease,
@@ -1186,6 +1191,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         terms: &dreamvm_process::ProcessTermContext<'_>,
         workspace: &mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &mut bool,
+        zero_charge_lexical_root_admissions: &mut usize,
         site: dreamvm_native_statepoint::TermControlSite,
         epoch: &std::sync::atomic::AtomicU64,
         steps: u32,
@@ -1207,6 +1213,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         let mut context = ProcessBifLexicalSemantics {
             workspace,
             read_used_this_lease,
+            zero_charge_lexical_root_admissions,
         };
         let activated_module = owner.activated_module();
         let mut fcalls = process.fcalls;
@@ -1311,7 +1318,15 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         let binding = &*binding;
         let stop = original.with_term_lexical_context(
             &mut self.lexical,
-            |process, _terms, workspace, _read_used, request, published, lease, identity_domain| {
+            |process,
+             _terms,
+             workspace,
+             _read_used,
+             _zero_charge_lexical_root_admissions,
+             request,
+             published,
+             lease,
+             identity_domain| {
                 NativeTermControlLoan::<P>::qualify_site_parts(
                     plan,
                     binding,
@@ -1436,7 +1451,15 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         let binding = &*binding;
         let stop = original.with_term_lexical_context(
             &mut self.lexical,
-            |process, _terms, workspace, _read_used, request, published, lease, identity_domain| {
+            |process,
+             _terms,
+             workspace,
+             _read_used,
+             _zero_charge_lexical_root_admissions,
+             request,
+             published,
+             lease,
+             identity_domain| {
                 NativeTermControlLoan::<P>::qualify_site_parts(
                     plan,
                     binding,
@@ -1656,6 +1679,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                      terms,
                      workspace,
                      read_used,
+                     zero_charge_lexical_root_admissions,
                      request,
                      published,
                      lease,
@@ -1678,6 +1702,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                             terms,
                             workspace,
                             read_used,
+                            zero_charge_lexical_root_admissions,
                             site,
                             epoch,
                             steps,
@@ -1703,6 +1728,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                      terms,
                      workspace,
                      _read_used,
+                     _zero_charge_lexical_root_admissions,
                      request,
                      published,
                      lease,
@@ -1828,6 +1854,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
              _terms,
              workspace,
              _read_used,
+             _zero_charge_lexical_root_admissions,
              request,
              _published,
              lease,

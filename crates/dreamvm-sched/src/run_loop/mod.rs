@@ -1055,6 +1055,7 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     epoch: &AtomicU64,
     workspace_slot: &'ctx mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
     read_used_this_lease: &'ctx mut bool,
+    zero_charge_lexical_root_admissions: &'ctx mut usize,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
@@ -1089,7 +1090,11 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             }
         };
 
-    dispatcher.with_native_term_entry_lexical(workspace, read_used_this_lease, |dispatcher| {
+    dispatcher.with_native_term_entry_lexical(
+        workspace,
+        read_used_this_lease,
+        zero_charge_lexical_root_admissions,
+        |dispatcher| {
         if let Some(entered) = executor.enter_in_scope(
             crate::SelectedNativeRunScope::with_dispatcher(
                 dispatcher,
@@ -1115,7 +1120,8 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             epoch,
             identity_runtime_owner,
         )
-    })
+        },
+    )
 }
 
 fn selected_native_step_from_outcome(
@@ -6957,6 +6963,7 @@ impl Scheduler {
                                                 &mut heap_scope,
                                                 workspace,
                                                 &mut lexical_semantic_read_used,
+                                                &mut zero_charge_lexical_root_admissions,
                                                 active_kernel.native_term_lease(),
                                                 active_kernel.identity_domain(),
                                                 &slot.env.atom_table,
@@ -7195,6 +7202,7 @@ impl Scheduler {
                                                 Some(workspace) => proc_ctx.with_lexical_semantics(
                                                     workspace,
                                                     &mut lexical_semantic_read_used,
+                                                    &mut zero_charge_lexical_root_admissions,
                                                     |proc_ctx| {
                                                         let mut dispatcher = Dispatcher::new(
                                                             interp,
@@ -7285,6 +7293,7 @@ impl Scheduler {
                                             proc_ctx.with_lexical_semantics(
                                                 workspace,
                                                 &mut lexical_semantic_read_used,
+                                                &mut zero_charge_lexical_root_admissions,
                                                 |proc_ctx| {
                                                     let mut dispatcher = Dispatcher::new(
                                                         interp,
@@ -7339,6 +7348,7 @@ impl Scheduler {
                                                 slot.env.code_load_epoch.as_atomic(),
                                                 workspace_slot,
                                                 &mut lexical_semantic_read_used,
+                                                &mut zero_charge_lexical_root_admissions,
                                                 slot.identity_runtime_owner,
                                             ) {
                                                 DispatcherSlotOutcome::Interpreter(outcome) => {

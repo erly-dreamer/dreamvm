@@ -296,6 +296,7 @@ pub(super) enum NativeLocalCallLexical<'loan> {
     Direct {
         workspace: &'loan mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'loan mut bool,
+        zero_charge_lexical_root_admissions: &'loan mut usize,
         lease: &'loan dreamvm_term::SchedulerTermLease,
         identity_domain: &'loan dreamvm_term::VmIdentityDomain,
     },
@@ -796,6 +797,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             &dreamvm_process::ProcessTermContext<'_>,
             &mut PreparedLexicalSemanticWorkspace,
             &mut bool,
+            &mut usize,
             &NativeLocalCallEntryRequest,
             &mut bool,
             &dreamvm_term::SchedulerTermLease,
@@ -806,6 +808,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             NativeLocalCallLexical::Direct {
                 workspace,
                 read_used_this_lease,
+                zero_charge_lexical_root_admissions,
                 lease,
                 identity_domain,
             } => {
@@ -815,6 +818,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     &terms,
                     workspace,
                     read_used_this_lease,
+                    zero_charge_lexical_root_admissions,
                     self.request,
                     &mut self.published,
                     lease,
@@ -1327,6 +1331,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         workspace: &'ctx mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'ctx mut bool,
+        zero_charge_lexical_root_admissions: &'ctx mut usize,
         enter: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let context = self
@@ -1340,6 +1345,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         context.lexical_semantics = Some(ProcessBifLexicalSemantics {
             workspace,
             read_used_this_lease,
+            zero_charge_lexical_root_admissions,
         });
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| enter(self)));
@@ -2021,6 +2027,7 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             &dreamvm_process::ProcessTermContext<'_>,
             &mut PreparedLexicalSemanticWorkspace,
             &mut bool,
+            &mut usize,
             &NativeLocalCallEntryRequest,
             &mut bool,
             &dreamvm_term::SchedulerTermLease,
@@ -2042,6 +2049,7 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
                     terms,
                     lexical.workspace,
                     lexical.read_used_this_lease,
+                    lexical.zero_charge_lexical_root_admissions,
                     request,
                     published,
                     lease,
