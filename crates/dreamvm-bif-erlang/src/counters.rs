@@ -150,9 +150,9 @@ struct CountersAllocation {
 /// Invocation-local capability for one selected `counters:add/3` target.
 ///
 /// The token owns the allocation descriptor and checked scalar operands. It
-/// does not own the canonical reference or any BEAM term, so callers must
-/// keep the original reference rooted and retire this token before its last
-/// canonical root is lost. It is deliberately thread-bound and non-cloneable.
+/// does not own a BEAM term or root, so callers must keep the original
+/// reference rooted and retire this token before its last canonical root is
+/// lost. It is deliberately thread-bound and non-cloneable.
 #[doc(hidden)]
 pub struct PreparedCountersAddEffect {
     allocation: Arc<CountersAllocation>,
@@ -551,7 +551,7 @@ fn selected_magic_reference_owner(
 ) -> Result<Arc<CountersAllocation>, ArgumentRejection> {
     term.with_magic_ref(|reference| {
         reference
-            .with_downcast_arc::<CountersAllocation>()
+            .downcast_arc::<CountersAllocation>()
             .filter(|allocation| {
                 reference.identity_matches(&allocation.reference) && allocation.backend == backend
             })
@@ -630,8 +630,7 @@ pub fn prepare_counters_add_effect(args: BifArgs<'_>) -> Option<PreparedCounters
     let index = selected_integer(args, 1).ok()?;
     let delta = selected_integer(args, 2)
         .ok()
-        .and_then(increment_arg)
-        .ok()?;
+        .and_then(|value| increment_arg(value).ok())?;
     let (backend, allocation) = selected_counters_add_owner(args).ok()?;
     let index = cell_index_arg(index, allocation.cells.len()).ok()?;
     Some(PreparedCountersAddEffect {
