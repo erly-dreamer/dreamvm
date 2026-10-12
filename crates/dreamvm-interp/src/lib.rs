@@ -57153,6 +57153,9 @@ pub struct Dispatcher<'a, 'ctx, P: SchedulingPolicy> {
     bif_table: &'a dreamvm_bif_erlang::BifTable,
     proc_ctx: Option<&'a mut ProcessBifCtx<'ctx>>,
     preemptible: bool,
+    /// Source instructions already dispatched in this retained scheduler slot.
+    /// Updated only at a selected native-entry handoff or callback.
+    slot_steps: u32,
     #[cfg(test)]
     test_inline_stateless_bif_invocations: usize,
     #[cfg(test)]
@@ -58685,6 +58688,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             bif_table,
             proc_ctx,
             preemptible: true,
+            slot_steps: 0,
             #[cfg(test)]
             test_inline_stateless_bif_invocations: 0,
             #[cfg(test)]
@@ -59167,7 +59171,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let mut fcalls: i32 = self.process.fcalls;
         // Slot-length safety valve, counted in dispatched instructions rather
         // than reductions. See `SLOT_STEP_CAP`.
-        let mut steps: u32 = 0;
+        let mut steps: u32 = self.slot_steps;
         loop {
             if self.process.resident_code_mutation_retirement.is_some() {
                 self.process.ip = ip;
@@ -59592,7 +59596,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.save_dispatch_module();
                     return Err(e);
                 }
-                Err(DispatchStop::Error(e @ InterpError::NativeLocalCallEntryRequested(_))) => {
+                Err(DispatchStop::Error(mut e @ InterpError::NativeLocalCallEntryRequested(_))) => {
                     // A cold term entry is completed by the scheduler while
                     // this exact Dispatcher and its ProcessBifCtx are still
                     // live. Integer entries and returned callers retain the
@@ -59608,6 +59612,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             )
                                 && !request.is_return_resume()
                     ) {
+                        if let InterpError::NativeLocalCallEntryRequested(request) = &mut e {
+                            request.slot_steps = steps;
+                        }
+                        self.slot_steps = steps;
                         return Err(e);
                     }
                     self.save_dispatch_module();

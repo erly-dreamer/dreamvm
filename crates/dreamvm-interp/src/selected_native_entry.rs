@@ -135,6 +135,7 @@ pub struct NativeLocalCallEntryRequest {
     kind: NativeLocalCallKind,
     entry_mode: NativeLocalCallEntryMode,
     return_resume: bool,
+    slot_steps: u32,
 }
 impl std::fmt::Debug for NativeLocalCallEntryRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -175,6 +176,10 @@ impl NativeLocalCallEntryRequest {
     /// Argument prefix admitted by the original local call.
     pub fn arity(&self) -> u32 {
         self.arity
+    }
+    /// Source instructions already dispatched in this scheduler slot.
+    pub fn slot_steps(&self) -> u32 {
+        self.slot_steps
     }
 }
 #[derive(Default)]
@@ -453,6 +458,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             kind: state.kind,
             entry_mode: state.entry_mode,
             return_resume: true,
+            slot_steps: 0,
         };
         self.native_local_call.active = Some(state);
         if let Some(mut retirement) = attachment.retirement.take() {
@@ -823,6 +829,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                     NativeLocalCallEntryMode::Direct
                 },
                 return_resume: false,
+                slot_steps: 0,
             },
         ))
     }
@@ -1982,6 +1989,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
     NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
 {
+    pub(super) fn publish_slot_steps(&mut self, steps: u32) {
+        self.dispatcher.slot_steps = steps;
+    }
+
     pub(super) fn dispatch_term_operation(
         &mut self,
         source: InstructionSource,

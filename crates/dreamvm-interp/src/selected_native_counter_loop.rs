@@ -217,6 +217,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         if !valid {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
+        let steps = loan.original.request.slot_steps();
         Ok(Self {
             loan,
             epoch,
@@ -224,7 +225,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             captured_trace_generation,
             initial_gc_live_hint,
             initial_counter: None,
-            steps: 0,
+            steps,
             allocation_succeeded: false,
             reference_slot_written: false,
             escape: NativeCounterLoopInvocationEscape::default(),
@@ -311,11 +312,13 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         let site = self.qualified_site(ordinal, CounterLoopRole::CallExt)?;
         self.materialize_paid_source(&site, small_counter, fcalls, steps)?;
         if self.budget_fired(fcalls, steps, young_pressure) {
+            self.publish_slot_steps(steps.saturating_sub(1));
             self.seat(NativeCounterLoopResult::BudgetBeforeInstruction);
             return Ok(NativeCounterLoopStep::Budget);
         }
         let observed = self.observed_code_epoch()?;
         if self.epoch.load(Ordering::Acquire) != observed {
+            self.publish_slot_steps(steps.saturating_sub(1));
             self.seat(NativeCounterLoopResult::CodeEpochBeforeInstruction);
             return Ok(NativeCounterLoopStep::CodeEpoch);
         }
@@ -335,13 +338,16 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
             } if completed_ip == next_ip => {
                 let _ = self.current_poll_state()?;
                 self.steps = steps;
+                self.publish_slot_steps(steps);
                 Ok(NativeCounterLoopStep::Continue)
             }
             NativeCallExtDispatchOutcome::Completed { .. } => {
+                self.publish_slot_steps(steps);
                 self.seat(NativeCounterLoopResult::BeforeInstructionDeopt);
                 Ok(NativeCounterLoopStep::BeforeInstructionDeopt)
             }
             NativeCallExtDispatchOutcome::Handoff { pending } => {
+                self.publish_slot_steps(steps);
                 self.seat(NativeCounterLoopResult::AfterEffectHandoff { pending });
                 Ok(NativeCounterLoopStep::AfterEffectHandoff)
             }
@@ -372,11 +378,13 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 }
                 self.materialize_paid_source(&site, small_counter, fcalls, steps)?;
                 if self.budget_fired(fcalls, steps, young_pressure) {
+                    self.publish_slot_steps(steps.saturating_sub(1));
                     self.seat(NativeCounterLoopResult::BudgetBeforeInstruction);
                     return Ok(NativeCounterLoopStep::Budget);
                 }
                 let observed = self.observed_code_epoch()?;
                 if self.epoch.load(Ordering::Acquire) != observed {
+                    self.publish_slot_steps(steps.saturating_sub(1));
                     self.seat(NativeCounterLoopResult::CodeEpochBeforeInstruction);
                     return Ok(NativeCounterLoopStep::CodeEpoch);
                 }
@@ -399,13 +407,16 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     } if completed_ip == next_ip => {
                         self.allocation_succeeded = true;
                         self.steps = steps;
+                        self.publish_slot_steps(steps);
                         Ok(NativeCounterLoopStep::Continue)
                     }
                     NativeTermOperationDispatchOutcome::Completed { .. } => {
+                        self.publish_slot_steps(steps);
                         self.seat(NativeCounterLoopResult::BeforeInstructionDeopt);
                         Ok(NativeCounterLoopStep::BeforeInstructionDeopt)
                     }
                     NativeTermOperationDispatchOutcome::Handoff { pending } => {
+                        self.publish_slot_steps(steps);
                         self.seat(NativeCounterLoopResult::AfterEffectHandoff { pending });
                         Ok(NativeCounterLoopStep::AfterEffectHandoff)
                     }
@@ -414,22 +425,37 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                         Ok(NativeCounterLoopStep::Pending)
                     }
                     NativeTermOperationDispatchOutcome::Declined => {
+                        self.publish_slot_steps(steps.saturating_sub(1));
                         self.seat(NativeCounterLoopResult::BeforeInstructionDeopt);
                         Ok(NativeCounterLoopStep::BeforeInstructionDeopt)
                     }
                 }
             }
             NativeCounterLoopBoundaryMode::StopBeforeSource => {
+                if !self.allocation_succeeded {
+                    match site.role {
+                        CounterLoopRole::Marker | CounterLoopRole::EntryGuard => {
+                            // No canonical source state has changed yet. Let
+                            // ordinary dispatch replay the complete entry from
+                            // its original IP, with no generated receipt.
+                            return Ok(NativeCounterLoopStep::Refused);
+                        }
+                        CounterLoopRole::Allocate => {}
+                        _ => return Err(NativeLocalCallEntryRefusal::Publication),
+                    }
+                }
                 if site.role == CounterLoopRole::BaseCaseResult {
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 }
                 self.materialize_paid_source(&site, small_counter, fcalls, steps)?;
                 if self.budget_fired(fcalls, steps, young_pressure) {
+                    self.publish_slot_steps(steps.saturating_sub(1));
                     self.seat(NativeCounterLoopResult::BudgetBeforeInstruction);
                     return Ok(NativeCounterLoopStep::Budget);
                 }
                 let observed = self.observed_code_epoch()?;
                 if site.poll_before_operation && self.epoch.load(Ordering::Acquire) != observed {
+                    self.publish_slot_steps(steps.saturating_sub(1));
                     self.seat(NativeCounterLoopResult::CodeEpochBeforeInstruction);
                     return Ok(NativeCounterLoopStep::CodeEpoch);
                 }
@@ -437,9 +463,11 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     && self.trace_generation.load(Ordering::Acquire)
                         != self.captured_trace_generation
                 {
+                    self.publish_slot_steps(steps.saturating_sub(1));
                     self.seat(NativeCounterLoopResult::TraceGenerationBeforeInstruction);
                     return Ok(NativeCounterLoopStep::TraceGeneration);
                 }
+                self.publish_slot_steps(steps.saturating_sub(1));
                 self.seat(NativeCounterLoopResult::BeforeInstructionDeopt);
                 Ok(NativeCounterLoopStep::BeforeInstructionDeopt)
             }
@@ -448,6 +476,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 }
                 self.materialize_unpaid_base(&site, small_counter, fcalls, steps)?;
+                self.publish_slot_steps(steps);
                 Ok(NativeCounterLoopStep::Continue)
             }
         }
@@ -750,6 +779,10 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 || steps >= SLOT_STEP_CAP
                 || young_pressure != 0
                 || dreamvm_gc::young_alloc_pressure())
+    }
+
+    fn publish_slot_steps(&mut self, steps: u32) {
+        self.loan.original.publish_slot_steps(steps);
     }
 
     fn seat(&mut self, result: NativeCounterLoopResult) {
