@@ -87814,11 +87814,12 @@ mod tests {
     }
 
     #[test]
-    fn yielding_semantic_pair_holder_rolls_back_and_downgrades_on_capacity() {
+    fn yielding_semantic_pair_root_bank_downgrades_on_capacity() {
         use core::convert::Infallible;
         use core::num::NonZeroU64;
         use dreamvm_term::{
-            PreparedMapUpdateCandidateSemanticProgress as Progress, PreparedTermBuildPlan,
+            PreparedMapUpdateCandidateSemanticProgress as Progress,
+            PreparedMapUpdateCandidateSemanticRootBankStep as RootBankStep, PreparedTermBuildPlan,
             TermBuildRootMap, atom_registry,
         };
 
@@ -87828,16 +87829,20 @@ mod tests {
             process: &mut Process,
             left: dreamvm_error::YieldingRootId,
             right: dreamvm_error::YieldingRootId,
-        ) -> Result<Progress, dreamvm_error::YieldingResumeFailure> {
+            allow_root_reservation: &mut impl FnMut(usize) -> bool,
+        ) -> Result<RootBankStep, dreamvm_error::YieldingResumeFailure> {
             let terms = dreamvm_process::ProcessTermContext::new(scope);
-            process.start_or_resume_resident_yielding_semantic_pair(
-                &terms,
-                lease,
-                left,
-                right,
-                dreamvm_error::YieldingSemanticPurpose::ExactEquality,
-                64,
-            )
+            terms.with_yielding_semantic_pair_loan(|loan| {
+                process.start_or_resume_resident_yielding_semantic_pair_with_root_bank_loan(
+                    loan,
+                    lease,
+                    left,
+                    right,
+                    dreamvm_error::YieldingSemanticPurpose::ExactEquality,
+                    64,
+                    allow_root_reservation,
+                )
+            })
         }
 
         let atoms = Arc::new(make_atom_table());
@@ -87925,7 +87930,6 @@ mod tests {
             right_built.publish_into(&mut right);
         });
 
-        let capability = module.lexical_semantic_capability();
         let mut process = test_process(domain.mint_pid(0, 0).unwrap());
         process.seed_activated_dispatch_module(Arc::clone(&module));
         let wrapper_generation = NonZeroU64::new(9).unwrap();
@@ -87977,48 +87981,36 @@ mod tests {
             1,
             slot_generation,
         );
+        let mut reservation_requests = Vec::new();
+        let mut rejected_pair = false;
+        let mut allow_root_reservation = |slots| {
+            reservation_requests.push(slots);
+            if slots == 2 && !rejected_pair {
+                rejected_pair = true;
+                false
+            } else {
+                true
+            }
+        };
+        let mut equal = false;
         heap.with_term_scope(|mut scope| {
-            let mut singleton_source_roles = Vec::new();
-            let mut pair_needs = None;
-            for _ in 0..32 {
-                match start_pair(&mut scope, lease, &mut process, left_id, right_id).unwrap()
-                {
-                    Progress::NeedResidentSemanticRootPair { needs, .. } => {
-                        pair_needs = Some(needs);
-                        break;
-                    }
-                    Progress::NeedResidentSemanticRoot { need, .. } => {
-                        singleton_source_roles.push(need.source_role());
-                        let mut admission = process
-                            .prepare_resident_yielding_semantic_pair_root(need)
-                            .unwrap();
-                        let outcome = process
-                            .with_resident_yielding_semantic_pair_root_slots(
-                                &mut admission,
-                                |generation: u64,
-                                 role: usize,
-                                 need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-                                 source: dreamvm_term::ExecutionWord,
-                                 target: &mut dreamvm_term::ExecutionWord| {
-                                    scope
-                                        .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                            lease,
-                                            &capability,
-                                            source,
-                                            generation,
-                                            role,
-                                            need,
-                                            target,
-                                        )
-                                        .map_err(|_| "resident root projection refused")
-                                },
-                            )
-                            .unwrap();
-                        assert_eq!(outcome, Ok(()));
-                        process
-                            .finish_resident_yielding_semantic_pair_root(admission)
-                            .unwrap();
-                    }
+            let mut calls = 0_usize;
+            loop {
+                calls += 1;
+                assert!(
+                    calls <= 128,
+                    "root-bank comparison did not make bounded progress"
+                );
+                let step = start_pair(
+                    &mut scope,
+                    lease,
+                    &mut process,
+                    left_id,
+                    right_id,
+                    &mut allow_root_reservation,
+                )
+                .unwrap();
+                match step.progress {
                     Progress::Pending { .. } => {}
                     Progress::NeedPairCapacity { .. } => process
                         .reserve_resident_yielding_semantic_pair(
@@ -88055,142 +88047,23 @@ mod tests {
                             canonical_role,
                         )
                         .unwrap(),
-                    other => panic!(
-                        "the deeper equality fixture requests a resident root pair: {other:?}"
-                    ),
+                    Progress::Ready { equal: result, .. } => {
+                        equal = result;
+                        break;
+                    }
+                    other => panic!("root bank handles descendant needs internally: {other:?}"),
                 }
             }
-            assert_eq!(singleton_source_roles, [0, 1]);
-            let pair_needs = pair_needs.expect("deeper resident children request a root pair");
-            assert_eq!(pair_needs[0].source_role(), 2);
-            assert_eq!(pair_needs[1].source_role(), 3);
-            let second_source_role = pair_needs[1].source_role();
-
-            let mut pair = match process
-                .prepare_resident_yielding_semantic_pair_roots(pair_needs.clone())
-                .unwrap()
-            {
-                YieldingSemanticPairRootAdmissionOutcome::Pair(admission) => admission,
-                YieldingSemanticPairRootAdmissionOutcome::Single(_) => {
-                    panic!("ordinary reservation admits both root slots")
-                }
-            };
-            let mut attempts = 0;
-            let failed = process.with_resident_yielding_semantic_pair_root_pair_slots(
-                &mut pair,
-                |generation: u64,
-                 role: usize,
-                 need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-                 source: dreamvm_term::ExecutionWord,
-                 target: &mut dreamvm_term::ExecutionWord| {
-                        attempts += 1;
-                        if attempts == 2 {
-                            return Err("forced second projection refusal");
-                        }
-                        scope
-                            .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                    lease,
-                                &capability,
-                                source,
-                                generation,
-                                role,
-                                need,
-                                target,
-                            )
-                            .map_err(|_| "resident root projection refused")
-                    },
-            )
-            .unwrap();
-            assert_eq!(attempts, 2, "the second resolver is reached in order");
-            assert_eq!(failed, Err("forced second projection refusal"));
-            process
-                .cancel_resident_yielding_semantic_pair_roots(pair)
-                .expect("both unpublished slots are nil after resolver refusal");
-
-            let fallback = process
-                .prepare_resident_yielding_semantic_pair_roots_with_reservation(pair_needs, |_| {
-                    false
-                })
-                .unwrap();
-            let mut first = match fallback {
-                YieldingSemanticPairRootAdmissionOutcome::Single(admission) => admission,
-                YieldingSemanticPairRootAdmissionOutcome::Pair(_) => {
-                    panic!("injected pair-slot refusal selects the existing single-root path")
-                }
-            };
-            let first_result = process
-                .with_resident_yielding_semantic_pair_root_slots(
-                    &mut first,
-                    |generation: u64,
-                     role: usize,
-                     need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-                     source: dreamvm_term::ExecutionWord,
-                     target: &mut dreamvm_term::ExecutionWord| {
-                        scope
-                            .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                lease,
-                                &capability,
-                                source,
-                                generation,
-                                role,
-                                need,
-                                target,
-                            )
-                            .map_err(|_| "resident root projection refused")
-                    },
-                )
-                .unwrap();
-            assert_eq!(first_result, Ok(()));
-            process
-                .finish_resident_yielding_semantic_pair_root(first)
-                .unwrap();
-
-            let second_need = match start_pair(&mut scope, lease, &mut process, left_id, right_id)
-                .unwrap()
-            {
-                Progress::NeedResidentSemanticRoot { need, .. } => need,
-                other => panic!("single-root fallback retains the second need: {other:?}"),
-            };
-            assert_eq!(second_need.source_role(), second_source_role);
-            let mut second = process
-                .prepare_resident_yielding_semantic_pair_root(second_need)
-                .unwrap();
-            let second_result = process
-                .with_resident_yielding_semantic_pair_root_slots(
-                    &mut second,
-                    |generation: u64,
-                     role: usize,
-                     need: &dreamvm_term::PreparedMapUpdateResidentSemanticRootNeed,
-                     source: dreamvm_term::ExecutionWord,
-                     target: &mut dreamvm_term::ExecutionWord| {
-                        scope
-                            .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                    lease,
-                                &capability,
-                                source,
-                                generation,
-                                role,
-                                need,
-                                target,
-                            )
-                            .map_err(|_| "resident root projection refused")
-                    },
-                )
-                .unwrap();
-            assert_eq!(second_result, Ok(()));
-            process
-                .finish_resident_yielding_semantic_pair_root(second)
-                .unwrap();
-
-            let equal = match start_pair(&mut scope, lease, &mut process, left_id, right_id)
-                .unwrap()
-            {
-                Progress::Ready { equal, .. } => equal,
-                other => panic!("resolved equal children produce a final result: {other:?}"),
-            };
-            assert!(equal);
             process.finish_resident_yielding_semantic_pair().unwrap();
         });
+        drop(allow_root_reservation);
+        assert!(equal, "the complete root-bank comparison is equal");
+        assert!(rejected_pair, "the pair capacity refusal was injected");
+        assert!(
+            reservation_requests
+                .windows(2)
+                .any(|request| request == [2, 1])
+        );
     }
 
     #[cfg(target_pointer_width = "64")]

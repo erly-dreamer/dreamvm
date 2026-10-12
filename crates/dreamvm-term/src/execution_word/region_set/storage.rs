@@ -50838,6 +50838,44 @@ impl RootedSemanticParentProjectionCache {
 ///
 /// The loan keeps an immutable source projection and a private parent cache.
 /// It never retains semantic root slices or VM wire identity across calls.
+#[cfg(test)]
+thread_local! {
+    static FAIL_NEXT_ROOT_BANK_PAIR_SECOND_CHILD: Cell<bool> = const { Cell::new(false) };
+    static ROOT_BANK_PAIR_SECOND_CHILD_FAULT_TRIGGERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+struct RootBankPairSecondChildFaultGuard;
+
+#[cfg(test)]
+impl Drop for RootBankPairSecondChildFaultGuard {
+    fn drop(&mut self) {
+        FAIL_NEXT_ROOT_BANK_PAIR_SECOND_CHILD.with(|armed| armed.set(false));
+        ROOT_BANK_PAIR_SECOND_CHILD_FAULT_TRIGGERED.with(|triggered| triggered.set(false));
+    }
+}
+
+#[cfg(test)]
+fn arm_root_bank_pair_second_child_fault() -> RootBankPairSecondChildFaultGuard {
+    FAIL_NEXT_ROOT_BANK_PAIR_SECOND_CHILD.with(|armed| armed.set(true));
+    ROOT_BANK_PAIR_SECOND_CHILD_FAULT_TRIGGERED.with(|triggered| triggered.set(false));
+    RootBankPairSecondChildFaultGuard
+}
+
+#[cfg(test)]
+fn take_root_bank_pair_second_child_fault_triggered() -> bool {
+    ROOT_BANK_PAIR_SECOND_CHILD_FAULT_TRIGGERED.with(|triggered| triggered.replace(false))
+}
+
+#[cfg(test)]
+fn take_root_bank_pair_second_child_fault() -> bool {
+    let fail = FAIL_NEXT_ROOT_BANK_PAIR_SECOND_CHILD.with(|armed| armed.replace(false));
+    if fail {
+        ROOT_BANK_PAIR_SECOND_CHILD_FAULT_TRIGGERED.with(|triggered| triggered.set(true));
+    }
+    fail
+}
+
 #[doc(hidden)]
 pub struct RegionSetSemanticPairLoan<'owner> {
     owner: &'owner RegionSetOwner,
@@ -51106,7 +51144,11 @@ impl RegionSetSemanticPairLoan<'_> {
                     if !allow_root_reservation(2) || semantic_roots.try_reserve(2).is_err() {
                         let first = workspace
                             .downgrade_resident_semantic_root_pair_to_single(&needs)
-                            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                            .map_err(|_| {
+                                PreparedMapUpdateCandidateSemanticRootBankFailure::RootAdmission(
+                                    PreparedMapUpdateSemanticPlanRejection::Candidate,
+                                )
+                            })?;
                         let source_role = first.source_role();
                         let source =
                             resident_semantic_root_word(&seed_roots, semantic_roots, source_role)
@@ -51182,20 +51224,43 @@ impl RegionSetSemanticPairLoan<'_> {
                             );
                         let (attempts, failure) = match first {
                             Err(rejection) => (1usize, Some(rejection)),
-                            Ok(()) => match self.fulfill_lexical_root_bank_child(
-                                &identity,
-                                sources[1],
-                                update_generation,
-                                source_roles[1],
-                                &needs[1],
-                                &mut semantic_roots[second_ordinal],
-                            )
-                            .map_err(
+                            Ok(()) => {
+                                let second = {
+                                    #[cfg(test)]
+                                    {
+                                        if take_root_bank_pair_second_child_fault() {
+                                            Err(PreparedMapUpdateSemanticPlanRejection::Allocation)
+                                        } else {
+                                            self.fulfill_lexical_root_bank_child(
+                                                &identity,
+                                                sources[1],
+                                                update_generation,
+                                                source_roles[1],
+                                                &needs[1],
+                                                &mut semantic_roots[second_ordinal],
+                                            )
+                                        }
+                                    }
+                                    #[cfg(not(test))]
+                                    {
+                                        self.fulfill_lexical_root_bank_child(
+                                            &identity,
+                                            sources[1],
+                                            update_generation,
+                                            source_roles[1],
+                                            &needs[1],
+                                            &mut semantic_roots[second_ordinal],
+                                        )
+                                    }
+                                }
+                                .map_err(
                                 PreparedMapUpdateCandidateSemanticRootBankFailure::RootFulfillment,
-                            ) {
-                                Ok(()) => (2, None),
-                                Err(rejection) => (2, Some(rejection)),
-                            },
+                                );
+                                match second {
+                                    Ok(()) => (2, None),
+                                    Err(rejection) => (2, Some(rejection)),
+                                }
+                            }
                         };
                         if let Some(rejection) = failure {
                             semantic_roots[first_ordinal..=second_ordinal]
@@ -104654,7 +104719,7 @@ mod tests {
     #[test]
     fn yielding_semantic_pair_rebinds_distinct_children_after_collection() {
         const GENERATION: u64 = 73;
-        const WORK_BUDGET: usize = 64;
+        const WORK_BUDGET: usize = 1;
 
         let domain = Domain::new();
         let qualification = domain
@@ -104781,7 +104846,7 @@ mod tests {
                 right_child,
             )
             .unwrap();
-        let mut roots = vec![
+        let mut seed_roots = [
             owner
                 .direct_execution_word_for_test(
                     DirectSpace::Young,
@@ -104797,38 +104862,87 @@ mod tests {
                 )
                 .unwrap(),
         ];
+        let mut semantic_roots = Vec::new();
         let mut workspace = PreparedMapUpdateCandidateSemanticWorkspace::new();
+        let _fault_guard = arm_root_bank_pair_second_child_fault();
         let mut calls = 0_usize;
-        let mut pair_seen = false;
+        let mut pair_failure_seen = false;
         let mut collected_after_pair = false;
-        let mut singleton_requests = 0_usize;
-        let mut child_roles = [None, None];
 
         loop {
             calls += 1;
-            assert!(calls <= 128, "yielding pair did not make bounded progress");
-            let progress = owner
-                .start_or_resume_yielding_map_update_semantic_pair(
-                    &domain.lease,
-                    GENERATION,
-                    &mut workspace,
-                    PreparedMapUpdateResidentRootSet::new(&roots, &[]),
-                    &capability,
-                    PreparedLexicalSemanticPurpose::ExactEquality,
-                    PreparedLexicalSemanticOperandRef::Resident(roots[0]),
-                    Some(0),
-                    None,
-                    PreparedLexicalSemanticOperandRef::Resident(roots[1]),
-                    Some(1),
-                    None,
-                    WORK_BUDGET,
-                )
+            assert!(calls <= 512, "yielding pair did not make bounded progress");
+            let semantic_roots_before = semantic_roots.clone();
+            let step = owner
+                .with_yielding_semantic_pair_loan(|loan| {
+                    loan.advance_lexical_with_resident_root_bank(
+                        &domain.lease,
+                        GENERATION,
+                        &mut workspace,
+                        seed_roots,
+                        &mut semantic_roots,
+                        &capability,
+                        PreparedLexicalSemanticPurpose::ExactEquality,
+                        PreparedLexicalSemanticOperandRef::Resident(seed_roots[0]),
+                        Some(0),
+                        None,
+                        PreparedLexicalSemanticOperandRef::Resident(seed_roots[1]),
+                        Some(1),
+                        None,
+                        WORK_BUDGET,
+                        |_| true,
+                    )
+                })
                 .unwrap();
+            let faulted_second_child = take_root_bank_pair_second_child_fault_triggered();
+            if faulted_second_child {
+                assert!(!pair_failure_seen);
+                pair_failure_seen = true;
+                assert_eq!(semantic_roots, semantic_roots_before);
+                assert_eq!(
+                    step.reductions, 2,
+                    "charge the pair and failed second child"
+                );
+                assert!(matches!(
+                    step.progress,
+                    PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 1 }
+                ));
 
-            match progress {
+                let mut inventory = Vec::with_capacity(2 + semantic_roots.len());
+                inventory.extend(seed_roots);
+                inventory.extend(semantic_roots.iter().copied());
+                let before_collection = inventory.clone();
+                owner
+                    .compact_stopped_roots(
+                        &domain.lease,
+                        RegionSetCollectionKind::Full,
+                        &mut inventory,
+                    )
+                    .unwrap();
+                assert_ne!(
+                    inventory, before_collection,
+                    "full collection must relocate the inventoried object graph"
+                );
+                owner
+                    .refresh_map_update_candidate_semantics_after_collection(
+                        &domain.lease,
+                        GENERATION,
+                        &mut workspace,
+                        &inventory,
+                        &[],
+                    )
+                    .unwrap();
+                seed_roots.copy_from_slice(&inventory[..2]);
+                semantic_roots.clear();
+                semantic_roots.extend_from_slice(&inventory[2..]);
+                collected_after_pair = true;
+                continue;
+            }
+
+            match step.progress {
                 PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                    assert!(work_charged > 0);
                     assert!(work_charged <= WORK_BUDGET);
+                    assert_eq!(step.reductions, work_charged.max(1));
                 }
                 PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                     work_charged,
@@ -104852,159 +104966,29 @@ mod tests {
                         .try_reserve_pending_resident_identity_capacity()
                         .unwrap();
                 }
-                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                     work_charged,
-                    need,
                 } => {
-                    assert!(!pair_seen);
                     assert!(work_charged <= WORK_BUDGET);
-                    let (side, parent_role) = match &need.locus {
-                        PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
-                            parent_role,
-                            field: 0,
-                            task,
-                            target: PreparedMapUpdateSemanticTaskTarget::Main,
-                        } => (*task, *parent_role),
-                        _ => panic!("expected immediate tuple child root need"),
-                    };
-                    assert_eq!(parent_role, need.source_role());
-                    let child_index = match side {
-                        PreparedMapUpdateResidentSemanticTaskSide::PairLeft => 0,
-                        PreparedMapUpdateResidentSemanticTaskSide::PairRight => 1,
-                        PreparedMapUpdateResidentSemanticTaskSide::HashValue => {
-                            panic!("tuple equality has no hash-value child")
-                        }
-                    };
-                    assert!(child_roles[child_index].is_none());
-                    let mut child = ExecutionWord::nil();
-                    owner
-                        .fulfill_map_update_resident_semantic_root(
-                            &domain.lease,
-                            roots[parent_role],
-                            GENERATION,
-                            parent_role,
-                            &need,
-                            &mut child,
-                        )
-                        .unwrap();
-                    let child_role = roots.len();
-                    roots.push(child);
                     workspace
-                        .bind_resident_semantic_root(&need, child_role)
+                        .try_reserve_pending_hybrid_schedule_capacity()
                         .unwrap();
-                    child_roles[child_index] = Some(child_role);
-                    singleton_requests += 1;
-                }
-                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
-                    work_charged,
-                    needs,
-                } => {
-                    assert!(!pair_seen, "the same comparison task requested two pairs");
-                    assert!(work_charged <= WORK_BUDGET);
-                    assert!(workspace.expects_resident_semantic_root_pair(&needs));
-                    let left_child_role = child_roles[0].expect("left child was admitted first");
-                    let right_child_role =
-                        child_roles[1].expect("right child was admitted before nested pair");
-                    assert!(left_child_role != right_child_role);
-                    assert_eq!(needs[0].source_role(), left_child_role);
-                    assert_eq!(needs[1].source_role(), right_child_role);
-                    assert_eq!(needs[0].update_generation, GENERATION);
-                    assert_eq!(needs[1].update_generation, GENERATION);
-                    for (need, expected_side, expected_parent) in [
-                        (
-                            &needs[0],
-                            PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
-                            left_child_role,
-                        ),
-                        (
-                            &needs[1],
-                            PreparedMapUpdateResidentSemanticTaskSide::PairRight,
-                            right_child_role,
-                        ),
-                    ] {
-                        assert!(matches!(
-                            &need.locus,
-                            PreparedMapUpdateResidentSemanticRootLocus::ObjectField {
-                                parent_role,
-                                field: 0,
-                                task,
-                                target: PreparedMapUpdateSemanticTaskTarget::Main,
-                            } if *parent_role == expected_parent && *task == expected_side
-                        ));
-                    }
-                    let mut stale = needs.clone();
-                    stale[0].update_generation += 1;
-                    stale[1].update_generation += 1;
-                    assert!(!workspace.expects_resident_semantic_root_pair(&stale));
-                    assert!(matches!(
-                        workspace.downgrade_resident_semantic_root_pair_to_single(&stale),
-                        Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
-                    ));
-                    assert_eq!(
-                        workspace.bind_resident_semantic_root_pair(&stale, [2, 3]),
-                        Err(PreparedMapUpdateSemanticPlanRejection::Candidate)
-                    );
-                    assert!(workspace.expects_resident_semantic_root_pair(&needs));
-
-                    let mut children = [ExecutionWord::nil(); 2];
-                    for index in 0..2 {
-                        let need = &needs[index];
-                        owner
-                            .fulfill_map_update_resident_semantic_root(
-                                &domain.lease,
-                                roots[need.source_role()],
-                                GENERATION,
-                                need.source_role(),
-                                need,
-                                &mut children[index],
-                            )
-                            .unwrap();
-                    }
-                    let left_role = roots.len();
-                    roots.extend(children);
-                    workspace
-                        .bind_resident_semantic_root_pair(&needs, [left_role, left_role + 1])
-                        .unwrap();
-
-                    let before_collection = roots.clone();
-                    owner
-                        .compact_stopped_roots(
-                            &domain.lease,
-                            RegionSetCollectionKind::Full,
-                            &mut roots,
-                        )
-                        .unwrap();
-                    assert_ne!(
-                        roots, before_collection,
-                        "full collection must relocate the inventoried object graph"
-                    );
-                    owner
-                        .refresh_map_update_candidate_semantics_after_collection(
-                            &domain.lease,
-                            GENERATION,
-                            &mut workspace,
-                            &roots,
-                            &[],
-                        )
-                        .unwrap();
-                    pair_seen = true;
-                    collected_after_pair = true;
                 }
                 PreparedMapUpdateCandidateSemanticProgress::Ready {
                     work_charged,
                     equal,
                 } => {
                     assert!(work_charged <= WORK_BUDGET);
-                    assert!(pair_seen, "the distinct resident children were not paired");
+                    assert!(pair_failure_seen);
                     assert!(collected_after_pair);
                     assert!(equal);
                     break;
                 }
-                other => panic!("distinct yielding tuple equality returned {other:?}"),
+                other => panic!("root bank must fulfill child needs internally: {other:?}"),
             }
         }
 
-        assert_eq!(singleton_requests, 2);
+        assert!(pair_failure_seen, "the second pair projection was injected");
         workspace.clear();
         owner.close();
     }
