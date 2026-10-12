@@ -689,6 +689,33 @@ Use these facts to redesign the borrowed operation interface before another
 coverage extension. The [failed screen](runs/c1-c3-broader-runtime-2026-10-11.md#mixed-counter-loop-first-cpu-screen-2026-10-12)
 owns the measurements and limits. The broader performance goal remains open.
 
+The next investigation should prove one original Dispatcher loan can carry a
+source cursor and proven Small values across pure operations, with generated
+arithmetic and same-entry control instead of per-source canonical callbacks.
+It must establish which frame and move transitions can be batched safely,
+including original allocation/refusal behavior. The original physical register
+and root inventory remains the only term authority. A cursor or logical frame
+cannot become another term bank; every effect, GC, trace, poll failure and exit
+must first publish the exact source frame and paid phase. Retire scalar control
+on non-Completed outcomes rather than attempt to resume it later.
+
+No lexical heap view may survive a mutable Dispatcher or BIF callback. The
+existing HRTB borrower permits scoped projection, not a retained process term
+context. Entry and validated effect successors may project the needed Small
+slots through one ephemeral owner view; unmodified compound slots need no new
+Small projection without an explicit reason. Reacquire after effects only
+under the same qualified owner. Hoist immutable source facts, while retaining
+the exact dynamic owner, generation, successor and once-only effect gates.
+
+Before another product contract, use the unchanged counter source to show the
+intended call shape: Small decrement and logical loop control stay generated,
+and hot helper crossings occur only at genuine canonical effect boundaries.
+Unsupported arithmetic retains exact unpaid fallback, and frame batching
+needs its own proof rather than an assumed cost benefit. A bounded real law
+can distinguish this shape without a permanent event framework. Only then
+repeat the maintained whole-row CPU gate. The profile motivates this boundary;
+its sampled shares neither predict savings nor prove the redesign is feasible.
+
 ### P1: construction and import lack a uniform inexpensive success path
 
 The predecessor constructs ordinary cons/tuple values and shares already
