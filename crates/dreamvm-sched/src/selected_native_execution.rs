@@ -206,8 +206,7 @@ impl<'store> SelectedNativeRunLease<'store> {
         let environment = &self.environment;
         let term_lease = self.term_lease;
         let identity_domain = self.identity_domain;
-        let zero_charge_lexical_root_admissions =
-            &mut *self.zero_charge_lexical_root_admissions;
+        let zero_charge_lexical_root_admissions = &mut *self.zero_charge_lexical_root_admissions;
         self.lease
             .with_active_beam(|scope| {
                 let (task, mut heap, _store, _resident) = scope.into_parts();
@@ -343,10 +342,16 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     /// Borrow the VM trace-pattern generation observed by a new scoped native
     /// entry. It is separate from code publication and must be polled with
     /// Acquire ordering by any generated source loop.
-    pub(crate) fn trace_pattern_generation_source(
-        &self,
-    ) -> &'scope std::sync::atomic::AtomicU64 {
+    #[doc(hidden)]
+    pub fn trace_pattern_generation_source(&self) -> &'scope std::sync::atomic::AtomicU64 {
         self.trace_patterns
+    }
+
+    /// Borrow the code publication epoch observed by a selected entry.
+    /// Generated borrowed loops poll it separately from trace-pattern changes.
+    #[doc(hidden)]
+    pub fn code_epoch_source(&self) -> &'scope std::sync::atomic::AtomicU64 {
+        self.epoch
     }
 
     /// Borrow the selected entry's original code server and BIF table.
@@ -467,22 +472,15 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         let epoch = self.epoch;
         let trace_patterns = self.trace_patterns;
         match &mut self.source {
-            SelectedNativeRunScopeSource::Direct { .. } => {
-                Err(SelectedNativeLoanRefusal::Entry(
-                    dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
-                ))
-            }
+            SelectedNativeRunScopeSource::Direct { .. } => Err(SelectedNativeLoanRefusal::Entry(
+                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+            )),
             SelectedNativeRunScopeSource::Dispatcher {
                 dispatcher,
                 identity_runtime_owner,
             } => dispatcher
                 .with_native_local_call_context(request, *identity_runtime_owner, |mut original| {
-                    original.with_borrowed_loop_plan(
-                        plan,
-                        epoch,
-                        trace_patterns,
-                        callback,
-                    )
+                    original.with_borrowed_loop_plan(plan, epoch, trace_patterns, callback)
                 })
                 .map_err(SelectedNativeLoanRefusal::Entry)?
                 .map_err(SelectedNativeLoanRefusal::Entry),

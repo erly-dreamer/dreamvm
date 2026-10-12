@@ -148,6 +148,15 @@ pub enum NativeBorrowedLoopStep {
     ProtocolFailure,
 }
 
+/// Move-only result retained while a generated callback crosses its C ABI.
+#[doc(hidden)]
+pub enum NativeBorrowedLoopInvocationOutput {
+    /// Exact pending interpreter result from the original dispatcher.
+    Pending(InterpError),
+    /// Framework panic caught before it could cross the generated ABI.
+    FrameworkPanic(Box<dyn core::any::Any + Send>),
+}
+
 /// One invocation under the exact original Dispatcher, process and term owner.
 ///
 /// The scope borrows the Dispatcher loan; it creates no replacement owner and
@@ -168,9 +177,17 @@ pub struct NativeBorrowedLoopInvocationScope<
     trace_pattern_generation: &'scope AtomicU64,
     observed_code_epoch: u64,
     observed_trace_pattern_generation: u64,
+    /// Last source published by the canonical owner while this cursor runs.
+    owner_source: InstructionSource,
     /// Symbolic roles occupying canonical roots at the most recent boundary.
     /// This is alias bookkeeping only and never retains term words.
     materialized_roles: [BorrowedLoopValue; 18],
+    /// Number of this invocation's Y slots that are physically open.
+    /// A zero logical frame may retain the slots only between private loop
+    /// sources; every effect or exit materializes and closes that tail.
+    physical_y_slots: u16,
+    /// Exact move-only result escrowed by a generated callback.
+    output: Option<NativeBorrowedLoopInvocationOutput>,
 }
 
 impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
@@ -209,8 +226,8 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         code_epoch: &'scope AtomicU64,
         trace_pattern_generation: &'scope AtomicU64,
     ) -> Result<Self, NativeLocalCallEntryRefusal> {
-        let (observed_code_epoch, observed_trace_pattern_generation) =
-            original.with_parts(|process, context, request, published| {
+        let (observed_code_epoch, observed_trace_pattern_generation, physical_y_slots) = original
+            .with_parts(|process, context, request, published| {
                 let Some(site) = plan.sites().get(plan.entry() as usize) else {
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 };
@@ -241,7 +258,27 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 {
                     return Err(NativeLocalCallEntryRefusal::Stale);
                 }
-                Ok((state.observed, state.observed_trace_pattern_generation))
+                let slots = match site.pre_frame {
+                    FrameState::NoFrame => 0,
+                    FrameState::Open { slots } => slots,
+                };
+                let expected_y = state
+                    .base_y
+                    .checked_add(usize::from(slots))
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                let expected_words = state
+                    .base_words
+                    .checked_add(usize::from(slots))
+                    .and_then(|words| words.checked_add(if slots == 0 { 0 } else { 1 }))
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                if process.y_top != expected_y || process.stack_words != expected_words {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                Ok((
+                    state.observed,
+                    state.observed_trace_pattern_generation,
+                    slots,
+                ))
             })??;
         let entry_site = plan
             .sites()
@@ -254,7 +291,10 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
             trace_pattern_generation,
             observed_code_epoch,
             observed_trace_pattern_generation,
+            owner_source: entry_site.source,
             materialized_roles: register_roles(entry_site.registers_before),
+            physical_y_slots,
+            output: None,
         })
     }
 
@@ -370,6 +410,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         &mut self,
         receipt: NativeBorrowedLoopSourceReceipt,
     ) -> Result<NativeBorrowedLoopStep, NativeLocalCallEntryRefusal> {
+        self.validate_owner_cursor()?;
         let site = self.validate_source_receipt(receipt)?;
         let BorrowedLoopOperation::CallExt {
             arity,
@@ -415,6 +456,10 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
+        self.validate_poll_receipt(receipt)?;
+        if self.source_poll_would_yield(receipt) {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
 
         let request = self.original.request;
         let source_module = request.owner.module();
@@ -437,7 +482,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         // independently published generations at the owner boundary to close
         // the race between that poll and the canonical effect.
         if self.code_epoch.load(Ordering::Acquire) != self.observed_code_epoch {
-            self.materialize_call_ext_roots(site, receipt, arity, expected_live)?;
+            self.materialize_source_roots(site, receipt, arity, Some(expected_live))?;
             self.publish_current_source(receipt)?;
             return Ok(NativeBorrowedLoopStep::Retire(
                 NativeBorrowedLoopExit::Epoch,
@@ -446,17 +491,20 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         if self.trace_pattern_generation.load(Ordering::Acquire)
             != self.observed_trace_pattern_generation
         {
-            self.materialize_call_ext_roots(site, receipt, arity, expected_live)?;
+            self.materialize_source_roots(site, receipt, arity, Some(expected_live))?;
             self.publish_current_source(receipt)?;
             return Ok(NativeBorrowedLoopStep::Retire(
                 NativeBorrowedLoopExit::TraceChanged,
             ));
         }
 
-        self.materialize_call_ext_roots(site, receipt, arity, expected_live)?;
+        self.materialize_source_roots(site, receipt, arity, Some(expected_live))?;
         let success_ip = successor.source.offset.index();
 
         self.publish_current_source(receipt)?;
+        // The canonical CallExt is dispatched as the already-attempted
+        // source. Preserve its post-attempt step receipt after publishing the
+        // current source's pre-attempt cursor coordinate.
         self.original.dispatcher.slot_steps = receipt.slot_steps_after;
         match self
             .original
@@ -481,6 +529,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                         state.resume = success_ip as u64 + 1;
                         Ok(())
                     })??;
+                self.owner_source = successor.source;
 
                 // `successor.registers_before` is the sealed post-CallExt role
                 // map. It excludes the source's pre-effect X0 value, which
@@ -566,6 +615,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         receipt: NativeBorrowedLoopSourceReceipt,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         let site = self.validate_source_receipt(receipt)?;
+        self.validate_owner_cursor()?;
         self.original
             .with_process_state(|process, request, published| {
                 if *published {
@@ -591,20 +641,47 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 Ok(())
             })??;
         self.original.dispatcher.slot_steps = receipt.slot_steps_before;
+        self.owner_source = site.source;
         Ok(())
     }
 
-    fn materialize_call_ext_roots(
+    fn validate_owner_cursor(&mut self) -> Result<(), NativeLocalCallEntryRefusal> {
+        let owner_source = self.owner_source;
+        let expected_generation = self.original.request.generation;
+        let expected_owner = Arc::clone(&self.original.request.owner.0);
+        self.original
+            .with_process_state(|process, request, published| {
+                if *published {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                let Some(state) = process.native_local_call.active.as_ref() else {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                };
+                if request.generation != expected_generation
+                    || !Arc::ptr_eq(&state.owner.0, &expected_owner)
+                    || state.generation != expected_generation
+                    || state.entry_mode != NativeLocalCallEntryMode::BorrowedLoop
+                    || state.source != owner_source
+                    || process.ip != owner_source.offset.index()
+                {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                Ok(())
+            })??
+    }
+
+    fn materialize_source_roots(
         &mut self,
         site: dreamvm_native_statepoint::BorrowedLoopSite,
         receipt: NativeBorrowedLoopSourceReceipt,
         arity: u32,
-        live: u16,
+        gc_live: Option<u16>,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
-        let FrameState::Open { slots } = receipt.logical_frame else {
-            return Err(NativeLocalCallEntryRefusal::Publication);
+        let slots = match receipt.logical_frame {
+            FrameState::NoFrame => 0,
+            FrameState::Open { slots } => slots,
         };
-        if slots != self.plan.shape().frame_slots || slots > 2 {
+        if slots != 0 && (slots != self.plan.shape().frame_slots || slots > 2) {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
@@ -612,6 +689,14 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         let target = site.registers_before;
         let counter = receipt.counter;
         let small = receipt.small;
+        let physical_y_slots = self.physical_y_slots;
+        let plan = self.plan;
+        if physical_y_slots != 0
+            && slots == 0
+            && !is_source_atomic_loop_tail_deallocation(self.original.request, plan)
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
         self.original
             .with_parts(|process, context, request, published| {
                 if *published {
@@ -632,15 +717,18 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 let base_y = state.base_y;
                 let base_words = state.base_words;
                 let base_top = base_y
-                    .checked_add(usize::from(slots))
+                    .checked_add(usize::from(physical_y_slots))
                     .ok_or(NativeLocalCallEntryRefusal::Publication)?;
                 let opened_words = base_words
-                    .checked_add(usize::from(slots))
-                    .and_then(|words| words.checked_add(1))
+                    .checked_add(usize::from(physical_y_slots))
+                    .and_then(|words| words.checked_add(if physical_y_slots == 0 { 0 } else { 1 }))
                     .ok_or(NativeLocalCallEntryRefusal::Publication)?;
                 let is_closed = process.y_top == base_y && process.stack_words == base_words;
                 let is_open = process.y_top == base_top && process.stack_words == opened_words;
                 if !is_closed && !is_open {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                if (physical_y_slots == 0) != is_closed {
                     return Err(NativeLocalCallEntryRefusal::Stale);
                 }
 
@@ -656,7 +744,15 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                             staged[index] = process.x_regs[index];
                         } else {
                             staged[index] = resolve_loop_role_word(
-                                process, terms, request, &roles, role, index, counter, small,
+                                process,
+                                terms,
+                                request,
+                                &roles,
+                                physical_y_slots,
+                                role,
+                                index,
+                                counter,
+                                small,
                             )?;
                         }
                     } else if index - 16 < usize::from(slots) {
@@ -664,16 +760,36 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                             return Err(NativeLocalCallEntryRefusal::Publication);
                         }
                         staged[index] = resolve_loop_role_word(
-                            process, terms, request, &roles, role, index, counter, small,
+                            process,
+                            terms,
+                            request,
+                            &roles,
+                            physical_y_slots,
+                            role,
+                            index,
+                            counter,
+                            small,
                         )?;
                     } else {
                         staged[index] = process.nil_word;
                     }
                 }
 
-                process.record_gc_live(u32::from(live));
-                if is_closed {
-                    process.open_y_frame(usize::from(slots));
+                if let Some(live) = gc_live {
+                    process.record_gc_live(u32::from(live));
+                }
+
+                match (physical_y_slots, slots) {
+                    (0, 0) => {}
+                    (0, open_slots) => process.open_y_frame(usize::from(open_slots)),
+                    (open_slots, 0) => {
+                        process.retire_atomic_tail_y_slots(usize::from(open_slots));
+                        process.y_top = process.y_top.saturating_sub(usize::from(open_slots));
+                        process.scrub_unrestorable_y_tail();
+                        process.shrink_stack_words(usize::from(open_slots).saturating_add(1));
+                    }
+                    (open_slots, target_slots) if open_slots == target_slots => {}
+                    _ => return Err(NativeLocalCallEntryRefusal::Stale),
                 }
                 for (index, word) in staged.iter().copied().take(16).enumerate() {
                     process.x_regs[index] = word;
@@ -683,6 +799,8 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 }
                 Ok(())
             })??;
+        self.physical_y_slots = slots;
+        self.materialized_roles = register_roles(site.registers_before);
         Ok(())
     }
 
@@ -694,7 +812,11 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         slot_steps: u32,
         gc_live: Option<u16>,
     ) -> Result<NativeBorrowedLoopEntryReceipt, NativeLocalCallEntryRefusal> {
+        if self.original.dispatcher.slot_steps != slot_steps {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
         let yield_enabled = self.original.dispatcher.preemptible && P::ALLOW_PREEMPTION;
+        let physical_y_slots = self.physical_y_slots;
         let captured = self
             .original
             .with_process_state(|process, request, published| {
@@ -710,6 +832,18 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                     || state.paid.is_some()
                     || process.ip != successor.source.offset.index()
                 {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                let expected_y = state
+                    .base_y
+                    .checked_add(usize::from(physical_y_slots))
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                let expected_words = state
+                    .base_words
+                    .checked_add(usize::from(physical_y_slots))
+                    .and_then(|words| words.checked_add(if physical_y_slots == 0 { 0 } else { 1 }))
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                if process.y_top != expected_y || process.stack_words != expected_words {
                     return Err(NativeLocalCallEntryRefusal::Stale);
                 }
                 Ok((
@@ -747,20 +881,273 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     /// Preserve the original failed capacity request at one taken Allocate edge.
     pub fn allocation_refusal(
         &mut self,
-        _receipt: NativeBorrowedLoopSourceReceipt,
-        _slots: u16,
-        _live: u16,
+        receipt: NativeBorrowedLoopSourceReceipt,
+        slots: u16,
+        live: u16,
     ) -> Result<NativeBorrowedLoopStep, NativeLocalCallEntryRefusal> {
-        Err(NativeLocalCallEntryRefusal::Publication)
+        self.validate_owner_cursor()?;
+        let site = self.validate_source_receipt(receipt)?;
+        let BorrowedLoopOperation::Allocate {
+            slots: planned_slots,
+            live: planned_live,
+        } = site.operation
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let Some(BorrowedLoopTarget::Site(successor_ordinal)) = site.success else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        if site.ordinal != self.plan.shape().allocate
+            || planned_slots != slots
+            || planned_live != live
+            || site.pre_frame != FrameState::NoFrame
+            || receipt.logical_frame != site.pre_frame
+            || receipt.paid_debit != Some(site.opcode_debit)
+            || receipt.gc_live != Some(live)
+            || receipt.slot_steps_after
+                != receipt
+                    .slot_steps_before
+                    .saturating_add(site.slot_step_cost)
+            || successor_ordinal != site.ordinal.saturating_add(1)
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let successor = self
+            .plan
+            .sites()
+            .get(successor_ordinal as usize)
+            .copied()
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if successor.source.function != site.source.function {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+
+        self.validate_poll_receipt(receipt)?;
+        if self.source_poll_would_yield(receipt) {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        if self.code_epoch.load(Ordering::Acquire) != self.observed_code_epoch {
+            let prior_live = self.original.with_process(|process| process.gc_live_hint)?;
+            let exit_receipt = NativeBorrowedLoopSourceReceipt {
+                gc_live: prior_live,
+                ..receipt
+            };
+            self.materialize_source_roots(site, receipt, 0, None)?;
+            self.publish_current_source(exit_receipt)?;
+            return Ok(NativeBorrowedLoopStep::Retire(
+                NativeBorrowedLoopExit::Epoch,
+            ));
+        }
+        if self.trace_pattern_generation.load(Ordering::Acquire)
+            != self.observed_trace_pattern_generation
+        {
+            let prior_live = self.original.with_process(|process| process.gc_live_hint)?;
+            let exit_receipt = NativeBorrowedLoopSourceReceipt {
+                gc_live: prior_live,
+                ..receipt
+            };
+            self.materialize_source_roots(site, receipt, 0, None)?;
+            self.publish_current_source(exit_receipt)?;
+            return Ok(NativeBorrowedLoopStep::Retire(
+                NativeBorrowedLoopExit::TraceChanged,
+            ));
+        }
+
+        // A logical NoFrame interval may retain the previous physical tail.
+        // Materialization closes it before the original capacity request so
+        // the request sees the exact stack extent that canonical Allocate sees.
+        self.materialize_source_roots(site, receipt, 0, None)?;
+        let owner_preemptible = self.original.dispatcher.preemptible;
+        let capacity_satisfied =
+            self.original
+                .with_process_state(|process, request, published| {
+                    if *published {
+                        return Err(NativeLocalCallEntryRefusal::Stale);
+                    }
+                    let Some(state) = process.native_local_call.active.as_ref() else {
+                        return Err(NativeLocalCallEntryRefusal::Stale);
+                    };
+                    if state.generation != request.generation
+                        || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                        || process.y_top != state.base_y
+                        || process.stack_words != state.base_words
+                        || dreamvm_gc::young_alloc_capacity_facts().stack_words()
+                            != process.stack_words
+                    {
+                        return Err(NativeLocalCallEntryRefusal::Stale);
+                    }
+                    process.record_gc_live(u32::from(live));
+                    Ok(dreamvm_gc::request_young_capacity(
+                        usize::from(slots).saturating_add(1),
+                    ))
+                })??;
+        if !capacity_satisfied && owner_preemptible {
+            self.publish_current_source(receipt)?;
+            return Ok(NativeBorrowedLoopStep::Retire(
+                NativeBorrowedLoopExit::AllocationRefused,
+            ));
+        }
+
+        let owner_source = self.owner_source;
+        self.original
+            .with_process_state(|process, request, published| {
+                if *published {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                let Some(state) = process.native_local_call.active.as_ref() else {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                };
+                if state.generation != request.generation
+                    || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                    || state.source != owner_source
+                    || process.ip != owner_source.offset.index()
+                {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                process.open_y_frame(usize::from(slots));
+                let Some(state) = process.native_local_call.active.as_mut() else {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                };
+                state.source = successor.source;
+                state.resume = successor.source.offset.index() as u64 + 1;
+                state.paid = None;
+                process.ip = successor.source.offset.index();
+                process.fcalls = receipt.fcalls;
+                Ok(())
+            })??;
+        self.original.dispatcher.slot_steps = receipt.slot_steps_after;
+        self.owner_source = successor.source;
+        self.physical_y_slots = slots;
+        self.materialized_roles = register_roles(successor.registers_before);
+        let mut small = receipt.small;
+        for index in 16 + usize::from(slots)..18 {
+            let bit = 1u32 << index;
+            small.mask &= !bit;
+            small.values[index] = 0;
+        }
+        self.snapshot_successor_receipt(
+            successor,
+            receipt.counter,
+            small,
+            receipt.slot_steps_after,
+            Some(live),
+        )
+        .map(|receipt| NativeBorrowedLoopStep::Continue {
+            successor_ordinal,
+            receipt,
+        })
     }
 
     /// Materialize canonical process state and publish an exact source exit.
     pub fn publish_before_instruction_exit(
         &mut self,
-        _receipt: NativeBorrowedLoopSourceReceipt,
-        _exit: NativeBorrowedLoopExit,
+        receipt: NativeBorrowedLoopSourceReceipt,
+        exit: NativeBorrowedLoopExit,
     ) -> Result<NativeBorrowedLoopStep, NativeLocalCallEntryRefusal> {
-        Err(NativeLocalCallEntryRefusal::Publication)
+        self.validate_owner_cursor()?;
+        let site = self.validate_source_receipt(receipt)?;
+        if receipt.logical_frame != site.pre_frame {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        self.validate_poll_receipt(receipt)?;
+        match exit {
+            NativeBorrowedLoopExit::Deopt => {
+                if receipt.paid_debit.is_some() && self.source_poll_would_yield(receipt) {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+            }
+            NativeBorrowedLoopExit::Budget => {
+                if receipt.paid_debit != Some(site.opcode_debit)
+                    || !self.source_poll_would_yield(receipt)
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+            }
+            NativeBorrowedLoopExit::Epoch => {
+                if receipt.paid_debit != Some(site.opcode_debit)
+                    || self.source_poll_would_yield(receipt)
+                    || self.code_epoch.load(Ordering::Acquire) == self.observed_code_epoch
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+            }
+            NativeBorrowedLoopExit::TraceChanged => {
+                if receipt.paid_debit != Some(site.opcode_debit)
+                    || self.source_poll_would_yield(receipt)
+                    || self.code_epoch.load(Ordering::Acquire) != self.observed_code_epoch
+                    || self.trace_pattern_generation.load(Ordering::Acquire)
+                        == self.observed_trace_pattern_generation
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+            }
+            NativeBorrowedLoopExit::AllocationRefused => {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+        }
+
+        self.materialize_source_roots(site, receipt, 0, receipt.gc_live)?;
+        self.publish_current_source(receipt)?;
+        Ok(NativeBorrowedLoopStep::Retire(exit))
+    }
+
+    /// Retain a pending dispatcher result for retrieval after the C ABI call.
+    ///
+    /// Returns the unchanged error if another output is already retained.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the unchanged move-only interpreter error"
+    )]
+    pub fn retain_pending_output(&mut self, error: InterpError) -> Result<(), InterpError> {
+        if self.output.is_some() {
+            return Err(error);
+        }
+        self.output = Some(NativeBorrowedLoopInvocationOutput::Pending(error));
+        Ok(())
+    }
+
+    /// Retain a caught framework panic without unwinding across the C ABI.
+    ///
+    /// Returns the unchanged payload if an output is already retained.
+    #[allow(
+        clippy::result_large_err,
+        reason = "refusal returns the unchanged caught framework payload"
+    )]
+    pub fn retain_framework_panic(
+        &mut self,
+        payload: Box<dyn core::any::Any + Send>,
+    ) -> Result<(), Box<dyn core::any::Any + Send>> {
+        if self.output.is_some() {
+            return Err(payload);
+        }
+        self.output = Some(NativeBorrowedLoopInvocationOutput::FrameworkPanic(payload));
+        Ok(())
+    }
+
+    /// Transfer the exact pending result or caught panic to the outer caller.
+    #[must_use]
+    pub fn take_output(&mut self) -> Option<NativeBorrowedLoopInvocationOutput> {
+        self.output.take()
+    }
+
+    fn source_poll_would_yield(&self, receipt: NativeBorrowedLoopSourceReceipt) -> bool {
+        receipt.yield_enabled
+            && (P::YieldStrategy::should_yield(receipt.fcalls)
+                || receipt.slot_steps_after >= NATIVE_SLOT_STEP_CAP
+                || receipt.young_pressure)
+    }
+
+    fn validate_poll_receipt(
+        &self,
+        receipt: NativeBorrowedLoopSourceReceipt,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        let yield_enabled = self.original.dispatcher.preemptible && P::ALLOW_PREEMPTION;
+        if receipt.yield_enabled != yield_enabled
+            || receipt.young_pressure != dreamvm_gc::young_alloc_pressure()
+        {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        Ok(())
     }
 }
 
@@ -776,11 +1163,35 @@ fn register_roles(registers: BorrowedLoopRegisterState) -> [BorrowedLoopValue; 1
     core::array::from_fn(|index| registers.value(register_at(index)))
 }
 
+fn is_source_atomic_loop_tail_deallocation(
+    request: &NativeLocalCallEntryRequest,
+    plan: &BorrowedLoopPlan,
+) -> bool {
+    let Some(site) = plan.sites().get(plan.shape().deallocate as usize) else {
+        return false;
+    };
+    if site.ordinal != plan.shape().deallocate
+        || site.source.function != plan.execution().source
+        || !matches!(
+            site.operation,
+            BorrowedLoopOperation::Deallocate { slots }
+                if slots == plan.shape().frame_slots
+        )
+    {
+        return false;
+    }
+    request
+        .owner
+        .module()
+        .is_source_atomic_tail_call_deallocation(site.source.offset.index())
+}
+
 fn resolve_loop_role_word<P: SchedulingPolicy>(
     process: &ProcessImpl<P>,
     terms: &dreamvm_process::ProcessTermContext<'_>,
     request: &NativeLocalCallEntryRequest,
     physical_roles: &[BorrowedLoopValue; 18],
+    physical_y_slots: u16,
     role: BorrowedLoopValue,
     target_index: usize,
     counter: Option<i64>,
@@ -812,11 +1223,11 @@ fn resolve_loop_role_word<P: SchedulingPolicy>(
                     .small_word(value)
                     .map_err(|_| NativeLocalCallEntryRefusal::Publication);
             }
-            read_materialized_role(process, physical_roles, role)
+            read_materialized_role(process, physical_roles, physical_y_slots, role)
                 .ok_or(NativeLocalCallEntryRefusal::Publication)
         }
         BorrowedLoopValue::Argument(_) | BorrowedLoopValue::EffectResult => {
-            read_materialized_role(process, physical_roles, role)
+            read_materialized_role(process, physical_roles, physical_y_slots, role)
                 .ok_or(NativeLocalCallEntryRefusal::Publication)
         }
     }
@@ -825,11 +1236,16 @@ fn resolve_loop_role_word<P: SchedulingPolicy>(
 fn read_materialized_role<P: SchedulingPolicy>(
     process: &ProcessImpl<P>,
     physical_roles: &[BorrowedLoopValue; 18],
+    physical_y_slots: u16,
     role: BorrowedLoopValue,
 ) -> Option<ProcessWord> {
     let index = physical_roles
         .iter()
-        .position(|candidate| *candidate == role)?;
+        .enumerate()
+        .find_map(|(index, candidate)| {
+            (*candidate == role && (index < 16 || index - 16 < usize::from(physical_y_slots)))
+                .then_some(index)
+        })?;
     match register_at(index) {
         Register::X(index) => process.x_regs.get(usize::from(index)).copied(),
         Register::Y(index) => {

@@ -2132,8 +2132,8 @@ mod borrowed_loop;
 #[cfg(feature = "borrowed-loop-jit")]
 pub use borrowed_loop::{
     NativeBorrowedLoopEntryReceipt, NativeBorrowedLoopExit, NativeBorrowedLoopFrame,
-    NativeBorrowedLoopInvocationScope, NativeBorrowedLoopSmallState,
-    NativeBorrowedLoopSourceReceipt, NativeBorrowedLoopStep,
+    NativeBorrowedLoopInvocationOutput, NativeBorrowedLoopInvocationScope,
+    NativeBorrowedLoopSmallState, NativeBorrowedLoopSourceReceipt, NativeBorrowedLoopStep,
 };
 
 #[path = "selected_native_term_control.rs"]
