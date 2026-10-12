@@ -14,34 +14,6 @@ use dreamvm_sched::{
 };
 use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 
-#[cfg(feature = "scoped-term-control-jit")]
-// ABI 3.3 generated invocation stays behind the scoped product's direct,
-// default-off feature. Its raw entry and borrowed prefixes live in one private
-// child module with the original dispatcher custody.
-mod mixed_scalar_loop_invocation;
-
-#[cfg(all(test, feature = "scoped-term-control-jit"))]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct MixedScalarLoopObservation {
-    pub(super) entries: u64,
-    pub(super) successful_call_exts: u64,
-    pub(super) last_call_ext: Option<(u32, bool, u32, u64, u64, u32)>,
-    pub(super) budget_exits: u64,
-    pub(super) last_budget_exit: Option<(u32, bool, u32, u32)>,
-    pub(super) budget_retirements: u64,
-    pub(super) entry_callbacks_before_budget_retirement: u64,
-}
-
-#[cfg(all(test, feature = "scoped-term-control-jit"))]
-pub(super) fn mixed_scalar_loop_observation_reset() {
-    mixed_scalar_loop_invocation::observation_reset();
-}
-
-#[cfg(all(test, feature = "scoped-term-control-jit"))]
-pub(super) fn mixed_scalar_loop_observation_snapshot() -> MixedScalarLoopObservation {
-    mixed_scalar_loop_invocation::observation_snapshot()
-}
-
 /// Construct a fresh lifecycle owner and its weak selected executor per VM.
 #[doc(hidden)]
 pub fn selected_native_code_service_factory() -> SelectedNativeServiceFactory {
@@ -106,34 +78,6 @@ impl NativeLocalCallEntryProbe for Executor {
         let Some(service) = self.service.upgrade() else {
             return false;
         };
-        if service.selected_mixed_scalar_loop_entry_ready(callable, entry_ip, arity) {
-            return true;
-        }
-
-        let mixed_product = dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33;
-        if service.observe_cold_product_entry(callable, entry_ip, arity, mixed_product) {
-            let declaration = service
-                .inner
-                .plan
-                .limits()
-                .artifact()
-                .prebuild_declaration();
-            let request = service.request_mixed_scalar_loop_head(
-                callable.module().module(),
-                entry_ip,
-                arity,
-                bifs,
-                declaration,
-            );
-            let ready = matches!(&request, NativeTextRequest::Owned)
-                && service.selected_mixed_scalar_loop_entry_ready(callable, entry_ip, arity);
-            let pending = matches!(&request, NativeTextRequest::Pending(_));
-            service.observe_cold_product_result(callable, entry_ip, arity, &request, mixed_product);
-            drop(request);
-            if ready || pending {
-                return ready;
-            }
-        }
         if service.selected_term_control_entry_ready(callable, entry_ip, arity) {
             return true;
         }
@@ -204,21 +148,6 @@ fn bind_requested_entry(
     bifs: &BifTable,
     request: &NativeLocalCallEntryRequest,
 ) -> Option<CodeBindingLease> {
-    #[cfg(feature = "scoped-term-control-jit")]
-    if service.selected_mixed_scalar_loop_entry_ready(
-        request.callable(),
-        request.entry_ip(),
-        request.arity(),
-    ) {
-        return service
-            .bind_callable_product_head(
-                server,
-                request.callable(),
-                Some((request.entry_ip(), request.arity())),
-                Some(dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33),
-            )
-            .ok();
-    }
     if let Ok(binding) = service.bind_callable_head(
         server,
         request.callable(),
@@ -290,15 +219,6 @@ impl SelectedNativeExecutor for Executor {
             .binding
             .artifact
             .as_ref()
-            .is_some_and(|artifact| artifact.mixed_scalar_loop_packet().is_some())
-        {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
-        }
-        #[cfg(feature = "scoped-term-control-jit")]
-        if binding
-            .binding
-            .artifact
-            .as_ref()
             .is_some_and(|artifact| artifact.term_packet().is_some())
         {
             return run_term(lease, Box::new(TermContinuation { request, binding }));
@@ -338,18 +258,6 @@ impl SelectedNativeExecutor for Executor {
             });
             let binding = binding.flatten()?;
             drop(service);
-            #[cfg(feature = "scoped-term-control-jit")]
-            if binding
-                .binding
-                .artifact
-                .as_ref()
-                .is_some_and(|artifact| artifact.mixed_scalar_loop_packet().is_some())
-            {
-                let continuation = Box::new(mixed_scalar_loop_invocation::MixedContinuation::new(
-                    request, binding,
-                ));
-                return Some(continuation.resume_in_scope(scope));
-            }
             let term_entry = binding
                 .binding
                 .artifact

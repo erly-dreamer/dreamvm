@@ -712,8 +712,6 @@ enum SelectedPacket {
     Integer(OwnedIntegerRecursionStatepoints),
     #[cfg(feature = "scoped-term-control-jit")]
     Term(dreamvm_native_statepoint::TermControlPlan),
-    #[cfg(feature = "scoped-term-control-jit")]
-    MixedScalar(dreamvm_native_statepoint::MixedScalarLoopPlan),
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -721,8 +719,6 @@ impl SelectedPacket {
             Self::Integer(packet) => packet.retained_heap_bytes(),
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => packet.retained_heap_bytes(),
-            #[cfg(feature = "scoped-term-control-jit")]
-            Self::MixedScalar(packet) => packet.retained_heap_bytes(),
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -737,14 +733,6 @@ impl SelectedPacket {
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => {
                 packet
-                    .execution()
-                    .bind(module)
-                    .map_err(|_| SelectedBindingError::Source)?;
-            }
-            #[cfg(feature = "scoped-term-control-jit")]
-            Self::MixedScalar(packet) => {
-                packet
-                    .term_control()
                     .execution()
                     .bind(module)
                     .map_err(|_| SelectedBindingError::Source)?;
@@ -765,7 +753,7 @@ impl SelectedArtifactOwner {
         match self.packet.as_ref()? {
             SelectedPacket::Integer(packet) => Some(packet),
             #[cfg(feature = "scoped-term-control-jit")]
-            SelectedPacket::Term(_) | SelectedPacket::MixedScalar(_) => None,
+            SelectedPacket::Term(_) => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
@@ -773,15 +761,6 @@ impl SelectedArtifactOwner {
         match self.packet.as_ref()? {
             SelectedPacket::Term(packet) => Some(packet),
             SelectedPacket::Integer(_) => None,
-            #[cfg(feature = "scoped-term-control-jit")]
-            SelectedPacket::MixedScalar(_) => None,
-        }
-    }
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn mixed_scalar_loop_packet(&self) -> Option<&dreamvm_native_statepoint::MixedScalarLoopPlan> {
-        match self.packet.as_ref()? {
-            SelectedPacket::MixedScalar(packet) => Some(packet),
-            SelectedPacket::Integer(_) | SelectedPacket::Term(_) => None,
         }
     }
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
@@ -988,21 +967,6 @@ impl StoreState {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
-    fn find_mixed_scalar_loop_head(
-        &self,
-        source: RawBeamSha256,
-        entry_ip: usize,
-        arity: u32,
-    ) -> Option<usize> {
-        self.find_product_head(
-            source,
-            entry_ip,
-            arity,
-            dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33,
-        )
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
     fn find_product_head(
         &self,
         source: RawBeamSha256,
@@ -1061,44 +1025,6 @@ impl StoreState {
             dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
         ))
         .is_some()
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn mixed_scalar_loop_entry_ready(
-        &self,
-        index: usize,
-        module: &DreamModule,
-        entry_ip: usize,
-        arity: u32,
-    ) -> bool {
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return false;
-        };
-        let entry = self.entry(index);
-        if entry.identity.source != source || entry.identity.term_head != Some((entry_ip, arity)) {
-            return false;
-        }
-        let EntryState::Owned { product, .. } = &entry.state else {
-            return false;
-        };
-        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
-            return false;
-        };
-        let (Some(packet), Some(text)) =
-            (artifact.mixed_scalar_loop_packet(), artifact.text.as_ref())
-        else {
-            return false;
-        };
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return false;
-        };
-        if head.arity != arity
-            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
-            || packet.term_control().execution().source.entry != head.entry
-        {
-            return false;
-        }
-        text.qualified_mixed_scalar_loop_entry(packet).is_some()
     }
 
     fn find_attempt(&self, source: RawBeamSha256, attempt: BuildAttempt) -> Option<usize> {
@@ -1938,12 +1864,6 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::term_text_provider::PreparedTermTextArtifactBuild,
     },
-    #[cfg(feature = "scoped-term-control-jit")]
-    MixedScalarLoopProduction {
-        source: RawBeamSha256,
-        prepared:
-            crate::compiler::mixed_scalar_loop_text_provider::PreparedMixedScalarLoopTextArtifactBuild,
-    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -2151,64 +2071,6 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
-    fn request_mixed_scalar_loop_head(
-        &self,
-        module: &DreamModule,
-        entry_ip: usize,
-        arity: u32,
-        bifs: &BifTable,
-        declaration: VmNativeTextPrebuildDeclaration,
-    ) -> NativeTextRequest {
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return self.inner.reject_invalid_source();
-        };
-        {
-            let mut state = lock(&self.inner.state);
-            let existing = state
-                .find_mixed_scalar_loop_head(source, entry_ip, arity)
-                .map(|index| state.entry(index).identity);
-            if let Some(identity) = existing
-                && let Some(request) = self.inner.join_identity_locked(&mut state, identity)
-            {
-                increment_counter!(state.counters, requests);
-                return request;
-            }
-            if state.lifecycle != ServiceLifecycle::Open {
-                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
-            }
-        }
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
-        };
-        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
-            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
-        }
-        let prepared = match crate::compiler::mixed_scalar_loop_text_provider::
-            PreparedMixedScalarLoopTextArtifactBuild::prepare(
-                module,
-                head,
-                bifs,
-                self.inner.plan.runtime().clone(),
-            ) {
-            Ok(prepared) => prepared,
-            Err(crate::compiler::mixed_scalar_loop_text_provider::
-                MixedScalarLoopTextProviderError::Source(
-                    crate::execution_word_lowering::mixed_scalar_loop::
-                        MixedScalarLoopLoweringError::Source(
-                            dreamvm_native_statepoint::MixedScalarLoopRejection::Unsupported
-                            | dreamvm_native_statepoint::MixedScalarLoopRejection::Initialization,
-                        ),
-                )) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
-            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
-        };
-        self.submit(
-            source,
-            declaration,
-            WorkerBuild::MixedScalarLoopProduction { source, prepared },
-        )
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
     fn selected_term_control_entry_ready(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -2240,35 +2102,6 @@ impl NativeCodeService {
         state
             .find_term_head(source, entry_ip, arity)
             .is_some_and(|index| state.term_entry_ready(index, module, entry_ip, arity))
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn selected_mixed_scalar_loop_entry_ready(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-    ) -> bool {
-        let module = callable.module().module();
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return false;
-        };
-        let state = lock(&self.inner.state);
-        if state.lifecycle != ServiceLifecycle::Open || state.occupied_term_entries == 0 {
-            return false;
-        }
-        let product = dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33;
-        let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
-        if state.cold_entries[range].iter().flatten().any(|row| {
-            row.generation.matches(callable) && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
-        }) {
-            return false;
-        }
-        state
-            .find_mixed_scalar_loop_head(source, entry_ip, arity)
-            .is_some_and(|index| {
-                state.mixed_scalar_loop_entry_ready(index, module, entry_ip, arity)
-            })
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
@@ -2305,13 +2138,6 @@ impl NativeCodeService {
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
                 product: Some(dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30),
-            },
-            #[cfg(feature = "scoped-term-control-jit")]
-            WorkerBuild::MixedScalarLoopProduction { prepared, .. } => AdmissionIdentity {
-                source,
-                canonical: Some(prepared.key().digest()),
-                term_head: Some(prepared.entry_shape()),
-                product: Some(dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -2444,9 +2270,6 @@ impl NativeCodeService {
                     }
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
                         state.find_term_head(source, entry_ip, arity)
-                    }
-                    dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33 => {
-                        state.find_mixed_scalar_loop_head(source, entry_ip, arity)
                     }
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
@@ -2965,27 +2788,6 @@ fn build_product(
                 &key,
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
-            )
-        }
-        #[cfg(feature = "scoped-term-control-jit")]
-        WorkerBuild::MixedScalarLoopProduction { source, prepared } => {
-            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
-            let key = prepared.key().clone();
-            if key.beam() != source {
-                return Err(NativeTextTerminal::InvalidSourceIdentity);
-            }
-            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
-                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
-            })?;
-            let emitted = prepared
-                .emit(max)
-                .map_err(|_| NativeTextTerminal::BackendRejected)?;
-            finish_selected_product(
-                &inner,
-                source,
-                &key,
-                emitted.artifact,
-                SelectedPacket::MixedScalar(emitted.packet),
             )
         }
         #[cfg(test)]
@@ -4234,303 +4036,6 @@ mod tests {
         assert!(
             operations.dispatcher_operation_handoffs > 0,
             "the exact out-of-plan guard failure hands off once: {operations:?}"
-        );
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn run_real_scheduler_mixed_counter_case(
-        per_worker: i32,
-        prebuild: bool,
-    ) -> (
-        execution_word_invocation::MixedScalarLoopObservation,
-        Option<u64>,
-    ) {
-        use dreamvm_ir::Register;
-        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
-        use erly_etf::Term;
-
-        let mut bifs = BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let plan = production_plan(&bifs);
-        let module = lowered_fixture_module("subsys_counters", &bifs);
-        let head = module
-            .functions
-            .iter()
-            .find(|head| {
-                head.arity == 2
-                    && module
-                        .atom_image
-                        .get(head.name)
-                        .is_some_and(|name| name.as_str() == "add_loop")
-            })
-            .expect("real shared-counter loop head");
-        let entry_ip = *module
-            .label_offsets
-            .get(&head.entry)
-            .expect("original shared-counter loop entry");
-        let mixed_plan = dreamvm_native_statepoint::prepare_mixed_scalar_loop_plan(&module, head)
-            .expect("real counter loop has the bounded mixed source plan");
-        let (call_ext_ordinal, call_ext_debit) = mixed_plan
-            .term_control()
-            .sites()
-            .iter()
-            .enumerate()
-            .find_map(|(ordinal, site)| {
-                if matches!(
-                    site.flow,
-                    dreamvm_native_statepoint::TermControlFlow::Operation {
-                        operation: dreamvm_native_statepoint::TermControlOperation::CallExt,
-                        ..
-                    }
-                ) {
-                    Some((u32::try_from(ordinal).ok()?, site.opcode_debit))
-                } else {
-                    None
-                }
-            })
-            .expect("original counters:add/3 CallExt source");
-        assert_eq!(mixed_plan.call_ext_sites(), 1);
-        let call_site = mixed_plan.sites()[call_ext_ordinal as usize];
-        assert_eq!(
-            call_site.frame_before,
-            dreamvm_ir::FrameState::Open { slots: 2 },
-            "the canonical compound call executes with the original two-slot frame"
-        );
-        assert!(
-            call_site.initialized_before.contains(Register::Y(0))
-                && call_site.initialized_before.contains(Register::Y(1)),
-            "both physical Y roots are initialized before counters:add/3"
-        );
-        let term_sites = mixed_plan.term_control().sites();
-        let allocate_ordinal = term_sites
-            .iter()
-            .position(|site| {
-                matches!(
-                    site.flow,
-                    dreamvm_native_statepoint::TermControlFlow::Operation {
-                        operation: dreamvm_native_statepoint::TermControlOperation::Allocate,
-                        ..
-                    }
-                )
-            })
-            .expect("original two-slot Allocate source");
-        let allocate_site = mixed_plan.sites()[allocate_ordinal];
-        assert_eq!(allocate_site.frame_before, dreamvm_ir::FrameState::NoFrame);
-        let allocate_instruction =
-            &module.instructions[term_sites[allocate_ordinal].source.offset.index()];
-        let dreamvm_ir::Instruction::Allocate { stack_need, .. } = allocate_instruction else {
-            panic!("the selected original source is Allocate")
-        };
-        assert_eq!(*stack_need, 2, "the pinned source opens two Y slots");
-        let allocated = allocate_site.success.expect("Allocate successor frame");
-        assert_eq!(allocated.frame, dreamvm_ir::FrameState::Open { slots: 2 });
-        assert!(!allocated.initialized.contains(Register::Y(0)));
-        assert!(!allocated.initialized.contains(Register::Y(1)));
-        let deallocate_ordinal = term_sites
-            .iter()
-            .position(|site| {
-                matches!(
-                    site.flow,
-                    dreamvm_native_statepoint::TermControlFlow::Operation {
-                        operation: dreamvm_native_statepoint::TermControlOperation::Deallocate,
-                        ..
-                    }
-                )
-            })
-            .expect("original two-slot Deallocate source");
-        let deallocate_site = mixed_plan.sites()[deallocate_ordinal];
-        assert_eq!(
-            deallocate_site.frame_before,
-            dreamvm_ir::FrameState::Open { slots: 2 }
-        );
-        let deallocate_instruction =
-            &module.instructions[term_sites[deallocate_ordinal].source.offset.index()];
-        let dreamvm_ir::Instruction::Deallocate { n } = deallocate_instruction else {
-            panic!("the selected original source is Deallocate")
-        };
-        assert_eq!(*n, 2, "the original close retires both Y slots");
-        assert_eq!(
-            deallocate_site
-                .success
-                .expect("Deallocate successor frame")
-                .frame,
-            dreamvm_ir::FrameState::NoFrame
-        );
-
-        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
-        if prebuild {
-            let service = provider.upgrade().expect("original service owner");
-            let waiter = pending(service.request_mixed_scalar_loop_head(
-                &module,
-                entry_ip,
-                head.arity,
-                &bifs,
-                declaration(plan.limits()),
-            ));
-            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-            drop(waiter);
-            drop(service);
-        } else {
-            drop(provider);
-        }
-
-        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
-            std::iter::empty::<(String, String)>(),
-        ));
-        let mut scheduler = Scheduler::with_environment_and_native_code_service(
-            dreamvm_atom_table::AtomTable::default(),
-            bifs,
-            environment,
-            construction,
-        )
-        .expect("original scheduler construction");
-        for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
-            let module =
-                lowered_fixture_module(name, scheduler.arc_environment().bifs.bif_table.as_ref());
-            scheduler
-                .activate_portable_module(module)
-                .expect("activate pinned OTP runtime dependency");
-        }
-        let activated = scheduler
-            .activate_portable_module(module)
-            .expect("original counter module publication");
-        let run = scheduler.atom_table().intern("run").expect("run atom");
-        let entry = scheduler
-            .prepare_selected_direct_entry(run, &[Term::Integer(1), Term::Integer(per_worker)])
-            .expect("real counter workload entry");
-        let pid = scheduler
-            .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
-            .expect("ordinary boot entry");
-
-        execution_word_invocation::mixed_scalar_loop_observation_reset();
-        let mut finished = false;
-        let mut partial_effects_at_yield = None;
-        for _ in 0..10000 {
-            match scheduler.run_one() {
-                RunResult::Yielded(_) => {
-                    let observation =
-                        execution_word_invocation::mixed_scalar_loop_observation_snapshot();
-                    if partial_effects_at_yield.is_none()
-                        && observation.entries > 0
-                        && observation.successful_call_exts > 0
-                        && observation.successful_call_exts < per_worker as u64
-                    {
-                        partial_effects_at_yield = Some(observation.successful_call_exts);
-                    }
-                }
-                RunResult::Exited(owner, reason, value) if owner == pid => {
-                    assert!(matches!(reason, SchedulerExitReason::Normal));
-                    assert_eq!(
-                        dreamvm_etf::owned_to_etf(value).expect("counter workload result"),
-                        Term::Tuple(vec![
-                            Term::SmallInteger(1),
-                            if per_worker <= i32::from(u8::MAX) {
-                                Term::SmallInteger(per_worker as u8)
-                            } else {
-                                Term::Integer(per_worker)
-                            },
-                            if per_worker <= i32::from(u8::MAX) {
-                                Term::SmallInteger(per_worker as u8)
-                            } else {
-                                Term::Integer(per_worker)
-                            },
-                        ])
-                    );
-                    finished = true;
-                    break;
-                }
-                RunResult::Exception(owner, error) if owner == pid => {
-                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
-                    else {
-                        panic!("real mixed counter loop terminal: {error:?}")
-                    };
-                    let (class, flags, reason, stacktrace) = exception.into_parts();
-                    panic!(
-                        "real mixed counter loop raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
-                        dreamvm_etf::owned_to_etf(reason),
-                        dreamvm_etf::owned_to_etf(stacktrace)
-                    )
-                }
-                _ => {}
-            }
-        }
-        assert!(finished, "original scheduler step bound");
-
-        let observation = execution_word_invocation::mixed_scalar_loop_observation_snapshot();
-        assert!(
-            observation.entries > 0,
-            "the original add_loop/2 body enters generated code: {observation:?}"
-        );
-        assert!(
-            observation.successful_call_exts > 0
-                && observation.successful_call_exts <= per_worker as u64,
-            "generated CallExt effects do not exceed the exact workload result; remaining effects may complete on ordinary fallback: {observation:?}"
-        );
-        let (source_ordinal, paid_present, paid_debit, _, _, small_mask) = observation
-            .last_call_ext
-            .expect("generated CallExt observed its exact canonical frame");
-        assert_eq!(source_ordinal, call_ext_ordinal);
-        assert!(
-            paid_present,
-            "CallExt receives its already-paid source receipt"
-        );
-        assert_eq!(paid_debit, call_ext_debit);
-        assert_ne!(
-            small_mask & (1 << 2),
-            0,
-            "the Small loop counter remains in Y0 at the compound CallExt"
-        );
-        assert_eq!(
-            small_mask & (1 << 3),
-            0,
-            "the compound counter reference in Y1 is not misclassified as Small"
-        );
-        if observation.budget_exits > 0 {
-            let (ordinal, paid_present, paid_debit, _slot_steps) = observation
-                .last_budget_exit
-                .expect("published budget exit has its exact source receipt");
-            let site = term_sites
-                .get(ordinal as usize)
-                .expect("budget receipt names a planned source");
-            assert!(paid_present, "budget exit keeps the source's paid phase");
-            assert_eq!(paid_debit, site.opcode_debit);
-        }
-        (observation, partial_effects_at_yield)
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn real_scheduler_mixed_counter_loop_runs_generated_sources_and_canonical_effects() {
-        let (short, short_yield) = run_real_scheduler_mixed_counter_case(3, true);
-        assert_eq!(
-            short.entries, 1,
-            "prebuilt short case enters once: {short:?}"
-        );
-        assert_eq!(short.successful_call_exts, 3);
-        assert_eq!(short_yield, None);
-        assert_eq!(short.budget_exits, 0);
-
-        let (long, partial_effects_at_yield) = run_real_scheduler_mixed_counter_case(20_000, false);
-        let partial_effects_at_yield = partial_effects_at_yield
-            .expect("cold-nominated loop yields after generated effects before completion");
-        assert!(partial_effects_at_yield < 20_000);
-        assert!(
-            long.entries > 0,
-            "cold nomination reaches generated code: {long:?}"
-        );
-        assert!(
-            long.budget_exits > 0,
-            "large loop reaches a paid budget exit: {long:?}"
-        );
-        assert_eq!(
-            long.budget_exits, long.budget_retirements,
-            "each budget continuation retires after its restored-owner boundary: {long:?}"
-        );
-        assert_eq!(
-            long.entry_callbacks_before_budget_retirement, 0,
-            "no generated entry callback reenters a budgeted activation before retirement: {long:?}"
         );
     }
 

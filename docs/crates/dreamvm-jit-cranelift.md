@@ -10,10 +10,10 @@ workspace, term lease, identity, atoms and epoch through that same scope.
 The combined real map fixture qualifies source and physical emission; actual
 scheduled invocation and measured performance acceptance remain open.
 
-ADR 0055 adds a separate ABI 3.3 mixed scalar and canonical CallExt product.
-Its source-derived producer carries only proven Small scalar shadows across
-canonical frame and external-call boundaries. The implementation and
-performance qualification are tracked separately below.
+The ABI 3.3 mixed scalar and canonical CallExt experiment was rejected after
+the complete-row CPU gate failed. Its JIT implementation is removed; the
+maintained source history and measurement remain in ADR 0055 and the
+performance record. It grants no current product support.
 
 The [build-time AOT plan](../plans/aot.md) records the completed private product
 boundary and the conditions for reopening public support. This scope remains
@@ -2138,31 +2138,10 @@ exact weak generation observation; they do not reject other heads or the integer
 product. Allocation, worker and storage refusals remain retryable. The feature-off
 directory retains the original integer geometry and nomination behavior.
 
-### Mixed scalar and canonical CallExt product
+### Retired mixed scalar and CallExt experiment
 
-ADR 0055 selects a separate ABI 3.3 product for source-derived scalar regions
-that cross canonical frame operations and `CallExt`. Its product key and
-definition roles remain distinct from integer ABI 2.0 and scoped term-control
-ABI 3.0. The runtime entry is behind the direct `scoped-term-control-jit`
-feature, which remains default off. The private invocation child is the only
-ABI 3.3 unsafe boundary; its selected entry bytes must come from the exact
-sealed artifact and match both the retained plan and provider layout.
-
-The bridge borrows the original active Dispatcher through the scheduler's
-typed mixed-loop scope. The ABI frame contains only source coordinates, the
-exact paid-debit phase, original slot accounting, frame baselines, and Small
-scalar shadows. Canonical frame and CallExt operations use the same Dispatcher
-and refresh the typed shadows only after a checked successor. Budget and epoch
-exits publish their exact current-source receipt through that owner. The
-borrowed scope retains move-only output and caught panic until the scheduler
-restores its borrower. Generated code carries no term words, register pointers,
-or independent roots.
-
-The unchanged real counter wrapper qualifies generated activity, canonical
-two-slot frame operations, completed backedges and exact effects across a
-scheduler yield. Budget exits publish the current source receipt and retire
-their generated invocation after owner restoration; they do not resume scalar
-SSA at the function entry. The same real wrapper also qualifies cold
-asynchronous nomination without a prebuilt artifact. The complete-row CPU gate
-remains unqualified under ADR 0055; these laws do not qualify performance or
-default promotion.
+The separate ABI 3.3 product was evaluated against the unchanged shared
+counter workload and rejected when its complete-row CPU result failed the
+acceptance gate. Its source-derived emitter, provider, loader, and invocation
+path are removed. ABI 2.0 and scoped term-control ABI 3.0 retain their separate
+contracts and qualification status.

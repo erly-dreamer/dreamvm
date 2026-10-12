@@ -192,12 +192,6 @@ enum SafeArtifactLoadError {
     IntegerProductCommitment,
     #[error("selected term artifact ABI or layout differs from this physical provider")]
     TermProductCommitment,
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[error("selected mixed scalar artifact ABI or layout differs from this physical provider")]
-    MixedScalarProductCommitment,
-    #[cfg(not(feature = "scoped-term-control-jit"))]
-    #[error("mixed scalar CallExt product is not wired into the safe loader yet")]
-    MixedScalarProductNotReady,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -1093,11 +1087,6 @@ pub(super) struct TextArtifact {
         dreamvm_native_code::Fingerprint,
         dreamvm_native_code::Fingerprint,
     )>,
-    #[cfg(feature = "scoped-term-control-jit")]
-    mixed_scalar_commitment: Option<(
-        dreamvm_native_code::Fingerprint,
-        dreamvm_native_code::Fingerprint,
-    )>,
 }
 
 #[cfg(feature = "execution-word-jit")]
@@ -1111,49 +1100,6 @@ impl TextArtifact {
         if self.descriptor.product()
             != dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
             || identity.role() != dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry
-        {
-            return None;
-        }
-        let definition = self
-            .descriptor
-            .definitions()
-            .iter()
-            .find(|definition| definition.identity() == identity)?;
-        let start = usize::try_from(definition.text_offset()).ok()?;
-        let length = usize::try_from(definition.code_size()).ok()?;
-        if length == 0 {
-            return None;
-        }
-        self.text.bytes().get(start..start.checked_add(length)?)
-    }
-}
-
-#[cfg(feature = "scoped-term-control-jit")]
-impl TextArtifact {
-    pub(super) fn qualified_mixed_scalar_loop_entry(
-        &self,
-        packet: &dreamvm_native_statepoint::MixedScalarLoopPlan,
-    ) -> Option<&[u8]> {
-        let (plan, layout) = self.mixed_scalar_commitment?;
-        if plan != dreamvm_native_code::Fingerprint::new(*packet.fingerprint())
-            || layout
-                != crate::execution_word_lowering::mixed_scalar_loop_entry_adapter::mixed_scalar_loop_provider_layout_fingerprint()
-        {
-            return None;
-        }
-        self.mixed_scalar_loop_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
-            packet.term_control().execution().source.entry.0,
-            dreamvm_native_code::NativeFunctionRole::MixedScalarCallExtEntry,
-        ))
-    }
-
-    fn mixed_scalar_loop_entry_bytes(
-        &self,
-        identity: dreamvm_native_code::NativeFunctionIdentity,
-    ) -> Option<&[u8]> {
-        if self.descriptor.product()
-            != dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33
-            || identity.role() != dreamvm_native_code::NativeFunctionRole::MixedScalarCallExtEntry
         {
             return None;
         }
@@ -4144,26 +4090,9 @@ fn seal_artifact_draft_with_join_mutation(
     } else {
         None
     };
-    #[cfg(feature = "scoped-term-control-jit")]
-    let mixed_scalar_commitment = if descriptor.product()
-        == dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33
-    {
-        let key = dreamvm_native_code::PersistentArtifactKey::decode_canonical(
-            descriptor.canonical_key(),
-        )
-        .map_err(|_| SafeArtifactLoadError::MixedScalarProductCommitment)?;
-        Some(
-            key.mixed_scalar_call_ext_fingerprints()
-                .map_err(|_| SafeArtifactLoadError::MixedScalarProductCommitment)?,
-        )
-    } else {
-        None
-    };
     let artifact = Arc::new(TextArtifact {
         #[cfg(feature = "scoped-term-control-jit")]
         term_commitment,
-        #[cfg(feature = "scoped-term-control-jit")]
-        mixed_scalar_commitment,
         descriptor,
         text,
         material,
@@ -4443,26 +4372,6 @@ fn load_parts_with_hooks(
             {
                 return Err(SafeArtifactLoadError::TermProductCommitment);
             }
-        }
-        NativeExecutionProduct::MixedScalarCallExtAbi33 => {
-            #[cfg(feature = "scoped-term-control-jit")]
-            {
-                use crate::execution_word_lowering::mixed_scalar_loop_entry_adapter::{
-                    mixed_scalar_loop_provider_layout_fingerprint,
-                    mixed_scalar_loop_provider_requirements,
-                };
-                let (_, layout) = manifest
-                    .key()
-                    .mixed_scalar_call_ext_fingerprints()
-                    .map_err(|_| SafeArtifactLoadError::MixedScalarProductCommitment)?;
-                if layout != mixed_scalar_loop_provider_layout_fingerprint()
-                    || manifest.abi() != mixed_scalar_loop_provider_requirements()
-                {
-                    return Err(SafeArtifactLoadError::MixedScalarProductCommitment);
-                }
-            }
-            #[cfg(not(feature = "scoped-term-control-jit"))]
-            return Err(SafeArtifactLoadError::MixedScalarProductNotReady);
         }
     }
     if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {

@@ -24,10 +24,6 @@ use dreamvm_ir::{
 
 pub(crate) mod entry_adapter;
 mod integer_body;
-#[cfg(feature = "scoped-term-control-jit")]
-pub(crate) mod mixed_scalar_loop;
-#[cfg(feature = "scoped-term-control-jit")]
-pub(crate) mod mixed_scalar_loop_entry_adapter;
 pub(crate) mod term_control;
 pub(crate) mod term_entry_adapter;
 pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body};
