@@ -86888,6 +86888,10 @@ mod tests {
             clippy::too_many_arguments,
             reason = "keep exact resident pair operands and receipt state visible in this test helper"
         )]
+        #[allow(
+            clippy::result_large_err,
+            reason = "retain the interpreter's original move-only service handoff in this test helper"
+        )]
         fn call_pair(
             process: &mut Process,
             module: &ActivatedExecutionModule,
@@ -86926,6 +86930,10 @@ mod tests {
         #[allow(
             clippy::too_many_arguments,
             reason = "keep exact activated and resident operands visible in this test helper"
+        )]
+        #[allow(
+            clippy::result_large_err,
+            reason = "retain the interpreter's original move-only service handoff in this test helper"
         )]
         fn call_activated_resident_pair(
             process: &mut Process,
@@ -87133,27 +87141,18 @@ mod tests {
         let mut mixed_fcalls = 64;
         let activated_left = Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(17)));
         let resident_right = proof.small(17).unwrap();
-        let mixed_result = heap.with_term_scope(|mut scope| {
-            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-            let mut context = ProcessBifLexicalSemantics {
-                workspace: &mut mixed_workspace,
-                read_used_this_lease: &mut mixed_read_used,
-            };
-            shared_selected_semantic_pair(
-                &mut process,
-                &module,
-                &terms,
-                &mut context,
-                lease,
-                &activated_left,
-                None,
-                &Operand::Register(Register::X(1)),
-                Some(resident_right),
-                11,
-                &mut mixed_fcalls,
-                PreparedLexicalSemanticPurpose::ExactEquality,
-            )
-        });
+        let mixed_result = call_activated_resident_pair(
+            &mut process,
+            &module,
+            &mut heap,
+            lease,
+            &mut mixed_workspace,
+            &mut mixed_read_used,
+            &activated_left,
+            resident_right,
+            11,
+            &mut mixed_fcalls,
+        );
         assert!(
             matches!(
                 mixed_result,
@@ -87690,7 +87689,7 @@ mod tests {
                                  target: &mut dreamvm_term::ExecutionWord| {
                                     scope
                                         .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                            &lease,
+                                            lease,
                                             &capability,
                                             source,
                                             generation,
@@ -87777,7 +87776,7 @@ mod tests {
                         }
                         scope
                             .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                &lease,
+                                    lease,
                                 &capability,
                                 source,
                                 generation,
@@ -87816,7 +87815,7 @@ mod tests {
                      target: &mut dreamvm_term::ExecutionWord| {
                         scope
                             .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                &lease,
+                                lease,
                                 &capability,
                                 source,
                                 generation,
@@ -87853,7 +87852,7 @@ mod tests {
                      target: &mut dreamvm_term::ExecutionWord| {
                         scope
                             .fulfill_nonmoving_lexical_map_update_resident_semantic_root(
-                                &lease,
+                                    lease,
                                 &capability,
                                 source,
                                 generation,
