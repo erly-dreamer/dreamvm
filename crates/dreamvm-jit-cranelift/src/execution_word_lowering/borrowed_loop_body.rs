@@ -257,64 +257,6 @@ fn lower_borrowed_loop_body(
         builder.switch_to_block(source);
         let before_steps = builder.use_var(variables.steps);
         let before_fcalls = builder.use_var(variables.fcalls);
-        // Code and trace generations are checked at the same source boundary
-        // where the ordinary Dispatcher would retire before charging it.
-        let epoch_ok = emit_generation_matches(
-            &mut builder,
-            runtime,
-            code,
-            geometry.code_epoch,
-            geometry.captured_code_epoch,
-        );
-        let epoch_ready = builder.create_block();
-        emit_boundary_branch(
-            &mut builder,
-            epoch_ok,
-            epoch_ready,
-            runtime,
-            code,
-            frame,
-            boundary,
-            &geometry,
-            bound,
-            before_steps,
-            before_steps,
-            before_fcalls,
-            &variables,
-            NativeBorrowedLoopExit::Epoch as u32,
-            false,
-            &mut source_calls,
-        )?;
-        builder.switch_to_block(epoch_ready);
-
-        let trace_ok = emit_generation_matches(
-            &mut builder,
-            runtime,
-            code,
-            geometry.trace_pattern_generation,
-            geometry.captured_trace_pattern_generation,
-        );
-        let trace_ready = builder.create_block();
-        emit_boundary_branch(
-            &mut builder,
-            trace_ok,
-            trace_ready,
-            runtime,
-            code,
-            frame,
-            boundary,
-            &geometry,
-            bound,
-            before_steps,
-            before_steps,
-            before_fcalls,
-            &variables,
-            NativeBorrowedLoopExit::TraceChanged as u32,
-            false,
-            &mut source_calls,
-        )?;
-        builder.switch_to_block(trace_ready);
-
         let debit = site.opcode_debit;
         let after_fcalls = emit_saturating_sub_i32(&mut builder, before_fcalls, debit);
         let after_steps = emit_saturating_add_u32(&mut builder, before_steps, site.slot_step_cost);
@@ -361,6 +303,65 @@ fn lower_borrowed_loop_body(
             &mut source_calls,
         )?;
         builder.switch_to_block(operation_ready);
+
+        // The canonical Dispatcher charges and runs its budget/pressure poll
+        // before its per-source code-epoch check. Retire with that same paid
+        // receipt if either generation changed before the source operation.
+        let epoch_ok = emit_generation_matches(
+            &mut builder,
+            runtime,
+            code,
+            geometry.code_epoch,
+            geometry.captured_code_epoch,
+        );
+        let epoch_ready = builder.create_block();
+        emit_boundary_branch(
+            &mut builder,
+            epoch_ok,
+            epoch_ready,
+            runtime,
+            code,
+            frame,
+            boundary,
+            &geometry,
+            bound,
+            before_steps,
+            after_steps,
+            after_fcalls,
+            &variables,
+            NativeBorrowedLoopExit::Epoch as u32,
+            true,
+            &mut source_calls,
+        )?;
+        builder.switch_to_block(epoch_ready);
+
+        let trace_ok = emit_generation_matches(
+            &mut builder,
+            runtime,
+            code,
+            geometry.trace_pattern_generation,
+            geometry.captured_trace_pattern_generation,
+        );
+        let trace_ready = builder.create_block();
+        emit_boundary_branch(
+            &mut builder,
+            trace_ok,
+            trace_ready,
+            runtime,
+            code,
+            frame,
+            boundary,
+            &geometry,
+            bound,
+            before_steps,
+            after_steps,
+            after_fcalls,
+            &variables,
+            NativeBorrowedLoopExit::TraceChanged as u32,
+            true,
+            &mut source_calls,
+        )?;
+        builder.switch_to_block(trace_ready);
 
         emit_operation(
             &mut builder,
@@ -828,9 +829,10 @@ fn emit_boundary_receipt(
     let ordinal_value = builder.ins().iconst(I32, i64::from(ordinal));
     let kind = builder.ins().iconst(I32, i64::from(callback_kind));
     let mode_value = builder.ins().iconst(I32, i64::from(mode));
-    let call = builder
-        .ins()
-        .call(boundary, &[runtime, code, frame, ordinal_value, kind, mode_value]);
+    let call = builder.ins().call(
+        boundary,
+        &[runtime, code, frame, ordinal_value, kind, mode_value],
+    );
     source_calls.push(BorrowedLoopSourceCall {
         ordinal,
         call,
