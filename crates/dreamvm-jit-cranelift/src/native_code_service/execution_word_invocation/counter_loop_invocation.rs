@@ -20,6 +20,7 @@ use dreamvm_interp::{
 };
 use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::CounterLoopPlan;
+use dreamvm_sched::SelectedNativeOutcome;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
 pub(crate) struct CounterLoopInvocationResult {
