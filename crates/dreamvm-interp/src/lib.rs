@@ -58319,26 +58319,45 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
         .inspect_err(|_error| {
             process.finish_resident_lexical_semantic();
         })?;
-        let retain_cursor = matches!(
-            &progress,
-            Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { .. }
-                | PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
-                | PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. }
-                | PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. }
-                | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }
-                | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. }
-                | PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot { .. })
-        );
-        if optimistic_pair && retain_cursor {
-            if let Err(rejection) = process.promote_fresh_resident_lexical_pair(
-                ip,
-                purpose,
-                resident_left,
-                resident_right,
-            ) {
-                process.finish_resident_lexical_semantic();
-                context.workspace.finish_instruction_barrier();
-                return Err(InterpError::LexicalSemanticFailure(rejection));
+        let retained_work = match &progress {
+            Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged })
+            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                work_charged,
+                ..
+            })
+            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                work_charged,
+                ..
+            })
+            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                work_charged,
+            })
+            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                work_charged,
+            })
+            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                work_charged,
+                ..
+            })
+            | Ok(PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                work_charged,
+                ..
+            }) => Some(*work_charged),
+            _ => None,
+        };
+        if optimistic_pair {
+            if let Some(retained_work) = retained_work {
+                if let Err(rejection) = process.promote_fresh_resident_lexical_pair(
+                    ip,
+                    purpose,
+                    resident_left,
+                    resident_right,
+                ) {
+                    charge_lexical_semantic_work(fcalls, retained_work);
+                    process.finish_resident_lexical_semantic();
+                    context.workspace.finish_instruction_barrier();
+                    return Err(InterpError::LexicalSemanticFailure(rejection));
+                }
             }
         }
         return match progress {
@@ -86902,6 +86921,41 @@ mod tests {
             })
         }
 
+        fn call_activated_resident_pair(
+            process: &mut Process,
+            module: &ActivatedExecutionModule,
+            heap: &mut dreamvm_gc::ProcessHeap,
+            lease: &dreamvm_term::SchedulerTermLease,
+            workspace: &mut PreparedLexicalSemanticWorkspace,
+            read_used_this_lease: &mut bool,
+            activated_left: &Operand,
+            resident_right: ProcessWord,
+            ip: usize,
+            fcalls: &mut i32,
+        ) -> Result<PreparedLexicalSemanticResult, InterpError> {
+            heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let mut context = ProcessBifLexicalSemantics {
+                    workspace,
+                    read_used_this_lease,
+                };
+                shared_selected_semantic_pair(
+                    process,
+                    module,
+                    &terms,
+                    &mut context,
+                    lease,
+                    activated_left,
+                    None,
+                    &Operand::Register(Register::X(1)),
+                    Some(resident_right),
+                    ip,
+                    fcalls,
+                    PreparedLexicalSemanticPurpose::ExactEquality,
+                )
+            })
+        }
+
         fn build_tuple(
             scope: &mut dreamvm_gc::ProcessTermScope<'_>,
             lease: &dreamvm_term::SchedulerTermLease,
@@ -86954,12 +87008,23 @@ mod tests {
             .unwrap()
             .vm_identity_domain()
             .clone();
-        let portable = portable_empty_module(
-            erly_symbols::Atom::from_utf8(b"resident_lexical_pair_local_roots")
-                .expect("test module name is a canonical atom"),
-            Vec::new(),
-            dreamvm_ir::LabelOffsets::new(),
+        let portable = lower_test_module(
+            dreamvm_test_fixtures::fixture_bytes("map_ops_test"),
+            &BifTable::new(),
         );
+        let activated_compound_index = portable
+            .literal_image
+            .indices()
+            .find(|index| {
+                matches!(
+                    portable.literal_image.get(*index),
+                    Some(PortableModuleTermRef::Etf(erly_etf::Term::Tuple(fields)))
+                        if fields.len() == 2
+                            && matches!(&fields[0], erly_etf::Term::Atom(name)
+                                if name.as_str() == "c1_literal_identity")
+                )
+            })
+            .expect("the real map fixture retains its compound literal tuple");
         let info = dreamvm_loader::LoadedModuleInfo {
             name: portable.module_name().clone(),
             md5: [0; 16],
@@ -87024,30 +87089,33 @@ mod tests {
         let mut mixed_fcalls = 64;
         let activated_left = Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(17)));
         let resident_right = proof.small(17).unwrap();
-        assert_eq!(
-            heap.with_term_scope(|mut scope| {
-                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
-                let mut context = ProcessBifLexicalSemantics {
-                    workspace: &mut mixed_workspace,
-                    read_used_this_lease: &mut mixed_read_used,
-                };
-                shared_selected_semantic_pair(
-                    &mut process,
-                    &module,
-                    &terms,
-                    &mut context,
-                    lease,
-                    &activated_left,
-                    None,
-                    &Operand::Register(Register::X(1)),
-                    Some(resident_right),
-                    11,
-                    &mut mixed_fcalls,
-                    PreparedLexicalSemanticPurpose::ExactEquality,
-                )
-            }),
-            Ok(PreparedLexicalSemanticResult::Equality(true)),
-            "an activated left role keeps the one resident root at role zero"
+        let mixed_result = heap.with_term_scope(|mut scope| {
+            let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+            let mut context = ProcessBifLexicalSemantics {
+                workspace: &mut mixed_workspace,
+                read_used_this_lease: &mut mixed_read_used,
+            };
+            shared_selected_semantic_pair(
+                &mut process,
+                &module,
+                &terms,
+                &mut context,
+                lease,
+                &activated_left,
+                None,
+                &Operand::Register(Register::X(1)),
+                Some(resident_right),
+                11,
+                &mut mixed_fcalls,
+                PreparedLexicalSemanticPurpose::ExactEquality,
+            )
+        });
+        assert!(
+            matches!(
+                mixed_result,
+                Ok(PreparedLexicalSemanticResult::Equality(true))
+            ),
+            "an activated left role keeps the one resident root at role zero: {mixed_result:?}"
         );
         assert!(process.resident_lexical_semantic.identity.is_none());
         assert!(process.resident_lexical_semantic.roots.is_empty());
@@ -87055,21 +87123,24 @@ mod tests {
         let mut short_workspace = PreparedLexicalSemanticWorkspace::new();
         let mut short_read_used = false;
         let mut short_fcalls = 64;
-        assert_eq!(
-            call_pair(
-                &mut process,
-                &module,
-                &mut heap,
-                lease,
-                &mut short_workspace,
-                &mut short_read_used,
-                short_left,
-                short_right,
-                12,
-                &mut short_fcalls,
+        let short_result = call_pair(
+            &mut process,
+            &module,
+            &mut heap,
+            lease,
+            &mut short_workspace,
+            &mut short_read_used,
+            short_left,
+            short_right,
+            12,
+            &mut short_fcalls,
+        );
+        assert!(
+            matches!(
+                short_result,
+                Ok(PreparedLexicalSemanticResult::Equality(true))
             ),
-            Ok(PreparedLexicalSemanticResult::Equality(true)),
-            "a shallow resident compound comparison completes in its first slice"
+            "a shallow resident compound comparison completes in its first slice: {short_result:?}"
         );
         assert!(process.resident_lexical_semantic.identity.is_none());
         assert!(process.resident_lexical_semantic.roots.is_empty());
@@ -87146,7 +87217,7 @@ mod tests {
                     assert!(equal);
                     assert!(process.resident_lexical_semantic.identity.is_none());
                     assert!(process.resident_lexical_semantic.roots.is_empty());
-                    return;
+                    break;
                 }
                 Err(InterpError::LexicalSemanticService {
                     allocation_retry: false,
@@ -87155,7 +87226,197 @@ mod tests {
                 other => panic!("wide exact comparison resumes its retained cursor: {other:?}"),
             }
         }
-        panic!("wide exact comparison completes within bounded test slices");
+        assert!(
+            process.resident_lexical_semantic.identity.is_none(),
+            "wide exact comparison completes within bounded test slices"
+        );
+
+        // A real activated tuple compared with its resident copy must publish
+        // the partial cursor before collection, then resume from the rewritten
+        // resident root without replaying the first slice.
+        let literal_tag = erly_symbols::Atom::from_utf8(b"c1_literal_identity")
+            .expect("fixture literal tag is an atom");
+        let mixed_plan = PreparedTermBuildPlan::build(0, move |builder, _| {
+            let tag = builder.atom(literal_tag.clone())?;
+            let seventeen = builder.small(17)?;
+            let twenty_three = builder.small(23)?;
+            let nil = builder.nil()?;
+            let tail = builder.cons(twenty_three, nil)?;
+            let list = builder.cons(seventeen, tail)?;
+            let tuple = builder.tuple(&[tag, list])?;
+            builder.select_result(tuple)
+        })
+        .expect("mixed comparison tuple plan is valid");
+        let mut mixed_right = proof.nil();
+        let mixed_built = heap.with_term_scope(|mut scope| {
+            scope
+                .prepare_term_build(
+                    lease,
+                    mixed_plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                        .expect("mixed tuple has no prior roots"),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |_| Ok::<_, Infallible>(dreamvm_gc::Rootset::with_capacity(0)),
+                )
+                .expect("mixed tuple admits its exact roots")
+                .build()
+                .expect("mixed tuple builds")
+                .into_parts()
+                .0
+        });
+        mixed_built.publish_into(&mut mixed_right);
+        process.x_regs[1] = mixed_right;
+        let activated_left = Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Image(
+            activated_compound_index,
+        )));
+        let mut mixed_compound_workspace = PreparedLexicalSemanticWorkspace::new();
+        let mut mixed_compound_read = false;
+        let mut warmed_mixed = false;
+        for _ in 0..8 {
+            mixed_compound_read = false;
+            let mut warm_mixed_fcalls = 64;
+            match call_activated_resident_pair(
+                &mut process,
+                &module,
+                &mut heap,
+                lease,
+                &mut mixed_compound_workspace,
+                &mut mixed_compound_read,
+                &activated_left,
+                mixed_right,
+                14,
+                &mut warm_mixed_fcalls,
+            ) {
+                Ok(PreparedLexicalSemanticResult::Equality(true)) => {
+                    warmed_mixed = true;
+                    break;
+                }
+                Err(InterpError::LexicalSemanticService {
+                    allocation_retry: false,
+                    ..
+                }) => {}
+                other => panic!("mixed fixture comparison admits workspace capacity: {other:?}"),
+            }
+        }
+        assert!(
+            warmed_mixed,
+            "the mixed fixture pair completes after capacity admission"
+        );
+        assert!(process.resident_lexical_semantic.identity.is_none());
+        mixed_compound_read = false;
+        let mut mixed_compound_fcalls = 1;
+        let initial_mixed_right = process.x_regs[1];
+        assert!(matches!(
+            call_activated_resident_pair(
+                &mut process,
+                &module,
+                &mut heap,
+                lease,
+                &mut mixed_compound_workspace,
+                &mut mixed_compound_read,
+                &activated_left,
+                initial_mixed_right,
+                15,
+                &mut mixed_compound_fcalls,
+            ),
+            Err(InterpError::LexicalSemanticService {
+                allocation_retry: false,
+                ..
+            })
+        ));
+        assert_eq!(mixed_compound_fcalls, 0, "the first slice pays once");
+        assert_eq!(
+            process.resident_lexical_semantic.identity,
+            Some(ResidentLexicalSemanticIdentity::Pair {
+                resume_ip: 15,
+                purpose: PreparedLexicalSemanticPurpose::ExactEquality,
+                left_role: None,
+                right_role: Some(0),
+            })
+        );
+        assert_eq!(process.resident_lexical_semantic.roots, [mixed_right]);
+        assert!(!process.resident_lexical_semantic.semantics.is_clear());
+
+        let lifecycle = InterpreterExecutionRootLifecycle::Running {
+            x_extent: 2,
+            y_extent: 0,
+        };
+        let counts = process.execution_root_counts(lifecycle, false);
+        let root_count: usize = counts.counts.iter().sum();
+        heap.collect_with_region_root_inventory(
+            lease,
+            dreamvm_term::RegionSetCollectionKind::Full,
+            |admission| {
+                let mut roots = dreamvm_gc::Rootset::with_capacity(root_count);
+                let lexical_start = core::cell::Cell::new(None);
+                let mut next = 0;
+                let mut post = None;
+                process.visit_execution_roots_mut(
+                    lifecycle,
+                    |role, root| {
+                        admission.admit(*root).unwrap();
+                        if role == InterpreterExecutionRootRole::ResidentLexicalSemantic
+                            && lexical_start.get().is_none()
+                        {
+                            lexical_start.set(Some(next));
+                        }
+                        roots.push(root);
+                        next += 1;
+                    },
+                    |_, _, _, _, _| {},
+                    |_, _, _, _| {},
+                    |generation, roots_len, semantic_len, workspace| {
+                        let start = lexical_start
+                            .get()
+                            .expect("the promoted pair contributes its resident root category");
+                        post = Some(
+                            dreamvm_gc::ProcessRegionPostCollection::none().with_lexical_semantic(
+                                generation,
+                                start,
+                                roots_len + semantic_len,
+                                roots_len,
+                                semantic_len,
+                                workspace,
+                            ),
+                        );
+                    },
+                    |_, _, _, _| {},
+                    |_, _, _, _, _, _| {},
+                );
+                assert_eq!(next, root_count);
+                Ok::<_, Infallible>((
+                    roots,
+                    post.expect("the promoted lexical cursor registers its rewrite hook"),
+                ))
+            },
+        )
+        .expect("collection retains the promoted mixed comparison cursor");
+        assert_ne!(process.x_regs[1], mixed_right);
+        assert_eq!(
+            process.resident_lexical_semantic.roots,
+            [process.x_regs[1]],
+            "the holder and live register receive the same rewritten root"
+        );
+        mixed_compound_read = false;
+        mixed_compound_fcalls = 64;
+        let rewritten_mixed_right = process.x_regs[1];
+        assert!(matches!(
+            call_activated_resident_pair(
+                &mut process,
+                &module,
+                &mut heap,
+                lease,
+                &mut mixed_compound_workspace,
+                &mut mixed_compound_read,
+                &activated_left,
+                rewritten_mixed_right,
+                15,
+                &mut mixed_compound_fcalls,
+            ),
+            Ok(PreparedLexicalSemanticResult::Equality(true))
+        ));
+        assert!(process.resident_lexical_semantic.identity.is_none());
+        assert!(process.resident_lexical_semantic.roots.is_empty());
     }
 
     #[test]
