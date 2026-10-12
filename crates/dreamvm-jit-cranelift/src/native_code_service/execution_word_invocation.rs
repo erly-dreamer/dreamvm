@@ -7,8 +7,8 @@ use dreamvm_interp::{
 };
 use dreamvm_sched::{
     PreparedNativeExternalCaller, SelectedNativeContinuation, SelectedNativeExecutor,
-    SelectedNativeLoanRefusal, SelectedNativeOutcome, SelectedNativeRunLease,
-    SelectedNativeRunResult, SelectedNativeRunScope, SelectedNativeScopedRunResult,
+    SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult,
+    SelectedNativeRunScope, SelectedNativeScopedRunResult,
     SelectedNativeServiceBackendFactory, SelectedNativeServiceConstruction,
     SelectedNativeServiceFactory,
 };

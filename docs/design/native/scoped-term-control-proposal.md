@@ -31,7 +31,7 @@ acquire a heap, collect, resolve a generation or execute a BIF independently.
 rejects the separate ABI 3.3 experiment after its complete counter CPU gate.
 The real wrapper qualifies cold generated entry, canonical frames, exact
 results and budget retirement. The combined feature nevertheless regresses
-whole-command counter CPU. Its implementation is being deleted; the rejected
+whole-command counter CPU. Its implementation is deleted; the rejected
 ADR and [performance record](../../perf/runs/c1-c3-broader-runtime-2026-10-11.md#mixed-counter-loop-first-cpu-screen-2026-10-12)
 retain the contract, evidence and attribution limits.
 

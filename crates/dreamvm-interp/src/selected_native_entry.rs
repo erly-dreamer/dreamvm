@@ -1935,39 +1935,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
     NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
 {
-    pub(super) fn slot_steps(&self) -> u32 {
-        self.dispatcher.slot_steps
-    }
-
-    pub(super) fn preemptible(&self) -> bool {
-        self.dispatcher.preemptible
-    }
-
-    pub(super) fn set_slot_steps(&mut self, steps: u32) {
-        self.dispatcher.slot_steps = steps;
-    }
-
-    pub(super) fn publish_native_budget_yield(
-        &mut self,
-        ip: usize,
-        fcalls: i32,
-        steps: u32,
-    ) -> Result<(), InterpError> {
-        let dispatcher = &mut *self.dispatcher;
-        dispatcher.process.ip = ip;
-        dispatcher.process.fcalls = fcalls;
-        dispatcher.slot_steps = steps;
-
-        let receive_candidate_active =
-            dispatcher.process.has_active_resident_receive_candidate();
-        if !receive_candidate_active && let Some(ctx) = dispatcher.proc_ctx.as_deref_mut() {
-            let caller_erl_pid = dispatcher.process.pid.clone();
-            drain_signals(ctx, &caller_erl_pid)?;
-        }
-        dispatcher.save_dispatch_module();
-        Ok(())
-    }
-
     pub(super) fn dispatch_term_operation(
         &mut self,
         source: InstructionSource,

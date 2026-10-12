@@ -1,6 +1,6 @@
 # 0055: Select mixed scalar and canonical CallExt regions
 
-Status: Rejected after the complete counter CPU gate; deletion in progress
+Status: Rejected after the complete counter CPU gate; implementation deleted
 Date: 2026-10-12
 
 The rejected experiment amends ADR 0054 with a distinct default-off product
@@ -12,9 +12,9 @@ it grants no production activation or reusable execution authority.
 The unchanged real counter wrapper qualifies generated entry, cold nomination,
 canonical frames, exact effects and budget retirement. The full counter
 release screen nevertheless increases four-scheduler whole-command CPU time
-from 21.54 to 33.29 seconds, a 54.52 percent regression. Stop qualification
-and delete ABI 3.3, its producer, source plan, runtime scopes and admission
-surface. Keep the separately qualified callback-scoped reader loan.
+from 21.54 to 33.29 seconds, a 54.52 percent regression. Qualification stops.
+ABI 3.3, its producer, source plan, runtime scopes and admission surface are
+deleted. Keep the separately qualified callback-scoped reader loan.
 
 The candidate also enables the older ABI 3.0 experiment, so the comparison
 does not isolate ABI 3.3. The single attribution profile does show mixed
