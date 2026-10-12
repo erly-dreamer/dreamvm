@@ -416,56 +416,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         }
     }
 
-    /// Lend the original dispatcher to one complete selected counter loop.
-    ///
-    /// The loop uses the dispatcher's canonical CallExt path on every
-    /// iteration. Direct process leases do not provide that dispatcher and
-    /// therefore decline this product.
-    ///
-    /// # Errors
-    /// Refuses a direct lease, unavailable workspace, or stale source plan.
-    #[cfg(feature = "scoped-term-control-jit")]
-    pub fn with_native_counter_loop_entry<'plan, R>(
-        &mut self,
-        request: &dreamvm_interp::NativeLocalCallEntryRequest,
-        plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
-        callback: impl for<'services, 'source, 'loan, 'native_heap, 'native_dispatch> FnOnce(
-            &mut dreamvm_interp::NativeCounterLoopInvocationScope<
-                'services,
-                'source,
-                'loan,
-                'native_heap,
-                'native_dispatch,
-                'plan,
-                crate::LatencyPolicy,
-            >,
-        ) -> R,
-    ) -> Result<R, SelectedNativeLoanRefusal> {
-        let epoch = self.epoch;
-        match &mut self.source {
-            SelectedNativeRunScopeSource::Direct { .. } => {
-                Err(SelectedNativeLoanRefusal::Entry(
-                    dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
-                ))
-            }
-            SelectedNativeRunScopeSource::Dispatcher {
-                dispatcher,
-                identity_runtime_owner,
-            } => dispatcher
-                .with_native_local_call_context(request, *identity_runtime_owner, |mut original| {
-                    original.with_counter_loop_plan(plan, |mut sealed| {
-                        let mut invocation = dreamvm_interp::NativeCounterLoopInvocationScope::new_with_process_bif_context(
-                            &mut sealed,
-                            epoch,
-                        )?;
-                        Ok(callback(&mut invocation))
-                    })?
-                })
-                .map_err(SelectedNativeLoanRefusal::Entry)?
-                .map_err(SelectedNativeLoanRefusal::Entry),
-        }
-    }
-
     /// Lend the original accepted invocation in this already active quantum.
     ///
     /// # Errors

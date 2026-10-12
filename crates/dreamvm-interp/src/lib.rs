@@ -184,26 +184,12 @@ fn enter_external_callsite(
     }))
 }
 
-#[cfg(feature = "test-observability")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CallExtExecutionRoute {
-    Interpreter,
-    NativeGenerated,
-}
-
 mod code_service;
 mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
-#[cfg(feature = "scoped-term-control-jit")]
-#[doc(hidden)]
-pub use selected_native_entry::{
-    NativeCounterLoopBoundaryMode, NativeCounterLoopInvocationEscape,
-    NativeCounterLoopInvocationScope, NativeCounterLoopLoan, NativeCounterLoopResult,
-    NativeCounterLoopScalars, NativeCounterLoopStep,
-};
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
@@ -58830,11 +58816,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !matches!(
             &result,
             Err(InterpError::NativeLocalCallEntryRequested(request))
-                if matches!(
-                    request.entry_mode(),
-                    NativeLocalCallEntryMode::TermControl
-                        | NativeLocalCallEntryMode::CounterLoop
-                )
+                if request.entry_mode() == NativeLocalCallEntryMode::TermControl
                     && !request.is_return_resume()
         ) {
             self.save_dispatch_module();
@@ -59629,11 +59611,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if matches!(
                         &e,
                         InterpError::NativeLocalCallEntryRequested(request)
-                            if matches!(
-                                request.entry_mode(),
-                                NativeLocalCallEntryMode::TermControl
-                                    | NativeLocalCallEntryMode::CounterLoop
-                            )
+                            if request.entry_mode() == NativeLocalCallEntryMode::TermControl
                                 && !request.is_return_resume()
                     ) {
                         if let InterpError::NativeLocalCallEntryRequested(request) = &mut e {
@@ -62356,7 +62334,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.with_canonical_dispatch(ip, fcalls, |s| {
             #[cfg(feature = "test-observability")]
             {
-                s.op_call_ext(arity, dest, module, CallExtExecutionRoute::Interpreter)
+                s.op_call_ext(arity, dest, module)
             }
             #[cfg(not(feature = "test-observability"))]
             {
@@ -62408,9 +62386,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Instruction::CallOnly { arity, label } => self.op_call_only(arity, label, module),
 
             #[cfg(feature = "test-observability")]
-            Instruction::CallExt { arity, dest } => {
-                self.op_call_ext(arity, dest, module, CallExtExecutionRoute::Interpreter)
-            }
+            Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
 
             #[cfg(not(feature = "test-observability"))]
             Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
@@ -77568,39 +77544,30 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: &u32,
         dest: &ExtFunc,
         module: &ExecutionModuleDispatchBorrow,
-        #[cfg(feature = "test-observability")] route: CallExtExecutionRoute,
     ) -> Result<DispatchStep, InterpError> {
         #[cfg(feature = "test-observability")]
         let native_boundary_scope = enter_external_callsite(module, self.process.ip, dest);
         #[cfg(feature = "test-observability")]
-        if native_boundary_scope.is_some() {
-            match route {
-                CallExtExecutionRoute::NativeGenerated => {
-                    record_native_boundary_event(NativeBoundaryEvent::NativeCallsiteHit);
-                }
-                CallExtExecutionRoute::Interpreter
-                    if !self
-                        .process
-                        .resident_stateless_bif
-                        .as_ref()
-                        .is_some_and(|holder| {
-                            self.process
-                                .validate_resident_stateless_bif_replay(
-                                    holder.target,
-                                    ResidentStatelessBifSite::CallExt,
-                                    Register::X(0),
-                                    Label::NO_FAIL,
-                                    false,
-                                    &module.shared(),
-                                    *arity as usize,
-                                )
-                                .is_ok()
-                        }) =>
-                {
-                    record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
-                }
-                CallExtExecutionRoute::Interpreter => {}
-            }
+        if native_boundary_scope.is_some()
+            && !self
+                .process
+                .resident_stateless_bif
+                .as_ref()
+                .is_some_and(|holder| {
+                    self.process
+                        .validate_resident_stateless_bif_replay(
+                            holder.target,
+                            ResidentStatelessBifSite::CallExt,
+                            Register::X(0),
+                            Label::NO_FAIL,
+                            false,
+                            &module.shared(),
+                            *arity as usize,
+                        )
+                        .is_ok()
+                })
+        {
+            record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
         }
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExt; `dispatch_resolved_mfa` keys on `dest.arity`.

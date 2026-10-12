@@ -477,8 +477,6 @@ struct AdmissionIdentity {
     canonical: Option<ArtifactKeyDigest>,
     #[cfg(feature = "scoped-term-control-jit")]
     term_head: Option<(usize, u32)>,
-    #[cfg(feature = "scoped-term-control-jit")]
-    counter_loop_head: Option<(usize, u32)>,
 }
 impl AdmissionIdentity {
     fn integer(source: RawBeamSha256) -> Self {
@@ -488,8 +486,6 @@ impl AdmissionIdentity {
             canonical: None,
             #[cfg(feature = "scoped-term-control-jit")]
             term_head: None,
-            #[cfg(feature = "scoped-term-control-jit")]
-            counter_loop_head: None,
         }
     }
 }
@@ -712,8 +708,6 @@ enum SelectedPacket {
     Integer(OwnedIntegerRecursionStatepoints),
     #[cfg(feature = "scoped-term-control-jit")]
     Term(dreamvm_native_statepoint::TermControlPlan),
-    #[cfg(feature = "scoped-term-control-jit")]
-    CounterLoop(dreamvm_native_statepoint::CounterLoopPlan),
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -721,8 +715,6 @@ impl SelectedPacket {
             Self::Integer(packet) => packet.retained_heap_bytes(),
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => packet.retained_heap_bytes(),
-            #[cfg(feature = "scoped-term-control-jit")]
-            Self::CounterLoop(packet) => packet.retained_heap_bytes(),
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -736,13 +728,6 @@ impl SelectedPacket {
             }
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => {
-                packet
-                    .execution()
-                    .bind(module)
-                    .map_err(|_| SelectedBindingError::Source)?;
-            }
-            #[cfg(feature = "scoped-term-control-jit")]
-            Self::CounterLoop(packet) => {
                 packet
                     .execution()
                     .bind(module)
@@ -765,15 +750,6 @@ impl SelectedArtifactOwner {
             SelectedPacket::Integer(packet) => Some(packet),
             #[cfg(feature = "scoped-term-control-jit")]
             SelectedPacket::Term(_) => None,
-            #[cfg(feature = "scoped-term-control-jit")]
-            SelectedPacket::CounterLoop(_) => None,
-        }
-    }
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn counter_loop_packet(&self) -> Option<&dreamvm_native_statepoint::CounterLoopPlan> {
-        match self.packet.as_ref()? {
-            SelectedPacket::CounterLoop(packet) => Some(packet),
-            SelectedPacket::Integer(_) | SelectedPacket::Term(_) => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
@@ -781,7 +757,6 @@ impl SelectedArtifactOwner {
         match self.packet.as_ref()? {
             SelectedPacket::Term(packet) => Some(packet),
             SelectedPacket::Integer(_) => None,
-            SelectedPacket::CounterLoop(_) => None,
         }
     }
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
@@ -992,22 +967,6 @@ impl StoreState {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
-    fn find_counter_loop_head(
-        &self,
-        source: RawBeamSha256,
-        entry_ip: usize,
-        arity: u32,
-    ) -> Option<usize> {
-        self.entries.iter().position(|slot| {
-            slot.as_ref().is_some_and(|entry| {
-                entry.identity.source == source
-                    && entry.identity.canonical.is_some()
-                    && entry.identity.counter_loop_head == Some((entry_ip, arity))
-            })
-        })
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
     fn term_entry_ready(
         &self,
         index: usize,
@@ -1045,45 +1004,6 @@ impl StoreState {
             dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
         ))
         .is_some()
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn counter_loop_entry_ready(
-        &self,
-        index: usize,
-        module: &DreamModule,
-        entry_ip: usize,
-        arity: u32,
-    ) -> bool {
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return false;
-        };
-        let entry = self.entry(index);
-        if entry.identity.source != source
-            || entry.identity.counter_loop_head != Some((entry_ip, arity))
-        {
-            return false;
-        }
-        let EntryState::Owned { product, .. } = &entry.state else {
-            return false;
-        };
-        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
-            return false;
-        };
-        let (Some(packet), Some(text)) = (artifact.counter_loop_packet(), artifact.text.as_ref())
-        else {
-            return false;
-        };
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return false;
-        };
-        if head.arity != arity
-            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
-            || packet.execution().source.entry != head.entry
-        {
-            return false;
-        }
-        text.qualified_counter_loop_entry(packet).is_some()
     }
 
     fn find_attempt(&self, source: RawBeamSha256, attempt: BuildAttempt) -> Option<usize> {
@@ -1923,11 +1843,6 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::term_text_provider::PreparedTermTextArtifactBuild,
     },
-    #[cfg(feature = "scoped-term-control-jit")]
-    CounterLoopProduction {
-        source: RawBeamSha256,
-        prepared: crate::compiler::counter_loop_text_provider::PreparedCounterLoopArtifactBuild,
-    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -2135,60 +2050,6 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
-    fn request_counter_loop_head(
-        &self,
-        module: &DreamModule,
-        entry_ip: usize,
-        arity: u32,
-        bifs: &BifTable,
-        declaration: VmNativeTextPrebuildDeclaration,
-    ) -> NativeTextRequest {
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return self.inner.reject_invalid_source();
-        };
-        {
-            let mut state = lock(&self.inner.state);
-            let existing = state
-                .find_counter_loop_head(source, entry_ip, arity)
-                .map(|index| state.entry(index).identity);
-            if let Some(identity) = existing
-                && let Some(request) = self.inner.join_identity_locked(&mut state, identity)
-            {
-                increment_counter!(state.counters, requests);
-                return request;
-            }
-            if state.lifecycle != ServiceLifecycle::Open {
-                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
-            }
-        }
-        let Some(head) = module.function_at_ip(entry_ip) else {
-            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
-        };
-        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
-            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
-        }
-        let prepared =
-            match crate::compiler::counter_loop_text_provider::PreparedCounterLoopArtifactBuild::prepare(
-                module,
-                head,
-                bifs,
-                self.inner.plan.runtime().clone(),
-            ) {
-                Ok(prepared) => prepared,
-                Err(crate::compiler::counter_loop_text_provider::CounterLoopTextProviderError::Source(
-                    dreamvm_native_statepoint::CounterLoopRejection::Unsupported
-                    | dreamvm_native_statepoint::CounterLoopRejection::Semantic,
-                )) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
-                Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
-            };
-        self.submit(
-            source,
-            declaration,
-            WorkerBuild::CounterLoopProduction { source, prepared },
-        )
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
     fn selected_term_control_entry_ready(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -2216,54 +2077,6 @@ impl NativeCodeService {
         state
             .find_term_head(source, entry_ip, arity)
             .is_some_and(|index| state.term_entry_ready(index, module, entry_ip, arity))
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn selected_counter_loop_entry_ready(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-    ) -> bool {
-        let module = callable.module().module();
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return false;
-        };
-        let state = lock(&self.inner.state);
-        if state.lifecycle != ServiceLifecycle::Open {
-            return false;
-        }
-        let product = dreamvm_native_code::NativeExecutionProduct::ScopedCounterLoopAbi32;
-        let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
-        if state.cold_entries[range].iter().flatten().any(|row| {
-            row.generation.matches(callable) && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
-        }) {
-            return false;
-        }
-        state
-            .find_counter_loop_head(source, entry_ip, arity)
-            .is_some_and(|index| state.counter_loop_entry_ready(index, module, entry_ip, arity))
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn counter_loop_entry_ready(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-    ) -> bool {
-        let module = callable.module().module();
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
-            return false;
-        };
-        let state = lock(&self.inner.state);
-        if state.lifecycle != ServiceLifecycle::Open {
-            return false;
-        }
-        let Some(index) = state.find_counter_loop_head(source, entry_ip, arity) else {
-            return false;
-        };
-        state.counter_loop_entry_ready(index, module, entry_ip, arity)
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
@@ -2299,14 +2112,6 @@ impl NativeCodeService {
                 source,
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
-                counter_loop_head: None,
-            },
-            #[cfg(feature = "scoped-term-control-jit")]
-            WorkerBuild::CounterLoopProduction { prepared, .. } => AdmissionIdentity {
-                source,
-                canonical: Some(prepared.key().digest()),
-                term_head: None,
-                counter_loop_head: Some(prepared.entry_shape()),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -2437,9 +2242,6 @@ impl NativeCodeService {
                     }
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
                         state.find_term_head(source, entry_ip, arity)
-                    }
-                    dreamvm_native_code::NativeExecutionProduct::ScopedCounterLoopAbi32 => {
-                        state.find_counter_loop_head(source, entry_ip, arity)
                     }
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
@@ -2606,17 +2408,7 @@ impl NativeCodeService {
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
-        self.bind_callable_head_with(code_server, callable, head, false)
-    }
-
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn bind_counter_loop_head(
-        &self,
-        code_server: &mut dreamvm_code_server::CodeServer,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        head: (usize, u32),
-    ) -> Result<CodeBindingLease, SelectedBindingError> {
-        self.bind_callable_head_with(code_server, callable, Some(head), true)
+        self.bind_callable_head_with(code_server, callable, head)
     }
 
     fn bind_callable_head_with(
@@ -2624,7 +2416,6 @@ impl NativeCodeService {
         code_server: &mut dreamvm_code_server::CodeServer,
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
-        counter_loop: bool,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
         use SelectedBindingError as Error;
         let source = match callable.module().module().metadata.source_identity {
@@ -2638,16 +2429,13 @@ impl NativeCodeService {
                 return Err(Error::Closed);
             }
             #[cfg(feature = "scoped-term-control-jit")]
-            let index = if counter_loop {
-                head.and_then(|(ip, arity)| state.find_counter_loop_head(source, ip, arity))
-            } else {
-                head.and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
-                    .or_else(|| state.find_entry(source))
-            }
-            .ok_or(Error::Unavailable)?;
+            let index = head
+                .and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
+                .or_else(|| state.find_entry(source))
+                .ok_or(Error::Unavailable)?;
             #[cfg(not(feature = "scoped-term-control-jit"))]
             let index = {
-                let _ = (head, counter_loop);
+                let _ = head;
                 state.find_entry(source).ok_or(Error::Unavailable)?
             };
             let identity = state.entry(index).identity;
@@ -2957,27 +2745,6 @@ fn build_product(
                 &key,
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
-            )
-        }
-        #[cfg(feature = "scoped-term-control-jit")]
-        WorkerBuild::CounterLoopProduction { source, prepared } => {
-            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
-            let key = prepared.key().clone();
-            if key.beam() != source {
-                return Err(NativeTextTerminal::InvalidSourceIdentity);
-            }
-            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
-                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
-            })?;
-            let emitted = prepared
-                .emit(max)
-                .map_err(|_| NativeTextTerminal::BackendRejected)?;
-            finish_selected_product(
-                &inner,
-                source,
-                &key,
-                emitted.artifact,
-                SelectedPacket::CounterLoop(emitted.packet),
             )
         }
         #[cfg(test)]
@@ -3367,269 +3134,6 @@ mod tests {
                 WaitResolution::Pending => panic!("worker did not resolve build before deadline"),
             }
         }
-    }
-
-    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
-    #[cfg(feature = "scoped-term-control-jit")]
-    #[cfg(feature = "test-observability")]
-    #[test]
-    fn real_scheduler_counter_loop_executes_each_call_ext_in_generated_control() {
-        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
-        use erly_etf::Term;
-
-        const ITERATIONS: i32 = 8;
-        let mut bifs = BifTable::new();
-        bifs.extend_process_bif_resolver();
-        let plan = production_plan(&bifs);
-        let module = lowered_fixture_module("subsys_counters", &bifs);
-        let source_identity = module.metadata.source_identity;
-        let BeamSourceIdentity::RawBeam(_) = source_identity else {
-            panic!("maintained counter fixture has a raw source identity")
-        };
-        let function = module
-            .functions
-            .iter()
-            .find(|function| {
-                function.arity == 2
-                    && module
-                        .atom(function.name)
-                        .is_some_and(|name| name.as_str() == "add_loop")
-            })
-            .expect("maintained fixture has add_loop/2");
-        let entry_ip = *module
-            .label_offsets
-            .get(&function.entry)
-            .expect("counter loop entry label is present");
-        let mut callsites = module
-            .instructions
-            .iter()
-            .enumerate()
-            .filter(|(ip, instruction)| {
-                module.function_at_ip(*ip) == Some(function)
-                    && matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
-                        if module.atom(dest.module).is_some_and(|name| name.as_str() == "counters")
-                            && module.atom(dest.function).is_some_and(|name| name.as_str() == "add")
-                            && dest.arity == 3)
-            })
-            .map(|(ip, _)| u64::try_from(ip).expect("BEAM instruction offset fits u64"));
-        let callsite = callsites.next().expect("add_loop/2 calls counters:add/3");
-        assert!(
-            callsites.next().is_none(),
-            "the maintained loop has one counters:add/3 source"
-        );
-        let definition = SharedNativeDefinitionIdentity::new(
-            source_identity,
-            NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
-        );
-        let expected = Term::Tuple(vec![
-            Term::SmallInteger(1),
-            Term::SmallInteger(ITERATIONS as u8),
-            Term::SmallInteger(ITERATIONS as u8),
-        ]);
-
-        let mut ordinary_bifs = BifTable::new();
-        ordinary_bifs.extend_process_bif_resolver();
-        let ordinary_environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
-            std::iter::empty::<(String, String)>(),
-        ));
-        let ordinary_stdlib = ["otp/erlang", "otp/erts_internal", "otp/lists"]
-            .map(|name| (name, lowered_fixture_module(name, &ordinary_bifs)));
-        let mut ordinary_scheduler = Scheduler::with_environment(
-            dreamvm_atom_table::AtomTable::default(),
-            ordinary_bifs,
-            ordinary_environment,
-        )
-        .expect("ordinary control scheduler construction");
-        let mut _ordinary_stdlib_activated = Vec::new();
-        for (name, module) in ordinary_stdlib {
-            _ordinary_stdlib_activated.push(
-                ordinary_scheduler
-                    .activate_portable_module(module)
-                    .unwrap_or_else(|error| panic!("pinned {name} module loads: {error:?}")),
-            );
-        }
-        let ordinary_activated = ordinary_scheduler
-            .activate_portable_module(Arc::clone(&module))
-            .expect("ordinary control fixture publication");
-        let ordinary_run = ordinary_scheduler
-            .atom_table()
-            .intern("run")
-            .expect("ordinary run atom");
-        let ordinary_entry = ordinary_scheduler
-            .prepare_selected_direct_entry(
-                ordinary_run,
-                &[Term::Integer(1), Term::Integer(ITERATIONS)],
-            )
-            .expect("ordinary direct fixture entry");
-        let ordinary_pid = ordinary_scheduler
-            .try_spawn_activated_boot_driver(ordinary_activated, ordinary_entry)
-            .expect("ordinary control boot entry");
-        let mut ordinary_finished = false;
-        for _ in 0..10_000 {
-            match ordinary_scheduler.run_one() {
-                RunResult::Exited(owner, reason, value) if owner == ordinary_pid => {
-                    match reason {
-                        SchedulerExitReason::Normal => assert_eq!(
-                            dreamvm_etf::owned_to_etf(value).expect("ordinary counter result"),
-                            expected,
-                            "the same fixture input succeeds under ordinary interpreter control"
-                        ),
-                        SchedulerExitReason::Abnormal(reason) => panic!(
-                            "ordinary counter control exited abnormally: reason={:?}, value={:?}",
-                            dreamvm_etf::owned_to_etf(reason),
-                            dreamvm_etf::owned_to_etf(value),
-                        ),
-                    }
-                    ordinary_finished = true;
-                    break;
-                }
-                RunResult::Exception(owner, error) if owner == ordinary_pid => match error {
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
-                        let (class, flags, reason, stacktrace) = exception.into_parts();
-                        panic!(
-                            "ordinary counter control raised: class={class:?}, flags={flags:?}, reason={:?}, stacktrace={:?}",
-                            dreamvm_etf::owned_to_etf(reason),
-                            dreamvm_etf::owned_to_etf(stacktrace),
-                        )
-                    }
-                    error => panic!("ordinary counter control failed: {error:?}"),
-                },
-                _ => {}
-            }
-        }
-        assert!(
-            ordinary_finished,
-            "ordinary counter control exceeded its scheduler bound"
-        );
-
-        let probe = NativeBoundaryProbe::install(NativeBoundarySelector::new(
-            definition,
-            NativeSourceLocation::BeamInstruction { offset: callsite },
-            "counters",
-            "add",
-            3,
-        ))
-        .expect("exact generated counters callsite probe installs");
-
-        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
-        let service = provider.upgrade().expect("original native service owner");
-        let request = service.request_counter_loop_head(
-            &module,
-            entry_ip,
-            function.arity,
-            &bifs,
-            declaration(plan.limits()),
-        );
-        match request {
-            NativeTextRequest::Pending(waiter) => {
-                assert_eq!(
-                    await_terminal(&waiter),
-                    NativeTextTerminal::Owned,
-                    "exact counter-loop product is prepared before runtime entry"
-                );
-            }
-            NativeTextRequest::Owned => {}
-            NativeTextRequest::Bypass(terminal) => {
-                panic!("maintained counter-loop product preparation refused: {terminal:?}")
-            }
-        }
-        drop(service);
-
-        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
-            std::iter::empty::<(String, String)>(),
-        ));
-        let stdlib = ["otp/erlang", "otp/erts_internal", "otp/lists"]
-            .map(|name| (name, lowered_fixture_module(name, &bifs)));
-        let mut scheduler = Scheduler::with_environment_and_native_code_service(
-            dreamvm_atom_table::AtomTable::default(),
-            bifs,
-            environment,
-            construction,
-        )
-        .expect("scheduler construction");
-        let mut _stdlib_activated = Vec::new();
-        for (name, module) in stdlib {
-            _stdlib_activated.push(
-                scheduler
-                    .activate_portable_module(module)
-                    .unwrap_or_else(|error| panic!("pinned {name} module loads: {error:?}")),
-            );
-        }
-        let activated = scheduler
-            .activate_portable_module(module)
-            .expect("maintained counter fixture publication");
-        let run = scheduler.atom_table().intern("run").expect("run atom");
-        let entry = scheduler
-            .prepare_selected_direct_entry(run, &[Term::Integer(1), Term::Integer(ITERATIONS)])
-            .expect("direct maintained fixture entry");
-        let pid = scheduler
-            .try_spawn_activated_boot_driver(activated, entry)
-            .expect("ordinary boot entry");
-
-        let candidate_run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let mut finished = false;
-            for _ in 0..10_000 {
-                match scheduler.run_one() {
-                    RunResult::Exited(owner, reason, value) if owner == pid => {
-                        match reason {
-                            SchedulerExitReason::Normal => assert_eq!(
-                                dreamvm_etf::owned_to_etf(value).expect("counter loop result"),
-                                expected
-                            ),
-                            SchedulerExitReason::Abnormal(reason) => panic!(
-                                "generated counter loop exited abnormally: reason={:?}, value={:?}, probe={:?}",
-                                dreamvm_etf::owned_to_etf(reason),
-                                dreamvm_etf::owned_to_etf(value),
-                                probe.snapshot(),
-                            ),
-                        }
-                        finished = true;
-                        break;
-                    }
-                    RunResult::Exception(owner, error) if owner == pid => match error {
-                        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
-                            let (class, flags, reason, stacktrace) = exception.into_parts();
-                            panic!(
-                                "generated counter loop raised: class={class:?}, flags={flags:?}, reason={:?}, stacktrace={:?}, probe={:?}",
-                                dreamvm_etf::owned_to_etf(reason),
-                                dreamvm_etf::owned_to_etf(stacktrace),
-                                probe.snapshot(),
-                            )
-                        }
-                        error => panic!(
-                            "generated counter loop failed: {error:?}, probe={:?}",
-                            probe.snapshot()
-                        ),
-                    },
-                    _ => {}
-                }
-            }
-            finished
-        }));
-        let finished = match candidate_run {
-            Ok(finished) => finished,
-            Err(payload) => {
-                eprintln!(
-                    "generated candidate panicked after ordinary fixture control passed; exact native probe snapshot: {:?}",
-                    probe.snapshot()
-                );
-                std::panic::resume_unwind(payload)
-            }
-        };
-        assert!(
-            finished,
-            "maintained counter fixture exceeded the scheduler bound"
-        );
-
-        let observed = probe.snapshot();
-        assert_eq!(
-            observed.native_callsite_hits, ITERATIONS as u64,
-            "each counters:add/3 source executes through generated control: {observed:?}"
-        );
-        assert_eq!(
-            observed.interpreter_callsite_hits, 0,
-            "the selected generated CallExt callback is not mislabeled as interpreter execution: {observed:?}"
-        );
     }
 
     type TestRelease = Arc<(Mutex<bool>, std::sync::Condvar)>;

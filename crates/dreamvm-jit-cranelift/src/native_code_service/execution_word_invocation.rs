@@ -13,10 +13,6 @@ use dreamvm_sched::{
 };
 use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 
-#[cfg(feature = "scoped-term-control-jit")]
-#[path = "execution_word_invocation/counter_loop_invocation.rs"]
-mod counter_loop_invocation;
-
 /// Construct a fresh lifecycle owner and its weak selected executor per VM.
 #[doc(hidden)]
 pub fn selected_native_code_service_factory() -> SelectedNativeServiceFactory {
@@ -70,48 +66,6 @@ struct Executor {
     service: Weak<NativeCodeService>,
 }
 impl NativeLocalCallEntryProbe for Executor {
-    #[cfg(feature = "scoped-term-control-jit")]
-    fn should_nominate_counter_loop(
-        &self,
-        callable: &dreamvm_code_server::CallableGenerationLease,
-        entry_ip: usize,
-        arity: u32,
-        bifs: &BifTable,
-    ) -> bool {
-        let Some(service) = self.service.upgrade() else {
-            return false;
-        };
-        if service.selected_counter_loop_entry_ready(callable, entry_ip, arity) {
-            return true;
-        }
-
-        let product = dreamvm_native_code::NativeExecutionProduct::ScopedCounterLoopAbi32;
-        if service.observe_cold_product_entry(callable, entry_ip, arity, product) {
-            let declaration = service
-                .inner
-                .plan
-                .limits()
-                .artifact()
-                .prebuild_declaration();
-            let request = service.request_counter_loop_head(
-                callable.module().module(),
-                entry_ip,
-                arity,
-                bifs,
-                declaration,
-            );
-            let ready = matches!(&request, NativeTextRequest::Owned)
-                && service.counter_loop_entry_ready(callable, entry_ip, arity);
-            let pending = matches!(&request, NativeTextRequest::Pending(_));
-            service.observe_cold_product_result(callable, entry_ip, arity, &request, product);
-            drop(request);
-            if ready || pending {
-                return ready;
-            }
-        }
-        false
-    }
-
     #[cfg(feature = "scoped-term-control-jit")]
     fn should_nominate_term_control(
         &self,
@@ -222,41 +176,6 @@ fn bind_requested_entry(
     }
 }
 
-#[cfg(feature = "scoped-term-control-jit")]
-fn bind_requested_counter_loop_entry(
-    service: &NativeCodeService,
-    server: &mut dreamvm_code_server::CodeServer,
-    bifs: &BifTable,
-    request: &NativeLocalCallEntryRequest,
-) -> Option<CodeBindingLease> {
-    let head = (request.entry_ip(), request.arity());
-    if let Ok(binding) = service.bind_counter_loop_head(server, request.callable(), head) {
-        return Some(binding);
-    }
-    let declaration = service
-        .inner
-        .plan
-        .limits()
-        .artifact()
-        .prebuild_declaration();
-    match service.request_counter_loop_head(
-        request.callable().module().module(),
-        head.0,
-        head.1,
-        bifs,
-        declaration,
-    ) {
-        NativeTextRequest::Owned => service
-            .bind_counter_loop_head(server, request.callable(), head)
-            .ok(),
-        NativeTextRequest::Pending(waiter) => {
-            drop(waiter);
-            None
-        }
-        NativeTextRequest::Bypass(_) => None,
-    }
-}
-
 impl SelectedNativeExecutor for Executor {
     fn execution_available(&self) -> bool {
         if !cfg!(all(
@@ -284,9 +203,6 @@ impl SelectedNativeExecutor for Executor {
         mut lease: SelectedNativeRunLease<'store>,
         request: NativeLocalCallEntryRequest,
     ) -> SelectedNativeRunResult<'store> {
-        if request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::CounterLoop {
-            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
-        }
         let Some(service) = self.service.upgrade() else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
         };
@@ -332,22 +248,12 @@ impl SelectedNativeExecutor for Executor {
                 return None;
             }
             let mode = request.entry_mode();
-            if !matches!(
-                mode,
-                dreamvm_interp::NativeLocalCallEntryMode::TermControl
-                    | dreamvm_interp::NativeLocalCallEntryMode::CounterLoop
-            ) {
+            if mode != dreamvm_interp::NativeLocalCallEntryMode::TermControl {
                 return None;
             }
             let service = self.service.upgrade()?;
-            let binding = scope.with_native_binding(|server, bifs| match mode {
-                dreamvm_interp::NativeLocalCallEntryMode::TermControl => {
-                    bind_requested_entry(&service, server, bifs, &request)
-                }
-                dreamvm_interp::NativeLocalCallEntryMode::CounterLoop => {
-                    bind_requested_counter_loop_entry(&service, server, bifs, &request)
-                }
-                dreamvm_interp::NativeLocalCallEntryMode::Direct => None,
+            let binding = scope.with_native_binding(|server, bifs| {
+                bind_requested_entry(&service, server, bifs, &request)
             });
             let binding = binding.flatten()?;
             drop(service);
@@ -356,69 +262,16 @@ impl SelectedNativeExecutor for Executor {
                 .artifact
                 .as_ref()
                 .is_some_and(|artifact| artifact.term_packet().is_some());
-            if mode == dreamvm_interp::NativeLocalCallEntryMode::TermControl {
-                if !term_entry {
-                    return None;
-                }
-                return Some(
-                    Box::new(TermContinuation { request, binding }).resume_in_scope(scope),
-                );
+            if !term_entry {
+                return None;
             }
-            let artifact = binding.binding.artifact.as_ref()?;
-            let packet = artifact.counter_loop_packet()?;
-            let execution = scope.with_native_counter_loop_entry(&request, packet, |scope| {
-                counter_loop_invocation::invoke(artifact.text.as_deref(), packet, scope)
-            });
-            let outcome = execution.map_or(SelectedNativeOutcome::ContinueBytecode, |result| {
-                counter_loop_invocation::finish(result)
-            });
-            Some(SelectedNativeScopedRunResult::new(
-                outcome,
-                Some(Box::new(CounterLoopRetirement {
-                    request,
-                    _binding: binding,
-                })),
-            ))
+            Some(Box::new(TermContinuation { request, binding }).resume_in_scope(scope))
         }
         #[cfg(not(feature = "scoped-term-control-jit"))]
         {
             let _ = (scope, request);
             None
         }
-    }
-}
-
-#[cfg(feature = "scoped-term-control-jit")]
-struct CounterLoopRetirement {
-    request: NativeLocalCallEntryRequest,
-    _binding: CodeBindingLease,
-}
-
-#[cfg(feature = "scoped-term-control-jit")]
-impl SelectedNativeContinuation for CounterLoopRetirement {
-    fn invocation(&self) -> &NativeLocalCallEntryRequest {
-        &self.request
-    }
-    fn requires_process_term_context(&self) -> bool {
-        true
-    }
-    fn resume_in_scope(
-        self: Box<Self>,
-        _scope: SelectedNativeRunScope<'_, '_, '_>,
-    ) -> SelectedNativeScopedRunResult {
-        SelectedNativeScopedRunResult::new(
-            SelectedNativeOutcome::ProtocolFailure { displaced: None },
-            Some(self),
-        )
-    }
-    fn resume<'store>(
-        self: Box<Self>,
-        lease: SelectedNativeRunLease<'store>,
-    ) -> SelectedNativeRunResult<'store> {
-        SelectedNativeRunResult::new(
-            lease,
-            SelectedNativeOutcome::ProtocolFailure { displaced: None },
-        )
     }
 }
 
