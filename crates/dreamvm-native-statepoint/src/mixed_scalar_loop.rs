@@ -47,6 +47,27 @@ pub struct MixedScalarFlowTarget {
     pub initialized: InitializedIntegerWords,
 }
 
+impl MixedScalarFlowTarget {
+    /// Y-top displacement from a NoFrame entry baseline.
+    pub const fn y_top_delta(self) -> u32 {
+        match self.frame {
+            FrameState::NoFrame => 0,
+            FrameState::Open { slots } => slots as u32,
+        }
+    }
+
+    /// Stack-word displacement from a NoFrame entry baseline.
+    ///
+    /// The saved return word occupies one word in addition to the logical Y
+    /// slots. The result is later checked-added to the actual entry baseline.
+    pub const fn stack_words_delta(self) -> u32 {
+        match self.frame {
+            FrameState::NoFrame => 0,
+            FrameState::Open { slots } => slots as u32 + 1,
+        }
+    }
+}
+
 /// Per-source facts added to the original term-control debit and CFG plan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MixedScalarLoopSite {
@@ -62,6 +83,24 @@ pub struct MixedScalarLoopSite {
     pub failure: Option<MixedScalarFlowTarget>,
     /// Optional Small candidate; runtime admission still proves its values.
     pub scalar_candidate: Option<MixedScalarCandidate>,
+}
+
+impl MixedScalarLoopSite {
+    /// Y-top displacement from a NoFrame entry baseline.
+    pub const fn y_top_delta(self) -> u32 {
+        match self.frame_before {
+            FrameState::NoFrame => 0,
+            FrameState::Open { slots } => slots as u32,
+        }
+    }
+
+    /// Stack-word displacement from a NoFrame entry baseline.
+    pub const fn stack_words_delta(self) -> u32 {
+        match self.frame_before {
+            FrameState::NoFrame => 0,
+            FrameState::Open { slots } => slots as u32 + 1,
+        }
+    }
 }
 
 /// Rejection from the bounded source-only mixed-loop producer.
@@ -281,6 +320,12 @@ pub fn prepare_mixed_scalar_loop_plan(
     if call_ext_sites == 0 || bif2_candidates == 0 {
         return Err(MixedScalarLoopRejection::Unsupported);
     }
+    if sites
+        .get(term_control.entry() as usize)
+        .is_none_or(|site| site.frame_before != FrameState::NoFrame)
+    {
+        return Err(MixedScalarLoopRejection::Unsupported);
+    }
 
     let fingerprint = mixed_loop_fingerprint(&term_control, &sites, backedge, call_ext_sites);
     Ok(MixedScalarLoopPlan {
@@ -476,13 +521,17 @@ mod tests {
                         let target = mixed.success.expect("Allocate has exact successor");
                         assert_eq!(mixed.frame_before, FrameState::NoFrame);
                         assert!(matches!(target.frame, FrameState::Open { slots: 1 }));
-                        assert_eq!(target.initialized.contains(Register::Y(0)), false);
+                        assert!(!target.initialized.contains(Register::Y(0)));
+                        assert_eq!(target.y_top_delta(), 1);
+                        assert_eq!(target.stack_words_delta(), 2);
                         saw_open = true;
                     }
                     Instruction::Deallocate { n: 1 } => {
                         let target = mixed.success.expect("Deallocate has exact successor");
                         assert!(matches!(mixed.frame_before, FrameState::Open { slots: 1 }));
                         assert_eq!(target.frame, FrameState::NoFrame);
+                        assert_eq!(target.y_top_delta(), 0);
+                        assert_eq!(target.stack_words_delta(), 0);
                         saw_close = true;
                     }
                     Instruction::Move {
