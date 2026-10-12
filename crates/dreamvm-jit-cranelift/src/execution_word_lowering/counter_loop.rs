@@ -1952,12 +1952,16 @@ fn compare_immediate(
 }
 
 fn constant_i64(function: &cranelift_codegen::ir::Function, value: Value) -> Option<i64> {
+    let value = function.dfg.resolve_aliases(value);
     let inst = value_result_inst(function, value)?;
     match function.dfg.insts[inst] {
         InstructionData::UnaryImm {
             opcode: Opcode::Iconst,
             imm,
-        } => Some(imm.bits() as i64),
+        } => Some(
+            imm.sign_extend_from_width(function.dfg.value_type(value).bits())
+                .bits(),
+        ),
         _ => None,
     }
 }
