@@ -98,6 +98,18 @@ rather than assuming only capacity requests. Keep the Cargo operator separate
 from the author. Review agreement does not establish that the test setup is
 valid, or that the implementation improves performance.
 
+For the scoped-reader continuation, Luna discovery found that the yielding
+ETF path already uses the proposed loan, while direct interpreter root service
+still reopens it. Both reviewers caught an outer error-type mismatch. Fresh
+Luna then traced the admission counter through a direct native continuation
+and found that a fresh local count resets the whole-slot bound. The earlier
+Sol custody pass missed that caller relationship. The correction carries the
+same count through the existing continuation. Brief reviewers to trace the
+complete caller lifetime and budget domain, not just the local borrow. The
+focused comparison and collection laws pass after that correction; this is
+evidence for supervised Luna review, not proof that either model is sufficient
+on its own.
+
 ## Evidence
 
 The final singleton candidate passes all three focused nextest tests across
