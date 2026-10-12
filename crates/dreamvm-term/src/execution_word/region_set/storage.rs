@@ -6325,6 +6325,55 @@ pub enum PreparedMapUpdateCandidateSemanticProgress {
     },
 }
 
+/// One bounded semantic advance with resident descendant roots appended and
+/// bound inside the same term loan.
+#[derive(Clone, Debug)]
+#[doc(hidden)]
+pub struct PreparedMapUpdateCandidateSemanticRootBankStep {
+    /// Progress after any exact resident-root needs were fulfilled.
+    pub progress: PreparedMapUpdateCandidateSemanticProgress,
+    /// Reduction receipt for all semantic work and root resolutions performed
+    /// by this call, using the resident comparison's original accounting.
+    pub reductions: usize,
+}
+
+fn semantic_progress_receipt(progress: &PreparedMapUpdateCandidateSemanticProgress) -> usize {
+    use PreparedMapUpdateCandidateSemanticProgress as Progress;
+    match progress {
+        Progress::Ready { work_charged, .. }
+        | Progress::ReadyHash { work_charged, .. }
+        | Progress::ReadyMembership { work_charged, .. }
+        | Progress::ReadyRoutedMembership { work_charged, .. }
+        | Progress::ReadyOrder { work_charged, .. } => *work_charged,
+        Progress::Pending { work_charged }
+        | Progress::NeedPairCapacity { work_charged, .. }
+        | Progress::NeedHashCapacity { work_charged, .. }
+        | Progress::NeedBindingCapacity { work_charged, .. }
+        | Progress::NeedResidentSemanticRoot { work_charged, .. }
+        | Progress::NeedResidentSemanticRootPair { work_charged, .. }
+        | Progress::NeedResidentIdentityCapacity { work_charged }
+        | Progress::NeedHybridScheduleCapacity { work_charged }
+        | Progress::RetireDuplicateResidentRoot { work_charged, .. } => (*work_charged).max(1),
+    }
+}
+
+fn resident_semantic_root_word(
+    seed_roots: &[ExecutionWord; 2],
+    semantic_roots: &[ExecutionWord],
+    source_role: usize,
+) -> Result<ExecutionWord, PreparedMapUpdateSemanticPlanRejection> {
+    if let Some(word) = seed_roots.get(source_role) {
+        return Ok(*word);
+    }
+    let semantic_ordinal = source_role
+        .checked_sub(seed_roots.len())
+        .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)?;
+    semantic_roots
+        .get(semantic_ordinal)
+        .copied()
+        .ok_or(PreparedMapUpdateSemanticPlanRejection::RoleMismatch)
+}
+
 /// Ordering requested by one process-resident map snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
@@ -7241,6 +7290,8 @@ impl RegionSetOwner {
             owner: self,
             open_source: None,
             parent_projection_cache: RootedSemanticParentProjectionCache::new(),
+            lexical_root_scan_identity: None,
+            _thread_bound: core::marker::PhantomData,
         };
         visit(&mut loan)
     }
@@ -44259,6 +44310,48 @@ impl RegionSetOwner {
         placeholder: &mut ExecutionWord,
         open_source: &mut Option<LiveB5Source<'owner>>,
     ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        self.fulfill_map_update_resident_semantic_root_with_identity_inner(
+            identity,
+            source,
+            source_role,
+            need,
+            placeholder,
+            open_source,
+            true,
+        )
+    }
+
+    fn fulfill_map_update_resident_semantic_root_with_identity_prequalified<'owner>(
+        &'owner self,
+        identity: &RegionRootScanIdentity,
+        source: ExecutionWord,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &mut ExecutionWord,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        self.fulfill_map_update_resident_semantic_root_with_identity_inner(
+            identity,
+            source,
+            source_role,
+            need,
+            placeholder,
+            open_source,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fulfill_map_update_resident_semantic_root_with_identity_inner<'owner>(
+        &'owner self,
+        identity: &RegionRootScanIdentity,
+        source: ExecutionWord,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &mut ExecutionWord,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+        validate_identity: bool,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
         // The HAMT branches qualify their exact boxed source below. Check
         // the publication identity through an immediate here, so resolving
         // each overlay key does not rebuild the entire cold directory.
@@ -44272,8 +44365,16 @@ impl RegionSetOwner {
         } else {
             source
         };
-        self.shallow_validate_root_word_with_open_source(identity, validation_word, open_source)
-            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
+        let validation = if validate_identity {
+            self.shallow_validate_root_word_with_open_source(identity, validation_word, open_source)
+        } else {
+            self.shallow_validate_root_word_with_open_source_after_identity(
+                identity,
+                validation_word,
+                open_source,
+            )
+        };
+        validation.map_err(|_| PreparedMapUpdateSemanticPlanRejection::SourceChanged)?;
         let word = match &need.locus {
             PreparedMapUpdateResidentSemanticRootLocus::OverlayCandidate {
                 hash,
@@ -44656,6 +44757,15 @@ impl RegionSetOwner {
         open_source: &mut Option<LiveB5Source<'owner>>,
     ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
         self.validate_root_scan_identity(identity)?;
+        self.shallow_validate_root_word_with_open_source_after_identity(identity, word, open_source)
+    }
+
+    fn shallow_validate_root_word_with_open_source_after_identity<'owner>(
+        &'owner self,
+        _identity: &RegionRootScanIdentity,
+        word: ExecutionWord,
+        open_source: &mut Option<LiveB5Source<'owner>>,
+    ) -> Result<RegionRootLocus, RegionRootValidationRejection> {
         let decoded = word.decode().map_err(RegionRootValidationRejection::Word)?;
         match decoded {
             DecodedExecutionWord::Small(_)
@@ -50710,6 +50820,8 @@ pub struct RegionSetSemanticPairLoan<'owner> {
     owner: &'owner RegionSetOwner,
     open_source: Option<LiveB5Source<'owner>>,
     parent_projection_cache: RootedSemanticParentProjectionCache,
+    lexical_root_scan_identity: Option<RegionRootScanIdentity>,
+    _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl RegionSetSemanticPairLoan<'_> {
@@ -50791,6 +50903,324 @@ impl RegionSetSemanticPairLoan<'_> {
             work_budget,
             false,
         )
+    }
+
+    /// Advance a lexical semantic pair and fulfill its exact descendant needs
+    /// against the interpreter's existing collector-visible root bank.
+    ///
+    /// The two seed roots and the append-only bank remain owned by the caller.
+    /// This method reserves and appends nil placeholders, projects children
+    /// through this source loan, and binds each completed role before advancing
+    /// again. No root word escapes the borrowed bank. The bank borrow ends with
+    /// this call, before its caller may publish Pending or run collection.
+    ///
+    /// `allow_root_reservation` can refuse a requested capacity change. It does
+    /// not receive the vector and cannot mutate roots; the term loan remains the
+    /// sole writer. A refused two-slot reservation follows the existing
+    /// pair-to-single downgrade path.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn advance_lexical_with_resident_root_bank(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        seed_roots: [ExecutionWord; 2],
+        semantic_roots: &mut Vec<ExecutionWord>,
+        capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+        mut allow_root_reservation: impl FnMut(usize) -> bool,
+    ) -> Result<
+        PreparedMapUpdateCandidateSemanticRootBankStep,
+        PreparedMapUpdateSemanticPlanRejection,
+    > {
+        if !lease.belongs_to_vm(capability.vm()) {
+            return Err(PreparedMapUpdateSemanticPlanRejection::TermDomain(
+                TermDomainClockRejection::DomainMismatch,
+            ));
+        }
+        let identity = match self.lexical_root_scan_identity.as_ref() {
+            Some(identity) => identity.clone(),
+            None => {
+                let identity = self
+                    .owner
+                    .lexical_root_scan_identity(capability.vm())
+                    .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+                self.lexical_root_scan_identity = Some(identity.clone());
+                identity
+            }
+        };
+
+        let step_receipt = |work_charged: usize| work_charged.max(1);
+        let mut reductions = 0usize;
+        loop {
+            let remaining = work_budget.saturating_sub(reductions);
+            if remaining == 0 {
+                return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
+                    progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
+                        work_charged: 0,
+                    },
+                    reductions,
+                });
+            }
+            let progress = self.advance(
+                lease,
+                update_generation,
+                workspace,
+                PreparedMapUpdateResidentRootSet::new(&seed_roots, semantic_roots),
+                capability,
+                purpose,
+                left,
+                left_resident_role,
+                left_activated_ordinal,
+                right,
+                right_resident_role,
+                right_activated_ordinal,
+                remaining,
+            )?;
+            match progress {
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                } => {
+                    let receipt = step_receipt(work_charged);
+                    let source_role = need.source_role();
+                    if !workspace.expects_resident_semantic_root(&need) {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                    }
+                    let source =
+                        resident_semantic_root_word(&seed_roots, semantic_roots, source_role)?;
+                    if !allow_root_reservation(1) || semantic_roots.try_reserve(1).is_err() {
+                        return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
+                            progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
+                                work_charged,
+                            },
+                            reductions: reductions.saturating_add(receipt),
+                        });
+                    }
+                    let ordinal = semantic_roots.len();
+                    semantic_roots.push(ExecutionWord::nil());
+                    let resolved = self.fulfill_lexical_root_bank_child(
+                        &identity,
+                        capability,
+                        source,
+                        update_generation,
+                        source_role,
+                        &need,
+                        &mut semantic_roots[ordinal],
+                    );
+                    if let Err(rejection) = resolved {
+                        semantic_roots[ordinal] = ExecutionWord::nil();
+                        semantic_roots.truncate(ordinal);
+                        if rejection == PreparedMapUpdateSemanticPlanRejection::Allocation {
+                            return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
+                                progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
+                                    work_charged,
+                                },
+                                reductions: reductions.saturating_add(receipt),
+                            });
+                        }
+                        return Err(rejection);
+                    }
+                    if workspace
+                        .bind_resident_semantic_root(
+                            &need,
+                            ordinal
+                                .checked_add(seed_roots.len())
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
+                        )
+                        .is_err()
+                    {
+                        semantic_roots[ordinal] = ExecutionWord::nil();
+                        semantic_roots.truncate(ordinal);
+                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                    }
+                    reductions = reductions.saturating_add(receipt);
+                }
+                PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRootPair {
+                    work_charged,
+                    needs,
+                } => {
+                    if !workspace.expects_resident_semantic_root_pair(&needs) {
+                        return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                    }
+                    let source_roles = [needs[0].source_role(), needs[1].source_role()];
+                    let sources = [
+                        resident_semantic_root_word(&seed_roots, semantic_roots, source_roles[0])?,
+                        resident_semantic_root_word(&seed_roots, semantic_roots, source_roles[1])?,
+                    ];
+                    let receipt = step_receipt(work_charged);
+                    if !allow_root_reservation(2) || semantic_roots.try_reserve(2).is_err() {
+                        let first = workspace
+                            .downgrade_resident_semantic_root_pair_to_single(&needs)
+                            .map_err(|_| PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        let source_role = first.source_role();
+                        let source =
+                            resident_semantic_root_word(&seed_roots, semantic_roots, source_role)?;
+                        if !allow_root_reservation(1) || semantic_roots.try_reserve(1).is_err() {
+                            return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
+                                progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
+                                    work_charged,
+                                },
+                                reductions: reductions.saturating_add(receipt),
+                            });
+                        }
+                        let ordinal = semantic_roots.len();
+                        semantic_roots.push(ExecutionWord::nil());
+                        let resolved = self.fulfill_lexical_root_bank_child(
+                            &identity,
+                            capability,
+                            source,
+                            update_generation,
+                            source_role,
+                            &first,
+                            &mut semantic_roots[ordinal],
+                        );
+                        if let Err(rejection) = resolved {
+                            semantic_roots[ordinal] = ExecutionWord::nil();
+                            semantic_roots.truncate(ordinal);
+                            if rejection == PreparedMapUpdateSemanticPlanRejection::Allocation {
+                                return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
+                                    progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
+                                        work_charged,
+                                    },
+                                    reductions: reductions.saturating_add(receipt),
+                                });
+                            }
+                            return Err(rejection);
+                        }
+                        if workspace
+                            .bind_resident_semantic_root(
+                                &first,
+                                ordinal
+                                    .checked_add(seed_roots.len())
+                                    .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
+                            )
+                            .is_err()
+                        {
+                            semantic_roots[ordinal] = ExecutionWord::nil();
+                            semantic_roots.truncate(ordinal);
+                            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                        }
+                        reductions = reductions.saturating_add(receipt);
+                    } else {
+                        let first_ordinal = semantic_roots.len();
+                        let second_ordinal = first_ordinal
+                            .checked_add(1)
+                            .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?;
+                        semantic_roots.push(ExecutionWord::nil());
+                        semantic_roots.push(ExecutionWord::nil());
+                        let first = self.fulfill_lexical_root_bank_child(
+                            &identity,
+                            capability,
+                            sources[0],
+                            update_generation,
+                            source_roles[0],
+                            &needs[0],
+                            &mut semantic_roots[first_ordinal],
+                        );
+                        let (attempts, failure) = match first {
+                            Err(rejection) => (1usize, Some(rejection)),
+                            Ok(()) => match self.fulfill_lexical_root_bank_child(
+                                &identity,
+                                capability,
+                                sources[1],
+                                update_generation,
+                                source_roles[1],
+                                &needs[1],
+                                &mut semantic_roots[second_ordinal],
+                            ) {
+                                Ok(()) => (2, None),
+                                Err(rejection) => (2, Some(rejection)),
+                            },
+                        };
+                        if let Some(rejection) = failure {
+                            semantic_roots[first_ordinal..=second_ordinal]
+                                .fill(ExecutionWord::nil());
+                            semantic_roots.truncate(first_ordinal);
+                            if rejection == PreparedMapUpdateSemanticPlanRejection::Allocation {
+                                return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
+                                    progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
+                                        work_charged,
+                                    },
+                                    reductions: reductions
+                                        .saturating_add(receipt)
+                                        .saturating_add(attempts.saturating_sub(1)),
+                                });
+                            }
+                            return Err(rejection);
+                        }
+                        let roles = [
+                            first_ordinal
+                                .checked_add(seed_roots.len())
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
+                            second_ordinal
+                                .checked_add(seed_roots.len())
+                                .ok_or(PreparedMapUpdateSemanticPlanRejection::Candidate)?,
+                        ];
+                        if workspace
+                            .bind_resident_semantic_root_pair(&needs, roles)
+                            .is_err()
+                        {
+                            semantic_roots[first_ordinal..=second_ordinal]
+                                .fill(ExecutionWord::nil());
+                            semantic_roots.truncate(first_ordinal);
+                            return Err(PreparedMapUpdateSemanticPlanRejection::Candidate);
+                        }
+                        reductions = reductions.saturating_add(receipt).saturating_add(1);
+                    }
+                }
+                other => {
+                    let receipt = semantic_progress_receipt(&other);
+                    return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
+                        progress: other,
+                        reductions: reductions.saturating_add(receipt),
+                    });
+                }
+            }
+            if reductions >= work_budget {
+                return Ok(PreparedMapUpdateCandidateSemanticRootBankStep {
+                    progress: PreparedMapUpdateCandidateSemanticProgress::Pending {
+                        work_charged: reductions,
+                    },
+                    reductions,
+                });
+            }
+        }
+    }
+
+    fn fulfill_lexical_root_bank_child(
+        &mut self,
+        identity: &RegionRootScanIdentity,
+        capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &mut ExecutionWord,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        RegionSetOwner::validate_map_update_resident_semantic_root_fulfillment(
+            update_generation,
+            source_role,
+            need,
+            placeholder,
+        )?;
+        self.owner
+            .fulfill_map_update_resident_semantic_root_with_identity_prequalified(
+                identity,
+                source,
+                source_role,
+                need,
+                placeholder,
+                &mut self.open_source,
+            )
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -192,7 +192,7 @@ pub use region_set::{
     PreparedLexicalSemanticWorkspaceRejection, PreparedLexicalSemanticWorkspaceTransfer,
     PreparedMapUpdateCandidateRouteReport, PreparedMapUpdateCandidateSemanticFailure,
     PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticRejection,
-    PreparedMapUpdateCandidateSemanticWorkspace,
+    PreparedMapUpdateCandidateSemanticRootBankStep, PreparedMapUpdateCandidateSemanticWorkspace,
     PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
     PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
     PreparedMapUpdateCandidateSemanticWorkspaceTransfer, PreparedMapUpdateFlatPromotion,

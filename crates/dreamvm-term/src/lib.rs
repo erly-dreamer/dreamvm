@@ -122,7 +122,7 @@ pub use execution_word::{
     PreparedLexicalSemanticWorkspaceRejection, PreparedLexicalSemanticWorkspaceTransfer,
     PreparedMapUpdateCandidateRouteReport, PreparedMapUpdateCandidateSemanticFailure,
     PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticRejection,
-    PreparedMapUpdateCandidateSemanticWorkspace,
+    PreparedMapUpdateCandidateSemanticRootBankStep, PreparedMapUpdateCandidateSemanticWorkspace,
     PreparedMapUpdateCandidateSemanticWorkspaceOwnerRestoreStorage,
     PreparedMapUpdateCandidateSemanticWorkspaceOwnerTransferStorage,
     PreparedMapUpdateCandidateSemanticWorkspaceTransfer, PreparedMapUpdateFlatPromotion,
