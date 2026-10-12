@@ -1012,8 +1012,8 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
         }
         for (mask, site) in [
             (resource.before_call_registers, effect_site),
-            (resource.after_call_registers, successor),
-            (resource.before_tail_registers, tail),
+            (resource.after_call_registers, &successor),
+            (resource.before_tail_registers, &tail),
         ] {
             for (bit, register) in prepared_effect_loop_registers().enumerate() {
                 if mask & (1u32 << bit) != 0
@@ -1210,7 +1210,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let request = self.original.request;
         let (fcalls, gc_live, valid) =
             self.original.with_process_state(|process, request, _| {
                 let Some(state) = process.native_local_call.active.as_ref() else {
@@ -1425,7 +1424,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                         let request = self.original.request;
                         let yielded = process.ip == site.source.offset.index()
                             && process.fcalls == receipt.fcalls
-                            && process.gc_live_hint == receipt.gc_live.map(u32::from)
+                            && process.gc_live_hint == receipt.gc_live
                             && prepared_effect_loop_physical_frame_matches(
                                 process,
                                 request,
