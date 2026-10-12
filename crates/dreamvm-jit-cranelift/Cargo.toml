@@ -72,6 +72,13 @@ scoped-term-control-jit = [
     "dreamvm-interp/scoped-term-control-jit",
     "dreamvm-sched/scoped-term-control-jit",
 ]
+# ADR 0056: direct default-off complete borrowed-loop candidate. The runtime
+# crates expose only the original-owner cursor lender here; this does not
+# enable either existing JIT product or the ABI 3.0 experiment.
+borrowed-loop-jit = [
+    "dreamvm-interp/scoped-term-control-jit",
+    "dreamvm-sched/scoped-term-control-jit",
+]
 
 # Retained feature forwarding for object inspection consumers. The interpreter
 # feature supplies no generated execution entry; safe lowering is the default.

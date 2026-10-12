@@ -15,6 +15,16 @@ the complete-row CPU gate failed. Its JIT implementation is removed; the
 maintained source history and measurement remain in ADR 0055 and the
 performance record. It grants no current product support.
 
+ADR 0056 accepts a distinct borrowed-loop contract after the ABI 3.3 gate.
+Its generated body must execute the admitted pure loop sources without
+per-source callbacks, retaining canonical Dispatcher CallExt effects and
+original frame, debit, poll and root ownership. The ABI 3.4 product and its
+default-off direct `borrowed-loop-jit` feature is separate from
+`execution-word-jit` and this crate's `scoped-term-control-jit`. The feature
+currently only selects the runtime lender dependencies; its provider,
+producer, invocation and qualification remain to be implemented. This
+contract does not promote ABI 3.0 or restore ABI 3.3.
+
 The [build-time AOT plan](../plans/aot.md) records the completed private product
 boundary and the conditions for reopening public support. This scope remains
 authoritative for the JIT and artifact-planning contracts implemented here.
