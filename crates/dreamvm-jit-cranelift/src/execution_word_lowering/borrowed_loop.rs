@@ -373,7 +373,48 @@ fn guard_targets(
     } else {
         Some(target_label(module, plan, failure_label)?)
     };
-    Ok(site.success == expected_success && site.failure == expected_failure)
+    let failure_matches = match (site.failure, expected_failure) {
+        (Some(actual), Some(expected)) => actual == expected,
+        (None, None | Some(BorrowedLoopTarget::OriginalExit)) => {
+            // Function-clause failures are normalized by the IR analyzer to
+            // an exception exit with no local target. The emitter must retain
+            // that outcome by retiring at the original source on failure.
+            has_analyzed_exception_escape(plan, site.source)
+        }
+        _ => false,
+    };
+    Ok(site.success == expected_success && failure_matches)
+}
+
+fn has_analyzed_exception_escape(
+    plan: &BorrowedLoopPlan,
+    source: dreamvm_ir::InstructionSource,
+) -> bool {
+    let Some(node) = plan
+        .execution()
+        .instructions()
+        .iter()
+        .find(|node| node.source == source)
+    else {
+        return false;
+    };
+    let mut exception_escapes = 0;
+    let mut branch_failures = 0;
+    for action in node.actions() {
+        if action.source.source() != source
+            || action.source.subsite() != dreamvm_ir::InstructionSubsite::Instruction
+        {
+            return false;
+        }
+        match &action.kind {
+            dreamvm_ir::ControlFlowEdgeKind::ExceptionEscape if action.target.is_none() => {
+                exception_escapes += 1;
+            }
+            dreamvm_ir::ControlFlowEdgeKind::BranchFailure => branch_failures += 1,
+            _ => {}
+        }
+    }
+    exception_escapes == 1 && branch_failures == 0
 }
 
 fn check_fallthrough(

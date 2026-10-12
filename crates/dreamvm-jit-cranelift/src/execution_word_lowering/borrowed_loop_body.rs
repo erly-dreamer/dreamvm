@@ -190,7 +190,11 @@ fn lower_borrowed_loop_body(
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
     let entry = builder.create_block();
     let invalid = builder.create_block();
-    let source_blocks: Vec<Block> = plan.sites().iter().map(|_| builder.create_block()).collect();
+    let source_blocks: Vec<Block> = plan
+        .sites()
+        .iter()
+        .map(|_| builder.create_block())
+        .collect();
     let mut source_calls = Vec::new();
     source_calls
         .try_reserve_exact(plan.sites().len().saturating_add(8))
@@ -563,8 +567,29 @@ fn emit_operation(
                 _ => return Err(BorrowedLoopEmitError::Unsupported),
             };
             let success = resolve_target(site.success, source_blocks, None)?;
-            let failure = resolve_target(site.failure, source_blocks, None)?;
-            builder.ins().brif(condition, success, &[], failure, &[]);
+            if matches!(site.failure, Some(BorrowedLoopTarget::Site(_))) {
+                let failure = resolve_target(site.failure, source_blocks, None)?;
+                builder.ins().brif(condition, success, &[], failure, &[]);
+            } else {
+                emit_boundary_branch(
+                    builder,
+                    condition,
+                    success,
+                    runtime,
+                    code,
+                    frame,
+                    boundary,
+                    geometry,
+                    site,
+                    before_steps,
+                    after_steps,
+                    after_fcalls,
+                    variables,
+                    NativeBorrowedLoopExit::Deopt as u32,
+                    true,
+                    source_calls,
+                )?;
+            }
         }
         BorrowedLoopOperation::Allocate { slots, live } => {
             let capacity_ok = emit_capacity_predicate(builder, frame, geometry, slots)?;
