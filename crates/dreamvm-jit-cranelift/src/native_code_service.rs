@@ -3422,9 +3422,9 @@ mod tests {
             NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
         );
         let expected = Term::Tuple(vec![
-            Term::Integer(1),
-            Term::Integer(ITERATIONS),
-            Term::Integer(ITERATIONS),
+            Term::SmallInteger(1),
+            Term::SmallInteger(ITERATIONS as u8),
+            Term::SmallInteger(ITERATIONS as u8),
         ]);
 
         let mut ordinary_bifs = BifTable::new();
