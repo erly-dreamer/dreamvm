@@ -1968,22 +1968,28 @@ checks a bounded slice from the persistent cursor and advances it when all
 checked generations remain live. Discovering expiry triggers one stable pass
 that removes all currently dead rows; repeated full live misses remain bounded,
 and successive misses eventually visit every row. This changes no row policy
-or accounting. Term-head lookup uses a derived count of admitted scoped entries
-to return in constant time while that directory is empty, including when
-integer artifacts occupy the shared slot vector. The count follows scoped entry
-admission and removal; canonical artifact identity remains in the original
-source index and each binding rechecks the exact artifact. Ready-entry lookup
-first requires the original owned
-production packet and text, then uses the module's indexed function lookup
-with exact entry-label offset and arity checks. Positive eligibility still
-comes only from that retained text's selected entry definition.
+or accounting. Term readiness checks the derived count of admitted scoped
+entries first and returns when that authoritative directory is empty, including
+when integer artifacts occupy the shared slot vector. With entries present, an
+exact-generation `NoDefinitions` row skips head discovery. `Observing` alone is
+not proof that no artifact exists: its weak row can expire and be recreated
+while the service still owns the artifact, so other states retain the exact
+head lookup. The count follows scoped entry admission and removal; canonical
+artifact identity remains in the original source index and each binding
+rechecks the exact artifact. Ready-entry lookup first requires the original
+owned production packet and text, then uses the module's indexed function
+lookup with exact entry-label offset and arity checks. Positive eligibility
+still comes only from that retained text's selected entry definition.
 
 The fixed cold directory retains a sorted occupied prefix by source, entry and
 arity, followed by vacant slots. Known lookup binary-searches that key and
 checks original weak generation only within its equal-key range. Admission
-misses compact surviving rows in place and insert in order; multiple live
-generations may retain the same key. Request outcomes use the same lookup.
-No allocation, capacity, accounting or eligibility authority changes.
+misses check the rotating expiry slice; when it finds expiry, one pass compacts
+surviving rows in place before ordered insertion. Multiple live generations may
+retain the same key. Request outcomes use the same lookup. The source-wide
+cached `NoDefinitions` check applies only to Integer ABI 2.0; term observation
+checks its exact head range. No allocation, capacity, accounting or eligibility
+authority changes.
 
 The owning default enables the selected execution bridge as the bounded
 candidate; integrated acceptance remains pending under ADR 0053. Its capability

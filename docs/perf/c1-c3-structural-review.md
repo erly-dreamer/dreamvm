@@ -1,6 +1,6 @@
 # Why C1/C3 has not recovered performance
 
-Research date: 2026-10-11.
+Research date: 2026-10-12.
 Documentation effect: maintainer research and implementation priorities.
 
 ## Judgment
@@ -11,11 +11,12 @@ does not bound the work performed around each stored word. The leading
 hypotheses concern how execution uses the selected owners: admission, semantic
 access, construction, message publication and native continuation.
 
-There is now direct evidence of an additional structural problem in the term
-JIT experiment: cold-entry admission performs substantial directory work on
-the compiler workload. Its worst refusal path can repeat indefinitely without
-making an unsupported head cheaper to bypass. More generated coverage can
-increase this cost before any generated instruction executes.
+A pre-cut profile found substantial cold-entry directory work in the term JIT
+experiment. The current service bounds expiry checks to a rotating 32-row
+slice, compacts the full prefix only after finding an expired row, returns
+early when its authoritative term-entry directory is empty, and skips the
+integer-only source-wide negative scan for term observations. A post-cut paired
+measurement is pending, so the earlier profile is not a current cost verdict.
 
 The ordinary runtime has a separate, larger recovery problem. Its compiler and
 message gaps survive many useful corrections. Broader measurements now expose
@@ -187,13 +188,18 @@ This control establishes
 neither message/application scaling nor performance acceptance, but it narrows
 the claim that none of the structural changes has reached useful consumers.
 
-## New evidence: term admission is expensive before native execution
+## Pre-cut baseline: term admission before the latest directory checks
 
 One additional diagnostic campaign uses the already frozen default and term
 executables through the unchanged Mix harness. Each product runs one complete
 rebuild/no-op pair, serially, on CPU 2 with one scheduler and no builds.
 User-cycle sampling is 99 Hz. Existing artifact-set and no-op preservation
 checks pass. Each profile reports zero lost samples.
+
+This is the pre-cut baseline. It predates the current empty-directory readiness
+return and the integer-only source-wide negative scan. The paired term
+measurement after those changes is pending, so these percentages and timings
+do not describe current admission cost.
 
 These are symbol self shares of sampled user cycles, not inclusive caller
 shares, execution counts or predicted wall-time savings:
@@ -214,47 +220,51 @@ rewriting share does not demonstrate cheaper heap operations.
 
 Disassembly annotation further distinguishes two mechanisms:
 
-- In `observe_cold_product_entry`, 87.45 percent of that function's local
-  sampled event period concentrates inside cold-row expiry compaction. After
-  an exact observation miss, this loop takes each row, checks whether its
-  generation remains alive and restores live rows. Its whole-directory
-  artifact search is another, smaller block.
-- In `term_entry_ready`, 88.64 percent of the local period concentrates at
-  the artifact-directory slot comparison. That miss search walks the fixed
-  directory even when slots are empty.
+- In the pre-cut `observe_cold_product_entry` profile, 87.45 percent of that
+  function's local sampled event period concentrates inside cold-row expiry
+  compaction. The current source runs this full pass only after its rotating
+  32-row slice finds an expired generation; the pre-cut profile does not
+  establish the distribution after the current negative-path checks.
+- In the pre-cut `term_entry_ready` profile, 88.64 percent of the local period
+  concentrates at the artifact-directory slot comparison, including empty
+  slots. The current readiness path returns from the authoritative empty
+  directory before cold-row or head lookup; a post-cut profile is pending.
 
-The source explains a particularly bad cold-observation refusal in the term
-product. Both directories have 2,048 slots in the production envelope. If
-compaction finds all cold rows live, it returns false without recording the
-new head. A later nomination of that head can repeat the complete pruning
-operation. Term probing also precedes the integer path's cheap arity/Small
-refusal, and term negative results are scoped to heads rather than rejecting
-an entire source. This expands the work and identity population presented to
-the directory.
+The current source checks a rotating 32-row weak-generation slice after an
+observation miss. It advances the cursor when that slice is live and compacts
+the full occupied prefix only after the slice finds an expired generation. A
+full live directory still refuses a new row, but a later miss checks the next
+bounded slice instead of repeating full-prefix compaction. Term observation
+uses its exact source/head/product range; the source-wide `NoDefinitions` scan
+applies only to Integer ABI 2.0.
+
+Term negative results remain scoped to exact weak generations and heads rather
+than rejecting an entire source. The readiness path returns immediately when
+the authoritative scoped-entry directory is empty. With entries present, an
+exact-generation `NoDefinitions` row skips discovery. `Observing` alone does
+not prove the artifact is absent: a cold row can expire and be recreated while
+the service still owns its artifact, so other states retain the exact lookup.
 
 That path is not the ordinary integer refusal path. Without scoped term
 control, the interpreter rejects arities outside 1..=2 and checks that every
 argument is Small before calling the integer probe. Integer cold-key lookup is
-binary, and a miss checks a rotating 32-row slice; it compacts the occupied
-prefix only when that slice finds an expired generation. Source-only residuals
-remain for eligible nominations: a saturated live directory repeats the
-bounded slice, and a proven `NoDefinitions` result causes later calls to scan
-that source's cold-row range. No ordinary caller profile establishes either
-case as material.
+binary; its cached `NoDefinitions` check remains source-wide. Term observation
+uses the exact source/head/product range and no longer runs that integer scan.
+A live full directory still checks successive bounded slices and refuses a new
+row until expiry creates space. No ordinary caller profile establishes this
+residual as material.
 
-The term profile establishes execution in the compaction block. It does not
-prove full occupancy, name the repeatedly missed heads, or distinguish
-saturation from other sources of observation misses. Concentration at one
-stack store is not a proof that that instruction's alignment is the underlying
-problem. The evidence supports keeping term admission off; it does not by
-itself justify an ordinary integer admission optimization.
+The pre-cut term profile sampled the compaction block. It did not prove full
+occupancy, name the repeatedly missed heads, or distinguish saturation from
+other sources of observation misses. The post-cut paired term measurement is
+pending. These samples do not establish current admission cost or justify an
+ordinary integer admission optimization.
 
-The same-source timing loss is 43.246 to 120.848 seconds for rebuild, 4.807 to
-7.609 for no-op, and 1.271 to 1.622 for gen_server. This admission evidence
-explains a substantial actor in the experiment's regression. It does not
-account for all of the loss. Matching the default requires a 64.2 percent
-rebuild time reduction; removing two sampled self leaves is not such a
-wall-time prediction.
+The pre-cut same-source timing loss was 43.246 to 120.848 seconds for rebuild,
+4.807 to 7.609 for no-op, and 1.271 to 1.622 for gen_server. It does not
+describe the current cut or account for all of the earlier loss. Matching the
+default in that baseline required a 64.2 percent rebuild time reduction; the
+current paired measurement must establish the effect of the bounded change.
 
 Sources: [`NativeCodeService`](../../crates/dreamvm-jit-cranelift/src/native_code_service.rs)
 (`find_term_head`, `term_entry_ready`, `observe_cold_product_entry`),
@@ -828,27 +838,29 @@ Sources: [`ModuleDispatchTable`](../../crates/dreamvm-interp/src/lib.rs)
 [`module_registry.rs`](../../crates/dreamvm-sched/src/module_registry.rs)
 (`ModulePublicationSnapshot`, `publish_code`).
 
-### P2: cold admission needs an inexpensive refusal contract
+### P2: measure the bounded term admission path
 
 Exact artifact identity, generation checks, bounded resource use and build
 terminal custody are required. Neither a full artifact search nor expiry
 compaction on every untracked call is required by those contracts.
 
-**Question:** Why do frequently nominated heads miss their observation row,
-and can refusal become stable and cheap within the existing service? First
-distinguish full-directory refusal, generation mismatch and genuinely new
-heads. Use a bounded observation of these existing branches, not an inventory
-of all modules or another compiler census. The annotation already identifies
-the expensive block; another broad hotspot hunt adds little.
+The existing service now uses the bounded 32-row rotating expiry check and
+compacts the occupied prefix only after that slice finds an expired generation.
+Term readiness returns before cold-row lookup when the authoritative term
+directory is empty. With entries present, an exact-generation
+`NoDefinitions` row skips the term-head search. `Observing` is not a negative
+artifact proof because its weak row can expire and be recreated while the
+artifact remains owned; other states keep the exact readiness lookup. Term
+observation skips the source-wide negative check that applies only to Integer
+ABI 2.0.
 
-**Likely design consequence:** move directory reclamation away from repeated
-hot refusal, preserve cheap exact negative/ready lookup, and keep the complete
-canonical artifact and activation check at positive admission. A secondary
-lookup aid must remain derived from the existing owner. Increasing the slot
-limit merely delays the same behavior and makes full scans larger.
+**Current boundary:** retain bounded expiry reclamation, exact negative and
+ready checks, and the complete canonical artifact and activation check at
+positive admission. Do not infer a new index or authority from the pre-cut
+profile. The post-cut paired term measurement is pending.
 
-**Stop condition:** after one bounded correction, rerun the affected Mix and
-gen_server comparisons on frozen source. Stop expanding this product if the
+**Stop condition:** use the current paired Mix and gen_server comparisons to
+judge this bounded admission change. Stop expanding the term product if its
 large regression remains unexplained. Do not interpret recovery to the default
 as evidence that its generated regions are profitable.
 
