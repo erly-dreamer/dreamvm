@@ -20,11 +20,31 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 pub(super) struct MixedContinuation {
     request: NativeLocalCallEntryRequest,
     binding: CodeBindingLease,
+    resume_mode: MixedResumeMode,
+}
+
+#[cfg(test)]
+impl Drop for MixedContinuation {
+    fn drop(&mut self) {
+        if self.resume_mode == MixedResumeMode::RetireBeforeBytecode {
+            record_budget_retirement();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MixedResumeMode {
+    Generated,
+    RetireBeforeBytecode,
 }
 
 impl MixedContinuation {
     pub(super) fn new(request: NativeLocalCallEntryRequest, binding: CodeBindingLease) -> Self {
-        Self { request, binding }
+        Self {
+            request,
+            binding,
+            resume_mode: MixedResumeMode::Generated,
+        }
     }
 }
 
@@ -34,13 +54,24 @@ impl SelectedNativeContinuation for MixedContinuation {
     }
 
     fn requires_process_term_context(&self) -> bool {
-        true
+        self.resume_mode == MixedResumeMode::Generated
     }
 
     fn resume_in_scope(
-        self: Box<Self>,
+        mut self: Box<Self>,
         mut scope: SelectedNativeRunScope<'_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
+        if self.resume_mode == MixedResumeMode::RetireBeforeBytecode {
+            // A budget exit has already published the exact paid source and
+            // ended its scheduler slot. Retire this generated invocation only
+            // after the next slot restores its owner, then let the ordinary
+            // Dispatcher consume the source receipt.
+            drop(scope);
+            return SelectedNativeScopedRunResult::new(
+                SelectedNativeOutcome::ContinueBytecode,
+                Some(self),
+            );
+        }
         let result = {
             let Some(artifact) = self.binding.binding.artifact.as_ref() else {
                 return SelectedNativeScopedRunResult::new(
@@ -60,6 +91,7 @@ impl SelectedNativeContinuation for MixedContinuation {
         };
         let (outcome, retained) = finish_mixed_invocation(result);
         if retained {
+            self.resume_mode = MixedResumeMode::RetireBeforeBytecode;
             SelectedNativeScopedRunResult::new(SelectedNativeOutcome::Yield(self), None)
         } else {
             SelectedNativeScopedRunResult::new(outcome, Some(self))
@@ -90,6 +122,10 @@ thread_local! {
             entries: 0,
             successful_call_exts: 0,
             last_call_ext: None,
+            budget_exits: 0,
+            last_budget_exit: None,
+            budget_retirements: 0,
+            entry_callbacks_before_budget_retirement: 0,
         })
     };
 }
@@ -112,11 +148,39 @@ fn record_entry() {
 }
 
 #[cfg(test)]
+fn record_entry_attempt() {
+    let mut observation = OBSERVATION.get();
+    if observation.budget_exits > observation.budget_retirements {
+        observation.entry_callbacks_before_budget_retirement = observation
+            .entry_callbacks_before_budget_retirement
+            .saturating_add(1);
+    }
+    OBSERVATION.set(observation);
+}
+
+#[cfg(test)]
 fn record_call_ext(receipt: (u32, bool, u32, u64, u64, u32)) {
     let mut observation = OBSERVATION.get();
     observation.successful_call_exts = observation.successful_call_exts.saturating_add(1);
     observation.last_call_ext = Some(receipt);
     OBSERVATION.set(observation);
+}
+
+#[cfg(test)]
+fn record_budget_exit(receipt: (u32, bool, u32, u32)) {
+    let mut observation = OBSERVATION.get();
+    observation.budget_exits = observation.budget_exits.saturating_add(1);
+    observation.last_budget_exit = Some(receipt);
+    OBSERVATION.set(observation);
+}
+
+#[cfg(test)]
+fn record_budget_retirement() {
+    let mut observation = OBSERVATION.get();
+    if observation.budget_exits > observation.budget_retirements {
+        observation.budget_retirements = observation.budget_retirements.saturating_add(1);
+        OBSERVATION.set(observation);
+    }
 }
 
 /// Invoke text borrowed from the exact selected artifact and generation.
@@ -257,6 +321,8 @@ fn mixed_scalar_loop_site_inner(
         if argument != packet.entry() {
             return abi::MIXED_STATUS_PROTOCOL_FAILURE;
         }
+        #[cfg(test)]
+        record_entry_attempt();
         let Ok(state) = frame.lender.entry_state(argument) else {
             return abi::MIXED_STATUS_REFUSED;
         };
@@ -280,6 +346,18 @@ fn mixed_scalar_loop_site_inner(
         state.base_stack_words,
         state.small_mask,
     ));
+    #[cfg(test)]
+    let budget_exit_receipt = (mode == abi::MIXED_MODE_BEFORE_INSTRUCTION_EXIT
+        && matches!(
+            NativeMixedScalarLoopExit::try_from(argument),
+            Ok(NativeMixedScalarLoopExit::Budget)
+        ))
+    .then_some((
+        frame.source_ordinal,
+        frame.paid_present != 0,
+        frame.paid_debit,
+        frame.slot_steps,
+    ));
     let step = match mode {
         abi::MIXED_MODE_CANONICAL_SOURCE => frame
             .lender
@@ -299,6 +377,12 @@ fn mixed_scalar_loop_site_inner(
     };
     match step {
         Ok(step) => {
+            #[cfg(test)]
+            if let Some(receipt) = budget_exit_receipt
+                && matches!(&step, NativeTermControlStep::Yield)
+            {
+                record_budget_exit(receipt);
+            }
             #[cfg(test)]
             if let Some(receipt) = call_ext_receipt
                 && matches!(&step, NativeTermControlStep::Success { .. })

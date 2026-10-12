@@ -2158,8 +2158,11 @@ borrowed scope retains move-only output and caught panic until the scheduler
 restores its borrower. Generated code carries no term words, register pointers,
 or independent roots.
 
-Implementation and performance qualification remain pending under ADR 0055.
-The acceptance law must use the real maintained BEAM fixtures and establish
-generated activity, a physical Y-frame transition with a live compound X root,
-an exact completed backedge, and one-shot pending or handoff behavior before
-the existing full-row performance gate can be considered.
+The unchanged real counter wrapper qualifies generated activity, canonical
+two-slot frame operations, completed backedges and exact effects across a
+scheduler yield. Budget exits publish the current source receipt and retire
+their generated invocation after owner restoration; they do not resume scalar
+SSA at the function entry. The same real wrapper also qualifies cold
+asynchronous nomination without a prebuilt artifact. The complete-row CPU gate
+remains unqualified under ADR 0055; these laws do not qualify performance or
+default promotion.

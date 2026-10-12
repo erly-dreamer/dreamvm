@@ -26,6 +26,10 @@ pub(super) struct MixedScalarLoopObservation {
     pub(super) entries: u64,
     pub(super) successful_call_exts: u64,
     pub(super) last_call_ext: Option<(u32, bool, u32, u64, u64, u32)>,
+    pub(super) budget_exits: u64,
+    pub(super) last_budget_exit: Option<(u32, bool, u32, u32)>,
+    pub(super) budget_retirements: u64,
+    pub(super) entry_callbacks_before_budget_retirement: u64,
 }
 
 #[cfg(all(test, feature = "scoped-term-control-jit"))]

@@ -4239,8 +4239,14 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "scoped-term-control-jit")]
-    #[test]
-    fn real_scheduler_mixed_counter_loop_runs_generated_sources_and_canonical_effects() {
+    fn run_real_scheduler_mixed_counter_case(
+        per_worker: i32,
+        prebuild: bool,
+    ) -> (
+        execution_word_invocation::MixedScalarLoopObservation,
+        Option<u64>,
+    ) {
+        use dreamvm_ir::Register;
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
 
@@ -4285,24 +4291,89 @@ mod tests {
             })
             .expect("original counters:add/3 CallExt source");
         assert_eq!(mixed_plan.call_ext_sites(), 1);
+        let call_site = mixed_plan.sites()[call_ext_ordinal as usize];
         assert_eq!(
-            mixed_plan.sites()[call_ext_ordinal as usize].frame_before,
+            call_site.frame_before,
             dreamvm_ir::FrameState::Open { slots: 2 },
             "the canonical compound call executes with the original two-slot frame"
         );
+        assert!(
+            call_site.initialized_before.contains(Register::Y(0))
+                && call_site.initialized_before.contains(Register::Y(1)),
+            "both physical Y roots are initialized before counters:add/3"
+        );
+        let term_sites = mixed_plan.term_control().sites();
+        let allocate_ordinal = term_sites
+            .iter()
+            .position(|site| {
+                matches!(
+                    site.flow,
+                    dreamvm_native_statepoint::TermControlFlow::Operation {
+                        operation: dreamvm_native_statepoint::TermControlOperation::Allocate,
+                        ..
+                    }
+                )
+            })
+            .expect("original two-slot Allocate source");
+        let allocate_site = mixed_plan.sites()[allocate_ordinal];
+        assert_eq!(allocate_site.frame_before, dreamvm_ir::FrameState::NoFrame);
+        let allocate_instruction =
+            &module.instructions[term_sites[allocate_ordinal].source.offset.index()];
+        let dreamvm_ir::Instruction::Allocate { stack_need, .. } = allocate_instruction else {
+            panic!("the selected original source is Allocate")
+        };
+        assert_eq!(*stack_need, 2, "the pinned source opens two Y slots");
+        let allocated = allocate_site.success.expect("Allocate successor frame");
+        assert_eq!(allocated.frame, dreamvm_ir::FrameState::Open { slots: 2 });
+        assert!(!allocated.initialized.contains(Register::Y(0)));
+        assert!(!allocated.initialized.contains(Register::Y(1)));
+        let deallocate_ordinal = term_sites
+            .iter()
+            .position(|site| {
+                matches!(
+                    site.flow,
+                    dreamvm_native_statepoint::TermControlFlow::Operation {
+                        operation: dreamvm_native_statepoint::TermControlOperation::Deallocate,
+                        ..
+                    }
+                )
+            })
+            .expect("original two-slot Deallocate source");
+        let deallocate_site = mixed_plan.sites()[deallocate_ordinal];
+        assert_eq!(
+            deallocate_site.frame_before,
+            dreamvm_ir::FrameState::Open { slots: 2 }
+        );
+        let deallocate_instruction =
+            &module.instructions[term_sites[deallocate_ordinal].source.offset.index()];
+        let dreamvm_ir::Instruction::Deallocate { n } = deallocate_instruction else {
+            panic!("the selected original source is Deallocate")
+        };
+        assert_eq!(*n, 2, "the original close retires both Y slots");
+        assert_eq!(
+            deallocate_site
+                .success
+                .expect("Deallocate successor frame")
+                .frame,
+            dreamvm_ir::FrameState::NoFrame
+        );
 
         let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
-        let service = provider.upgrade().expect("original service owner");
-        let waiter = pending(service.request_mixed_scalar_loop_head(
-            &module,
-            entry_ip,
-            head.arity,
-            &bifs,
-            declaration(plan.limits()),
-        ));
-        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-        drop(waiter);
-        drop(service);
+        if prebuild {
+            let service = provider.upgrade().expect("original service owner");
+            let waiter = pending(service.request_mixed_scalar_loop_head(
+                &module,
+                entry_ip,
+                head.arity,
+                &bifs,
+                declaration(plan.limits()),
+            ));
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+            drop(service);
+        } else {
+            drop(provider);
+        }
 
         let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
             std::iter::empty::<(String, String)>(),
@@ -4315,10 +4386,8 @@ mod tests {
         )
         .expect("original scheduler construction");
         for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
-            let module = lowered_fixture_module(
-                name,
-                scheduler.arc_environment().bifs.bif_table.as_ref(),
-            );
+            let module =
+                lowered_fixture_module(name, scheduler.arc_environment().bifs.bif_table.as_ref());
             scheduler
                 .activate_portable_module(module)
                 .expect("activate pinned OTP runtime dependency");
@@ -4328,7 +4397,7 @@ mod tests {
             .expect("original counter module publication");
         let run = scheduler.atom_table().intern("run").expect("run atom");
         let entry = scheduler
-            .prepare_selected_direct_entry(run, &[Term::Integer(1), Term::Integer(3)])
+            .prepare_selected_direct_entry(run, &[Term::Integer(1), Term::Integer(per_worker)])
             .expect("real counter workload entry");
         let pid = scheduler
             .try_spawn_activated_boot_driver(Arc::clone(&activated), entry)
@@ -4336,16 +4405,36 @@ mod tests {
 
         execution_word_invocation::mixed_scalar_loop_observation_reset();
         let mut finished = false;
+        let mut partial_effects_at_yield = None;
         for _ in 0..10000 {
             match scheduler.run_one() {
+                RunResult::Yielded(_) => {
+                    let observation =
+                        execution_word_invocation::mixed_scalar_loop_observation_snapshot();
+                    if partial_effects_at_yield.is_none()
+                        && observation.entries > 0
+                        && observation.successful_call_exts > 0
+                        && observation.successful_call_exts < per_worker as u64
+                    {
+                        partial_effects_at_yield = Some(observation.successful_call_exts);
+                    }
+                }
                 RunResult::Exited(owner, reason, value) if owner == pid => {
                     assert!(matches!(reason, SchedulerExitReason::Normal));
                     assert_eq!(
                         dreamvm_etf::owned_to_etf(value).expect("counter workload result"),
                         Term::Tuple(vec![
                             Term::SmallInteger(1),
-                            Term::SmallInteger(3),
-                            Term::SmallInteger(3),
+                            if per_worker <= i32::from(u8::MAX) {
+                                Term::SmallInteger(per_worker as u8)
+                            } else {
+                                Term::Integer(per_worker)
+                            },
+                            if per_worker <= i32::from(u8::MAX) {
+                                Term::SmallInteger(per_worker as u8)
+                            } else {
+                                Term::Integer(per_worker)
+                            },
                         ])
                     );
                     finished = true;
@@ -4369,13 +4458,14 @@ mod tests {
         assert!(finished, "original scheduler step bound");
 
         let observation = execution_word_invocation::mixed_scalar_loop_observation_snapshot();
-        assert_eq!(
-            observation.entries, 1,
-            "the complete add_loop/2 body stays in one generated entry: {observation:?}"
+        assert!(
+            observation.entries > 0,
+            "the original add_loop/2 body enters generated code: {observation:?}"
         );
-        assert_eq!(
-            observation.successful_call_exts, 3,
-            "each original counters:add/3 effect completes once across the generated backedge: {observation:?}"
+        assert!(
+            observation.successful_call_exts > 0
+                && observation.successful_call_exts <= per_worker as u64,
+            "generated CallExt effects do not exceed the exact workload result; remaining effects may complete on ordinary fallback: {observation:?}"
         );
         let (source_ordinal, paid_present, paid_debit, _, _, small_mask) = observation
             .last_call_ext
@@ -4395,6 +4485,52 @@ mod tests {
             small_mask & (1 << 3),
             0,
             "the compound counter reference in Y1 is not misclassified as Small"
+        );
+        if observation.budget_exits > 0 {
+            let (ordinal, paid_present, paid_debit, _slot_steps) = observation
+                .last_budget_exit
+                .expect("published budget exit has its exact source receipt");
+            let site = term_sites
+                .get(ordinal as usize)
+                .expect("budget receipt names a planned source");
+            assert!(paid_present, "budget exit keeps the source's paid phase");
+            assert_eq!(paid_debit, site.opcode_debit);
+        }
+        (observation, partial_effects_at_yield)
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[test]
+    fn real_scheduler_mixed_counter_loop_runs_generated_sources_and_canonical_effects() {
+        let (short, short_yield) = run_real_scheduler_mixed_counter_case(3, true);
+        assert_eq!(
+            short.entries, 1,
+            "prebuilt short case enters once: {short:?}"
+        );
+        assert_eq!(short.successful_call_exts, 3);
+        assert_eq!(short_yield, None);
+        assert_eq!(short.budget_exits, 0);
+
+        let (long, partial_effects_at_yield) = run_real_scheduler_mixed_counter_case(20_000, false);
+        let partial_effects_at_yield = partial_effects_at_yield
+            .expect("cold-nominated loop yields after generated effects before completion");
+        assert!(partial_effects_at_yield < 20_000);
+        assert!(
+            long.entries > 0,
+            "cold nomination reaches generated code: {long:?}"
+        );
+        assert!(
+            long.budget_exits > 0,
+            "large loop reaches a paid budget exit: {long:?}"
+        );
+        assert_eq!(
+            long.budget_exits, long.budget_retirements,
+            "each budget continuation retires after its restored-owner boundary: {long:?}"
+        );
+        assert_eq!(
+            long.entry_callbacks_before_budget_retirement, 0,
+            "no generated entry callback reenters a budgeted activation before retirement: {long:?}"
         );
     }
 
