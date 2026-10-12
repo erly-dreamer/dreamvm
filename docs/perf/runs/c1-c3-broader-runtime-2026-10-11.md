@@ -151,14 +151,15 @@ Sources: [`subsys_counters.erl`](../../../crates/dreamvm-test-fixtures/sources/s
 [`compiler.rs`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs)
 and [`counters.rs`](../../../crates/dreamvm-bif-erlang/src/counters.rs).
 
-### Current counter callers
+### Earlier counter caller capture
 
-The one-scheduler frame-pointer diagnostic contains 2,578 samples and the
-correct aggregate answer. External-call dispatch is 20.93 percent inclusive;
-kernel invocation/installation is a separate 23.98-percent branch. The
+This earlier one-scheduler frame-pointer diagnostic contains 2,578 samples
+and the correct aggregate answer. Its source predates the current BIF term
+reader path below. External-call dispatch is 20.93 percent inclusive; kernel
+invocation/installation is a separate 23.98-percent branch. The
 `counters:add` dispatch is 11.74 percent inside installation, with retained
 argument projection at 8.84 percent inside the BIF. These nested shares must
-not be added.
+not be added or carried forward as current-source attribution.
 
 The body freshly projects two integer arguments and qualifies the backend and
 magic-reference handle before one atomic update and an `ok` result. Its shim
@@ -411,12 +412,14 @@ The raw profile, saved binary, build output, command, stdout, stderr and
 `perf` reports remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-term-control-fp-836bcb6b0/`.
 
-### Current append callers
+### Earlier append caller capture
 
-A separate same-source release with `RUSTFLAGS='-C force-frame-pointers=yes'`
-recovers useful ordinary Rust caller chains. It is a diagnostic build, not
-the executable used for the comparison above. A 99 Hz user-cycle recording
-contains 2,542 samples, zero lost samples and the correct `[0]` answer.
+A separate earlier same-source release with
+`RUSTFLAGS='-C force-frame-pointers=yes'` recovers useful ordinary Rust caller
+chains. Its source predates the current BIF term reader path below. It is a
+diagnostic build, not the executable used for the comparison above. A 99 Hz
+user-cycle recording contains 2,542 samples, zero lost samples and the
+correct `[0]` answer.
 
 | Sampled path | Inclusive share | What it includes |
 | --- | ---: | --- |
@@ -459,6 +462,69 @@ Sources: [`stdlib.rs`](../../../crates/dreamvm-bif-erlang/src/stdlib.rs)
 (`finish_resident_stateless_bif_replay_with_lender`) and
 [`run_loop/mod.rs`](../../../crates/dreamvm-sched/src/run_loop/mod.rs)
 (`ResidentSourceRetirementRequired`, `drive_same_beam_slot`).
+
+### Current-source BIF term-reader callers, 2026-10-12
+
+A release diagnostic was built from Rust checkout
+`8603129925ea00d9f4593b6ba55242a963620fd6`, with the default release profile
+and only `RUSTFLAGS='-C force-frame-pointers=yes'`. The binary SHA-256 is
+`08be461910c0a1d8c3a0cb926628d9509bfd15bc671cc2d26fc1c342875e7a51`; its
+Build ID is `dc01d3f295c6926b93044a3c033f540e6b09c66d`. This is a diagnostic
+binary, not a timing candidate. The current BIF argument path differs from
+the saved older profile binary, so that binary was not reused.
+
+Each workload was recorded once at 99 Hz for user cycles with frame-pointer
+call chains, pinned to CPU 2 and one scheduler. The shared-counter run used
+`subsys_counters:run(4,3000000)` and produced `{4,3000000,12000000}` in both
+DREAM and pinned OTP 29.0.5. It contains 1,805 samples with none lost. The
+append run used `callext_bif_loop:run/2` with `5000000` and `[0]`; DREAM and
+OTP both returned `[0]`. It contains 587 samples with none lost. The fixture
+hashes are `def6d2a80d8503e5137f57ae8d137d0e2f0544b71c2f3eb86c73e2d12ba29b5a`
+for `subsys_counters.beam` and
+`b58b464958df29151758a0b83cdab7d85346e6ea07053d6bf91c8af70439ed04` for
+`callext_bif_loop.beam`.
+
+| Workload and sampled route | Inclusive | Self |
+| --- | ---: | ---: |
+| Counter: `ProcessTermContext::with_term_ref` | 22.74% | 0.00% |
+| Counter: `RegionSetOwner::with_owner_term_ref` | 22.41% | 6.65% |
+| Counter: `BifArgs` visitor | 9.64% | 0.00% |
+| Counter: `BifTable::dispatch` / `counters:add` shim | 16.79% / 16.57% | 0.22% / 0.34% |
+| Append: `ProcessTermContext::with_term_ref` | 20.48% | 0.35% |
+| Append: `RegionSetOwner::with_owner_term_ref` | 19.60% | 11.11% |
+| Append: `BifArgs` visitor | 2.52% | 0.00% |
+| Append: `BifTable::dispatch` / append shim | 7.67% / 7.02% | 0.53% / 0.70% |
+
+The BIF shim and argument visitor are only part of the term-reader totals.
+The same reader is called by interpreter lexical operations, including
+selected arithmetic order, operand-class, and equality checks. That explains
+why `ProcessTermContext::with_term_ref` exceeds `BifTable::dispatch` in both
+captures. In append, the caller tree includes `selected_equality` at 8.97%,
+`selected_operand_class` at 4.85%, and `selected_arithmetic_order` at 4.15%;
+these are instruction callers within the same sample population, not extra
+term-reader costs to add. The counter caller tree includes
+`selected_equality` at 1.74% and `selected_native_local_call_entry` at 0.67%.
+For the counter, the owner-reader tree also includes tuple
+projection (6.11% and 3.36%), external-descriptor validation (3.08%, including
+`LiveB5Source::validate_external` at 1.57%), lexical magic-reference downcast
+(2.97%, including `Atom::known` at 2.35%), and decoded-owner validation
+(1.38%, including `LiveB5Source::direct_coordinate` at 1.34%). For append,
+its tree includes the BIF argument visitor at 2.52%, lexical operand closures
+at 2.40%, 1.52%, and 0.70%, plus decoded-owner validation and direct
+coordinate lookup at 0.82%.
+
+The source path uses `LiveB5Source::open_region_set_detach` inside
+`with_owner_term_ref`. No distinct reader-open share was recovered, and these
+samples do not establish full directory preparation. The owner-reader self
+percentages cannot be attributed solely to opening the source. Inclusive rows
+contain their descendants and overlap; do not sum these shares. These profiles
+locate current callers and source-projection work, but make no timing or
+savings claim. The old 11.74% counter-dispatch and 8.84% projection figures
+above describe the earlier source only.
+
+The binary, build output, exact commands, answers, fixture hashes, perf data,
+and self/inclusive reports remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-current-bif-counter-append-fp-8603129925-20261012/`.
 
 ## Binary parser: bounded diagnostic, full row still unqualified
 
