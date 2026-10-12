@@ -305,9 +305,16 @@ fn replace_placeholder_with_local_call(
     instruction: cranelift_codegen::ir::Inst,
     target: cranelift_module::FuncId,
 ) -> Result<(), &'static str> {
-    let InstructionData::CallIndirect { args, .. } = context.func.dfg.insts[instruction] else {
+    let InstructionData::CallIndirect { mut args, .. } = context.func.dfg.insts[instruction] else {
         return Err("placeholder is not an indirect call");
     };
+    // CallIndirect stores its callee as args[0]. A direct Call stores only
+    // the function's ABI arguments, so remove that value when binding this
+    // placeholder to the graph's local definition.
+    if args.len(&context.func.dfg.value_lists) == 0 {
+        return Err("indirect call placeholder has no callee operand");
+    }
+    args.remove(0, &mut context.func.dfg.value_lists);
     let func_ref = object.declare_func_in_func(target, &mut context.func);
     context.func.dfg.insts[instruction] = InstructionData::Call {
         opcode: Opcode::Call,
