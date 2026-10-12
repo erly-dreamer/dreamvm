@@ -67,10 +67,16 @@ to generated code. An Allocate or Deallocate and any term Move that is not a
 proven SSA alias executes the exact source through a sealed site thunk. The
 thunk checks source ordinal, current IP, debit phase and expected pre-frame,
 invokes the existing canonical operation, then checks the exact successor
-and post-frame extent and initialization. In particular, a Move from X1 to
-Y0 can proceed only after the canonical Allocate has established Y0;
-generated code never infers a Y base or indexes a frame that is not yet
-present.
+and post-frame extent and initialization. The frame join checks both the
+relative Y-top watermark and the source-defined stack-word delta. The adapter
+captures `base_y_top` and `base_stack_words` at admission. Under the current
+single-frame plan, `NoFrame` requires those baselines and `Open { slots: n }`
+requires checked `base_y_top + n` and `base_stack_words + n + 1`. Canonical
+Allocate performs its original reservation and Nil initialization; canonical
+Deallocate performs the original scrub and watermark restoration. In
+particular, a Move from X1 to Y0 can proceed only after the canonical Allocate
+has established and initialized Y0; generated code never infers a Y base or
+indexes a frame that is not yet present.
 
 Before CallExt, and before any pressure check or source operation that may
 collect, hand off or leave the region, every live SSA Small is written back to
