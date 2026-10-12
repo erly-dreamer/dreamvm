@@ -1454,13 +1454,13 @@ counterfactual manifest remain outside Git under
 The final green Clippy logs are `jit-clippy-default-final.log` and
 `jit-clippy-scoped-final.log` in that directory.
 
-### Scoped counter-loop identity boundary, 2026-10-12
+### Scoped counter-loop qualification, 2026-10-12
 
-Three focused `dreamvm-native-code` unit laws passed: the product identity
-law checks ABI 3.2, artifact tag 5, and continued rejection of tag 4; the
-persistent-key law checks its separate plan and layout commitments and
-canonical decoding; the legacy-role law injects each new counter-loop role
-into a legacy manifest and confirms rejection by both graph validators and
+Three focused `dreamvm-native-code` unit laws passed. The product identity
+law checked ABI 3.2, artifact tag 5, and continued rejection of tag 4. The
+persistent-key law checked its separate plan and layout commitments and
+canonical decoding. The legacy-role law injected each new counter-loop role
+into a legacy manifest and confirmed rejection by both graph validators and
 complete legacy validation. Fresh Luna review confirmed the legacy
 foreign-role boundary. The selected command was
 `cargo nextest run -p dreamvm-native-code --lib` with
@@ -1469,18 +1469,30 @@ foreign-role boundary. The selected command was
 and `manifest::tests::legacy_product_rejects_scoped_counter_loop_roles`.
 Three tests passed and 77 were skipped.
 
-This qualifies the persistent identity and role boundary only. It does not
-qualify counter-loop execution, runtime admission, performance, or the new
+These laws qualified the persistent identity and role boundary only. They did
+not qualify counter-loop execution, runtime admission, performance, or the
 product as a whole. The focused test log remains outside Git at
 `/home/devuser/dream-main-disk/tmp/luna-counter-loop-product-identity-20261012/nextest.log`.
 
-The source-plan producer also passes its narrow library compile and two
-fixture-backed laws, `maintained_counter_loop_seals_complete_source_and_virtual_frame`
-and `counter_loop_rejects_wrong_function_or_arithmetic_identity`. Both load
-the committed `subsys_counters` BEAM; two tests passed and 31 were skipped.
-The compile exposed that `dreamvm_ir::BifRef` is private, so the plan API now
-uses the canonical `dreamvm_term::BifRef` type through a direct dependency.
-These checks qualify source-plan construction from that fixture only. They do
-not exercise generated code, runtime admission, execution, or performance.
+The source-plan producer's narrow library compile and two fixture-backed laws,
+`maintained_counter_loop_seals_complete_source_and_virtual_frame` and
+`counter_loop_rejects_wrong_function_or_arithmetic_identity`, also passed.
+Both load the committed `subsys_counters` BEAM; two tests passed and 31 were
+skipped. The compile exposed that `dreamvm_ir::BifRef` is private, so the plan
+API used the canonical `dreamvm_term::BifRef` type through a direct dependency.
+These checks qualified source-plan construction from that fixture only. They
+did not exercise generated code, runtime admission, execution, or performance.
 The library check and focused test logs remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-counter-loop-statepoint-20261012/`.
+
+The scheduled runtime attempt was recorded at checkpoint `d80ccd27e`. Its
+ordinary control returned `{1, 8, 8}`. The candidate raised
+`MalformedLexicalOperand` at BEAM instruction 47 on `Move X1 -> Y0`, before any
+selected `counters:add/3` callsite event. Entry events were not instrumented, so
+the result does not establish whether generated entry was reached. The earlier
+identity and source-plan checks did not prove runtime execution. The semantic
+gate failed; no CPU comparison or CPU claim followed. The ABI 3.2 product and
+source plan were deleted; see
+[ADR 0054](../../decisions/0054-scoped-term-control-native-product.md). The
+focused diagnostic remains outside Git at
+`/home/devuser/dream-main-disk/tmp/nextest-counter-loop-scheduler-d80ccd27e.log`.
