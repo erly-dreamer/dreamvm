@@ -9,9 +9,9 @@
 use std::collections::VecDeque;
 
 use dreamvm_ir::{
-    CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, ExecutionInstruction, FrameState,
-    FunctionIr, Instruction, InstructionOffset, InstructionReachability, InstructionSource,
-    InstructionSubsite, ModuleAtomIndex, ModuleValue, Operand, Register,
+    CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, FrameState, FunctionIr, Instruction,
+    InstructionOffset, InstructionReachability, InstructionSource, InstructionSubsite,
+    ModuleAtomIndex, ModuleValue, Operand, Register,
 };
 use dreamvm_term::BifSymbolizer;
 use sha2::{Digest, Sha256};
@@ -284,7 +284,11 @@ impl PreparedEffectLoopPlan {
             .tail_arguments
             .len()
             .checked_mul(core::mem::size_of::<PreparedEffectLoopValue>())?;
-        let target = self.call_target.module.len().checked_add(self.call_target.function.len())?;
+        let target = self
+            .call_target
+            .module
+            .len()
+            .checked_add(self.call_target.function.len())?;
         let execution = crate::integer_recursion_before_instruction::execution_retained_heap_bytes(
             &self.execution,
         )?;
@@ -368,7 +372,10 @@ fn prepare_plan(
             }
         };
         if state.active_handler.is_some()
-            || !matches!(state.frame, FrameState::NoFrame | FrameState::Open { slots: 1 | 2 })
+            || !matches!(
+                state.frame,
+                FrameState::NoFrame | FrameState::Open { slots: 1 | 2 }
+            )
         {
             return Err(PreparedEffectLoopRejection::Unsupported);
         }
@@ -391,7 +398,8 @@ fn prepare_plan(
         {
             return Err(PreparedEffectLoopRejection::Unsupported);
         }
-        let ordinal = u32::try_from(sites.len()).map_err(|_| PreparedEffectLoopRejection::Storage)?;
+        let ordinal =
+            u32::try_from(sites.len()).map_err(|_| PreparedEffectLoopRejection::Storage)?;
         let local = node
             .source
             .offset
@@ -431,7 +439,6 @@ fn prepare_plan(
             .map(PreparedEffectLoopTarget::Site)
             .ok_or(PreparedEffectLoopRejection::Semantic)
     };
-    let mut ordinal = 0usize;
     for node in execution
         .instructions()
         .iter()
@@ -443,7 +450,8 @@ fn prepare_plan(
         else {
             continue;
         };
-        ordinal = usize::try_from(site_ordinal).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
+        let ordinal =
+            usize::try_from(site_ordinal).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
         let site = sites
             .get_mut(ordinal)
             .ok_or(PreparedEffectLoopRejection::Semantic)?;
@@ -473,18 +481,23 @@ fn prepare_plan(
                 Some(_) => Some(PreparedEffectLoopTarget::OriginalExit),
                 None => None,
             };
-            match action.kind {
+            match &action.kind {
                 ControlFlowEdgeKind::FallThrough
                 | ControlFlowEdgeKind::Jump
                 | ControlFlowEdgeKind::CallReturn { .. }
                 | ControlFlowEdgeKind::Resume {
                     kind: dreamvm_ir::ResumeKind::RuntimeCompletion,
                 } => set_edge(&mut site.success, target)?,
-                ControlFlowEdgeKind::BranchFailure => {
-                    set_edge(&mut site.failure, Some(target.unwrap_or(PreparedEffectLoopTarget::OriginalExit)))?
-                }
-                ControlFlowEdgeKind::ExceptionEscape => {
-                    set_edge(&mut site.failure, Some(PreparedEffectLoopTarget::OriginalExit))?
+                ControlFlowEdgeKind::BranchFailure => set_edge(
+                    &mut site.failure,
+                    Some(target.unwrap_or(PreparedEffectLoopTarget::OriginalExit)),
+                )?,
+                ControlFlowEdgeKind::ExceptionEscape => set_edge(
+                    &mut site.failure,
+                    Some(PreparedEffectLoopTarget::OriginalExit),
+                )?,
+                ControlFlowEdgeKind::ExceptionToHandler { .. } => {
+                    return Err(PreparedEffectLoopRejection::Unsupported);
                 }
                 ControlFlowEdgeKind::Return
                 | ControlFlowEdgeKind::TailTransfer { .. }
@@ -500,7 +513,7 @@ fn prepare_plan(
     let PreparedEffectLoopTarget::Site(entry) = entry else {
         return Err(PreparedEffectLoopRejection::Semantic);
     };
-    let shape = find_shape(
+    let mut shape = find_shape(
         module,
         canonical_function,
         entry_ip,
@@ -508,12 +521,9 @@ fn prepare_plan(
         &source_instructions,
         symbolizer,
     )?;
-    let (registers, tail_arguments) = derive_register_roles(
-        canonical_function,
-        &sites,
-        &source_instructions,
-        shape,
-    )?;
+    let (registers, tail_arguments, resource_argument) =
+        derive_register_roles(canonical_function, &sites, &source_instructions, shape)?;
+    shape.resource_argument = resource_argument;
     for (site, state) in sites.iter_mut().zip(registers) {
         site.registers_before = state.ok_or(PreparedEffectLoopRejection::Initialization)?;
     }
@@ -522,7 +532,8 @@ fn prepare_plan(
     let call_site = sites
         .get(shape.effect_call as usize)
         .ok_or(PreparedEffectLoopRejection::Semantic)?;
-    let Instruction::CallExt { arity, dest } = source_instructions[shape.effect_call as usize] else {
+    let Instruction::CallExt { arity, dest } = source_instructions[shape.effect_call as usize]
+    else {
         return Err(PreparedEffectLoopRejection::Semantic);
     };
     let source_module = module
@@ -560,9 +571,7 @@ fn prepare_plan(
 
 fn register_slot(register: Register) -> Option<usize> {
     match register {
-        Register::X(index) if usize::from(index) < X_REGISTER_LIMIT => {
-            Some(usize::from(index))
-        }
+        Register::X(index) if usize::from(index) < X_REGISTER_LIMIT => Some(usize::from(index)),
         Register::Y(index) if usize::from(index) < Y_REGISTER_LIMIT => {
             Some(X_REGISTER_LIMIT + usize::from(index))
         }
@@ -655,17 +664,19 @@ fn find_shape(
     for (index, (site, instruction)) in sites.iter().zip(instructions).enumerate() {
         match (site.operation, *instruction) {
             (PreparedEffectLoopOperation::Allocate, Instruction::Allocate { stack_need, live }) => {
-                if stack_need != 2 || live > 16 || allocate.replace(site.ordinal).is_some() {
+                if *stack_need != 2 || *live > 16 || allocate.replace(site.ordinal).is_some() {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
-                frame_slots = Some(stack_need);
+                frame_slots = Some(*stack_need);
             }
             (PreparedEffectLoopOperation::CallExt, Instruction::CallExt { arity, dest }) => {
                 effect_count += 1;
-                if arity != 3 || dest.arity != arity || dest.process_bif_index().is_some() {
+                if *arity != 3 || dest.arity != *arity || dest.process_bif_index().is_some() {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
-                let bif = dest.bif_ref().ok_or(PreparedEffectLoopRejection::BifIdentity)?;
+                let bif = dest
+                    .bif_ref()
+                    .ok_or(PreparedEffectLoopRejection::BifIdentity)?;
                 let mfa = symbolizer
                     .symbolize_bif(bif)
                     .ok_or(PreparedEffectLoopRejection::BifIdentity)?;
@@ -677,7 +688,7 @@ fn find_shape(
                     .ok_or(PreparedEffectLoopRejection::Semantic)?;
                 if mfa.module != *source_module
                     || mfa.function != *source_function
-                    || mfa.arity != arity
+                    || mfa.arity != *arity
                 {
                     return Err(PreparedEffectLoopRejection::BifIdentity);
                 }
@@ -690,12 +701,15 @@ fn find_shape(
                 Instruction::GcBif2 { bif, a, b, dst, .. },
             ) => {
                 let mfa = symbolizer
-                    .symbolize_bif(bif)
+                    .symbolize_bif(*bif)
                     .ok_or(PreparedEffectLoopRejection::BifIdentity)?;
                 if mfa.module.as_str() != "erlang"
                     || mfa.function.as_str() != "-"
                     || mfa.arity != 2
-                    || !matches!(a, Operand::Register(Register::Y(_)) | Operand::Register(Register::X(_)))
+                    || !matches!(
+                        a,
+                        Operand::Register(Register::Y(_)) | Operand::Register(Register::X(_))
+                    )
                     || !matches!(b, Operand::Literal(value) if **value == ModuleValue::Small(1))
                 {
                     return Err(PreparedEffectLoopRejection::Unsupported);
@@ -708,7 +722,7 @@ fn find_shape(
                 }
             }
             (PreparedEffectLoopOperation::Deallocate, Instruction::Deallocate { n }) => {
-                if n != 2
+                if *n != 2
                     || site.pre_frame != (FrameState::Open { slots: 2 })
                     || deallocate.replace(site.ordinal).is_some()
                 {
@@ -722,17 +736,25 @@ fn find_shape(
                     .copied()
                     .ok_or(PreparedEffectLoopRejection::Semantic)?;
                 if target != entry_ip
-                    || arity != function.arity
+                    || *arity != function.arity
                     || site.pre_frame != FrameState::NoFrame
                     || !module.is_source_atomic_tail_call_deallocation(
-                        site.source.offset.index().checked_sub(1).ok_or(PreparedEffectLoopRejection::Semantic)?,
+                        site.source
+                            .offset
+                            .index()
+                            .checked_sub(1)
+                            .ok_or(PreparedEffectLoopRejection::Semantic)?,
                     )
                 {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
-                let prior = index.checked_sub(1).ok_or(PreparedEffectLoopRejection::Unsupported)?;
-                if !matches!(instructions.get(prior), Some(Instruction::Deallocate { n: 2 }))
-                    || backedge.replace(site.ordinal).is_some()
+                let prior = index
+                    .checked_sub(1)
+                    .ok_or(PreparedEffectLoopRejection::Unsupported)?;
+                if !matches!(
+                    instructions.get(prior),
+                    Some(Instruction::Deallocate { n: 2 })
+                ) || backedge.replace(site.ordinal).is_some()
                 {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
@@ -743,18 +765,24 @@ fn find_shape(
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
             }
-            (PreparedEffectLoopOperation::Guard(PreparedEffectLoopGuard::IsEqExact), Instruction::IsEqExact { a, b, .. }) => {
+            (
+                PreparedEffectLoopOperation::Guard(PreparedEffectLoopGuard::IsEqExact),
+                Instruction::IsEqExact { a, b, .. },
+            ) => {
                 let zero_guard = match (a, b) {
                     (Operand::Register(Register::X(index)), Operand::Literal(value))
                     | (Operand::Literal(value), Operand::Register(Register::X(index)))
-                        if **value == ModuleValue::Small(0) => Some(index),
+                        if **value == ModuleValue::Small(0) =>
+                    {
+                        Some(index)
+                    }
                     _ => None,
                 };
                 if let Some(argument) = zero_guard {
                     if entry_guard.replace(site.ordinal).is_some() {
                         return Err(PreparedEffectLoopRejection::Unsupported);
                     }
-                    count_argument = Some(argument);
+                    count_argument = Some(*argument);
                 }
             }
             (_, Instruction::Move { .. })
@@ -790,10 +818,30 @@ fn find_shape(
     let loop_edge = guard.failure.ok_or(PreparedEffectLoopRejection::Semantic)?;
     if !reaches(sites, base_edge, base_return, None)
         || !reaches(sites, loop_edge, allocate, Some(backedge))
-        || !reaches(sites, PreparedEffectLoopTarget::Site(allocate), effect_call, Some(backedge))
-        || !reaches(sites, PreparedEffectLoopTarget::Site(effect_call), small_decrement, Some(backedge))
-        || !reaches(sites, PreparedEffectLoopTarget::Site(small_decrement), deallocate, Some(backedge))
-        || !reaches(sites, PreparedEffectLoopTarget::Site(deallocate), backedge, Some(backedge))
+        || !reaches(
+            sites,
+            PreparedEffectLoopTarget::Site(allocate),
+            effect_call,
+            Some(backedge),
+        )
+        || !reaches(
+            sites,
+            PreparedEffectLoopTarget::Site(effect_call),
+            small_decrement,
+            Some(backedge),
+        )
+        || !reaches(
+            sites,
+            PreparedEffectLoopTarget::Site(small_decrement),
+            deallocate,
+            Some(backedge),
+        )
+        || !reaches(
+            sites,
+            PreparedEffectLoopTarget::Site(deallocate),
+            backedge,
+            Some(backedge),
+        )
     {
         return Err(PreparedEffectLoopRejection::Unsupported);
     }
@@ -861,35 +909,62 @@ fn derive_register_roles(
     sites: &[PreparedEffectLoopSite],
     instructions: &[&Instruction],
     shape: PreparedEffectLoopShape,
-) -> Result<(Vec<Option<PreparedEffectLoopRegisterState>>, Vec<PreparedEffectLoopValue>), PreparedEffectLoopRejection> {
+) -> Result<
+    (
+        Vec<Option<PreparedEffectLoopRegisterState>>,
+        Vec<PreparedEffectLoopValue>,
+        u16,
+    ),
+    PreparedEffectLoopRejection,
+> {
     let mut states = vec![None; sites.len()];
-    let mut entry = PreparedEffectLoopRegisterState { values: [None; REGISTER_COUNT] };
+    let mut entry = PreparedEffectLoopRegisterState {
+        values: [None; REGISTER_COUNT],
+    };
     for index in 0..function.arity {
-        if !entry.set(Register::X(u16::try_from(index).map_err(|_| PreparedEffectLoopRejection::Unsupported)?), Some(PreparedEffectLoopValue::Argument(u16::try_from(index).map_err(|_| PreparedEffectLoopRejection::Unsupported)?))) {
+        if !entry.set(
+            Register::X(
+                u16::try_from(index).map_err(|_| PreparedEffectLoopRejection::Unsupported)?,
+            ),
+            Some(PreparedEffectLoopValue::Argument(
+                u16::try_from(index).map_err(|_| PreparedEffectLoopRejection::Unsupported)?,
+            )),
+        ) {
             return Err(PreparedEffectLoopRejection::Unsupported);
         }
     }
-    let entry_site = usize::try_from(shape.entry_guard).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
+    let entry_site =
+        usize::try_from(shape.entry_guard).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
     states[entry_site] = Some(entry);
     let mut pending = VecDeque::from([shape.entry_guard]);
     let mut work = 0usize;
     let mut tail_arguments = None;
+    let mut resource_argument = None;
     while let Some(ordinal) = pending.pop_front() {
-        work = work.checked_add(1).ok_or(PreparedEffectLoopRejection::Storage)?;
+        work = work
+            .checked_add(1)
+            .ok_or(PreparedEffectLoopRejection::Storage)?;
         if work > WORK_LIMIT {
             return Err(PreparedEffectLoopRejection::Storage);
         }
         let index = usize::try_from(ordinal).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
-        let site = sites.get(index).ok_or(PreparedEffectLoopRejection::Semantic)?;
-        let mut before = states[index].ok_or(PreparedEffectLoopRejection::Semantic)?;
-        let instruction = *instructions.get(index).ok_or(PreparedEffectLoopRejection::Semantic)?;
+        let site = sites
+            .get(index)
+            .ok_or(PreparedEffectLoopRejection::Semantic)?;
+        let before = states[index].ok_or(PreparedEffectLoopRejection::Semantic)?;
+        let instruction = *instructions
+            .get(index)
+            .ok_or(PreparedEffectLoopRejection::Semantic)?;
         if ordinal == shape.effect_call {
-            let resource = before.value(Register::X(0)).ok_or(PreparedEffectLoopRejection::Initialization)?;
+            let resource = before
+                .value(Register::X(0))
+                .ok_or(PreparedEffectLoopRejection::Initialization)?;
             if let PreparedEffectLoopValue::Argument(argument) = resource {
                 // The concrete resource position is source-derived below.
                 if argument >= function.arity as u16 {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
+                resource_argument = Some(argument);
             } else {
                 return Err(PreparedEffectLoopRejection::Unsupported);
             }
@@ -910,7 +985,10 @@ fn derive_register_roles(
             }
             Instruction::GcBif2 { a, b, dst, .. } => {
                 let left = role_for_operand(&before, a)?;
-                if !matches!(role_for_operand(&before, b)?, PreparedEffectLoopValue::Small(1)) {
+                if !matches!(
+                    role_for_operand(&before, b)?,
+                    PreparedEffectLoopValue::Small(1)
+                ) {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
                 let PreparedEffectLoopValue::Argument(argument) = left else {
@@ -919,7 +997,10 @@ fn derive_register_roles(
                 if argument != shape.count_argument {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
-                after.set(*dst, Some(PreparedEffectLoopValue::CounterMinusOne(argument)));
+                after.set(
+                    *dst,
+                    Some(PreparedEffectLoopValue::CounterMinusOne(argument)),
+                );
             }
             Instruction::Deallocate { n } => after.clear_y(*n),
             Instruction::CallOnly { arity, .. } if ordinal == shape.backedge => {
@@ -928,25 +1009,40 @@ fn derive_register_roles(
                 }
                 let mut transferred = Vec::new();
                 transferred
-                    .try_reserve_exact(usize::try_from(*arity).map_err(|_| PreparedEffectLoopRejection::Storage)?)
+                    .try_reserve_exact(
+                        usize::try_from(*arity)
+                            .map_err(|_| PreparedEffectLoopRejection::Storage)?,
+                    )
                     .map_err(|_| PreparedEffectLoopRejection::Storage)?;
                 for argument in 0..*arity {
-                    let register = Register::X(u16::try_from(argument).map_err(|_| PreparedEffectLoopRejection::Unsupported)?);
-                    transferred.push(before.value(register).ok_or(PreparedEffectLoopRejection::Initialization)?);
+                    let register = Register::X(
+                        u16::try_from(argument)
+                            .map_err(|_| PreparedEffectLoopRejection::Unsupported)?,
+                    );
+                    transferred.push(
+                        before
+                            .value(register)
+                            .ok_or(PreparedEffectLoopRejection::Initialization)?,
+                    );
                 }
                 let count = transferred.get(shape.count_argument as usize).copied();
-                if count != Some(PreparedEffectLoopValue::CounterMinusOne(shape.count_argument)) {
+                if count
+                    != Some(PreparedEffectLoopValue::CounterMinusOne(
+                        shape.count_argument,
+                    ))
+                {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
-                let resource = transferred
-                    .iter()
-                    .position(|value| matches!(value, PreparedEffectLoopValue::Argument(_)))
-                    .ok_or(PreparedEffectLoopRejection::Unsupported)?;
-                let resource = u16::try_from(resource).map_err(|_| PreparedEffectLoopRejection::Unsupported)?;
-                if resource != shape.resource_argument {
+                let resource = resource_argument.ok_or(PreparedEffectLoopRejection::Unsupported)?;
+                if transferred.get(resource as usize)
+                    != Some(&PreparedEffectLoopValue::Argument(resource))
+                {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
-                if tail_arguments.as_ref().is_some_and(|old| old != &transferred) {
+                if tail_arguments
+                    .as_ref()
+                    .is_some_and(|old| old != &transferred)
+                {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
                 tail_arguments = Some(transferred);
@@ -954,18 +1050,27 @@ fn derive_register_roles(
             }
             _ => {}
         }
-        let mut propagate = |target: Option<PreparedEffectLoopTarget>, next: PreparedEffectLoopRegisterState| -> Result<(), PreparedEffectLoopRejection> {
-            let Some(PreparedEffectLoopTarget::Site(target)) = target else { return Ok(()) };
+        let mut propagate = |target: Option<PreparedEffectLoopTarget>,
+                             next: PreparedEffectLoopRegisterState|
+         -> Result<(), PreparedEffectLoopRejection> {
+            let Some(PreparedEffectLoopTarget::Site(target)) = target else {
+                return Ok(());
+            };
             if target == shape.entry_guard {
                 if ordinal != shape.backedge {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
                 return Ok(());
             }
-            let target_index = usize::try_from(target).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
-            let slot = states.get_mut(target_index).ok_or(PreparedEffectLoopRejection::Semantic)?;
+            let target_index =
+                usize::try_from(target).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
+            let slot = states
+                .get_mut(target_index)
+                .ok_or(PreparedEffectLoopRejection::Semantic)?;
             match slot {
-                Some(existing) if *existing != next => Err(PreparedEffectLoopRejection::Unsupported),
+                Some(existing) if *existing != next => {
+                    Err(PreparedEffectLoopRejection::Unsupported)
+                }
                 Some(_) => Ok(()),
                 None => {
                     *slot = Some(next);
@@ -977,7 +1082,13 @@ fn derive_register_roles(
         if matches!(instruction, Instruction::GcBif2 { .. }) {
             propagate(site.success, after)?;
             propagate(site.failure, before)?;
-        } else if matches!(instruction, Instruction::IsEqExact { .. } | Instruction::IsInteger { .. } | Instruction::IsGe { .. } | Instruction::IsLt { .. }) {
+        } else if matches!(
+            instruction,
+            Instruction::IsEqExact { .. }
+                | Instruction::IsInteger { .. }
+                | Instruction::IsGe { .. }
+                | Instruction::IsLt { .. }
+        ) {
             propagate(site.success, before)?;
             propagate(site.failure, before)?;
         } else {
@@ -988,12 +1099,19 @@ fn derive_register_roles(
         }
     }
     for site in sites {
-        if states.get(site.ordinal as usize).is_some_and(Option::is_none) {
+        if states
+            .get(site.ordinal as usize)
+            .is_some_and(Option::is_none)
+        {
             return Err(PreparedEffectLoopRejection::Unsupported);
         }
     }
     let tail_arguments = tail_arguments.ok_or(PreparedEffectLoopRejection::Unsupported)?;
-    Ok((states, tail_arguments))
+    Ok((
+        states,
+        tail_arguments,
+        resource_argument.ok_or(PreparedEffectLoopRejection::Unsupported)?,
+    ))
 }
 
 fn role_for_operand(
@@ -1018,7 +1136,9 @@ fn validate_resource_root_recipe(
     shape: PreparedEffectLoopShape,
     tail_arguments: &[PreparedEffectLoopValue],
 ) -> Result<(), PreparedEffectLoopRejection> {
-    let call = sites.get(shape.effect_call as usize).ok_or(PreparedEffectLoopRejection::Semantic)?;
+    let call = sites
+        .get(shape.effect_call as usize)
+        .ok_or(PreparedEffectLoopRejection::Semantic)?;
     let PreparedEffectLoopValue::Argument(resource_argument) = call
         .registers_before
         .value(Register::X(0))
@@ -1033,7 +1153,10 @@ fn validate_resource_root_recipe(
         .iter()
         .filter(|site| site.ordinal >= shape.effect_call && site.ordinal <= shape.backedge)
     {
-        if !site.registers_before.resource_is_present(PreparedEffectLoopValue::Argument(resource_argument)) {
+        if !site
+            .registers_before
+            .resource_is_present(PreparedEffectLoopValue::Argument(resource_argument))
+        {
             return Err(PreparedEffectLoopRejection::Unsupported);
         }
     }
@@ -1087,13 +1210,12 @@ fn prepared_effect_loop_fingerprint(
         hash_target(&mut hasher, site.success);
         hash_target(&mut hasher, site.failure);
         for value in site.registers_before.values {
-            hash_value(&mut hasher, value);
+            hash_value(&mut hasher, value, module);
         }
     }
     for value in tail_arguments {
-        hash_value(&mut hasher, Some(*value));
+        hash_value(&mut hasher, Some(*value), module);
     }
-    let _ = module;
     Ok(hasher.finalize().into())
 }
 
@@ -1126,7 +1248,7 @@ fn hash_target(hasher: &mut Sha256, target: Option<PreparedEffectLoopTarget>) {
     }
 }
 
-fn hash_value(hasher: &mut Sha256, value: Option<PreparedEffectLoopValue>) {
+fn hash_value(hasher: &mut Sha256, value: Option<PreparedEffectLoopValue>, module: &DreamModule) {
     match value {
         None => hasher.update([0]),
         Some(PreparedEffectLoopValue::Argument(index)) => {
@@ -1139,7 +1261,12 @@ fn hash_value(hasher: &mut Sha256, value: Option<PreparedEffectLoopValue>) {
         }
         Some(PreparedEffectLoopValue::Atom(index)) => {
             hasher.update([3]);
-            hasher.update(index.ordinal().to_le_bytes());
+            if let Some(atom) = module.atom(index) {
+                hasher.update((atom.as_str().len() as u64).to_le_bytes());
+                hasher.update(atom.as_str().as_bytes());
+            } else {
+                hasher.update(u64::MAX.to_le_bytes());
+            }
         }
         Some(PreparedEffectLoopValue::Nil) => hasher.update([4]),
         Some(PreparedEffectLoopValue::EffectResult) => hasher.update([5]),
@@ -1149,4 +1276,3 @@ fn hash_value(hasher: &mut Sha256, value: Option<PreparedEffectLoopValue>) {
         }
     }
 }
-

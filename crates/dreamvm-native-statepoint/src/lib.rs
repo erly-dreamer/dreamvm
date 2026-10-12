@@ -61,7 +61,7 @@ pub use integer_recursion_initialization::{
 mod prepared_effect_loop;
 pub use prepared_effect_loop::{
     PreparedEffectLoopCallTarget, PreparedEffectLoopGuard, PreparedEffectLoopOperation,
-    PreparedEffectLoopPlan, PreparedEffectLoopRejection, PreparedEffectLoopRegisterState,
+    PreparedEffectLoopPlan, PreparedEffectLoopRegisterState, PreparedEffectLoopRejection,
     PreparedEffectLoopShape, PreparedEffectLoopSite, PreparedEffectLoopTarget,
     PreparedEffectLoopValue, prepare_prepared_effect_loop_plan,
 };
