@@ -58,6 +58,13 @@ pub use integer_recursion_initialization::{
     InitializedIntegerWords, IntegerRecursionInitialization,
     IntegerRecursionInitializationRejection, prove_integer_recursion_initialization,
 };
+mod prepared_effect_loop;
+pub use prepared_effect_loop::{
+    PreparedEffectLoopCallTarget, PreparedEffectLoopGuard, PreparedEffectLoopOperation,
+    PreparedEffectLoopPlan, PreparedEffectLoopRejection, PreparedEffectLoopRegisterState,
+    PreparedEffectLoopShape, PreparedEffectLoopSite, PreparedEffectLoopTarget,
+    PreparedEffectLoopValue, prepare_prepared_effect_loop_plan,
+};
 mod integer_recursion_parents;
 mod liveness;
 mod term_control;
