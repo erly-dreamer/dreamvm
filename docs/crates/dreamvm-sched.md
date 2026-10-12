@@ -1537,6 +1537,18 @@ Selected native execution uses the original active BEAM lender. Retained
 continuations resume within that quantum, and retirement occurs after borrower
 restoration. A real yield releases the lease before scheduling.
 
+The separate direct default-off `borrowed-loop-jit` feature lends a sealed
+complete-loop plan only through the active Dispatcher-backed
+`SelectedNativeRunScope`. The scope exposes the existing code and trace
+generation atomics to the JIT bridge and returns a typed borrowed result from
+inside the original loan; a direct post-slot scope refuses the entry. The
+callback transfers pending or caught-panic output as owned data, then the
+borrowed scope and Dispatcher loan end before the selected continuation
+settles a yield, handoff, or bytecode retirement. Actual generated invocation
+and performance qualification remain pending. The owning JIT reuses its
+existing integer execution factory while keeping the older scoped term-control
+experiment inactive.
+
 The cooperative live crashdump path uses the same transition shape at a cold
 scheduler-owner boundary. It binds `ResidentOps` once, takes only owned PID and
 process snapshots, drops resident authority, and then resolves current

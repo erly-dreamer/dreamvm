@@ -667,7 +667,8 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                     return Err(NativeLocalCallEntryRefusal::Stale);
                 }
                 Ok(())
-            })??
+            })??;
+        Ok(())
     }
 
     fn materialize_source_roots(

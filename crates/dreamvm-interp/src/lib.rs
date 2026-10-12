@@ -190,19 +190,19 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
+#[cfg(feature = "borrowed-loop-jit")]
+#[doc(hidden)]
+pub use selected_native_entry::{
+    NativeBorrowedLoopEntryReceipt, NativeBorrowedLoopExit, NativeBorrowedLoopFrame,
+    NativeBorrowedLoopInvocationOutput, NativeBorrowedLoopInvocationScope,
+    NativeBorrowedLoopSmallState, NativeBorrowedLoopSourceReceipt, NativeBorrowedLoopStep,
+};
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
     NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan,
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
-};
-#[cfg(feature = "borrowed-loop-jit")]
-#[doc(hidden)]
-pub use selected_native_entry::{
-    NativeBorrowedLoopEntryReceipt, NativeBorrowedLoopExit, NativeBorrowedLoopFrame,
-    NativeBorrowedLoopInvocationScope, NativeBorrowedLoopSmallState,
-    NativeBorrowedLoopSourceReceipt, NativeBorrowedLoopStep,
 };
 
 mod selected_atomic_load;
@@ -8136,9 +8136,8 @@ impl<Reader: DirectProcessBifTermReadAccess> TermScopeBackend
             })?;
         let mut measured = None;
         self.context.with_term_ref(word, &mut |value| {
-            measured = Some(
-                value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT),
-            );
+            measured =
+                Some(value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT));
         })?;
         measured
             .expect("one accepted resident term read invokes its visitor once")
@@ -58377,11 +58376,15 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
             reason = "keep the move-only interpreter error inline without boxing"
         )]
         enum LoanOutcome {
-            Progress(Result<
-                PreparedMapUpdateCandidateSemanticProgress,
-                dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
-            >),
-            Service { allocation_retry: bool },
+            Progress(
+                Result<
+                    PreparedMapUpdateCandidateSemanticProgress,
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+                >,
+            ),
+            Service {
+                allocation_retry: bool,
+            },
             PromotionFailure {
                 work_charged: usize,
                 rejection: PreparedLexicalSemanticWorkspaceRejection,
@@ -58404,8 +58407,8 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                             &[],
                         )
                     } else {
-                        let base_len = usize::from(left_role.is_some())
-                            + usize::from(right_role.is_some());
+                        let base_len =
+                            usize::from(left_role.is_some()) + usize::from(right_role.is_some());
                         let (base_roots, semantic_roots) = holder.roots.split_at(base_len);
                         PreparedMapUpdateResidentRootSet::new(base_roots, semantic_roots)
                     };
@@ -58429,9 +58432,7 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                     Err(error) => return LoanOutcome::OperandFailure(error),
                 };
                 let retained_work = match &progress {
-                    Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
-                        work_charged,
-                    })
+                    Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged })
                     | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                         work_charged,
                         ..
@@ -58450,12 +58451,10 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                             work_charged,
                         },
                     )
-                    | Ok(
-                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
-                            work_charged,
-                            ..
-                        },
-                    )
+                    | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                        work_charged,
+                        ..
+                    })
                     | Ok(
                         PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
                             work_charged,

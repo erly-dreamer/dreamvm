@@ -2098,6 +2098,28 @@ See the
 performance work and measurements; this page does not duplicate experiment
 logs.
 
+The complete-loop lender is isolated behind the direct default-off
+`borrowed-loop-jit` feature. It accepts a source-qualified
+`BorrowedLoopPlan` only under the exact original Dispatcher loan, callable
+generation, source coordinate, code epoch, trace-pattern generation, and
+physical frame geometry. Entry and source receipts carry the paid-debit phase,
+before/after slot steps, reduction count, logical frame, live-register hint,
+raw young-capacity facts, and typed Small shadows. They contain no execution
+words or register-bank addresses.
+
+Generated scalar sources do not call the interpreter per instruction. The
+original lender validates each effect or uncommon-exit receipt, materializes
+the plan's canonical X/Y aliases and logical frame, and lets the original
+Dispatcher perform `CallExt`. It refreshes receipts only after the exact
+original owner and planned successor are confirmed. A taken Allocate edge
+uses the original capacity request and live hint; refusal retains its exact
+source and paid phase for the ordinary Dispatcher path. Budget, epoch,
+trace-pattern, and deoptimization exits publish canonical roots and frame
+state before returning control. Pending interpreter results and caught
+framework panics remain move-only output until the borrowed callback returns,
+so neither is encoded in the generated ABI or unwound through it. Actual
+generated invocation and performance qualification remain pending.
+
 Generated release tests exercise initial `save_calls`, call-count profiling,
 and an attached line debugger with an installed breakpoint against pinned C
 BEAM. Each case keeps a retained candidate in typed bytecode and proves zero
