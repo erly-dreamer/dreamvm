@@ -56147,33 +56147,40 @@ impl RunningYieldingSemanticPairAccess<'_, '_, '_> {
         purpose: dreamvm_error::YieldingSemanticPurpose,
         work_budget: usize,
     ) -> Result<
-        dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+        (
+            dreamvm_term::PreparedMapUpdateCandidateSemanticProgress,
+            Option<usize>,
+        ),
         dreamvm_error::YieldingResumeFailure,
     > {
         match self {
             Self::ExactHash(scope) => {
                 let terms = dreamvm_process::ProcessTermContext::new(scope);
                 let lease = resident.context.state.term_domain_lease();
-                task.interp.start_or_resume_resident_yielding_semantic_pair(
-                    &terms,
-                    lease,
-                    left,
-                    right,
-                    purpose,
-                    work_budget,
-                )
-            }
-            Self::Comparison(loan) => {
-                let lease = resident.context.state.term_domain_lease();
                 task.interp
-                    .start_or_resume_resident_yielding_semantic_pair_with_loan(
-                        loan,
+                    .start_or_resume_resident_yielding_semantic_pair(
+                        &terms,
                         lease,
                         left,
                         right,
                         purpose,
                         work_budget,
                     )
+                    .map(|progress| (progress, None))
+            }
+            Self::Comparison(loan) => {
+                let lease = resident.context.state.term_domain_lease();
+                task.interp
+                    .start_or_resume_resident_yielding_semantic_pair_with_root_bank_loan(
+                        loan,
+                        lease,
+                        left,
+                        right,
+                        purpose,
+                        work_budget,
+                        |_| true,
+                    )
+                    .map(|step| (step.progress, Some(step.reductions)))
             }
         }
     }
@@ -57103,14 +57110,15 @@ fn drive_running_yielding_semantic_pair(
             reductions: u32::try_from(reductions).unwrap_or(u32::MAX).max(1),
         })
     };
-    let step_receipt = |work_charged: usize| work_charged.max(1);
-
     loop {
         let remaining = slice_limit.saturating_sub(cumulative_reductions);
         if remaining == 0 {
             return pending(cumulative_reductions);
         }
-        let progress = access.advance(task, resident, left, right, purpose, remaining)?;
+        let (progress, root_bank_reductions) =
+            access.advance(task, resident, left, right, purpose, remaining)?;
+        let work_receipt = |work_charged: usize| root_bank_reductions.unwrap_or(work_charged);
+        let step_receipt = |work_charged: usize| work_receipt(work_charged).max(1);
         match progress {
             Progress::Pending { work_charged } => {
                 return pending(cumulative_reductions.saturating_add(step_receipt(work_charged)));
@@ -57137,8 +57145,10 @@ fn drive_running_yielding_semantic_pair(
                 task.interp.finish_resident_yielding_semantic_pair()?;
                 return Ok(dreamvm_error::YieldingSemanticStep::Ready {
                     result: dreamvm_error::YieldingSemanticResult::Hash(hash),
-                    reductions: u32::try_from(cumulative_reductions.saturating_add(work_charged))
-                        .unwrap_or(u32::MAX),
+                    reductions: u32::try_from(
+                        cumulative_reductions.saturating_add(work_receipt(work_charged)),
+                    )
+                    .unwrap_or(u32::MAX),
                 });
             }
             Progress::NeedPairCapacity { work_charged, .. } => {
@@ -57190,6 +57200,9 @@ fn drive_running_yielding_semantic_pair(
                 }
             }
             Progress::NeedResidentSemanticRoot { work_charged, need } => {
+                if root_bank_reductions.is_some() {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
                 let mut admission = task
                     .interp
                     .prepare_resident_yielding_semantic_pair_root(need)?;
@@ -57228,6 +57241,9 @@ fn drive_running_yielding_semantic_pair(
                 work_charged,
                 needs,
             } => {
+                if root_bank_reductions.is_some() {
+                    return Err(dreamvm_error::YieldingResumeFailure::BackendInvariant);
+                }
                 let admission = task
                     .interp
                     .prepare_resident_yielding_semantic_pair_roots(needs)?;
@@ -57355,8 +57371,10 @@ fn drive_running_yielding_semantic_pair(
                 task.interp.finish_resident_yielding_semantic_pair()?;
                 return Ok(dreamvm_error::YieldingSemanticStep::Ready {
                     result: dreamvm_error::YieldingSemanticResult::Equality(equal),
-                    reductions: u32::try_from(cumulative_reductions.saturating_add(work_charged))
-                        .unwrap_or(u32::MAX),
+                    reductions: u32::try_from(
+                        cumulative_reductions.saturating_add(work_receipt(work_charged)),
+                    )
+                    .unwrap_or(u32::MAX),
                 });
             }
             Progress::ReadyOrder {
@@ -57373,8 +57391,10 @@ fn drive_running_yielding_semantic_pair(
                 task.interp.finish_resident_yielding_semantic_pair()?;
                 return Ok(dreamvm_error::YieldingSemanticStep::Ready {
                     result: dreamvm_error::YieldingSemanticResult::Ordering(order),
-                    reductions: u32::try_from(cumulative_reductions.saturating_add(work_charged))
-                        .unwrap_or(u32::MAX),
+                    reductions: u32::try_from(
+                        cumulative_reductions.saturating_add(work_receipt(work_charged)),
+                    )
+                    .unwrap_or(u32::MAX),
                 });
             }
             Progress::ReadyMembership { .. } | Progress::ReadyRoutedMembership { .. } => {

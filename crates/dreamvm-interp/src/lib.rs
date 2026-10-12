@@ -52593,6 +52593,105 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         progress.map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)
     }
 
+    /// Advance a non-hash semantic pair while the term loan owns its complete
+    /// descendant-root append and binding transaction.
+    #[doc(hidden)]
+    pub fn start_or_resume_resident_yielding_semantic_pair_with_root_bank_loan(
+        &mut self,
+        loan: &mut dreamvm_term::RegionSetSemanticPairLoan<'_>,
+        lease: &SchedulerTermLease,
+        left: dreamvm_error::YieldingRootId,
+        right: dreamvm_error::YieldingRootId,
+        purpose: dreamvm_error::YieldingSemanticPurpose,
+        work_budget: usize,
+        allow_root_reservation: impl FnMut(usize) -> bool,
+    ) -> Result<
+        dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankStep,
+        dreamvm_error::YieldingResumeFailure,
+    > {
+        if purpose == dreamvm_error::YieldingSemanticPurpose::ExactHash || work_budget == 0 {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let module = self
+            .dispatch_module
+            .as_ref()
+            .map(ExecutionModuleOwner::activated_module)
+            .or(self.module.as_deref())
+            .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
+        let capability = module.lexical_semantic_capability();
+        let wrapper = self
+            .yielding_bif
+            .as_mut()
+            .ok_or(dreamvm_error::YieldingResumeFailure::InvalidRoot)?;
+        if wrapper.continuation.is_some() || wrapper.semantic_pair.semantic_root_admission.is_some()
+        {
+            return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot);
+        }
+        let identity = (left, right, purpose);
+        match wrapper.semantic_pair.identity {
+            None if wrapper.semantic_pair.semantics.is_clear()
+                && wrapper.semantic_pair.semantic_roots.is_empty() =>
+            {
+                wrapper.roots.validate(left)?;
+                wrapper.roots.validate(right)?;
+                wrapper.semantic_pair.identity = Some(identity);
+            }
+            Some(retained) if retained == identity => {}
+            _ => return Err(dreamvm_error::YieldingResumeFailure::InvalidRoot),
+        }
+        let left_word = wrapper.roots.word(left)?;
+        let right_word = wrapper.roots.word(right)?;
+        let purpose = match purpose {
+            dreamvm_error::YieldingSemanticPurpose::ExactEquality => {
+                PreparedLexicalSemanticPurpose::ExactEquality
+            }
+            dreamvm_error::YieldingSemanticPurpose::EquivalentEquality => {
+                PreparedLexicalSemanticPurpose::EquivalentEquality
+            }
+            dreamvm_error::YieldingSemanticPurpose::ArithmeticOrder => {
+                PreparedLexicalSemanticPurpose::ArithmeticOrder
+            }
+            dreamvm_error::YieldingSemanticPurpose::TotalOrder => {
+                PreparedLexicalSemanticPurpose::TotalOrder
+            }
+            dreamvm_error::YieldingSemanticPurpose::ExactHash => {
+                unreachable!("hash remains on its rooted operation path")
+            }
+        };
+        let progress = loan.advance_lexical_with_resident_root_bank(
+            lease,
+            wrapper.roots.wrapper_generation.get(),
+            &mut wrapper.semantic_pair.semantics,
+            [left_word, right_word],
+            &mut wrapper.semantic_pair.semantic_roots,
+            &capability,
+            purpose,
+            PreparedLexicalSemanticOperandRef::Resident(left_word),
+            Some(0),
+            None,
+            PreparedLexicalSemanticOperandRef::Resident(right_word),
+            Some(1),
+            None,
+            work_budget,
+            allow_root_reservation,
+        );
+        match progress {
+            Ok(step) => Ok(step),
+            Err(failure) => {
+                wrapper.semantic_pair.clear();
+                match failure {
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(
+                        dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::Allocation),
+                    dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(_)
+                    | dreamvm_term::PreparedMapUpdateCandidateSemanticRootBankFailure::Candidate(
+                        _,
+                    ) => Err(dreamvm_error::YieldingResumeFailure::Projection),
+                }
+            }
+        }
+    }
+
     /// Reserve one yielding semantic-pair descendant-root placeholder.
     #[doc(hidden)]
     pub fn prepare_resident_yielding_semantic_pair_root(
