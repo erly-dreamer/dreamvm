@@ -261,6 +261,17 @@ impl LexicalMagicRef<'_> {
     ) -> Option<R> {
         self.payload.downcast_ref::<T>().map(read)
     }
+
+    /// Clone a typed resource owner for a bounded BIF-owned operation.
+    ///
+    /// The returned `Arc` owns only the payload allocation. It does not make
+    /// the canonical BEAM reference a GC root. Callers must keep the original
+    /// lexical reference live for the whole operation and retire the clone
+    /// before its last canonical root can be lost.
+    #[doc(hidden)]
+    pub fn downcast_arc<T: Any + Send + Sync>(self) -> Option<std::sync::Arc<T>> {
+        self.payload.downcast_arc::<T>()
+    }
 }
 
 /// One lexical item lent by a bounded selected list walk.

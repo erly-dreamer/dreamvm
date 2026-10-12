@@ -108,6 +108,8 @@ pub use canonical_bifs::CANONICAL_BIFS;
 mod checksum;
 mod cmp;
 mod counters;
+#[doc(hidden)]
+pub use counters::{PreparedCountersAddEffect, prepare_counters_add_effect};
 
 mod display_string_ffi;
 #[cfg(feature = "test-observability")]

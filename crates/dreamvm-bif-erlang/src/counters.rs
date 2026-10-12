@@ -147,6 +147,33 @@ struct CountersAllocation {
     cells: Vec<AtomicI64>,
 }
 
+/// Invocation-local capability for one selected `counters:add/3` target.
+///
+/// The token owns the allocation descriptor and checked scalar operands. It
+/// does not own the canonical reference or any BEAM term, so callers must
+/// keep the original reference rooted and retire this token before its last
+/// canonical root is lost. It is deliberately thread-bound and non-cloneable.
+#[doc(hidden)]
+pub struct PreparedCountersAddEffect {
+    allocation: Arc<CountersAllocation>,
+    backend: Backend,
+    index: usize,
+    delta: i64,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl PreparedCountersAddEffect {
+    /// Apply one already-validated update through the canonical counter cell.
+    ///
+    /// This operation does not allocate, inspect terms, or fail. The caller
+    /// stages the ordinary fixed `ok` return first and invokes this exactly
+    /// once for each source operation.
+    #[doc(hidden)]
+    pub fn apply_one(&self) {
+        apply_counter_add(&self.allocation, self.index, self.delta, self.backend);
+    }
+}
+
 impl Drop for CountersAllocation {
     fn drop(&mut self) {
         self.recovery
@@ -518,6 +545,22 @@ fn selected_magic_reference<R>(
     .ok_or(ArgumentRejection::Badarg)?
 }
 
+fn selected_magic_reference_owner(
+    term: TermRef<'_>,
+    backend: Backend,
+) -> Result<Arc<CountersAllocation>, ArgumentRejection> {
+    term.with_magic_ref(|reference| {
+        reference
+            .with_downcast_arc::<CountersAllocation>()
+            .filter(|allocation| {
+                reference.identity_matches(&allocation.reference) && allocation.backend == backend
+            })
+            .ok_or(ArgumentRejection::Badarg)
+    })
+    .map_err(selected_projection_rejection)?
+    .ok_or(ArgumentRejection::Badarg)?
+}
+
 fn with_selected_counters<R>(
     args: BifArgs<'_>,
     read: impl for<'allocation> FnOnce(
@@ -545,6 +588,63 @@ fn with_selected_counters<R>(
             .ok_or(ArgumentRejection::Badarg)?
     })
     .map_err(selected_access_rejection)?
+}
+
+fn selected_counters_add_owner(
+    args: BifArgs<'_>,
+) -> Result<(Backend, Arc<CountersAllocation>), ArgumentRejection> {
+    args.with_term_ref(0, |reference| {
+        if reference
+            .tuple_arity()
+            .map_err(selected_projection_rejection)?
+            != Some(2)
+        {
+            return Err(ArgumentRejection::Badarg);
+        }
+        let backend = reference
+            .with_tuple_element(0, selected_backend)
+            .map_err(selected_projection_rejection)?
+            .ok_or(ArgumentRejection::Badarg)??;
+        let allocation = reference
+            .with_tuple_element(1, |reference| {
+                selected_magic_reference_owner(reference, backend)
+            })
+            .map_err(selected_projection_rejection)?
+            .ok_or(ArgumentRejection::Badarg)??;
+        Ok((backend, allocation))
+    })
+    .map_err(selected_access_rejection)?
+}
+
+/// Prepare the checked resource and scalar operands for a scoped
+/// `counters:add/3` effect.
+///
+/// The caller must already have selected the exact `counters:add/3` BIF after
+/// canonical call routing. This function follows the ordinary BIF's argument
+/// validation order. `None` means the caller must use ordinary BIF dispatch,
+/// which preserves the exact exception and error cause. The returned token
+/// retains only the typed counter allocation and scalar operands. It does not
+/// root the BEAM reference.
+#[doc(hidden)]
+pub fn prepare_counters_add_effect(args: BifArgs<'_>) -> Option<PreparedCountersAddEffect> {
+    let index = selected_integer(args, 1).ok()?;
+    let delta = selected_integer(args, 2)
+        .ok()
+        .and_then(increment_arg)
+        .ok()?;
+    let (backend, allocation) = selected_counters_add_owner(args).ok()?;
+    let index = cell_index_arg(index, allocation.cells.len()).ok()?;
+    Some(PreparedCountersAddEffect {
+        allocation,
+        backend,
+        index,
+        delta,
+        _thread_bound: std::marker::PhantomData,
+    })
+}
+
+fn apply_counter_add(allocation: &CountersAllocation, index: usize, delta: i64, backend: Backend) {
+    allocation.cells[index].fetch_add(delta, backend.ordering());
 }
 
 fn selected_exception<'call>(
@@ -689,7 +789,7 @@ pub fn bif_counters_add_selected<'call>(
         let outcome = call
             .return_prepared_atom(args, Atom::known("ok"))
             .map_err(|_| ArgumentRejection::Invariant)?;
-        counters.cells[index].fetch_add(delta, backend.ordering());
+        apply_counter_add(counters, index, delta, backend);
         Ok(outcome)
     }) {
         Ok(outcome) => outcome,
@@ -1241,5 +1341,21 @@ mod selected_test_support {
         assert_eq!(terminal.exception, Some(ExceptionSpec::Badarg));
         assert_eq!(shell.cells[0].load(Ordering::SeqCst), 0);
         assert_eq!(payload.cells[0].load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn prepared_add_effect_reuses_the_canonical_atomic_cell() {
+        let (resident, counters) = resident_mutation_args(7);
+        let brand = NativeCallBrand::new();
+        let scope = TermScope::from_backend(&brand, &resident);
+        let args = BifArgs::from_scope(scope);
+        let effect = prepare_counters_add_effect(args)
+            .expect("the canonical selected arguments prepare an add effect");
+
+        assert_eq!(counters.cells[0].load(Ordering::SeqCst), 0);
+        effect.apply_one();
+        assert_eq!(counters.cells[0].load(Ordering::SeqCst), 7);
+        effect.apply_one();
+        assert_eq!(counters.cells[0].load(Ordering::SeqCst), 14);
     }
 }
