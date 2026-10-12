@@ -309,7 +309,11 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         young_pressure: u32,
     ) -> Result<NativeCounterLoopStep, NativeLocalCallEntryRefusal> {
         let site = self.qualified_site(ordinal, CounterLoopRole::CallExt)?;
-        self.materialize_paid_source(&site, small_counter, fcalls, steps, young_pressure)?;
+        self.materialize_paid_source(&site, small_counter, fcalls, steps)?;
+        if self.budget_fired(fcalls, steps, young_pressure) {
+            self.seat(NativeCounterLoopResult::BudgetBeforeInstruction);
+            return Ok(NativeCounterLoopStep::Budget);
+        }
         let observed = self.observed_code_epoch()?;
         if self.epoch.load(Ordering::Acquire) != observed {
             self.seat(NativeCounterLoopResult::CodeEpochBeforeInstruction);
@@ -366,7 +370,11 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 if site.role != CounterLoopRole::Allocate || self.allocation_succeeded {
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 }
-                self.materialize_paid_source(&site, small_counter, fcalls, steps, young_pressure)?;
+                self.materialize_paid_source(&site, small_counter, fcalls, steps)?;
+                if self.budget_fired(fcalls, steps, young_pressure) {
+                    self.seat(NativeCounterLoopResult::BudgetBeforeInstruction);
+                    return Ok(NativeCounterLoopStep::Budget);
+                }
                 let observed = self.observed_code_epoch()?;
                 if self.epoch.load(Ordering::Acquire) != observed {
                     self.seat(NativeCounterLoopResult::CodeEpochBeforeInstruction);
@@ -415,13 +423,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 if site.role == CounterLoopRole::BaseCaseResult {
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 }
-                self.materialize_paid_source(&site, small_counter, fcalls, steps, young_pressure)?;
-                if P::ALLOW_PREEMPTION
-                    && (P::YieldStrategy::should_yield(fcalls)
-                        || steps >= SLOT_STEP_CAP
-                        || young_pressure != 0
-                        || dreamvm_gc::young_alloc_pressure())
-                {
+                self.materialize_paid_source(&site, small_counter, fcalls, steps)?;
+                if self.budget_fired(fcalls, steps, young_pressure) {
                     self.seat(NativeCounterLoopResult::BudgetBeforeInstruction);
                     return Ok(NativeCounterLoopStep::Budget);
                 }
@@ -444,7 +447,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 if site.role != CounterLoopRole::BaseCaseResult || small_counter != 0 {
                     return Err(NativeLocalCallEntryRefusal::Publication);
                 }
-                self.materialize_unpaid_base(&site, small_counter, fcalls, steps, young_pressure)?;
+                self.materialize_unpaid_base(&site, small_counter, fcalls, steps)?;
                 Ok(NativeCounterLoopStep::Continue)
             }
         }
@@ -497,7 +500,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 let Some(state) = process.native_local_call.active.as_ref() else {
                     return false;
                 };
-                !published
+                !*published
                     && state.entry_mode == NativeLocalCallEntryMode::CounterLoop
                     && state.generation == request.generation
                     && Arc::ptr_eq(&state.owner.0, &request.owner.0)
@@ -519,12 +522,11 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         small_counter: i64,
         fcalls: i32,
         steps: u32,
-        young_pressure: u32,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         if !self.allocation_succeeded && site.role != CounterLoopRole::Allocate {
             return Err(NativeLocalCallEntryRefusal::Stale);
         }
-        self.materialize_source(site, small_counter, fcalls, steps, young_pressure, true)
+        self.materialize_source(site, small_counter, fcalls, steps, true)
     }
 
     fn materialize_unpaid_base(
@@ -533,9 +535,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         small_counter: i64,
         fcalls: i32,
         steps: u32,
-        young_pressure: u32,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
-        self.materialize_source(site, small_counter, fcalls, steps, young_pressure, false)
+        self.materialize_source(site, small_counter, fcalls, steps, false)
     }
 
     fn materialize_source(
@@ -544,7 +545,6 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         small_counter: i64,
         fcalls: i32,
         steps: u32,
-        young_pressure: u32,
         paid: bool,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         let plan = self.loan.plan;
@@ -738,6 +738,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 .map(|state| state.observed)
                 .ok_or(NativeLocalCallEntryRefusal::Stale)
         })?
+    }
+
+    fn budget_fired(&self, fcalls: i32, steps: u32, young_pressure: u32) -> bool {
+        P::ALLOW_PREEMPTION
+            && (P::YieldStrategy::should_yield(fcalls)
+                || steps >= SLOT_STEP_CAP
+                || young_pressure != 0
+                || dreamvm_gc::young_alloc_pressure())
     }
 
     fn seat(&mut self, result: NativeCounterLoopResult) {
