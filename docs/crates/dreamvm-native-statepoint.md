@@ -61,6 +61,16 @@ edges refuse. Function-clause failure retains original before-instruction
 deopt. Runtime operation receipts, paid-phase publication, helper layout and
 measured product qualification remain required.
 
+The mixed scalar loop draft composes that exact source plan with per-source
+logical frame and must-initialized snapshots. It admits a closed generic CFG
+with one self-tail edge, at least one `CallExt`, and at least one `GcBif2`
+candidate. Candidates identify only source-local Move and scalar guard/BIF
+families; the native compiler must separately prove the BIF identity and
+runtime Small values. The plan retains `Deallocate` and `CallOnly` as distinct
+source attempts, each with its original poll and debit, and records the
+canonical pre-frame and exact successor frames. It grants no runtime
+invocation, term access, or effect permission.
+
 The actual integer recursion emitter and call-publication planner consume one
 sealed, bounded must-initialized producer in this crate. It follows exact
 semantic CFG outcome transfers, clears new Y frames despite Allocate's
