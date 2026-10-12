@@ -53,7 +53,10 @@ pub enum BorrowedLoopGuard {
 pub enum BorrowedLoopOperand {
     /// A canonical X or Y register.
     Register(Register),
-    /// An exact portable module literal.
+    /// An exact portable immediate, nil, or atom literal.
+    ///
+    /// Image literals are represented by the IR but rejected by the borrowed
+    /// loop producer because activating them can allocate at a loop boundary.
     Literal(ModuleValue),
     /// An operand form outside the accepted scalar source grammar.
     Other,
@@ -461,6 +464,9 @@ fn prepare_borrowed_loop_plan_inner(
             Instruction::Return => BorrowedLoopOperation::Return,
             _ => return Err(BorrowedLoopRejection::Unsupported),
         };
+        if operation_has_image_literal(operation) {
+            return Err(BorrowedLoopRejection::Unsupported);
+        }
         let ordinal = u32::try_from(sites.len()).map_err(|_| BorrowedLoopRejection::Storage)?;
         let pre_frame = state.frame;
         let post_frame = match operation {
@@ -539,6 +545,23 @@ fn loop_operand(operand: &Operand) -> BorrowedLoopOperand {
     match operand {
         Operand::Register(register) => BorrowedLoopOperand::Register(*register),
         Operand::Literal(value) => BorrowedLoopOperand::Literal(**value),
+    }
+}
+
+fn operation_has_image_literal(operation: BorrowedLoopOperation) -> bool {
+    let is_image = |operand| matches!(operand, BorrowedLoopOperand::Literal(ModuleValue::Image(_)));
+    match operation {
+        BorrowedLoopOperation::Move { source, .. } => is_image(source),
+        BorrowedLoopOperation::Guard { left, right, .. } => {
+            is_image(left) || right.is_some_and(is_image)
+        }
+        BorrowedLoopOperation::SmallSubtract { right, .. } => is_image(right),
+        BorrowedLoopOperation::Marker
+        | BorrowedLoopOperation::Allocate { .. }
+        | BorrowedLoopOperation::CallExt { .. }
+        | BorrowedLoopOperation::Deallocate { .. }
+        | BorrowedLoopOperation::CallOnly { .. }
+        | BorrowedLoopOperation::Return => false,
     }
 }
 
