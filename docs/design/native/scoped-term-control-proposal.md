@@ -49,6 +49,27 @@ deleted; the [screen record](../../perf/runs/c1-c3-broader-runtime-2026-10-11.md
 preserves the result. This does not qualify the ABI 3.0 experiment for
 promotion.
 
+## BIF prepared-effect loop evaluation
+
+[ADR 0057](../../decisions/0057-prepared-bif-effects-in-native-loops.md) is a
+accepted, unimplemented default-off evaluation. It reuses the scalar integer lowerer for a
+source-derived loop and lets the selected BIF prepare a private, non-Send
+typed effect capability under the original process and canonical roots. One
+local callout per original `CallExt` invokes the BIF-owned operation after the
+original dispatcher has completed routing and the source debit and poll have
+passed. The original BIF cost is still charged per call. The ordinary
+postlude, result installation, root inventory, and owner settlement remain
+canonical.
+
+The capability carries no term or register word. Its resource `Arc` does not
+count as a GC root. The source plan must derive the actual X/Y Ref and result
+roles from the pinned instructions and prove continuous liveness of the
+payload-bearing canonical Ref through allocation, deallocation, and tail
+transfer. Drop the capability while that Ref is still rooted, before any
+yield, collection, fallback, or loss of its last certified root. The evaluation
+authorizes only the private feature-gated bridge in that ADR. Implementation
+must pass the semantic laws and measured counter gate before promotion.
+
 ## Entry and helper ABI
 
 ADR 0054 assigns the distinct product discriminator, ABI version, source plan

@@ -63,6 +63,7 @@ supersede older ones.
 - [0054: Select the scoped term-control native product](0054-scoped-term-control-native-product.md) (accepted contract; selects distinct ABI 3.0, source plan, original helper lender and closed entry/body/thunk graph; invocation and performance acceptance remain pending)
 - [0055: Select mixed scalar and canonical CallExt regions](0055-mixed-scalar-canonical-callext-regions.md) (rejected after the complete counter CPU gate; implementation deleted)
 - [0056: Execute complete borrowed native loop regions](0056-complete-borrowed-native-loops.md) (rejected after the +S1 CPU gate; implementation deleted)
+- [0057: Use prepared BIF effects in source-derived native loops](0057-prepared-bif-effects-in-native-loops.md) (accepted bounded default-off evaluation; implementation and promotion pending)
 
 ## How to add an ADR
 
