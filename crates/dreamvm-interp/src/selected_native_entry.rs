@@ -1,8 +1,8 @@
 //! Accepted local-call handoff and the original interpreter's integer lender.
 use super::*;
-use dreamvm_ir::{ExecutionAction, FunctionSourceIdentity, InstructionOffset, InstructionSource};
 #[cfg(feature = "prepared-effect-loop-jit")]
 use dreamvm_ir::FrameState;
+use dreamvm_ir::{ExecutionAction, FunctionSourceIdentity, InstructionOffset, InstructionSource};
 use dreamvm_native_statepoint::{
     IntegerRecursionBeforeInstructionSite, IntegerRecursionInstructionDebit, StatepointLocation,
 };
@@ -354,6 +354,367 @@ pub enum NativePreparedEffectLoopOutcome {
     Pending(InterpError),
     /// Original dispatch transferred execution to an owner or source boundary.
     Handoff { pending: Option<InterpError> },
+}
+
+/// Owner facts captured before entering one prepared-effect body.
+///
+/// This carries only scalar facts. The Process X/Y banks remain the sole term
+/// roots, and the capacity snapshot is valid only for this uninterrupted
+/// Dispatcher loan.
+#[cfg(feature = "prepared-effect-loop-jit")]
+#[doc(hidden)]
+#[derive(Clone, Copy)]
+pub struct NativePreparedEffectLoopEntryReceipt {
+    /// Canonical Small value of the original count argument.
+    pub counter: i64,
+    /// Remaining original slot reductions.
+    pub fcalls: i32,
+    /// Original Dispatcher source-step count at admission.
+    pub slot_steps: u32,
+    /// Existing source-qualified GC live hint, if present.
+    pub gc_live: Option<u16>,
+    /// Logical frame at the source-plan entry.
+    pub frame: FrameState,
+    /// Immutable capacity facts from the original current-process lender.
+    pub capacity: dreamvm_term::YoungCapacitySnapshot,
+    /// Whether this original Dispatcher quantum may yield on pressure.
+    pub yield_enabled: bool,
+}
+
+/// One plan binding retained for the complete prepared-effect invocation.
+///
+/// The binding borrows the original callable module and the sealed source
+/// plan. It is created once before native execution; source callouts resolve
+/// through it instead of rebuilding the whole execution binding.
+#[cfg(feature = "prepared-effect-loop-jit")]
+#[doc(hidden)]
+pub struct NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
+{
+    original: &'scope mut NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>,
+    plan: &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan,
+    binding: dreamvm_ir::CompilerExecutionBinding<'scope, 'plan>,
+    last_published_steps: u32,
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
+    NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
+{
+    /// Bind one complete source plan to this exact original callable loan.
+    ///
+    /// The immutable compiler binding is built once, before the callback can
+    /// execute effects. The callback cannot retain it beyond this owner loan.
+    #[doc(hidden)]
+    pub fn with_prepared_effect_loop_plan<'scope, 'plan, R>(
+        &'scope mut self,
+        plan: &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan,
+        expected_bif: BifRef,
+        callback: impl FnOnce(
+            &mut NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan, P>,
+        ) -> R,
+    ) -> Result<R, NativeLocalCallEntryRefusal> {
+        let request = self.request;
+        if request.entry_mode != NativeLocalCallEntryMode::TermControl
+            || request.return_resume
+            || request.arity != plan.shape().arity
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+
+        let module = request.owner.module();
+        let binding = plan
+            .execution()
+            .bind(module)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        let shape = plan.shape();
+        let source = plan.execution().source;
+        let Some(entry_ip) = module.label_offsets.get(&source.entry).copied() else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        if binding.function().entry != source.entry
+            || binding.function().arity != shape.arity
+            || module.semantic_identity() != source.module
+            || entry_ip != request.entry_ip
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+
+        let target = plan.call_target();
+        let effect_site = plan
+            .sites()
+            .get(
+                usize::try_from(shape.effect_call)
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+            )
+            .filter(|site| site.ordinal == shape.effect_call)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let effect_instruction = binding
+            .resolve_instruction(effect_site.source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let Instruction::CallExt { arity, dest } = effect_instruction else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        if target.source() != effect_site.source
+            || target.module() != "counters"
+            || target.function() != "add"
+            || target.arity() != 3
+            || *arity != shape.arity
+            || dest.arity != shape.arity
+            || dest.bif_ref() != Some(expected_bif)
+            || !self
+                .dispatcher
+                .bif_table
+                .is_selected_counters_add(expected_bif)
+            || !self
+                .dispatcher
+                .bif_table
+                .selected_nonreplayable_fixed_return_atom(expected_bif)
+                .is_some_and(|atom| atom.as_str() == "ok")
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+
+        let initial_steps = self.dispatcher.slot_steps;
+        let owner_matches = self.with_process(|process| {
+            process
+                .native_local_call
+                .active
+                .as_ref()
+                .is_some_and(|state| {
+                    state.generation == request.generation
+                        && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                        && state.source.function == source
+                        && state.paid.is_none()
+                })
+        })?;
+        if !owner_matches {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+
+        let mut bound = NativePreparedEffectLoopLoan {
+            original: self,
+            plan,
+            binding,
+            last_published_steps: initial_steps,
+        };
+        Ok(callback(&mut bound))
+    }
+}
+
+#[cfg(feature = "prepared-effect-loop-jit")]
+impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
+    NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan, P>
+{
+    /// Exact source plan bound once to the original callable.
+    pub fn plan(&self) -> &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan {
+        self.plan
+    }
+
+    /// Capture the original scalar entry, frame, and capacity facts.
+    pub fn entry_receipt(
+        &mut self,
+    ) -> Result<NativePreparedEffectLoopEntryReceipt, NativeLocalCallEntryRefusal> {
+        use dreamvm_ir::Register;
+        let shape = self.plan.shape();
+        let entry_site = self
+            .plan
+            .sites()
+            .get(
+                usize::try_from(self.plan.entry())
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+            )
+            .filter(|site| site.ordinal == self.plan.entry())
+            .copied()
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if entry_site.pre_frame != FrameState::NoFrame
+            || entry_site
+                .registers_before
+                .value(Register::X(shape.count_argument))
+                != Some(
+                    dreamvm_native_statepoint::PreparedEffectLoopValue::Argument(
+                        shape.count_argument,
+                    ),
+                )
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+
+        let (fcalls, gc_live, at_entry) =
+            self.original
+                .with_process_state(|process, request, published| {
+                    let Some(state) = process.native_local_call.active.as_ref() else {
+                        return Err(NativeLocalCallEntryRefusal::Stale);
+                    };
+                    let valid = !*published
+                        && process.ip == request.entry_ip
+                        && state.generation == request.generation
+                        && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                        && state.source.function == self.plan.execution().source
+                        && state.paid.is_none()
+                        && state.frame_words == 0
+                        && process.y_top == state.base_y
+                        && process.stack_words == state.base_words;
+                    Ok((process.fcalls, process.gc_live_hint, valid))
+                })??;
+        if !at_entry {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+
+        let count_register = Register::X(shape.count_argument);
+        let counter = self.original.with_term_context(|process, terms| {
+            let word = process
+                .resident_process_word(count_register)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+            let value = terms
+                .owner_lexical_small(word)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+            value.ok_or(NativeLocalCallEntryRefusal::Slot)
+        })??;
+        if !(dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX).contains(&counter)
+        {
+            return Err(NativeLocalCallEntryRefusal::Slot);
+        }
+
+        let capacity = self.capacity_snapshot()?;
+        Ok(NativePreparedEffectLoopEntryReceipt {
+            counter,
+            fcalls,
+            slot_steps: self.original.dispatcher.slot_steps,
+            gc_live,
+            frame: entry_site.pre_frame,
+            capacity,
+            yield_enabled: self.original.dispatcher.preemptible,
+        })
+    }
+
+    /// Capture immutable young-capacity facts from the original slot.
+    pub fn capacity_snapshot(
+        &mut self,
+    ) -> Result<dreamvm_term::YoungCapacitySnapshot, NativeLocalCallEntryRefusal> {
+        let shape = self.plan.shape();
+        self.original
+            .with_process_state(|process, request, _published| {
+                if request.entry_mode != NativeLocalCallEntryMode::TermControl
+                    || request.return_resume
+                    || request.arity != shape.arity
+                    || self.plan.execution().source.module
+                        != request.owner.module().semantic_identity()
+                    || request
+                        .owner
+                        .module()
+                        .label_offsets
+                        .get(&self.plan.execution().source.entry)
+                        .copied()
+                        != Some(request.entry_ip)
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                let state = process
+                    .native_local_call
+                    .active
+                    .as_ref()
+                    .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+                let slots = usize::from(shape.frame_slots);
+                let open_top = state
+                    .base_y
+                    .checked_add(slots)
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                let open_words = state
+                    .base_words
+                    .checked_add(slots.saturating_add(1))
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+                let excluded_words = if process.y_top == state.base_y
+                    && process.stack_words == state.base_words
+                    && state.frame_words == 0
+                {
+                    0
+                } else if process.y_top == open_top
+                    && process.stack_words == open_words
+                    && usize::from(state.frame_words) == slots
+                {
+                    slots.saturating_add(1)
+                } else {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                };
+                dreamvm_gc::snapshot_young_capacity(excluded_words)
+                    .ok_or(NativeLocalCallEntryRefusal::Publication)
+            })?
+    }
+
+    /// Publish one exact paid source into the original Dispatcher.
+    pub fn publish_source(
+        &mut self,
+        receipt: NativePreparedEffectLoopSourceReceipt,
+    ) -> Result<dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
+    {
+        let site = self
+            .plan
+            .sites()
+            .get(
+                usize::try_from(receipt.ordinal)
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+            )
+            .copied()
+            .filter(|site| site.ordinal == receipt.ordinal)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let expected_steps = receipt
+            .slot_steps_before
+            .checked_add(1)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if receipt.slot_steps_after != expected_steps || receipt.frame != site.pre_frame {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let source_ip = site.source.offset.index();
+        let Some(instruction) = self.binding.resolve_instruction(site.source) else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        if P::CostModel::cost(instruction) != receipt.paid_debit {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let request = self.original.request;
+        let previous_steps = self.last_published_steps;
+        self.original
+            .with_process_state(|process, request, published| {
+                if *published
+                    || request.entry_mode != NativeLocalCallEntryMode::TermControl
+                    || request.return_resume
+                    || request.arity != self.plan.shape().arity
+                    || self.plan.execution().source.module
+                        != request.owner.module().semantic_identity()
+                    || receipt.slot_steps_before < previous_steps
+                    || receipt.fcalls > process.fcalls
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                let Some(state) = process.native_local_call.active.as_ref() else {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                };
+                if state.generation != request.generation
+                    || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                    || state.source.function != site.source.function
+                    || state.paid.is_some()
+                {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+
+                process.ip = source_ip;
+                process.fcalls = receipt.fcalls;
+                if let Some(live) = receipt.gc_live {
+                    process.record_gc_live(u32::from(live));
+                }
+                let state = process
+                    .native_local_call
+                    .active
+                    .as_mut()
+                    .expect("validated prepared effect loop owner remains present");
+                state.source = site.source;
+                state.paid = Some(receipt.paid_debit);
+                Ok(())
+            })??;
+        self.original.dispatcher.slot_steps = receipt.slot_steps_after;
+        self.last_published_steps = receipt.slot_steps_after;
+        Ok(site)
+    }
 }
 
 /// Invocation-local counters capability and the original selected target.
@@ -2100,162 +2461,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
     NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
 {
-    /// Publish one plan-qualified generated source into the original owner.
-    ///
-    /// The generated body has already charged this source. The Dispatcher
-    /// retains that exact paid phase so ordinary dispatch can resume at the
-    /// same instruction without charging it again.
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    #[doc(hidden)]
-    pub fn publish_prepared_effect_loop_source(
-        &mut self,
-        plan: &dreamvm_native_statepoint::PreparedEffectLoopPlan,
-        receipt: NativePreparedEffectLoopSourceReceipt,
-    ) -> Result<dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
-    {
-        let site = plan
-            .sites()
-            .get(
-                usize::try_from(receipt.ordinal)
-                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
-            )
-            .copied()
-            .filter(|site| site.ordinal == receipt.ordinal)
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        let source_ip = site.source.offset.index();
-        let expected_steps = receipt
-            .slot_steps_before
-            .checked_add(1)
-            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-        if receipt.slot_steps_after != expected_steps || receipt.frame != site.pre_frame {
-            return Err(NativeLocalCallEntryRefusal::Publication);
-        }
-
-        let expected_dispatch_steps = self.dispatcher.slot_steps;
-        let plan_source = plan.execution().source;
-        let shape = plan.shape();
-        let result = self.with_process_state(|process, request, published| {
-            if *published
-                || request.entry_mode != NativeLocalCallEntryMode::TermControl
-                || request.return_resume
-                || request.arity != shape.arity
-                || plan_source != site.source.function
-                || plan_source.module != request.owner.module().semantic_identity()
-                || receipt.slot_steps_before < expected_dispatch_steps
-                || receipt.fcalls > process.fcalls
-            {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            }
-            let module = request.owner.module();
-            let Some(function) = module.function_at_ip(request.entry_ip) else {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            };
-            if function.entry != plan_source.entry
-                || function.arity != shape.arity
-                || module.label_offsets.get(&plan_source.entry).copied() != Some(request.entry_ip)
-            {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            }
-            let Some(instruction) = module.instructions.get(source_ip) else {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            };
-            if P::CostModel::cost(instruction) != receipt.paid_debit {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            }
-            let binding = plan
-                .execution()
-                .bind(module)
-                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
-            if binding.resolve_instruction(site.source) != Some(instruction) {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            }
-            let Some(state) = process.native_local_call.active.as_ref() else {
-                return Err(NativeLocalCallEntryRefusal::Stale);
-            };
-            if state.generation != request.generation
-                || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
-                || state.paid.is_some()
-            {
-                return Err(NativeLocalCallEntryRefusal::Stale);
-            }
-
-            process.ip = source_ip;
-            process.fcalls = receipt.fcalls;
-            if let Some(live) = receipt.gc_live {
-                process.record_gc_live(u32::from(live));
-            }
-            let state = process
-                .native_local_call
-                .active
-                .as_mut()
-                .expect("validated prepared effect loop owner remains present");
-            state.source = site.source;
-            state.paid = Some(receipt.paid_debit);
-            Ok(site)
-        })??;
-        self.dispatcher.slot_steps = receipt.slot_steps_after;
-        Ok(result)
-    }
-
-    /// Capture immutable young-capacity facts from this original slot.
-    ///
-    /// The snapshot excludes the exact prepared-loop frame only when that
-    /// frame is physically open. It does not reserve capacity or clear sticky
-    /// pressure, and it is valid only until the next effect or owner boundary.
-    #[cfg(feature = "prepared-effect-loop-jit")]
-    #[doc(hidden)]
-    pub fn prepared_effect_loop_capacity_snapshot(
-        &mut self,
-        plan: &dreamvm_native_statepoint::PreparedEffectLoopPlan,
-    ) -> Result<dreamvm_term::YoungCapacitySnapshot, NativeLocalCallEntryRefusal> {
-        let shape = plan.shape();
-        self.with_process_state(|process, request, _published| {
-            if request.entry_mode != NativeLocalCallEntryMode::TermControl
-                || request.return_resume
-                || request.arity != shape.arity
-                || plan.execution().source.module != request.owner.module().semantic_identity()
-                || request
-                    .owner
-                    .module()
-                    .label_offsets
-                    .get(&plan.execution().source.entry)
-                    .copied()
-                    != Some(request.entry_ip)
-            {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            }
-            let state = process
-                .native_local_call
-                .active
-                .as_ref()
-                .ok_or(NativeLocalCallEntryRefusal::Stale)?;
-            let slots = usize::from(shape.frame_slots);
-            let open_top = state
-                .base_y
-                .checked_add(slots)
-                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-            let open_words = state
-                .base_words
-                .checked_add(slots.saturating_add(1))
-                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
-            let excluded_words = if process.y_top == state.base_y
-                && process.stack_words == state.base_words
-                && state.frame_words == 0
-            {
-                0
-            } else if process.y_top == open_top
-                && process.stack_words == open_words
-                && usize::from(state.frame_words) == slots
-            {
-                slots.saturating_add(1)
-            } else {
-                return Err(NativeLocalCallEntryRefusal::Publication);
-            };
-            dreamvm_gc::snapshot_young_capacity(excluded_words)
-                .ok_or(NativeLocalCallEntryRefusal::Publication)
-        })?
-    }
-
     pub(super) fn dispatch_term_operation(
         &mut self,
         source: InstructionSource,

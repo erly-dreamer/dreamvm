@@ -433,15 +433,18 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
     /// Direct process entry has no CallExt Dispatcher and refuses.
     #[cfg(feature = "prepared-effect-loop-jit")]
     #[doc(hidden)]
-    pub fn with_native_prepared_effect_loop_entry<R>(
+    pub fn with_native_prepared_effect_loop_entry<'plan, R>(
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
+        plan: &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan,
         expected_bif: dreamvm_term::BifRef,
-        callback: impl for<'loan, 'brand> FnOnce(
-            &mut dreamvm_interp::NativeLocalCallContextLoan<
+        callback: impl for<'bound, 'loan, 'brand> FnOnce(
+            &mut dreamvm_interp::NativePreparedEffectLoopLoan<
+                'bound,
                 'loan,
                 'dispatch,
                 'heap,
+                'plan,
                 crate::LatencyPolicy,
             >,
             &mut dreamvm_interp::NativePreparedCountersAddScope<'brand>,
@@ -456,15 +459,18 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 identity_runtime_owner,
             } => dispatcher
                 .with_native_local_call_context(request, *identity_runtime_owner, |mut original| {
-                    dreamvm_interp::with_native_prepared_counters_add_scope(
-                        expected_bif,
-                        |effect_scope| {
-                            let result = callback(&mut original, effect_scope);
-                            effect_scope.retire();
-                            result
-                        },
-                    )
+                    original.with_prepared_effect_loop_plan(plan, expected_bif, |bound| {
+                        dreamvm_interp::with_native_prepared_counters_add_scope(
+                            expected_bif,
+                            |effect_scope| {
+                                let result = callback(bound, effect_scope);
+                                effect_scope.retire();
+                                result
+                            },
+                        )
+                    })
                 })
+                .map_err(SelectedNativeLoanRefusal::Entry)?
                 .map_err(SelectedNativeLoanRefusal::Entry),
         }
     }
