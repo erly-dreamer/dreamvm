@@ -72,7 +72,8 @@ impl PreparedCounterLoopArtifactBuild {
                 Error::Storage
             }
             crate::execution_word_lowering::counter_loop::CounterLoopLoweringError::Semantic
-            | crate::execution_word_lowering::counter_loop::CounterLoopLoweringError::SubtractBif => {
+            | crate::execution_word_lowering::counter_loop::CounterLoopLoweringError::SubtractBif
+            | crate::execution_word_lowering::counter_loop::CounterLoopLoweringError::ReceiptMismatch { .. } => {
                 Error::Source(CounterLoopRejection::Semantic)
             }
         })?;

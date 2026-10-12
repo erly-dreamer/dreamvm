@@ -133,32 +133,33 @@ impl CounterLoopDraft {
             || function.signature.params != [AbiParam::new(I64); 3]
             || function.signature.returns != [AbiParam::new(I32)]
         {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("source inventory", None, None));
         }
         if self.sources.len() != self.plan.sites().len()
             || self.plan.sites().len() != self.plan.execution().instructions().len()
             || self.plan.sites().len() > 64
         {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("source inventory", None, None));
         }
         let binding = self
             .plan
             .execution()
             .bind(module)
-            .map_err(|_| CounterLoopLoweringError::Semantic)?;
+            .map_err(|_| receipt_mismatch("source inventory", None, None))?;
         let mut call_exts = Vec::new();
         let mut initial_allocates = Vec::new();
         let mut canonical_bases = Vec::new();
         for (ordinal, (site, receipt)) in self.plan.sites().iter().zip(&self.sources).enumerate() {
+            let mismatch = |stage| receipt_mismatch(stage, Some(ordinal as u32), Some(site.role));
             let instruction = binding
                 .resolve_instruction(site.source)
-                .ok_or(CounterLoopLoweringError::Semantic)?;
+                .ok_or(mismatch("source binding"))?;
             let node = self
                 .plan
                 .execution()
                 .instructions()
                 .get(ordinal)
-                .ok_or(CounterLoopLoweringError::Semantic)?;
+                .ok_or(mismatch("source binding"))?;
             if node.source != site.source
                 || !matches!(node.reachability, InstructionReachability::Reachable(_))
                 || receipt.ordinal != ordinal as u32
@@ -167,7 +168,7 @@ impl CounterLoopDraft {
                 || receipt.debit != site.opcode_debit
                 || site.opcode_debit != StandardCost::cost(instruction)
             {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("source binding"));
             }
             let in_base_suffix = is_base_suffix_site(&self.plan, site);
             if in_base_suffix {
@@ -183,24 +184,22 @@ impl CounterLoopDraft {
                     || receipt.trace_generation_compare.is_some()
                     || receipt.callback_scalar_reloads.is_some()
                 {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("base ownership"));
                 }
                 if site.role == CounterLoopRole::BaseCaseResult {
                     if receipt.block != Some(self.base_escape) {
-                        return Err(CounterLoopLoweringError::Semantic);
+                        return Err(mismatch("base ownership"));
                     }
-                    let call = receipt
-                        .canonical_base
-                        .ok_or(CounterLoopLoweringError::Semantic)?;
+                    let call = receipt.canonical_base.ok_or(mismatch("base ownership"))?;
                     if call
                         != self
                             .boundaries
                             .iter()
                             .find(|boundary| boundary.mode == COUNTER_BOUNDARY_CANONICAL_BASE)
-                            .ok_or(CounterLoopLoweringError::Semantic)?
+                            .ok_or(mismatch("base ownership"))?
                             .call
                     {
-                        return Err(CounterLoopLoweringError::Semantic);
+                        return Err(mismatch("base ownership"));
                     }
                     canonical_bases.push(call);
                 } else if receipt.block.is_some()
@@ -210,7 +209,7 @@ impl CounterLoopDraft {
                     || receipt.callback_scalar_reloads.is_some()
                     || receipt.canonical_base.is_some()
                 {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("base ownership"));
                 }
                 continue;
             }
@@ -223,23 +222,23 @@ impl CounterLoopDraft {
                 || receipt.code_epoch_load.is_none()
                 || receipt.code_epoch_compare.is_none()
             {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("source poll receipt"));
             }
             let source_block = receipt.block.expect("checked source block");
             let step_value = receipt.step_update.expect("checked step update");
             let poll_reductions = receipt
                 .poll_reductions
-                .ok_or(CounterLoopLoweringError::Semantic)?;
+                .ok_or(mismatch("step and budget poll"))?;
             let poll_pressure = receipt
                 .poll_pressure
-                .ok_or(CounterLoopLoweringError::Semantic)?;
+                .ok_or(mismatch("step and budget poll"))?;
             let poll_branch = receipt
                 .budget_pressure_branch
                 .expect("checked budget branch");
             let epoch_load = receipt.code_epoch_load.expect("checked epoch load");
             let epoch_compare = receipt.code_epoch_compare.expect("checked epoch compare");
-            let step_inst = value_result_inst(function, step_value)
-                .ok_or(CounterLoopLoweringError::Semantic)?;
+            let step_inst =
+                value_result_inst(function, step_value).ok_or(mismatch("step and budget poll"))?;
             if function.layout.inst_block(poll_branch) != Some(source_block)
                 || function.dfg.insts[poll_branch].opcode() != Opcode::Brif
                 || function.layout.inst_block(step_inst) != Some(source_block)
@@ -254,7 +253,7 @@ impl CounterLoopDraft {
                     poll_pressure,
                 )
             {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("step and budget poll"));
             }
             let epoch_load_args = function.dfg.inst_args(epoch_load);
             let epoch_compare_args = function.dfg.inst_args(epoch_compare);
@@ -264,19 +263,19 @@ impl CounterLoopDraft {
                 ..
             } = function.dfg.insts[epoch_compare]
             else {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("code epoch poll"));
             };
             let InstructionData::Brif { blocks, .. } = function.dfg.insts[poll_branch] else {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("code epoch poll"));
             };
             let stop_block = function
                 .layout
                 .inst_block(self.stop_call)
-                .ok_or(CounterLoopLoweringError::Semantic)?;
+                .ok_or(mismatch("code epoch poll"))?;
             let epoch_block = function
                 .layout
                 .inst_block(epoch_load)
-                .ok_or(CounterLoopLoweringError::Semantic)?;
+                .ok_or(mismatch("code epoch poll"))?;
             if epoch_load_args != [self.epoch_pointer_value]
                 || epoch_compare_args.len() != 2
                 || epoch_value != epoch_compare_args.first().copied()
@@ -284,33 +283,31 @@ impl CounterLoopDraft {
                 || blocks[0].block(&function.dfg.value_lists) != stop_block
                 || blocks[1].block(&function.dfg.value_lists) != epoch_block
             {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("code epoch poll"));
             }
             if site.opcode_debit == 0 {
                 if receipt.debit_update.is_some() {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("saturating debit"));
                 }
             } else {
-                let debit = receipt
-                    .debit_update
-                    .ok_or(CounterLoopLoweringError::Semantic)?;
+                let debit = receipt.debit_update.ok_or(mismatch("saturating debit"))?;
                 let select =
-                    value_result_inst(function, debit).ok_or(CounterLoopLoweringError::Semantic)?;
+                    value_result_inst(function, debit).ok_or(mismatch("saturating debit"))?;
                 if function.dfg.insts[select].opcode() != Opcode::Select
                     || !self.has_saturating_subtraction(source_block, debit, site.opcode_debit)
                 {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("saturating debit"));
                 }
             }
             if site.role == CounterLoopRole::CallExt {
-                let call = receipt.call_ext.ok_or(CounterLoopLoweringError::Semantic)?;
+                let call = receipt.call_ext.ok_or(mismatch("CallExt call"))?;
                 if function.layout.inst_block(call).is_none() {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("CallExt call"));
                 }
                 let args = function.dfg.inst_args(call);
                 if let Some(expected_thunk) = self.direct_call_ext_thunk {
                     let InstructionData::Call { func_ref, .. } = function.dfg.insts[call] else {
-                        return Err(CounterLoopLoweringError::Semantic);
+                        return Err(mismatch("CallExt call"));
                     };
                     let signature =
                         &function.dfg.signatures[function.dfg.ext_funcs[func_ref].signature];
@@ -332,28 +329,28 @@ impl CounterLoopDraft {
                             ]
                         || constant_i64(function, args[4]) != Some(ordinal as i64)
                     {
-                        return Err(CounterLoopLoweringError::Semantic);
+                        return Err(mismatch("CallExt call"));
                     }
                 } else if function.dfg.insts[call].opcode() != Opcode::CallIndirect
                     || args.len() != 5
                     || constant_i64(function, args[4]) != Some(ordinal as i64)
                 {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("CallExt call"));
                 }
                 call_exts.push(call);
             } else if receipt.call_ext.is_some() {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("CallExt call"));
             }
             if site.role == CounterLoopRole::Allocate {
                 let call = receipt
                     .initial_allocate
-                    .ok_or(CounterLoopLoweringError::Semantic)?;
+                    .ok_or(mismatch("Allocate boundary"))?;
                 if function.dfg.insts[call].opcode() != Opcode::CallIndirect {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("Allocate boundary"));
                 }
                 initial_allocates.push(call);
             } else if receipt.initial_allocate.is_some() {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("Allocate boundary"));
             }
             if matches!(
                 site.role,
@@ -361,25 +358,25 @@ impl CounterLoopDraft {
             ) {
                 let reloads = receipt
                     .callback_scalar_reloads
-                    .ok_or(CounterLoopLoweringError::Semantic)?;
+                    .ok_or(mismatch("callback status and reloads"))?;
                 let branch = receipt
                     .operation
-                    .ok_or(CounterLoopLoweringError::Semantic)?;
+                    .ok_or(mismatch("callback status and reloads"))?;
                 let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch] else {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("callback status and reloads"));
                 };
                 let call = if site.role == CounterLoopRole::CallExt {
                     receipt.call_ext
                 } else {
                     receipt.initial_allocate
                 }
-                .ok_or(CounterLoopLoweringError::Semantic)?;
+                .ok_or(mismatch("callback status and reloads"))?;
                 let status = function
                     .dfg
                     .inst_results(call)
                     .first()
                     .copied()
-                    .ok_or(CounterLoopLoweringError::Semantic)?;
+                    .ok_or(mismatch("callback status and reloads"))?;
                 if !compare_immediate(
                     function,
                     arg,
@@ -387,7 +384,7 @@ impl CounterLoopDraft {
                     status,
                     i64::from(COUNTER_STATUS_CONTINUE),
                 ) {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("callback status and reloads"));
                 }
                 let continue_block = blocks[0].block(&function.dfg.value_lists);
                 let geometry = counter_loop_prefix_geometry();
@@ -415,43 +412,43 @@ impl CounterLoopDraft {
                                 .is_none_or(|value| function.dfg.value_type(*value) != ty)
                     })
                 {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("callback status and reloads"));
                 }
             } else if receipt.callback_scalar_reloads.is_some() {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("callback status and reloads"));
             }
             match site.role {
                 CounterLoopRole::EntryGuard => {
-                    let branch = receipt
-                        .operation
-                        .ok_or(CounterLoopLoweringError::Semantic)?;
+                    let branch = receipt.operation.ok_or(mismatch("EntryGuard branch"))?;
                     let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[branch]
                     else {
-                        return Err(CounterLoopLoweringError::Semantic);
+                        return Err(mismatch("EntryGuard branch"));
                     };
                     let target_ip = match source_instruction(module, site.source)? {
                         Instruction::IsEqExact { fail, .. } => *module
                             .label_offsets
                             .get(fail)
-                            .ok_or(CounterLoopLoweringError::Semantic)?,
-                        _ => return Err(CounterLoopLoweringError::Semantic),
+                            .ok_or(mismatch("EntryGuard branch"))?,
+                        _ => {
+                            return Err(mismatch("EntryGuard branch"));
+                        }
                     };
                     let target_ordinal = self
                         .plan
                         .sites()
                         .iter()
                         .position(|candidate| candidate.source.offset.index() == target_ip)
-                        .ok_or(CounterLoopLoweringError::Semantic)?;
+                        .ok_or(mismatch("EntryGuard branch"))?;
                     let base_path = self
                         .sources
                         .get(ordinal + 1)
                         .and_then(|source| source.block)
-                        .ok_or(CounterLoopLoweringError::Semantic)?;
+                        .ok_or(mismatch("EntryGuard branch"))?;
                     let loop_path = self
                         .sources
                         .get(target_ordinal)
                         .and_then(|source| source.block)
-                        .ok_or(CounterLoopLoweringError::Semantic)?;
+                        .ok_or(mismatch("EntryGuard branch"))?;
                     if branch != self.entry_guard_branch
                         || !compare_immediate(
                             function,
@@ -463,13 +460,11 @@ impl CounterLoopDraft {
                         || blocks[0].block(&function.dfg.value_lists) != base_path
                         || blocks[1].block(&function.dfg.value_lists) != loop_path
                     {
-                        return Err(CounterLoopLoweringError::Semantic);
+                        return Err(mismatch("EntryGuard branch"));
                     }
                 }
                 CounterLoopRole::Decrement => {
-                    let operation = receipt
-                        .operation
-                        .ok_or(CounterLoopLoweringError::Semantic)?;
+                    let operation = receipt.operation.ok_or(mismatch("counter decrement"))?;
                     if !matches!(
                         function.dfg.insts[operation],
                         InstructionData::Binary {
@@ -482,7 +477,7 @@ impl CounterLoopDraft {
                         .first()
                         .is_none_or(|value| function.dfg.value_type(*value) != I64)
                     {
-                        return Err(CounterLoopLoweringError::Semantic);
+                        return Err(mismatch("counter decrement"));
                     }
                 }
                 _ => {}
@@ -490,23 +485,23 @@ impl CounterLoopDraft {
             if site.role == CounterLoopRole::CallOnly {
                 let edge = receipt
                     .call_only_backedge
-                    .ok_or(CounterLoopLoweringError::Semantic)?;
+                    .ok_or(mismatch("CallOnly edge"))?;
                 let (_, trace_load, trace_compare, _) = self
                     .trace_edges
                     .first()
                     .copied()
-                    .ok_or(CounterLoopLoweringError::Semantic)?;
+                    .ok_or(mismatch("CallOnly trace fence"))?;
                 if edge != self.call_only_backedge
                     || receipt.trace_generation_load != Some(trace_load)
                     || receipt.trace_generation_compare != Some(trace_compare)
                 {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(mismatch("CallOnly edge"));
                 }
             } else if receipt.call_only_backedge.is_some()
                 || receipt.trace_generation_load.is_some()
                 || receipt.trace_generation_compare.is_some()
             {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(mismatch("CallOnly edge"));
             }
         }
         if call_exts.len() != 1
@@ -561,11 +556,15 @@ impl CounterLoopDraft {
                 .count()
                 != 1
         {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch(
+                "helper count and boundary inventory",
+                None,
+                None,
+            ));
         }
         if self.direct_call_ext_thunk.is_some() {
             let InstructionData::Call { func_ref, .. } = function.dfg.insts[call_exts[0]] else {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(receipt_mismatch("CallExt thunk call", None, None));
             };
             let signature = &function.dfg.signatures[function.dfg.ext_funcs[func_ref].signature];
             if signature.call_conv != CallConv::SystemV
@@ -576,7 +575,7 @@ impl CounterLoopDraft {
                         .collect::<Vec<_>>()
                 || signature.returns != [AbiParam::new(I32)]
             {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(receipt_mismatch("CallExt thunk signature", None, None));
             }
         } else {
             self.verify_helper_call(
@@ -584,7 +583,8 @@ impl CounterLoopDraft {
                 self.call_ext_signature,
                 4,
                 &[I64, I64, I64, I32],
-            )?;
+            )
+            .map_err(|_| receipt_mismatch("CallExt helper ABI", None, None))?;
         }
         for boundary in &self.boundaries {
             if function.layout.inst_block(boundary.call) != Some(boundary.block)
@@ -594,18 +594,19 @@ impl CounterLoopDraft {
                 || (boundary.mode == COUNTER_BOUNDARY_STOP_BEFORE_SOURCE
                     && boundary.call != self.stop_call)
             {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(receipt_mismatch("boundary helper placement", None, None));
             }
             self.verify_helper_call(
                 boundary.call,
                 self.boundary_signature,
                 5,
                 &[I64, I64, I64, I32, I32],
-            )?;
+            )
+            .map_err(|_| receipt_mismatch("boundary helper ABI", None, None))?;
             let args = function.dfg.inst_args(boundary.call);
             if args.len() != 6 || constant_i64(function, args[5]) != Some(i64::from(boundary.mode))
             {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(receipt_mismatch("boundary helper mode", None, None));
             }
             if boundary.mode != COUNTER_BOUNDARY_STOP_BEFORE_SOURCE {
                 let role = if boundary.mode == COUNTER_BOUNDARY_ENTRY_ALLOCATE {
@@ -613,12 +614,13 @@ impl CounterLoopDraft {
                 } else {
                     CounterLoopRole::BaseCaseResult
                 };
-                let expected = role_ordinal(&self.plan, role)?;
+                let expected = role_ordinal(&self.plan, role)
+                    .map_err(|_| receipt_mismatch("boundary source ordinal", None, None))?;
                 if constant_i64(function, args[4]) != Some(expected as i64) {
-                    return Err(CounterLoopLoweringError::Semantic);
+                    return Err(receipt_mismatch("boundary source ordinal", None, None));
                 }
             } else if function.dfg.value_type(args[4]) != I32 {
-                return Err(CounterLoopLoweringError::Semantic);
+                return Err(receipt_mismatch("boundary source ordinal", None, None));
             }
         }
         if function.dfg.insts[self.call_only_backedge].opcode() != Opcode::Jump
@@ -627,22 +629,22 @@ impl CounterLoopDraft {
                 .inst_block(self.call_only_backedge)
                 .is_none()
         {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("loop backedge", None, None));
         }
         let InstructionData::Jump { destination, .. } = function.dfg.insts[self.call_only_backedge]
         else {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("loop backedge target", None, None));
         };
         if destination.block(&function.dfg.value_lists)
             != self.sources[self.plan.entry() as usize]
                 .block
-                .ok_or(CounterLoopLoweringError::Semantic)?
+                .ok_or(receipt_mismatch("loop backedge target", None, None))?
             || function.dfg.insts[self.entry_guard_branch].opcode() != Opcode::Brif
         {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("loop backedge target", None, None));
         }
         if self.trace_edges.len() != 1 {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("CallOnly trace fence", None, None));
         }
         let (role, trace_load, trace_compare, trace_branch) = self.trace_edges[0];
         let trace_load_args = function.dfg.inst_args(trace_load);
@@ -653,19 +655,19 @@ impl CounterLoopDraft {
             ..
         } = function.dfg.insts[trace_compare]
         else {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("CallOnly trace fence", None, None));
         };
         let InstructionData::Brif { arg, blocks, .. } = function.dfg.insts[trace_branch] else {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("CallOnly trace fence", None, None));
         };
         let stop_block = function
             .layout
             .inst_block(self.stop_call)
-            .ok_or(CounterLoopLoweringError::Semantic)?;
+            .ok_or(receipt_mismatch("CallOnly trace fence", None, None))?;
         let backedge_block = function
             .layout
             .inst_block(self.call_only_backedge)
-            .ok_or(CounterLoopLoweringError::Semantic)?;
+            .ok_or(receipt_mismatch("CallOnly trace fence", None, None))?;
         let branch_compare = value_result_inst(function, arg);
         if role != CounterLoopRole::CallOnly
             || function.layout.inst_block(trace_load).is_none()
@@ -681,7 +683,7 @@ impl CounterLoopDraft {
             || blocks[0].block(&function.dfg.value_lists) != stop_block
             || blocks[1].block(&function.dfg.value_lists) != backedge_block
         {
-            return Err(CounterLoopLoweringError::Semantic);
+            return Err(receipt_mismatch("CallOnly trace fence", None, None));
         }
         Ok(())
     }
@@ -896,6 +898,14 @@ pub(crate) enum CounterLoopLoweringError {
     Source(#[from] CounterLoopRejection),
     #[error("counter-loop source, generated CFG, or receipt is inconsistent")]
     Semantic,
+    #[error(
+        "counter-loop {stage} receipt mismatch at source ordinal {source_ordinal:?} role {role:?}"
+    )]
+    ReceiptMismatch {
+        stage: &'static str,
+        source_ordinal: Option<u32>,
+        role: Option<CounterLoopRole>,
+    },
     #[error("counter-loop compiler draft storage admission failed")]
     Storage,
     #[error("counter-loop backend requires the canonical erlang:-/2 BIF key")]
@@ -1832,6 +1842,18 @@ fn valid_role_instruction(
         ),
         CounterLoopRole::Deallocate => matches!(instruction, Instruction::Deallocate { n: 2 }),
         CounterLoopRole::CallOnly => matches!(instruction, Instruction::CallOnly { arity: 2, .. }),
+    }
+}
+
+fn receipt_mismatch(
+    stage: &'static str,
+    source_ordinal: Option<u32>,
+    role: Option<CounterLoopRole>,
+) -> CounterLoopLoweringError {
+    CounterLoopLoweringError::ReceiptMismatch {
+        stage,
+        source_ordinal,
+        role,
     }
 }
 
