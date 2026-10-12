@@ -477,7 +477,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
     }
 
     fn qualified_site(
-        &self,
+        &mut self,
         ordinal: u32,
         role: CounterLoopRole,
     ) -> Result<CounterLoopSite, NativeLocalCallEntryRefusal> {
