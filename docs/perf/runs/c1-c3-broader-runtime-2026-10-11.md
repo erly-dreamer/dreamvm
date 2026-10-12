@@ -2099,6 +2099,14 @@ generated symbol or source location. `perf report` and `perf script` provided
 no usable callers for the sampled runtime functions, so these self shares do
 not identify inclusive cost or prove which row instructions entered generated
 code. The profile is diagnostic only and does not change the failed CPU gate.
+The borrowed-loop source, product metadata, runtime bridge, direct feature,
+fixture and candidate law were subsequently deleted. The focused deletion
+checks passed: native-statepoint/native-code/fixture/xtask library compilation,
+JIT default and scoped-term library compilation, three native-code identity
+and decoder laws, two retained scheduler laws, and the ABI 3.0 generated term
+loop law. Their logs remain under
+`/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-deletion-20261012/`.
+No integrated gate or preflight is claimed.
 The raw profile, report and script output remain under
 `/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/candidate-counters-profile/`;
 the paired screen, logs, copied harnesses and binaries remain under

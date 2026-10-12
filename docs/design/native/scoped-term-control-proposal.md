@@ -44,8 +44,8 @@ existing default-off contract; rejection of ABI 3.3 grants it no promotion.
 The complete-loop candidate was evaluated separately under
 [ADR 0056](../../decisions/0056-complete-borrowed-native-loops.md), behind the
 direct default-off `borrowed-loop-jit` feature. It did not activate this ABI
-3.0 experiment. The candidate failed its +S1 CPU gate and its implementation
-deletion is pending; the [screen record](../../perf/runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12)
+3.0 experiment. The candidate failed its +S1 CPU gate. Its source and feature have been
+deleted; the [screen record](../../perf/runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12)
 preserves the result. This does not qualify the ABI 3.0 experiment for
 promotion.
 

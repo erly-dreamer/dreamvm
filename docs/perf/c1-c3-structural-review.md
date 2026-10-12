@@ -289,7 +289,7 @@ percentage of the entire recovery goal.
 
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
-| P0 | Complete synchronous operation and native CallExt/BIF boundaries | ADR 0056 improves CPU but fails the +S1 retention gate; its profile has runtime self costs without usable callers | Delete the rejected engine; reassess the complete operation interface before another coverage or local tuning trial |
+| P0 | Complete synchronous operation and native CallExt/BIF boundaries | ADR 0056 missed the +S1 retention gate; its profile has runtime self costs without usable callers, and its source was deleted | Reassess the complete operation interface before another coverage or local tuning trial |
 | P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
 | Addressed P1 | Historical code publication copied existing collections into each successor snapshot; current snapshots share unchanged buckets | Historical no-op/boot attribution and current changed-bucket source | Do not carry the full-copy mechanism forward as a current Mix cause; the residual Mix gap remains unresolved |
@@ -714,8 +714,8 @@ behind the direct `borrowed-loop-jit` feature, without activating the older
 ABI 3.0 experiment. Its real counter row improved at both scheduler counts,
 but +S1 missed the required 20 percent paired CPU threshold, so the candidate
 was rejected. The bounded profile found runtime self samples but no usable
-caller chains. Source deletion is pending. The exact paired results and
-profile limits are in the [run record](runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12).
+caller chains. Source and direct feature deletion is complete. The exact paired results and profile limits are in the
+[run record](runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12).
 Do not treat the design contract, focused law or partial CPU improvement as
 promotion or a reason to continue tuning this candidate.
 
@@ -1247,11 +1247,11 @@ Deferring scaling measurements does not defer those ownership obligations.
 
 ## Suggested next sequence
 
-1. Delete the rejected [ADR 0056](../decisions/0056-complete-borrowed-native-loops.md)
-   candidate and preserve its implementation and performance evidence in
-   history. The +S1 complete-row CPU gate failed, and the bounded profile did
-   not identify usable callers. Do not run another candidate screen or tune
-   this implementation without new decision-changing evidence.
+1. Keep the rejected [ADR 0056](../decisions/0056-complete-borrowed-native-loops.md)
+   implementation deleted and its performance evidence in the run record. The
+   +S1 complete-row CPU gate failed, and the bounded profile did not identify
+   usable callers. Do not run another candidate screen or recreate this
+   implementation without new decision-changing evidence.
 2. Reassess complete synchronous operations alongside compound comparison and
    message publication as active high-impact owners. The rejected engine's
    context and source-receipt self costs identify producer work to inspect,
