@@ -4314,6 +4314,15 @@ mod tests {
             construction,
         )
         .expect("original scheduler construction");
+        for name in ["otp/erlang", "otp/erts_internal", "otp/lists"] {
+            let module = lowered_fixture_module(
+                name,
+                scheduler.arc_environment().bifs.bif_table.as_ref(),
+            );
+            scheduler
+                .activate_portable_module(module)
+                .expect("activate pinned OTP runtime dependency");
+        }
         let activated = scheduler
             .activate_portable_module(module)
             .expect("original counter module publication");
@@ -4343,7 +4352,16 @@ mod tests {
                     break;
                 }
                 RunResult::Exception(owner, error) if owner == pid => {
-                    panic!("real mixed counter loop raised: {error:?}")
+                    let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error
+                    else {
+                        panic!("real mixed counter loop terminal: {error:?}")
+                    };
+                    let (class, flags, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "real mixed counter loop raised: class={class:?} flags={flags:?} reason={:?} stacktrace={:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stacktrace)
+                    )
                 }
                 _ => {}
             }
