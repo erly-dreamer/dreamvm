@@ -1004,7 +1004,6 @@ fn run_dispatcher_with_native_term_entry(
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
-    trace_patterns: &AtomicU64,
     identity_runtime_owner: &dreamvm_term::VmIdentityRuntimeOwner,
 ) -> DispatcherSlotOutcome {
     let Some(executor) = executor else {
@@ -1018,8 +1017,6 @@ fn run_dispatcher_with_native_term_entry(
         };
         let supported_entry = match request.entry_mode() {
             dreamvm_interp::NativeLocalCallEntryMode::TermControl => true,
-            #[cfg(feature = "borrowed-loop-jit")]
-            dreamvm_interp::NativeLocalCallEntryMode::BorrowedLoop => true,
             dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
         };
         if !supported_entry || request.is_return_resume() {
@@ -1035,7 +1032,6 @@ fn run_dispatcher_with_native_term_entry(
                     dispatcher,
                     atoms,
                     epoch,
-                    trace_patterns,
                     Some(identity_runtime_owner),
                 ),
                 request,
@@ -1063,7 +1059,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     executor: Option<&dyn crate::SelectedNativeExecutor>,
     atoms: &dreamvm_atom_table::AtomTable,
     epoch: &AtomicU64,
-    trace_patterns: &AtomicU64,
     workspace_slot: &'ctx mut Option<Box<[dreamvm_term::PreparedLexicalSemanticWorkspace; 1]>>,
     read_used_this_lease: &'ctx mut bool,
     zero_charge_lexical_root_admissions: &'ctx mut usize,
@@ -1078,8 +1073,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
     };
     let supported_entry = match request.entry_mode() {
         dreamvm_interp::NativeLocalCallEntryMode::TermControl => true,
-        #[cfg(feature = "borrowed-loop-jit")]
-        dreamvm_interp::NativeLocalCallEntryMode::BorrowedLoop => true,
         dreamvm_interp::NativeLocalCallEntryMode::Direct => false,
     };
     if !supported_entry || request.is_return_resume() {
@@ -1100,7 +1093,6 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
                     Some(executor),
                     atoms,
                     epoch,
-                    trace_patterns,
                     identity_runtime_owner,
                 );
             }
@@ -1111,33 +1103,31 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
         read_used_this_lease,
         zero_charge_lexical_root_admissions,
         |dispatcher| {
-        if let Some(entered) = executor.enter_in_scope(
-            crate::SelectedNativeRunScope::with_dispatcher(
+            if let Some(entered) = executor.enter_in_scope(
+                crate::SelectedNativeRunScope::with_dispatcher(
+                    dispatcher,
+                    atoms,
+                    epoch,
+                    Some(identity_runtime_owner),
+                ),
+                request,
+            ) {
+                return DispatcherSlotOutcome::Native(
+                    entered,
+                    native_started.elapsed(),
+                    dispatcher.slot_steps(),
+                );
+            }
+            // The Task workspace stays attached for the remainder of this
+            // ordinary dispatcher turn, so later cold requests reuse the same
+            // lease-local read allowance and lender.
+            run_dispatcher_with_native_term_entry(
                 dispatcher,
+                Some(executor),
                 atoms,
                 epoch,
-                trace_patterns,
-                Some(identity_runtime_owner),
-            ),
-            request,
-        ) {
-            return DispatcherSlotOutcome::Native(
-                entered,
-                native_started.elapsed(),
-                dispatcher.slot_steps(),
-            );
-        }
-        // The Task workspace stays attached for the remainder of this
-        // ordinary dispatcher turn, so later cold requests reuse the same
-        // lease-local read allowance and lender.
-        run_dispatcher_with_native_term_entry(
-            dispatcher,
-            Some(executor),
-            atoms,
-            epoch,
-            trace_patterns,
-            identity_runtime_owner,
-        )
+                identity_runtime_owner,
+            )
         },
     )
 }
@@ -6974,7 +6964,7 @@ impl Scheduler {
                                 .take()
                                 .expect("the admitted integer continuation remains pending");
                             let native_started = std::time::Instant::now();
-                            let (outcome, retirement, owner_restore_required) = task
+                            let (outcome, retirement) = task
                                 .with_optional_lexical_semantic_workspace(
                                     |process, workspace, _home| {
                                         continuation
@@ -6988,7 +6978,6 @@ impl Scheduler {
                                                 active_kernel.identity_domain(),
                                                 &slot.env.atom_table,
                                                 slot.env.code_load_epoch.as_atomic(),
-                                                &slot.env.vm_registries.selected_trace_pattern_generation,
                                             ))
                                             .into_parts()
                                     },
@@ -6997,7 +6986,6 @@ impl Scheduler {
                             let step = selected_native_step_from_outcome(task, outcome);
                             native_settlement = Some(step);
                             if retirement.is_some()
-                                || owner_restore_required
                                 || matches!(
                                     native_settlement,
                                     Some(
@@ -7252,7 +7240,6 @@ impl Scheduler {
                                                                         dispatcher,
                                                                         &slot.env.atom_table,
                                                                         slot.env.code_load_epoch.as_atomic(),
-                                                                        &slot.env.vm_registries.selected_trace_pattern_generation,
                                                                         Some(slot.identity_runtime_owner),
                                                                     ),
                                                                 )
@@ -7277,7 +7264,6 @@ impl Scheduler {
                                                                 dispatcher,
                                                                 &slot.env.atom_table,
                                                                 slot.env.code_load_epoch.as_atomic(),
-                                                                &slot.env.vm_registries.selected_trace_pattern_generation,
                                                                 Some(slot.identity_runtime_owner),
                                                             ),
                                                         )
@@ -7343,7 +7329,6 @@ impl Scheduler {
                                                         slot.env.native_executor.as_deref(),
                                                         &slot.env.atom_table,
                                                         slot.env.code_load_epoch.as_atomic(),
-                                                        &slot.env.vm_registries.selected_trace_pattern_generation,
                                                         slot.identity_runtime_owner,
                                                     ) {
                                                         DispatcherSlotOutcome::Interpreter(
@@ -7381,7 +7366,6 @@ impl Scheduler {
                                                 slot.env.native_executor.as_deref(),
                                                 &slot.env.atom_table,
                                                 slot.env.code_load_epoch.as_atomic(),
-                                                &slot.env.vm_registries.selected_trace_pattern_generation,
                                                 workspace_slot,
                                                 &mut lexical_semantic_read_used,
                                                 &mut zero_charge_lexical_root_admissions,
@@ -7437,11 +7421,10 @@ impl Scheduler {
                             context_native_result.take()
                         {
                             operand_materialization_elapsed += native_elapsed;
-                            let (outcome, retirement, owner_restore_required) = result.into_parts();
+                            let (outcome, retirement) = result.into_parts();
                             let step = selected_native_step_from_outcome(task, outcome);
                             debug_assert!(
                                 retirement.is_some()
-                                    || owner_restore_required
                                     || matches!(
                                         step,
                                         crate::process_kernel::NativeStepOutcome::Yield
@@ -7450,7 +7433,6 @@ impl Scheduler {
                             );
                             native_settlement = Some(step);
                             if retirement.is_some()
-                                || owner_restore_required
                                 || matches!(
                                     native_settlement,
                                     Some(

@@ -1,11 +1,5 @@
 # `dreamvm-term`
 
-Runtime young-capacity observations expose the original slot's raw cap,
-occupied count, stack count and pressure as pointer-free scalar facts.
-Observation changes no reservation or owner. A consumer must refresh after
-effects and preserve the original saturating capacity predicate; a derived
-remaining limit does not distinguish exact fit from an over-cap state.
-
 Fitting Fragment import qualifies each retained root's current owner locus,
 VM domain and descriptor slot, then validates the complete incoming graph and
 its destination staging. It does not traverse retained descendants. Ordinary

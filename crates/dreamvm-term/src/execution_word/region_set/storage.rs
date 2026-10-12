@@ -65467,7 +65467,15 @@ mod tests {
         );
 
         owner.with_owner_term_read_loan(|loan| {
-            for word in [root, small, nil, atom_word, unknown_atom, non_value, interior] {
+            for word in [
+                root,
+                small,
+                nil,
+                atom_word,
+                unknown_atom,
+                non_value,
+                interior,
+            ] {
                 assert_eq!(
                     loan.with_term_ref(word, old_exact_probe),
                     owner.with_owner_term_ref(word, old_exact_probe)

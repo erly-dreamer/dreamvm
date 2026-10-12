@@ -14,41 +14,6 @@ struct YoungAllocCells {
     need: Cell<usize>,
 }
 
-/// Exact scalar inputs to the scheduler-slot young-capacity predicate.
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct YoungAllocCapacityFacts {
-    cap_words: usize,
-    count_words: usize,
-    stack_words: usize,
-    pressure: bool,
-}
-impl YoungAllocCapacityFacts {
-    /// Installed young-generation word cap, or zero when no cap is active.
-    #[must_use]
-    pub fn cap_words(self) -> usize {
-        self.cap_words
-    }
-
-    /// Current young-generation occupied word count.
-    #[must_use]
-    pub fn count_words(self) -> usize {
-        self.count_words
-    }
-
-    /// Current logical BEAM stack word count included in capacity checks.
-    #[must_use]
-    pub fn stack_words(self) -> usize {
-        self.stack_words
-    }
-
-    /// Whether any earlier capacity check armed pressure in this slot.
-    #[must_use]
-    pub fn pressure(self) -> bool {
-        self.pressure
-    }
-}
-
 impl YoungAllocCells {
     const fn empty() -> Self {
         Self {
@@ -107,18 +72,6 @@ pub fn set_young_stack_words(words: usize) {
 #[inline]
 pub fn young_stack_words() -> usize {
     YOUNG_ALLOC_STATE.with(|state| state.stack_words.get())
-}
-
-/// Snapshot the original slot's capacity predicate inputs without mutation.
-#[doc(hidden)]
-#[inline]
-pub fn young_alloc_capacity_facts() -> YoungAllocCapacityFacts {
-    YOUNG_ALLOC_STATE.with(|state| YoungAllocCapacityFacts {
-        cap_words: state.cap.get(),
-        count_words: state.count.get(),
-        stack_words: state.stack_words.get(),
-        pressure: state.pressure.get(),
-    })
 }
 
 /// Return native stack words that fit without another capacity request.

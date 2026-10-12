@@ -266,7 +266,6 @@ pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
     source: SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch>,
     atoms: &'scope dreamvm_atom_table::AtomTable,
     epoch: &'scope std::sync::atomic::AtomicU64,
-    trace_patterns: &'scope std::sync::atomic::AtomicU64,
 }
 enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
     Direct {
@@ -301,7 +300,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         identity_domain: &'scope dreamvm_term::VmIdentityDomain,
         atoms: &'scope dreamvm_atom_table::AtomTable,
         epoch: &'scope std::sync::atomic::AtomicU64,
-        trace_patterns: &'scope std::sync::atomic::AtomicU64,
     ) -> Self {
         Self {
             source: SelectedNativeRunScopeSource::Direct {
@@ -315,7 +313,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             },
             atoms,
             epoch,
-            trace_patterns,
         }
     }
 
@@ -325,7 +322,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         dispatcher: &'scope mut dreamvm_interp::Dispatcher<'dispatch, 'heap, crate::LatencyPolicy>,
         atoms: &'scope dreamvm_atom_table::AtomTable,
         epoch: &'scope std::sync::atomic::AtomicU64,
-        trace_patterns: &'scope std::sync::atomic::AtomicU64,
         identity_runtime_owner: Option<&'scope dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Self {
         Self {
@@ -335,23 +331,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             },
             atoms,
             epoch,
-            trace_patterns,
         }
-    }
-
-    /// Borrow the VM trace-pattern generation observed by a new scoped native
-    /// entry. It is separate from code publication and must be polled with
-    /// Acquire ordering by any generated source loop.
-    #[doc(hidden)]
-    pub fn trace_pattern_generation_source(&self) -> &'scope std::sync::atomic::AtomicU64 {
-        self.trace_patterns
-    }
-
-    /// Borrow the code publication epoch observed by a selected entry.
-    /// Generated borrowed loops poll it separately from trace-pattern changes.
-    #[doc(hidden)]
-    pub fn code_epoch_source(&self) -> &'scope std::sync::atomic::AtomicU64 {
-        self.epoch
     }
 
     /// Borrow the selected entry's original code server and BIF table.
@@ -447,46 +427,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         }
     }
 
-    /// Lend one sealed complete loop to the original slot Dispatcher.
-    ///
-    /// The direct post-slot scope cannot satisfy this contract because it has
-    /// no active Dispatcher or process BIF context. The callback therefore
-    /// runs only while the original owner and source remain installed.
-    #[cfg(feature = "borrowed-loop-jit")]
-    #[doc(hidden)]
-    pub fn with_native_borrowed_loop_entry<'plan, R>(
-        &mut self,
-        request: &dreamvm_interp::NativeLocalCallEntryRequest,
-        plan: &'plan dreamvm_native_statepoint::BorrowedLoopPlan,
-        callback: impl for<'invocation> FnOnce(
-            &mut dreamvm_interp::NativeBorrowedLoopInvocationScope<
-                'invocation,
-                '_,
-                '_,
-                '_,
-                'plan,
-                crate::LatencyPolicy,
-            >,
-        ) -> R,
-    ) -> Result<R, SelectedNativeLoanRefusal> {
-        let epoch = self.epoch;
-        let trace_patterns = self.trace_patterns;
-        match &mut self.source {
-            SelectedNativeRunScopeSource::Direct { .. } => Err(SelectedNativeLoanRefusal::Entry(
-                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
-            )),
-            SelectedNativeRunScopeSource::Dispatcher {
-                dispatcher,
-                identity_runtime_owner,
-            } => dispatcher
-                .with_native_local_call_context(request, *identity_runtime_owner, |mut original| {
-                    original.with_borrowed_loop_plan(plan, epoch, trace_patterns, callback)
-                })
-                .map_err(SelectedNativeLoanRefusal::Entry)?
-                .map_err(SelectedNativeLoanRefusal::Entry),
-        }
-    }
-
     /// Lend the original accepted invocation in this already active quantum.
     ///
     /// # Errors
@@ -518,7 +458,6 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
 pub struct SelectedNativeScopedRunResult {
     outcome: SelectedNativeOutcome,
     retirement: Option<Box<dyn SelectedNativeContinuation>>,
-    owner_restore_required: bool,
 }
 impl SelectedNativeScopedRunResult {
     /// Preserve nonretained original control until owner restoration.
@@ -529,28 +468,6 @@ impl SelectedNativeScopedRunResult {
         Self {
             outcome,
             retirement,
-            owner_restore_required: false,
-        }
-    }
-
-    /// Publish an outcome from a completed scoped invocation that has no
-    /// retained continuation, but must cross the original owner restoration
-    /// boundary before the scheduler settles it.
-    ///
-    /// This is used by synchronous borrowed execution after it publishes an
-    /// exact bytecode source or completes a canonical effect. For
-    /// `ContinueBytecode`, restoration resumes the original Dispatcher in the
-    /// same slot. Other outcomes are settled only after that restoration.
-    #[cfg(feature = "borrowed-loop-jit")]
-    pub fn after_owner_restore(outcome: SelectedNativeOutcome) -> Self {
-        debug_assert!(
-            !matches!(&outcome, SelectedNativeOutcome::Yield(_)),
-            "a retained yield must carry its continuation"
-        );
-        Self {
-            outcome,
-            retirement: None,
-            owner_restore_required: true,
         }
     }
 
@@ -559,9 +476,8 @@ impl SelectedNativeScopedRunResult {
     ) -> (
         SelectedNativeOutcome,
         Option<Box<dyn SelectedNativeContinuation>>,
-        bool,
     ) {
-        (self.outcome, self.retirement, self.owner_restore_required)
+        (self.outcome, self.retirement)
     }
 }
 

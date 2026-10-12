@@ -165,13 +165,6 @@ pub fn stack_words() -> usize {
     dreamvm_term::young_stack_words()
 }
 
-/// Snapshot exact pointer-free inputs to the current slot capacity predicate.
-#[doc(hidden)]
-#[inline]
-pub fn young_alloc_capacity_facts() -> dreamvm_term::YoungAllocCapacityFacts {
-    dreamvm_term::young_alloc_capacity_facts()
-}
-
 /// Return the native stack words that fit at the current heap occupancy.
 ///
 /// This hidden runtime entry point is safe to cache only for native regions
@@ -214,8 +207,6 @@ pub fn take_young_capacity_request() -> Option<usize> {
     dreamvm_term::take_young_capacity_request()
 }
 pub use node_accounting::GcAccounting;
-#[doc(hidden)]
-pub use dreamvm_term::YoungAllocCapacityFacts;
 #[cfg(feature = "test-observability")]
 pub use observability::{GcObservationSnapshot, reset_gc_observation, take_gc_observation};
 pub use rootset::Rootset;

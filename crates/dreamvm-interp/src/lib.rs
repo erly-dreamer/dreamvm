@@ -190,13 +190,6 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
-#[cfg(feature = "borrowed-loop-jit")]
-#[doc(hidden)]
-pub use selected_native_entry::{
-    NativeBorrowedLoopEntryReceipt, NativeBorrowedLoopExit, NativeBorrowedLoopFrame,
-    NativeBorrowedLoopInvocationOutput, NativeBorrowedLoopInvocationScope,
-    NativeBorrowedLoopSmallState, NativeBorrowedLoopSourceReceipt, NativeBorrowedLoopStep,
-};
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
@@ -1427,11 +1420,6 @@ pub trait SchedulingPolicy: Send + Sync + 'static {
 /// counter. Integer native loops compile acyclic regions and self-tail loops,
 /// whose backedge charges a reduction.
 const SLOT_STEP_CAP: u32 = 500_000;
-
-/// Maximum source-step count polled by the private borrowed-loop backend.
-#[cfg(feature = "borrowed-loop-jit")]
-#[doc(hidden)]
-pub const NATIVE_SLOT_STEP_CAP: u32 = SLOT_STEP_CAP;
 
 // ---------------------------------------------------------------------------
 // Standard cost model: one reduction per call boundary.
@@ -59183,8 +59171,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 match request.entry_mode() {
                     NativeLocalCallEntryMode::TermControl => true,
-                    #[cfg(feature = "borrowed-loop-jit")]
-                    NativeLocalCallEntryMode::BorrowedLoop => true,
                     NativeLocalCallEntryMode::Direct => false,
                 }
             }
@@ -59986,8 +59972,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         {
                             match request.entry_mode() {
                                 NativeLocalCallEntryMode::TermControl => true,
-                                #[cfg(feature = "borrowed-loop-jit")]
-                                NativeLocalCallEntryMode::BorrowedLoop => true,
                                 NativeLocalCallEntryMode::Direct => false,
                             }
                         }
