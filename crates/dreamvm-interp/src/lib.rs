@@ -146,10 +146,11 @@ use dreamvm_term::{
     PreparedMapUpdateResidentSemanticRootNeed, PreparedMapUpdateSemanticPlanReceipt,
     PreparedMapUpdateSemanticPlanRejection, PreparedMapUpdateSourceKind,
     PreparedModuleLiteralValueBatch, PreparedResidentBinaryMatchSource,
-    PreparedResidentBinaryMatchValue, PreparedTermBuildPlan, RegionSetFunMetadata,
-    RegionSetListItem, RegionSetListVisit, RegionSetPinnedTerm, RegionSetTermBuildRejection,
-    RegionSetTermProjectionRejection, RegionSetTermRef, RegionSetWritableAppendMode,
-    ResidentBinaryMatchFlags, SchedulerTermLease, TermBuilder,
+    PreparedResidentBinaryMatchValue, PreparedTermBuildPlan, RegionSetExactImmediate,
+    RegionSetExactProbe, RegionSetFunMetadata, RegionSetListItem, RegionSetListVisit,
+    RegionSetPinnedTerm, RegionSetTermBuildRejection, RegionSetTermProjectionRejection,
+    RegionSetTermRef, RegionSetWritableAppendMode, ResidentBinaryMatchFlags, SchedulerTermLease,
+    TermBuilder,
 };
 use dreamvm_term::{AtomIndex, BifRef, Pid};
 use erly_symbols::Atom;
@@ -58846,14 +58847,8 @@ fn shared_selected_equality<P: SchedulingPolicy>(
             && !context.workspace.has_instruction_barrier();
         let same_vm = module.belongs_to_vm(identity_domain);
         if clear && same_vm {
-            let left = with_lexical_operand(left, process, module, terms, |term| {
-                term.exact_immediate()
-                    .map_err(|_| InterpError::MalformedLexicalOperand)
-            })?;
-            let right = with_lexical_operand(right, process, module, terms, |term| {
-                term.exact_immediate()
-                    .map_err(|_| InterpError::MalformedLexicalOperand)
-            })?;
+            let left = selected_exact_probe(left, process, module, terms)?;
+            let right = selected_exact_probe(right, process, module, terms)?;
             let equal = match (&left, &right) {
                 (LexicalExactProbe::Immediate(left), LexicalExactProbe::Immediate(right)) => {
                     Some(left == right)
@@ -59010,6 +59005,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             .as_ref()
             .and_then(|ctx| ctx.term_context)
             .ok_or(InterpError::MissingLexicalTermLender)?;
+        if let Some(word) = resident_lexical_word(operand, self.process)? {
+            return terms
+                .owner_lexical_class(word)
+                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                .map_err(|_| InterpError::MalformedLexicalOperand);
+        }
         with_lexical_operand(
             operand,
             self.process,
@@ -61668,21 +61669,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             && let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
         {
             let module = self.cur_module.activated_module();
-            let left_small =
-                with_lexical_operand(left, self.process, module, terms, |term| match term {
-                    LexicalOperandRef::Resident(term) => Ok(term.as_small()),
-                    LexicalOperandRef::Activated(term) => term
-                        .as_small()
-                        .map_err(|_| InterpError::MalformedLexicalOperand),
-                })?;
+            let left_small = selected_operand_small(left, self.process, module, terms)?;
             if let Some(left_small) = left_small {
-                let right_small =
-                    with_lexical_operand(right, self.process, module, terms, |term| match term {
-                        LexicalOperandRef::Resident(term) => Ok(term.as_small()),
-                        LexicalOperandRef::Activated(term) => term
-                            .as_small()
-                            .map_err(|_| InterpError::MalformedLexicalOperand),
-                    })?;
+                let right_small = selected_operand_small(right, self.process, module, terms)?;
                 if let Some(right_small) = right_small {
                     return Ok(left_small.cmp(&right_small));
                 }
@@ -84761,17 +84750,8 @@ fn classify_resident_lexical_capacity_reservation(
     }
 }
 
-#[derive(PartialEq, Eq)]
-enum LexicalExactImmediate {
-    Small(i64),
-    Atom(erly_symbols::Atom),
-    Nil,
-}
-
-enum LexicalExactProbe {
-    Immediate(LexicalExactImmediate),
-    OtherClass(LexicalTermClass),
-}
+type LexicalExactImmediate = RegionSetExactImmediate;
+type LexicalExactProbe = RegionSetExactProbe;
 
 impl LexicalOperandRef<'_> {
     fn exact_immediate(&self) -> Result<LexicalExactProbe, RegionSetTermProjectionRejection> {
@@ -84896,34 +84876,9 @@ fn with_lexical_operand<P: SchedulingPolicy, R>(
             .map_err(|_| InterpError::ForeignActivatedOperand)?
             .with_term_ref(|term| read(LexicalOperandRef::Activated(term)))
             .map_err(|_| InterpError::MalformedLexicalOperand)?,
-        Operand::Register(reg @ Register::X(index)) => {
-            let index = usize::from(*index);
-            let word = if let Some(word) = process.x_regs.get(index) {
-                *word
-            } else if index < X_REG_COUNT {
-                process.nil_word
-            } else {
-                return Err(InterpError::RegisterOutOfBounds { reg: *reg });
-            };
-            let mut read = Some(read);
-            let mut result = None;
-            terms
-                .with_term_ref(word, &mut |term| {
-                    let read = read
-                        .take()
-                        .expect("one resident operand invokes its lexical reader once");
-                    result = Some(read(LexicalOperandRef::Resident(term)));
-                })
-                .map_err(|_| InterpError::MalformedLexicalOperand)?;
-            result.expect("an admitted resident operand invokes its lexical reader")
-        }
-        Operand::Register(reg @ Register::Y(index)) => {
-            let index = usize::from(*index);
-            let word = if index < process.y_top {
-                process.y_stack[process.y_top - 1 - index]
-            } else {
-                return Err(InterpError::RegisterOutOfBounds { reg: *reg });
-            };
+        Operand::Register(_) => {
+            let word = resident_lexical_word(op, process)?
+                .expect("a resident register operand has one holder word");
             let mut read = Some(read);
             let mut result = None;
             terms
@@ -84937,6 +84892,70 @@ fn with_lexical_operand<P: SchedulingPolicy, R>(
             result.expect("an admitted resident operand invokes its lexical reader")
         }
     }
+}
+
+fn resident_lexical_word<P: SchedulingPolicy>(
+    op: &Operand,
+    process: &ProcessImpl<P>,
+) -> Result<Option<ExecutionWord>, InterpError> {
+    match op {
+        Operand::Literal(_) => Ok(None),
+        Operand::Register(reg @ Register::X(index)) => {
+            let index = usize::from(*index);
+            if let Some(word) = process.x_regs.get(index) {
+                Ok(Some(*word))
+            } else if index < X_REG_COUNT {
+                Ok(Some(process.nil_word))
+            } else {
+                Err(InterpError::RegisterOutOfBounds { reg: *reg })
+            }
+        }
+        Operand::Register(reg @ Register::Y(index)) => {
+            let index = usize::from(*index);
+            if index < process.y_top {
+                Ok(Some(process.y_stack[process.y_top - 1 - index]))
+            } else {
+                Err(InterpError::RegisterOutOfBounds { reg: *reg })
+            }
+        }
+    }
+}
+
+fn selected_operand_small<P: SchedulingPolicy>(
+    op: &Operand,
+    process: &ProcessImpl<P>,
+    module: &ActivatedExecutionModule,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+) -> Result<Option<i64>, InterpError> {
+    if let Some(word) = resident_lexical_word(op, process)? {
+        return terms
+            .owner_lexical_small(word)
+            .map_err(|_| InterpError::MalformedLexicalOperand);
+    }
+    with_lexical_operand(op, process, module, terms, |term| match term {
+        LexicalOperandRef::Resident(term) => Ok(term.as_small()),
+        LexicalOperandRef::Activated(term) => term
+            .as_small()
+            .map_err(|_| InterpError::MalformedLexicalOperand),
+    })
+}
+
+fn selected_exact_probe<P: SchedulingPolicy>(
+    op: &Operand,
+    process: &ProcessImpl<P>,
+    module: &ActivatedExecutionModule,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+) -> Result<LexicalExactProbe, InterpError> {
+    if let Some(word) = resident_lexical_word(op, process)? {
+        return terms
+            .owner_lexical_exact_probe(word)
+            .map_err(|_| InterpError::MalformedLexicalOperand)?
+            .map_err(|_| InterpError::MalformedLexicalOperand);
+    }
+    with_lexical_operand(op, process, module, terms, |term| {
+        term.exact_immediate()
+            .map_err(|_| InterpError::MalformedLexicalOperand)
+    })
 }
 
 // ---------------------------------------------------------------------------

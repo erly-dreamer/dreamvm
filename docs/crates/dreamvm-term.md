@@ -264,6 +264,12 @@ payload, and no borrowed projection survives owner mutation.
 Term classification reuses that same immutable reader when present,
 while checking current domain liveness before scalar validation and current
 VM wire identity before compound semantic projection.
+The selected interpreter's existing resident class, exact-equality and Small
+ordering projections also have one-shot owner operations. Immediate words
+return only the prior typed result without constructing a general term view;
+compound class and equality probes keep the same root admission and descriptor
+checks. No owner view or decoded word escapes, and unsupported equality still
+takes its original semantic-pair path.
 Sibling and pinned sibling term loans share one lazy reader after admitting
 the left word before the right. Pin publication checks precede both words,
 and immediate-only pairs do not open a source. The reader remains inside

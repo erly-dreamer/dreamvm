@@ -67,6 +67,23 @@ pub enum LexicalTermClass {
     Binary { bit_len: u64 },
 }
 
+/// Immediate result of exact equality probing for one resident lexical term.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionSetExactImmediate {
+    Small(i64),
+    Atom(erly_symbols::Atom),
+    Nil,
+}
+
+/// Complete resident result of the existing exact-equality scalar probe.
+#[doc(hidden)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RegionSetExactProbe {
+    Immediate(RegionSetExactImmediate),
+    OtherClass(LexicalTermClass),
+}
+
 /// OTP lexical role used only by the `bs_create_bin` UTF sizing pass.
 #[doc(hidden)]
 #[derive(Clone, Debug, PartialEq, Eq)]

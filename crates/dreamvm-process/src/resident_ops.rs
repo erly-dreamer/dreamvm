@@ -1534,6 +1534,24 @@ trait CurrentProcessHeapBackend {
         word: ExecutionWord,
         read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
     ) -> Result<(), RegionSetTermRefRejection>;
+    fn owner_lexical_class(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<dreamvm_term::LexicalTermClass, dreamvm_term::RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    >;
+    fn owner_lexical_small(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<Option<i64>, RegionSetTermRefRejection>;
+    fn owner_lexical_exact_probe(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<dreamvm_term::RegionSetExactProbe, dreamvm_term::RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    >;
     fn with_term_ref_pair(
         &mut self,
         left: ExecutionWord,
@@ -2107,6 +2125,33 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
     ) -> Result<(), RegionSetTermRefRejection> {
         self.with_term_ref(word, read)
+    }
+
+    fn owner_lexical_class(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<dreamvm_term::LexicalTermClass, dreamvm_term::RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        dreamvm_gc::ProcessTermScope::owner_lexical_class(self, word)
+    }
+
+    fn owner_lexical_small(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<Option<i64>, RegionSetTermRefRejection> {
+        dreamvm_gc::ProcessTermScope::owner_lexical_small(self, word)
+    }
+
+    fn owner_lexical_exact_probe(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<dreamvm_term::RegionSetExactProbe, dreamvm_term::RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        dreamvm_gc::ProcessTermScope::owner_lexical_exact_probe(self, word)
     }
 
     fn with_term_ref_pair(
@@ -3216,6 +3261,40 @@ impl<'scope> ProcessTermContext<'scope> {
         read: &mut dyn for<'term> FnMut(RegionSetTermRef<'term>),
     ) -> Result<(), RegionSetTermRefRejection> {
         self.heap.borrow_mut().with_term_ref(word, read)
+    }
+
+    /// Project the existing scalar lexical class decision without exposing a
+    /// general resident term view.
+    #[doc(hidden)]
+    pub fn owner_lexical_class(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<dreamvm_term::LexicalTermClass, dreamvm_term::RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        self.heap.borrow_mut().owner_lexical_class(word)
+    }
+
+    /// Project the existing Small ordering guard result for one resident word.
+    #[doc(hidden)]
+    pub fn owner_lexical_small(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Option<i64>, RegionSetTermRefRejection> {
+        self.heap.borrow_mut().owner_lexical_small(word)
+    }
+
+    /// Complete the existing resident exact-equality scalar probe.
+    #[doc(hidden)]
+    pub fn owner_lexical_exact_probe(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<dreamvm_term::RegionSetExactProbe, dreamvm_term::RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        self.heap.borrow_mut().owner_lexical_exact_probe(word)
     }
 
     /// Return the watched-ref ordinal and fixed OTP reply or DOWN

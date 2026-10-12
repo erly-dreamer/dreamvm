@@ -2869,6 +2869,10 @@ semantic admission only while the original holder and workspace are clear.
 This bounded scalar guard carries no reduction charge, matching OTP, and
 leaves the graph read barrier untouched.
 Retained graph operations continue through their original rooted protocol.
+Resident register probes return the same typed result through the current term
+owner; no borrowed term view escapes to the interpreter. Literal operands keep
+their activated-module view, and compounds retain their existing class probe
+and semantic-pair fallback.
 
 Arithmetic ordering of two qualified Small operands uses their signed values
 under the same clear-holder, clear-workspace and activated-VM checks. Both
@@ -2876,6 +2880,8 @@ original lexical owners qualify before the bounded scalar comparison. Like
 OTP inline guards it carries no reduction charge. Floats, big integers and
 compound values retain the
 canonical semantic pair, including numeric coercion and retained retries.
+Resident Small guards return through the owner scope's typed scalar projection;
+activated literals keep their original term view.
 
 The same clear-state exact-equality probe also observes the peer's qualified
 root class. An Atom or Nil against a different class is a terminal mismatch.

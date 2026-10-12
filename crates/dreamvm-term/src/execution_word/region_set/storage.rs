@@ -169,7 +169,8 @@ use super::super::{
     FragmentReferenceKind, FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64,
     LexicalFunctionArityArgument, LexicalTermClass, MAX_EXECUTION_EXTERNAL_OWNER_SLOT,
     MAX_PROCESS_HEAP_WORDS, ObjectKind, ObjectStorageControl, ObjectStorageWord,
-    RegionOwnerGeneration, SegmentId, TermScopeEpoch, WordCount, WordOffset,
+    RegionOwnerGeneration, RegionSetExactImmediate, RegionSetExactProbe, SegmentId, TermScopeEpoch,
+    WordCount, WordOffset,
 };
 use super::super::{
     OwnedTermVisitCursor, OwnedTermVisitCursorCapacityRejection, OwnedTermVisitCursorProgress,
@@ -44666,6 +44667,113 @@ impl RegionSetOwner {
         let decoded = word.decode().map_err(|error| {
             RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
         })?;
+        self.with_owner_decoded_term_ref(word, decoded, read)
+    }
+
+    /// Classify one exact resident lexical operand without returning a term
+    /// view to the caller.
+    ///
+    /// Immediate classes retain the same B5 directory, domain-liveness, and
+    /// canonical scalar checks as `RegionSetTermRef::class`. Compound words
+    /// retain the ordinary owner-root admission before their typed class is
+    /// projected.
+    #[doc(hidden)]
+    pub fn owner_lexical_class(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Result<LexicalTermClass, RegionSetTermProjectionRejection>, RegionSetTermRefRejection>
+    {
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        match decoded {
+            DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
+            DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil => Ok(
+                match qualified_decoded_immediate_term_class(self, decoded, None) {
+                    Ok(Some(class)) => Ok(class),
+                    Ok(None) => Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
+                    Err(rejection) => Err(map_live_semantic_rejection(rejection)),
+                },
+            ),
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
+                self.with_owner_decoded_term_ref(word, decoded, |term| term.class())
+            }
+        }
+    }
+
+    /// Project the existing Small-order guard result for one resident word.
+    ///
+    /// Compound words retain exact owner-root admission before returning
+    /// `None`, matching the original lexical term read. The caller retains
+    /// responsibility for the ordinary semantic-pair fallback.
+    #[doc(hidden)]
+    pub fn owner_lexical_small(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<Option<i64>, RegionSetTermRefRejection> {
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        match decoded {
+            DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
+            DecodedExecutionWord::Small(value) => Ok(Some(value)),
+            DecodedExecutionWord::Atom(_) | DecodedExecutionWord::Nil => Ok(None),
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => {
+                let source = LiveB5Source::open_region_set_detach(self)
+                    .map_err(map_root_storage_rejection)
+                    .map_err(RegionSetTermRefRejection::Root)?;
+                self.validate_decoded_owner_term_in_source(decoded, Some(&source))?;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Complete the existing resident exact-equality scalar probe.
+    ///
+    /// Small, Atom, and Nil immediates return their typed identity directly.
+    /// Compound words retain their ordinary root admission and class
+    /// projection; no resident word or borrowed view escapes this operation.
+    #[doc(hidden)]
+    pub fn owner_lexical_exact_probe(
+        &self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<RegionSetExactProbe, RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        match decoded {
+            DecodedExecutionWord::NonValue => Err(RegionSetTermRefRejection::NonValue),
+            DecodedExecutionWord::Small(value) => Ok(Ok(RegionSetExactProbe::Immediate(
+                RegionSetExactImmediate::Small(value),
+            ))),
+            DecodedExecutionWord::Atom(index) => Ok(crate::atom_registry::resolve(index)
+                .map(|entry| {
+                    RegionSetExactProbe::Immediate(RegionSetExactImmediate::Atom(
+                        entry.atom_index().atom().clone(),
+                    ))
+                })
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)),
+            DecodedExecutionWord::Nil => Ok(Ok(RegionSetExactProbe::Immediate(
+                RegionSetExactImmediate::Nil,
+            ))),
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => self
+                .with_owner_decoded_term_ref(word, decoded, |term| {
+                    term.class().map(RegionSetExactProbe::OtherClass)
+                }),
+        }
+    }
+
+    fn with_owner_decoded_term_ref<R>(
+        &self,
+        word: ExecutionWord,
+        decoded: DecodedExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
         let source = if matches!(
             decoded,
             DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
@@ -50706,6 +50814,28 @@ fn qualified_immediate_term_class(
     else {
         return Ok(None);
     };
+    qualified_decoded_immediate_term_class(owner, decoded, published)
+}
+
+/// Qualify an already decoded immediate without repeating word decoding.
+///
+/// The published-source and canonical checks intentionally match
+/// `qualified_immediate_term_class`; callers that already decoded the exact
+/// word can share that qualification without opening another reader.
+fn qualified_decoded_immediate_term_class(
+    owner: &RegionSetOwner,
+    decoded: DecodedExecutionWord,
+    published: Option<&LiveB5Source<'_>>,
+) -> Result<Option<LexicalTermClass>, PersistentMapRejection> {
+    if !matches!(
+        decoded,
+        DecodedExecutionWord::Small(_)
+            | DecodedExecutionWord::Atom(_)
+            | DecodedExecutionWord::Nil
+            | DecodedExecutionWord::NonValue
+    ) {
+        return Ok(None);
+    }
     let opened;
     let source = match published {
         Some(source) => source,

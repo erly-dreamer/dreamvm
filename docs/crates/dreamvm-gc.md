@@ -121,6 +121,10 @@ Compound slots share that admission's checked direct layout; every slot still
 checks the exact scan identity and locus. The view ends before fulfillment,
 build, relocation or collection mutates the owner. It does not cache an
 inventory or grant authority to skip any category or root.
+The scope also forwards the term owner's one-shot lexical class, Small-order
+and exact-equality projections. They return typed scalar results only, retain
+the same immediate canonical checks and compound root admission, and hold no
+term view beyond the current scope call.
 
 The scheduler examines the full allocated X and Y storage. It omits immediate
 words from the mutable `Rootset` because they cannot contain process heap

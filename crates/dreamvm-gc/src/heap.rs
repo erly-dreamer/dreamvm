@@ -2432,6 +2432,40 @@ impl ProcessTermScope<'_> {
         self.heap.region_set.with_owner_term_ref(word, read)
     }
 
+    /// Project the existing scalar lexical class decision without lending a
+    /// general term view to the caller.
+    #[doc(hidden)]
+    pub fn owner_lexical_class(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<dreamvm_term::LexicalTermClass, dreamvm_term::RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        self.heap.region_set.owner_lexical_class(word)
+    }
+
+    /// Project the existing resident Small ordering guard result.
+    #[doc(hidden)]
+    pub fn owner_lexical_small(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<Option<i64>, RegionSetTermRefRejection> {
+        self.heap.region_set.owner_lexical_small(word)
+    }
+
+    /// Complete the existing resident exact-equality scalar probe.
+    #[doc(hidden)]
+    pub fn owner_lexical_exact_probe(
+        &mut self,
+        word: ExecutionWord,
+    ) -> Result<
+        Result<dreamvm_term::RegionSetExactProbe, dreamvm_term::RegionSetTermProjectionRejection>,
+        RegionSetTermRefRejection,
+    > {
+        self.heap.region_set.owner_lexical_exact_probe(word)
+    }
+
     /// Lend two sibling holder words through this exact heap scope.
     ///
     /// The pair is validated against one owner before the higher-ranked

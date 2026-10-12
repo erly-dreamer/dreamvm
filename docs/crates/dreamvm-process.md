@@ -2089,6 +2089,12 @@ immediate execution word or a typed packing rejection; the API exposes no
 `RegionSetOwner`, owning term, or heap escape. Interpreter terminals use this
 surface only after any lexical term view has closed.
 
+Resident lexical class, Small-order and exact-equality probes use the same
+current lender and return only typed scalar results. Their operations retain
+the existing owner root and canonical checks; literals continue through the
+activated-module term view. These calls retain no resident view and do not
+alter semantic-pair fallback.
+
 The C3 storage switch keeps concrete `ResidentOps<'scope>` at layer 6.
 This crate now owns its exhaustive private semantic backend and the safe,
 doc-hidden higher-ranked callback constructor that is the only cross-crate
