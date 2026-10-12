@@ -274,8 +274,7 @@ Reporting + lifecycle:
   canonical packet with that field set to JSON `null`. This is an offline
   maintainer diagnostic. It does not load, register, or publish native code,
   and it states that runtime hook, catalog, and dispatch attribution is absent.
-  Its role names describe each native product, including borrowed-loop entry,
-  body, and CallExt boundary definitions.
+  Its role names describe each native product definition.
 - `native-text-corpus`: reuse the exact boot transcript, reference manifest,
   archive resolver, runtime identity, and linked ABI checks from
   `boot-aot-inventory`, then merge that observed load order with repeated
@@ -295,9 +294,8 @@ Reporting + lifecycle:
   no-definition, diagnostic-rejection, and completion terminals. The path-free
   build basis contains source revision and dirty state, rustc identity, Cargo
   profile, target, and every relevant JIT feature bit. If that basis is not
-  exact, measurement evidence is typed unavailable. The packet serializes
-  borrowed-loop product identity when present and records exact declarations,
-  object reservation, actual map and metadata extents,
+  exact, measurement evidence is typed unavailable. The packet records exact
+  declarations, object reservation, actual map and metadata extents,
   protection and seal dispositions, slack, lifecycle accounting, unavailable
   costs, and failures. A P1 rejection carries the exact extents of every map
   actually created and its applied relocation count. A P2 rejection carries
@@ -336,8 +334,8 @@ Reporting + lifecycle:
   comparison dimensions, MFA navigation, recipe and semantic decisions,
   BEAM-offset and synthetic source attribution, compiler text and hashes,
   machine bytes, frame data, relocations, and deterministic x86_64 GNU/Linux
-  disassembly. It refuses borrowed-loop ABI 3.4 records because that product's
-  entry and boundary roles are outside the current diagnostic schema.
+  disassembly. Strict decoding accepts only product and role tags represented
+  by the current diagnostic schema.
   `--objdump <PATH>` selects a GNU-compatible disassembler;
   the default is `objdump`. Live addresses are visibly process-local and
   excluded from comparison. This is an opt-in maintainer report, not a gate.

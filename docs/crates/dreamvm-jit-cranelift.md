@@ -10,25 +10,12 @@ workspace, term lease, identity, atoms and epoch through that same scope.
 The combined real map fixture qualifies source and physical emission; actual
 scheduled invocation and measured performance acceptance remain open.
 
-The ABI 3.3 mixed scalar and canonical CallExt experiment was rejected after
-the complete-row CPU gate failed. Its JIT implementation is removed; the
-maintained source history and measurement remain in ADR 0055 and the
-performance record. It grants no current product support.
-
-ADR 0056 accepts a distinct borrowed-loop contract after the ABI 3.3 gate.
-Its generated body must execute the admitted pure loop sources without
-per-source callbacks, retaining canonical Dispatcher CallExt effects and
-original frame, debit, poll and root ownership. The ABI 3.4 product and its
-default-off direct `borrowed-loop-jit` feature has a source-bound producer,
-closed entry/body/CallExt-boundary object graph, and exact safe-loader
-commitment checks. Invocation uses the original selected Dispatcher loan;
-generated code handles pure loop sources, while the owner dispatches the
-canonical CallExt and publishes uncommon exits. The feature may use the
-existing integer execution base, but does not enable this crate's
-`scoped-term-control-jit` product or a facade forwarding feature. The real
-scheduled BEAM law and complete-row CPU
-acceptance remain pending, so this implementation has no performance
-qualification yet. This contract does not promote ABI 3.0 or restore ABI 3.3.
+The ABI 3.3 mixed scalar and canonical CallExt experiment and the ABI 3.4
+complete borrowed-loop candidate were rejected after their complete-row CPU
+gates failed. Their JIT features, providers, loaders, and invocation paths
+have been removed. The maintained source history and measurements remain in
+their ADRs and performance records. Neither candidate grants current product
+support or changes the ABI 2.0 integer and ABI 3.0 term-control products.
 
 The [build-time AOT plan](../plans/aot.md) records the completed private product
 boundary and the conditions for reopening public support. This scope remains

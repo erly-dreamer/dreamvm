@@ -939,11 +939,6 @@ const fn function_role(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::ScopedTermControlOperationThunk => {
             "scoped_term_control_operation_thunk"
         }
-        NativeFunctionRole::BorrowedNativeLoopEntry => "borrowed_native_loop_entry",
-        NativeFunctionRole::BorrowedNativeLoopBody => "borrowed_native_loop_body",
-        NativeFunctionRole::BorrowedNativeLoopCallExtBoundary => {
-            "borrowed_native_loop_call_ext_boundary"
-        }
     }
 }
 

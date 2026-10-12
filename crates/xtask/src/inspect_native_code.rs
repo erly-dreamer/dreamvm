@@ -205,7 +205,6 @@ enum InspectNativeCodeError {
         requested: ArtifactKeyDigest,
         actual: ArtifactKeyDigest,
     },
-    UnsupportedNativeProduct(&'static str),
     UnsupportedDisassemblyTarget(String),
     TemporaryDirectory(io::Error),
     WriteMachineCode {
@@ -267,10 +266,6 @@ impl fmt::Display for InspectNativeCodeError {
                 formatter,
                 "artifact selector mismatch: requested {requested}, record contains {actual}"
             ),
-            Self::UnsupportedNativeProduct(product) => write!(
-                formatter,
-                "native diagnostic product `{product}` is not supported by this diagnostic schema"
-            ),
             Self::UnsupportedDisassemblyTarget(target) => write!(
                 formatter,
                 "native diagnostic target `{target}` is not supported by the raw x86_64 GNU/Linux disassembler"
@@ -315,17 +310,6 @@ impl fmt::Display for InspectNativeCodeError {
 
 impl std::error::Error for InspectNativeCodeError {}
 
-fn validate_diagnostic_product(
-    dimensions: &ArtifactDimensions,
-) -> Result<(), InspectNativeCodeError> {
-    if dimensions.product == NativeExecutionProduct::BorrowedNativeLoopAbi34 {
-        return Err(InspectNativeCodeError::UnsupportedNativeProduct(
-            "borrowed_native_loop_abi_3_4",
-        ));
-    }
-    Ok(())
-}
-
 fn inspect_native_code(options: &InspectOptions) -> Result<String, InspectNativeCodeError> {
     let bytes = fs::read(&options.input).map_err(|source| InspectNativeCodeError::Read {
         path: options.input.clone(),
@@ -340,10 +324,6 @@ fn inspect_native_code(options: &InspectOptions) -> Result<String, InspectNative
     };
 
     let producer_dimensions = definition.producer.dimensions();
-    validate_diagnostic_product(&producer_dimensions)?;
-    if let Some(comparison) = &definition.comparison_artifact {
-        validate_diagnostic_product(comparison.decode_key().dimensions())?;
-    }
     validate_selectors(definition, options)?;
     validate_disassembly_target(&producer_dimensions)?;
     let disassembly = disassemble(&options.objdump, definition.evidence.machine_code.value())?;
@@ -707,7 +687,6 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
             NativeExecutionProduct::LegacyOwningAbi12 => "LegacyOwningAbi12",
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => "ExecutionWordIntegerAbi20",
             NativeExecutionProduct::ScopedTermControlAbi30 => "ScopedTermControlAbi30",
-            NativeExecutionProduct::BorrowedNativeLoopAbi34 => "BorrowedNativeLoopAbi34",
         },
     );
     let provider_abi = dimensions.product.abi_version();
@@ -1055,11 +1034,6 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::ScopedTermControlBody => "scoped-term-control-body",
         NativeFunctionRole::ScopedTermControlOperationThunk => {
             "scoped-term-control-operation-thunk"
-        }
-        NativeFunctionRole::BorrowedNativeLoopEntry => "unsupported-borrowed-native-loop-entry",
-        NativeFunctionRole::BorrowedNativeLoopBody => "unsupported-borrowed-native-loop-body",
-        NativeFunctionRole::BorrowedNativeLoopCallExtBoundary => {
-            "unsupported-borrowed-native-loop-call-ext-boundary"
         }
     }
 }
