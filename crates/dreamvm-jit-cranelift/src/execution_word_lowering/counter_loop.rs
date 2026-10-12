@@ -814,7 +814,7 @@ impl CounterLoopDraft {
             return false;
         }
         let args = function.dfg.inst_args(select);
-        if args.len() != 3 || constant_i64(function, args[1]) != Some(i64::from(u32::MAX)) {
+        if args.len() != 3 || constant_i32_bits(function, args[1]) != Some(u32::MAX) {
             return false;
         }
         let Some(add) = value_result_inst(function, args[2]) else {
@@ -829,13 +829,7 @@ impl CounterLoopDraft {
         };
         add_args.len() == 2
             && constant_i64(function, add_args[1]) == Some(1)
-            && compare_immediate(
-                function,
-                args[0],
-                IntCC::Equal,
-                add_args[0],
-                i64::from(u32::MAX),
-            )
+            && compare_i32_bits(function, args[0], IntCC::Equal, add_args[0], u32::MAX)
     }
 
     fn has_budget_pressure_poll(
@@ -1971,6 +1965,42 @@ fn compare_immediate(
         && args.len() == 2
         && args[0] == expected_lhs
         && constant_i64(function, args[1]) == Some(expected_rhs)
+}
+
+fn compare_i32_bits(
+    function: &cranelift_codegen::ir::Function,
+    result: Value,
+    expected_condition: IntCC,
+    expected_lhs: Value,
+    expected_rhs: u32,
+) -> bool {
+    let Some(compare) = value_result_inst(function, result) else {
+        return false;
+    };
+    let InstructionData::IntCompare { cond, .. } = function.dfg.insts[compare] else {
+        return false;
+    };
+    let args = function.dfg.inst_args(compare);
+    cond == expected_condition
+        && args.len() == 2
+        && args[0] == expected_lhs
+        && constant_i32_bits(function, args[1]) == Some(expected_rhs)
+}
+
+// Preserve the all-ones I32 saturation sentinel as u32::MAX.
+fn constant_i32_bits(function: &cranelift_codegen::ir::Function, value: Value) -> Option<u32> {
+    let value = function.dfg.resolve_aliases(value);
+    if function.dfg.value_type(value) != I32 {
+        return None;
+    }
+    let inst = value_result_inst(function, value)?;
+    match function.dfg.insts[inst] {
+        InstructionData::UnaryImm {
+            opcode: Opcode::Iconst,
+            imm,
+        } => Some(imm.bits() as u32),
+        _ => None,
+    }
 }
 
 fn constant_i64(function: &cranelift_codegen::ir::Function, value: Value) -> Option<i64> {
