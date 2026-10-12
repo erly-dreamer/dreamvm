@@ -299,17 +299,17 @@ cold record without scanning unrelated entries. It validates the exact output
 length and all children before copying any root, then drops the reader at the
 call boundary.
 
-A bounded rooted semantic pair requalifies its canonical roots on each advance.
-Direct lexical and scheduler comparison slices may share one scoped loan over
-the same immutable owner source, including descendant projection and nonmoving
-root fulfillment. The loan retains no root slices: each advance or fulfillment
-rebuilds and checks its current roles, slots, payloads, generation, and VM wire
-identity, then drops those views before the holder root vector can change.
-Descendant admission does not replace either canonical root; a required holder
-rebind returns first. The lazy reader and private projection cache are lexical
-to one bounded slice and drop before it returns Pending, Ready, or error, so
-they cannot survive owner movement, collection, or a scheduler yield. Exact
-hash keeps its separate rooted producer and does not use the comparison loan.
+Direct lexical semantic pairs requalify their canonical roots on each advance.
+The yielding scheduler comparison uses one scoped root-bank loan over the same
+immutable owner source. It captures root-scan identity for child fulfillment
+once per loan, while each child need still validates its source role, direct or
+external coordinate, generation, and exact payload. Term reserves one or two nil slots,
+projects the requested children, and binds the completed roles transactionally;
+a failed pair restores both appended slots. The loan retains no root slices or
+VM identity, and its reader and projection cache drop before the slice returns
+Pending, Ready, or error. The caller may then collect and refresh the canonical
+seed and semantic roots. Exact hash keeps its separate rooted producer and does
+not use the comparison loan.
 
 A Store snapshot key or value can classify its selected root through the
 borrowed representation selector before importing any immutable graph. Only
@@ -824,12 +824,19 @@ pin validation. This path does not construct a root inventory or mutate storage,
 epoch, or binary accounting. Mixed and imported selections retain the complete
 original moving installation path; refusals retain the original batch.
 
-Lexical semantic child fulfillment lends the retained instruction's exact source
-and pending nil tail slot from its canonical interpreter holder. The existing
-RegionSet projection requalifies the scheduler owner, logical need and source
-before assigning that slot last. It performs no heap mutation or movement and
-therefore enumerates no complete root inventory. Other semantic consumers keep
-their existing complete-root transactions; refusal restores the same admission.
+Single-root lexical semantic child fulfillment lends the retained instruction's
+exact source and pending nil tail slot from its canonical interpreter holder.
+The existing RegionSet projection requalifies the scheduler owner, logical need
+and source before assigning that slot last. It performs no heap mutation or
+movement and therefore enumerates no complete root inventory. Other semantic
+consumers keep their existing complete-root transactions; refusal restores the
+same admission.
+
+Yielding comparison pairs instead pass their canonical seed roots and
+append-only semantic root bank through one scoped loan. Term resolves each
+descendant need, appends and binds the roots as one transaction, and returns the
+cumulative semantic and root-resolution receipt. The caller retains the root
+bank as canonical inventory and may collect only after the loan ends.
 
 Flat-map point replacement and promotion preserve the remaining native
 typed-record tail after charging their added records against it, and back the

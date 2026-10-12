@@ -2330,15 +2330,23 @@ slot observes that completed return before opcode dispatch, preserving its
 exact value through collection and capacity retry. Unpublished port sources
 and completed results retire under the existing native-destructor containment.
 
-Lexical semantic child fulfillment lends the retained instruction's exact source
-and pending nil tail slot from its canonical interpreter holder. The existing
-RegionSet projection requalifies the scheduler owner, logical need and source
-before assigning that slot last. It performs no heap mutation or movement and
-therefore enumerates no complete root inventory. Map-update semantic child
-fulfillment uses the same projection after validating its settlement request,
-activated owner, generation, stage, logical need and pending nil tail. Its
-source and destination remain in the canonical holder, and refusal restores
-the same admission. Semantic transactions that can move storage retain their
+Single-root lexical semantic child fulfillment lends the retained instruction's
+exact source and pending nil tail slot from its canonical interpreter holder.
+The existing RegionSet projection requalifies the scheduler owner, logical need
+and source before assigning that slot last. It performs no heap mutation or
+movement and therefore enumerates no complete root inventory. Map-update
+semantic child fulfillment uses the same projection after validating its
+settlement request, activated owner, generation, stage, logical need and
+pending nil tail. Its source and destination remain in the canonical holder,
+and refusal restores the same admission.
+
+Yielding semantic pairs pass their canonical seed roots and append-only
+semantic-root bank to term for one scoped loan. Term resolves descendant needs,
+appends roots and commits bindings transactionally, then returns one cumulative
+reduction receipt. The interpreter retains the root bank as canonical
+inventory, and the scoped loan ends before Pending, Ready, or error can reach
+the scheduler. Collection may then rewrite the roots and refresh the retained
+workspace. Semantic transactions that can move storage retain their
 complete-root inventory.
 
 Direct selected resident-operand equality and ordering keep one scoped

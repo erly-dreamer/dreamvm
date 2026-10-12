@@ -4605,12 +4605,13 @@ local input cohort and exact owner publication; fallback rechecks that receipt,
 admits complete roots, and prepends their ordinals before the existing moving
 installer. No temporary empty inventory substitutes for complete moving roots.
 
-Lexical semantic child fulfillment lends the retained instruction's exact source
-and pending nil tail slot from its canonical interpreter holder. The existing
-RegionSet projection requalifies the scheduler owner, logical need and source
-before assigning that slot last. It performs no heap mutation or movement and
-therefore enumerates no complete root inventory. Other semantic consumers keep
-their existing complete-root transactions; refusal restores the same admission.
+Single-root lexical semantic child fulfillment lends the retained instruction's
+exact source and pending nil tail slot from its canonical interpreter holder.
+The existing RegionSet projection requalifies the scheduler owner, logical need
+and source before assigning that slot last. It performs no heap mutation or
+movement and therefore enumerates no complete root inventory. Other semantic
+consumers keep their existing complete-root transactions; refusal restores the
+same admission.
 
 Local BEAM spawn prepares the selected process-trace destination cohort before
 publishing its exact private child. The Spawn recipe retains the authored
@@ -4752,19 +4753,17 @@ pending need are requalified before projection. Fulfillment assigns only that
 tail and retains the existing bind, duplicate retirement and charged retry
 protocol. Base-fragment materialization keeps its separate moving transaction.
 
-The semantic-pair adapter services resident-root admissions and duplicate-role
-retirement inside the original continuation slice. Comparison advances and
-nonmoving root fulfillment use one scoped source loan for that slice, while
-each operation requalifies the current root identities, holder slots,
-publication generation, lease, and VM wire identity. Role views end before
-root-vector mutation; the loan itself ends before the slice returns Pending,
-Ready, or error. Each logical root service retains its existing minimum
-one-reduction receipt, accumulated against the original at-most-64-unit slice;
-zero-charge root plumbing therefore cannot renew without bound. ExactHash
-retains its existing rooted producer and uses the same scheduler capacity and
-root-service receipt handling. Allocation and capacity requests keep their
-existing pending retry boundary, and terminal work is charged after any
-root-service receipts.
+The yielding semantic-pair driver passes its canonical seed roots and
+append-only semantic-root bank through one scoped term loan per bounded slice.
+Term captures root-scan identity for child fulfillment once per loan, while
+each descendant still receives exact source-role, coordinate, generation, and
+payload checks. It reserves, projects, and binds a child pair transactionally,
+then returns the cumulative semantic and root-resolution receipt. The scheduler
+charges that receipt once. The loan ends before Pending, Ready, or error can
+return to the run loop, so collection can rewrite the roots between slices.
+ExactHash and other single-root consumers retain their existing scheduler
+admission and receipt handling. Allocation and capacity requests keep their
+existing retry boundary.
 
 The process-slot zero-charge root-admission count is shared with direct
 selected lexical equality and ordering callbacks. Both paths use the same
