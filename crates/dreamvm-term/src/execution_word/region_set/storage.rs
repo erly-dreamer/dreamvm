@@ -50961,8 +50961,10 @@ impl RegionSetSemanticPairLoan<'_> {
         PreparedMapUpdateCandidateSemanticRootBankFailure,
     > {
         if !lease.belongs_to_vm(capability.vm()) {
-            return Err(PreparedMapUpdateSemanticPlanRejection::TermDomain(
-                TermDomainClockRejection::DomainMismatch,
+            return Err(PreparedMapUpdateCandidateSemanticRootBankFailure::Plan(
+                PreparedMapUpdateSemanticPlanRejection::TermDomain(
+                    TermDomainClockRejection::DomainMismatch,
+                ),
             ));
         }
         let identity = match self.lexical_root_scan_identity.as_ref() {
