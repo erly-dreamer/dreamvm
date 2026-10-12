@@ -1958,3 +1958,17 @@ addresses, prove which row instructions used the generated body, or change
 the failed CPU result. No additional profile or timing run was made. The raw
 profile and report files remain under
 `/home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/candidate-counters-profile/`.
+
+#### Deletion verification
+
+The rejected mixed producer, runtime scopes, source plan and artifact roles
+are deleted at source `9c9bb51ae`. The affected interpreter, scheduler,
+native-statepoint and native-code library check and the direct scoped JIT
+library check pass without warnings. Focused retained laws cover the lexical
+reader, real CallExt completion and debit, ABI 3.0 map-GC replay, native BIF
+precedence, the ABI 3.0 loop, canonical artifact keys and historical product
+identity. The decoder law rejects product tag 6 and role tags 15 through 17.
+Logs remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-mixed-rejection-cleanup-20261012/`.
+These checks qualify deletion and the retained composition, not performance
+recovery or a new native product. No integrated gate or preflight is claimed.
