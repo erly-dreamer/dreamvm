@@ -390,14 +390,12 @@ fn selected_nested_hybrid_comparison_accounts_semantic_slice_receipts() {
             .test_with_resident(&entry, |process| process.reductions)
             .unwrap_or(0);
         match scheduler.run_one() {
-            RunResult::Yielded(pid) if pid == entry => {
-                if continuation_live {
-                    let reductions_after = scheduler
-                        .test_with_resident(&entry, |process| process.reductions)
-                        .expect("yielded comparison remains resident");
-                    let receipt = reductions_after.saturating_sub(reductions_before);
-                    semantic_slice_receipts.push(receipt);
-                }
+            RunResult::Yielded(pid) if pid == entry && continuation_live => {
+                let reductions_after = scheduler
+                    .test_with_resident(&entry, |process| process.reductions)
+                    .expect("yielded comparison remains resident");
+                let receipt = reductions_after.saturating_sub(reductions_before);
+                semantic_slice_receipts.push(receipt);
             }
             RunResult::Waiting(pid) if pid == entry => {
                 panic!("nested-map comparison must yield its semantic continuation")
