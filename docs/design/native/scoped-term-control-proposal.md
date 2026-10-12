@@ -25,12 +25,13 @@ artifact and binding owner, and the resident Store remains the process and
 RunLease authority. A generated block chooses control flow. It does not
 acquire a heap, collect, resolve a generation or execute a BIF independently.
 
-## Proposed mixed scalar and CallExt region
+## Mixed scalar and CallExt region contract
 
 [ADR 0055](../../decisions/0055-mixed-scalar-canonical-callext-regions.md) is
-proposed, not accepted. It describes a fresh product contract after the
+an accepted contract with implementation and performance qualification
+pending. It describes a fresh product contract after the
 rejected ABI 3.1 and 3.2 experiments. It does not restore their code or
-product identities. The proposed product keeps proven `Small` loop state in
+product identities. The selected product keeps proven `Small` loop state in
 generated SSA while compound values remain in the original canonical X/Y
 registers and frame. Source-qualified Small arithmetic and comparisons may
 take the exact source CFG edges. Unsupported types, checked overflow and
@@ -48,7 +49,7 @@ slot-step bound, latency policy, allocation-pressure check and epoch
 observation. The full X/Y inventory remains authoritative at collection and
 handoff. No raw term word or register pointer crosses the generated ABI.
 
-For an eligible stateless BIF, the proposed reader loan covers its canonical
+For an eligible stateless BIF, the selected reader loan covers its canonical
 cost callback and selected body callback over the original live X arguments.
 It ends when the callback returns its staged result, before settlement,
 result installation, full dispatch postlude, collection or handoff. Canonical
@@ -58,7 +59,7 @@ does not remove its allocations or create another owner ledger. A BIF that
 has run is never retried through interpreter fallback. Pending and other
 non-completed outcomes leave through the existing one-shot custody path.
 
-The proposed ABI is a new identity, not an extension of ABI 3.0's
+The selected ABI is a new identity, not an extension of ABI 3.0's
 per-operation graph or the deleted ABI 3.2 graph. Its artifact key, roles,
 layout and source fingerprint must be joined from their actual owning types
 before admission. It remains behind the direct default-off JIT feature.

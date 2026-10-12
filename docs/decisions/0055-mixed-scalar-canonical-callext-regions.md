@@ -1,10 +1,10 @@
-# 0055: Proposed mixed scalar and canonical CallExt regions
+# 0055: Select mixed scalar and canonical CallExt regions
 
-Status: Proposed
+Status: Accepted contract (implementation and performance qualification pending)
 Date: 2026-10-12
 
-Proposed amendment to ADR 0054. No product or runtime behavior is selected
-until this proposal is accepted.
+Amends ADR 0054 with a distinct default-off product contract. Runtime
+invocation and performance qualification remain required before promotion.
 
 ## Context
 
@@ -30,13 +30,13 @@ fresh proposal, not a continuation of either product. The failed ABI 3.2
 `Move X1 -> Y0` law remains a specific warning that physical frame
 publication must be proved before any BIF effect.
 
-## Decision proposed
+## Decision
 
 ### Product and region
 
-If accepted, add a distinct source-derived product with ABI 3.3, artifact
+Select a distinct source-derived product with ABI 3.3, artifact
 discriminator 6, and new definition roles 15 through 17 for entry, body and
-CallExt thunk. These values are proposed, not reserved. Keep ABI 3.0, integer
+CallExt thunk. Keep ABI 3.0, integer
 ABI 2.0, and rejected discriminators 4 and 5 unchanged. Keep the new product
 behind the existing direct, default-off JIT feature. It uses the existing
 VM-local native service, activated generation and production RunLease.
@@ -110,10 +110,21 @@ the original outcome exactly once.
 
 Every source keeps its original debit, required poll, slot-step bound,
 latency policy, allocation-pressure check and Acquire epoch observation.
-CallExt cost and BIF proportional work are charged once. A canonical
-allocation or collection boundary sees the complete original X/Y roots and
-frame. No raw term word, register pointer, or alternate root bank crosses the
-generated ABI.
+Initialize the step counter from the original dispatch request's
+`slot_steps`. Advance it exactly once for every original instruction attempt,
+including zero-cost sources and the self-tail edge; canonical site helpers
+must not charge the same attempt again. Check the original bound at the same
+source point as dispatch. Each exit records whether that exact source debit
+has already been paid, so ordinary continuation cannot charge it twice. No
+source effect runs before its required poll succeeds. Update the existing
+borrowed Dispatcher step count before every outcome that continues ordinary
+execution or hands off to scheduler settlement. A private native count is
+not a second authority and cannot replace that publication. Preserve the
+canonical postlude at effect-capable CallExt and CallOnly boundaries.
+CallExt cost and BIF
+proportional work are charged once. A canonical allocation or collection
+boundary sees the complete original X/Y roots and frame. No raw term word,
+register pointer, or alternate root bank crosses the generated ABI.
 
 ### Qualification and stop condition
 
@@ -134,11 +145,11 @@ the ABI design.
 
 ## Consequences
 
-This proposal combines source-derived scalar control with the canonical
+This contract combines source-derived scalar control with the canonical
 CallExt lifecycle and a callback-scoped argument reader. It does not replace
 the interpreter, BIF table, heap owner, root inventory, dispatcher, or
-settlement path. Acceptance requires a new source-plan and object contract,
+settlement path. Invocation qualification requires a new source-plan and object contract,
 actual physical frame/root proof, and complete same-host CPU evidence. If the
 reader lifetime cannot be implemented without retaining a term borrow into
-settlement or mutation, remove that part of the proposal rather than copy
+settlement or mutation, revisit that part of the contract rather than copy
 arguments into a parallel owner.
