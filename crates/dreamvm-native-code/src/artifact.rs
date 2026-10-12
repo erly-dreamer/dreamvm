@@ -531,6 +531,10 @@ enum PersistentProductInputs {
         reconstruction: Fingerprint,
         layout: Fingerprint,
     },
+    PreparedBifEffectLoop {
+        plan: Fingerprint,
+        layout: Fingerprint,
+    },
 }
 
 /// Exact source and selected product inputs of one persistent artifact.
@@ -605,9 +609,47 @@ impl PersistentArtifactKey {
                 reconstruction,
                 layout,
             } => Ok((reconstruction, layout)),
-            PersistentProductInputs::Legacy | PersistentProductInputs::ScopedTermControl { .. } => {
+            PersistentProductInputs::Legacy
+            | PersistentProductInputs::ScopedTermControl { .. }
+            | PersistentProductInputs::PreparedBifEffectLoop { .. } => {
                 Err(PersistentArtifactError::WrongProduct)
             }
+        }
+    }
+
+    /// Construct the prepared-effect loop key with source-plan and ABI commitments.
+    ///
+    /// # Errors
+    /// Rejects synthetic source or a different execution product.
+    pub fn try_new_prepared_bif_effect_loop(
+        source: BeamSourceIdentity,
+        dimensions: ArtifactDimensions,
+        plan: Fingerprint,
+        layout: Fingerprint,
+    ) -> Result<Self, PersistentArtifactError> {
+        if dimensions.product != NativeExecutionProduct::PreparedBifEffectLoopAbi21 {
+            return Err(PersistentArtifactError::WrongProduct);
+        }
+        match source {
+            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
+                beam,
+                dimensions,
+                inputs: PersistentProductInputs::PreparedBifEffectLoop { plan, layout },
+            }),
+            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
+        }
+    }
+
+    /// Return the prepared-effect product's source-plan and layout commitments.
+    ///
+    /// # Errors
+    /// Rejects every other execution product.
+    pub fn prepared_bif_effect_loop_fingerprints(
+        &self,
+    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
+        match self.inputs {
+            PersistentProductInputs::PreparedBifEffectLoop { plan, layout } => Ok((plan, layout)),
+            _ => Err(PersistentArtifactError::WrongProduct),
         }
     }
     /// Construct a scoped term key with actual plan and provider commitments.
@@ -678,6 +720,10 @@ impl PersistentArtifactKey {
                 layout,
             } => {
                 out.fixed(reconstruction.as_bytes());
+                out.fixed(layout.as_bytes());
+            }
+            PersistentProductInputs::PreparedBifEffectLoop { plan, layout } => {
+                out.fixed(plan.as_bytes());
                 out.fixed(layout.as_bytes());
             }
         }
@@ -791,6 +837,12 @@ impl PersistentArtifactKey {
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                 PersistentProductInputs::ExecutionWordInteger {
                     reconstruction: Fingerprint::new(decoder.array()?),
+                    layout: Fingerprint::new(decoder.array()?),
+                }
+            }
+            NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
+                PersistentProductInputs::PreparedBifEffectLoop {
+                    plan: Fingerprint::new(decoder.array()?),
                     layout: Fingerprint::new(decoder.array()?),
                 }
             }
