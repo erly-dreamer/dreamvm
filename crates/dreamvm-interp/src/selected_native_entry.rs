@@ -412,6 +412,10 @@ pub enum NativePreparedEffectLoopCalloutOutcome {
         /// Original-owner facts for that successor source.
         refreshed: NativePreparedEffectLoopEntryReceipt,
     },
+    /// A pre-publication check refused; canonical bytecode still owns the
+    /// current original source and can resume without replaying a source that
+    /// was run by the generated body.
+    Declined,
     /// Canonical dispatch completed, so native execution must retire.
     Completed { next_ip: usize },
     /// The exact paid source is published for ordinary bytecode execution.
@@ -468,6 +472,10 @@ pub struct NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan, 
     last_published_steps: u32,
     /// Source role map matching the canonical Process X/Y banks.
     materialized_ordinal: u32,
+    /// Last source-proven live hint published to the original process.
+    gc_live: Option<u16>,
+    /// Distinguishes an initial `None` live hint from an uninitialized loan.
+    gc_live_initialized: bool,
 }
 
 #[cfg(feature = "prepared-effect-loop-jit")]
@@ -898,6 +906,8 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             &mut NativePreparedEffectLoopLoan<'scope, 'loan, 'dispatch, 'heap, 'plan, P>,
         ) -> R,
     ) -> Result<R, NativeLocalCallEntryRefusal> {
+        use dreamvm_ir::Register;
+
         let request = self.request;
         if request.entry_mode != NativeLocalCallEntryMode::PreparedEffectLoop
             || request.return_resume
@@ -959,6 +969,66 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
+        let resource = plan.resource_root_recipe();
+        let successor = match effect_site.success {
+            Some(dreamvm_native_statepoint::PreparedEffectLoopTarget::Site(ordinal)) => plan
+                .sites()
+                .get(ordinal as usize)
+                .filter(|site| site.ordinal == ordinal)
+                .copied()
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?,
+            _ => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        let tail = plan
+            .sites()
+            .get(shape.backedge as usize)
+            .filter(|site| site.ordinal == shape.backedge)
+            .copied()
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if resource.tail_argument >= 32
+            || effect_site.source.offset.index().checked_add(1)
+                != Some(successor.source.offset.index())
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        if resource.argument != shape.resource_argument
+            || resource.tail_argument != shape.resource_argument
+            || resource.call_frame != effect_site.pre_frame
+            || resource.after_call_frame != successor.pre_frame
+            || resource.before_call_registers == 0
+            || resource.after_call_registers == 0
+            || resource.before_tail_registers == 0
+            || resource.before_tail_registers & (1u32 << resource.tail_argument) == 0
+            || successor.registers_before.value(Register::X(0))
+                != Some(dreamvm_native_statepoint::PreparedEffectLoopValue::EffectResult)
+            || tail
+                .registers_before
+                .value(Register::X(resource.tail_argument))
+                != Some(
+                    dreamvm_native_statepoint::PreparedEffectLoopValue::Argument(resource.argument),
+                )
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        for (mask, site) in [
+            (resource.before_call_registers, effect_site),
+            (resource.after_call_registers, successor),
+            (resource.before_tail_registers, tail),
+        ] {
+            for (bit, register) in prepared_effect_loop_registers().enumerate() {
+                if mask & (1u32 << bit) != 0
+                    && site.registers_before.value(register)
+                        != Some(
+                            dreamvm_native_statepoint::PreparedEffectLoopValue::Argument(
+                                resource.argument,
+                            ),
+                        )
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+            }
+        }
+
         let initial_steps = self.dispatcher.slot_steps;
         let owner_matches = self.with_process(|process| {
             process
@@ -982,6 +1052,8 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             binding,
             last_published_steps: initial_steps,
             materialized_ordinal: plan.entry(),
+            gc_live: None,
+            gc_live_initialized: false,
         };
         Ok(callback(&mut bound))
     }
@@ -994,6 +1066,76 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     /// Exact source plan bound once to the original callable.
     pub fn plan(&self) -> &'plan dreamvm_native_statepoint::PreparedEffectLoopPlan {
         self.plan
+    }
+
+    fn site(
+        &self,
+        ordinal: u32,
+    ) -> Result<dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
+    {
+        self.plan
+            .sites()
+            .get(usize::try_from(ordinal).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
+            .copied()
+            .filter(|site| site.ordinal == ordinal)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)
+    }
+
+    fn successor(
+        &self,
+        site: dreamvm_native_statepoint::PreparedEffectLoopSite,
+    ) -> Result<dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
+    {
+        let Some(dreamvm_native_statepoint::PreparedEffectLoopTarget::Site(ordinal)) = site.success
+        else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        self.site(ordinal)
+    }
+
+    fn validate_receipt_live(
+        &mut self,
+        kind: NativePreparedEffectLoopCalloutKind,
+        site: dreamvm_native_statepoint::PreparedEffectLoopSite,
+        receipt: NativePreparedEffectLoopSourceReceipt,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        if !self.gc_live_initialized {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        if kind == NativePreparedEffectLoopCalloutKind::AllocateMiss {
+            let instruction = self
+                .binding
+                .resolve_instruction(site.source)
+                .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            let Instruction::Allocate { live, .. } = instruction else {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            };
+            if receipt.gc_live != Some(*live) {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            self.gc_live = Some(*live);
+            return Ok(());
+        }
+        if receipt.gc_live == self.gc_live {
+            return Ok(());
+        }
+        // The successful virtual Allocate has no owner callback. Its exact
+        // `live` value becomes visible at the first subsequent owner boundary.
+        let allocate = self.site(self.plan.shape().allocate)?;
+        let instruction = self
+            .binding
+            .resolve_instruction(allocate.source)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if let Instruction::Allocate { live, .. } = instruction
+            && site.ordinal > allocate.ordinal
+            && site.ordinal <= self.plan.shape().effect_call
+            && site.pre_frame == (FrameState::Open { slots: 2 })
+            && receipt.gc_live == Some(*live)
+        {
+            self.gc_live = Some(*live);
+            return Ok(());
+        }
+        Err(NativeLocalCallEntryRefusal::Publication)
     }
 
     /// Validate and reserve a source-role materialization before publishing
@@ -1055,6 +1197,330 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         })??;
         self.materialized_ordinal = materialization.ordinal;
         Ok(())
+    }
+
+    fn refreshed_receipt(
+        &mut self,
+        site: dreamvm_native_statepoint::PreparedEffectLoopSite,
+        counter: i64,
+    ) -> Result<NativePreparedEffectLoopEntryReceipt, NativeLocalCallEntryRefusal> {
+        if !(dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX).contains(&counter)
+            || self.materialized_ordinal != site.ordinal
+            || self.original.dispatcher.slot_steps != self.last_published_steps
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let request = self.original.request;
+        let (fcalls, gc_live, valid) =
+            self.original.with_process_state(|process, request, _| {
+                let Some(state) = process.native_local_call.active.as_ref() else {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                };
+                let valid = process.ip == site.source.offset.index()
+                    && state.generation == request.generation
+                    && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                    && state.source.function == site.source.function
+                    && state.paid.is_none()
+                    && prepared_effect_loop_physical_frame_matches(
+                        process,
+                        request,
+                        site.pre_frame,
+                    );
+                Ok((process.fcalls, process.gc_live_hint, valid))
+            })??;
+        if !valid {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        self.gc_live = gc_live;
+        self.gc_live_initialized = true;
+        let capacity = self.capacity_snapshot()?;
+        Ok(NativePreparedEffectLoopEntryReceipt {
+            ordinal: site.ordinal,
+            counter,
+            fcalls,
+            slot_steps: self.original.dispatcher.slot_steps,
+            gc_live,
+            frame: site.pre_frame,
+            capacity,
+            yield_enabled: self.original.dispatcher.preemptible,
+        })
+    }
+
+    /// Execute one exact generated owner boundary under the original Dispatcher.
+    ///
+    /// All source targets come from the immutable plan bound at entry. A
+    /// refusal before publication leaves ordinary bytecode authoritative. Any
+    /// failure after publication is terminal and must never replay a completed
+    /// BIF effect.
+    #[doc(hidden)]
+    pub fn dispatch_callout(
+        &mut self,
+        kind: NativePreparedEffectLoopCalloutKind,
+        receipt: NativePreparedEffectLoopSourceReceipt,
+        effect_scope: &mut NativePreparedCountersAddScope<'_>,
+    ) -> Result<NativePreparedEffectLoopCalloutOutcome, NativeLocalCallEntryRefusal> {
+        use dreamvm_native_statepoint::{
+            PreparedEffectLoopOperation as Operation, TermControlOperation,
+        };
+
+        let site = self.site(receipt.ordinal)?;
+        let expected_operation = match kind {
+            NativePreparedEffectLoopCalloutKind::Effect => {
+                receipt.ordinal == self.plan.shape().effect_call
+                    && site.operation == Operation::CallExt
+            }
+            NativePreparedEffectLoopCalloutKind::AllocateMiss => {
+                receipt.ordinal == self.plan.shape().allocate
+                    && site.operation == Operation::Allocate
+            }
+            NativePreparedEffectLoopCalloutKind::TailTransfer => {
+                receipt.ordinal == self.plan.shape().backedge
+                    && site.operation == Operation::CallOnly
+            }
+            NativePreparedEffectLoopCalloutKind::BeforeInstruction
+            | NativePreparedEffectLoopCalloutKind::BudgetYield => true,
+        };
+        if !expected_operation {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        if kind == NativePreparedEffectLoopCalloutKind::BudgetYield
+            && !(self.original.dispatcher.preemptible
+                && P::ALLOW_PREEMPTION
+                && (P::YieldStrategy::should_yield(receipt.fcalls)
+                    || receipt.slot_steps_after >= SLOT_STEP_CAP
+                    || dreamvm_gc::young_alloc_pressure()))
+        {
+            return Ok(NativePreparedEffectLoopCalloutOutcome::Declined);
+        }
+        self.validate_receipt_live(kind, site, receipt)?;
+        let successor = match kind {
+            NativePreparedEffectLoopCalloutKind::Effect
+            | NativePreparedEffectLoopCalloutKind::AllocateMiss => Some(self.successor(site)?),
+            NativePreparedEffectLoopCalloutKind::TailTransfer => {
+                Some(self.site(self.plan.entry())?)
+            }
+            NativePreparedEffectLoopCalloutKind::BeforeInstruction
+            | NativePreparedEffectLoopCalloutKind::BudgetYield => None,
+        };
+
+        // These exits leave generated execution before the source operation.
+        // Retire the capability before the source's roots can be rewritten.
+        if matches!(
+            kind,
+            NativePreparedEffectLoopCalloutKind::BeforeInstruction
+                | NativePreparedEffectLoopCalloutKind::BudgetYield
+        ) {
+            effect_scope.retire();
+        }
+        let retire_before_allocate = kind == NativePreparedEffectLoopCalloutKind::AllocateMiss
+            && self.original.dispatcher.preemptible;
+        if retire_before_allocate {
+            // The canonical Allocate refusal returns a same-source Yield from
+            // inside its dispatcher operation. Retire first so no capability
+            // spans that scheduler-visible boundary.
+            effect_scope.retire();
+        }
+
+        let materialization = match self.prepare_materialization(receipt, site) {
+            Ok(materialization) => materialization,
+            Err(_) => return Ok(NativePreparedEffectLoopCalloutOutcome::Declined),
+        };
+        if self.publish_source(receipt).is_err() {
+            return Ok(NativePreparedEffectLoopCalloutOutcome::Declined);
+        }
+        if self
+            .apply_materialization(receipt, materialization)
+            .is_err()
+        {
+            effect_scope.retire();
+            return Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
+        }
+
+        match kind {
+            NativePreparedEffectLoopCalloutKind::Effect => {
+                let successor = successor.expect("effect callout has a sealed successor");
+                let success_ip = successor.source.offset.index();
+                let outcome = match self.original.dispatch_prepared_call_ext(
+                    site.source,
+                    success_ip,
+                    receipt.paid_debit,
+                    effect_scope,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(_) => {
+                        effect_scope.retire();
+                        return Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
+                    }
+                };
+                match outcome {
+                    NativePreparedCallExtOutcome::PreparedCompleted { next_ip }
+                        if next_ip == success_ip =>
+                    {
+                        self.materialized_ordinal = successor.ordinal;
+                        match self.refreshed_receipt(successor, receipt.counter) {
+                            Ok(refreshed) => Ok(NativePreparedEffectLoopCalloutOutcome::Continue {
+                                next_ip,
+                                refreshed,
+                            }),
+                            Err(_) => {
+                                effect_scope.retire();
+                                Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure)
+                            }
+                        }
+                    }
+                    NativePreparedCallExtOutcome::PreparedCompleted { .. } => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure)
+                    }
+                    NativePreparedCallExtOutcome::Completed { next_ip } => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::Completed { next_ip })
+                    }
+                    NativePreparedCallExtOutcome::Handoff { pending } => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::Handoff { pending })
+                    }
+                    NativePreparedCallExtOutcome::Pending(error) => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::Pending(error))
+                    }
+                }
+            }
+            NativePreparedEffectLoopCalloutKind::AllocateMiss => {
+                let successor = successor.expect("Allocate miss has a sealed successor");
+                let success_ip = successor.source.offset.index();
+                let operation = self.original.dispatch_term_operation(
+                    site.source,
+                    receipt.paid_debit,
+                    TermControlOperation::Allocate,
+                    Some(success_ip),
+                    None,
+                );
+                match operation {
+                    Ok(NativeTermOperationDispatchOutcome::Completed { next_ip })
+                        if next_ip == success_ip =>
+                    {
+                        self.materialized_ordinal = successor.ordinal;
+                        if retire_before_allocate {
+                            return Ok(NativePreparedEffectLoopCalloutOutcome::Completed {
+                                next_ip,
+                            });
+                        }
+                        match self.refreshed_receipt(successor, receipt.counter) {
+                            Ok(refreshed) => Ok(NativePreparedEffectLoopCalloutOutcome::Continue {
+                                next_ip,
+                                refreshed,
+                            }),
+                            Err(_) => {
+                                effect_scope.retire();
+                                Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure)
+                            }
+                        }
+                    }
+                    Ok(NativeTermOperationDispatchOutcome::Pending(InterpError::Yielded {
+                        ..
+                    })) => {
+                        effect_scope.retire();
+                        let process = &mut *self.original.dispatcher.process;
+                        let request = self.original.request;
+                        let yielded = process.ip == site.source.offset.index()
+                            && process.fcalls == receipt.fcalls
+                            && process.gc_live_hint == receipt.gc_live.map(u32::from)
+                            && prepared_effect_loop_physical_frame_matches(
+                                process,
+                                request,
+                                site.pre_frame,
+                            )
+                            && process
+                                .native_local_call
+                                .active
+                                .as_ref()
+                                .is_some_and(|state| {
+                                    state.generation == request.generation
+                                        && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                                        && state.source == site.source
+                                        && state.paid == Some(receipt.paid_debit)
+                                });
+                        if yielded {
+                            process.native_local_call.active = None;
+                            self.original.dispatcher.slot_steps = receipt.slot_steps_after;
+                            self.last_published_steps = receipt.slot_steps_after;
+                            Ok(NativePreparedEffectLoopCalloutOutcome::BudgetYield)
+                        } else {
+                            Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure)
+                        }
+                    }
+                    Ok(NativeTermOperationDispatchOutcome::Pending(error)) => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::Pending(error))
+                    }
+                    Ok(NativeTermOperationDispatchOutcome::Handoff { pending }) => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::Handoff { pending })
+                    }
+                    Ok(NativeTermOperationDispatchOutcome::Completed { .. })
+                    | Ok(NativeTermOperationDispatchOutcome::Declined)
+                    | Err(_) => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure)
+                    }
+                }
+            }
+            NativePreparedEffectLoopCalloutKind::TailTransfer => {
+                let entry = successor.expect("tail transfer returns to the sealed entry");
+                let entry_ip = entry.source.offset.index();
+                match self.original.dispatch_term_operation(
+                    site.source,
+                    receipt.paid_debit,
+                    TermControlOperation::CallOnly,
+                    Some(entry_ip),
+                    None,
+                ) {
+                    Ok(NativeTermOperationDispatchOutcome::Completed { next_ip })
+                        if next_ip == entry_ip =>
+                    {
+                        self.materialized_ordinal = entry.ordinal;
+                        match self.refreshed_receipt(entry, receipt.counter) {
+                            Ok(refreshed) => Ok(NativePreparedEffectLoopCalloutOutcome::Continue {
+                                next_ip,
+                                refreshed,
+                            }),
+                            Err(_) => {
+                                effect_scope.retire();
+                                Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure)
+                            }
+                        }
+                    }
+                    Ok(NativeTermOperationDispatchOutcome::Pending(error)) => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::Pending(error))
+                    }
+                    Ok(NativeTermOperationDispatchOutcome::Handoff { pending }) => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::Handoff { pending })
+                    }
+                    Ok(NativeTermOperationDispatchOutcome::Completed { .. })
+                    | Ok(NativeTermOperationDispatchOutcome::Declined)
+                    | Err(_) => {
+                        effect_scope.retire();
+                        Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure)
+                    }
+                }
+            }
+            NativePreparedEffectLoopCalloutKind::BeforeInstruction => {
+                self.original.dispatcher.slot_steps = receipt.slot_steps_before;
+                self.last_published_steps = receipt.slot_steps_before;
+                Ok(NativePreparedEffectLoopCalloutOutcome::BeforeInstruction)
+            }
+            NativePreparedEffectLoopCalloutKind::BudgetYield => {
+                let result = self.original.publish_budget_yield(site.source, receipt);
+                match result {
+                    Ok(Ok(())) => Ok(NativePreparedEffectLoopCalloutOutcome::BudgetYield),
+                    Ok(Err(error)) => Ok(NativePreparedEffectLoopCalloutOutcome::Pending(error)),
+                    Err(_) => Ok(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure),
+                }
+            }
+        }
     }
 
     /// Capture the original scalar entry, frame, and capacity facts.
@@ -1121,6 +1587,9 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         {
             return Err(NativeLocalCallEntryRefusal::Slot);
         }
+
+        self.gc_live = gc_live;
+        self.gc_live_initialized = true;
 
         let capacity = self.capacity_snapshot()?;
         Ok(NativePreparedEffectLoopEntryReceipt {
@@ -1250,6 +1719,8 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 process.fcalls = receipt.fcalls;
                 if let Some(live) = receipt.gc_live {
                     process.record_gc_live(u32::from(live));
+                } else {
+                    process.take_gc_live_hint();
                 }
                 let state = process
                     .native_local_call
@@ -3161,6 +3632,60 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
         self.with_parts(|process, _context, request, published| {
             operation(process, request, published)
         })
+    }
+
+    /// Publish a generated source poll as the original Dispatcher budget
+    /// yield. The current source remains unexecuted and is charged again in
+    /// the next quantum, matching `Dispatcher::run_in_place`.
+    #[cfg(feature = "prepared-effect-loop-jit")]
+    pub(super) fn publish_budget_yield(
+        &mut self,
+        source: InstructionSource,
+        receipt: NativePreparedEffectLoopSourceReceipt,
+    ) -> Result<Result<(), InterpError>, NativeLocalCallEntryRefusal> {
+        let source_ip = source.offset.index();
+        if receipt.slot_steps_after != receipt.slot_steps_before.saturating_add(1)
+            || self.dispatcher.slot_steps != receipt.slot_steps_after
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let (valid, result) = self.with_parts(|process, context, request, _published| {
+            let valid = process.ip == source_ip
+                && process.fcalls == receipt.fcalls
+                && process
+                    .native_local_call
+                    .active
+                    .as_ref()
+                    .is_some_and(|state| {
+                        state.generation == request.generation
+                            && Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                            && state.source == source
+                            && state.paid == Some(receipt.paid_debit)
+                    });
+            if !valid {
+                return (false, Ok(()));
+            }
+
+            process.ip = source_ip;
+            process.fcalls = receipt.fcalls;
+            process.native_local_call.active = None;
+            let receive_candidate_active = process.has_active_resident_receive_candidate();
+            let result = if !receive_candidate_active {
+                let caller_erl_pid = process.pid.clone();
+                drain_signals(context, &caller_erl_pid)
+            } else {
+                Ok(())
+            };
+            (true, result)
+        })?;
+        if !valid {
+            return Err(NativeLocalCallEntryRefusal::Stale);
+        }
+        self.dispatcher.slot_steps = receipt.slot_steps_after;
+        if result.is_ok() {
+            self.dispatcher.save_dispatch_module();
+        }
+        Ok(result)
     }
 
     pub(super) fn with_term_context<R>(

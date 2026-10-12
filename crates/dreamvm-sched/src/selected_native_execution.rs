@@ -265,6 +265,7 @@ pub struct SelectedNativeRunScope<'scope, 'heap, 'dispatch> {
     source: SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch>,
     atoms: &'scope dreamvm_atom_table::AtomTable,
     epoch: &'scope std::sync::atomic::AtomicU64,
+    trace_generation: Option<&'scope std::sync::atomic::AtomicU64>,
 }
 enum SelectedNativeRunScopeSource<'scope, 'heap, 'dispatch> {
     Direct {
@@ -312,6 +313,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             },
             atoms,
             epoch,
+            trace_generation: None,
         }
     }
 
@@ -330,7 +332,18 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
             },
             atoms,
             epoch,
+            trace_generation: None,
         }
+    }
+
+    /// Retain the original selected trace-generation source for the lifetime
+    /// of this synchronous execution scope.
+    pub(crate) fn with_trace_generation(
+        mut self,
+        trace_generation: &'scope std::sync::atomic::AtomicU64,
+    ) -> Self {
+        self.trace_generation = Some(trace_generation);
+        self
     }
 
     /// Borrow the selected entry's original code server and BIF table.
@@ -448,8 +461,16 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                 crate::LatencyPolicy,
             >,
             &mut dreamvm_interp::NativePreparedCountersAddScope<'brand>,
+            &std::sync::atomic::AtomicU64,
+            &std::sync::atomic::AtomicU64,
         ) -> R,
     ) -> Result<R, SelectedNativeLoanRefusal> {
+        let code_epoch = self.epoch;
+        let trace_generation = self
+            .trace_generation
+            .ok_or(SelectedNativeLoanRefusal::Entry(
+                dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
+            ))?;
         match &mut self.source {
             SelectedNativeRunScopeSource::Direct { .. } => Err(SelectedNativeLoanRefusal::Entry(
                 dreamvm_interp::NativeLocalCallEntryRefusal::Stale,
@@ -463,7 +484,8 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
                         dreamvm_interp::with_native_prepared_counters_add_scope(
                             expected_bif,
                             |effect_scope| {
-                                let result = callback(bound, effect_scope);
+                                let result =
+                                    callback(bound, effect_scope, code_epoch, trace_generation);
                                 effect_scope.retire();
                                 result
                             },

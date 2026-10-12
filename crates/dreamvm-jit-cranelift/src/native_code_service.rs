@@ -3406,6 +3406,16 @@ mod tests {
     use erly_symbols::Atom;
 
     use super::*;
+
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "prepared-effect-loop-jit"
+    ))]
+    #[path = "tests/prepared_effect_loop_law.rs"]
+    mod prepared_effect_loop_law;
+
     fn plan() -> Arc<VmNativeTextPlan> {
         let runtime = RuntimeIdentity {
             otp_release: "28".to_owned(),

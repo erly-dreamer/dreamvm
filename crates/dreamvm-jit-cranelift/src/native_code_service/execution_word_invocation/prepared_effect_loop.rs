@@ -36,6 +36,8 @@ pub(crate) struct PreparedEffectLoopInvocationResult {
     pub(crate) status: u32,
     pub(crate) outcome: Option<NativePreparedEffectLoopCalloutOutcome>,
     pub(crate) panic: Option<Box<dyn std::any::Any + Send>>,
+    #[cfg(test)]
+    pub(crate) scope_retired_at_terminal: bool,
 }
 
 /// Keep only the original selected-call identity across an owner yield. The
@@ -64,11 +66,23 @@ pub(crate) fn enter_in_scope(
         return finish_entry(PreparedEffectLoopEntry::Refused, request, binding);
     }
 
+    let source = request
+        .callable()
+        .module()
+        .module()
+        .metadata
+        .source_identity;
+    let entry_ip = request.entry_ip();
+    let arity = request.arity();
+    #[cfg(test)]
+    let mut scope_entered = false;
     let entry = match scope.with_native_prepared_effect_loop_entry(
         &request,
         plan,
         effect_bif,
         |loan, effect_scope, code_epoch, trace_generation| {
+            #[cfg(test)]
+            scope_entered = true;
             invoke(
                 Some(text),
                 plan,
@@ -76,12 +90,25 @@ pub(crate) fn enter_in_scope(
                 effect_scope,
                 code_epoch,
                 trace_generation,
+                source,
+                entry_ip,
+                arity,
             )
         },
     ) {
         Ok(entry) => entry,
         Err(_) => PreparedEffectLoopEntry::Refused,
     };
+    #[cfg(test)]
+    let scope_retired_at_terminal = matches!(
+        &entry,
+        PreparedEffectLoopEntry::Entered(invocation)
+            if invocation.scope_retired_at_terminal
+    );
+    #[cfg(test)]
+    if scope_entered && !scope_retired_at_terminal {
+        super::observation::record_prepared_scope_retirement(source, entry_ip, arity);
+    }
     finish_entry(entry, request, binding)
 }
 
@@ -98,6 +125,17 @@ impl SelectedNativeContinuation for PreparedEffectLoopYieldContinuation {
         self: Box<Self>,
         _scope: dreamvm_sched::SelectedNativeRunScope<'_, '_, '_>,
     ) -> SelectedNativeScopedRunResult {
+        #[cfg(test)]
+        super::observation::record_prepared_resume(
+            self.request
+                .callable()
+                .module()
+                .module()
+                .metadata
+                .source_identity,
+            self.request.entry_ip(),
+            self.request.arity(),
+        );
         SelectedNativeScopedRunResult::new(SelectedNativeOutcome::ContinueBytecode, Some(self))
     }
 
@@ -105,6 +143,17 @@ impl SelectedNativeContinuation for PreparedEffectLoopYieldContinuation {
         self: Box<Self>,
         lease: SelectedNativeRunLease<'store>,
     ) -> SelectedNativeRunResult<'store> {
+        #[cfg(test)]
+        super::observation::record_prepared_resume(
+            self.request
+                .callable()
+                .module()
+                .module()
+                .metadata
+                .source_identity,
+            self.request.entry_ip(),
+            self.request.arity(),
+        );
         SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode)
     }
 }
@@ -152,6 +201,7 @@ fn finish_entry(
     };
     match outcome {
         NativePreparedEffectLoopCalloutOutcome::Completed { .. }
+        | NativePreparedEffectLoopCalloutOutcome::Declined
         | NativePreparedEffectLoopCalloutOutcome::BeforeInstruction
         | NativePreparedEffectLoopCalloutOutcome::Handoff { pending: None } => {
             SelectedNativeScopedRunResult::new(
@@ -189,6 +239,11 @@ struct CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand> {
         LatencyPolicy,
     >,
     effect_scope: &'call mut NativePreparedCountersAddScope<'brand>,
+    source: dreamvm_ir::BeamSourceIdentity,
+    entry_ip: usize,
+    arity: u32,
+    #[cfg(test)]
+    scope_retired_at_terminal: bool,
     outcome: Option<NativePreparedEffectLoopCalloutOutcome>,
     panic: Option<Box<dyn std::any::Any + Send>>,
 }
@@ -208,6 +263,9 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
     effect_scope: &'borrow mut NativePreparedCountersAddScope<'brand>,
     code_epoch: &AtomicU64,
     trace_generation: &AtomicU64,
+    source: dreamvm_ir::BeamSourceIdentity,
+    entry_ip: usize,
+    arity: u32,
 ) -> PreparedEffectLoopEntry {
     if loan.plan().fingerprint() != plan.fingerprint() {
         return PreparedEffectLoopEntry::Refused;
@@ -225,6 +283,11 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
     let mut callout_context = CalloutContext {
         loan,
         effect_scope,
+        source,
+        entry_ip,
+        arity,
+        #[cfg(test)]
+        scope_retired_at_terminal: false,
         outcome: None,
         panic: None,
     };
@@ -284,6 +347,8 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
         ) -> u32 = core::mem::transmute(entry.as_ptr());
         entry(&runtime as *const _ as *mut _, &code, &mut frame)
     };
+    #[cfg(test)]
+    super::observation::record_prepared_entry(source, entry_ip, arity);
 
     let mut outcome = callout_context.outcome.take();
     let panic = callout_context.panic.take();
@@ -304,6 +369,8 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
         status,
         outcome,
         panic,
+        #[cfg(test)]
+        scope_retired_at_terminal: callout_context.scope_retired_at_terminal,
     };
     PreparedEffectLoopEntry::Entered(result)
 }
@@ -389,10 +456,35 @@ extern "C" fn callout<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
                 context.outcome = Some(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
                 return PROTOCOL_FAILURE;
             }
+            if kind == NativePreparedEffectLoopCalloutKind::Effect {
+                #[cfg(test)]
+                super::observation::record_prepared_effect(
+                    context.source,
+                    context.entry_ip,
+                    context.arity,
+                );
+            }
             write_refreshed_frame(frame, refreshed);
             CONTINUE
         }
         terminal => {
+            #[cfg(test)]
+            if !matches!(&terminal, NativePreparedEffectLoopCalloutOutcome::Declined) {
+                super::observation::record_prepared_scope_retirement(
+                    context.source,
+                    context.entry_ip,
+                    context.arity,
+                );
+                context.scope_retired_at_terminal = true;
+            }
+            if kind == NativePreparedEffectLoopCalloutKind::BudgetYield {
+                #[cfg(test)]
+                super::observation::record_prepared_budget_yield(
+                    context.source,
+                    context.entry_ip,
+                    context.arity,
+                );
+            }
             context.outcome = Some(terminal);
             TERMINAL
         }

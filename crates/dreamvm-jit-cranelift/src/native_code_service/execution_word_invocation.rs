@@ -968,17 +968,25 @@ pub(super) mod observation {
         pub resumes: u64,
         pub scoped_resumes: u64,
         pub exits: [u64; 5],
+        pub prepared_entries: u64,
+        pub prepared_effects: u64,
+        pub prepared_resumes: u64,
+        pub prepared_budget_yields: u64,
+        pub effects_at_first_prepared_budget_yield: Option<u64>,
+        pub prepared_scope_retirements: u64,
+        pub scope_retirements_at_first_prepared_resume: Option<u64>,
     }
     #[derive(Clone, Copy)]
     struct Watch {
         source: Option<RawBeamSha256>,
         capacity: usize,
         term_head: Option<(usize, u32)>,
+        prepared_head: Option<(usize, u32)>,
         counts: Counts,
     }
     std::thread_local! {
         static WATCH: std::cell::Cell<Watch> = const { std::cell::Cell::new(Watch {
-            source:None,capacity:256,term_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,resumes:0,scoped_resumes:0,exits:[0;5]}
+            source:None,capacity:256,term_head:None,prepared_head:None,counts:Counts{calls:0,term_calls:0,term_pending:0,resumes:0,scoped_resumes:0,exits:[0;5],prepared_entries:0,prepared_effects:0,prepared_resumes:0,prepared_budget_yields:0,effects_at_first_prepared_budget_yield:None,prepared_scope_retirements:0,scope_retirements_at_first_prepared_resume:None}
         }) };
     }
     pub(in crate::native_code_service) fn begin(source: RawBeamSha256, capacity: usize) {
@@ -986,6 +994,7 @@ pub(super) mod observation {
             source: Some(source),
             capacity,
             term_head: None,
+            prepared_head: None,
             counts: Counts {
                 calls: 0,
                 term_calls: 0,
@@ -993,6 +1002,13 @@ pub(super) mod observation {
                 resumes: 0,
                 scoped_resumes: 0,
                 exits: [0; 5],
+                prepared_entries: 0,
+                prepared_effects: 0,
+                prepared_resumes: 0,
+                prepared_budget_yields: 0,
+                effects_at_first_prepared_budget_yield: None,
+                prepared_scope_retirements: 0,
+                scope_retirements_at_first_prepared_resume: None,
             },
         });
     }
@@ -1005,6 +1021,91 @@ pub(super) mod observation {
         let mut watch = WATCH.get();
         watch.term_head = Some((entry_ip, arity));
         WATCH.set(watch);
+    }
+
+    pub(in crate::native_code_service) fn begin_prepared(
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) {
+        begin(source, 256);
+        let mut watch = WATCH.get();
+        watch.prepared_head = Some((entry_ip, arity));
+        WATCH.set(watch);
+    }
+
+    fn matches_prepared_head(
+        watch: Watch,
+        source: BeamSourceIdentity,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        matches!(source, BeamSourceIdentity::RawBeam(source) if Some(source) == watch.source)
+            && watch.prepared_head == Some((entry_ip, arity))
+    }
+
+    pub(super) fn record_prepared_entry(source: BeamSourceIdentity, entry_ip: usize, arity: u32) {
+        let mut watch = WATCH.get();
+        if matches_prepared_head(watch, source, entry_ip, arity) {
+            watch.counts.prepared_entries += 1;
+            WATCH.set(watch);
+        }
+    }
+
+    pub(super) fn record_prepared_effect(source: BeamSourceIdentity, entry_ip: usize, arity: u32) {
+        let mut watch = WATCH.get();
+        if matches_prepared_head(watch, source, entry_ip, arity) {
+            watch.counts.prepared_effects += 1;
+            WATCH.set(watch);
+        }
+    }
+
+    pub(super) fn record_prepared_budget_yield(
+        source: BeamSourceIdentity,
+        entry_ip: usize,
+        arity: u32,
+    ) {
+        let mut watch = WATCH.get();
+        if matches_prepared_head(watch, source, entry_ip, arity) {
+            watch.counts.prepared_budget_yields += 1;
+            if watch
+                .counts
+                .effects_at_first_prepared_budget_yield
+                .is_none()
+            {
+                watch.counts.effects_at_first_prepared_budget_yield =
+                    Some(watch.counts.prepared_effects);
+            }
+            WATCH.set(watch);
+        }
+    }
+
+    pub(super) fn record_prepared_resume(source: BeamSourceIdentity, entry_ip: usize, arity: u32) {
+        let mut watch = WATCH.get();
+        if matches_prepared_head(watch, source, entry_ip, arity) {
+            watch.counts.prepared_resumes += 1;
+            if watch
+                .counts
+                .scope_retirements_at_first_prepared_resume
+                .is_none()
+            {
+                watch.counts.scope_retirements_at_first_prepared_resume =
+                    Some(watch.counts.prepared_scope_retirements);
+            }
+            WATCH.set(watch);
+        }
+    }
+
+    pub(super) fn record_prepared_scope_retirement(
+        source: BeamSourceIdentity,
+        entry_ip: usize,
+        arity: u32,
+    ) {
+        let mut watch = WATCH.get();
+        if matches_prepared_head(watch, source, entry_ip, arity) {
+            watch.counts.prepared_scope_retirements += 1;
+            WATCH.set(watch);
+        }
     }
     pub(super) fn record_term(
         source: BeamSourceIdentity,
