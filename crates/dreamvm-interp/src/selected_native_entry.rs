@@ -181,6 +181,10 @@ impl NativeLocalCallEntryRequest {
     pub fn slot_steps(&self) -> u32 {
         self.slot_steps
     }
+    /// Publish the live Dispatcher source count into a synchronous entry handoff.
+    pub(crate) fn set_slot_steps(&mut self, steps: u32) {
+        self.slot_steps = steps;
+    }
 }
 #[derive(Default)]
 pub(super) struct NativeLocalCallControl {

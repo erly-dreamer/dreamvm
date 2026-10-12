@@ -59613,7 +59613,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 && !request.is_return_resume()
                     ) {
                         if let InterpError::NativeLocalCallEntryRequested(request) = &mut e {
-                            request.slot_steps = steps;
+                            request.set_slot_steps(steps);
                         }
                         self.slot_steps = steps;
                         return Err(e);
