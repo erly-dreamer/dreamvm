@@ -528,7 +528,8 @@ mod tests {
 
             let mut saw_open = false;
             let mut saw_close = false;
-            let mut saw_initialized_y_move = false;
+            let mut initialized_y_moves = [false; 2];
+            let expected_y_slots = if fixture == "subsys_counters" { 2 } else { 1 };
             for (ordinal, source_site) in plan.term_control().sites().iter().enumerate() {
                 let mixed = &plan.sites()[ordinal];
                 let instruction = &module.instructions[source_site.source.offset.index()];
@@ -554,16 +555,15 @@ mod tests {
                     }
                     Instruction::Move {
                         src: Operand::Register(_),
-                        dst: Register::Y(0),
+                        dst: Register::Y(slot),
                     } => {
-                        assert!(matches!(
-                            mixed.frame_before,
-                            FrameState::Open { slots: 1..=2 }
-                        ));
-                        if let Some(target) = mixed.success {
-                            assert!(target.initialized.contains(Register::Y(0)));
-                            saw_initialized_y_move = true;
-                        }
+                        let FrameState::Open { slots } = mixed.frame_before else {
+                            panic!("Y destination requires an open source frame");
+                        };
+                        assert!(*slot < slots, "Y destination fits the source frame");
+                        let target = mixed.success.expect("register Move has exact successor");
+                        assert!(target.initialized.contains(Register::Y(*slot)));
+                        initialized_y_moves[usize::from(*slot)] = true;
                     }
                     _ => {}
                 }
@@ -573,8 +573,8 @@ mod tests {
                 "the plan proves the bounded source frame deltas"
             );
             assert!(
-                saw_initialized_y_move,
-                "Y0 is initialized by its exact Move"
+                initialized_y_moves[..expected_y_slots].iter().all(|seen| *seen),
+                "every slot used by the maintained frame is initialized by its exact Move"
             );
 
             let tail_source = plan.term_control().sites()[plan.backedge() as usize].source;
