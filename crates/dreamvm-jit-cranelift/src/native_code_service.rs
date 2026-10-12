@@ -3377,12 +3377,13 @@ mod tests {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         use erly_etf::Term;
 
-        const ITERATIONS: i64 = 8;
+        const ITERATIONS: i32 = 8;
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let plan = production_plan(&bifs);
         let module = lowered_fixture_module("subsys_counters", &bifs);
-        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+        let source_identity = module.metadata.source_identity;
+        let BeamSourceIdentity::RawBeam(_) = source_identity else {
             panic!("maintained counter fixture has a raw source identity")
         };
         let function = module
@@ -3417,7 +3418,7 @@ mod tests {
             "the maintained loop has one counters:add/3 source"
         );
         let definition = SharedNativeDefinitionIdentity::new(
-            source,
+            source_identity,
             NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
         );
         let probe = NativeBoundaryProbe::install(NativeBoundarySelector::new(
