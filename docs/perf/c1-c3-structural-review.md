@@ -764,11 +764,16 @@ result list. The scheduler passes that cohort and plan through its existing
 running `ProcessTermScope` to `install_prepared_imported_term_build_inner`.
 For fitting Tuple/Cons source graphs without binary or other descriptor inputs,
 the fused append branch can publish the list without adding cold descriptors.
-However, `install_multi_fragment_copy_with_output` calls `LiveB5Source::open`
-before choosing that branch, which allocates and validates a plan for every
-existing cold record. The profile identifies ETS result materialization but
-does not record the row shapes or destination `cold_len`; it does not establish
-how often this exact descriptor-free, nonempty-cold case occurs.
+`prepare_multi_fragment_heap_copy` first uses `LiveB5Source::open_region_set_detach`,
+which reads the descriptor and direct layout without allocating the full cold
+record plan. It selects the existing fused append branches before dropping
+that view; the full `LiveB5Source::open` and replacement preparation occur only
+after those branches decline. The current default frame-pointer Mix capture
+places this module-literal installation at 0.99 percent inclusive, with
+`prepare_multi_fragment_heap_copy` at 0.91 percent and
+`initialize_relocated_direct_space` at 0.55 percent. Those nested shares do not
+establish a substantial general construction/import cost in this row, and do
+not justify another fitting recipe on their own.
 
 **Question:** Which actual refusal or output boundaries make those writable,
 file-return and ETS operations select replacement or broad import preparation?
