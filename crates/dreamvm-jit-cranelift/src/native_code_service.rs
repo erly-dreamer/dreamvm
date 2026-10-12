@@ -477,6 +477,8 @@ struct AdmissionIdentity {
     canonical: Option<ArtifactKeyDigest>,
     #[cfg(feature = "scoped-term-control-jit")]
     term_head: Option<(usize, u32)>,
+    #[cfg(feature = "scoped-term-control-jit")]
+    counter_loop_head: Option<(usize, u32)>,
 }
 impl AdmissionIdentity {
     fn integer(source: RawBeamSha256) -> Self {
@@ -486,6 +488,8 @@ impl AdmissionIdentity {
             canonical: None,
             #[cfg(feature = "scoped-term-control-jit")]
             term_head: None,
+            #[cfg(feature = "scoped-term-control-jit")]
+            counter_loop_head: None,
         }
     }
 }
@@ -708,6 +712,8 @@ enum SelectedPacket {
     Integer(OwnedIntegerRecursionStatepoints),
     #[cfg(feature = "scoped-term-control-jit")]
     Term(dreamvm_native_statepoint::TermControlPlan),
+    #[cfg(feature = "scoped-term-control-jit")]
+    CounterLoop(dreamvm_native_statepoint::CounterLoopPlan),
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -715,6 +721,8 @@ impl SelectedPacket {
             Self::Integer(packet) => packet.retained_heap_bytes(),
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => packet.retained_heap_bytes(),
+            #[cfg(feature = "scoped-term-control-jit")]
+            Self::CounterLoop(packet) => packet.retained_heap_bytes(),
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -728,6 +736,13 @@ impl SelectedPacket {
             }
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => {
+                packet
+                    .execution()
+                    .bind(module)
+                    .map_err(|_| SelectedBindingError::Source)?;
+            }
+            #[cfg(feature = "scoped-term-control-jit")]
+            Self::CounterLoop(packet) => {
                 packet
                     .execution()
                     .bind(module)
@@ -750,6 +765,15 @@ impl SelectedArtifactOwner {
             SelectedPacket::Integer(packet) => Some(packet),
             #[cfg(feature = "scoped-term-control-jit")]
             SelectedPacket::Term(_) => None,
+            #[cfg(feature = "scoped-term-control-jit")]
+            SelectedPacket::CounterLoop(_) => None,
+        }
+    }
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn counter_loop_packet(&self) -> Option<&dreamvm_native_statepoint::CounterLoopPlan> {
+        match self.packet.as_ref()? {
+            SelectedPacket::CounterLoop(packet) => Some(packet),
+            SelectedPacket::Integer(_) | SelectedPacket::Term(_) => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
@@ -757,6 +781,7 @@ impl SelectedArtifactOwner {
         match self.packet.as_ref()? {
             SelectedPacket::Term(packet) => Some(packet),
             SelectedPacket::Integer(_) => None,
+            SelectedPacket::CounterLoop(_) => None,
         }
     }
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
@@ -967,6 +992,22 @@ impl StoreState {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
+    fn find_counter_loop_head(
+        &self,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<usize> {
+        self.entries.iter().position(|slot| {
+            slot.as_ref().is_some_and(|entry| {
+                entry.identity.source == source
+                    && entry.identity.canonical.is_some()
+                    && entry.identity.counter_loop_head == Some((entry_ip, arity))
+            })
+        })
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
     fn term_entry_ready(
         &self,
         index: usize,
@@ -1004,6 +1045,45 @@ impl StoreState {
             dreamvm_native_code::NativeFunctionRole::ScopedTermControlEntry,
         ))
         .is_some()
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn counter_loop_entry_ready(
+        &self,
+        index: usize,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let entry = self.entry(index);
+        if entry.identity.source != source
+            || entry.identity.counter_loop_head != Some((entry_ip, arity))
+        {
+            return false;
+        }
+        let EntryState::Owned { product, .. } = &entry.state else {
+            return false;
+        };
+        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+            return false;
+        };
+        let (Some(packet), Some(text)) = (artifact.counter_loop_packet(), artifact.text.as_ref())
+        else {
+            return false;
+        };
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        if head.arity != arity
+            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
+            || packet.execution().source.entry != head.entry
+        {
+            return false;
+        }
+        text.qualified_counter_loop_entry(packet).is_some()
     }
 
     fn find_attempt(&self, source: RawBeamSha256, attempt: BuildAttempt) -> Option<usize> {
@@ -1843,6 +1923,11 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::term_text_provider::PreparedTermTextArtifactBuild,
     },
+    #[cfg(feature = "scoped-term-control-jit")]
+    CounterLoopProduction {
+        source: RawBeamSha256,
+        prepared: crate::compiler::counter_loop_text_provider::PreparedCounterLoopArtifactBuild,
+    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -2050,6 +2135,60 @@ impl NativeCodeService {
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
+    fn request_counter_loop_head(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return self.inner.reject_invalid_source();
+        };
+        {
+            let mut state = lock(&self.inner.state);
+            let existing = state
+                .find_counter_loop_head(source, entry_ip, arity)
+                .map(|index| state.entry(index).identity);
+            if let Some(identity) = existing
+                && let Some(request) = self.inner.join_identity_locked(&mut state, identity)
+            {
+                increment_counter!(state.counters, requests);
+                return request;
+            }
+            if state.lifecycle != ServiceLifecycle::Open {
+                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+            }
+        }
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        };
+        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        }
+        let prepared =
+            match crate::compiler::counter_loop_text_provider::PreparedCounterLoopArtifactBuild::prepare(
+                module,
+                head,
+                bifs,
+                self.inner.plan.runtime().clone(),
+            ) {
+                Ok(prepared) => prepared,
+                Err(crate::compiler::counter_loop_text_provider::CounterLoopTextProviderError::Source(
+                    dreamvm_native_statepoint::CounterLoopRejection::Unsupported
+                    | dreamvm_native_statepoint::CounterLoopRejection::Semantic,
+                )) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
+                Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
+            };
+        self.submit(
+            source,
+            declaration,
+            WorkerBuild::CounterLoopProduction { source, prepared },
+        )
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
     fn selected_term_control_entry_ready(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
@@ -2077,6 +2216,54 @@ impl NativeCodeService {
         state
             .find_term_head(source, entry_ip, arity)
             .is_some_and(|index| state.term_entry_ready(index, module, entry_ip, arity))
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn selected_counter_loop_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        let product = dreamvm_native_code::NativeExecutionProduct::ScopedCounterLoopAbi32;
+        let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
+        if state.cold_entries[range].iter().flatten().any(|row| {
+            row.generation.matches(callable) && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
+        }) {
+            return false;
+        }
+        state
+            .find_counter_loop_head(source, entry_ip, arity)
+            .is_some_and(|index| state.counter_loop_entry_ready(index, module, entry_ip, arity))
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn counter_loop_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        let Some(index) = state.find_counter_loop_head(source, entry_ip, arity) else {
+            return false;
+        };
+        state.counter_loop_entry_ready(index, module, entry_ip, arity)
     }
 
     #[cfg(feature = "scoped-term-control-jit")]
@@ -2112,6 +2299,14 @@ impl NativeCodeService {
                 source,
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
+                counter_loop_head: None,
+            },
+            #[cfg(feature = "scoped-term-control-jit")]
+            WorkerBuild::CounterLoopProduction { prepared, .. } => AdmissionIdentity {
+                source,
+                canonical: Some(prepared.key().digest()),
+                term_head: None,
+                counter_loop_head: Some(prepared.entry_shape()),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -2242,6 +2437,9 @@ impl NativeCodeService {
                     }
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
                         state.find_term_head(source, entry_ip, arity)
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::ScopedCounterLoopAbi32 => {
+                        state.find_counter_loop_head(source, entry_ip, arity)
                     }
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
@@ -2745,6 +2943,27 @@ fn build_product(
                 &key,
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
+            )
+        }
+        #[cfg(feature = "scoped-term-control-jit")]
+        WorkerBuild::CounterLoopProduction { source, prepared } => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            let key = prepared.key().clone();
+            if key.beam() != source {
+                return Err(NativeTextTerminal::InvalidSourceIdentity);
+            }
+            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
+                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
+            })?;
+            let emitted = prepared
+                .emit(max)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            finish_selected_product(
+                &inner,
+                source,
+                &key,
+                emitted.artifact,
+                SelectedPacket::CounterLoop(emitted.packet),
             )
         }
         #[cfg(test)]
