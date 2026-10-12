@@ -2041,11 +2041,10 @@ mod tests {
             .expect("native test target")
             .finish(cranelift_codegen::settings::Flags::new(settings::builder()))
             .expect("native test ISA");
-        let mut object = ObjectModule::new(
-            ObjectBuilder::new(isa, "counter-loop-fixture", default_libcall_names())
-                .expect("actual object builder"),
-        );
-        object.per_function_section(true);
+        let mut builder = ObjectBuilder::new(isa, "counter-loop-fixture", default_libcall_names())
+            .expect("actual object builder");
+        builder.per_function_section(true);
+        let mut object = ObjectModule::new(builder);
         let plan = emit_prepared_counter_loop_definitions(
             &mut object,
             draft,

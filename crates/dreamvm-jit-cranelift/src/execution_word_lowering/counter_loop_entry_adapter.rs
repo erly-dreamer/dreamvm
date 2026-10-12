@@ -21,20 +21,20 @@ use dreamvm_interp::{
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::CounterLoopPlan;
 
-pub(super) const COUNTER_STATUS_CONTINUE: u32 = 0;
-pub(super) const COUNTER_STATUS_PENDING: u32 = 1;
-pub(super) const COUNTER_STATUS_TERMINAL: u32 = 2;
-pub(super) const COUNTER_STATUS_PROTOCOL_FAILURE: u32 = 3;
-pub(super) const COUNTER_STATUS_BEFORE_INSTRUCTION_DEOPT: u32 = 4;
-pub(super) const COUNTER_STATUS_BUDGET: u32 = 5;
-pub(super) const COUNTER_STATUS_CODE_EPOCH: u32 = 6;
-pub(super) const COUNTER_STATUS_REFUSED: u32 = 7;
-pub(super) const COUNTER_STATUS_AFTER_EFFECT_HANDOFF: u32 = 8;
-pub(super) const COUNTER_STATUS_TRACE_GENERATION: u32 = 9;
+pub(crate) const COUNTER_STATUS_CONTINUE: u32 = 0;
+pub(crate) const COUNTER_STATUS_PENDING: u32 = 1;
+pub(crate) const COUNTER_STATUS_TERMINAL: u32 = 2;
+pub(crate) const COUNTER_STATUS_PROTOCOL_FAILURE: u32 = 3;
+pub(crate) const COUNTER_STATUS_BEFORE_INSTRUCTION_DEOPT: u32 = 4;
+pub(crate) const COUNTER_STATUS_BUDGET: u32 = 5;
+pub(crate) const COUNTER_STATUS_CODE_EPOCH: u32 = 6;
+pub(crate) const COUNTER_STATUS_REFUSED: u32 = 7;
+pub(crate) const COUNTER_STATUS_AFTER_EFFECT_HANDOFF: u32 = 8;
+pub(crate) const COUNTER_STATUS_TRACE_GENERATION: u32 = 9;
 
-pub(super) const COUNTER_BOUNDARY_ENTRY_ALLOCATE: u32 = 0;
-pub(super) const COUNTER_BOUNDARY_STOP_BEFORE_SOURCE: u32 = 1;
-pub(super) const COUNTER_BOUNDARY_CANONICAL_BASE: u32 = 2;
+pub(crate) const COUNTER_BOUNDARY_ENTRY_ALLOCATE: u32 = 0;
+pub(crate) const COUNTER_BOUNDARY_STOP_BEFORE_SOURCE: u32 = 1;
+pub(crate) const COUNTER_BOUNDARY_CANONICAL_BASE: u32 = 2;
 
 /// The original lender receives one callback for each executed `CallExt`.
 pub(crate) type CounterCallExtHelper =
