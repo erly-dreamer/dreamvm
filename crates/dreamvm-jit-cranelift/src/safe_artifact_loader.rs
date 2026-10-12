@@ -192,6 +192,8 @@ enum SafeArtifactLoadError {
     IntegerProductCommitment,
     #[error("selected term artifact ABI or layout differs from this physical provider")]
     TermProductCommitment,
+    #[error("mixed scalar CallExt product is not wired into the safe loader yet")]
+    MixedScalarProductNotReady,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -4372,6 +4374,9 @@ fn load_parts_with_hooks(
             {
                 return Err(SafeArtifactLoadError::TermProductCommitment);
             }
+        }
+        NativeExecutionProduct::MixedScalarCallExtAbi33 => {
+            return Err(SafeArtifactLoadError::MixedScalarProductNotReady);
         }
     }
     if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {

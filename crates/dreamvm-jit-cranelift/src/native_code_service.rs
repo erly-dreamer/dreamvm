@@ -2249,6 +2249,7 @@ impl NativeCodeService {
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
                         state.find_term_head(source, entry_ip, arity)
                     }
+                    dreamvm_native_code::NativeExecutionProduct::MixedScalarCallExtAbi33 => None,
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
                 #[cfg(not(feature = "scoped-term-control-jit"))]

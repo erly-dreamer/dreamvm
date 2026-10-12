@@ -8,12 +8,12 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Signature, Value,
-    ValueDef,
+    AbiParam, Block, BlockArg, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Signature,
+    Value, ValueDef,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use cranelift_module::{FuncId, Linkage, Module, ModuleError};
+use cranelift_module::{Linkage, Module, ModuleError};
 use cranelift_object::ObjectModule;
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_ir::{DreamModule, FunctionIr, Instruction, ModuleValue, Operand, Register};
@@ -26,7 +26,7 @@ use super::mixed_scalar_loop_entry_adapter as abi;
 
 const STEP_CAP: u32 = dreamvm_interp::NATIVE_SLOT_STEP_CAP;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[derive(Debug, thiserror::Error)]
 pub(crate) enum MixedScalarLoopLoweringError {
     #[error(transparent)]
     Source(#[from] MixedScalarLoopRejection),
@@ -91,11 +91,10 @@ struct HelperCall {
 struct SourceReceipt {
     ordinal: u32,
     block: Block,
-    kind: SiteKind,
     debit: u32,
     step_increment: Inst,
     poll_branch: Inst,
-    epoch_load: Option<Inst>,
+    epoch_load: Option<Value>,
 }
 
 #[derive(Clone, Copy)]
@@ -136,7 +135,8 @@ impl MixedScalarLoopDraft {
     ) -> Result<(), MixedScalarLoopLoweringError> {
         if self.plan.sites().len() != self.sources.len()
             || self.plan.sites().len() != self.plan.term_control().sites().len()
-            || function.entry != self.plan.term_control().execution().function.entry
+            || function.entry != self.plan.term_control().execution().source.entry
+            || function.arity != self.plan.term_control().execution().function.arity
             || self.context.func.signature.call_conv != CallConv::SystemV
             || self.context.func.signature.params.as_slice() != [AbiParam::new(I64); 3]
             || self.context.func.signature.returns.as_slice() != [AbiParam::new(I32)]
@@ -206,11 +206,12 @@ impl MixedScalarLoopDraft {
         }
         let entry_params = self.context.func.dfg.block_params(self.entry);
         for helper in &self.helpers {
-            let InstructionData::CallIndirect { sig_ref, args, .. } =
+            let InstructionData::CallIndirect { sig_ref, .. } =
                 &self.context.func.dfg.insts[helper.instruction]
             else {
                 return Err(MixedScalarLoopLoweringError::Semantic);
             };
+            let args = self.context.func.dfg.inst_args(helper.instruction);
             let signature = &self.context.func.dfg.signatures[*sig_ref];
             if signature.call_conv != CallConv::SystemV
                 || signature.params.as_slice()
@@ -247,8 +248,12 @@ impl MixedScalarLoopDraft {
                 || self.context.func.dfg.insts[receipt.step_increment].opcode() != Opcode::Iadd
                 || self.context.func.dfg.insts[receipt.poll_branch].opcode() != Opcode::Brif
                 || receipt.epoch_load.is_some() != term.poll_before_operation
-                || receipt.epoch_load.is_some_and(|instruction| {
-                    self.context.func.dfg.insts[instruction].opcode() != Opcode::AtomicLoad
+                || receipt.epoch_load.is_some_and(|value| {
+                    !matches!(
+                        self.context.func.dfg.value_def(value),
+                        ValueDef::Result(instruction, _)
+                            if self.context.func.dfg.insts[instruction].opcode() == Opcode::AtomicLoad
+                    )
                 })
             {
                 return Err(MixedScalarLoopLoweringError::Semantic);
@@ -324,7 +329,7 @@ pub(crate) fn lower_mixed_scalar_loop(
     let entry = builder.create_block();
     let initialize = builder.create_block();
     let refuse_entry = builder.create_block();
-    let refuse_param = builder.append_block_param(refuse_entry, I32);
+    builder.append_block_param(refuse_entry, I32);
     let mut source_blocks = Vec::new();
     source_blocks
         .try_reserve_exact(plan.sites().len())
@@ -367,25 +372,29 @@ pub(crate) fn lower_mixed_scalar_loop(
         entry_status,
         i64::from(abi::MIXED_STATUS_CONTINUE),
     );
-    builder
-        .ins()
-        .brif(is_continue, initialize, &[], refuse_entry, &[entry_status]);
+    builder.ins().brif(
+        is_continue,
+        initialize,
+        &[],
+        refuse_entry,
+        &[BlockArg::from(entry_status)],
+    );
     builder.switch_to_block(refuse_entry);
+    let refuse_param = builder.block_params(refuse_entry)[0];
     builder.ins().return_(&[refuse_param]);
 
     builder.switch_to_block(initialize);
-    let mut next_var = 0;
     let initial_steps = load(&mut builder, frame, geometry.slot_steps, I32)?;
     let initial_fcalls = load(&mut builder, frame, geometry.fcalls, I32)?;
     let initial_pressure = load(&mut builder, frame, geometry.young_pressure, I32)?;
     let initial_yield = load(&mut builder, frame, geometry.yield_enabled, I32)?;
     let initial_mask = load(&mut builder, frame, geometry.small_mask, I32)?;
-    let steps = define_var(&mut builder, &mut next_var, I32, initial_steps);
-    let fcalls = define_var(&mut builder, &mut next_var, I32, initial_fcalls);
-    let pressure = define_var(&mut builder, &mut next_var, I32, initial_pressure);
-    let yield_enabled = define_var(&mut builder, &mut next_var, I32, initial_yield);
-    let mask = define_var(&mut builder, &mut next_var, I32, initial_mask);
-    let mut scalar_vars = [Variable::new(0); 4];
+    let steps = define_var(&mut builder, I32, initial_steps);
+    let fcalls = define_var(&mut builder, I32, initial_fcalls);
+    let pressure = define_var(&mut builder, I32, initial_pressure);
+    let yield_enabled = define_var(&mut builder, I32, initial_yield);
+    let mask = define_var(&mut builder, I32, initial_mask);
+    let scalar_vars = core::array::from_fn(|_| builder.declare_var(I64));
     for (index, offset) in [
         geometry.small_x0,
         geometry.small_x1,
@@ -396,7 +405,7 @@ pub(crate) fn lower_mixed_scalar_loop(
     .enumerate()
     {
         let initial = load(&mut builder, frame, offset, I64)?;
-        scalar_vars[index] = define_var(&mut builder, &mut next_var, I64, initial);
+        builder.def_var(scalar_vars[index], initial);
     }
     let vars = Vars {
         steps,
@@ -425,7 +434,7 @@ pub(crate) fn lower_mixed_scalar_loop(
         let fcalls_before = builder.use_var(vars.fcalls);
         let pressure_before = builder.use_var(vars.pressure);
         let enabled = builder.use_var(vars.yield_enabled);
-        let steps_after = saturating_increment(&mut builder, steps_before);
+        let steps_after = saturating_increment(&mut builder, steps_before)?;
         let fcalls_after = saturating_decrement(&mut builder, fcalls_before, term.opcode_debit);
         builder.def_var(vars.steps, steps_after.value);
         builder.def_var(vars.fcalls, fcalls_after);
@@ -561,7 +570,6 @@ pub(crate) fn lower_mixed_scalar_loop(
         source_receipts.push(SourceReceipt {
             ordinal: ordinal_u32,
             block: source_block,
-            kind,
             debit: term.opcode_debit,
             step_increment: steps_after.instruction,
             poll_branch,
@@ -723,13 +731,10 @@ fn load(
 
 fn define_var(
     builder: &mut FunctionBuilder<'_>,
-    next: &mut usize,
     ty: cranelift_codegen::ir::Type,
     value: Value,
 ) -> Variable {
-    let var = Variable::new(*next);
-    *next += 1;
-    builder.declare_var(var, ty);
+    let var = builder.declare_var(ty);
     builder.def_var(var, value);
     var
 }
@@ -738,16 +743,20 @@ struct Increment {
     value: Value,
     instruction: Inst,
 }
-fn saturating_increment(builder: &mut FunctionBuilder<'_>, current: Value) -> Increment {
+fn saturating_increment(
+    builder: &mut FunctionBuilder<'_>,
+    current: Value,
+) -> Result<Increment, MixedScalarLoopLoweringError> {
     let max = builder.ins().iconst(I32, i64::from(u32::MAX));
     let at_max = builder.ins().icmp(IntCC::Equal, current, max);
     let one = builder.ins().iconst(I32, 1);
     let increment = builder.ins().iadd(current, one);
     let value = builder.ins().select(at_max, current, increment);
-    Increment {
-        value,
-        instruction: increment,
-    }
+    let instruction = match builder.func.dfg.value_def(increment) {
+        ValueDef::Result(instruction, _) => instruction,
+        _ => return Err(MixedScalarLoopLoweringError::Semantic),
+    };
+    Ok(Increment { value, instruction })
 }
 
 fn saturating_decrement(builder: &mut FunctionBuilder<'_>, current: Value, debit: u32) -> Value {
@@ -970,12 +979,14 @@ fn emit_operation(
         let success = success.ok_or(MixedScalarLoopLoweringError::Semantic)?;
         let result = emit_direct_operation(builder, operation, values, success, failure)?;
         match result {
-            DirectResult::Jump(target) => builder.ins().jump(
-                *source_blocks
-                    .get(target as usize)
-                    .ok_or(MixedScalarLoopLoweringError::Semantic)?,
-                &[],
-            ),
+            DirectResult::Jump(target) => {
+                builder.ins().jump(
+                    *source_blocks
+                        .get(target as usize)
+                        .ok_or(MixedScalarLoopLoweringError::Semantic)?,
+                    &[],
+                );
+            }
             DirectResult::Branch(condition, success, failure) => {
                 let success = *source_blocks
                     .get(success as usize)
@@ -997,7 +1008,7 @@ fn emit_operation(
         }
         builder.switch_to_block(canonical);
     }
-    if kind == SiteKind::Direct(_)
+    if matches!(kind, SiteKind::Direct(_))
         || kind == SiteKind::Canonical
         || kind == SiteKind::CallExt
         || kind == SiteKind::Return
@@ -1329,9 +1340,12 @@ pub(crate) fn emit_prepared_mixed_scalar_loop_definitions(
     }
 
     let body = object.declare_function(body_name, Linkage::Local, &draft.context.func.signature)?;
-    let entry = super::mixed_scalar_loop_entry_adapter::emit_mixed_scalar_loop_entry_adapter(
+    let mut entry = super::mixed_scalar_loop_entry_adapter::emit_mixed_scalar_loop_entry_adapter(
         object, body, entry_name,
     )?;
+    if entry.context.func.dfg.insts[entry.body_call].opcode() != Opcode::Call {
+        return Err(MixedScalarLoopLoweringError::Semantic);
+    }
 
     let helper_signature = thunk_context.func.import_signature({
         let mut signature = Signature::new(CallConv::SystemV);
@@ -1345,7 +1359,7 @@ pub(crate) fn emit_prepared_mixed_scalar_loop_definitions(
     let block = builder.create_block();
     builder.append_block_params_for_function_params(block);
     builder.switch_to_block(block);
-    let parameters: [Value; 5] = builder
+    let parameters: [Value; 6] = builder
         .block_params(block)
         .try_into()
         .map_err(|_| MixedScalarLoopLoweringError::Semantic)?;

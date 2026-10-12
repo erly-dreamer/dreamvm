@@ -370,17 +370,10 @@ pub(crate) fn emit_mixed_scalar_loop_entry_adapter(
     let packet = builder
         .ins()
         .load(I64, MemFlagsData::new(), code, geometry.packet as i32);
-    let observed_epoch = builder.ins().load(
-        I64,
-        MemFlagsData::new(),
-        code,
-        geometry.observed_epoch as i32,
-    );
     let lender = builder
         .ins()
         .load(I64, MemFlagsData::new(), frame, geometry.lender as i32);
     let mut present = builder.ins().icmp_imm(IntCC::NotEqual, site, 0);
-    // `observed_epoch` is an integer generation and may validly be zero.
     for address in [epoch, packet, lender] {
         let next = builder.ins().icmp_imm(IntCC::NotEqual, address, 0);
         present = builder.ins().band(present, next);
