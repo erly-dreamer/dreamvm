@@ -522,11 +522,16 @@ fn prepared_effect_loop_physical_frame_matches<P: SchedulingPolicy>(
         return false;
     };
     let slots = usize::from(slots);
+    let expected_stack_words = if slots == 0 {
+        Some(state.base_words)
+    } else {
+        state.base_words.checked_add(slots.saturating_add(1))
+    };
     state.generation == request.generation
         && Arc::ptr_eq(&state.owner.0, &request.owner.0)
         && usize::from(state.frame_words) == slots
         && state.base_y.checked_add(slots) == Some(process.y_top)
-        && state.base_words.checked_add(slots.saturating_add(1)) == Some(process.stack_words)
+        && expected_stack_words == Some(process.stack_words)
 }
 
 #[cfg(feature = "prepared-effect-loop-jit")]
