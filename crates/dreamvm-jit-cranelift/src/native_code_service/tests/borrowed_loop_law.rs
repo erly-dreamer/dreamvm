@@ -197,3 +197,94 @@ fn real_boot_driver_preserves_append_and_cold_counter_loop_effects() {
     counter_service.close();
     await_closed(&counter_service);
 }
+
+#[test]
+fn real_boot_driver_preserves_carried_arguments_across_call_ext() {
+    let mut bifs = BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let plan = production_plan(&bifs);
+    let module = lowered_fixture_module("borrowed_loop_swap", &bifs);
+    let head = module
+        .functions
+        .iter()
+        .find(|head| {
+            head.arity == 3
+                && module
+                    .atom_image
+                    .get(head.name)
+                    .is_some_and(|name| name.as_str() == "run")
+        })
+        .expect("real carried-argument borrowed-loop head");
+    let ip = *module
+        .label_offsets
+        .get(&head.entry)
+        .expect("carried loop entry");
+    let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+    let service = provider.upgrade().expect("carried loop service owner");
+    let waiter = pending(service.request_borrowed_loop_head(
+        &module,
+        ip,
+        head.arity,
+        &bifs,
+        declaration(plan.limits()),
+    ));
+    assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+    drop(waiter);
+
+    let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+        std::iter::empty::<(String, String)>(),
+    ));
+    let mut scheduler = Scheduler::with_environment_and_native_code_service(
+        dreamvm_atom_table::AtomTable::default(),
+        bifs,
+        environment,
+        construction,
+    )
+    .expect("carried loop scheduler construction");
+    let activated = scheduler
+        .activate_portable_module(module)
+        .expect("carried loop fixture publication");
+    let call_run = scheduler
+        .atom_table()
+        .intern("call_run")
+        .expect("carried loop wrapper atom");
+    let left = Term::List {
+        elements: vec![Term::Atom(Atom::known("left"))],
+        tail: Box::new(Term::Nil),
+    };
+    let right = Term::List {
+        elements: vec![Term::Atom(Atom::known("right"))],
+        tail: Box::new(Term::Nil),
+    };
+    for (iterations, expected, expected_effects) in
+        [(2_i32, left.clone(), 2_u64), (3_i32, right.clone(), 3_u64)]
+    {
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                call_run.clone(),
+                &[left.clone(), right.clone(), Term::Integer(iterations)],
+            )
+            .expect("real carried-loop entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated.clone(), entry)
+            .expect("carried loop boot-driver entry");
+        borrowed_loop_observation_reset();
+        assert_eq!(
+            run_boot_driver(&mut scheduler, pid, 10_000),
+            expected,
+            "{iterations} carried-argument transfers preserve the correct result"
+        );
+        let observation = borrowed_loop_observation_snapshot();
+        assert_eq!(
+            observation.generated_entries, 1,
+            "all effects run within one generated invocation: {observation:?}"
+        );
+        assert_eq!(
+            observation.call_ext_completions, expected_effects,
+            "the CallExt result feeds the next carried argument: {observation:?}"
+        );
+    }
+    drop(scheduler);
+    service.close();
+    await_closed(&service);
+}
