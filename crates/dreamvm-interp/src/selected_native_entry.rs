@@ -671,7 +671,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         if P::CostModel::cost(instruction) != receipt.paid_debit {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let request = self.original.request;
         let previous_steps = self.last_published_steps;
         self.original
             .with_process_state(|process, request, published| {

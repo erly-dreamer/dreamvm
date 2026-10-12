@@ -596,11 +596,18 @@ fn emit_source_charge(
     let fcalls_after = if cost == 0 {
         fcalls_before
     } else {
-        let debit = i32_const(builder, i64::from(cost));
-        builder.ins().ssub_sat(fcalls_before, debit)
+        let debit = i32::try_from(cost).map_err(|_| PreparedEffectLoopBodyError::Unsupported)?;
+        let negative_debit = i32_const(builder, -i64::from(debit));
+        let wrapped = builder.ins().iadd(fcalls_before, negative_debit);
+        let floor = i32_const(builder, i64::from(i32::MIN));
+        let underflow_at = i32_const(builder, i64::from(i32::MIN.saturating_add(debit)));
+        let underflow = builder
+            .ins()
+            .icmp(IntCC::SignedLessThan, fcalls_before, underflow_at);
+        builder.ins().select(underflow, floor, wrapped)
     };
     let one = i32_const(builder, 1);
-    let steps_after = builder.ins().uadd_sat(steps_before, one);
+    let steps_after = saturating_uadd_i32(builder, steps_before, one);
     builder.def_var(vars.fcalls, fcalls_after);
     builder.def_var(vars.steps, steps_after);
     builder.ins().store(
@@ -740,9 +747,9 @@ fn emit_allocate(
     );
     let source_words = i64_const(builder, i64::from(slots) + 1);
     let reserved_words = i64_const(builder, 1);
-    let stack_and_source = builder.ins().uadd_sat(base_stack, source_words);
-    let stack_and_reserved = builder.ins().uadd_sat(stack_and_source, reserved_words);
-    let total = builder.ins().uadd_sat(occupied, stack_and_reserved);
+    let stack_and_source = saturating_uadd_i64(builder, base_stack, source_words);
+    let stack_and_reserved = saturating_uadd_i64(builder, stack_and_source, reserved_words);
+    let total = saturating_uadd_i64(builder, occupied, stack_and_reserved);
     let unlimited = builder.ins().icmp_imm(IntCC::Equal, cap, 0);
     let within_capacity = builder
         .ins()
@@ -1040,7 +1047,9 @@ fn emit_gateway_continuations(
         ),
     ];
     let mut route_block = continue_route;
-    for (site_ordinal, callout_kind, forced_successor) in routes {
+    for (route_index, (site_ordinal, callout_kind, forced_successor)) in
+        routes.into_iter().enumerate()
+    {
         let site = plan
             .sites()
             .get(site_ordinal as usize)
@@ -1057,7 +1066,9 @@ fn emit_gateway_continuations(
             .get(&successor_ordinal)
             .ok_or(PreparedEffectLoopBodyError::Binding)?;
 
-        builder.switch_to_block(route_block);
+        if route_index != 0 {
+            builder.switch_to_block(route_block);
+        }
         let ordinal_matches =
             builder
                 .ins()
@@ -1135,6 +1146,20 @@ fn i32_const(builder: &mut FunctionBuilder<'_>, value: i64) -> Value {
 
 fn i64_const(builder: &mut FunctionBuilder<'_>, value: i64) -> Value {
     builder.ins().iconst(I64, value)
+}
+
+fn saturating_uadd_i32(builder: &mut FunctionBuilder<'_>, left: Value, right: Value) -> Value {
+    let wrapped = builder.ins().iadd(left, right);
+    let overflow = builder.ins().icmp(IntCC::UnsignedLessThan, wrapped, left);
+    let max = i32_const(builder, -1);
+    builder.ins().select(overflow, max, wrapped)
+}
+
+fn saturating_uadd_i64(builder: &mut FunctionBuilder<'_>, left: Value, right: Value) -> Value {
+    let wrapped = builder.ins().iadd(left, right);
+    let overflow = builder.ins().icmp(IntCC::UnsignedLessThan, wrapped, left);
+    let max = i64_const(builder, -1);
+    builder.ins().select(overflow, max, wrapped)
 }
 
 fn matches_source(operation: PreparedEffectLoopOperation, instruction: &Instruction) -> bool {
