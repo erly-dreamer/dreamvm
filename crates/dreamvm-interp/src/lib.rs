@@ -8033,7 +8033,7 @@ impl DirectProcessBifTermReadAccess for &dreamvm_term::RegionSetTermReadLoan<'_>
         read: &mut dyn for<'view> FnMut(RegionSetTermRef<'view>),
     ) -> Result<(), BifArgAccessRejection> {
         (*self)
-            .with_term_ref(word, |value| read(value))
+            .with_term_ref(word, read)
             .map(|_| ())
             .map_err(BifArgAccessRejection::Resident)
     }
@@ -8045,7 +8045,7 @@ impl DirectProcessBifTermReadAccess for &dreamvm_term::RegionSetTermReadLoan<'_>
         read: &mut dyn for<'view> FnMut(RegionSetTermRef<'view>, RegionSetTermRef<'view>),
     ) -> Result<(), BifArgAccessRejection> {
         (*self)
-            .with_term_ref_pair(left, right, |left, right| read(left, right))
+            .with_term_ref_pair(left, right, read)
             .map(|_| ())
             .map_err(BifArgAccessRejection::Resident)
     }
@@ -52596,6 +52596,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Advance a non-hash semantic pair while the term loan owns its complete
     /// descendant-root append and binding transaction.
     #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
     pub fn start_or_resume_resident_yielding_semantic_pair_with_root_bank_loan(
         &mut self,
         loan: &mut dreamvm_term::RegionSetSemanticPairLoan<'_>,

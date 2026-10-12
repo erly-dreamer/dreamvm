@@ -1203,10 +1203,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
-        if poll {
-            if let Some(stop) = charge_and_poll_term_site(process, epoch, &site, steps)? {
-                return Ok(stop);
-            }
+        if poll && let Some(stop) = charge_and_poll_term_site(process, epoch, &site, steps)? {
+            return Ok(stop);
         }
         let owner = request.owner.shared_dispatch_borrow();
         let instruction = binding
