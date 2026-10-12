@@ -1477,7 +1477,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
-        let step = match self.op_call_ext(arity, dest, &module) {
+        #[cfg(feature = "test-observability")]
+        let call_ext =
+            self.op_call_ext(arity, dest, &module, CallExtExecutionRoute::NativeGenerated);
+        #[cfg(not(feature = "test-observability"))]
+        let call_ext = self.op_call_ext(arity, dest, &module);
+        let step = match call_ext {
             Ok(step) => step,
             Err(InterpError::StatelessBifDispatchRequested { mut request })
                 if request.inline_admission.is_some() =>

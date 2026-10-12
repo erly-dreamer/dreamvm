@@ -162,7 +162,7 @@ pub type ProcessWord = ExecutionWord;
 type LiteralImmediateResolver<'resolver> = dyn Fn(&ModuleValue) -> Option<ProcessWord> + 'resolver;
 
 #[cfg(feature = "test-observability")]
-fn enter_interpreter_external_callsite(
+fn enter_external_callsite(
     module: &ExecutionModuleDispatchBorrow,
     ip: usize,
     dest: &ExtFunc,
@@ -182,6 +182,13 @@ fn enter_interpreter_external_callsite(
             dest.arity,
         ))
     }))
+}
+
+#[cfg(feature = "test-observability")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CallExtExecutionRoute {
+    Interpreter,
+    NativeGenerated,
 }
 
 mod code_service;
@@ -62346,7 +62353,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
-        self.with_canonical_dispatch(ip, fcalls, |s| s.op_call_ext(arity, dest, module))
+        self.with_canonical_dispatch(ip, fcalls, |s| {
+            #[cfg(feature = "test-observability")]
+            {
+                s.op_call_ext(arity, dest, module, CallExtExecutionRoute::Interpreter)
+            }
+            #[cfg(not(feature = "test-observability"))]
+            {
+                s.op_call_ext(arity, dest, module)
+            }
+        })
     }
 
     /// Cold-path instruction dispatch: every opcode the hot dispatcher does not
@@ -62391,6 +62407,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::CallOnly { arity, label } => self.op_call_only(arity, label, module),
 
+            #[cfg(feature = "test-observability")]
+            Instruction::CallExt { arity, dest } => {
+                self.op_call_ext(arity, dest, module, CallExtExecutionRoute::Interpreter)
+            }
+
+            #[cfg(not(feature = "test-observability"))]
             Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
 
             Instruction::CallExtOnly { arity, dest } => self.op_call_ext_only(arity, dest, module),
@@ -77546,31 +77568,39 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: &u32,
         dest: &ExtFunc,
         module: &ExecutionModuleDispatchBorrow,
+        #[cfg(feature = "test-observability")] route: CallExtExecutionRoute,
     ) -> Result<DispatchStep, InterpError> {
         #[cfg(feature = "test-observability")]
-        let native_boundary_scope =
-            enter_interpreter_external_callsite(module, self.process.ip, dest);
+        let native_boundary_scope = enter_external_callsite(module, self.process.ip, dest);
         #[cfg(feature = "test-observability")]
-        if native_boundary_scope.is_some()
-            && !self
-                .process
-                .resident_stateless_bif
-                .as_ref()
-                .is_some_and(|holder| {
-                    self.process
-                        .validate_resident_stateless_bif_replay(
-                            holder.target,
-                            ResidentStatelessBifSite::CallExt,
-                            Register::X(0),
-                            Label::NO_FAIL,
-                            false,
-                            &module.shared(),
-                            *arity as usize,
-                        )
-                        .is_ok()
-                })
-        {
-            record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
+        if native_boundary_scope.is_some() {
+            match route {
+                CallExtExecutionRoute::NativeGenerated => {
+                    record_native_boundary_event(NativeBoundaryEvent::NativeCallsiteHit);
+                }
+                CallExtExecutionRoute::Interpreter
+                    if !self
+                        .process
+                        .resident_stateless_bif
+                        .as_ref()
+                        .is_some_and(|holder| {
+                            self.process
+                                .validate_resident_stateless_bif_replay(
+                                    holder.target,
+                                    ResidentStatelessBifSite::CallExt,
+                                    Register::X(0),
+                                    Label::NO_FAIL,
+                                    false,
+                                    &module.shared(),
+                                    *arity as usize,
+                                )
+                                .is_ok()
+                        }) =>
+                {
+                    record_native_boundary_event(NativeBoundaryEvent::InterpreterCallsiteHit);
+                }
+                CallExtExecutionRoute::Interpreter => {}
+            }
         }
         // The opcode `arity` operand and `dest.arity` are the same value for a
         // well-formed CallExt; `dispatch_resolved_mfa` keys on `dest.arity`.
@@ -77926,8 +77956,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         #[cfg(feature = "test-observability")]
-        let native_boundary_scope =
-            enter_interpreter_external_callsite(module, self.process.ip, dest);
+        let native_boundary_scope = enter_external_callsite(module, self.process.ip, dest);
         #[cfg(feature = "test-observability")]
         if native_boundary_scope.is_some()
             && !self

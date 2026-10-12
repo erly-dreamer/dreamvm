@@ -3218,6 +3218,17 @@ mod tests {
         Fingerprint, RuntimeIdentity, VmNativeTextArtifactLimits, VmNativeTextCapacityLimits,
         VmNativeTextMemoryLimits, VmNativeTextPlanExpectation,
     };
+    #[cfg(all(
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri),
+        feature = "scoped-term-control-jit",
+        feature = "test-observability"
+    ))]
+    use dreamvm_native_code::{
+        NativeBoundaryProbe, NativeBoundarySelector, NativeFunctionIdentity, NativeFunctionRole,
+        NativeSourceLocation, SharedNativeDefinitionIdentity,
+    };
     use erly_symbols::Atom;
 
     use super::*;
@@ -3356,6 +3367,149 @@ mod tests {
                 WaitResolution::Pending => panic!("worker did not resolve build before deadline"),
             }
         }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(feature = "test-observability")]
+    #[test]
+    fn real_scheduler_counter_loop_executes_each_call_ext_in_generated_control() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        use erly_etf::Term;
+
+        const ITERATIONS: i64 = 8;
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("subsys_counters", &bifs);
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            panic!("maintained counter fixture has a raw source identity")
+        };
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 2
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "add_loop")
+            })
+            .expect("maintained fixture has add_loop/2");
+        let entry_ip = *module
+            .label_offsets
+            .get(&function.entry)
+            .expect("counter loop entry label is present");
+        let mut callsites = module
+            .instructions
+            .iter()
+            .enumerate()
+            .filter(|(ip, instruction)| {
+                module.function_at_ip(*ip) == Some(function)
+                    && matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
+                        if module.atom(dest.module).is_some_and(|name| name.as_str() == "counters")
+                            && module.atom(dest.function).is_some_and(|name| name.as_str() == "add")
+                            && dest.arity == 3)
+            })
+            .map(|(ip, _)| u64::try_from(ip).expect("BEAM instruction offset fits u64"));
+        let callsite = callsites.next().expect("add_loop/2 calls counters:add/3");
+        assert!(
+            callsites.next().is_none(),
+            "the maintained loop has one counters:add/3 source"
+        );
+        let definition = SharedNativeDefinitionIdentity::new(
+            source,
+            NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
+        );
+        let probe = NativeBoundaryProbe::install(NativeBoundarySelector::new(
+            definition,
+            NativeSourceLocation::BeamInstruction { offset: callsite },
+            "counters",
+            "add",
+            3,
+        ))
+        .expect("exact generated counters callsite probe installs");
+
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original native service owner");
+        let request = service.request_counter_loop_head(
+            &module,
+            entry_ip,
+            function.arity,
+            &bifs,
+            declaration(plan.limits()),
+        );
+        match request {
+            NativeTextRequest::Pending(waiter) => {
+                assert_eq!(
+                    await_terminal(&waiter),
+                    NativeTextTerminal::Owned,
+                    "exact counter-loop product is prepared before runtime entry"
+                );
+            }
+            NativeTextRequest::Owned => {}
+            NativeTextRequest::Bypass(terminal) => {
+                panic!("maintained counter-loop product preparation refused: {terminal:?}")
+            }
+        }
+        drop(service);
+
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("scheduler construction");
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("maintained counter fixture publication");
+        let run = scheduler.atom_table().intern("run").expect("run atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(run, &[Term::Integer(1), Term::Integer(ITERATIONS)])
+            .expect("direct maintained fixture entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("ordinary boot entry");
+
+        let mut finished = false;
+        for _ in 0..10_000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, reason, value) if owner == pid => {
+                    assert!(matches!(reason, SchedulerExitReason::Normal));
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("counter loop result"),
+                        Term::Tuple(vec![
+                            Term::Integer(1),
+                            Term::Integer(ITERATIONS),
+                            Term::Integer(ITERATIONS),
+                        ])
+                    );
+                    finished = true;
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("maintained counter loop raised: {error:?}")
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            finished,
+            "maintained counter fixture exceeded the scheduler bound"
+        );
+
+        let observed = probe.snapshot();
+        assert_eq!(
+            observed.native_callsite_hits, ITERATIONS as u64,
+            "each counters:add/3 source executes through generated control: {observed:?}"
+        );
+        assert_eq!(
+            observed.interpreter_callsite_hits, 0,
+            "the selected generated CallExt callback is not mislabeled as interpreter execution: {observed:?}"
+        );
     }
 
     type TestRelease = Arc<(Mutex<bool>, std::sync::Condvar)>;
