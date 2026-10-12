@@ -100,6 +100,10 @@ pub struct NativeBorrowedLoopSourceReceipt {
     pub logical_frame: NativeBorrowedLoopFrame,
     /// Latest source live-register hint, if one has been observed.
     pub gc_live: Option<u16>,
+    /// Whether preemption is permitted by the original Dispatcher and policy.
+    pub yield_enabled: bool,
+    /// Pressure observed at the latest original-owner boundary.
+    pub young_pressure: bool,
 }
 
 /// Exact uncommon stop observed by the generated loop.
@@ -388,6 +392,9 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         let Some(BorrowedLoopTarget::Site(successor_ordinal)) = site.success else {
             return Err(NativeLocalCallEntryRefusal::Publication);
         };
+        if successor_ordinal != site.ordinal.saturating_add(1) {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
         let successor = self
             .plan
             .sites()
@@ -475,9 +482,11 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                         Ok(())
                     })??;
 
-                let mut materialized_roles = register_roles(site.registers_before);
-                materialized_roles[0] = BorrowedLoopValue::EffectResult;
-                self.materialized_roles = materialized_roles;
+                // `successor.registers_before` is the sealed post-CallExt role
+                // map. It excludes the source's pre-effect X0 value, which
+                // the canonical CallExt has overwritten with its result, while
+                // preserving any duplicate alias still rooted in another X/Y.
+                self.materialized_roles = register_roles(successor.registers_before);
                 let mut small = receipt.small;
                 small.mask &= !1;
                 small.values[0] = 0;
@@ -530,10 +539,14 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         let valid_paid = receipt
             .paid_debit
             .is_none_or(|debit| debit == site.opcode_debit);
-        let valid_steps = receipt.slot_steps_after
-            == receipt
+        let expected_steps = if receipt.paid_debit.is_some() {
+            receipt
                 .slot_steps_before
-                .saturating_add(site.slot_step_cost);
+                .saturating_add(site.slot_step_cost)
+        } else {
+            receipt.slot_steps_before
+        };
+        let valid_steps = receipt.slot_steps_after == expected_steps;
         if site.ordinal != receipt.source_ordinal
             || site.source != receipt.source
             || site.source.function != self.plan.execution().source
