@@ -44173,8 +44173,7 @@ impl RegionSetOwner {
         if !lease.belongs_to_vm(capability.vm()) {
             return Err(PreparedMapUpdateSemanticPlanRejection::TermDomain(
                 TermDomainClockRejection::DomainMismatch,
-            )
-            .into());
+            ));
         }
         let observed = self
             .lexical_root_scan_identity(capability.vm())
@@ -51101,7 +51100,7 @@ impl RegionSetSemanticPairLoan<'_> {
                                 reductions: reductions.saturating_add(receipt),
                             });
                         }
-                        return Err(rejection.into());
+                        return Err(rejection);
                     }
                     if workspace
                         .bind_resident_semantic_root(
@@ -51187,7 +51186,7 @@ impl RegionSetSemanticPairLoan<'_> {
                                     reductions: reductions.saturating_add(receipt),
                                 });
                             }
-                            return Err(rejection.into());
+                            return Err(rejection);
                         }
                         if workspace
                             .bind_resident_semantic_root(
@@ -51280,7 +51279,7 @@ impl RegionSetSemanticPairLoan<'_> {
                                         .saturating_add(attempts.saturating_sub(1)),
                                 });
                             }
-                            return Err(rejection.into());
+                            return Err(rejection);
                         }
                         let roles = [
                             first_ordinal
