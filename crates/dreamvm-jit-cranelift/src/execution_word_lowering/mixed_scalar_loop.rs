@@ -122,10 +122,6 @@ impl MixedScalarLoopDraft {
         &self.plan
     }
 
-    pub(crate) fn context(&self) -> &Context {
-        &self.context
-    }
-
     /// Check generated source coverage, helper roles, debit/step polls and
     /// required acquire loads against the retained original plan.
     pub(crate) fn verify_source_receipts(
@@ -133,10 +129,22 @@ impl MixedScalarLoopDraft {
         module: &DreamModule,
         function: &FunctionIr,
     ) -> Result<(), MixedScalarLoopLoweringError> {
+        if function.entry != self.plan.term_control().execution().source.entry
+            || function.arity != self.plan.term_control().execution().function.arity
+        {
+            return Err(MixedScalarLoopLoweringError::Semantic);
+        }
+        self.plan
+            .term_control()
+            .execution()
+            .bind(module)
+            .map_err(|_| MixedScalarLoopLoweringError::Semantic)?;
+        self.verify_emitted_receipts()
+    }
+
+    pub(crate) fn verify_emitted_receipts(&self) -> Result<(), MixedScalarLoopLoweringError> {
         if self.plan.sites().len() != self.sources.len()
             || self.plan.sites().len() != self.plan.term_control().sites().len()
-            || function.entry != self.plan.term_control().execution().source.entry
-            || function.arity != self.plan.term_control().execution().function.arity
             || self.context.func.signature.call_conv != CallConv::SystemV
             || self.context.func.signature.params.as_slice() != [AbiParam::new(I64); 3]
             || self.context.func.signature.returns.as_slice() != [AbiParam::new(I32)]
@@ -144,12 +152,6 @@ impl MixedScalarLoopDraft {
         {
             return Err(MixedScalarLoopLoweringError::Semantic);
         }
-        let binding = self
-            .plan
-            .term_control()
-            .execution()
-            .bind(module)
-            .map_err(|_| MixedScalarLoopLoweringError::Semantic)?;
         let mut actual_call_ext = Vec::new();
         actual_call_ext
             .try_reserve_exact(self.call_ext_calls.len())
@@ -240,8 +242,7 @@ impl MixedScalarLoopDraft {
             .zip(&self.sources)
             .enumerate()
         {
-            if binding.resolve_instruction(term.source).is_none()
-                || mixed.source != term.source
+            if mixed.source != term.source
                 || receipt.ordinal as usize != ordinal
                 || receipt.debit != term.opcode_debit
                 || receipt.block == self.entry
@@ -1295,10 +1296,8 @@ pub(crate) fn emit_prepared_mixed_scalar_loop_definitions(
     entry_name: &str,
     body_name: &str,
     thunk_name: &str,
-    module: &DreamModule,
-    function: &FunctionIr,
 ) -> Result<MixedScalarLoopPlan, MixedScalarLoopLoweringError> {
-    draft.verify_source_receipts(module, function)?;
+    draft.verify_emitted_receipts()?;
     let mut thunk_context = object.make_context();
     thunk_context.func.signature.call_conv = CallConv::SystemV;
     // Direct-call rewriting preserves the original indirect callee pointer as

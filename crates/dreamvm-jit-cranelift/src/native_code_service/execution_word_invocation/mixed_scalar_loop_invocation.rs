@@ -1,12 +1,19 @@
 //! Private ABI 3.3 invocation under the original mixed-loop Dispatcher loan.
+//!
+//! The only machine call uses bytes qualified from the selected artifact and
+//! exact packet. Runtime, code, and frame prefixes borrow stack-local typed
+//! state for that synchronous call. The callback checks prefix geometry and
+//! exact plan, epoch, and scope identity before touching its lender. This
+//! module is compiled only by the default-off `scoped-term-control-jit`
+//! feature; all operation effects, pending output, and caught panic remain in
+//! the original Dispatcher and are settled after the borrower is restored.
 use super::*;
 use crate::execution_word_lowering::mixed_scalar_loop_entry_adapter as abi;
 use dreamvm_interp::{
-    NativeMixedScalarLoopExit, NativeMixedScalarLoopFrame,
-    NativeMixedScalarLoopInvocationScope, NativeTermControlInvocationEscape,
-    NativeTermControlResult, NativeTermControlStep,
+    NativeMixedScalarLoopExit, NativeMixedScalarLoopFrame, NativeMixedScalarLoopInvocationScope,
+    NativeTermControlInvocationEscape, NativeTermControlResult, NativeTermControlStep,
 };
-use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion, ABI_MAGIC};
+use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiRequirement, AbiVersion};
 use dreamvm_native_statepoint::MixedScalarLoopPlan;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
@@ -76,6 +83,42 @@ struct MixedInvocationResult {
     output: Option<NativeTermControlInvocationEscape>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static OBSERVATION: std::cell::Cell<super::MixedScalarLoopObservation> = const {
+        std::cell::Cell::new(super::MixedScalarLoopObservation {
+            entries: 0,
+            successful_call_exts: 0,
+            last_call_ext: None,
+        })
+    };
+}
+
+#[cfg(test)]
+pub(super) fn observation_reset() {
+    OBSERVATION.set(super::MixedScalarLoopObservation::default());
+}
+
+#[cfg(test)]
+pub(super) fn observation_snapshot() -> super::MixedScalarLoopObservation {
+    OBSERVATION.get()
+}
+
+#[cfg(test)]
+fn record_entry() {
+    let mut observation = OBSERVATION.get();
+    observation.entries = observation.entries.saturating_add(1);
+    OBSERVATION.set(observation);
+}
+
+#[cfg(test)]
+fn record_call_ext(receipt: (u32, bool, u32, u64, u64, u32)) {
+    let mut observation = OBSERVATION.get();
+    observation.successful_call_exts = observation.successful_call_exts.saturating_add(1);
+    observation.last_call_ext = Some(receipt);
+    OBSERVATION.set(observation);
+}
+
 /// Invoke text borrowed from the exact selected artifact and generation.
 fn invoke_mixed<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
     artifact: &SelectedArtifactOwner,
@@ -118,11 +161,7 @@ fn invoke_mixed<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
         code_epoch: scope.code_epoch(),
     };
     let code = abi::MixedScalarLoopCodePrefix {
-        header: AbiHeader::new(
-            AbiKind::CODE_CTX,
-            AbiVersion::new(3, 3),
-            geometry.code,
-        ),
+        header: AbiHeader::new(AbiKind::CODE_CTX, AbiVersion::new(3, 3), geometry.code),
         packet,
         observed_epoch: scope.observed_epoch(),
     };
@@ -160,15 +199,7 @@ fn invoke_mixed<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
     MixedInvocationResult { status, output }
 }
 
-extern "C" fn mixed_scalar_loop_site<
-    'outer,
-    'services,
-    'scope,
-    'loan,
-    'heap,
-    'dispatch,
-    'plan,
->(
+extern "C" fn mixed_scalar_loop_site<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
     runtime: *mut abi::MixedScalarLoopRuntimePrefix<'outer>,
     code: *const abi::MixedScalarLoopCodePrefix<'plan>,
     frame: *mut abi::MixedScalarLoopFramePrefix<
@@ -229,6 +260,8 @@ fn mixed_scalar_loop_site_inner(
         let Ok(state) = frame.lender.entry_state(argument) else {
             return abi::MIXED_STATUS_REFUSED;
         };
+        #[cfg(test)]
+        record_entry();
         write_frame(frame, state);
         return abi::MIXED_STATUS_CONTINUE;
     }
@@ -238,6 +271,15 @@ fn mixed_scalar_loop_site_inner(
     if !frame.lender.matches_plan(packet) {
         return abi::MIXED_STATUS_PROTOCOL_FAILURE;
     }
+    #[cfg(test)]
+    let call_ext_receipt = (mode == abi::MIXED_MODE_CALL_EXT).then_some((
+        state.source_ordinal,
+        state.paid_present,
+        state.paid_debit,
+        state.base_y_top,
+        state.base_stack_words,
+        state.small_mask,
+    ));
     let step = match mode {
         abi::MIXED_MODE_CANONICAL_SOURCE => frame
             .lender
@@ -257,6 +299,12 @@ fn mixed_scalar_loop_site_inner(
     };
     match step {
         Ok(step) => {
+            #[cfg(test)]
+            if let Some(receipt) = call_ext_receipt
+                && matches!(&step, NativeTermControlStep::Success { .. })
+            {
+                record_call_ext(receipt);
+            }
             write_frame(frame, state);
             status_for_step(step)
         }
@@ -288,7 +336,12 @@ fn read_frame(
         base_y_top: frame.base_y_top,
         base_stack_words: frame.base_stack_words,
         small_mask: frame.small_mask,
-        small: [frame.small_x0, frame.small_x1, frame.small_y0, frame.small_y1],
+        small: [
+            frame.small_x0,
+            frame.small_x1,
+            frame.small_y0,
+            frame.small_y1,
+        ],
     })
 }
 
@@ -371,26 +424,13 @@ fn finish_mixed_invocation(
         (
             abi::MIXED_STATUS_PENDING | abi::MIXED_STATUS_TERMINAL,
             Some(NativeTermControlResult::Pending(error)),
-        ) => {
-            (SelectedNativeOutcome::Pending(error), false)
-        }
-        (
-            abi::MIXED_STATUS_BUDGET,
-            Some(NativeTermControlResult::BudgetBeforeInstruction),
-        ) => {
+        ) => (SelectedNativeOutcome::Pending(error), false),
+        (abi::MIXED_STATUS_BUDGET, Some(NativeTermControlResult::BudgetBeforeInstruction)) => {
             (SelectedNativeOutcome::ContinueBytecode, true)
         }
-        (
-            abi::MIXED_STATUS_EPOCH,
-            Some(NativeTermControlResult::EpochBeforeInstruction),
-        )
-        | (
-            abi::MIXED_STATUS_DEOPT,
-            Some(NativeTermControlResult::BeforeInstructionDeopt),
-        )
-        | (abi::MIXED_STATUS_REFUSED, None) => {
-            (SelectedNativeOutcome::ContinueBytecode, false)
-        }
+        (abi::MIXED_STATUS_EPOCH, Some(NativeTermControlResult::EpochBeforeInstruction))
+        | (abi::MIXED_STATUS_DEOPT, Some(NativeTermControlResult::BeforeInstructionDeopt))
+        | (abi::MIXED_STATUS_REFUSED, None) => (SelectedNativeOutcome::ContinueBytecode, false),
         (
             abi::MIXED_STATUS_AFTER_EFFECT,
             Some(NativeTermControlResult::AfterEffectHandoff {
@@ -400,9 +440,7 @@ fn finish_mixed_invocation(
         (
             abi::MIXED_STATUS_AFTER_EFFECT,
             Some(NativeTermControlResult::AfterEffectHandoff { pending: None }),
-        ) => {
-            (SelectedNativeOutcome::ContinueBytecode, false)
-        }
+        ) => (SelectedNativeOutcome::ContinueBytecode, false),
         (_, displaced) => (SelectedNativeOutcome::ProtocolFailure { displaced }, false),
     }
 }

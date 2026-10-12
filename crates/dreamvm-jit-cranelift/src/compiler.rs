@@ -733,6 +733,17 @@ enum ArtifactCallConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 enum ArtifactEmissionRecipe {
+    MixedScalarEntry {
+        entry_label: u32,
+        body: NativeFunctionIdentity,
+    },
+    MixedScalarBody {
+        entry_label: u32,
+        thunk: NativeFunctionIdentity,
+    },
+    MixedScalarThunk {
+        entry_label: u32,
+    },
     TermEntry {
         entry_label: u32,
         body: NativeFunctionIdentity,
@@ -1199,6 +1210,9 @@ impl ArtifactEmissionRecipe {
             Self::TermEntry { .. }
             | Self::TermBody { .. }
             | Self::TermThunk { .. }
+            | Self::MixedScalarEntry { .. }
+            | Self::MixedScalarBody { .. }
+            | Self::MixedScalarThunk { .. }
             | Self::IntegerBody { .. }
             | Self::IntegerEntryWrapper { .. }
             | Self::Ordinary { .. }
@@ -1488,7 +1502,10 @@ fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>>
         | ArtifactEmissionRecipe::FusedCall { members, .. }
         | ArtifactEmissionRecipe::FusedSharedBody { members }
         | ArtifactEmissionRecipe::FusedTail { members, .. } => Some(members),
-        ArtifactEmissionRecipe::TermEntry { .. }
+        ArtifactEmissionRecipe::MixedScalarEntry { .. }
+        | ArtifactEmissionRecipe::MixedScalarBody { .. }
+        | ArtifactEmissionRecipe::MixedScalarThunk { .. }
+        | ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
@@ -1665,7 +1682,10 @@ impl ArtifactModuleBindingArena {
             };
             let linkage = definition.linkage.cranelift();
             let signature = match &definition.recipe {
-                ArtifactEmissionRecipe::TermEntry { .. }
+                ArtifactEmissionRecipe::MixedScalarEntry { .. }
+                | ArtifactEmissionRecipe::MixedScalarBody { .. }
+                | ArtifactEmissionRecipe::MixedScalarThunk { .. }
+                | ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
                 | ArtifactEmissionRecipe::TermThunk { .. } => {
                     let mut signature = module_backend.make_signature();
@@ -1674,6 +1694,9 @@ impl ArtifactModuleBindingArena {
                         ArtifactEmissionRecipe::TermEntry { .. } => (3, 0),
                         ArtifactEmissionRecipe::TermBody { .. } => (4, 1),
                         ArtifactEmissionRecipe::TermThunk { .. } => (4, 3),
+                        ArtifactEmissionRecipe::MixedScalarEntry { .. }
+                        | ArtifactEmissionRecipe::MixedScalarBody { .. } => (3, 0),
+                        ArtifactEmissionRecipe::MixedScalarThunk { .. } => (4, 2),
                         _ => unreachable!(),
                     };
                     signature
@@ -2315,7 +2338,8 @@ enum ArtifactObjectError {
     Preparation(#[from] PreparedTextArtifactBuildError),
     #[error("artifact key differs from the current provider at {kind:?}")]
     DimensionMismatch { kind: ArtifactDimensionKind },
-    #[error("mixed scalar CallExt provider is not wired in this consumer yet")]
+    #[cfg(not(feature = "scoped-term-control-jit"))]
+    #[error("ABI 3.3 mixed scalar provider is not compiled")]
     MixedScalarProviderNotReady,
     #[error(transparent)]
     InvalidBifInventory(#[from] crate::static_catalog::StaticBifInventoryError),
@@ -2962,7 +2986,10 @@ fn lower_artifact_definition(
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
-        ArtifactEmissionRecipe::TermEntry { .. }
+        ArtifactEmissionRecipe::MixedScalarEntry { .. }
+        | ArtifactEmissionRecipe::MixedScalarBody { .. }
+        | ArtifactEmissionRecipe::MixedScalarThunk { .. }
+        | ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
         | ArtifactEmissionRecipe::IntegerBody { .. }
@@ -3474,6 +3501,11 @@ fn artifact_abi_requirements(
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
+        #[cfg(feature = "scoped-term-control-jit")]
+        NativeExecutionProduct::MixedScalarCallExtAbi33 => {
+            crate::execution_word_lowering::mixed_scalar_loop_entry_adapter::mixed_scalar_loop_provider_requirements()
+        }
+        #[cfg(not(feature = "scoped-term-control-jit"))]
         NativeExecutionProduct::MixedScalarCallExtAbi33 => {
             return Err(ArtifactObjectError::MixedScalarProviderNotReady);
         }
@@ -16894,6 +16926,9 @@ mod tests {
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
                 | ArtifactEmissionRecipe::TermThunk { .. }
+                | ArtifactEmissionRecipe::MixedScalarEntry { .. }
+                | ArtifactEmissionRecipe::MixedScalarBody { .. }
+                | ArtifactEmissionRecipe::MixedScalarThunk { .. }
                 | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
                 | ArtifactEmissionRecipe::Ordinary { .. }
                 | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -18967,6 +19002,9 @@ mod tests {
                     ArtifactEmissionRecipe::TermEntry { .. } => "term-entry",
                     ArtifactEmissionRecipe::TermBody { .. } => "term-body",
                     ArtifactEmissionRecipe::TermThunk { .. } => "term-thunk",
+                    ArtifactEmissionRecipe::MixedScalarEntry { .. } => "mixed-scalar-entry",
+                    ArtifactEmissionRecipe::MixedScalarBody { .. } => "mixed-scalar-body",
+                    ArtifactEmissionRecipe::MixedScalarThunk { .. } => "mixed-scalar-thunk",
                     ArtifactEmissionRecipe::IntegerBody { .. } => "integer-body",
                     ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => "integer-wrapper",
                 });
@@ -20146,5 +20184,8 @@ mod tests {
 
 #[path = "integer_text_provider.rs"]
 pub(crate) mod integer_text_provider;
+#[cfg(feature = "scoped-term-control-jit")]
+#[path = "mixed_scalar_loop_text_provider.rs"]
+pub(crate) mod mixed_scalar_loop_text_provider;
 #[path = "term_text_provider.rs"]
 pub(crate) mod term_text_provider;

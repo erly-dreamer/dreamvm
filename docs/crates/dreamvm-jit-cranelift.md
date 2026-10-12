@@ -3,12 +3,17 @@
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.
-Generated code reads or writes no termword bank. The original interpreter lender
-owns canonical operations, grouped tuple reads, debit and poll receipts, and
-move-only pending and Return requests. The scheduler lends its existing
+Generated code reads or writes no termword bank. The original interpreter
+lender owns canonical operations, grouped tuple reads, debit and poll receipts,
+and move-only pending and Return requests. The scheduler lends its existing
 workspace, term lease, identity, atoms and epoch through that same scope.
-The combined real map fixture qualifies source and physical emission;
-actual scheduler invocation and measured performance acceptance remain open.
+The combined real map fixture qualifies source and physical emission; actual
+scheduled invocation and measured performance acceptance remain open.
+
+ADR 0055 adds a separate ABI 3.3 mixed scalar and canonical CallExt product.
+Its source-derived producer carries only proven Small scalar shadows across
+canonical frame and external-call boundaries. The implementation and
+performance qualification are tracked separately below.
 
 The [build-time AOT plan](../plans/aot.md) records the completed private product
 boundary and the conditions for reopening public support. This scope remains
@@ -2132,3 +2137,29 @@ repeating preparation. Definitively unsupported term heads retain only their
 exact weak generation observation; they do not reject other heads or the integer
 product. Allocation, worker and storage refusals remain retryable. The feature-off
 directory retains the original integer geometry and nomination behavior.
+
+### Mixed scalar and canonical CallExt product
+
+ADR 0055 selects a separate ABI 3.3 product for source-derived scalar regions
+that cross canonical frame operations and `CallExt`. Its product key and
+definition roles remain distinct from integer ABI 2.0 and scoped term-control
+ABI 3.0. The runtime entry is behind the direct `scoped-term-control-jit`
+feature, which remains default off. The private invocation child is the only
+ABI 3.3 unsafe boundary; its selected entry bytes must come from the exact
+sealed artifact and match both the retained plan and provider layout.
+
+The bridge borrows the original active Dispatcher through the scheduler's
+typed mixed-loop scope. The ABI frame contains only source coordinates, the
+exact paid-debit phase, original slot accounting, frame baselines, and Small
+scalar shadows. Canonical frame and CallExt operations use the same Dispatcher
+and refresh the typed shadows only after a checked successor. Budget and epoch
+exits publish their exact current-source receipt through that owner. The
+borrowed scope retains move-only output and caught panic until the scheduler
+restores its borrower. Generated code carries no term words, register pointers,
+or independent roots.
+
+Implementation and performance qualification remain pending under ADR 0055.
+The acceptance law must use the real maintained BEAM fixtures and establish
+generated activity, a physical Y-frame transition with a live compound X root,
+an exact completed backedge, and one-shot pending or handoff behavior before
+the existing full-row performance gate can be considered.
