@@ -25,6 +25,8 @@ use dreamvm_ir::{
 #[cfg(feature = "borrowed-loop-jit")]
 mod borrowed_loop;
 #[cfg(feature = "borrowed-loop-jit")]
+mod borrowed_loop_body;
+#[cfg(feature = "borrowed-loop-jit")]
 mod borrowed_loop_entry_adapter;
 pub(crate) mod entry_adapter;
 mod integer_body;
