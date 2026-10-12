@@ -1991,6 +1991,13 @@ cached `NoDefinitions` check applies only to Integer ABI 2.0; term observation
 checks its exact head range. No allocation, capacity, accounting or eligibility
 authority changes.
 
+The bounded paired Mix screen for this cold-readiness path is recorded in the
+[broader runtime record](../perf/runs/c1-c3-broader-runtime-2026-10-11.md#cold-term-refusal-readiness-screen-2026-10-12).
+Its median task-clock changes were -0.59% for rebuild and -1.01% for no-op.
+These small lower measurements show no material regression, but no meaningful
+speedup. They qualify only the bounded readiness change and do not qualify
+native execution or default promotion.
+
 The owning default enables the selected execution bridge as the bounded
 candidate; integrated acceptance remains pending under ADR 0053. Its capability
 observation consults the original installed weak service, supported host target,

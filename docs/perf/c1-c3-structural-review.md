@@ -16,7 +16,11 @@ experiment. The current service bounds expiry checks to a rotating 32-row
 slice, compacts the full prefix only after finding an expired row, returns
 early when its authoritative term-entry directory is empty, and skips the
 integer-only source-wide negative scan for term observations. A post-cut paired
-measurement is pending, so the earlier profile is not a current cost verdict.
+screen measured small lower counters on Mix rebuild and no-op, with median
+task-clock changes of -0.59% and -1.01%. The result is design-only: it shows no
+material regression, but no meaningful speedup or basis for JIT promotion. The
+earlier profile is not a current cost verdict. See the [cold refusal readiness
+screen](runs/c1-c3-broader-runtime-2026-10-11.md#cold-term-refusal-readiness-screen-2026-10-12).
 
 The ordinary runtime has a separate, larger recovery problem. Its compiler and
 message gaps survive many useful corrections. Broader measurements now expose
@@ -51,10 +55,12 @@ CPU costs even as the ownership model improves. Recovery needs an inexpensive
 common operation by construction, with broader custody established when the
 operation actually needs growth, effects or suspension.
 
-This review makes no runtime changes and selects no replacement implementation.
-The [performance status](status.md) remains the measured standing, and the
+This review makes no runtime changes. ADR 0055 selects the default-off ABI 3.3
+mixed scalar and canonical CallExt contract; this document prioritizes its
+qualification without claiming invocation or performance acceptance. The
+[performance status](status.md) remains the measured standing, and the
 [current-runtime record](runs/c1-c3-current-runtime-2026-10-09.md) preserves
-the qualified campaigns. The existing continuation plan already permits
+the qualified campaigns. The existing continuation plan also permits
 revisiting [native coverage and execution policy](../plans/runtime-architecture-continuation.md#broader-native-coverage).
 
 ## Comparison boundary
@@ -198,8 +204,10 @@ checks pass. Each profile reports zero lost samples.
 
 This is the pre-cut baseline. It predates the current empty-directory readiness
 return and the integer-only source-wide negative scan. The paired term
-measurement after those changes is pending, so these percentages and timings
-do not describe current admission cost.
+measurement is recorded in the [broader runtime
+record](runs/c1-c3-broader-runtime-2026-10-11.md#cold-term-refusal-readiness-screen-2026-10-12).
+It measured small lower task-clock on rebuild and no-op, but these pre-cut
+percentages and timings still do not describe current admission cost.
 
 These are symbol self shares of sampled user cycles, not inclusive caller
 shares, execution counts or predicted wall-time savings:
@@ -256,15 +264,17 @@ residual as material.
 
 The pre-cut term profile sampled the compaction block. It did not prove full
 occupancy, name the repeatedly missed heads, or distinguish saturation from
-other sources of observation misses. The post-cut paired term measurement is
-pending. These samples do not establish current admission cost or justify an
-ordinary integer admission optimization.
+other sources of observation misses. The bounded post-cut screen is recorded
+in the [broader runtime record](runs/c1-c3-broader-runtime-2026-10-11.md#cold-term-refusal-readiness-screen-2026-10-12).
+Its small lower Mix counters do not establish meaningful speedup, justify an
+ordinary integer admission optimization, or qualify native execution.
 
 The pre-cut same-source timing loss was 43.246 to 120.848 seconds for rebuild,
 4.807 to 7.609 for no-op, and 1.271 to 1.622 for gen_server. It does not
-describe the current cut or account for all of the earlier loss. Matching the
-default in that baseline required a 64.2 percent rebuild time reduction; the
-current paired measurement must establish the effect of the bounded change.
+describe the current cut or account for all of the earlier loss. The cold
+readiness screen is a separate bounded measurement and does not close that
+larger gap. Matching the default in that older baseline required a 64.2 percent
+rebuild time reduction.
 
 Sources: [`NativeCodeService`](../../crates/dreamvm-jit-cranelift/src/native_code_service.rs)
 (`find_term_head`, `term_entry_ready`, `observe_cold_product_entry`),
@@ -278,9 +288,8 @@ percentage of the entire recovery goal.
 
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
-| P0 | Ordinary synchronous BIFs prepare general invocation, roots and retirement around tiny results | Current append/counter callers and source | Measure the complete append row with the qualified non-tail `CallExt` direct-completion path |
+| P0 | Complete mixed scalar loop and canonical CallExt/BIF completion boundary | Maintained counter and identity-append baselines, exact source and ADR 0055 | Prove generated activity, exact effect/debit/root/frame behavior, then qualify complete maintained rows |
 | P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
-| P1 | Historical generated counter/append loops are outside current admission | Matched product regressions and exact source comparison | Restore useful complete regions with safe handles and effects, after generic operation costs are understood |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
 | Addressed P1 | Historical code publication copied existing collections into each successor snapshot; current snapshots share unchanged buckets | Historical no-op/boot attribution and current changed-bucket source | Do not carry the full-copy mechanism forward as a current Mix cause; the residual Mix gap remains unresolved |
 | P2 | Term admission repeatedly maintains bounded directories on the call path | Current sampled CPU, annotation and source | Make nonadmission cheap before promoting or extending the inactive product |
@@ -543,7 +552,7 @@ codec boundary is implemented by
 [`subsys_etf` fixture](../../crates/dreamvm-test-fixtures/sources/subsys_etf.erl),
 and [`subsystem harness`](../../scripts/perf-subsystems.sh).
 
-### P1: complete generated regions need handles, calls and effects
+### P0: complete generated regions need handles, calls and effects
 
 The historical counter loop keeps its handle in Y slots, performs a checked
 external update and stays in a native tail backedge. Its fallible arithmetic
@@ -611,10 +620,11 @@ grouped candidate added to it but did not remove canonical per-operation
 dispatch. This source-observed call chain is not a measured explanation of
 either regression.
 
-#### Proposed mixed scalar and canonical CallExt region
+#### Selected mixed scalar and canonical CallExt region
 
-[ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md) proposes
-a fresh product contract. It does not restore the rejected ABI 3.1 or 3.2
+[ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md) selects
+a fresh ABI 3.3 product contract. Runtime invocation and performance
+qualification remain pending. It does not restore the rejected ABI 3.1 or 3.2
 products. The target is the existing mixed source shape in
 `callext_bif_loop:run/2` and `subsys_counters:add_loop/2`: generated Small
 control and decrement work, compound values in canonical X/Y, one canonical
@@ -638,7 +648,7 @@ never replayed after settlement refusal.
 
 The current stateless BIF path already creates one `BifArgs` for cost and
 body, and `stateless_vacant` already supplies reusable allocation-only call
-storage. The proposed additional cut is a generic immutable term-reader loan
+storage. The selected additional cut is a generic immutable term-reader loan
 over that BIF's `BifCostFn` and selected body callback, reading the original
 live X arguments. It ends before settlement, result installation, full
 dispatch postlude, collection or handoff. It copies no argument words and
@@ -818,12 +828,17 @@ ABI 2.0.
 **Current boundary:** retain bounded expiry reclamation, exact negative and
 ready checks, and the complete canonical artifact and activation check at
 positive admission. Do not infer a new index or authority from the pre-cut
-profile. The post-cut paired term measurement is pending.
+profile. The bounded post-cut paired Mix screen is complete in the [broader
+runtime record](runs/c1-c3-broader-runtime-2026-10-11.md#cold-term-refusal-readiness-screen-2026-10-12).
+Its median rebuild and no-op task-clock changes were -0.59% and -1.01%. This
+is a small design-only result, with no meaningful speedup and no evidence that
+the generated regions are profitable.
 
-**Stop condition:** use the current paired Mix and gen_server comparisons to
-judge this bounded admission change. Stop expanding the term product if its
-large regression remains unexplained. Do not interpret recovery to the default
-as evidence that its generated regions are profitable.
+**Stop condition:** do not expand this bounded admission change into an
+ordinary integer optimization based on the small Mix result. This screen
+contains rebuild and no-op rows only; it does not resolve the larger ordinary
+runtime gap or qualify native execution. Generated-region promotion retains
+its separate acceptance evidence.
 
 ### P2: some semantic algorithms lose amortization as well
 
@@ -1186,20 +1201,25 @@ Deferring scaling measurements does not defer those ownership obligations.
 
 ## Suggested next sequence
 
-1. Use cheap append, shared counters and map-free ETF to investigate complete
-   synchronous/compound operations. Decide where repeated qualification,
-   suspension preparation and source retirement belong. Preserve the original
-   selected owner and exact semantic/debit/exit contracts.
-2. Apply current Mix callers to the material writable/file-return/import and
-   semantic boundaries. Identify actual replacement/refusal choices before
-   another writer change. Do not use old dominance percentages.
-3. Leave the current Mix residual unresolved until current caller evidence
-   identifies a substantial complete-operation boundary. Historical full
-   collection copying in code publication is addressed in the current source.
-4. Recover one useful complete generated region with handles/effects and safe
-   synchronous helpers. Keep the term experiment off; cheap refusal and
-   admission are prerequisites for its promotion. Helper/call/Pending
-   granularity also needs a profitable-region decision.
+1. Immediate P0 structural hypothesis: qualify the complete mixed-scalar loop
+   together with the canonical CallExt/BIF completion boundary selected by
+   [ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md).
+   Use the maintained counter and identity-append baselines in the [broader
+   runtime record](runs/c1-c3-broader-runtime-2026-10-11.md#saved-ordinary-baseline-for-mixed-scalar-and-callext-work-2026-10-12).
+   Prove generated activity, exact debit and poll behavior, physical frame and
+   root transitions, one-shot effect completion and pinned-OTP results before
+   interpreting CPU changes. The saved rows are baselines, not candidate
+   measurements.
+2. Keep compound comparison and message publication as other high-impact
+   operation owners. Use current caller evidence to select complete boundaries
+   and retain their existing correctness and ownership contracts.
+3. Apply current Mix callers to material writable, file-return, import and
+   semantic boundaries. Identify actual replacement and refusal choices before
+   another writer change; do not use old dominance percentages.
+4. Preserve the broader ETF and maintained workload qualifications. The full
+   binary-parser row and parts of the wider basket still need current
+   qualification; an earlier deadline miss supplies no performance estimate
+   or differing-answer proof.
 5. Reuse narrow behavioral and pinned-OTP evidence during implementation. Run
    affected frozen workload rows when a meaningful boundary changes. Reserve
    integrated gate/nextest and final preflight for an acceptance candidate.

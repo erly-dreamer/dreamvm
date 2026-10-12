@@ -1741,3 +1741,83 @@ but do not establish meaningful speedup, structural recovery, or JIT promotion.
 The screen qualifies only the direct-feature cold-readiness change. Build logs,
 raw perf CSVs, fixture hashes, manifests, and binaries remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-cold-term-admission-mix-20261012/`.
+
+### Saved ordinary baseline for mixed scalar and CallExt work, 2026-10-12
+
+This is a saved ordinary-default baseline for the selected mixed native-loop
+and canonical CallExt work. The release binary was built from checkout
+`ebf45fc644f5cb56b6a129002f95b430d0e56a40` with
+`cargo build --release -p dreamvm-cli --bin dreamvm`, with
+`RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` unset. Its SHA-256 is
+`7e0b12b99d7e8c11a39b8b5a6d59bfd0d7be178405ccc44c42ce463b041c41ac` and its
+Build ID is `79dce75171016d009a676598cad0cb6c61c918c2`. The executable and
+build log are outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-current-ordinary-baseline-ebf45fc64-20261012/`.
+The `erly-*` path dependencies use the sibling `../erly` checkout. Its
+exact source state was not separately captured for this build. The two maintained fixture files have
+the same bytes at this checkout as at the recorded source revision: the
+`subsys_counters.beam` SHA-256 is
+`def6d2a80d8503e5137f57ae8d137d0e2f0544b71c2f3eb86c73e2d12ba29b5a`, and
+`callext_bif_loop.beam` is
+`b58b464958df29151758a0b83cdab7d85346e6ea07053d6bf91c8af70439ed04`. The
+same fixture identities and pinned OTP answers are also recorded in the
+[current-source BIF caller evidence](#current-source-bif-term-reader-callers-2026-10-12).
+
+The maintained `counters_add` subsystem rows used the same saved executable,
+four workers with 3,000,000 increments per worker, and pinned OTP 29.0.5. The
+`scripts/perf-subsystems.sh` SHA-256 is
+`3101c3760264c0e915a8fbd69cc7d3245eee1e76abf17b0e3f25e4214e9a6341`. At
+`+S1` on CPU 2, DREAM recorded 215.083B instructions and 89.179B cycles, while
+OTP recorded 2.884B and 0.987B. At `+S4` on CPUs 0-3, DREAM recorded 215.176B
+instructions and 107.554B cycles, while OTP recorded 2.888B and 0.802B. The
+harness compared plain-run answers before timing; the fixture answer is
+`{4,3000000,12000000}` and it reported no mismatch. It reports boot-subtracted
+instructions and cycles, not task-clock. Raw output is
+`runs/counters-full.log` in the external directory.
+
+The maintained 5M identity-append row used `scripts/perf-counters.sh`,
+`CALLEXT_BIF_N=5000000`, CPU 2 and the harness's default `+S1` configuration.
+DREAM and OTP both returned `[0]`. DREAM measured 5.559160s total task-clock,
+5.467770s net CPU, 74.596B net instructions and 28.104B net cycles. OTP
+29.0.5 measured 0.103850s total task-clock, 0.005480s net CPU, 0.705B net
+instructions and 0.172B net cycles. The harness subtracts its boot proxy from
+net CPU, instructions and cycles; total task-clock includes boot.
+
+The maintained 200M identity-append CallExt control used the same script and
+CPU placement, with `CALLEXT_BIF_N=200000000` and `REPEAT=1`. DREAM and OTP
+both returned `[0]`. DREAM measured 217.056290s total task-clock, 216.963420s net CPU,
+2981.139B net instructions and 1109.570B net cycles. OTP measured 1.372170s
+total task-clock, 1.272120s net CPU, 27.950B net instructions and 6.653B net
+cycles. Total task-clock includes boot; the other listed counters are
+boot-subtracted. Raw output is `runs/callext-bif-200m.log`.
+
+The `scripts/perf-counters.sh` SHA-256 is
+`b335e2670ed5fffe130c65fa3afdbac03da26b1772523f3f1ef6b5005dad7735`. The
+exact saved-binary invocations were:
+
+```console
+DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-current-ordinary-baseline-ebf45fc64-20261012/dreamvm SUBSYSTEM_ROWS=counters_add CPU_SET_S1=2 CPU_SET_S4=0-3 REPEAT=3 bash scripts/perf-subsystems.sh
+taskset -c 2 env TMPDIR=/home/devuser/dream-main-disk/tmp DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-current-ordinary-baseline-ebf45fc64-20261012/dreamvm WORKLOADS=callext_bif CALLEXT_BIF_N=5000000 REPEAT=3 bash scripts/perf-counters.sh
+taskset -c 2 env TMPDIR=/home/devuser/dream-main-disk/tmp DREAM_CLI_BIN=/home/devuser/dream-main-disk/tmp/luna-current-ordinary-baseline-ebf45fc64-20261012/dreamvm WORKLOADS=callext_bif CALLEXT_BIF_N=200000000 REPEAT=1 bash scripts/perf-counters.sh
+```
+
+The append and 200M commands, the subsystem comparison, their boot proxies and
+all results are preserved under the same external `runs/` directory. These
+rows establish a reproducible ordinary baseline and exact maintained answers;
+they do not measure a candidate change or establish a paired performance
+result. Focused loan qualification is separate: the owner law
+`lexical_class_preserves_tuple_validation_and_expired_domain_refusal`, the real
+CallExt law
+`real_call_ext_original_argument_completion_invokes_once_and_charges_once`,
+four native-code identity/graph laws, and the native-statepoint law
+`maintained_mixed_loops_retain_exact_sources_and_frame_transitions` passed.
+The native-code tests were
+`mixed_scalar_key_commits_plan_and_layout_without_reusing_old_tags`,
+`mixed_scalar_manifest_accepts_only_its_closed_entry_body_thunk_graph`,
+`mixed_scalar_roles_use_the_new_reserved_product_vocabulary`, and
+`historical_product_retains_its_artifact_identity`. The source-plan law covers
+`callext_bif_loop:run/2` and `subsys_counters:add_loop/2`; it qualifies source
+planning and frame transitions, not generated execution. These focused logs
+are in the external `runs/` directory as `term-loan-owner-law.log`,
+`interp-call-ext-loan-law.log`, `native-code-mixed-product-laws.log`, and
+`native-statepoint-mixed-loop-final.log`.
