@@ -3421,6 +3421,77 @@ mod tests {
             source_identity,
             NativeFunctionIdentity::new(function.entry.0, NativeFunctionRole::Entry),
         );
+        let expected = Term::Tuple(vec![
+            Term::Integer(1),
+            Term::Integer(ITERATIONS),
+            Term::Integer(ITERATIONS),
+        ]);
+
+        let mut ordinary_bifs = BifTable::new();
+        ordinary_bifs.extend_process_bif_resolver();
+        let ordinary_environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut ordinary_scheduler = Scheduler::with_environment(
+            dreamvm_atom_table::AtomTable::default(),
+            ordinary_bifs,
+            ordinary_environment,
+        )
+        .expect("ordinary control scheduler construction");
+        let ordinary_activated = ordinary_scheduler
+            .activate_portable_module(Arc::clone(&module))
+            .expect("ordinary control fixture publication");
+        let ordinary_run = ordinary_scheduler
+            .atom_table()
+            .intern("run")
+            .expect("ordinary run atom");
+        let ordinary_entry = ordinary_scheduler
+            .prepare_selected_direct_entry(
+                ordinary_run,
+                &[Term::Integer(1), Term::Integer(ITERATIONS)],
+            )
+            .expect("ordinary direct fixture entry");
+        let ordinary_pid = ordinary_scheduler
+            .try_spawn_activated_boot_driver(ordinary_activated, ordinary_entry)
+            .expect("ordinary control boot entry");
+        let mut ordinary_finished = false;
+        for _ in 0..10_000 {
+            match ordinary_scheduler.run_one() {
+                RunResult::Exited(owner, reason, value) if owner == ordinary_pid => {
+                    match reason {
+                        SchedulerExitReason::Normal => assert_eq!(
+                            dreamvm_etf::owned_to_etf(value).expect("ordinary counter result"),
+                            expected,
+                            "the same fixture input succeeds under ordinary interpreter control"
+                        ),
+                        SchedulerExitReason::Abnormal(reason) => panic!(
+                            "ordinary counter control exited abnormally: reason={:?}, value={:?}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            dreamvm_etf::owned_to_etf(value),
+                        ),
+                    }
+                    ordinary_finished = true;
+                    break;
+                }
+                RunResult::Exception(owner, error) if owner == ordinary_pid => match error {
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                        let (class, flags, reason, stacktrace) = exception.into_parts();
+                        panic!(
+                            "ordinary counter control raised: class={class:?}, flags={flags:?}, reason={:?}, stacktrace={:?}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            dreamvm_etf::owned_to_etf(stacktrace),
+                        )
+                    }
+                    error => panic!("ordinary counter control failed: {error:?}"),
+                },
+                _ => {}
+            }
+        }
+        assert!(
+            ordinary_finished,
+            "ordinary counter control exceeded its scheduler bound"
+        );
+
         let probe = NativeBoundaryProbe::install(NativeBoundarySelector::new(
             definition,
             NativeSourceLocation::BeamInstruction { offset: callsite },
@@ -3479,21 +3550,36 @@ mod tests {
         for _ in 0..10_000 {
             match scheduler.run_one() {
                 RunResult::Exited(owner, reason, value) if owner == pid => {
-                    assert!(matches!(reason, SchedulerExitReason::Normal));
-                    assert_eq!(
-                        dreamvm_etf::owned_to_etf(value).expect("counter loop result"),
-                        Term::Tuple(vec![
-                            Term::Integer(1),
-                            Term::Integer(ITERATIONS),
-                            Term::Integer(ITERATIONS),
-                        ])
-                    );
+                    match reason {
+                        SchedulerExitReason::Normal => assert_eq!(
+                            dreamvm_etf::owned_to_etf(value).expect("counter loop result"),
+                            expected
+                        ),
+                        SchedulerExitReason::Abnormal(reason) => panic!(
+                            "generated counter loop exited abnormally: reason={:?}, value={:?}, probe={:?}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            dreamvm_etf::owned_to_etf(value),
+                            probe.snapshot(),
+                        ),
+                    }
                     finished = true;
                     break;
                 }
-                RunResult::Exception(owner, error) if owner == pid => {
-                    panic!("maintained counter loop raised: {error:?}")
-                }
+                RunResult::Exception(owner, error) if owner == pid => match error {
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                        let (class, flags, reason, stacktrace) = exception.into_parts();
+                        panic!(
+                            "generated counter loop raised: class={class:?}, flags={flags:?}, reason={:?}, stacktrace={:?}, probe={:?}",
+                            dreamvm_etf::owned_to_etf(reason),
+                            dreamvm_etf::owned_to_etf(stacktrace),
+                            probe.snapshot(),
+                        )
+                    }
+                    error => panic!(
+                        "generated counter loop failed: {error:?}, probe={:?}",
+                        probe.snapshot()
+                    ),
+                },
                 _ => {}
             }
         }
