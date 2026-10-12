@@ -268,7 +268,15 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
     source: dreamvm_ir::BeamSourceIdentity,
     entry_ip: usize,
     arity: u32,
-) -> PreparedEffectLoopEntry {
+) -> PreparedEffectLoopEntry
+where
+    'scope: 'borrow,
+    'loan: 'borrow,
+    'dispatch: 'borrow,
+    'heap: 'borrow,
+    'plan: 'borrow,
+    'brand: 'borrow,
+{
     if loan.plan().fingerprint() != plan.fingerprint() {
         return PreparedEffectLoopEntry::Refused;
     }
@@ -299,7 +307,7 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
             AbiVersion::new(2, 1),
             AbiLayout::of::<PreparedEffectLoopRuntimePrefix>(),
         ),
-        callout,
+        callout: callout::<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>,
         code_epoch: core::ptr::from_ref(code_epoch),
         trace_generation: core::ptr::from_ref(trace_generation),
     };
@@ -379,7 +387,15 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
 
 extern "C" fn callout<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
     raw_frame: *mut (),
-) -> u32 {
+) -> u32
+where
+    'scope: 'call,
+    'loan: 'call,
+    'dispatch: 'call,
+    'heap: 'call,
+    'plan: 'call,
+    'brand: 'call,
+{
     if raw_frame.is_null() {
         return PROTOCOL_FAILURE;
     }

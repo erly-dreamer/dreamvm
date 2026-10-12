@@ -53,7 +53,7 @@ use super::{lowered_fixture_module, production_plan};
 ))]
 #[test]
 fn cold_counter_run_yields_after_effects_and_resumes_after_scope_retirement() {
-    const CALLS: i64 = 20_000;
+    const CALLS: i32 = 20_000;
 
     let mut bifs = BifTable::new();
     bifs.extend_process_bif_resolver();
