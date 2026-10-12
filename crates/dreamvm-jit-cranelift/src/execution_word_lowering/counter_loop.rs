@@ -1968,3 +1968,146 @@ const _: () = {
     assert!(COUNTER_BOUNDARY_STOP_BEFORE_SOURCE == 1);
     assert!(COUNTER_BOUNDARY_CANONICAL_BASE == 2);
 };
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use cranelift_codegen::settings;
+    use cranelift_module::default_libcall_names;
+    use cranelift_object::object::{
+        Object as _, ObjectSection as _, ObjectSymbol as _, RelocationTarget, SymbolKind,
+    };
+    use cranelift_object::{ObjectBuilder, ObjectModule};
+    use dreamvm_bif_erlang::BifTable;
+    use dreamvm_ir::{DreamModule, lower};
+    use dreamvm_loader::parse_beam;
+    use dreamvm_native_code::{
+        AbiVersion, ArtifactFunctionSymbol, ArtifactKeyDigest, NativeFunctionIdentity,
+        NativeFunctionRole,
+    };
+
+    use super::*;
+
+    fn fixture() -> (DreamModule, BifTable) {
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
+            .expect("committed counters fixture parses");
+        let module = lower(&representation, &bifs).expect("committed counters fixture lowers");
+        (module, bifs)
+    }
+
+    #[test]
+    fn real_counter_loop_emits_role_bound_entry_body_thunk_and_relocations() {
+        let (module, bifs) = fixture();
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 2
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "add_loop")
+            })
+            .expect("subsys_counters contains add_loop/2");
+        let subtract = bifs
+            .lookup("erlang", "-", 2)
+            .expect("canonical integer subtraction BIF");
+        let draft = lower_counter_loop(&module, function, subtract)
+            .expect("real maintained whole counter loop lowers");
+        draft
+            .verify_source_receipts(&module)
+            .expect("actual source debits, polls, and loop receipts join");
+        cranelift_codegen::verify_function(
+            &draft.context.func,
+            &cranelift_codegen::settings::Flags::new(settings::builder()),
+        )
+        .expect("actual generated loop CLIF verifies");
+
+        let identity = function.entry.0;
+        let artifact = ArtifactKeyDigest::new([0x43; 32]);
+        let identities = [
+            NativeFunctionIdentity::new(identity, NativeFunctionRole::ScopedCounterLoopEntry),
+            NativeFunctionIdentity::new(identity, NativeFunctionRole::ScopedCounterLoopBody),
+            NativeFunctionIdentity::new(
+                identity,
+                NativeFunctionRole::ScopedCounterLoopCallExtThunk,
+            ),
+        ];
+        let symbols = identities
+            .map(|identity| ArtifactFunctionSymbol::new(artifact, identity).linker_name());
+        let isa = cranelift_native::builder()
+            .expect("native test target")
+            .finish(cranelift_codegen::settings::Flags::new(settings::builder()))
+            .expect("native test ISA");
+        let mut object = ObjectModule::new(
+            ObjectBuilder::new(isa, "counter-loop-fixture", default_libcall_names())
+                .expect("actual object builder"),
+        );
+        object.per_function_section(true);
+        let plan = emit_prepared_counter_loop_definitions(
+            &mut object,
+            draft,
+            &symbols[0],
+            &symbols[1],
+            &symbols[2],
+            AbiVersion::new(3, 2),
+        )
+        .expect("closed selected entry, body, and CallExt thunk");
+        assert_eq!(plan.entry(), 0);
+
+        let bytes = object.finish().emit().expect("real counter object emits");
+        let file = cranelift_object::object::File::parse(bytes.as_slice())
+            .expect("counter object is a parseable ELF object");
+        let definitions = [
+            file.symbol_by_name(&symbols[0])
+                .expect("entry role has one emitted object symbol"),
+            file.symbol_by_name(&symbols[1])
+                .expect("body role has one emitted object symbol"),
+            file.symbol_by_name(&symbols[2])
+                .expect("thunk role has one emitted object symbol"),
+        ];
+        for definition in &definitions {
+            assert!(definition.is_definition());
+            assert_eq!(definition.kind(), SymbolKind::Text);
+        }
+        assert_eq!(definitions[0].name(), Ok(symbols[0].as_str()));
+        assert_eq!(definitions[1].name(), Ok(symbols[1].as_str()));
+        assert_eq!(definitions[2].name(), Ok(symbols[2].as_str()));
+
+        let mut actual_edges = BTreeSet::new();
+        for (source_index, source) in definitions.iter().enumerate() {
+            let section = file
+                .section_by_index(source.section_index().expect("definition text section"))
+                .expect("role symbol section exists");
+            let source_end = source
+                .address()
+                .checked_add(source.size())
+                .expect("symbol extent fits");
+            for (offset, relocation) in section.relocations() {
+                if offset < source.address() || offset >= source_end {
+                    continue;
+                }
+                let RelocationTarget::Symbol(target_index) = relocation.target() else {
+                    panic!("closed counter edge targets a symbol");
+                };
+                let target = file
+                    .symbol_by_index(target_index)
+                    .expect("local relocation target symbol exists");
+                actual_edges.insert((
+                    symbols[source_index].clone(),
+                    target.name().expect("target symbol name").to_owned(),
+                ));
+            }
+        }
+        assert_eq!(
+            actual_edges,
+            BTreeSet::from([
+                (symbols[0].clone(), symbols[1].clone()),
+                (symbols[1].clone(), symbols[2].clone()),
+            ]),
+            "entry and body direct calls must resolve to their declared local roles"
+        );
+    }
+}
