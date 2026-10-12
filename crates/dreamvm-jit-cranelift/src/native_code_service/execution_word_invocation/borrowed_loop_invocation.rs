@@ -9,8 +9,8 @@ use crate::execution_word_lowering::borrowed_loop_entry_adapter::{
     BorrowedLoopCodePrefix, BorrowedLoopFramePrefix, BorrowedLoopRuntimePrefix,
 };
 use dreamvm_interp::{
-    NativeBorrowedLoopExit, NativeBorrowedLoopInvocationOutput,
-    NativeBorrowedLoopSourceReceipt, NativeBorrowedLoopStep, NativeLocalCallEntryMode,
+    NativeBorrowedLoopExit, NativeBorrowedLoopInvocationOutput, NativeBorrowedLoopSourceReceipt,
+    NativeBorrowedLoopStep, NativeLocalCallEntryMode,
 };
 use dreamvm_ir::{FrameState, Register};
 use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion, NativeExecutionProduct};
@@ -42,12 +42,13 @@ thread_local! {
 }
 
 #[cfg(test)]
-pub(super) fn borrowed_loop_observation_reset() {
+pub(in crate::native_code_service) fn borrowed_loop_observation_reset() {
     OBSERVATION.set(BorrowedLoopObservation::default());
 }
 
 #[cfg(test)]
-pub(super) fn borrowed_loop_observation_snapshot() -> BorrowedLoopObservation {
+pub(in crate::native_code_service) fn borrowed_loop_observation_snapshot() -> BorrowedLoopObservation
+{
     OBSERVATION.get()
 }
 
@@ -248,7 +249,7 @@ pub(super) fn enter_in_scope(
 }
 
 extern "C" fn call_ext_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>(
-    runtime: *mut BorrowedLoopRuntimePrefix<'runtime>,
+    runtime: *const BorrowedLoopRuntimePrefix<'runtime>,
     code: *const BorrowedLoopCodePrefix<'code>,
     frame: *mut BorrowedLoopFramePrefix<'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>,
     ordinal: u32,
@@ -304,7 +305,7 @@ extern "C" fn call_ext_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatc
 }
 
 extern "C" fn boundary_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>(
-    runtime: *mut BorrowedLoopRuntimePrefix<'runtime>,
+    runtime: *const BorrowedLoopRuntimePrefix<'runtime>,
     code: *const BorrowedLoopCodePrefix<'code>,
     frame: *mut BorrowedLoopFramePrefix<'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>,
     ordinal: u32,
@@ -378,11 +379,11 @@ extern "C" fn boundary_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatc
 }
 
 unsafe fn checked_contexts<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>(
-    runtime: *mut BorrowedLoopRuntimePrefix<'runtime>,
+    runtime: *const BorrowedLoopRuntimePrefix<'runtime>,
     code: *const BorrowedLoopCodePrefix<'code>,
     frame: *mut BorrowedLoopFramePrefix<'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>,
 ) -> Option<(
-    &'runtime mut BorrowedLoopRuntimePrefix<'runtime>,
+    &'runtime BorrowedLoopRuntimePrefix<'runtime>,
     &'code BorrowedLoopCodePrefix<'code>,
     &'frame mut BorrowedLoopFramePrefix<'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>,
 )> {
@@ -392,7 +393,7 @@ unsafe fn checked_contexts<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'h
     // SAFETY: generated entry receives these pointers only from the local Rust
     // stack prefixes constructed by enter_in_scope. Null checks reject invalid
     // machine values before forming references.
-    let (runtime, code, frame) = unsafe { (&mut *runtime, &*code, &mut *frame) };
+    let (runtime, code, frame) = unsafe { (&*runtime, &*code, &mut *frame) };
     let expected_runtime = AbiHeader::new(
         AbiKind::RUNTIME_CTX,
         AbiVersion::new(3, 4),

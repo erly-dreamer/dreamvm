@@ -18,7 +18,7 @@ use dreamvm_native_statepoint::BorrowedLoopPlan;
 /// the sealed source plan; the source receipt and Small shadows are in frame.
 pub(crate) type BorrowedLoopCallExtHelper =
     for<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan> extern "C" fn(
-        *mut BorrowedLoopRuntimePrefix<'runtime>,
+        *const BorrowedLoopRuntimePrefix<'runtime>,
         *const BorrowedLoopCodePrefix<'code>,
         *mut BorrowedLoopFramePrefix<'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>,
         u32,
@@ -27,7 +27,7 @@ pub(crate) type BorrowedLoopCallExtHelper =
 /// Uncommon publication callback for a stopped or refused source.
 pub(crate) type BorrowedLoopBoundaryHelper =
     for<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan> extern "C" fn(
-        *mut BorrowedLoopRuntimePrefix<'runtime>,
+        *const BorrowedLoopRuntimePrefix<'runtime>,
         *const BorrowedLoopCodePrefix<'code>,
         *mut BorrowedLoopFramePrefix<'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>,
         u32,
