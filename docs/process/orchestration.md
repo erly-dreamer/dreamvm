@@ -272,6 +272,14 @@ a material gain, provided correctness and regression evidence support it.
 Keep the original experimental threshold and result visible; a design win
 does not establish the broader performance recovery goal.
 
+For source-bound native loop work, name the canonical IR action transfers in
+the brief. Asking only for symbolic roles lets an author rebuild incomplete
+clobber and frame rules. Fresh Luna review catches that gap and capability
+escape; keep both with Luna. Reserve bounded Sol review for the join between
+generated capacity checks, original allocation refusal and slot ownership.
+Require a concrete checkpoint after that join is settled instead of another
+round of general source inspection.
+
 Do not delegate interpretation of project instructions, final architecture, or
 integration responsibility. The primary maintainer reads governing documents,
 adjudicates conflicting findings, and verifies the combined result.
