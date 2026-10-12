@@ -294,9 +294,9 @@ length and all children before copying any root, then drops the reader at the
 call boundary.
 
 A bounded rooted semantic pair requalifies its canonical roots on each advance.
-Comparison advances within one scheduler slice may share a scoped loan over the
-same immutable owner source, including descendant projection and nonmoving root
-fulfillment. The loan retains no root slices: each advance or fulfillment
+Direct lexical and scheduler comparison slices may share one scoped loan over
+the same immutable owner source, including descendant projection and nonmoving
+root fulfillment. The loan retains no root slices: each advance or fulfillment
 rebuilds and checks its current roles, slots, payloads, generation, and VM wire
 identity, then drops those views before the holder root vector can change.
 Descendant admission does not replace either canonical root; a required holder

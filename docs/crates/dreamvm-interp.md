@@ -2334,6 +2334,16 @@ source and destination remain in the canonical holder, and refusal restores
 the same admission. Semantic transactions that can move storage retain their
 complete-root inventory.
 
+Direct selected resident-operand equality and ordering keep one scoped
+RegionSet semantic-pair loan across bounded advances and synchronous
+descendant-root fulfillment. Before each advance or fulfillment, the
+interpreter rebuilds the current root view from the holder. Term requalifies the
+lease, exact lexical module capability, root roles, pending need and VM wire
+identity. Those views end before the holder reserves or binds another root.
+The reader and its private projection cache drop before Service, Ready, error,
+collection or scheduler yield. This retains the original cursor and work
+receipts while avoiding repeated source opening within that bounded slice.
+
 Selected ETS hashing can finish a resident tuple containing two canonical atoms
 through an owner-qualified lexical projection before acquiring graph semantic
 work. The term owner supplies the same exact hash stream and work charge; the

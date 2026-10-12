@@ -4766,6 +4766,12 @@ root-service receipt handling. Allocation and capacity requests keep their
 existing pending retry boundary, and terminal work is charged after any
 root-service receipts.
 
+The process-slot zero-charge root-admission count is shared with direct
+selected lexical equality and ordering callbacks. Both paths use the same
+counter owned by the run loop, so root service in one path consumes the same
+slot-wide bound used by the other. The run loop resets it only when admitting
+the next process slot.
+
 When one Values task needs both corresponding resident children, the adapter
 reserves two adjacent nil tail slots before resolving either child through the
 same heap authority. It resolves left then right and binds both roles in one
