@@ -84894,6 +84894,10 @@ fn with_lexical_operand<P: SchedulingPolicy, R>(
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "register bounds retain the interpreter's canonical move-only error inline"
+)]
 fn resident_lexical_word<P: SchedulingPolicy>(
     op: &Operand,
     process: &ProcessImpl<P>,
@@ -84921,6 +84925,10 @@ fn resident_lexical_word<P: SchedulingPolicy>(
     }
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "lexical projection keeps the interpreter's canonical move-only error inline"
+)]
 fn selected_operand_small<P: SchedulingPolicy>(
     op: &Operand,
     process: &ProcessImpl<P>,
@@ -84940,6 +84948,10 @@ fn selected_operand_small<P: SchedulingPolicy>(
     })
 }
 
+#[allow(
+    clippy::result_large_err,
+    reason = "lexical projection keeps the interpreter's canonical move-only error inline"
+)]
 fn selected_exact_probe<P: SchedulingPolicy>(
     op: &Operand,
     process: &ProcessImpl<P>,
