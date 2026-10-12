@@ -128,6 +128,18 @@ refusal remains after the taken guard and follows the original request and
 resume path. Non-Small decrement and overflow exit before that source; prior
 effects remain completed once.
 
+Successful `Allocate` capacity checks may use a term-owner-issued scalar
+snapshot and the owner's exact shared saturating predicate. The snapshot is
+valid only within the uninterrupted original slot loan. Capacity success does
+not clear sticky pressure. A predicate miss enters the original, already-paid
+Allocate operation at that source, preserving its live hint, capacity request,
+pressure and preemptible refusal without another debit or poll. Before any
+CallExt or exit, publish the original physical frame, canonical roots, stack,
+live hint and source phase. Refresh the snapshot and live hint after the
+complete canonical CallExt and postlude. No snapshot survives collection,
+yield or owner transfer; scalar stack accounting does not replace physical
+frame reconstruction.
+
 ### Qualification and stop condition
 
 Use the maintained real counter fixture and pinned OTP result. The focused
