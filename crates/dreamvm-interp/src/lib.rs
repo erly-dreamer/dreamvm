@@ -87008,10 +87008,10 @@ mod tests {
             .unwrap()
             .vm_identity_domain()
             .clone();
-        let portable = lower_test_module(
-            dreamvm_test_fixtures::fixture_bytes("map_ops_test"),
-            &BifTable::new(),
-        );
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let portable =
+            lower_test_module(dreamvm_test_fixtures::fixture_bytes("map_ops_test"), &bifs);
         let activated_compound_index = portable
             .literal_image
             .indices()
@@ -87051,7 +87051,7 @@ mod tests {
         // The cold comparison may yield to reserve exact semantic capacity.
         // Its terminal cleanup retains that high-water storage for later pairs.
         let mut warm_workspace = PreparedLexicalSemanticWorkspace::new();
-        let mut read_used_this_lease = false;
+        let mut read_used_this_lease;
         let mut warmed = false;
         for _ in 0..8 {
             read_used_this_lease = false;
@@ -87270,7 +87270,7 @@ mod tests {
             activated_compound_index,
         )));
         let mut mixed_compound_workspace = PreparedLexicalSemanticWorkspace::new();
-        let mut mixed_compound_read = false;
+        let mut mixed_compound_read;
         let mut warmed_mixed = false;
         for _ in 0..8 {
             mixed_compound_read = false;
