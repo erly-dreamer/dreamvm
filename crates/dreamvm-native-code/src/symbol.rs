@@ -38,6 +38,12 @@ pub enum NativeFunctionRole {
     ScopedTermControlBody = 10,
     /// Sole local thunk calling the runtime-installed operation pointer.
     ScopedTermControlOperationThunk = 11,
+    /// Borrowed-loop entry that establishes the original owner loan.
+    BorrowedNativeLoopEntry = 18,
+    /// Complete scalar/control loop body.
+    BorrowedNativeLoopBody = 19,
+    /// Canonical CallExt boundary thunk for the borrowed loop.
+    BorrowedNativeLoopCallExtBoundary = 20,
 }
 
 impl NativeFunctionRole {
@@ -175,6 +181,9 @@ mod tests {
             NativeFunctionRole::FusedBody,
             NativeFunctionRole::FusedEntry,
             NativeFunctionRole::FusedTail,
+            NativeFunctionRole::BorrowedNativeLoopEntry,
+            NativeFunctionRole::BorrowedNativeLoopBody,
+            NativeFunctionRole::BorrowedNativeLoopCallExtBoundary,
         ];
         let names: BTreeSet<_> = roles
             .into_iter()

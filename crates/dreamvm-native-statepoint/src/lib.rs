@@ -3603,8 +3603,8 @@ pub fn verify_statepoint_schema<'execution>(
 mod tests {
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{
-        BsMatchProofGap, DreamModule, FrameTransfer, Instruction, InternalSiteProofGap, Operand,
-        lower,
+        BsMatchProofGap, DreamModule, FrameState, FrameTransfer, Instruction, InternalSiteProofGap,
+        ModuleValue, Operand, lower,
     };
     use dreamvm_loader::parse_beam;
 
@@ -4858,5 +4858,74 @@ mod tests {
             blocker,
             StatepointSchemaBlocker::MissingExceptionTrace { .. }
         )));
+    }
+
+    #[test]
+    fn borrowed_loop_plan_binds_real_counter_fixture_and_symbolic_tail() {
+        let bifs = BifTable::new();
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
+            .expect("committed counter fixture parses");
+        let module = lower(&repr, &bifs).expect("committed counter fixture lowers");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "add_loop")
+                    && function.arity == 2
+            })
+            .expect("fixture contains the recursive counter loop");
+
+        let plan = prepare_borrowed_loop_plan(&module, function, &bifs)
+            .expect("real counter loop is within the closed borrowed-loop grammar");
+        let shape = plan.shape();
+        assert_eq!(shape.arity, 2);
+        assert_eq!(shape.count_argument, 1);
+        assert_eq!(shape.frame_slots, 2);
+        match plan.sites()[shape.effect_call as usize].operation {
+            BorrowedLoopOperation::CallExt {
+                arity: 3,
+                module: module_atom,
+                function: function_atom,
+            } => {
+                assert_eq!(
+                    module.atom(module_atom).map(|atom| atom.as_str()),
+                    Some("counters")
+                );
+                assert_eq!(
+                    module.atom(function_atom).map(|atom| atom.as_str()),
+                    Some("add")
+                );
+            }
+            operation => panic!("unexpected effect operation: {operation:?}"),
+        }
+        let decrement = plan.sites()[shape.small_decrement as usize];
+        assert!(
+            matches!(
+                decrement.operation,
+                BorrowedLoopOperation::SmallSubtract {
+                    bif: BorrowedLoopBif::ErlangSubtract,
+                    left: Register::Y(0),
+                    right: BorrowedLoopOperand::Literal(ModuleValue::Small(1)),
+                    destination: Register::X(1),
+                    live: 0,
+                }
+            ),
+            "unexpected decrement source fact: {:?}",
+            decrement.operation
+        );
+        assert_eq!(
+            decrement.registers_before.value(Register::Y(0)),
+            BorrowedLoopValue::Counter
+        );
+        assert_eq!(
+            plan.tail_arguments()[usize::from(shape.count_argument)],
+            BorrowedLoopValue::CounterMinusOne
+        );
+        assert_eq!(
+            plan.sites()[shape.deallocate as usize].post_frame,
+            FrameState::NoFrame
+        );
     }
 }

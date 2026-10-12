@@ -35,16 +35,17 @@ pub enum BorrowedLoopRejection {
 }
 
 /// Exact admitted guard family.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BorrowedLoopGuard {
     /// Exact equality, with the source failure edge retained separately.
-    ExactEquality,
+    ExactEquality = 0,
     /// Integer type guard.
-    IsInteger,
+    IsInteger = 1,
     /// Signed greater-than-or-equal guard.
-    IsGreaterOrEqual,
+    IsGreaterOrEqual = 2,
     /// Signed less-than guard.
-    IsLessThan,
+    IsLessThan = 3,
 }
 
 /// Operand fact copied from the exact source instruction.
@@ -102,10 +103,11 @@ impl BorrowedLoopRegisterState {
 }
 
 /// Source-owned arithmetic BIF identity, independent of a VM-local BifRef.
+#[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BorrowedLoopBif {
     /// The canonical static `erlang:-/2` BIF.
-    ErlangSubtract,
+    ErlangSubtract = 0,
 }
 
 /// Exact local target for one source outcome.
@@ -641,7 +643,10 @@ fn prove_loop_shape(
         )
         .ok_or(BorrowedLoopRejection::Unsupported)?;
     let (guard_ordinal, count_argument, loop_entry, base_start) = entry_guard;
-    if loop_entry <= guard_ordinal || base_start <= guard_ordinal {
+    if u32::from(count_argument) >= function.arity
+        || loop_entry <= guard_ordinal
+        || base_start <= guard_ordinal
+    {
         return Err(BorrowedLoopRejection::Unsupported);
     }
     let base_return = sites
