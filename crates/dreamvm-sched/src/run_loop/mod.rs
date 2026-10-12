@@ -992,7 +992,11 @@ fn settle_restored_native_outcome(
 
 enum DispatcherSlotOutcome {
     Interpreter(Result<dreamvm_interp::ProcessWord, InterpError>),
-    Native(crate::SelectedNativeScopedRunResult, std::time::Duration),
+    Native(
+        crate::SelectedNativeScopedRunResult,
+        std::time::Duration,
+        u32,
+    ),
 }
 
 fn run_dispatcher_with_native_term_entry(
@@ -1035,7 +1039,11 @@ fn run_dispatcher_with_native_term_entry(
             )
         });
         if let Some(entered) = entered {
-            return DispatcherSlotOutcome::Native(entered, native_started.elapsed());
+            return DispatcherSlotOutcome::Native(
+                entered,
+                native_started.elapsed(),
+                dispatcher.slot_steps(),
+            );
         }
         // The original dispatcher and owner remain installed on decline. Let
         // ordinary dispatch execute the target entry, including any new cold
@@ -1097,7 +1105,11 @@ fn run_dispatcher_with_lazy_native_term_workspace<'ctx>(
             ),
             request,
         ) {
-            return DispatcherSlotOutcome::Native(entered, native_started.elapsed());
+            return DispatcherSlotOutcome::Native(
+                entered,
+                native_started.elapsed(),
+                dispatcher.slot_steps(),
+            );
         }
         // The Task workspace stays attached for the remainder of this
         // ordinary dispatcher turn, so later cold requests reuse the same
@@ -5076,6 +5088,7 @@ impl Scheduler {
             i32,
             bool,
             std::time::Duration,
+            u32,
         )> = None;
         let mut same_slot_incident: Option<crate::PendingSelectedSlotIncident> = None;
         let mut same_slot_native_settlement = None;
@@ -6966,6 +6979,9 @@ impl Scheduler {
                                 native_retirement.replace(Some((
                                     retirement,
                                     native_settlement.take().expect("published native outcome"),
+                                    resuming_slot
+                                        .as_ref()
+                                        .map_or(0, |state| state.5),
                                 )));
                                 break (
                                     Err(InterpError::Yielded {
@@ -7191,8 +7207,11 @@ impl Scheduler {
                                                             home_module.as_ref(),
                                                             &slot.env.bifs.bif_table,
                                                             Some(proc_ctx),
-                                                        );
-                                                        dispatcher.with_native_resume(
+                                                        )
+                                                        .with_slot_steps(resuming_slot
+                                                            .as_ref()
+                                                            .map_or(0, |state| state.5));
+                                                        let result = dispatcher.with_native_resume(
                                                             |dispatcher| {
                                                                 continuation.resume_in_scope(
                                                                     crate::SelectedNativeRunScope::with_dispatcher(
@@ -7203,7 +7222,8 @@ impl Scheduler {
                                                                     ),
                                                                 )
                                                             },
-                                                        )
+                                                        );
+                                                        (result, dispatcher.slot_steps())
                                                     },
                                                 ),
                                                 None => {
@@ -7212,8 +7232,11 @@ impl Scheduler {
                                                         home_module.as_ref(),
                                                         &slot.env.bifs.bif_table,
                                                         Some(&mut proc_ctx),
-                                                    );
-                                                    dispatcher.with_native_resume(|dispatcher| {
+                                                    )
+                                                    .with_slot_steps(resuming_slot
+                                                        .as_ref()
+                                                        .map_or(0, |state| state.5));
+                                                    let result = dispatcher.with_native_resume(|dispatcher| {
                                                         continuation.resume_in_scope(
                                                             crate::SelectedNativeRunScope::with_dispatcher(
                                                                 dispatcher,
@@ -7222,11 +7245,15 @@ impl Scheduler {
                                                                 Some(slot.identity_runtime_owner),
                                                             ),
                                                         )
-                                                    })
+                                                    });
+                                                    (result, dispatcher.slot_steps())
                                                 }
                                             };
-                                            context_native_result =
-                                                Some((result, native_started.elapsed()));
+                                            context_native_result = Some((
+                                                result.0,
+                                                native_started.elapsed(),
+                                                result.1,
+                                            ));
                                             let deleted_modules =
                                                 std::mem::take(&mut proc_ctx.deleted_modules);
                                             return (
@@ -7270,7 +7297,10 @@ impl Scheduler {
                                                         home_module.as_ref(),
                                                         &slot.env.bifs.bif_table,
                                                         Some(proc_ctx),
-                                                    );
+                                                    )
+                                                    .with_slot_steps(resuming_slot
+                                                        .as_ref()
+                                                        .map_or(0, |state| state.5));
                                                     match run_dispatcher_with_native_term_entry(
                                                         &mut dispatcher,
                                                         slot.env.native_executor.as_deref(),
@@ -7284,10 +7314,12 @@ impl Scheduler {
                                                         DispatcherSlotOutcome::Native(
                                                             result,
                                                             native_elapsed,
+                                                            slot_steps,
                                                         ) => {
                                                             context_native_result = Some((
                                                                 result,
                                                                 native_elapsed,
+                                                                slot_steps,
                                                             ));
                                                             Err(InterpError::Yielded {
                                                                 resume_ip: interp.ip,
@@ -7302,7 +7334,10 @@ impl Scheduler {
                                                 home_module.as_ref(),
                                                 &slot.env.bifs.bif_table,
                                                 Some(&mut proc_ctx),
-                                            );
+                                            )
+                                            .with_slot_steps(resuming_slot
+                                                .as_ref()
+                                                .map_or(0, |state| state.5));
                                             match run_dispatcher_with_lazy_native_term_workspace(
                                                 &mut dispatcher,
                                                 slot.env.native_executor.as_deref(),
@@ -7318,10 +7353,12 @@ impl Scheduler {
                                                 DispatcherSlotOutcome::Native(
                                                     result,
                                                     native_elapsed,
+                                                    slot_steps,
                                                 ) => {
                                                     context_native_result = Some((
                                                         result,
                                                         native_elapsed,
+                                                        slot_steps,
                                                     ));
                                                     Err(InterpError::Yielded {
                                                         resume_ip: interp.ip,
@@ -7356,7 +7393,9 @@ impl Scheduler {
                             );
                         }
 
-                        if let Some((result, native_elapsed)) = context_native_result.take() {
+                        if let Some((result, native_elapsed, slot_steps)) =
+                            context_native_result.take()
+                        {
                             operand_materialization_elapsed += native_elapsed;
                             let (outcome, retirement) = result.into_parts();
                             let step = selected_native_step_from_outcome(task, outcome);
@@ -7386,6 +7425,7 @@ impl Scheduler {
                                     native_settlement
                                         .take()
                                         .expect("published native context outcome"),
+                                    slot_steps,
                                 )));
                                 break (
                                     Err(InterpError::Yielded {
@@ -9253,6 +9293,17 @@ impl Scheduler {
                     if let Some(seat) = gc_retry_seat.take() {
                         slot.pending_profile_events.restore_gc_retry_seat(seat);
                     }
+                    let slot_steps = native_step
+                        .borrow()
+                        .as_ref()
+                        .map(|request| request.slot_steps())
+                        .or_else(|| {
+                            native_retirement
+                                .borrow()
+                                .as_ref()
+                                .map(|(_, _, steps)| *steps)
+                        })
+                        .unwrap_or_else(|| resuming_slot.as_ref().map_or(0, |state| state.5));
                     next_same_slot.replace(Some((
                         erl_pid.clone(),
                         active_kernel.schedule_resident_address(),
@@ -9262,6 +9313,7 @@ impl Scheduler {
                             .as_ref()
                             .map_or(std::time::Duration::ZERO, |state| state.4)
                             + slot_elapsed.unwrap_or_default(),
+                        slot_steps,
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
@@ -9298,6 +9350,7 @@ impl Scheduler {
                         task.interp.fcalls,
                         schedule_trace_armed,
                         prior_elapsed + slot_elapsed.unwrap_or_default(),
+                        resuming_slot.as_ref().map_or(0, |state| state.5),
                     )));
                     restore_origin.set(true);
                     return (RunResult::Yielded(erl_pid), post_effect);
@@ -11102,6 +11155,7 @@ impl Scheduler {
                     assert!(matches!(&driven, Ok(Some(_))));
                     let scope = process_accounting.enter();
                     let started = std::time::Instant::now();
+                    continuation.5 = request.slot_steps();
                     let (fcalls, outcome) = kernel
                         .drive_native_local_call(
                             &continuation.0,
@@ -11121,7 +11175,9 @@ impl Scheduler {
                     same_slot = Some(continuation);
                     continue;
                 }
-                if let Some((retirement, outcome)) = native_retirement.borrow_mut().take() {
+                if let Some((retirement, outcome, _slot_steps)) =
+                    native_retirement.borrow_mut().take()
+                {
                     assert!(matches!(&driven, Ok(Some(_))));
                     if let Err(incident) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retirement)))

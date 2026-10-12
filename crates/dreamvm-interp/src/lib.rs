@@ -58706,6 +58706,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self
     }
 
+    /// Seed the exact source-step count carried by a resumed scheduler slot.
+    ///
+    /// This is used by the scheduler when a synchronous native boundary
+    /// restores the same slot with a new Dispatcher. A fresh scheduler slot
+    /// keeps the default zero count.
+    #[doc(hidden)]
+    pub fn with_slot_steps(mut self, steps: u32) -> Self {
+        self.slot_steps = steps;
+        self
+    }
+
+    /// Read the exact source-step count for a same-slot continuation.
+    #[doc(hidden)]
+    pub fn slot_steps(&self) -> u32 {
+        self.slot_steps
+    }
+
     fn selected_operand_class(&self, operand: &Operand) -> Result<LexicalTermClass, InterpError> {
         let terms = self
             .proc_ctx
