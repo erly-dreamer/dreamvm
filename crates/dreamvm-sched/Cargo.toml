@@ -40,6 +40,8 @@ beam = [
 
     "dreamvm-test-harness/runtime",
 ]
+# Private whole-counter-loop entry joining under the existing dispatcher loan.
+scoped-term-control-jit = ["beam", "dreamvm-interp/scoped-term-control-jit"]
 # Test-only race-window fault injection (HOP 8). Forwards to the resources module
 # plus the process-crate stage hook so the retained stage, status, wake, and
 # ingest delay seams exist. OFF by default. The shipped scheduler hot path is
