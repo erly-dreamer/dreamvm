@@ -201,6 +201,7 @@ pub use selected_native_entry::{
 #[doc(hidden)]
 pub use selected_native_entry::{
     NativePreparedCallExtOutcome, NativePreparedCountersAddScope,
+    NativePreparedEffectLoopOutcome, NativePreparedEffectLoopSourceReceipt,
     with_native_prepared_counters_add_scope,
 };
 
