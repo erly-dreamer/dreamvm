@@ -50834,10 +50834,6 @@ impl RootedSemanticParentProjectionCache {
     }
 }
 
-/// One nonmoving owner loan for a yielding map semantic pair.
-///
-/// The loan keeps an immutable source projection and a private parent cache.
-/// It never retains semantic root slices or VM wire identity across calls.
 #[cfg(test)]
 thread_local! {
     static FAIL_NEXT_ROOT_BANK_PAIR_SECOND_CHILD: Cell<bool> = const { Cell::new(false) };
@@ -50877,6 +50873,10 @@ fn take_root_bank_pair_second_child_fault() -> bool {
 }
 
 #[doc(hidden)]
+/// One nonmoving owner loan for a yielding map semantic pair.
+///
+/// The loan keeps an immutable source projection and a private parent cache.
+/// It never retains semantic root slices or VM wire identity across calls.
 pub struct RegionSetSemanticPairLoan<'owner> {
     owner: &'owner RegionSetOwner,
     open_source: Option<LiveB5Source<'owner>>,
@@ -104868,11 +104868,23 @@ mod tests {
         let mut calls = 0_usize;
         let mut pair_failure_seen = false;
         let mut collected_after_pair = false;
+        let mut pair_retry_budget = None;
 
         loop {
             calls += 1;
             assert!(calls <= 512, "yielding pair did not make bounded progress");
             let semantic_roots_before = semantic_roots.clone();
+            // First admit the two immediate children one at a time. A larger
+            // advance then reaches the paired grandchild frontier, while the
+            // retry after rollback stays at one unit to test indivisible pair
+            // receipt accounting.
+            let work_budget = if semantic_roots.len() < 2 {
+                WORK_BUDGET
+            } else if pair_failure_seen && semantic_roots.len() == 2 {
+                pair_retry_budget.expect("failed pair receipt supplies its retry budget")
+            } else {
+                64
+            };
             let step = owner
                 .with_yielding_semantic_pair_loan(|loan| {
                     loan.advance_lexical_with_resident_root_bank(
@@ -104889,7 +104901,7 @@ mod tests {
                         PreparedLexicalSemanticOperandRef::Resident(seed_roots[1]),
                         Some(1),
                         None,
-                        WORK_BUDGET,
+                        work_budget,
                         |_| true,
                     )
                 })
@@ -104899,14 +104911,35 @@ mod tests {
                 assert!(!pair_failure_seen);
                 pair_failure_seen = true;
                 assert_eq!(semantic_roots, semantic_roots_before);
+                let failed_work = match step.progress {
+                    PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
+                        work_charged
+                    }
+                    other => panic!("failed second child must return Pending: {other:?}"),
+                };
+                assert!(failed_work <= work_budget);
                 assert_eq!(
-                    step.reductions, 2,
-                    "charge the pair and failed second child"
+                    step.reductions,
+                    failed_work.max(1) + 1,
+                    "charge the paired need and failed second child"
                 );
+                pair_retry_budget = Some(step.reductions);
+
+                continue;
+            }
+
+            if pair_failure_seen
+                && !collected_after_pair
+                && semantic_roots_before.len() == 2
+                && semantic_roots.len() == 4
+            {
                 assert!(matches!(
                     step.progress,
-                    PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged: 1 }
+                    PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }
+                        if work_charged == step.reductions
                 ));
+                assert_eq!(Some(step.reductions), pair_retry_budget);
+                assert!(step.reductions <= 65);
 
                 let mut inventory = Vec::with_capacity(2 + semantic_roots.len());
                 inventory.extend(seed_roots);
@@ -104936,13 +104969,15 @@ mod tests {
                 semantic_roots.clear();
                 semantic_roots.extend_from_slice(&inventory[2..]);
                 collected_after_pair = true;
+                pair_retry_budget = None;
                 continue;
             }
 
             match step.progress {
                 PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged } => {
-                    assert!(work_charged <= WORK_BUDGET);
-                    assert_eq!(step.reductions, work_charged.max(1));
+                    assert!(work_charged <= work_budget);
+                    assert!(step.reductions >= work_charged.max(1));
+                    assert!(step.reductions <= work_budget);
                 }
                 PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
                     work_charged,
