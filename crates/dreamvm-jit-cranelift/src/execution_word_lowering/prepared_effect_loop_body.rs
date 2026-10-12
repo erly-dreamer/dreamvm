@@ -71,6 +71,95 @@ pub(crate) struct PreparedEffectLoopBodyDraft {
     pub(crate) boundary_call: Inst,
 }
 
+/// Entry wrapper with the product graph's one direct local body edge.
+pub(crate) struct PreparedEffectLoopEntryDraft {
+    pub(crate) context: Context,
+    pub(crate) body_call: Inst,
+}
+
+/// Local boundary thunk. The one indirect call that reaches Rust is confined
+/// to this definition rather than repeated from the generated body.
+pub(crate) struct PreparedEffectLoopBoundaryDraft {
+    pub(crate) context: Context,
+    pub(crate) callout_call: Inst,
+}
+
+pub(crate) fn lower_prepared_effect_loop_entry() -> PreparedEffectLoopEntryDraft {
+    let mut context = Context::new();
+    context.func.signature.call_conv = CallConv::SystemV;
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 3]);
+    context.func.signature.returns.push(AbiParam::new(I32));
+
+    let mut frontend = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let params = builder.block_params(entry).to_vec();
+    let placeholder = builder.ins().iconst(I64, 0);
+    let body_signature = builder.func.import_signature({
+        let mut signature = Signature::new(CallConv::SystemV);
+        signature.params.extend([AbiParam::new(I64); 3]);
+        signature.returns.push(AbiParam::new(I32));
+        signature
+    });
+    let body_call = builder
+        .ins()
+        .call_indirect(body_signature, placeholder, &params);
+    let result = builder.inst_results(body_call)[0];
+    builder.ins().return_(&[result]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    PreparedEffectLoopEntryDraft { context, body_call }
+}
+
+pub(crate) fn lower_prepared_effect_loop_boundary() -> PreparedEffectLoopBoundaryDraft {
+    let mut context = Context::new();
+    context.func.signature.call_conv = CallConv::SystemV;
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 2]);
+    context.func.signature.returns.push(AbiParam::new(I32));
+
+    let mut frontend = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
+    let entry = builder.create_block();
+    builder.append_block_params_for_function_params(entry);
+    builder.switch_to_block(entry);
+    let params = builder.block_params(entry);
+    let runtime = params[0];
+    let frame = params[1];
+    let callout = builder.ins().load(
+        I64,
+        MemFlagsData::trusted(),
+        runtime,
+        offset_of!(PreparedEffectLoopRuntimePrefix, callout) as i32,
+    );
+    let callout_signature = builder.func.import_signature({
+        let mut signature = Signature::new(CallConv::SystemV);
+        signature.params.push(AbiParam::new(I64));
+        signature.returns.push(AbiParam::new(I32));
+        signature
+    });
+    let callout_call = builder
+        .ins()
+        .call_indirect(callout_signature, callout, &[frame]);
+    let result = builder.inst_results(callout_call)[0];
+    builder.ins().return_(&[result]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    PreparedEffectLoopBoundaryDraft {
+        context,
+        callout_call,
+    }
+}
+
 /// Lower the exact bound plan into scalar CLIF blocks.
 ///
 /// Every branch follows a sealed source target. The source instruction is

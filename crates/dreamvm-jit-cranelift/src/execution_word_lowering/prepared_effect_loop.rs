@@ -192,8 +192,11 @@ pub(crate) fn prepared_effect_loop_layout_fingerprint() -> dreamvm_native_code::
     // The owner treats the maximum gc_live value as None. Callout kind values
     // are private ABI 2.1 values and zero remains the only continuation.
     digest.update(b"systemv;entry(runtime,code,frame)->i32\0");
+    digest.update(b"body(runtime,code,frame)->i32;boundary(runtime,frame)->i32\0");
+    digest.update(b"runtime.callout(frame)->u32\0");
     digest.update(u32::MAX.to_le_bytes());
     digest.update([0, 1, 2, 3, 4, 5]);
+    digest.update(b"frame:no-frame=0;open=slot-count\0");
     digest.update(b"one-step-per-source;standard-cost-fcalls-debit\0");
     digest.update(b"nonzero-owner-status-preserved;u32-max-is-protocol-failure\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())

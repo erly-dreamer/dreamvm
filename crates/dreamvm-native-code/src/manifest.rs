@@ -1062,7 +1062,7 @@ impl ArtifactManifest {
                         Some([
                             AbiLayout::new(48, 8),
                             AbiLayout::new(24, 4),
-                            AbiLayout::new(96, 8),
+                            AbiLayout::new(128, 8),
                         ]),
                     )
                 }
@@ -1888,7 +1888,7 @@ mod tests {
             AbiRequirement {
                 kind: AbiKind::NATIVE_FRAME,
                 minimum_version: version,
-                minimum_layout: AbiLayout::new(96, 8),
+                minimum_layout: AbiLayout::new(128, 8),
             },
             HELPER_CATALOG_VERSION,
             NativeHelper::COUNT as u32,
