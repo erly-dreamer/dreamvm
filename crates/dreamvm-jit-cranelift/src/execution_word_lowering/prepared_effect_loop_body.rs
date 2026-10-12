@@ -15,6 +15,7 @@ use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{AbiParam, Block, Inst, InstBuilder, MemFlagsData, Signature, Value};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use dreamvm_interp::{CostModel, StandardCost};
 use dreamvm_ir::{DreamModule, FrameState, Instruction, Operand, Register};
 use dreamvm_native_statepoint::{
     PreparedEffectLoopGuard, PreparedEffectLoopOperation, PreparedEffectLoopPlan,
@@ -22,7 +23,7 @@ use dreamvm_native_statepoint::{
 };
 use dreamvm_term::fixnum::FIXNUM_MIN;
 
-use super::{
+use super::prepared_effect_loop::{
     PreparedEffectLoopDraft, PreparedEffectLoopFramePrefix, PreparedEffectLoopRuntimePrefix,
 };
 
