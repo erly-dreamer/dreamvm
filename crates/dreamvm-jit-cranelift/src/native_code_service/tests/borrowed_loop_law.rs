@@ -4,7 +4,7 @@ use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
 use erly_etf::Term;
 use erly_symbols::Atom;
 
-fn run_boot_driver(scheduler: &mut Scheduler, pid: impl PartialEq, max_slots: usize) -> Term {
+fn run_boot_driver(scheduler: &mut Scheduler, pid: dreamvm_term::Pid, max_slots: usize) -> Term {
     for _ in 0..max_slots {
         match scheduler.run_one() {
             RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
@@ -148,8 +148,8 @@ fn real_boot_driver_preserves_append_and_cold_counter_loop_effects() {
         .atom_table()
         .intern("run")
         .expect("counter runner atom");
-    const WORKERS: i64 = 1;
-    const PER_WORKER: i64 = 20_000;
+    const WORKERS: i32 = 1;
+    const PER_WORKER: i32 = 20_000;
     let counter_entry = counter_scheduler
         .prepare_selected_direct_entry(run, &[Term::Integer(WORKERS), Term::Integer(PER_WORKER)])
         .expect("real subsys_counters runner entry");

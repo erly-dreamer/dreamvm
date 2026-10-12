@@ -3242,7 +3242,7 @@ mod tests {
         target_os = "linux",
         not(miri)
     ))]
-    #[path = "native_code_service/borrowed_loop_law.rs"]
+    #[path = "borrowed_loop_law.rs"]
     mod borrowed_loop_law;
 
     fn plan() -> Arc<VmNativeTextPlan> {
