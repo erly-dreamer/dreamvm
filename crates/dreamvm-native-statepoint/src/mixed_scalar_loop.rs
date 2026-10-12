@@ -14,9 +14,10 @@ use thiserror::Error;
 use crate::integer_recursion_initialization::{
     IntegerRecursionInitializationRejection, prove_term_control_initialization,
 };
+use crate::term_control::prepare_mixed_scalar_term_control_plan;
 use crate::{
     InitializedIntegerWords, TermControlFlow, TermControlOperation, TermControlPlan,
-    TermControlRejection, prepare_term_control_plan,
+    TermControlRejection,
 };
 
 /// Small operation family a later JIT may lower after proving runtime values
@@ -195,7 +196,8 @@ pub fn prepare_mixed_scalar_loop_plan(
     module: &DreamModule,
     function: &FunctionIr,
 ) -> Result<MixedScalarLoopPlan, MixedScalarLoopRejection> {
-    let term_control = prepare_term_control_plan(module, function).map_err(map_term_rejection)?;
+    let term_control =
+        prepare_mixed_scalar_term_control_plan(module, function).map_err(map_term_rejection)?;
     let execution = term_control.execution();
     let binding = execution
         .bind(module)
@@ -462,7 +464,7 @@ fn map_initialization_rejection(
 #[cfg(test)]
 mod tests {
     use dreamvm_bif_erlang::BifTable;
-    use dreamvm_ir::{Register, lower};
+    use dreamvm_ir::{Operand, Register, lower};
     use dreamvm_loader::parse_beam;
 
     use super::*;
@@ -495,6 +497,12 @@ mod tests {
         {
             let module = fixture_module(fixture);
             let function = function(&module, function_name, 2);
+            if fixture == "callext_bif_loop" {
+                assert!(matches!(
+                    crate::prepare_term_control_plan(&module, function),
+                    Err(TermControlRejection::Unsupported)
+                ));
+            }
             let plan = prepare_mixed_scalar_loop_plan(&module, function)
                 .expect("generic mixed scalar and CallExt source shape");
             assert_eq!(

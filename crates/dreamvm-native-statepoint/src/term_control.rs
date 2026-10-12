@@ -186,6 +186,26 @@ pub fn prepare_term_control_plan(
     module: &DreamModule,
     function: &FunctionIr,
 ) -> Result<TermControlPlan, TermControlRejection> {
+    prepare_term_control_plan_inner(module, function, false)
+}
+
+/// Build the mixed-loop source plan, which additionally permits the exact
+/// source-bound `IsLt` scalar guard used by maintained positive-count loops.
+/// The scoped term-control product continues to use
+/// [`prepare_term_control_plan`] and therefore retains its older operation
+/// vocabulary.
+pub(crate) fn prepare_mixed_scalar_term_control_plan(
+    module: &DreamModule,
+    function: &FunctionIr,
+) -> Result<TermControlPlan, TermControlRejection> {
+    prepare_term_control_plan_inner(module, function, true)
+}
+
+fn prepare_term_control_plan_inner(
+    module: &DreamModule,
+    function: &FunctionIr,
+    mixed_scalar_is_lt: bool,
+) -> Result<TermControlPlan, TermControlRejection> {
     let facts = module
         .analyze_function(function)
         .map_err(|_| TermControlRejection::Semantic)?;
@@ -313,7 +333,7 @@ pub fn prepare_term_control_plan(
             }
             Instruction::IsInteger { .. } => Some(TermControlOperation::IsInteger),
             Instruction::IsGe { .. } => Some(TermControlOperation::IsGe),
-            Instruction::IsLt { .. } => Some(TermControlOperation::IsLt),
+            Instruction::IsLt { .. } if mixed_scalar_is_lt => Some(TermControlOperation::IsLt),
             Instruction::GcBif2 { .. } => Some(TermControlOperation::GcBif2),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(TermControlOperation::ExactEqualityGuard)
