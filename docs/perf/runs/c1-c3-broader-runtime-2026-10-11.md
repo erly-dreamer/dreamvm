@@ -1581,3 +1581,55 @@ do not establish meaningful structural CPU recovery. The completion design is
 retained with no material regression. Full harness output, perf CSVs, manifests,
 and saved binaries remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-optimistic-semantic-pair-mix-screen-41b30fb0f-20261012/`.
+
+### Resident semantic-pair reader screen, 2026-10-12
+
+This follow-on compared the saved normal release at source
+`41b30fb0f6cc589bc58631c0a6f9df9d8ef46d0c` (binary SHA-256
+`e1bed0be39e491ca7d9048d2b7ca668750c115e002344c045703632fb30c612b`, Build ID
+`b0e9aba5e1529a8c52949dc2b1d62e66c6fb98fe`) with the candidate at source
+`0637a706c6e2058860815d3c5d18e7e154294b65` (binary SHA-256
+`6efa8475361643cb6bf36c9eea5cea556c8d8b405004858e970dd73111fbef0f`, Build ID
+`2a8f60a22c92f254bfad1858269dc308940f7a59`). Both used the default release
+profile and features, with `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` unset.
+
+Three paired invocations used CPU 2, `ROUNDS=1`, `SCHEDULERS=1`, in
+baseline/candidate, candidate/baseline, baseline/candidate order. The tracked
+`scripts/perf-macro.sh` SHA-256 is
+`50394c0700dd808ccd2805c1d84c53d7f36cb1d1225e66aff0058373b3c81a0f`; the
+external forwarding wrapper SHA-256 is
+`1d9aca77bf9e3a0478dea7b829c6401228d09667320f477e365d0e3b764d535a`. It
+recorded whole-command `task-clock:u`, `cycles:u`, and `instructions:u` for
+the exact DREAM `mix compile --verbose` rebuild and no-op commands. Negative
+values mean lower candidate counters relative to baseline.
+
+| Workload and counter | Pair 1 | Pair 2 | Pair 3 | Paired median | Range |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rebuild task-clock | -3.34% | -3.00% | -3.23% | -3.23% | -3.34% to -3.00% |
+| Rebuild cycles | -3.39% | -2.98% | -3.26% | -3.26% | -3.39% to -2.98% |
+| Rebuild instructions | -1.81% | -1.83% | -1.81% | -1.81% | -1.83% to -1.81% |
+| No-op task-clock | -1.69% | -1.39% | -0.70% | -1.39% | -1.69% to -0.70% |
+| No-op cycles | -1.89% | -1.58% | -0.72% | -1.58% | -1.89% to -0.72% |
+| No-op instructions | -1.10% | -1.13% | -1.10% | -1.10% | -1.13% to -1.10% |
+
+All six invocations passed the pinned OTP 29.0.5 and harness checks. Every
+rebuild matched the OTP-provisioned application artifact set and expected
+source compile count. Each no-op compiled no source and preserved its
+immediately preceding app manifest byte-for-byte. The boot proxy also exited
+successfully and remains a separate subject. The five focused tests listed in
+the preceding section passed after the slot-count continuity change. The
+interpreter and scheduler library/test Clippy check passed with
+`scoped-term-control-jit,test-observability` and `-D warnings`. Sol reviewed
+the loan custody, and fresh Luna reviewed the final counter continuity fix.
+This small screen shows lower counters
+and no material regression; it sets no gain threshold. It does not establish
+a broad performance claim or whole-workspace acceptance.
+
+Harness output, raw perf CSVs, manifests and saved binaries remain outside Git
+under
+`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-mix-screen-0637a706c-20261012/`
+and the saved candidate directory named for the same source. The focused test
+log is under
+`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-continuity-nextest-ab82f1e9d-20261012/`;
+the final Clippy log is under
+`/home/devuser/dream-main-disk/tmp/luna-semantic-pair-final-clippy-0637a706c-20261012/`.

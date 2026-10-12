@@ -472,9 +472,14 @@ before the holder root vector grows. When budget remains, a fulfilled root
 returns to advance without reopening the source. The loan ends when `Pending`
 returns, so it does not cross a scheduler yield or collection. After
 collection, roots and publication-relative identities are refreshed, and the
-next external resume opens a new loan. The direct interpreter path is separate
-and remains the target for analogous work. This source boundary does not
-isolate the cost of a source open or establish expected savings.
+next external resume opens a new loan. Direct interpreter comparison now
+likewise retains one reader through synchronous descendant-root service,
+preserving lexical capability checks and the cumulative slot admission bound.
+The normal-release paired Mix screen measures 3.23 percent lower rebuild CPU
+and 1.39 percent lower no-op CPU against its immediate predecessor, with lower
+instruction counts. This is a useful operation-boundary improvement, not
+recovery of the historical ceiling or attribution of all comparison cost.
+See the [measured screen](runs/c1-c3-broader-runtime-2026-10-11.md).
 
 Completed comparison roles also retain the identity needed for DAG memoization.
 The pair table records `Active` and `Done` object-locus pairs; rooted resident
