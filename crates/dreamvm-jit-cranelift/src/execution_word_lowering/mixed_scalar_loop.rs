@@ -1348,16 +1348,9 @@ pub(crate) fn emit_prepared_mixed_scalar_loop_definitions(
         .block_params(block)
         .try_into()
         .map_err(|_| MixedScalarLoopLoweringError::Semantic)?;
-    let geometry = abi::mixed_scalar_loop_prefix_geometry();
-    let callback = builder.ins().load(
-        I64,
-        MemFlagsData::trusted(),
-        parameters[0],
-        offset(geometry.site)?,
-    );
     let call = builder
         .ins()
-        .call_indirect(helper_signature, callback, &parameters[1..]);
+        .call_indirect(helper_signature, parameters[0], &parameters[1..]);
     let result = builder.inst_results(call)[0];
     builder.ins().return_(&[result]);
     builder.seal_all_blocks();
