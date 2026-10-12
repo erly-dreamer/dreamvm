@@ -252,7 +252,6 @@ pub(super) struct NativeLocalCallState {
     resume: u64,
     source: InstructionSource,
     observed: u64,
-    observed_trace_pattern_generation: u64,
     paid: Option<u32>,
     returned_x_clobber: bool,
 }
@@ -706,8 +705,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 .sessions_with_call_memory
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != 0;
-        let observed_trace_pattern_generation =
-            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
         drop(sessions);
         if call_routes
             || profiles
@@ -755,7 +752,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             resume: 0,
             source,
             observed,
-            observed_trace_pattern_generation,
             paid: None,
             returned_x_clobber: false,
         });
@@ -1933,10 +1929,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
     NativeLocalCallContextLoan<'loan, 'dispatch, 'heap, P>
 {
-    pub(super) fn publish_slot_steps(&mut self, steps: u32) {
-        self.dispatcher.slot_steps = steps;
-    }
-
     pub(super) fn dispatch_term_operation(
         &mut self,
         source: InstructionSource,

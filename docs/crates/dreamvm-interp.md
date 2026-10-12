@@ -3198,9 +3198,17 @@ one-shot output retains only the original pending control or paid return
 request until generated exit hands it to Task. Direct source normalization
 follows sealed original marker and jump edges, polls before effects, and
 deopts at debugger-bearing markers. The invocation counts actual direct,
-operation and repeated-point attempts against the original slot step cap and
+operation and repeated-point attempts against an invocation-local step cap and
 uses the original yield strategy and allocation-pressure observation. No
 qualification is retained across an invocation boundary.
+
+The scoped term invocation starts its own attempt count at zero and enforces
+the same numerical cap within that invocation. Same-slot Dispatcher carry
+preserves interpreter-accounted prefix progress across dispatcher recreation,
+but scoped term attempts are not published into that carried count. The cap is
+therefore not cumulative across ordinary and scoped-native execution. Treat
+that accounting as an invocation-local bound; cumulative per-slot accounting
+across both paths remains unqualified.
 
 Dispatcher-backed resumption uses the slot's existing `ProcessBifCtx` and its
 current dispatch owner. Term and lexical operations take short sequential
