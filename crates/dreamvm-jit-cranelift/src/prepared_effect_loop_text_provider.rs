@@ -322,9 +322,9 @@ mod tests {
             .emit(&module, 1 << 20)
             .expect("closed object and manifest emit");
 
-        let definitions = artifact.manifest.definitions();
+        let definitions = artifact.artifact.manifest.definitions();
         assert_eq!(definitions.len(), 3);
-        assert_eq!(artifact.manifest.relocations().len(), 2);
+        assert_eq!(artifact.artifact.manifest.relocations().len(), 2);
         let entry = definitions
             .iter()
             .find(|definition| {
@@ -347,17 +347,23 @@ mod tests {
         assert_eq!(body.local_contexts(), &[callout.identity()]);
         assert!(callout.local_contexts().is_empty());
         assert_eq!(
-            artifact.manifest.relocations()[0].source(),
+            artifact.artifact.manifest.relocations()[0].source(),
             entry.identity()
         );
-        assert_eq!(artifact.manifest.relocations()[0].target(), body.identity());
-        assert_eq!(artifact.manifest.relocations()[1].source(), body.identity());
         assert_eq!(
-            artifact.manifest.relocations()[1].target(),
+            artifact.artifact.manifest.relocations()[0].target(),
+            body.identity()
+        );
+        assert_eq!(
+            artifact.artifact.manifest.relocations()[1].source(),
+            body.identity()
+        );
+        assert_eq!(
+            artifact.artifact.manifest.relocations()[1].target(),
             callout.identity()
         );
         assert_eq!(
-            artifact.manifest.key().dimensions().product,
+            artifact.artifact.manifest.key().dimensions().product,
             NativeExecutionProduct::PreparedBifEffectLoopAbi21
         );
         assert_eq!(
