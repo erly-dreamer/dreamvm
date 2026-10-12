@@ -41,6 +41,10 @@ settlement or mutation, and introduces no second owner. Another native loop
 proposal must remove repeated complete-operation qualification and scalar
 interpreter crossings before extending coverage. ABI 3.0 below retains its
 existing default-off contract; rejection of ABI 3.3 grants it no promotion.
+The fresh complete-loop contract is selected separately in
+[ADR 0056](../../decisions/0056-complete-borrowed-native-loops.md), behind the
+direct default-off `borrowed-loop-jit` feature. It does not activate this ABI
+3.0 experiment. Implementation and qualification remain open.
 
 ## Entry and helper ABI
 

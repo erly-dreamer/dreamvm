@@ -654,7 +654,8 @@ live X arguments. It ends before settlement, result installation, full
 dispatch postlude, collection or handoff. It copies no argument words and
 adds no owner ledger. This is a structural hypothesis; existing whole-row
 profiles do not isolate the current reader opens or attribute a likely gain
-to this boundary.
+to this boundary. The failed mixed screen bundled the term product and does
+not establish a standalone whole-row gain for the reader loan.
 
 The retained three-iteration law proves result, CallExt debit and guard
 failure, but not generated activity on maintained rows, moving X/Y roots,
@@ -707,14 +708,17 @@ Small projection without an explicit reason. Reacquire after effects only
 under the same qualified owner. Hoist immutable source facts, while retaining
 the exact dynamic owner, generation, successor and once-only effect gates.
 
-Before another product contract, use the unchanged counter source to show the
-intended call shape: Small decrement and logical loop control stay generated,
-and hot helper crossings occur only at genuine canonical effect boundaries.
-Unsupported arithmetic retains exact unpaid fallback, and frame batching
-needs its own proof rather than an assumed cost benefit. A bounded real law
-can distinguish this shape without a permanent event framework. Only then
-repeat the maintained whole-row CPU gate. The profile motivates this boundary;
-its sampled shares neither predict savings nor prove the redesign is feasible.
+The selected [complete borrowed-loop contract](../decisions/0056-complete-borrowed-native-loops.md)
+asks whether one original Dispatcher loan can carry a source cursor and
+proven Small values across pure operations, with generated arithmetic and
+same-entry control instead of per-source callbacks. It requires exact
+allocation/refusal behavior, physical-root materialization, and once-only
+effect custody. The original register and root inventory remains the only
+term authority. The `borrowed-loop-jit` owning feature isolates this product
+from the older ABI 3.0 experiment. The contract is accepted for bounded
+implementation, with no qualification or predicted savings. Implementation
+must pass the existing real-fixture laws and complete-row CPU gate before
+retention or promotion.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
