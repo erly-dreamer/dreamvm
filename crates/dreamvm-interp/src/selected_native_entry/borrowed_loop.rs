@@ -847,6 +847,22 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
             }
         }
         self.materialized_roles = materialized_roles;
+        // The materialized source map names the current generation of each
+        // live loop argument. A tail transfer may have permuted logical
+        // arguments before this write; once those values occupy roots labeled
+        // `LoopCarriedArgument(i)`, later exits must resolve that current
+        // label directly. Keep labels such as `EffectResult` distinct in the
+        // physical map, since a CallExt can overwrite another root afterward.
+        let count_argument = usize::from(self.plan.shape().count_argument);
+        for index in 0..self.plan.shape().arity as usize {
+            if index == count_argument {
+                continue;
+            }
+            let current_role = BorrowedLoopValue::LoopCarriedArgument(index as u16);
+            if self.materialized_roles[..16 + usize::from(slots)].contains(&current_role) {
+                self.argument_bindings[index] = current_role;
+            }
+        }
         Ok(())
     }
 
