@@ -3500,6 +3500,12 @@ fn artifact_abi_requirements(
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
+        #[cfg(feature = "scoped-term-control-jit")]
+        NativeExecutionProduct::ScopedCounterLoopAbi32 => {
+            crate::execution_word_lowering::counter_loop_entry_adapter::
+                counter_loop_provider_requirements()
+        }
+        #[cfg(not(feature = "scoped-term-control-jit"))]
         NativeExecutionProduct::ScopedCounterLoopAbi32 => {
             return Err(ArtifactObjectError::UnsupportedProduct(
                 NativeExecutionProduct::ScopedCounterLoopAbi32,
