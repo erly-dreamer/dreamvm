@@ -247,6 +247,17 @@ one backend borrow, including hidden source-opening helpers; reentering the
 current context would conflict with its `RefCell` loan. Review the actual
 producer and consumer before claiming a setup reduction.
 
+For the scoped semantic root-bank cut, a brief naming the complete operation
+and GC boundary lets Luna discover the lender and implement the join without
+an integrator-written patch plan. Fresh Luna review catches allocation and
+rollback distinctions. Bounded Sol review catches error-origin erasure when
+the consolidated driver merges admission, fulfillment and advance failures;
+Luna then repairs the mapping. Review the original outcome arms when replacing
+a multi-stage protocol, including error categories and attempted-work receipts.
+Migrate existing refusal laws to the new consumer rather than retaining tests
+that only exercise the removed handoff. Use a private test fault hook when the
+new ownership boundary intentionally removes an injectable callback.
+
 Review every outcome of a retained producer when extracting its consumer
 driver. Fresh Luna review catches a rooted-hash shortcut that handles only
 hash capacity and completion, omitting child-root and other workspace
