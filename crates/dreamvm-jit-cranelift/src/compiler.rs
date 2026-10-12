@@ -733,6 +733,17 @@ enum ArtifactCallConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 enum ArtifactEmissionRecipe {
+    PreparedEffectLoopEntry {
+        entry_label: u32,
+        body: NativeFunctionIdentity,
+    },
+    PreparedEffectLoopBody {
+        entry_label: u32,
+        callout: NativeFunctionIdentity,
+    },
+    PreparedEffectLoopCallout {
+        entry_label: u32,
+    },
     TermEntry {
         entry_label: u32,
         body: NativeFunctionIdentity,
@@ -1199,6 +1210,9 @@ impl ArtifactEmissionRecipe {
             Self::TermEntry { .. }
             | Self::TermBody { .. }
             | Self::TermThunk { .. }
+            | Self::PreparedEffectLoopEntry { .. }
+            | Self::PreparedEffectLoopBody { .. }
+            | Self::PreparedEffectLoopCallout { .. }
             | Self::IntegerBody { .. }
             | Self::IntegerEntryWrapper { .. }
             | Self::Ordinary { .. }
@@ -1491,6 +1505,9 @@ fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>>
         ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
+        | ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
+        | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. }
+        | ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
         | ArtifactEmissionRecipe::Ordinary { .. }
         | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -1667,13 +1684,19 @@ impl ArtifactModuleBindingArena {
             let signature = match &definition.recipe {
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
-                | ArtifactEmissionRecipe::TermThunk { .. } => {
+                | ArtifactEmissionRecipe::TermThunk { .. }
+                | ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
+                | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. }
+                | ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. } => {
                     let mut signature = module_backend.make_signature();
                     signature.call_conv = CallConv::SystemV;
                     let (pointers, scalars) = match definition.recipe {
                         ArtifactEmissionRecipe::TermEntry { .. } => (3, 0),
                         ArtifactEmissionRecipe::TermBody { .. } => (4, 1),
                         ArtifactEmissionRecipe::TermThunk { .. } => (4, 3),
+                        ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
+                        | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. } => (3, 0),
+                        ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. } => (2, 0),
                         _ => unreachable!(),
                     };
                     signature
@@ -2965,6 +2988,9 @@ fn lower_artifact_definition(
         ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
+        | ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
+        | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. }
+        | ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. }
         | ArtifactEmissionRecipe::IntegerBody { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => {
             Err(ArtifactObjectError::IncompatibleRecipe {
@@ -3474,6 +3500,12 @@ fn artifact_abi_requirements(
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
+        #[cfg(feature = "prepared-effect-loop-jit")]
+        NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
+            crate::execution_word_lowering::prepared_effect_loop::
+                prepared_effect_loop_provider_requirements()
+        }
+        #[cfg(not(feature = "prepared-effect-loop-jit"))]
         NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
             return Err(ArtifactObjectError::PreparedEffectLoopUnavailable);
         }
@@ -16894,6 +16926,9 @@ mod tests {
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
                 | ArtifactEmissionRecipe::TermThunk { .. }
+                | ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. }
+                | ArtifactEmissionRecipe::PreparedEffectLoopBody { .. }
+                | ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. }
                 | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
                 | ArtifactEmissionRecipe::Ordinary { .. }
                 | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -18967,6 +19002,11 @@ mod tests {
                     ArtifactEmissionRecipe::TermEntry { .. } => "term-entry",
                     ArtifactEmissionRecipe::TermBody { .. } => "term-body",
                     ArtifactEmissionRecipe::TermThunk { .. } => "term-thunk",
+                    ArtifactEmissionRecipe::PreparedEffectLoopEntry { .. } => "effect-loop-entry",
+                    ArtifactEmissionRecipe::PreparedEffectLoopBody { .. } => "effect-loop-body",
+                    ArtifactEmissionRecipe::PreparedEffectLoopCallout { .. } => {
+                        "effect-loop-callout"
+                    }
                     ArtifactEmissionRecipe::IntegerBody { .. } => "integer-body",
                     ArtifactEmissionRecipe::IntegerEntryWrapper { .. } => "integer-wrapper",
                 });
@@ -20146,5 +20186,8 @@ mod tests {
 
 #[path = "integer_text_provider.rs"]
 pub(crate) mod integer_text_provider;
+#[cfg(feature = "prepared-effect-loop-jit")]
+#[path = "prepared_effect_loop_text_provider.rs"]
+pub(crate) mod prepared_effect_loop_text_provider;
 #[path = "term_text_provider.rs"]
 pub(crate) mod term_text_provider;

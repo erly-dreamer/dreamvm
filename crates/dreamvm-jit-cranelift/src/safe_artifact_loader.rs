@@ -4375,6 +4375,22 @@ fn load_parts_with_hooks(
                 return Err(SafeArtifactLoadError::TermProductCommitment);
             }
         }
+        #[cfg(feature = "prepared-effect-loop-jit")]
+        NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
+            use crate::execution_word_lowering::prepared_effect_loop::{
+                prepared_effect_loop_layout_fingerprint, prepared_effect_loop_provider_requirements,
+            };
+            let (_, layout) = manifest
+                .key()
+                .prepared_bif_effect_loop_fingerprints()
+                .map_err(|_| SafeArtifactLoadError::PreparedEffectLoopUnavailable)?;
+            if layout != prepared_effect_loop_layout_fingerprint()
+                || manifest.abi() != prepared_effect_loop_provider_requirements()
+            {
+                return Err(SafeArtifactLoadError::PreparedEffectLoopUnavailable);
+            }
+        }
+        #[cfg(not(feature = "prepared-effect-loop-jit"))]
         NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
             return Err(SafeArtifactLoadError::PreparedEffectLoopUnavailable);
         }

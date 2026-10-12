@@ -324,6 +324,10 @@ impl PreparedEffectLoopDraft {
     pub(crate) const fn effect_bif(&self) -> BifRef {
         self.effect_bif
     }
+
+    pub(crate) fn into_parts(self) -> (PreparedEffectLoopPlan, BifRef) {
+        (self.plan, self.effect_bif)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
