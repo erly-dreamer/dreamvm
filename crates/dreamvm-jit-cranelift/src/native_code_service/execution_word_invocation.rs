@@ -23,12 +23,25 @@ pub(super) use borrowed_loop_invocation::{
 };
 
 #[cfg(all(test, feature = "borrowed-loop-jit"))]
+use dreamvm_interp::NativeLocalCallEntryRefusal;
+#[cfg(all(test, feature = "borrowed-loop-jit"))]
+use dreamvm_native_statepoint::BorrowedLoopValue;
+
+#[cfg(all(test, feature = "borrowed-loop-jit"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(in crate::native_code_service) struct BorrowedLoopObservation {
     pub generated_entries: u64,
+    pub last_entry_status: Option<u32>,
+    pub call_ext_attempts: u64,
+    pub last_call_ext: Option<(u32, u32)>,
+    pub last_call_ext_failure: Option<(u32, u32, Option<NativeLocalCallEntryRefusal>)>,
+    pub last_call_ext_owner_stage: Option<(u32, u8)>,
+    pub last_call_ext_materialize_detail: Option<(u32, u8, Option<u8>, Option<BorrowedLoopValue>)>,
     pub call_ext_completions: u64,
     pub budget_exits: u64,
     pub call_ext_retirements: u64,
+    pub boundary_attempts: u64,
+    pub last_boundary: Option<(u32, u32, u32)>,
 }
 
 /// Construct a fresh lifecycle owner and its weak selected executor per VM.

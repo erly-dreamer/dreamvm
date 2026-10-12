@@ -7,6 +7,11 @@ runtime leases. Its source commitment supplies compiler proof input only;
 runtime owner materialization and actual generated behavior remain separate
 qualification requirements. The existing ABI 3.0 one-slot plan is unchanged.
 
+Loop-cycle roles distinguish an original entry argument from a value carried
+between iterations. The plan seals the complete backedge argument vector as a
+simultaneous transfer from the prior cycle. Unsupported or unresolved transfer
+roles reject plan construction instead of relying on runtime alias guesses.
+
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose

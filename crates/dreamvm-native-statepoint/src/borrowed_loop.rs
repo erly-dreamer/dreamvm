@@ -67,6 +67,12 @@ pub enum BorrowedLoopOperand {
 pub enum BorrowedLoopValue {
     /// One unchanged original function argument.
     Argument(u16),
+    /// The value of a non-counter argument carried by the current loop cycle.
+    ///
+    /// At the first cycle entry this resolves from the original function
+    /// argument. After a completed effect, it resolves through the sealed
+    /// tail transfer from the preceding cycle.
+    LoopCarriedArgument(u16),
     /// The current Small loop counter.
     Counter,
     /// The checked result of subtracting one from the Small counter.
@@ -285,8 +291,32 @@ impl BorrowedLoopPlan {
     }
 
     /// Alias roles passed to the next same-function entry.
+    ///
+    /// Each entry is evaluated against the same completed cycle state before
+    /// any next-cycle argument is installed. `LoopCarriedArgument(i)` reads
+    /// the prior cycle's logical argument binding.
     pub fn tail_arguments(&self) -> &[BorrowedLoopValue] {
         &self.tail_arguments
+    }
+
+    /// Value role for an argument at the original function entry.
+    pub fn entry_argument_role(&self, index: u16) -> Option<BorrowedLoopValue> {
+        if u32::from(index) >= self.shape.arity {
+            return None;
+        }
+        Some(if index == self.shape.count_argument {
+            BorrowedLoopValue::Counter
+        } else {
+            BorrowedLoopValue::Argument(index)
+        })
+    }
+
+    /// Sealed source role used to initialize one argument after the backedge.
+    ///
+    /// All returned roles are evaluated against the completed prior cycle
+    /// before any next-cycle argument is installed.
+    pub fn backedge_argument_role(&self, index: u16) -> Option<BorrowedLoopValue> {
+        self.tail_arguments.get(usize::from(index)).copied()
     }
 
     /// Requested retained heap payload, including spare plan capacity.
@@ -811,7 +841,7 @@ fn prove_register_roles(
         let role = if index == u32::from(shape.count_argument) {
             BorrowedLoopValue::Counter
         } else {
-            BorrowedLoopValue::Argument(index as u16)
+            BorrowedLoopValue::LoopCarriedArgument(index as u16)
         };
         set_register_value(&mut registers, Register::X(index as u16), role)?;
     }
@@ -841,8 +871,26 @@ fn prove_register_roles(
             if value != BorrowedLoopValue::CounterMinusOne {
                 return Err(BorrowedLoopRejection::Unsupported);
             }
-        } else if value == BorrowedLoopValue::Unknown {
-            return Err(BorrowedLoopRejection::Unsupported);
+        } else {
+            match value {
+                BorrowedLoopValue::LoopCarriedArgument(source)
+                    if u32::from(source) < shape.arity && source != shape.count_argument => {}
+                BorrowedLoopValue::EffectResult => {}
+                BorrowedLoopValue::Literal(
+                    ModuleValue::Small(_) | ModuleValue::Atom(_) | ModuleValue::Nil,
+                ) => {}
+                // The selected runtime receipt carries the current counter,
+                // but does not retain the pre-decrement value as an argument
+                // binding. Refuse those transfers instead of deriving one.
+                BorrowedLoopValue::Argument(_)
+                | BorrowedLoopValue::LoopCarriedArgument(_)
+                | BorrowedLoopValue::Counter
+                | BorrowedLoopValue::CounterMinusOne
+                | BorrowedLoopValue::Literal(ModuleValue::Image(_))
+                | BorrowedLoopValue::Unknown => {
+                    return Err(BorrowedLoopRejection::Unsupported);
+                }
+            }
         }
         args.push(value);
     }
@@ -946,7 +994,7 @@ fn borrowed_loop_fingerprint(
     let execution_digest = term_control_execution_fingerprint(execution)
         .map_err(|_| BorrowedLoopRejection::Unsupported)?;
     let mut digest = Sha256::new();
-    digest.update(b"DREAM.borrowed-loop.plan.v1\0");
+    digest.update(b"DREAM.borrowed-loop.plan.v2\0");
     digest.update(execution_digest);
     for ordinal in [
         shape.entry_guard,
@@ -1088,6 +1136,10 @@ fn encode_value(digest: &mut sha2::Sha256, value: BorrowedLoopValue) {
     match value {
         BorrowedLoopValue::Argument(index) => {
             digest.update([0]);
+            digest.update(index.to_le_bytes());
+        }
+        BorrowedLoopValue::LoopCarriedArgument(index) => {
+            digest.update([6]);
             digest.update(index.to_le_bytes());
         }
         BorrowedLoopValue::Counter => digest.update([1]),

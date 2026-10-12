@@ -34,9 +34,17 @@ thread_local! {
     static OBSERVATION: std::cell::Cell<BorrowedLoopObservation> = const {
         std::cell::Cell::new(BorrowedLoopObservation {
             generated_entries: 0,
+            last_entry_status: None,
+            call_ext_attempts: 0,
+            last_call_ext: None,
+            last_call_ext_failure: None,
+            last_call_ext_owner_stage: None,
+            last_call_ext_materialize_detail: None,
             call_ext_completions: 0,
             budget_exits: 0,
             call_ext_retirements: 0,
+            boundary_attempts: 0,
+            last_boundary: None,
         })
     };
 }
@@ -75,6 +83,42 @@ fn observe_call_ext_completion() {
     });
 }
 
+fn observe_call_ext(
+    ordinal: u32,
+    status: u32,
+    failure_stage: u32,
+    refusal: Option<dreamvm_interp::NativeLocalCallEntryRefusal>,
+    owner_stage: Option<u8>,
+    materialize_detail: Option<(u8, Option<u8>, Option<BorrowedLoopValue>)>,
+) {
+    #[cfg(test)]
+    observe(|observation| {
+        observation.call_ext_attempts = observation.call_ext_attempts.saturating_add(1);
+        observation.last_call_ext = Some((ordinal, status));
+        observation.last_call_ext_failure =
+            (failure_stage != 0).then_some((ordinal, failure_stage, refusal));
+        observation.last_call_ext_owner_stage = owner_stage.map(|stage| (ordinal, stage));
+        observation.last_call_ext_materialize_detail =
+            materialize_detail.map(|(stage, register, role)| (ordinal, stage, register, role));
+    });
+    #[cfg(not(test))]
+    let _ = (
+        ordinal,
+        status,
+        failure_stage,
+        refusal,
+        owner_stage,
+        materialize_detail,
+    );
+}
+
+fn observe_entry_status(status: u32) {
+    #[cfg(test)]
+    observe(|observation| observation.last_entry_status = Some(status));
+    #[cfg(not(test))]
+    let _ = status;
+}
+
 fn observe_budget_exit() {
     #[cfg(test)]
     observe(|observation| {
@@ -87,6 +131,16 @@ fn observe_budget_retirement() {
     observe(|observation| {
         observation.call_ext_retirements = observation.call_ext_retirements.saturating_add(1);
     });
+}
+
+fn observe_boundary(ordinal: u32, exit_code: u32, status: u32) {
+    #[cfg(test)]
+    observe(|observation| {
+        observation.boundary_attempts = observation.boundary_attempts.saturating_add(1);
+        observation.last_boundary = Some((ordinal, exit_code, status));
+    });
+    #[cfg(not(test))]
+    let _ = (ordinal, exit_code, status);
 }
 
 /// Readiness is tied to one callable generation and the ABI 3.4 product.
@@ -209,6 +263,7 @@ pub(super) fn enter_in_scope(
                 (&mut frame as *mut BorrowedLoopFramePrefix<'_, '_, '_, '_, '_, '_>).cast(),
             )
         };
+        observe_entry_status(status);
         let output = frame.lender.take_output();
         Some((status, output))
     });
@@ -229,8 +284,7 @@ pub(super) fn enter_in_scope(
             SelectedNativeOutcome::ProtocolFailure { displaced: None }
         }
         (
-            STATUS_CONTINUE
-            | STATUS_DEOPT
+            STATUS_DEOPT
             | STATUS_BUDGET
             | STATUS_EPOCH
             | STATUS_REFUSED
@@ -243,9 +297,12 @@ pub(super) fn enter_in_scope(
             }
             SelectedNativeOutcome::ContinueBytecode
         }
+        // STATUS_CONTINUE is an internal callback result. The body consumes
+        // it to keep executing generated sources; it is never a completed
+        // entry result. Treat an escaped zero as a packet violation.
         _ => SelectedNativeOutcome::ProtocolFailure { displaced: None },
     };
-    Some(SelectedNativeScopedRunResult::new(outcome, None))
+    Some(SelectedNativeScopedRunResult::after_owner_restore(outcome))
 }
 
 extern "C" fn call_ext_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>(
@@ -254,11 +311,23 @@ extern "C" fn call_ext_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatc
     frame: *mut BorrowedLoopFramePrefix<'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>,
     ordinal: u32,
 ) -> u32 {
+    let mut failure_stage = 0u32;
+    let mut refusal = None;
+    #[cfg(feature = "test-observability")]
+    let mut owner_stage = None;
+    #[cfg(not(feature = "test-observability"))]
+    let owner_stage = None;
+    #[cfg(feature = "test-observability")]
+    let mut materialize_detail = None;
+    #[cfg(not(feature = "test-observability"))]
+    let materialize_detail = None;
     let result = catch_unwind(AssertUnwindSafe(|| unsafe {
         let Some((_runtime, code, frame)) = checked_contexts(runtime, code, frame) else {
+            failure_stage = 1;
             return STATUS_PROTOCOL_FAILURE;
         };
         let Some(site) = code.packet.sites().get(ordinal as usize).copied() else {
+            failure_stage = 2;
             return STATUS_PROTOCOL_FAILURE;
         };
         if site.ordinal != ordinal
@@ -266,9 +335,11 @@ extern "C" fn call_ext_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatc
             || !frame.lender.matches_borrowed_loop_plan(code.packet)
             || !valid_frame_roles(site, frame)
         {
+            failure_stage = 3;
             return STATUS_PROTOCOL_FAILURE;
         }
         let Some(receipt) = source_receipt(site, frame) else {
+            failure_stage = 4;
             return STATUS_PROTOCOL_FAILURE;
         };
         match frame.lender.call_ext(receipt) {
@@ -276,21 +347,45 @@ extern "C" fn call_ext_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatc
                 successor_ordinal,
                 receipt,
             }) => {
-                if site.success != Some(BorrowedLoopTarget::Site(successor_ordinal))
-                    || frame.set_entry_receipt(receipt).is_err()
-                {
+                if site.success != Some(BorrowedLoopTarget::Site(successor_ordinal)) {
+                    failure_stage = 5;
+                    return STATUS_PROTOCOL_FAILURE;
+                }
+                if frame.set_entry_receipt(receipt).is_err() {
+                    failure_stage = 6;
                     return STATUS_PROTOCOL_FAILURE;
                 }
                 observe_call_ext_completion();
                 STATUS_CONTINUE
             }
-            Ok(step) => retain_step(frame.lender, step),
-            Err(_) => STATUS_PROTOCOL_FAILURE,
+            Ok(step) => {
+                let status = retain_step(frame.lender, step);
+                if status == STATUS_PROTOCOL_FAILURE {
+                    failure_stage = 7;
+                }
+                status
+            }
+            Err(error) => {
+                refusal = Some(error);
+                failure_stage = 8;
+                #[cfg(feature = "test-observability")]
+                {
+                    owner_stage = frame.lender.last_call_ext_stage().map(|stage| stage as u8);
+                    if owner_stage == Some(7) {
+                        materialize_detail = frame
+                            .lender
+                            .last_call_ext_materialize_detail()
+                            .map(|(stage, register, role)| (stage as u8, register, role));
+                    }
+                }
+                STATUS_PROTOCOL_FAILURE
+            }
         }
     }));
-    match result {
+    let status = match result {
         Ok(status) => status,
         Err(payload) => {
+            failure_stage = 9;
             // SAFETY: the callback received the frame from the sealed generated
             // entry and is still within that synchronous invocation.
             let retained = unsafe {
@@ -301,7 +396,16 @@ extern "C" fn call_ext_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatc
             let _ = retained;
             STATUS_PROTOCOL_FAILURE
         }
-    }
+    };
+    observe_call_ext(
+        ordinal,
+        status,
+        failure_stage,
+        refusal,
+        owner_stage,
+        materialize_detail,
+    );
+    status
 }
 
 extern "C" fn boundary_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>(
@@ -363,7 +467,7 @@ extern "C" fn boundary_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatc
             Err(_) => STATUS_PROTOCOL_FAILURE,
         }
     }));
-    match result {
+    let status = match result {
         Ok(status) => status,
         Err(payload) => {
             // SAFETY: the callback received the frame from the sealed generated
@@ -375,7 +479,9 @@ extern "C" fn boundary_callback<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatc
             };
             STATUS_PROTOCOL_FAILURE
         }
-    }
+    };
+    observe_boundary(ordinal, exit_code, status);
+    status
 }
 
 unsafe fn checked_contexts<'runtime, 'code, 'frame, 'scope, 'loan, 'dispatch, 'heap, 'plan>(

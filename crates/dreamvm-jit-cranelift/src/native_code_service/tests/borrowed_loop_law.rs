@@ -11,7 +11,17 @@ fn run_boot_driver(scheduler: &mut Scheduler, pid: dreamvm_term::Pid, max_slots:
                 return dreamvm_etf::owned_to_etf(value).expect("normal fixture result");
             }
             RunResult::Exception(owner, error) if owner == pid => {
-                panic!("borrowed-loop fixture raised: {error:?}");
+                let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error else {
+                    panic!("borrowed-loop fixture raised: {error:?}");
+                };
+                let (class, flags, reason, stacktrace) = exception.into_parts();
+                let reason = dreamvm_etf::owned_to_etf(reason).expect("owned exception reason");
+                let stacktrace =
+                    dreamvm_etf::owned_to_etf(stacktrace).expect("owned exception stacktrace");
+                let observation = borrowed_loop_observation_snapshot();
+                panic!(
+                    "borrowed-loop fixture raised: class={class:?} flags={flags:?} reason={reason:?} stacktrace={stacktrace:?} observation={observation:?}"
+                );
             }
             RunResult::Exited(owner, reason, value) if owner == pid => {
                 panic!(
@@ -160,7 +170,7 @@ fn real_boot_driver_preserves_append_and_cold_counter_loop_effects() {
     assert_eq!(
         run_boot_driver(&mut counter_scheduler, counter_pid, 1_000_000),
         Term::Tuple(vec![
-            Term::Integer(WORKERS),
+            Term::SmallInteger(WORKERS as u8),
             Term::Integer(PER_WORKER),
             Term::Integer(WORKERS * PER_WORKER),
         ]),

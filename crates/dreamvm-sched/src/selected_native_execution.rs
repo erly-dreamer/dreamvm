@@ -518,6 +518,7 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
 pub struct SelectedNativeScopedRunResult {
     outcome: SelectedNativeOutcome,
     retirement: Option<Box<dyn SelectedNativeContinuation>>,
+    owner_restore_required: bool,
 }
 impl SelectedNativeScopedRunResult {
     /// Preserve nonretained original control until owner restoration.
@@ -528,15 +529,39 @@ impl SelectedNativeScopedRunResult {
         Self {
             outcome,
             retirement,
+            owner_restore_required: false,
         }
     }
+
+    /// Publish an outcome from a completed scoped invocation that has no
+    /// retained continuation, but must cross the original owner restoration
+    /// boundary before the scheduler settles it.
+    ///
+    /// This is used by synchronous borrowed execution after it publishes an
+    /// exact bytecode source or completes a canonical effect. For
+    /// `ContinueBytecode`, restoration resumes the original Dispatcher in the
+    /// same slot. Other outcomes are settled only after that restoration.
+    #[cfg(feature = "borrowed-loop-jit")]
+    pub fn after_owner_restore(outcome: SelectedNativeOutcome) -> Self {
+        debug_assert!(
+            !matches!(&outcome, SelectedNativeOutcome::Yield(_)),
+            "a retained yield must carry its continuation"
+        );
+        Self {
+            outcome,
+            retirement: None,
+            owner_restore_required: true,
+        }
+    }
+
     pub(crate) fn into_parts(
         self,
     ) -> (
         SelectedNativeOutcome,
         Option<Box<dyn SelectedNativeContinuation>>,
+        bool,
     ) {
-        (self.outcome, self.retirement)
+        (self.outcome, self.retirement, self.owner_restore_required)
     }
 }
 

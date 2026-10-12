@@ -6974,7 +6974,7 @@ impl Scheduler {
                                 .take()
                                 .expect("the admitted integer continuation remains pending");
                             let native_started = std::time::Instant::now();
-                            let (outcome, retirement) = task
+                            let (outcome, retirement, owner_restore_required) = task
                                 .with_optional_lexical_semantic_workspace(
                                     |process, workspace, _home| {
                                         continuation
@@ -6996,8 +6996,19 @@ impl Scheduler {
                             operand_materialization_elapsed += native_started.elapsed();
                             let step = selected_native_step_from_outcome(task, outcome);
                             native_settlement = Some(step);
-                            if retirement.is_some() || matches!(native_settlement,
-                                Some(crate::process_kernel::NativeStepOutcome::FrameworkPanic { .. } | crate::process_kernel::NativeStepOutcome::ProtocolFailure { displaced: Some(_) })) {
+                            if retirement.is_some()
+                                || owner_restore_required
+                                || matches!(
+                                    native_settlement,
+                                    Some(
+                                        crate::process_kernel::NativeStepOutcome::FrameworkPanic {
+                                            ..
+                                        } | crate::process_kernel::NativeStepOutcome::ProtocolFailure {
+                                            displaced: Some(_)
+                                        }
+                                    )
+                                )
+                            {
                                 native_retirement.replace(Some((
                                     retirement,
                                     native_settlement.take().expect("published native outcome"),
@@ -7426,10 +7437,11 @@ impl Scheduler {
                             context_native_result.take()
                         {
                             operand_materialization_elapsed += native_elapsed;
-                            let (outcome, retirement) = result.into_parts();
+                            let (outcome, retirement, owner_restore_required) = result.into_parts();
                             let step = selected_native_step_from_outcome(task, outcome);
                             debug_assert!(
                                 retirement.is_some()
+                                    || owner_restore_required
                                     || matches!(
                                         step,
                                         crate::process_kernel::NativeStepOutcome::Yield
@@ -7438,6 +7450,7 @@ impl Scheduler {
                             );
                             native_settlement = Some(step);
                             if retirement.is_some()
+                                || owner_restore_required
                                 || matches!(
                                     native_settlement,
                                     Some(
