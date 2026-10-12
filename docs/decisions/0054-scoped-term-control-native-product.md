@@ -258,6 +258,27 @@ change, error, or owner change ends the generated suffix and cannot replay an
 effect. No raw term word, term pointer, or independent root inventory crosses
 the helper ABI; the scalar count may cross only as an integer.
 
+The entry and body use the same three-pointer ABI 3.2 signature. Their
+runtime, code, and frame prefixes are derived from the owning Rust types and
+require 56, 48, and 64 bytes respectively, each aligned to eight bytes. The
+closed object has one checked Entry, one local Body, and one local
+CallExtThunk. Manifest v1 validates their exact same-source identities, two
+local relocations, and absence of materials or external imports. Emitted
+source receipts separately qualify the three bounded Body boundary calls and
+the thunk's single indirect call through the original lender callback; those
+indirect sites are not encoded as manifest relocations.
+
+The only raw prefix recovery and generated-entry transmute live in the private
+counter invocation bridge. The checked entry and sealed artifact qualify the
+three stack prefixes before calling generated text. Callback pointer recovery,
+prefix and plan checks, canonical dispatch, and scalar shadow refresh stay
+inside the synchronous call while the original lender remains borrowed. Rust
+panics are caught at that callback boundary and returned through the original
+one-shot escape holder. Once generated execution begins, callback errors and
+protocol mismatches retire the suffix as protocol failures; they never retry
+the whole function entry. A clean base escape materializes `NoFrame` and
+returns to ordinary bytecode for the original Move and Return.
+
 Before entry, capture the selected trace-pattern generation while holding the
 existing trace registry read guard, and drop that guard before generated
 execution or effects. Before each hidden same-entry CallOnly, compare the
