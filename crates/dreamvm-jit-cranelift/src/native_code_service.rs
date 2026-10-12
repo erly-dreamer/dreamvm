@@ -2235,9 +2235,8 @@ impl NativeCodeService {
         bifs: &BifTable,
         declaration: VmNativeTextPrebuildDeclaration,
     ) -> NativeTextRequest {
+        use crate::compiler::prepared_effect_loop_text_provider::PreparedEffectLoopTextProviderError;
         use crate::execution_word_lowering::prepared_effect_loop::PreparedEffectLoopError;
-        use crate::execution_word_lowering::prepared_effect_loop_text_provider::
-            PreparedEffectLoopTextProviderError;
 
         let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
             return self.inner.reject_invalid_source();

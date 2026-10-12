@@ -9,7 +9,7 @@ use crate::execution_word_lowering::prepared_effect_loop::{
     PreparedEffectLoopDraft, PreparedEffectLoopError, prepared_effect_loop_layout_fingerprint,
 };
 use crate::execution_word_lowering::prepared_effect_loop_body::{
-    PreparedEffectLoopBodyError, lower_prepared_effect_loop_body,
+    PreparedEffectLoopBodyDraft, PreparedEffectLoopBodyError, lower_prepared_effect_loop_body,
     lower_prepared_effect_loop_boundary, lower_prepared_effect_loop_entry,
 };
 use cranelift_codegen::ir::UserFuncName;
@@ -45,6 +45,7 @@ pub(crate) struct PreparedEffectLoopTextArtifactBuild {
     prepared: PreparedTextArtifactBuild,
     key: PersistentArtifactKey,
     draft: PreparedEffectLoopDraft,
+    body_draft: PreparedEffectLoopBodyDraft,
     source: dreamvm_ir::BeamSourceIdentity,
     entry: NativeFunctionIdentity,
     body: NativeFunctionIdentity,
@@ -75,6 +76,7 @@ impl PreparedEffectLoopTextArtifactBuild {
         use PreparedEffectLoopTextProviderError as Error;
 
         let draft = PreparedEffectLoopDraft::prepare(module, head, bif_table)?;
+        let body_draft = lower_prepared_effect_loop_body(module, &draft)?;
         runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
         runtime.bif_abi =
             crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
@@ -153,6 +155,7 @@ impl PreparedEffectLoopTextArtifactBuild {
             prepared,
             key,
             draft,
+            body_draft,
             source: module.metadata.source_identity,
             entry,
             body,
@@ -174,6 +177,7 @@ impl PreparedEffectLoopTextArtifactBuild {
             prepared,
             key,
             draft,
+            body_draft,
             source,
             entry,
             body,
@@ -205,7 +209,7 @@ impl PreparedEffectLoopTextArtifactBuild {
         let body_id = arena.definitions[&body].func_id;
         let callout_id = arena.definitions[&callout].func_id;
         let mut entry_draft = lower_prepared_effect_loop_entry();
-        let mut body_draft = lower_prepared_effect_loop_body(module, &draft)?;
+        let mut body_draft = body_draft;
         let mut callout_draft = lower_prepared_effect_loop_boundary();
 
         replace_placeholder_with_local_call(
