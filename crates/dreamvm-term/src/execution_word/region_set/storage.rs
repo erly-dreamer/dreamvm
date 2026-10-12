@@ -50642,6 +50642,10 @@ impl RegionSetSemanticPairLoan<'_> {
     ///
     /// The current module capability remains part of qualification, and the
     /// reader opened by an earlier advance remains private to this loan.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "fulfillment qualifies each exact source and pending role"
+    )]
     #[doc(hidden)]
     pub fn fulfill_lexical(
         &mut self,
