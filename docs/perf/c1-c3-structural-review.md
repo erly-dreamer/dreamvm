@@ -289,7 +289,7 @@ percentage of the entire recovery goal.
 
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
-| P0 | Complete synchronous operation and native CallExt/BIF boundaries | ADR 0056 missed the +S1 retention gate; its profile has runtime self costs without usable callers, and its source was deleted | Reassess the complete operation interface before another coverage or local tuning trial |
+| P0 | Complete synchronous operation and native CallExt/BIF boundaries | ADR 0056 missed the +S1 retention gate; its profile has runtime self costs without usable callers, and its source was deleted. ADR 0057 records a distinct prepared-BIF loop hypothesis for bounded evaluation | Qualify ADR 0057 actual invocation and retirement, then run its paired CPU gate |
 | P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
 | Addressed P1 | Historical code publication copied existing collections into each successor snapshot; current snapshots share unchanged buckets | Historical no-op/boot attribution and current changed-bucket source | Do not carry the full-copy mechanism forward as a current Mix cause; the residual Mix gap remains unresolved |
@@ -755,6 +755,25 @@ caller chains. Source and direct feature deletion is complete. The exact paired 
 [run record](runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12).
 Do not treat the design contract, focused law or partial CPU improvement as
 promotion or a reason to continue tuning this candidate.
+
+#### Current prepared-BIF loop evaluation
+
+[ADR 0057](../decisions/0057-prepared-bif-effects-in-native-loops.md) records
+a distinct, default-off evaluation behind the direct
+`prepared-effect-loop-jit` feature. **Question:** can a once-bound BIF-owned
+capability remove repeated generic argument projection and operation setup at
+each `CallExt`, while the generated scalar body runs the proven pure source
+steps? The original dispatcher still performs each dynamic `CallExt`, BIF
+cost and postlude. The original owner retains frame/root publication and
+retirement; generated source debits follow its sealed instruction order.
+No actual prepared invocation or CPU result is established yet. The law must
+prove generated activity, continuous canonical Ref custody through physical
+frame and tail transitions, and capability retirement before every root or
+owner handoff, with exact per-call effects and no replay across budget resume.
+A paired counter S1 improvement of at least 20% against the
+ordinary parent, with no material S4 or append regression, is only this local
+candidate gate; it does not close the broader pre-arc or pinned-OTP ceiling.
+The rejected ADR 0056 implementation and feature remain deleted.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
@@ -1287,22 +1306,27 @@ Deferring scaling measurements does not defer those ownership obligations.
 1. Keep the rejected [ADR 0056](../decisions/0056-complete-borrowed-native-loops.md)
    implementation deleted and its performance evidence in the run record. The
    +S1 complete-row CPU gate failed, and the bounded profile did not identify
-   usable callers. Do not run another candidate screen or recreate this
-   implementation without new decision-changing evidence.
-2. Reassess complete synchronous operations alongside compound comparison and
+   usable callers. Do not recreate that implementation.
+2. Evaluate the distinct bounded hypothesis in
+   [ADR 0057](../decisions/0057-prepared-bif-effects-in-native-loops.md) only
+   after its real invocation and retirement law proves generated activity,
+   continuous Ref-root custody and exact yield/resume behavior. Its direct
+   feature remains default-off, and the paired +S1 threshold is a local gate,
+   not closure of the pre-arc or pinned-OTP recovery ceiling.
+3. Reassess complete synchronous operations alongside compound comparison and
    message publication as active high-impact owners. The rejected engine's
    context and source-receipt self costs identify producer work to inspect,
    but do not attribute the ordinary runtime's inclusive cost or predict gains.
    Use current caller evidence to select complete boundaries and retain their
    existing correctness and ownership contracts.
-3. Apply current Mix callers to material writable, file-return, import and
+4. Apply current Mix callers to material writable, file-return, import and
    semantic boundaries. Identify actual replacement and refusal choices before
    another writer change; do not use old dominance percentages.
-4. Preserve the broader ETF and maintained workload qualifications. The full
+5. Preserve the broader ETF and maintained workload qualifications. The full
    binary-parser row and parts of the wider basket still need current
    qualification; an earlier deadline miss supplies no performance estimate
    or differing-answer proof.
-5. Reuse narrow behavioral and pinned-OTP evidence during implementation. Run
+6. Reuse narrow behavioral and pinned-OTP evidence during implementation. Run
    affected frozen workload rows when a meaningful boundary changes. Reserve
    integrated gate/nextest and final preflight for an acceptance candidate.
 
