@@ -270,6 +270,8 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
     arity: u32,
 ) -> PreparedEffectLoopEntry
 where
+    'dispatch: 'loan,
+    'heap: 'loan,
     'loan: 'scope,
     'dispatch: 'scope,
     'heap: 'scope,
@@ -392,6 +394,8 @@ extern "C" fn callout<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
     raw_frame: *mut (),
 ) -> u32
 where
+    'dispatch: 'loan,
+    'heap: 'loan,
     'loan: 'scope,
     'dispatch: 'scope,
     'heap: 'scope,
