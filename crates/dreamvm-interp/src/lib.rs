@@ -86956,6 +86956,41 @@ mod tests {
             })
         }
 
+        fn fulfill_semantic_root_request(
+            process: &mut Process,
+            module: &ActivatedExecutionModule,
+            heap: &mut dreamvm_gc::ProcessHeap,
+            lease: &dreamvm_term::SchedulerTermLease,
+            mut admission: LexicalSemanticRootAdmission,
+        ) {
+            let capability = module.lexical_semantic_capability();
+            let outcome = heap
+                .with_term_scope(|mut scope| {
+                    process.with_resident_lexical_semantic_root_slots(
+                        &mut admission,
+                        |generation, role, need, source, target| {
+                            scope.fulfill_nonmoving_lexical_map_update_resident_semantic_root(
+                                lease,
+                                &capability,
+                                source,
+                                generation,
+                                role,
+                                need,
+                                target,
+                            )
+                        },
+                    )
+                })
+                .expect("the lexical root admission matches the retained cursor");
+            assert!(
+                matches!(outcome, Ok(())),
+                "semantic root projection succeeds"
+            );
+            process
+                .finish_resident_lexical_semantic_root(admission)
+                .expect("the exact root is bound to the retained cursor");
+        }
+
         fn build_tuple(
             scope: &mut dreamvm_gc::ProcessTermScope<'_>,
             lease: &dreamvm_term::SchedulerTermLease,
@@ -87298,6 +87333,15 @@ mod tests {
                     allocation_retry: false,
                     ..
                 }) => {}
+                Err(InterpError::LexicalSemanticRootRequested { admission, .. }) => {
+                    fulfill_semantic_root_request(
+                        &mut process,
+                        &module,
+                        &mut heap,
+                        lease,
+                        admission,
+                    );
+                }
                 other => panic!("mixed fixture comparison admits workspace capacity: {other:?}"),
             }
         }
@@ -87309,25 +87353,27 @@ mod tests {
         mixed_compound_read = false;
         let mut mixed_compound_fcalls = 1;
         let initial_mixed_right = process.x_regs[1];
-        assert!(matches!(
-            call_activated_resident_pair(
-                &mut process,
-                &module,
-                &mut heap,
-                lease,
-                &mut mixed_compound_workspace,
-                &mut mixed_compound_read,
-                &activated_left,
-                initial_mixed_right,
-                15,
-                &mut mixed_compound_fcalls,
-            ),
+        match call_activated_resident_pair(
+            &mut process,
+            &module,
+            &mut heap,
+            lease,
+            &mut mixed_compound_workspace,
+            &mut mixed_compound_read,
+            &activated_left,
+            initial_mixed_right,
+            15,
+            &mut mixed_compound_fcalls,
+        ) {
             Err(InterpError::LexicalSemanticService {
                 allocation_retry: false,
                 ..
-            })
-        ));
-        assert_eq!(mixed_compound_fcalls, 0, "the first slice pays once");
+            }) => {}
+            Err(InterpError::LexicalSemanticRootRequested { admission, .. }) => {
+                fulfill_semantic_root_request(&mut process, &module, &mut heap, lease, admission);
+            }
+            other => panic!("mixed comparison yields with its exact cursor: {other:?}"),
+        }
         assert_eq!(
             process.resident_lexical_semantic.identity,
             Some(ResidentLexicalSemanticIdentity::Pair {
@@ -87337,7 +87383,11 @@ mod tests {
                 right_role: Some(0),
             })
         );
-        assert_eq!(process.resident_lexical_semantic.roots, [mixed_right]);
+        assert_eq!(
+            process.resident_lexical_semantic.roots.first().copied(),
+            Some(mixed_right),
+            "the resident operand keeps its base role before any descendant roots"
+        );
         assert!(!process.resident_lexical_semantic.semantics.is_clear());
 
         let lifecycle = InterpreterExecutionRootLifecycle::Running {
@@ -87396,15 +87446,16 @@ mod tests {
         .expect("collection retains the promoted mixed comparison cursor");
         assert_ne!(process.x_regs[1], mixed_right);
         assert_eq!(
-            process.resident_lexical_semantic.roots,
-            [process.x_regs[1]],
+            process.resident_lexical_semantic.roots.first().copied(),
+            Some(process.x_regs[1]),
             "the holder and live register receive the same rewritten root"
         );
-        mixed_compound_read = false;
-        mixed_compound_fcalls = 64;
         let rewritten_mixed_right = process.x_regs[1];
-        assert!(matches!(
-            call_activated_resident_pair(
+        let mut mixed_resumed = false;
+        for _ in 0..8 {
+            mixed_compound_read = false;
+            mixed_compound_fcalls = 64;
+            match call_activated_resident_pair(
                 &mut process,
                 &module,
                 &mut heap,
@@ -87415,9 +87466,31 @@ mod tests {
                 rewritten_mixed_right,
                 15,
                 &mut mixed_compound_fcalls,
-            ),
-            Ok(PreparedLexicalSemanticResult::Equality(true))
-        ));
+            ) {
+                Ok(PreparedLexicalSemanticResult::Equality(true)) => {
+                    mixed_resumed = true;
+                    break;
+                }
+                Err(InterpError::LexicalSemanticService {
+                    allocation_retry: false,
+                    ..
+                }) => {}
+                Err(InterpError::LexicalSemanticRootRequested { admission, .. }) => {
+                    fulfill_semantic_root_request(
+                        &mut process,
+                        &module,
+                        &mut heap,
+                        lease,
+                        admission,
+                    );
+                }
+                other => panic!("mixed comparison resumes after collection: {other:?}"),
+            }
+        }
+        assert!(
+            mixed_resumed,
+            "the exact mixed comparison finishes after resume"
+        );
         assert!(process.resident_lexical_semantic.identity.is_none());
         assert!(process.resident_lexical_semantic.roots.is_empty());
     }
