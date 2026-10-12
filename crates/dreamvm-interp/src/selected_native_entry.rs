@@ -368,18 +368,62 @@ pub struct NativePreparedEffectLoopSourceReceipt {
     pub gc_live: Option<u16>,
 }
 
-/// Source boundary result after publication into the original owner.
+/// Callout kinds shared with the private prepared-effect native ABI.
 #[cfg(feature = "prepared-effect-loop-jit")]
 #[doc(hidden)]
-pub enum NativePreparedEffectLoopOutcome {
-    /// The exact operation completed and the generated body may continue.
-    Continue { next_ip: usize },
-    /// Canonical dispatch completed without applying the prepared effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NativePreparedEffectLoopCalloutKind {
+    /// Dispatch the exact canonical CallExt source through the prepared BIF.
+    Effect = 1,
+    /// Retry the already-paid Allocate after the generated capacity check.
+    AllocateMiss = 2,
+    /// Execute the source Deallocate and following source-atomic CallOnly.
+    TailTransfer = 3,
+    /// Retire before exposing the exact source to bytecode.
+    BeforeInstruction = 4,
+    /// Retire with the original budget or pressure yield at this source.
+    BudgetYield = 5,
+}
+
+impl TryFrom<u32> for NativePreparedEffectLoopCalloutKind {
+    type Error = NativeLocalCallEntryRefusal;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Effect),
+            2 => Ok(Self::AllocateMiss),
+            3 => Ok(Self::TailTransfer),
+            4 => Ok(Self::BeforeInstruction),
+            5 => Ok(Self::BudgetYield),
+            _ => Err(NativeLocalCallEntryRefusal::Publication),
+        }
+    }
+}
+
+/// Typed result after a prepared-effect owner callout.
+#[cfg(feature = "prepared-effect-loop-jit")]
+#[doc(hidden)]
+pub enum NativePreparedEffectLoopCalloutOutcome {
+    /// The exact operation completed and refreshed the generated scalar state.
+    Continue {
+        /// Exact next source selected by the sealed plan.
+        next_ip: usize,
+        /// Original-owner facts for that successor source.
+        refreshed: NativePreparedEffectLoopEntryReceipt,
+    },
+    /// Canonical dispatch completed, so native execution must retire.
     Completed { next_ip: usize },
-    /// Original dispatch yielded, waited, or retained another owned outcome.
+    /// The exact paid source is published for ordinary bytecode execution.
+    BeforeInstruction,
+    /// The exact paid source is published as the original budget yield.
+    BudgetYield,
+    /// Original dispatch retained a scheduler-owned pending outcome.
     Pending(InterpError),
-    /// Original dispatch transferred execution to an owner or source boundary.
+    /// Original dispatch transferred execution to another owner or boundary.
     Handoff { pending: Option<InterpError> },
+    /// An invariant failed after publication; replay is forbidden.
+    ProtocolFailure,
 }
 
 /// Owner facts captured before entering one prepared-effect body.
@@ -391,6 +435,8 @@ pub enum NativePreparedEffectLoopOutcome {
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct NativePreparedEffectLoopEntryReceipt {
+    /// Dense source ordinal represented by these current owner facts.
+    pub ordinal: u32,
     /// Canonical Small value of the original count argument.
     pub counter: i64,
     /// Remaining original slot reductions.
@@ -603,6 +649,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
 
         let capacity = self.capacity_snapshot()?;
         Ok(NativePreparedEffectLoopEntryReceipt {
+            ordinal: self.plan.entry(),
             counter,
             fcalls,
             slot_steps: self.original.dispatcher.slot_steps,

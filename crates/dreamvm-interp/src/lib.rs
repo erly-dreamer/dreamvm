@@ -201,9 +201,9 @@ pub use selected_native_entry::{
 #[doc(hidden)]
 pub use selected_native_entry::{
     NativePreparedCallExtOutcome, NativePreparedCountersAddScope,
+    NativePreparedEffectLoopCalloutKind, NativePreparedEffectLoopCalloutOutcome,
     NativePreparedEffectLoopEntryReceipt, NativePreparedEffectLoopLoan,
-    NativePreparedEffectLoopOutcome, NativePreparedEffectLoopSourceReceipt,
-    with_native_prepared_counters_add_scope,
+    NativePreparedEffectLoopSourceReceipt, with_native_prepared_counters_add_scope,
 };
 
 mod selected_atomic_load;
