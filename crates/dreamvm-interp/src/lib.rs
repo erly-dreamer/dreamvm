@@ -188,7 +188,6 @@ mod code_service;
 mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
-#[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
@@ -62331,16 +62330,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<(), DispatchStop> {
-        self.with_canonical_dispatch(ip, fcalls, |s| {
-            #[cfg(feature = "test-observability")]
-            {
-                s.op_call_ext(arity, dest, module)
-            }
-            #[cfg(not(feature = "test-observability"))]
-            {
-                s.op_call_ext(arity, dest, module)
-            }
-        })
+        self.with_canonical_dispatch(ip, fcalls, |s| s.op_call_ext(arity, dest, module))
     }
 
     /// Cold-path instruction dispatch: every opcode the hot dispatcher does not
@@ -62385,10 +62375,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
             Instruction::CallOnly { arity, label } => self.op_call_only(arity, label, module),
 
-            #[cfg(feature = "test-observability")]
-            Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
-
-            #[cfg(not(feature = "test-observability"))]
             Instruction::CallExt { arity, dest } => self.op_call_ext(arity, dest, module),
 
             Instruction::CallExtOnly { arity, dest } => self.op_call_ext_only(arity, dest, module),
