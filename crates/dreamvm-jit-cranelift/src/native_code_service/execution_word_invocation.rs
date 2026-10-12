@@ -13,6 +13,9 @@ use dreamvm_sched::{
 };
 use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 
+#[cfg(feature = "prepared-effect-loop-jit")]
+mod prepared_effect_loop;
+
 /// Construct a fresh lifecycle owner and its weak selected executor per VM.
 #[doc(hidden)]
 pub fn selected_native_code_service_factory() -> SelectedNativeServiceFactory {
@@ -218,6 +221,45 @@ fn bind_requested_entry(
     }
 }
 
+#[cfg(feature = "prepared-effect-loop-jit")]
+fn bind_prepared_effect_loop_entry(
+    service: &NativeCodeService,
+    server: &mut dreamvm_code_server::CodeServer,
+    bifs: &BifTable,
+    request: &NativeLocalCallEntryRequest,
+) -> Option<CodeBindingLease> {
+    let product = dreamvm_native_code::NativeExecutionProduct::PreparedBifEffectLoopAbi21;
+    let head = Some((request.entry_ip(), request.arity()));
+    if let Ok(binding) =
+        service.bind_callable_product_head(server, request.callable(), head, Some(product))
+    {
+        return Some(binding);
+    }
+
+    let declaration = service
+        .inner
+        .plan
+        .limits()
+        .artifact()
+        .prebuild_declaration();
+    match service.request_prepared_effect_loop_head(
+        request.callable().module().module(),
+        request.entry_ip(),
+        request.arity(),
+        bifs,
+        declaration,
+    ) {
+        NativeTextRequest::Owned => service
+            .bind_callable_product_head(server, request.callable(), head, Some(product))
+            .ok(),
+        NativeTextRequest::Pending(waiter) => {
+            drop(waiter);
+            None
+        }
+        NativeTextRequest::Bypass(_) => None,
+    }
+}
+
 impl SelectedNativeExecutor for Executor {
     fn execution_available(&self) -> bool {
         if !cfg!(all(
@@ -283,9 +325,24 @@ impl SelectedNativeExecutor for Executor {
         scope: SelectedNativeRunScope<'_, '_, '_>,
         request: NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
+        let mut scope = scope;
+        #[cfg(feature = "prepared-effect-loop-jit")]
+        if !request.is_return_resume()
+            && request.entry_mode() == dreamvm_interp::NativeLocalCallEntryMode::PreparedEffectLoop
+        {
+            let service = self.service.upgrade()?;
+            let binding = scope.with_native_binding(|server, bifs| {
+                bind_prepared_effect_loop_entry(&service, server, bifs, &request)
+            });
+            let binding = binding.flatten()?;
+            drop(service);
+            return Some(prepared_effect_loop::enter_in_scope(
+                &mut scope, request, binding,
+            ));
+        }
+
         #[cfg(feature = "scoped-term-control-jit")]
         {
-            let mut scope = scope;
             if request.is_return_resume() {
                 return None;
             }

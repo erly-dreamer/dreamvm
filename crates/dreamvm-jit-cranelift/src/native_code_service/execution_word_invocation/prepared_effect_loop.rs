@@ -46,6 +46,45 @@ pub(crate) struct PreparedEffectLoopYieldContinuation {
     _binding: super::super::CodeBindingLease,
 }
 
+pub(crate) fn enter_in_scope(
+    scope: &mut dreamvm_sched::SelectedNativeRunScope<'_, '_, '_>,
+    request: dreamvm_interp::NativeLocalCallEntryRequest,
+    binding: super::super::CodeBindingLease,
+) -> SelectedNativeScopedRunResult {
+    let Some(artifact) = binding.binding.artifact.as_ref() else {
+        return finish_entry(PreparedEffectLoopEntry::Refused, request, binding);
+    };
+    let Some((plan, effect_bif)) = artifact.prepared_effect_loop_packet() else {
+        return finish_entry(PreparedEffectLoopEntry::Refused, request, binding);
+    };
+    let Some(text) = artifact.text.as_deref() else {
+        return finish_entry(PreparedEffectLoopEntry::Refused, request, binding);
+    };
+    if text.qualified_prepared_effect_loop_entry(plan).is_none() {
+        return finish_entry(PreparedEffectLoopEntry::Refused, request, binding);
+    }
+
+    let entry = match scope.with_native_prepared_effect_loop_entry(
+        &request,
+        plan,
+        effect_bif,
+        |loan, effect_scope, code_epoch, trace_generation| {
+            invoke(
+                Some(text),
+                plan,
+                loan,
+                effect_scope,
+                code_epoch,
+                trace_generation,
+            )
+        },
+    ) {
+        Ok(entry) => entry,
+        Err(_) => PreparedEffectLoopEntry::Refused,
+    };
+    finish_entry(entry, request, binding)
+}
+
 impl SelectedNativeContinuation for PreparedEffectLoopYieldContinuation {
     fn invocation(&self) -> &dreamvm_interp::NativeLocalCallEntryRequest {
         &self.request
@@ -70,8 +109,8 @@ impl SelectedNativeContinuation for PreparedEffectLoopYieldContinuation {
     }
 }
 
-pub(crate) fn finish_invocation(
-    invocation: PreparedEffectLoopInvocationResult,
+fn finish_entry(
+    entry: PreparedEffectLoopEntry,
     request: dreamvm_interp::NativeLocalCallEntryRequest,
     binding: super::super::CodeBindingLease,
 ) -> SelectedNativeScopedRunResult {
@@ -82,6 +121,12 @@ pub(crate) fn finish_invocation(
         request,
         _binding: binding,
     });
+    let PreparedEffectLoopEntry::Entered(invocation) = entry else {
+        return SelectedNativeScopedRunResult::new(
+            SelectedNativeOutcome::ContinueBytecode,
+            Some(retirement),
+        );
+    };
     if let Some(payload) = invocation.panic {
         return SelectedNativeScopedRunResult::new(
             SelectedNativeOutcome::FrameworkPanic {
