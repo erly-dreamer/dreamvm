@@ -901,6 +901,20 @@ maintained compiler row, and the profile gives no FlatMap size attribution.
 Keep broader semantic costs unresolved; these rows do not support an ordering
 rewrite or a general cache.
 
+Source inspection also rules out treating late publication as an allocation
+removal for GetMapElements. The interpreter's
+[`selected_get_map_elements`](../../crates/dreamvm-interp/src/lib.rs) builds
+and boxes the operand, key, root, and destination buffers before
+publishing its resident holder; the dispatcher then runs the existing
+settlement driver against that holder. The driver owns semantic progress and
+the prepared selection, while the adjacent map-update path retains a
+`NeedsInventory` point in its original holder. A separate local driver would
+duplicate this selection and handoff custody. Avoiding the buffers would
+require changing that complete operation boundary, not just delaying holder
+publication. Inline buffers would enlarge every `ProcessImpl`, and the
+combined profile attribution does not establish a case for that layout. This
+source finding leaves the broader map semantic cost question open.
+
 **Conditional design consequence:** if later evidence finds the path material,
 amortize stable ordered schedules within the original immutable map owner or
 change their ordering algorithm. Exact dynamic identity ordering,
