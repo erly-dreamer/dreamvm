@@ -3566,43 +3566,56 @@ mod tests {
             .try_spawn_activated_boot_driver(activated, entry)
             .expect("ordinary boot entry");
 
-        let mut finished = false;
-        for _ in 0..10_000 {
-            match scheduler.run_one() {
-                RunResult::Exited(owner, reason, value) if owner == pid => {
-                    match reason {
-                        SchedulerExitReason::Normal => assert_eq!(
-                            dreamvm_etf::owned_to_etf(value).expect("counter loop result"),
-                            expected
-                        ),
-                        SchedulerExitReason::Abnormal(reason) => panic!(
-                            "generated counter loop exited abnormally: reason={:?}, value={:?}, probe={:?}",
-                            dreamvm_etf::owned_to_etf(reason),
-                            dreamvm_etf::owned_to_etf(value),
-                            probe.snapshot(),
-                        ),
+        let candidate_run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut finished = false;
+            for _ in 0..10_000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, reason, value) if owner == pid => {
+                        match reason {
+                            SchedulerExitReason::Normal => assert_eq!(
+                                dreamvm_etf::owned_to_etf(value).expect("counter loop result"),
+                                expected
+                            ),
+                            SchedulerExitReason::Abnormal(reason) => panic!(
+                                "generated counter loop exited abnormally: reason={:?}, value={:?}, probe={:?}",
+                                dreamvm_etf::owned_to_etf(reason),
+                                dreamvm_etf::owned_to_etf(value),
+                                probe.snapshot(),
+                            ),
+                        }
+                        finished = true;
+                        break;
                     }
-                    finished = true;
-                    break;
+                    RunResult::Exception(owner, error) if owner == pid => match error {
+                        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                            let (class, flags, reason, stacktrace) = exception.into_parts();
+                            panic!(
+                                "generated counter loop raised: class={class:?}, flags={flags:?}, reason={:?}, stacktrace={:?}, probe={:?}",
+                                dreamvm_etf::owned_to_etf(reason),
+                                dreamvm_etf::owned_to_etf(stacktrace),
+                                probe.snapshot(),
+                            )
+                        }
+                        error => panic!(
+                            "generated counter loop failed: {error:?}, probe={:?}",
+                            probe.snapshot()
+                        ),
+                    },
+                    _ => {}
                 }
-                RunResult::Exception(owner, error) if owner == pid => match error {
-                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
-                        let (class, flags, reason, stacktrace) = exception.into_parts();
-                        panic!(
-                            "generated counter loop raised: class={class:?}, flags={flags:?}, reason={:?}, stacktrace={:?}, probe={:?}",
-                            dreamvm_etf::owned_to_etf(reason),
-                            dreamvm_etf::owned_to_etf(stacktrace),
-                            probe.snapshot(),
-                        )
-                    }
-                    error => panic!(
-                        "generated counter loop failed: {error:?}, probe={:?}",
-                        probe.snapshot()
-                    ),
-                },
-                _ => {}
             }
-        }
+            finished
+        }));
+        let finished = match candidate_run {
+            Ok(finished) => finished,
+            Err(payload) => {
+                eprintln!(
+                    "generated candidate panicked after ordinary fixture control passed; exact native probe snapshot: {:?}",
+                    probe.snapshot()
+                );
+                std::panic::resume_unwind(payload)
+            }
+        };
         assert!(
             finished,
             "maintained counter fixture exceeded the scheduler bound"
