@@ -733,6 +733,17 @@ enum ArtifactCallConvention {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[cfg_attr(not(test), allow(dead_code))] // Object emission activates this private AOT pipeline.
 enum ArtifactEmissionRecipe {
+    BorrowedLoopEntry {
+        entry_label: u32,
+        body: NativeFunctionIdentity,
+    },
+    BorrowedLoopBody {
+        entry_label: u32,
+        boundary: NativeFunctionIdentity,
+    },
+    BorrowedLoopBoundary {
+        entry_label: u32,
+    },
     TermEntry {
         entry_label: u32,
         body: NativeFunctionIdentity,
@@ -1196,7 +1207,10 @@ impl ArtifactEmissionRecipe {
             Self::RecursionBody {
                 calling_convention, ..
             } => *calling_convention,
-            Self::TermEntry { .. }
+            Self::BorrowedLoopEntry { .. }
+            | Self::BorrowedLoopBody { .. }
+            | Self::BorrowedLoopBoundary { .. }
+            | Self::TermEntry { .. }
             | Self::TermBody { .. }
             | Self::TermThunk { .. }
             | Self::IntegerBody { .. }
@@ -1491,6 +1505,9 @@ fn prepared_recipe_members(recipe: &ArtifactEmissionRecipe) -> Option<&Vec<u32>>
         ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
+        | ArtifactEmissionRecipe::BorrowedLoopEntry { .. }
+        | ArtifactEmissionRecipe::BorrowedLoopBody { .. }
+        | ArtifactEmissionRecipe::BorrowedLoopBoundary { .. }
         | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
         | ArtifactEmissionRecipe::Ordinary { .. }
         | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -1665,6 +1682,22 @@ impl ArtifactModuleBindingArena {
             };
             let linkage = definition.linkage.cranelift();
             let signature = match &definition.recipe {
+                ArtifactEmissionRecipe::BorrowedLoopEntry { .. }
+                | ArtifactEmissionRecipe::BorrowedLoopBody { .. }
+                | ArtifactEmissionRecipe::BorrowedLoopBoundary { .. } => {
+                    let mut signature = module_backend.make_signature();
+                    signature.call_conv = CallConv::SystemV;
+                    signature
+                        .params
+                        .extend((0..3).map(|_| AbiParam::new(I64)));
+                    if matches!(definition.recipe, ArtifactEmissionRecipe::BorrowedLoopBoundary { .. }) {
+                        signature
+                            .params
+                            .extend((0..3).map(|_| AbiParam::new(I32)));
+                    }
+                    signature.returns.push(AbiParam::new(I32));
+                    signature
+                }
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
                 | ArtifactEmissionRecipe::TermThunk { .. } => {
@@ -2962,7 +2995,10 @@ fn lower_artifact_definition(
     let standard = definition.calling_convention == ArtifactCallConvention::Standard;
 
     match &definition.recipe {
-        ArtifactEmissionRecipe::TermEntry { .. }
+        ArtifactEmissionRecipe::BorrowedLoopEntry { .. }
+        | ArtifactEmissionRecipe::BorrowedLoopBody { .. }
+        | ArtifactEmissionRecipe::BorrowedLoopBoundary { .. }
+        | ArtifactEmissionRecipe::TermEntry { .. }
         | ArtifactEmissionRecipe::TermBody { .. }
         | ArtifactEmissionRecipe::TermThunk { .. }
         | ArtifactEmissionRecipe::IntegerBody { .. }
@@ -3475,7 +3511,11 @@ fn artifact_abi_requirements(
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
         }
         NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
+            #[cfg(not(feature = "borrowed-loop-jit"))]
             return Err(ArtifactObjectError::BorrowedLoopProductUnavailable);
+            #[cfg(feature = "borrowed-loop-jit")]
+            crate::execution_word_lowering::borrowed_loop_entry_adapter::
+                borrowed_loop_provider_requirements()
         }
     })
 }
@@ -16894,6 +16934,9 @@ mod tests {
                 ArtifactEmissionRecipe::TermEntry { .. }
                 | ArtifactEmissionRecipe::TermBody { .. }
                 | ArtifactEmissionRecipe::TermThunk { .. }
+                | ArtifactEmissionRecipe::BorrowedLoopEntry { .. }
+                | ArtifactEmissionRecipe::BorrowedLoopBody { .. }
+                | ArtifactEmissionRecipe::BorrowedLoopBoundary { .. }
                 | ArtifactEmissionRecipe::IntegerEntryWrapper { .. }
                 | ArtifactEmissionRecipe::Ordinary { .. }
                 | ArtifactEmissionRecipe::ListFilterRemNeZero { .. }
@@ -18956,6 +18999,9 @@ mod tests {
             let (_, second) = emit_test_artifact_graph(&module, roots, &bif_table);
             for definition in plan.definitions.values() {
                 recipes.insert(match definition.recipe {
+                    ArtifactEmissionRecipe::BorrowedLoopEntry { .. } => "borrowed-loop-entry",
+                    ArtifactEmissionRecipe::BorrowedLoopBody { .. } => "borrowed-loop-body",
+                    ArtifactEmissionRecipe::BorrowedLoopBoundary { .. } => "borrowed-loop-boundary",
                     ArtifactEmissionRecipe::Ordinary { .. } => "ordinary",
                     ArtifactEmissionRecipe::ListFilterRemNeZero { .. } => "list-filter",
                     ArtifactEmissionRecipe::RecursionBody { .. } => "recursion",
@@ -20148,3 +20194,6 @@ mod tests {
 pub(crate) mod integer_text_provider;
 #[path = "term_text_provider.rs"]
 pub(crate) mod term_text_provider;
+#[cfg(feature = "borrowed-loop-jit")]
+#[path = "borrowed_loop_text_provider.rs"]
+pub(crate) mod borrowed_loop_text_provider;

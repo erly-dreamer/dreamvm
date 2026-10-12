@@ -76,6 +76,7 @@ scoped-term-control-jit = [
 # crates expose only the original-owner cursor lender here; this does not
 # enable either existing JIT product or the ABI 3.0 experiment.
 borrowed-loop-jit = [
+    "execution-word-jit",
     "dreamvm-interp/borrowed-loop-jit",
     "dreamvm-sched/borrowed-loop-jit",
 ]

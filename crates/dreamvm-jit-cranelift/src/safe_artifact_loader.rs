@@ -1089,6 +1089,11 @@ pub(super) struct TextArtifact {
         dreamvm_native_code::Fingerprint,
         dreamvm_native_code::Fingerprint,
     )>,
+    #[cfg(feature = "borrowed-loop-jit")]
+    borrowed_loop_commitment: Option<(
+        dreamvm_native_code::Fingerprint,
+        dreamvm_native_code::Fingerprint,
+    )>,
 }
 
 #[cfg(feature = "execution-word-jit")]
@@ -1102,6 +1107,50 @@ impl TextArtifact {
         if self.descriptor.product()
             != dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
             || identity.role() != dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry
+        {
+            return None;
+        }
+        let definition = self
+            .descriptor
+            .definitions()
+            .iter()
+            .find(|definition| definition.identity() == identity)?;
+        let start = usize::try_from(definition.text_offset()).ok()?;
+        let length = usize::try_from(definition.code_size()).ok()?;
+        if length == 0 {
+            return None;
+        }
+        self.text.bytes().get(start..start.checked_add(length)?)
+    }
+}
+
+#[cfg(feature = "borrowed-loop-jit")]
+impl TextArtifact {
+    pub(super) fn qualified_borrowed_loop_entry(
+        &self,
+        packet: &dreamvm_native_statepoint::BorrowedLoopPlan,
+    ) -> Option<&[u8]> {
+        let (plan, layout) = self.borrowed_loop_commitment?;
+        if plan != dreamvm_native_code::Fingerprint::new(*packet.fingerprint())
+            || layout
+                != crate::execution_word_lowering::borrowed_loop_entry_adapter::borrowed_loop_provider_layout_fingerprint()
+        {
+            return None;
+        }
+        self.borrowed_loop_entry_bytes(dreamvm_native_code::NativeFunctionIdentity::new(
+            packet.execution().source.entry.0,
+            dreamvm_native_code::NativeFunctionRole::BorrowedNativeLoopEntry,
+        ))
+    }
+
+    fn borrowed_loop_entry_bytes(
+        &self,
+        identity: dreamvm_native_code::NativeFunctionIdentity,
+    ) -> Option<&[u8]> {
+        if self.descriptor.product()
+            != dreamvm_native_code::NativeExecutionProduct::BorrowedNativeLoopAbi34
+            || identity.role()
+                != dreamvm_native_code::NativeFunctionRole::BorrowedNativeLoopEntry
         {
             return None;
         }
@@ -4092,9 +4141,26 @@ fn seal_artifact_draft_with_join_mutation(
     } else {
         None
     };
+    #[cfg(feature = "borrowed-loop-jit")]
+    let borrowed_loop_commitment = if descriptor.product()
+        == dreamvm_native_code::NativeExecutionProduct::BorrowedNativeLoopAbi34
+    {
+        let key = dreamvm_native_code::PersistentArtifactKey::decode_canonical(
+            descriptor.canonical_key(),
+        )
+        .map_err(|_| SafeArtifactLoadError::BorrowedLoopProductUnavailable)?;
+        Some(
+            key.borrowed_native_loop_fingerprints()
+                .map_err(|_| SafeArtifactLoadError::BorrowedLoopProductUnavailable)?,
+        )
+    } else {
+        None
+    };
     let artifact = Arc::new(TextArtifact {
         #[cfg(feature = "scoped-term-control-jit")]
         term_commitment,
+        #[cfg(feature = "borrowed-loop-jit")]
+        borrowed_loop_commitment,
         descriptor,
         text,
         material,
@@ -4376,7 +4442,24 @@ fn load_parts_with_hooks(
             }
         }
         NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
+            #[cfg(not(feature = "borrowed-loop-jit"))]
             return Err(SafeArtifactLoadError::BorrowedLoopProductUnavailable);
+            #[cfg(feature = "borrowed-loop-jit")]
+            {
+                use crate::execution_word_lowering::borrowed_loop_entry_adapter::{
+                    borrowed_loop_provider_layout_fingerprint,
+                    borrowed_loop_provider_requirements,
+                };
+                let (_, layout) = manifest
+                    .key()
+                    .borrowed_native_loop_fingerprints()
+                    .map_err(|_| SafeArtifactLoadError::BorrowedLoopProductUnavailable)?;
+                if layout != borrowed_loop_provider_layout_fingerprint()
+                    || manifest.abi() != borrowed_loop_provider_requirements()
+                {
+                    return Err(SafeArtifactLoadError::BorrowedLoopProductUnavailable);
+                }
+            }
         }
     }
     if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {

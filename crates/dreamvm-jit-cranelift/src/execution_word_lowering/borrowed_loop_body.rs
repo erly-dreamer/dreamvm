@@ -22,11 +22,11 @@ use dreamvm_ir::{DreamModule, FrameState, FunctionIr, ModuleValue, Register};
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::{
     BorrowedLoopGuard, BorrowedLoopOperand, BorrowedLoopOperation, BorrowedLoopPlan,
-    BorrowedLoopTarget, BorrowedLoopValue,
+    BorrowedLoopSite, BorrowedLoopTarget, BorrowedLoopValue,
 };
 
 use super::borrowed_loop::{
-    BorrowedLoopBoundSite, BorrowedLoopLoweringError, prepare_borrowed_loop_sources,
+    BorrowedLoopLoweringError, prepare_borrowed_loop_sources, verify_borrowed_loop_sources,
 };
 use super::borrowed_loop_entry_adapter::{
     BorrowedLoopPrefixGeometry, borrowed_loop_prefix_geometry,
@@ -89,7 +89,46 @@ pub(crate) fn emit_borrowed_loop_definitions(
     body_name: &str,
     boundary_name: &str,
 ) -> Result<BorrowedLoopPlan, BorrowedLoopEmitError> {
-    let (plan, sites) = prepare_borrowed_loop_sources(module, function, bifs)?;
+    let plan = prepare_borrowed_loop_sources(module, function, bifs)?;
+    emit_prepared_borrowed_loop_definitions(
+        object,
+        plan,
+        entry_name,
+        body_name,
+        boundary_name,
+    )
+}
+
+/// Emit definitions from the plan already admitted by the provider.
+#[allow(
+    clippy::result_large_err,
+    reason = "keep the original source refusal and module error typed"
+)]
+pub(crate) fn emit_prepared_borrowed_loop_definitions(
+    object: &mut ObjectModule,
+    module: &DreamModule,
+    function: &FunctionIr,
+    bifs: &BifTable,
+    plan: BorrowedLoopPlan,
+    entry_name: &str,
+    body_name: &str,
+    boundary_name: &str,
+) -> Result<BorrowedLoopPlan, BorrowedLoopEmitError> {
+    verify_borrowed_loop_sources(module, function, &plan, bifs)?;
+    emit_bound_borrowed_loop_definitions(object, plan, entry_name, body_name, boundary_name)
+}
+
+#[allow(
+    clippy::result_large_err,
+    reason = "keep the original source refusal and module error typed"
+)]
+pub(crate) fn emit_bound_borrowed_loop_definitions(
+    object: &mut ObjectModule,
+    plan: BorrowedLoopPlan,
+    entry_name: &str,
+    body_name: &str,
+    boundary_name: &str,
+) -> Result<BorrowedLoopPlan, BorrowedLoopEmitError> {
     let mut thunk_context = object.make_context();
     thunk_context.func.signature = boundary_signature();
     let thunk_id =
@@ -100,7 +139,7 @@ pub(crate) fn emit_borrowed_loop_definitions(
     let body_id =
         object.declare_function(body_name, Linkage::Local, &body_context.func.signature)?;
     thunk_ref = object.declare_func_in_func(thunk_id, &mut body_context.func);
-    let mut body = lower_borrowed_loop_body(plan, sites, body_context, thunk_ref)?;
+    let mut body = lower_borrowed_loop_body(plan, body_context, thunk_ref)?;
 
     let mut thunk_helper_context = object.make_context();
     thunk_helper_context.func.signature = boundary_signature();
@@ -140,7 +179,6 @@ fn boundary_signature() -> Signature {
 
 fn lower_borrowed_loop_body(
     plan: BorrowedLoopPlan,
-    sites: Vec<BorrowedLoopBoundSite<'_>>,
     mut context: Context,
     boundary: FuncRef,
 ) -> Result<BorrowedLoopBodyDraft, BorrowedLoopEmitError> {
@@ -149,10 +187,10 @@ fn lower_borrowed_loop_body(
     let mut builder = FunctionBuilder::new(&mut context.func, &mut frontend);
     let entry = builder.create_block();
     let invalid = builder.create_block();
-    let source_blocks: Vec<Block> = sites.iter().map(|_| builder.create_block()).collect();
+    let source_blocks: Vec<Block> = plan.sites().iter().map(|_| builder.create_block()).collect();
     let mut source_calls = Vec::new();
     source_calls
-        .try_reserve_exact(sites.len().saturating_add(8))
+        .try_reserve_exact(plan.sites().len().saturating_add(8))
         .map_err(|_| BorrowedLoopEmitError::Storage)?;
 
     let variables = BodyVariables {
@@ -229,7 +267,8 @@ fn lower_borrowed_loop_body(
             frame,
             boundary,
             geometry: &geometry,
-            site: sites
+            site: plan
+                .sites()
                 .get(plan.entry() as usize)
                 .ok_or(BorrowedLoopEmitError::Unsupported)?,
             ordinal: plan.entry(),
@@ -248,8 +287,7 @@ fn lower_borrowed_loop_body(
         },
     )?;
 
-    for bound in &sites {
-        let site = bound.site;
+    for site in plan.sites().iter().copied() {
         let source = source_blocks
             .get(site.ordinal as usize)
             .copied()
@@ -293,7 +331,7 @@ fn lower_borrowed_loop_body(
             frame,
             boundary,
             &geometry,
-            bound,
+            &site,
             before_steps,
             after_steps,
             after_fcalls,
@@ -324,7 +362,7 @@ fn lower_borrowed_loop_body(
             frame,
             boundary,
             &geometry,
-            bound,
+            &site,
             before_steps,
             after_steps,
             after_fcalls,
@@ -352,7 +390,7 @@ fn lower_borrowed_loop_body(
             frame,
             boundary,
             &geometry,
-            bound,
+            &site,
             before_steps,
             after_steps,
             after_fcalls,
@@ -365,7 +403,7 @@ fn lower_borrowed_loop_body(
 
         emit_operation(
             &mut builder,
-            bound,
+            &site,
             &source_blocks,
             runtime,
             code,
@@ -393,13 +431,13 @@ fn lower_borrowed_loop_body(
     })
 }
 
-struct BoundarySource<'a, 'module> {
+struct BoundarySource<'a> {
     runtime: Value,
     code: Value,
     frame: Value,
     boundary: FuncRef,
     geometry: &'a BorrowedLoopPrefixGeometry,
-    site: &'a BorrowedLoopBoundSite<'module>,
+    site: &'a BorrowedLoopSite,
     ordinal: u32,
     before_steps: Option<Value>,
     after_steps: Option<Value>,
@@ -424,7 +462,7 @@ fn emit_boundary_branch(
     frame: Value,
     boundary: FuncRef,
     geometry: &BorrowedLoopPrefixGeometry,
-    site: &BorrowedLoopBoundSite<'_>,
+    site: &BorrowedLoopSite,
     before_steps: Value,
     after_steps: Value,
     fcalls: Value,
@@ -449,7 +487,7 @@ fn emit_boundary_branch(
             boundary,
             geometry,
             site,
-            ordinal: site.site.ordinal,
+            ordinal: site.ordinal,
             before_steps: Some(before_steps),
             after_steps: Some(after_steps),
             fcalls: Some(fcalls),
@@ -468,7 +506,7 @@ fn emit_boundary_branch(
 
 fn emit_operation(
     builder: &mut FunctionBuilder<'_>,
-    bound: &BorrowedLoopBoundSite<'_>,
+    site: &BorrowedLoopSite,
     source_blocks: &[Block],
     runtime: Value,
     code: Value,
@@ -482,7 +520,6 @@ fn emit_operation(
     after_fcalls: Value,
     source_calls: &mut Vec<BorrowedLoopSourceCall>,
 ) -> Result<(), BorrowedLoopEmitError> {
-    let site = bound.site;
     match site.operation {
         BorrowedLoopOperation::Marker | BorrowedLoopOperation::Move { .. } => {
             jump_target(builder, site.success, source_blocks, None)?;
@@ -542,7 +579,7 @@ fn emit_operation(
                 builder,
                 frame,
                 geometry,
-                bound,
+                site,
                 before_steps,
                 after_steps,
                 after_fcalls,
@@ -593,7 +630,7 @@ fn emit_operation(
                 builder,
                 frame,
                 geometry,
-                bound,
+                site,
                 before_steps,
                 after_steps,
                 after_fcalls,
@@ -695,7 +732,7 @@ fn emit_operation(
                     frame,
                     boundary,
                     geometry,
-                    site: bound,
+                    site,
                     ordinal: site.ordinal,
                     before_steps: Some(before_steps),
                     after_steps: Some(after_steps),
@@ -752,7 +789,7 @@ fn emit_operation(
                     frame,
                     boundary,
                     geometry,
-                    site: bound,
+                    site,
                     ordinal: site.ordinal,
                     before_steps: Some(before_steps),
                     after_steps: Some(after_steps),
@@ -775,7 +812,7 @@ fn emit_operation(
 
 fn emit_boundary_receipt(
     builder: &mut FunctionBuilder<'_>,
-    boundary_source: BoundarySource<'_, '_>,
+    boundary_source: BoundarySource<'_>,
 ) -> Result<(), BorrowedLoopEmitError> {
     let BoundarySource {
         runtime,
@@ -850,7 +887,7 @@ fn emit_source_state(
     builder: &mut FunctionBuilder<'_>,
     frame: Value,
     geometry: &BorrowedLoopPrefixGeometry,
-    site: &BorrowedLoopBoundSite<'_>,
+    site: &BorrowedLoopSite,
     before_steps: Value,
     after_steps: Value,
     fcalls: Value,
@@ -860,14 +897,14 @@ fn emit_source_state(
     gc_live: Option<Value>,
     paid: bool,
 ) -> Result<(), BorrowedLoopEmitError> {
-    let ordinal = builder.ins().iconst(I32, i64::from(site.site.ordinal));
+    let ordinal = builder.ins().iconst(I32, i64::from(site.ordinal));
     store(builder, frame, geometry.source_ordinal, ordinal);
     let paid_present = builder.ins().iconst(I32, i64::from(paid));
     store(builder, frame, geometry.paid_present, paid_present);
     let debit = builder.ins().iconst(
         I32,
         if paid {
-            i64::from(site.site.opcode_debit)
+            i64::from(site.opcode_debit)
         } else {
             0
         },
@@ -876,7 +913,7 @@ fn emit_source_state(
     store(builder, frame, geometry.slot_steps_before, before_steps);
     store(builder, frame, geometry.slot_steps_after, after_steps);
     store(builder, frame, geometry.fcalls, fcalls);
-    let (frame_kind, frame_slots) = frame_fields(site.site.pre_frame);
+    let (frame_kind, frame_slots) = frame_fields(site.pre_frame);
     let frame_kind = builder.ins().iconst(I32, i64::from(frame_kind));
     let frame_slots = builder.ins().iconst(I32, i64::from(frame_slots));
     store(builder, frame, geometry.logical_frame, frame_kind);
@@ -896,7 +933,7 @@ fn emit_source_state(
         } else {
             Register::Y((index - 16) as u16)
         };
-        match site.site.registers_before.value(register) {
+        match site.registers_before.value(register) {
             BorrowedLoopValue::Counter => {
                 if let Some(value) = counter {
                     mask |= 1u32 << index;

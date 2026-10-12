@@ -27,19 +27,28 @@ pub(crate) enum BorrowedLoopLoweringError {
     Storage,
 }
 
-/// One source-plan ordinal joined to its storage-owning instruction.
-pub(crate) struct BorrowedLoopBoundSite<'module> {
-    pub(crate) site: BorrowedLoopSite,
-    pub(crate) instruction: &'module Instruction,
-}
-
 /// Prepare and bind the source plan used by object lowering.
-pub(crate) fn prepare_borrowed_loop_sources<'module>(
-    module: &'module DreamModule,
+pub(crate) fn prepare_borrowed_loop_sources(
+    module: &DreamModule,
     function: &FunctionIr,
     bifs: &BifTable,
-) -> Result<(BorrowedLoopPlan, Vec<BorrowedLoopBoundSite<'module>>), BorrowedLoopLoweringError> {
+) -> Result<BorrowedLoopPlan, BorrowedLoopLoweringError> {
     let plan = prepare_borrowed_loop_plan(module, function, bifs)?;
+    verify_borrowed_loop_sources(module, function, &plan, bifs)?;
+    Ok(plan)
+}
+
+/// Bind an already prepared source plan to the exact execution instructions.
+///
+/// The provider owns the plan between admission and object emission. This
+/// rechecks only source binding, not plan analysis, when callers need to verify
+/// a retained plan against a module.
+pub(crate) fn verify_borrowed_loop_sources(
+    module: &DreamModule,
+    function: &FunctionIr,
+    plan: &BorrowedLoopPlan,
+    bifs: &BifTable,
+) -> Result<(), BorrowedLoopLoweringError> {
     if plan.shape().arity != function.arity
         || plan.shape().frame_slots > 2
         || plan.execution().source.entry != function.entry
@@ -51,10 +60,6 @@ pub(crate) fn prepare_borrowed_loop_sources<'module>(
         .execution()
         .bind(module)
         .map_err(|_| BorrowedLoopLoweringError::Semantic)?;
-    let mut bound = Vec::new();
-    bound
-        .try_reserve_exact(plan.sites().len())
-        .map_err(|_| BorrowedLoopLoweringError::Storage)?;
     for (index, site) in plan.sites().iter().copied().enumerate() {
         if site.ordinal as usize != index
             || site.source.function.entry != function.entry
@@ -65,10 +70,9 @@ pub(crate) fn prepare_borrowed_loop_sources<'module>(
         let instruction = binding
             .resolve_instruction(site.source)
             .ok_or(BorrowedLoopLoweringError::Semantic)?;
-        verify_site(module, &plan, site, instruction, bifs)?;
-        bound.push(BorrowedLoopBoundSite { site, instruction });
+        verify_site(module, plan, site, instruction, bifs)?;
     }
-    Ok((plan, bound))
+    Ok(())
 }
 
 fn verify_site(
