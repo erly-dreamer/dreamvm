@@ -3203,12 +3203,14 @@ uses the original yield strategy and allocation-pressure observation. No
 qualification is retained across an invocation boundary.
 
 The scoped term invocation starts its own attempt count at zero and enforces
-the same numerical cap within that invocation. Same-slot Dispatcher carry
-preserves interpreter-accounted prefix progress across dispatcher recreation,
-but scoped term attempts are not published into that carried count. The cap is
-therefore not cumulative across ordinary and scoped-native execution. Treat
-that accounting as an invocation-local bound; cumulative per-slot accounting
-across both paths remains unqualified.
+the same numerical cap within that invocation. For cold, non-return term
+handoffs, same-slot Dispatcher carry preserves interpreter-accounted prefix
+progress across dispatcher recreation. Direct and returned-caller native
+requests start their carried count at zero. Scoped term attempts are not
+published into that carried count. The cap is therefore not cumulative across
+ordinary and scoped-native execution. Treat that accounting as an
+invocation-local bound; cumulative per-slot accounting across both paths
+remains unqualified.
 
 Dispatcher-backed resumption uses the slot's existing `ProcessBifCtx` and its
 current dispatch owner. Term and lexical operations take short sequential
