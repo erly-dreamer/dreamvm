@@ -80,6 +80,24 @@ relocates. Both fixes stayed in the test. This supports delegating discovery
 as well as implementation, while checking the proposed behavioral proof and
 running it before performance measurement.
 
+The synchronous semantic-pair handoff named the complete operation boundary,
+the existing process-owned cursor and root authority, and the requirement to
+publish roots before suspension. Luna implemented the stack-root first slice
+and promotion without a new traversal or authority. Fresh Luna and Sol medium
+review agreed on custody; Sol identified missing work charging on the checked
+promotion-failure path and missing mixed compound suspension coverage. The
+author repaired both. Running the focused law caught fixture setup mistakes:
+visitor arity, process BIF resolution, declared-root mapping and a legitimate
+descendant-root request. The corrected law and narrow Clippy check passed,
+and fresh Luna accepted the final charge and collection/resume delta.
+
+This supports an outcome-and-invariants brief for bounded safe ownership work,
+followed by a fresh review and actual focused execution. Let Luna discover the
+existing fixture and service APIs; ask it to handle real returned outcomes
+rather than assuming only capacity requests. Keep the Cargo operator separate
+from the author. Review agreement does not establish that the test setup is
+valid, or that the implementation improves performance.
+
 ## Evidence
 
 The final singleton candidate passes all three focused nextest tests across
