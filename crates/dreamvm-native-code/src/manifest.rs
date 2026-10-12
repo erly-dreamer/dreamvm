@@ -916,14 +916,10 @@ impl ArtifactManifest {
                 role,
                 NativeFunctionRole::ExecutionWordIntegerEntry
                     | NativeFunctionRole::ExecutionWordIntegerBody
-                    | NativeFunctionRole::ScopedCounterLoopEntry
-                    | NativeFunctionRole::ScopedCounterLoopBody
-                    | NativeFunctionRole::ScopedCounterLoopCallExtThunk
             )
         };
         match self.key.dimensions().product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {}
-            NativeExecutionProduct::ScopedCounterLoopAbi32 => {}
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -999,13 +995,9 @@ impl ArtifactManifest {
                 NativeFunctionRole::ScopedTermControlEntry
                     | NativeFunctionRole::ScopedTermControlBody
                     | NativeFunctionRole::ScopedTermControlOperationThunk
-                    | NativeFunctionRole::ScopedCounterLoopEntry
-                    | NativeFunctionRole::ScopedCounterLoopBody
-                    | NativeFunctionRole::ScopedCounterLoopCallExtThunk
             )
         };
-        let (entry_role, body_role, thunk_role, counter_loop) = match self.key.dimensions().product
-        {
+        let (entry_role, body_role, thunk_role) = match self.key.dimensions().product {
             crate::NativeExecutionProduct::ScopedTermControlAbi30 => {
                 self.key
                     .scoped_term_control_fingerprints()
@@ -1014,18 +1006,6 @@ impl ArtifactManifest {
                     NativeFunctionRole::ScopedTermControlEntry,
                     NativeFunctionRole::ScopedTermControlBody,
                     NativeFunctionRole::ScopedTermControlOperationThunk,
-                    false,
-                )
-            }
-            crate::NativeExecutionProduct::ScopedCounterLoopAbi32 => {
-                self.key
-                    .scoped_counter_loop_fingerprints()
-                    .map_err(|_| ArtifactManifestError::ScopedCounterLoopProductGraph)?;
-                (
-                    NativeFunctionRole::ScopedCounterLoopEntry,
-                    NativeFunctionRole::ScopedCounterLoopBody,
-                    NativeFunctionRole::ScopedCounterLoopCallExtThunk,
-                    true,
                 )
             }
             crate::NativeExecutionProduct::LegacyOwningAbi12
@@ -1040,26 +1020,14 @@ impl ArtifactManifest {
                 return Ok(());
             }
         };
-        let graph_error = || {
-            if counter_loop {
-                ArtifactManifestError::ScopedCounterLoopProductGraph
-            } else {
-                ArtifactManifestError::ScopedTermProductGraph
-            }
-        };
-        let invalid_relocation_count = if counter_loop {
-            self.relocations.len() != 2
-        } else {
-            self.relocations.len() < 2
-        };
-        if self.definitions.len() != 3 || invalid_relocation_count {
-            return Err(graph_error());
+        if self.definitions.len() != 3 || self.relocations.len() < 2 {
+            return Err(ArtifactManifestError::ScopedTermProductGraph);
         }
         let find = |role| {
             self.definitions
                 .iter()
                 .find(|definition| definition.identity.role() == role)
-                .ok_or_else(|| graph_error())
+                .ok_or(ArtifactManifestError::ScopedTermProductGraph)
         };
         let entry = find(entry_role)?;
         let body = find(body_role)?;
@@ -1077,7 +1045,7 @@ impl ArtifactManifest {
                     || !definition.materials.is_empty()
             })
         {
-            return Err(graph_error());
+            return Err(ArtifactManifestError::ScopedTermProductGraph);
         }
         let mut entry_calls = 0;
         let mut body_calls = 0;
@@ -1092,47 +1060,32 @@ impl ArtifactManifest {
                     ArtifactRelocationEncoding::Generic | ArtifactRelocationEncoding::X86Branch
                 )
             {
-                return Err(graph_error());
+                return Err(ArtifactManifestError::ScopedTermProductGraph);
             }
             if relocation.source == entry.identity && relocation.target == body.identity {
                 entry_calls += 1;
             } else if relocation.source == body.identity && relocation.target == thunk.identity {
                 body_calls += 1;
             } else {
-                return Err(graph_error());
+                return Err(ArtifactManifestError::ScopedTermProductGraph);
             }
         }
-        let invalid_body_call_count = if counter_loop {
-            body_calls != 1
-        } else {
-            body_calls == 0
-        };
-        if entry_calls != 1 || invalid_body_call_count {
-            return Err(graph_error());
+        if entry_calls != 1 || body_calls == 0 {
+            return Err(ArtifactManifestError::ScopedTermProductGraph);
         }
-        let expected_layouts = if counter_loop {
-            [
-                AbiLayout::new(56, 8),
-                AbiLayout::new(48, 8),
-                AbiLayout::new(64, 8),
-            ]
-        } else {
-            [
-                AbiLayout::new(40, 8),
-                AbiLayout::new(32, 8),
-                AbiLayout::new(40, 8),
-            ]
-        };
         for (actual, expected) in [
             self.abi.runtime_ctx.minimum_layout,
             self.abi.code_ctx.minimum_layout,
             self.abi.native_frame.minimum_layout,
         ]
         .into_iter()
-        .zip(expected_layouts)
-        {
+        .zip([
+            AbiLayout::new(40, 8),
+            AbiLayout::new(32, 8),
+            AbiLayout::new(40, 8),
+        ]) {
             if actual != expected {
-                return Err(graph_error());
+                return Err(ArtifactManifestError::ScopedTermProductGraph);
             }
         }
         Ok(())
@@ -1196,8 +1149,6 @@ pub enum ArtifactManifestError {
     IntegerProductGraph,
     /// The scoped term product lacks its exact entry/body/thunk graph.
     ScopedTermProductGraph,
-    /// The scoped counter product lacks its exact entry/body/thunk graph.
-    ScopedCounterLoopProductGraph,
     /// The fixed manifest prefix did not match.
     InvalidMagic,
     /// Only the exact current pre-1.0 schema is accepted.
@@ -1618,9 +1569,6 @@ impl<'a> ManifestDecoder<'a> {
             9 => NativeFunctionRole::ScopedTermControlEntry,
             10 => NativeFunctionRole::ScopedTermControlBody,
             11 => NativeFunctionRole::ScopedTermControlOperationThunk,
-            12 => NativeFunctionRole::ScopedCounterLoopEntry,
-            13 => NativeFunctionRole::ScopedCounterLoopBody,
-            14 => NativeFunctionRole::ScopedCounterLoopCallExtThunk,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",
@@ -1901,104 +1849,6 @@ mod tests {
         .expect("test manifest is complete")
     }
 
-    fn counter_loop_key() -> PersistentArtifactKey {
-        let base = key();
-        let mut dimensions = base.dimensions().clone();
-        dimensions.product = crate::NativeExecutionProduct::ScopedCounterLoopAbi32;
-        PersistentArtifactKey::try_new_scoped_counter_loop(
-            dreamvm_loader::BeamSourceIdentity::RawBeam(base.beam()),
-            dimensions,
-            Fingerprint::new([0x51; 32]),
-            Fingerprint::new([0x52; 32]),
-        )
-        .expect("counter-loop identity and fingerprint branch")
-    }
-
-    fn counter_loop_abi() -> ArtifactAbiRequirements {
-        ArtifactAbiRequirements::new(
-            AbiRequirement {
-                kind: AbiKind::RUNTIME_CTX,
-                minimum_version: crate::NativeExecutionProduct::ScopedCounterLoopAbi32
-                    .abi_version(),
-                minimum_layout: AbiLayout::new(56, 8),
-            },
-            AbiRequirement {
-                kind: AbiKind::CODE_CTX,
-                minimum_version: crate::NativeExecutionProduct::ScopedCounterLoopAbi32
-                    .abi_version(),
-                minimum_layout: AbiLayout::new(48, 8),
-            },
-            AbiRequirement {
-                kind: AbiKind::NATIVE_FRAME,
-                minimum_version: crate::NativeExecutionProduct::ScopedCounterLoopAbi32
-                    .abi_version(),
-                minimum_layout: AbiLayout::new(64, 8),
-            },
-            HELPER_CATALOG_VERSION,
-            NativeHelper::COUNT as u32,
-        )
-    }
-
-    fn counter_loop_manifest() -> ArtifactManifest {
-        let entry = NativeFunctionIdentity::new(73, NativeFunctionRole::ScopedCounterLoopEntry);
-        let body = NativeFunctionIdentity::new(73, NativeFunctionRole::ScopedCounterLoopBody);
-        let thunk =
-            NativeFunctionIdentity::new(73, NativeFunctionRole::ScopedCounterLoopCallExtThunk);
-        ArtifactManifest::try_new(
-            counter_loop_key(),
-            ArtifactObjectIdentity::from_bytes(b"counter loop object"),
-            counter_loop_abi(),
-            vec![
-                ArtifactDefinition::new(
-                    entry,
-                    ArtifactDefinitionLinkage::CatalogEntry,
-                    ArtifactCallConvention::SystemV,
-                    32,
-                    vec![body],
-                    Vec::new(),
-                ),
-                ArtifactDefinition::new(
-                    body,
-                    ArtifactDefinitionLinkage::InternalBody,
-                    ArtifactCallConvention::SystemV,
-                    128,
-                    vec![thunk],
-                    Vec::new(),
-                ),
-                ArtifactDefinition::new(
-                    thunk,
-                    ArtifactDefinitionLinkage::InternalBody,
-                    ArtifactCallConvention::SystemV,
-                    16,
-                    Vec::new(),
-                    Vec::new(),
-                ),
-            ],
-            Vec::new(),
-            vec![
-                ArtifactRelocation::new(
-                    entry,
-                    4,
-                    body,
-                    ArtifactRelocationKind::PltRelative,
-                    ArtifactRelocationEncoding::X86Branch,
-                    32,
-                    -4,
-                ),
-                ArtifactRelocation::new(
-                    body,
-                    8,
-                    thunk,
-                    ArtifactRelocationKind::PltRelative,
-                    ArtifactRelocationEncoding::X86Branch,
-                    32,
-                    -4,
-                ),
-            ],
-        )
-        .expect("closed counter-loop manifest")
-    }
-
     fn leaf_manifest() -> ArtifactManifest {
         ArtifactManifest::try_new(
             key(),
@@ -2016,111 +1866,6 @@ mod tests {
             Vec::new(),
         )
         .expect("closed leaf manifest")
-    }
-
-    #[test]
-    fn legacy_product_rejects_scoped_counter_loop_roles() {
-        for role in [
-            NativeFunctionRole::ScopedCounterLoopEntry,
-            NativeFunctionRole::ScopedCounterLoopBody,
-            NativeFunctionRole::ScopedCounterLoopCallExtThunk,
-        ] {
-            let mut manifest = manifest(false);
-            manifest.definitions[0].identity = NativeFunctionIdentity::new(2, role);
-
-            assert!(matches!(
-                manifest.validate_integer_product(),
-                Err(ArtifactManifestError::IntegerProductGraph)
-            ));
-            assert!(matches!(
-                manifest.validate_scoped_product_graph(),
-                Err(ArtifactManifestError::ScopedTermProductGraph)
-            ));
-            assert!(matches!(
-                manifest.validate(),
-                Err(ArtifactManifestError::IntegerProductGraph)
-            ));
-        }
-    }
-
-    #[test]
-    fn scoped_counter_loop_manifest_accepts_only_its_closed_graph() {
-        let manifest = counter_loop_manifest();
-        assert!(manifest.validate().is_ok());
-        let bytes = manifest.canonical_bytes();
-        assert_eq!(
-            ArtifactManifest::decode(&bytes, ArtifactManifestDecodeLimits::default()),
-            Ok(manifest)
-        );
-    }
-
-    #[test]
-    fn scoped_counter_loop_manifest_rejects_foreign_source_and_graph_edges() {
-        let graph_error = ArtifactManifestError::ScopedCounterLoopProductGraph;
-
-        let mut wrong_source = counter_loop_manifest();
-        let body = NativeFunctionIdentity::new(74, NativeFunctionRole::ScopedCounterLoopBody);
-        let thunk =
-            NativeFunctionIdentity::new(73, NativeFunctionRole::ScopedCounterLoopCallExtThunk);
-        wrong_source.definitions[0].local_contexts[0] = body;
-        wrong_source.definitions[1].identity = body;
-        wrong_source.definitions[1].local_contexts[0] = thunk;
-        wrong_source.relocations[0].target = body;
-        wrong_source.relocations[1].source = body;
-        assert_eq!(
-            wrong_source.validate_scoped_product_graph(),
-            Err(graph_error.clone())
-        );
-
-        let mut extra_edge = counter_loop_manifest();
-        extra_edge.relocations.push(extra_edge.relocations[1]);
-        assert_eq!(
-            extra_edge.validate_scoped_product_graph(),
-            Err(graph_error.clone())
-        );
-
-        let mut missing_edge = counter_loop_manifest();
-        missing_edge.relocations.pop();
-        assert_eq!(
-            missing_edge.validate_scoped_product_graph(),
-            Err(graph_error.clone())
-        );
-
-        let mut foreign_role = counter_loop_manifest();
-        foreign_role.definitions.push(ArtifactDefinition::new(
-            NativeFunctionIdentity::new(73, NativeFunctionRole::Entry),
-            ArtifactDefinitionLinkage::InternalBody,
-            ArtifactCallConvention::SystemV,
-            8,
-            Vec::new(),
-            Vec::new(),
-        ));
-        assert_eq!(
-            foreign_role.validate_scoped_product_graph(),
-            Err(graph_error)
-        );
-    }
-
-    #[test]
-    fn scoped_counter_loop_manifest_rejects_uncommitted_layout_and_materials() {
-        let mut wrong_layout = counter_loop_manifest();
-        wrong_layout.abi.runtime_ctx.minimum_layout = AbiLayout::new(48, 8);
-        assert_eq!(
-            wrong_layout.validate_scoped_product_graph(),
-            Err(ArtifactManifestError::ScopedCounterLoopProductGraph)
-        );
-
-        let mut material = counter_loop_manifest();
-        material.definitions[1]
-            .materials
-            .push(ArtifactMaterial::from_bytes(
-                ArtifactMaterialKind::LiteralEtf,
-                &[131, 97, 1],
-            ));
-        assert_eq!(
-            material.validate_scoped_product_graph(),
-            Err(ArtifactManifestError::ScopedCounterLoopProductGraph)
-        );
     }
 
     fn truncated_with_count(bytes: &[u8], offset: usize, count: usize) -> Vec<u8> {
@@ -2472,15 +2217,17 @@ mod tests {
         let key_len = u64::from_le_bytes(bytes[16..24].try_into().expect("key length")) as usize;
         let definition_start = 24 + key_len + 40 + (3 * 16) + 8 + 8;
 
-        let mut unknown_role = bytes.clone();
-        unknown_role[definition_start + 4] = 12;
-        assert!(matches!(
-            ArtifactManifest::decode(&unknown_role, ArtifactManifestDecodeLimits::default()),
-            Err(ArtifactManifestError::UnknownTag {
-                kind: "native function role",
-                tag: 12,
-            })
-        ));
+        for role_tag in 12..=14 {
+            let mut unknown_role = bytes.clone();
+            unknown_role[definition_start + 4] = role_tag;
+            assert!(matches!(
+                ArtifactManifest::decode(&unknown_role, ArtifactManifestDecodeLimits::default()),
+                Err(ArtifactManifestError::UnknownTag {
+                    kind: "native function role",
+                    tag,
+                }) if tag == role_tag
+            ));
+        }
 
         // These records are variable length in the main fixture, so create a
         // fixed-width pair without local contexts or materials before swapping.

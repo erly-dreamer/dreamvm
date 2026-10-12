@@ -51,16 +51,6 @@ plan, layout and complete object before service admission. This metadata
 boundary grants no invocation or default feature forwarding. The scoped
 bridge and its publication qualification remain separate activation gates.
 
-`ScopedCounterLoopAbi32` adds a separate persistent key branch and function
-roles for the maintained whole-loop experiment. Its manifest admits exactly
-the same-source entry, body, and CallExt thunk, the two local relocations, no
-materials or external imports, and the 56, 48, and 64 byte ABI 3.2 runtime,
-code, and frame prefixes. The validator checks only the graph facts representable
-in manifest v1. The producer's source receipts and object inspection separately
-qualify the bounded indirect calls. The product remains private to the existing
-direct feature and does not change ABI 3.0 or grant this crate runtime invocation
-authority.
-
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -202,6 +192,8 @@ implemented generation-seal prerequisite without creating a service request.
 - Runtime classification rejects the historical product before concrete
   `AbiHeader` prefix validation. Passive prefix checks preserve historical
   layout compatibility without granting execution authority.
+- Product discriminators 4 and 5 are unrecognized. Manifest role codes 12
+  through 14 are also unknown and cannot be admitted by older product graphs.
 - Artifact-key-v2 carries the exact product once. Manifest-v1 embeds the
   complete key and remains the sole owner of one `ArtifactAbiRequirements`
   record; the key does not duplicate runtime/code/frame prefix requirements.

@@ -38,12 +38,6 @@ pub enum NativeFunctionRole {
     ScopedTermControlBody = 10,
     /// Sole local thunk calling the runtime-installed operation pointer.
     ScopedTermControlOperationThunk = 11,
-    /// Three-context entry of the scoped counter-loop ABI 3.2 product.
-    ScopedCounterLoopEntry = 12,
-    /// Closed generated loop body reached only from its selected entry.
-    ScopedCounterLoopBody = 13,
-    /// Sole local thunk for canonical counters:add/3 dispatch.
-    ScopedCounterLoopCallExtThunk = 14,
 }
 
 impl NativeFunctionRole {

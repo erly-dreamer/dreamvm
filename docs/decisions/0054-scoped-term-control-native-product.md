@@ -1,13 +1,12 @@
 # 0054: Select the scoped term-control native product
 
-Status: Accepted (scoped term-control ABI 3.0 selected; ABI 3.1
-counter-loop qualification rejected; separate ABI 3.2 counter-loop experiment
-selected for bounded private qualification)
+Status: Accepted (scoped term-control ABI 3.0 selected; counter-loop ABI 3.1
+and ABI 3.2 experiments rejected)
 Date: 2026-10-10
 Amended 2026-10-11: reject the ABI 3.1 counter-loop qualification after its
 full-row measurement failed to establish the required CPU improvement.
-Amended 2026-10-12: select a new ABI 3.2 whole counter-loop experiment without
-changing ABI 3.0 or reopening ABI 3.1.
+Amended 2026-10-12: reject the ABI 3.2 whole counter-loop experiment at its
+semantic gate.
 
 Amends: ADRs 0009, 0042 and 0050.
 Relates to: ADRs 0041, 0044, 0049 and 0053.
@@ -207,99 +206,30 @@ VM-local service, generation authority, and production RunLease. The
 feature-gated candidate does not authorize promotion of ABI 3.0 or change its
 separate qualification requirements.
 
-## Amendment 2026-10-12: select a distinct whole counter-loop experiment
+## Amendment 2026-10-12: reject the ABI 3.2 counter-loop experiment
 
-The rejected 3.1 experiment did not meet the CPU gate and did not establish
-that its generated path ran across the complete measured row. Its identity,
-producer, and consumer remain deleted. The live ABI 3.0 source plan also
-admits only a zero or one slot Y frame, and its generated body calls the
-original dispatcher for every `CallOnly`. Widening those contracts would
-change a selected product and still leave the per-source interpreter
-crossings that the maintained `counters_add` loop exposes.
+The ordinary scheduler control for the maintained
+`subsys_counters:add_loop/2` fixture completed with one worker and eight
+iterations, returning `{1, 8, 8}`. The scheduled candidate raised
+`MalformedLexicalOperand` at the first loop move from X1 to Y0, at BEAM
+instruction 47. No selected `counters:add/3` callsite events were observed
+before the failure. Product entry was not instrumented, so this does not prove
+that generated entry was never reached. The evidence does not establish how
+lender frame and root publication contributed to the failure.
 
-Select a fresh, private `ScopedCounterLoopAbi32` product with native ABI 3.2
-for one bounded experiment. Use persistent product discriminator 5 and its
-own key branch, distinct source-plan and provider-layout fingerprints, and
-manifest roles 12, 13, and 14 for the entry, body, and thunk. Complete the
-producer, closed-object validator, loader, and invocation consumer. The new
-product remains behind the existing direct
-default-off `scoped-term-control-jit` feature. ABI 3.0 fields, fingerprints,
-roles, key encoding, source plan, and invocation remain unchanged. Keep the
-rejected ABI 3.1 discriminator 4 unrecognized; the 3.2 product uses fresh
-discriminator 5. Do not reuse or widen `TermControlPlan`.
+Reject the ABI 3.2 experiment at the semantic gate. Delete its persistent
+product identity, key branch, manifest roles and graph validator, source plan,
+and invocation path. Product discriminator 5 and role codes 12 through 14
+remain unrecognized, like the rejected ABI 3.1 discriminator 4. Preserve the
+ABI 3.0 product and all existing ABI 3.0 and integer product contracts.
 
-The source authority is an exact source-derived plan for the maintained
-`subsys_counters:add_loop/2` shape. It owns the complete reachable semantic
-IR, ordered source ordinals, original debit and poll obligations, two-slot
-frame transitions, initialization and liveness of the Small count in Y0 and
-canonical magic reference in Y1, exact original `counters:add/3` CallExt
-sites, and the exact same-entry tail target. The maintained fixture proves
-activity and semantics; admission derives from the actual module and IR, not
-a module-name special case.
-
-Admit only a positive Small count before effects. The original `Allocate 2`
-must succeed through the existing dispatcher before the generated loop opens.
-Within the closed window, generated SSA performs source moves and setup, the
-Small decrement, logical frame close and reopen, and the same-entry tail
-transfer. It accounts for each original source debit and step and performs
-the exact latency, step-cap, young-pressure, and required code-epoch polls.
-No operation receipt callback runs for each scalar source. The physical
-two-slot backing can remain reserved only while this closed window is active
-and no observer can see it.
-
-Each executed original `counters:add/3` CallExt has one callback into the
-original scoped lender. At callback and every stop, the receipt is joined to
-the exact source, paid phase, remaining reductions, step count, source-specific
-frame shape, live canonical roots, `y_top`, `stack_words`, and
-`lastGcLiveHint`. The canonical Dispatcher remains the sole counter effect,
-GC-root, and postlude path. Continue only after successful same-owner
-completion at the sealed successor. Pending, handoff, deopt, yield, epoch
-change, error, or owner change ends the generated suffix and cannot replay an
-effect. No raw term word, term pointer, or independent root inventory crosses
-the helper ABI; the scalar count may cross only as an integer.
-
-The entry and body use the same three-pointer ABI 3.2 signature. Their
-runtime, code, and frame prefixes are derived from the owning Rust types and
-require 56, 48, and 64 bytes respectively, each aligned to eight bytes. The
-closed object has one checked Entry, one local Body, and one local
-CallExtThunk. Manifest v1 validates their exact same-source identities, two
-local relocations, and absence of materials or external imports. Emitted
-source receipts separately qualify the three bounded Body boundary calls and
-the thunk's single indirect call through the original lender callback; those
-indirect sites are not encoded as manifest relocations.
-
-The only raw prefix recovery and generated-entry transmute live in the private
-counter invocation bridge. The checked entry and sealed artifact qualify the
-three stack prefixes before calling generated text. Callback pointer recovery,
-prefix and plan checks, canonical dispatch, and scalar shadow refresh stay
-inside the synchronous call while the original lender remains borrowed. Rust
-panics are caught at that callback boundary and returned through the original
-one-shot escape holder. Once generated execution begins, callback errors and
-protocol mismatches retire the suffix as protocol failures; they never retry
-the whole function entry. A clean base escape materializes `NoFrame` and
-returns to ordinary bytecode for the original Move and Return.
-
-Before entry, capture the selected trace-pattern generation while holding the
-existing trace registry read guard, and drop that guard before generated
-execution or effects. Before each hidden same-entry CallOnly, compare the
-captured generation with an Acquire load. A mismatch materializes the exact
-unexecuted CallOnly source and its paid phase for the canonical dispatcher,
-which performs trace, code-query, debugger, and local-intercept gates. Retain
-the existing code-load epoch atomic and its per-source Acquire polls. Reject
-an initial call when its trace, debugger, code-query, or local-BIF route is
-active. Keep the original call and reference values in canonical process
-storage.
-
-The full maintained `counters_add` row must independently report emitted
-activity joined to this product and exactly one canonical CallExt completion
-per executed update. Reuse unchanged Pending, root, and OTP laws. Add focused
-real-BEAM laws for exact results, reductions, source and frame publication,
-non-Small fallback, pre-effect refusal, parameterized source-bound stops,
-sticky pressure, code-epoch and trace-generation exits, Pending settlement,
-and no effect replay. Compare paired same-source release runs with the
-ordinary executor. Require at least 20 percent CPU improvement and no
-regression on affected controls; stop at the first failed semantic, activity,
-or performance gate. Keep raw evidence outside Git. The
+No CPU comparison was run after the semantic failure, and this experiment
+makes no CPU claim. It does not authorize a replacement counter-loop
+experiment or default promotion. Any future generated-loop proposal first
+needs source-level proof of the original lender's whole-entry refusal, frame
+growth, and frame and root materialization at each source boundary. This
+record grants no further experiment; a new decision is required before that
+work is considered. Raw diagnostic output remains outside Git. The
 [maintainer experiment](../perf/mixed-scalar-loop-experiment.md) records the
-source and receipt plan. This amendment selects no default activation and
-does not close the wider OTP performance recovery goal.
+bounded result; this rejection does not close the wider OTP performance
+recovery goal.

@@ -396,15 +396,6 @@ integer packet domain; it does not broaden the integer product. Unsupported
 semantic effects or instruction subsites still refuse. The digest grants no
 generation, helper, or invocation authority.
 
-The private counter-loop plan separately binds the complete bounded
-`Allocate2`/`CallExt`/`GcBif2`/`Deallocate2`/same-entry `CallOnly` source shape,
-including its canonical base return. Every site records its before and after
-logical frame, standard source debit, per-source poll, and GC-live-hint write.
-The entry preserves the incoming hint, while the loop backedge carries the
-zero hint established by the decrement until the next allocation writes two.
-This plan neither widens `TermControlPlan` nor owns runtime roots, terms, code
-epochs, or invocation authority.
-
 The clause plan admits exact equality guards and register swaps using the
 original initialization proof. A local tail call outside the sealed
 same-function loop contract remains a before-instruction escape, with no
