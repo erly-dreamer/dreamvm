@@ -327,10 +327,6 @@ impl NativePreparedCountersAddScope<'_> {
         self.expected_bif
     }
 
-    pub(super) fn mark_applied(&mut self) {
-        self.current_call_applied = true;
-    }
-
     pub(super) fn current_call_applied(&self) -> bool {
         self.current_call_applied
     }
@@ -1523,7 +1519,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     {
                         Some(scope)
                     }
-                    Some(mut scope) => {
+                    Some(scope) => {
                         scope.retire();
                         None
                     }

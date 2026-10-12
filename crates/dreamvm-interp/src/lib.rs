@@ -45232,7 +45232,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         term_backend: &dyn TermScopeBackend,
         table: &dreamvm_bif_erlang::BifTable,
         prepared_fixed_atom: Option<erly_symbols::Atom>,
-        mut prepared_scope: Option<&mut NativePreparedCountersAddScope<'_>>,
+        mut prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let brand = NativeCallBrand::new();
         let term_scope = TermScope::from_backend(&brand, term_backend);
@@ -45366,7 +45366,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::BifTable,
         atom_table: &dreamvm_atom_table::AtomTable,
-        prepared_scope: Option<&mut NativePreparedCountersAddScope<'_>>,
+        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<
         Option<(
             PreparedResidentStatelessBifTarget,
@@ -77489,7 +77489,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         request: &mut ResidentStatelessBifRequest,
         allow_inline: bool,
-        prepared_scope: Option<&mut NativePreparedCountersAddScope<'_>>,
+        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<InlineStatelessBifSettlement, InterpError> {
         if allow_inline
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
