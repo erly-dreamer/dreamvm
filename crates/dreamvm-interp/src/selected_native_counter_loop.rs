@@ -352,6 +352,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 Ok(NativeCounterLoopStep::AfterEffectHandoff)
             }
             NativeCallExtDispatchOutcome::Pending(error) => {
+                self.publish_slot_steps(steps);
                 self.seat(NativeCounterLoopResult::Pending(error));
                 Ok(NativeCounterLoopStep::Pending)
             }
@@ -421,6 +422,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                         Ok(NativeCounterLoopStep::AfterEffectHandoff)
                     }
                     NativeTermOperationDispatchOutcome::Pending(error) => {
+                        self.publish_slot_steps(steps);
                         self.seat(NativeCounterLoopResult::Pending(error));
                         Ok(NativeCounterLoopStep::Pending)
                     }
