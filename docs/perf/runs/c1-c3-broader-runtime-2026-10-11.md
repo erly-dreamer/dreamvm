@@ -1531,3 +1531,53 @@ fit-specific recipe. See the [structural review](../c1-c3-structural-review.md)
 for the existing workload priorities. Raw reports, executable, and capture
 metadata remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-current-mix-rebuild-fp-63ba02d99-20261012/`.
+
+### Optimistic resident semantic-pair completion screen, 2026-10-12
+
+The normal release baseline was source `c371d8e163b065a29b77ea76e3a0cf6dddf3075a`,
+binary SHA-256 `9041220780a3c4163c0923063e54dac753eb0510c1eeb806320c7fac69dbc0df`,
+Build ID `3cb74be701807f4fe560c8ab571c860ec68f1237`. The candidate was source
+`41b30fb0f6cc589bc58631c0a6f9df9d8ef46d0c`, binary SHA-256
+`e1bed0be39e491ca7d9048d2b7ca668750c115e002344c045703632fb30c612b`, Build ID
+`b0e9aba5e1529a8c52949dc2b1d62e66c6fb98fe`. Both use the default release
+profile and features, with `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` unset.
+
+Three paired invocations used CPU 2, `ROUNDS=1`, `SCHEDULERS=1`, in
+baseline/candidate, candidate/baseline, baseline/candidate order. The tracked
+harness `scripts/perf-macro.sh` has SHA-256
+`50394c0700dd808ccd2805c1d84c53d7f36cb1d1225e66aff0058373b3c81a0f`. An
+external forwarding wrapper with SHA-256
+`1d9aca77bf9e3a0478dea7b829c6401228d09667320f477e365d0e3b764d535a` recorded
+whole-command `task-clock:u`, `cycles:u`, and `instructions:u` for the exact
+DREAM `mix compile --verbose` rebuild and no-op commands. Other harness work,
+including the OTP and boot checks, ran unchanged and was not subtracted.
+Negative values below mean lower candidate counters relative to baseline.
+
+| Workload and counter | Pair 1 | Pair 2 | Pair 3 | Paired median | Range |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rebuild task-clock | -0.55% | -0.84% | -0.89% | -0.84% | -0.89% to -0.55% |
+| Rebuild cycles | -0.68% | -0.90% | -0.93% | -0.90% | -0.93% to -0.68% |
+| Rebuild instructions | +0.02% | +0.05% | +0.03% | +0.03% | +0.02% to +0.05% |
+| No-op task-clock | -1.16% | -0.99% | -0.69% | -0.99% | -1.16% to -0.69% |
+| No-op cycles | -1.13% | -1.34% | -0.88% | -1.13% | -1.34% to -0.88% |
+| No-op instructions | +0.04% | +0.01% | +0.02% | +0.02% | +0.01% to +0.04% |
+
+All six invocations passed the pinned OTP 29.0.5 and artifact checks. Every
+rebuild produced the OTP-provisioned application artifact set and expected
+source compile count. Each no-op compiled no source and preserved the
+preceding app manifest byte-for-byte. The factorial boot proxy also exited
+successfully; it is a separate subject. Focused behavioral coverage included
+`selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor`
+and the existing scheduler laws
+`selected_compare_fixture_matches_beam_equivalent_equality`,
+`selected_nested_hybrid_comparison_accounts_semantic_slice_receipts`,
+`selected_nested_hybrid_comparison_survives_collection_while_pair_is_live`,
+and `compare_cases_match_pinned_otp`. The targeted interpreter Clippy run with
+`scoped-term-control-jit,test-observability` passed with `-D warnings`. Fresh
+Luna review accepted the source with no charge, role, GC, or cursor blocker.
+
+The sub-one-percent rebuild task-clock change and near-flat instruction counts
+do not establish meaningful structural CPU recovery. The completion design is
+retained with no material regression. Full harness output, perf CSVs, manifests,
+and saved binaries remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-optimistic-semantic-pair-mix-screen-41b30fb0f-20261012/`.
