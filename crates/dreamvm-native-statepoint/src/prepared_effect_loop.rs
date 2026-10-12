@@ -183,6 +183,29 @@ pub struct PreparedEffectLoopShape {
     pub frame_slots: u16,
 }
 
+/// Source-derived locations of the canonical Ref around the effect.
+///
+/// Bits 0..16 name X0..X15 and bits 16..18 name Y0..Y1. These are register
+/// indices only. Consumers must resolve them through the original process
+/// owner and keep the actual Ref in canonical process roots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedEffectLoopResourceRootRecipe {
+    /// Function argument whose Ref is consumed by the external effect.
+    pub argument: u16,
+    /// Logical frame at the effect source.
+    pub call_frame: FrameState,
+    /// Registers carrying the Ref immediately before the effect.
+    pub before_call_registers: u32,
+    /// Registers carrying the Ref at the successful effect successor.
+    pub after_call_registers: u32,
+    /// Logical frame at the successful effect successor.
+    pub after_call_frame: FrameState,
+    /// Registers carrying the Ref immediately before the self-tail edge.
+    pub before_tail_registers: u32,
+    /// Function argument slot receiving the Ref at the tail edge.
+    pub tail_argument: u16,
+}
+
 /// One source-bound operation and its exact semantic successors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreparedEffectLoopSite {
@@ -233,6 +256,7 @@ pub struct PreparedEffectLoopPlan {
     sites: Box<[PreparedEffectLoopSite]>,
     entry: u32,
     shape: PreparedEffectLoopShape,
+    resource_root: PreparedEffectLoopResourceRootRecipe,
     call_target: PreparedEffectLoopCallTarget,
     tail_arguments: Box<[PreparedEffectLoopValue]>,
     fingerprint: [u8; 32],
@@ -257,6 +281,11 @@ impl PreparedEffectLoopPlan {
     /// Exact structural ordinals and loop-carried function arguments.
     pub const fn shape(&self) -> PreparedEffectLoopShape {
         self.shape
+    }
+
+    /// Exact source-derived Ref-root transfer around the effect and tail edge.
+    pub const fn resource_root_recipe(&self) -> PreparedEffectLoopResourceRootRecipe {
+        self.resource_root
     }
 
     /// Exact static external call target selected by the source.
@@ -374,7 +403,7 @@ fn prepare_plan(
         if state.active_handler.is_some()
             || !matches!(
                 state.frame,
-                FrameState::NoFrame | FrameState::Open { slots: 1 | 2 }
+                FrameState::NoFrame | FrameState::Open { slots: 2 }
             )
         {
             return Err(PreparedEffectLoopRejection::Unsupported);
@@ -521,13 +550,30 @@ fn prepare_plan(
         &source_instructions,
         symbolizer,
     )?;
-    let (registers, tail_arguments, resource_argument) =
-        derive_register_roles(canonical_function, &sites, &source_instructions, shape)?;
+    let (registers, tail_arguments, resource_argument) = derive_register_roles(
+        canonical_function,
+        &sites,
+        &source_instructions,
+        entry,
+        shape,
+    )?;
     shape.resource_argument = resource_argument;
     for (site, state) in sites.iter_mut().zip(registers) {
         site.registers_before = state.ok_or(PreparedEffectLoopRejection::Initialization)?;
     }
-    validate_resource_root_recipe(&sites, shape, &tail_arguments)?;
+    let effect_site = sites
+        .get(shape.effect_call as usize)
+        .ok_or(PreparedEffectLoopRejection::Semantic)?;
+    if effect_site.registers_before.value(Register::X(0))
+        != Some(PreparedEffectLoopValue::Argument(shape.resource_argument))
+        || effect_site.registers_before.value(Register::X(1))
+            != Some(PreparedEffectLoopValue::Small(1))
+        || effect_site.registers_before.value(Register::X(2))
+            != Some(PreparedEffectLoopValue::Small(1))
+    {
+        return Err(PreparedEffectLoopRejection::Unsupported);
+    }
+    let resource_root = validate_resource_root_recipe(&sites, shape, &tail_arguments)?;
 
     let call_site = sites
         .get(shape.effect_call as usize)
@@ -563,6 +609,7 @@ fn prepare_plan(
         sites: sites.into_boxed_slice(),
         entry,
         shape,
+        resource_root,
         call_target,
         tail_arguments: tail_arguments.into_boxed_slice(),
         fingerprint,
@@ -908,6 +955,7 @@ fn derive_register_roles(
     function: &FunctionIr,
     sites: &[PreparedEffectLoopSite],
     instructions: &[&Instruction],
+    entry_ordinal: u32,
     shape: PreparedEffectLoopShape,
 ) -> Result<
     (
@@ -934,9 +982,9 @@ fn derive_register_roles(
         }
     }
     let entry_site =
-        usize::try_from(shape.entry_guard).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
+        usize::try_from(entry_ordinal).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
     states[entry_site] = Some(entry);
-    let mut pending = VecDeque::from([shape.entry_guard]);
+    let mut pending = VecDeque::from([entry_ordinal]);
     let mut work = 0usize;
     let mut tail_arguments = None;
     let mut resource_argument = None;
@@ -1056,7 +1104,7 @@ fn derive_register_roles(
             let Some(PreparedEffectLoopTarget::Site(target)) = target else {
                 return Ok(());
             };
-            if target == shape.entry_guard {
+            if target == entry_ordinal {
                 if ordinal != shape.backedge {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
@@ -1135,7 +1183,7 @@ fn validate_resource_root_recipe(
     sites: &[PreparedEffectLoopSite],
     shape: PreparedEffectLoopShape,
     tail_arguments: &[PreparedEffectLoopValue],
-) -> Result<(), PreparedEffectLoopRejection> {
+) -> Result<PreparedEffectLoopResourceRootRecipe, PreparedEffectLoopRejection> {
     let call = sites
         .get(shape.effect_call as usize)
         .ok_or(PreparedEffectLoopRejection::Semantic)?;
@@ -1147,6 +1195,30 @@ fn validate_resource_root_recipe(
         return Err(PreparedEffectLoopRejection::Unsupported);
     };
     if resource_argument != shape.resource_argument {
+        return Err(PreparedEffectLoopRejection::Unsupported);
+    }
+    let before_call_registers = root_register_mask(&call.registers_before, resource_argument);
+    if before_call_registers == 0 {
+        return Err(PreparedEffectLoopRejection::Unsupported);
+    }
+    let PreparedEffectLoopTarget::Site(successor_ordinal) = call
+        .success
+        .ok_or(PreparedEffectLoopRejection::Unsupported)?
+    else {
+        return Err(PreparedEffectLoopRejection::Unsupported);
+    };
+    let successor = sites
+        .get(successor_ordinal as usize)
+        .ok_or(PreparedEffectLoopRejection::Semantic)?;
+    let after_call_registers = root_register_mask(&successor.registers_before, resource_argument);
+    if after_call_registers == 0 {
+        return Err(PreparedEffectLoopRejection::Unsupported);
+    }
+    let tail = sites
+        .get(shape.backedge as usize)
+        .ok_or(PreparedEffectLoopRejection::Semantic)?;
+    let before_tail_registers = root_register_mask(&tail.registers_before, resource_argument);
+    if before_tail_registers == 0 {
         return Err(PreparedEffectLoopRejection::Unsupported);
     }
     for site in sites
@@ -1165,7 +1237,31 @@ fn validate_resource_root_recipe(
     {
         return Err(PreparedEffectLoopRejection::Unsupported);
     }
-    Ok(())
+    Ok(PreparedEffectLoopResourceRootRecipe {
+        argument: resource_argument,
+        call_frame: call.pre_frame,
+        before_call_registers,
+        after_call_registers,
+        after_call_frame: successor.pre_frame,
+        before_tail_registers,
+        tail_argument: resource_argument,
+    })
+}
+
+fn root_register_mask(state: &PreparedEffectLoopRegisterState, argument: u16) -> u32 {
+    let wanted = PreparedEffectLoopValue::Argument(argument);
+    let mut mask = 0u32;
+    for index in 0..X_REGISTER_LIMIT {
+        if state.values[index] == Some(wanted) {
+            mask |= 1u32 << index;
+        }
+    }
+    for index in 0..Y_REGISTER_LIMIT {
+        if state.values[X_REGISTER_LIMIT + index] == Some(wanted) {
+            mask |= 1u32 << (X_REGISTER_LIMIT + index);
+        }
+    }
+    mask
 }
 
 fn prepared_effect_loop_fingerprint(

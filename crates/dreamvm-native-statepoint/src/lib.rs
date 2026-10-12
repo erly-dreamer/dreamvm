@@ -62,8 +62,8 @@ mod prepared_effect_loop;
 pub use prepared_effect_loop::{
     PreparedEffectLoopCallTarget, PreparedEffectLoopGuard, PreparedEffectLoopOperation,
     PreparedEffectLoopPlan, PreparedEffectLoopRegisterState, PreparedEffectLoopRejection,
-    PreparedEffectLoopShape, PreparedEffectLoopSite, PreparedEffectLoopTarget,
-    PreparedEffectLoopValue, prepare_prepared_effect_loop_plan,
+    PreparedEffectLoopResourceRootRecipe, PreparedEffectLoopShape, PreparedEffectLoopSite,
+    PreparedEffectLoopTarget, PreparedEffectLoopValue, prepare_prepared_effect_loop_plan,
 };
 mod integer_recursion_parents;
 mod liveness;
@@ -3605,7 +3605,7 @@ mod tests {
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{
         BsMatchProofGap, DreamModule, FrameState, FrameTransfer, Instruction, InternalSiteProofGap,
-        ModuleValue, Operand, lower,
+        ModuleValue, Operand, Register, lower,
     };
     use dreamvm_loader::parse_beam;
 
@@ -4859,5 +4859,64 @@ mod tests {
             blocker,
             StatepointSchemaBlocker::MissingExceptionTrace { .. }
         )));
+    }
+
+    #[test]
+    fn prepared_effect_loop_plan_seals_counter_roles_and_ref_transfer() {
+        let bifs = BifTable::new();
+        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
+            .expect("parse committed counter fixture");
+        let module = lower(&repr, &bifs).expect("lower committed counter fixture");
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                module
+                    .atom(function.name)
+                    .is_some_and(|name| name.as_str() == "add_loop")
+                    && function.arity == 2
+            })
+            .expect("counter loop source member");
+
+        let plan = prepare_prepared_effect_loop_plan(&module, function, &bifs)
+            .expect("source-derived complete counter loop");
+        let shape = plan.shape();
+        assert_eq!(plan.call_target().module(), "counters");
+        assert_eq!(plan.call_target().function(), "add");
+        assert_eq!(plan.call_target().arity(), 3);
+        assert_eq!(shape.count_argument, 1);
+        assert_eq!(shape.resource_argument, 0);
+        assert_eq!(shape.frame_slots, 2);
+        assert_eq!(
+            plan.tail_arguments(),
+            &[
+                PreparedEffectLoopValue::Argument(0),
+                PreparedEffectLoopValue::CounterMinusOne(1),
+            ]
+        );
+
+        let effect = &plan.sites()[shape.effect_call as usize];
+        assert_eq!(
+            effect.registers_before.value(Register::X(0)),
+            Some(PreparedEffectLoopValue::Argument(0))
+        );
+        assert_eq!(
+            effect.registers_before.value(Register::X(1)),
+            Some(PreparedEffectLoopValue::Small(1))
+        );
+        assert_eq!(
+            effect.registers_before.value(Register::X(2)),
+            Some(PreparedEffectLoopValue::Small(1))
+        );
+
+        let roots = plan.resource_root_recipe();
+        assert_eq!(roots.argument, 0);
+        assert_eq!(roots.tail_argument, 0);
+        assert_ne!(roots.before_call_registers, 0);
+        assert_ne!(roots.after_call_registers, 0);
+        assert_ne!(roots.before_tail_registers, 0);
+        assert_eq!(roots.call_frame, FrameState::Open { slots: 2 });
+        assert_eq!(roots.after_call_frame, FrameState::Open { slots: 2 });
+        assert_ne!(roots.after_call_registers & (1 << 17), 0);
     }
 }
