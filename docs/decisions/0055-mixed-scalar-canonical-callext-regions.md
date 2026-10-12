@@ -1,10 +1,30 @@
 # 0055: Select mixed scalar and canonical CallExt regions
 
-Status: Accepted contract (implementation and performance qualification pending)
+Status: Rejected after the complete counter CPU gate; deletion in progress
 Date: 2026-10-12
 
-Amends ADR 0054 with a distinct default-off product contract. Runtime
-invocation and performance qualification remain required before promotion.
+The rejected experiment amends ADR 0054 with a distinct default-off product
+contract. Its specification below preserves the decision and stop condition;
+it grants no production activation or reusable execution authority.
+
+## Rejection
+
+The unchanged real counter wrapper qualifies generated entry, cold nomination,
+canonical frames, exact effects and budget retirement. The full counter
+release screen nevertheless increases four-scheduler whole-command CPU time
+from 21.54 to 33.29 seconds, a 54.52 percent regression. Stop qualification
+and delete ABI 3.3, its producer, source plan, runtime scopes and admission
+surface. Keep the separately qualified callback-scoped reader loan.
+
+The candidate also enables the older ABI 3.0 experiment, so the comparison
+does not isolate ABI 3.3. The single attribution profile does show mixed
+helper activity. The emitter retains canonical callbacks for scalar decrement,
+frame operations and the tail edge, in addition to CallExt, while callback
+projection repeats qualification of initialized compound registers. A fresh
+proposal must address the complete operation boundary before another coverage
+extension. Neither the passing law nor deletion establishes performance
+recovery. The [failed screen](../perf/runs/c1-c3-broader-runtime-2026-10-11.md#mixed-counter-loop-first-cpu-screen-2026-10-12)
+retains the comparison and attribution limits.
 
 ## Context
 

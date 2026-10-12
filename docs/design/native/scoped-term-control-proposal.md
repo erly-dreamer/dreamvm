@@ -25,47 +25,22 @@ artifact and binding owner, and the resident Store remains the process and
 RunLease authority. A generated block chooses control flow. It does not
 acquire a heap, collect, resolve a generation or execute a BIF independently.
 
-## Mixed scalar and CallExt region contract
+## Rejected mixed scalar and CallExt region
 
-[ADR 0055](../../decisions/0055-mixed-scalar-canonical-callext-regions.md) is
-an accepted contract with implementation and performance qualification
-pending. It describes a fresh product contract after the
-rejected ABI 3.1 and 3.2 experiments. It does not restore their code or
-product identities. The selected product keeps proven `Small` loop state in
-generated SSA while compound values remain in the original canonical X/Y
-registers and frame. Source-qualified Small arithmetic and comparisons may
-take the exact source CFG edges. Unsupported types, checked overflow and
-unsupported operations exit before the exact original source for ordinary
-interpretation.
+[ADR 0055](../../decisions/0055-mixed-scalar-canonical-callext-regions.md)
+rejects the separate ABI 3.3 experiment after its complete counter CPU gate.
+The real wrapper qualifies cold generated entry, canonical frames, exact
+results and budget retirement. The combined feature nevertheless regresses
+whole-command counter CPU. Its implementation is being deleted; the rejected
+ADR and [performance record](../../perf/runs/c1-c3-broader-runtime-2026-10-11.md#mixed-counter-loop-first-cpu-screen-2026-10-12)
+retain the contract, evidence and attribution limits.
 
-The source plan must prove initialization, register coordinates, physical
-frame transitions and the exact same-function tail edge. Before a callback
-or exit, generated scalar state is synchronized with its original canonical
-slot. Only an exact canonical `Completed` CallExt successor with the same
-owner and generation can continue the same generated invocation. Original
-`Allocate`, `Move`, `Deallocate`, `CallExt`, `CallOnly` and Return semantics
-remain under the canonical lender. Every source retains its debit, poll,
-slot-step bound, latency policy, allocation-pressure check and epoch
-observation. The full X/Y inventory remains authoritative at collection and
-handoff. No raw term word or register pointer crosses the generated ABI.
-
-For an eligible stateless BIF, the selected reader loan covers its canonical
-cost callback and selected body callback over the original live X arguments.
-It ends when the callback returns its staged result, before settlement,
-result installation, full dispatch postlude, collection or handoff. Canonical
-CallExt qualification, trace and interception remain outside the loan. The
-existing `stateless_vacant` owner and storage path is reused; this proposal
-does not remove its allocations or create another owner ledger. A BIF that
-has run is never retried through interpreter fallback. Pending and other
-non-completed outcomes leave through the existing one-shot custody path.
-
-The selected ABI is a new identity, not an extension of ABI 3.0's
-per-operation graph or the deleted ABI 3.2 graph. Its artifact key, roles,
-layout and source fingerprint must be joined from their actual owning types
-before admission. It remains behind the direct default-off JIT feature.
-Actual generated activity, frame/root transitions, exact-once callback
-handoff and complete maintained-row CPU measurements are still required; the
-proposal makes no speed claim.
+The separately qualified immutable argument-reader loan remains in canonical
+BIF execution. It spans the original cost and body callbacks, ends before
+settlement or mutation, and introduces no second owner. Another native loop
+proposal must remove repeated complete-operation qualification and scalar
+interpreter crossings before extending coverage. ABI 3.0 below retains its
+existing default-off contract; rejection of ABI 3.3 grants it no promotion.
 
 ## Entry and helper ABI
 

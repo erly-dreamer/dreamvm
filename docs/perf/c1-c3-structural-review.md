@@ -55,9 +55,10 @@ CPU costs even as the ownership model improves. Recovery needs an inexpensive
 common operation by construction, with broader custody established when the
 operation actually needs growth, effects or suspension.
 
-This review makes no runtime changes. ADR 0055 selects the default-off ABI 3.3
-mixed scalar and canonical CallExt contract; this document prioritizes its
-qualification without claiming invocation or performance acceptance. The
+This review makes no runtime changes. ADR 0055's mixed scalar and canonical
+CallExt candidate fails the complete counter CPU gate and is rejected. Its
+runtime laws pass, but the repeated canonical operation boundary remains the
+leading structural issue for the next execution cut. The
 [performance status](status.md) remains the measured standing, and the
 [current-runtime record](runs/c1-c3-current-runtime-2026-10-09.md) preserves
 the qualified campaigns. The existing continuation plan also permits
@@ -288,7 +289,7 @@ percentage of the entire recovery goal.
 
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
-| P0 | Complete mixed scalar loop and canonical CallExt/BIF completion boundary | Maintained counter and identity-append baselines, exact source and ADR 0055 | Prove generated activity, exact effect/debit/root/frame behavior, then qualify complete maintained rows |
+| P0 | Complete loop and canonical CallExt/BIF operation boundary | Failed ADR 0055 counter CPU screen, mixed helper profile and maintained baselines | Remove repeated operation qualification and scalar interpreter crossings before another native coverage trial |
 | P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
 | Addressed P1 | Historical code publication copied existing collections into each successor snapshot; current snapshots share unchanged buckets | Historical no-op/boot attribution and current changed-bucket source | Do not carry the full-copy mechanism forward as a current Mix cause; the residual Mix gap remains unresolved |
@@ -620,12 +621,11 @@ grouped candidate added to it but did not remove canonical per-operation
 dispatch. This source-observed call chain is not a measured explanation of
 either regression.
 
-#### Selected mixed scalar and canonical CallExt region
+#### Rejected mixed scalar and canonical CallExt region
 
-[ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md) selects
-a fresh ABI 3.3 product contract. Runtime invocation and performance
-qualification remain pending. It does not restore the rejected ABI 3.1 or 3.2
-products. The target is the existing mixed source shape in
+[ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md) rejects
+the ABI 3.3 candidate after its full counter CPU screen. Its original
+contract targeted the existing mixed source shape in
 `callext_bif_loop:run/2` and `subsys_counters:add_loop/2`: generated Small
 control and decrement work, compound values in canonical X/Y, one canonical
 CallExt per iteration, and an exact same-function tail edge. The candidate
@@ -670,8 +670,24 @@ full row. ABI 3.2 failed at the X1-to-Y0 move before observing a selected
 distinct proposal. Reuse the existing real fixtures, pinned-OTP oracles and
 complete-row harness. Require actual activity, physical frame/root,
 exact-successor and once-only handoff proof, then at least 20% paired CPU
-improvement on the target rows with no affected regression. Stop at the first
-failed semantic law or gate. The broader performance goal remains open.
+improvement on the target rows with no affected regression.
+
+The ABI 3.3 short and cold long-loop laws now pass, including physical frame
+use, exact counter results and retirement before budget reentry. The release
+screen instead regresses whole-command four-scheduler CPU by 54.52 percent
+and instructions by 93.47 percent. The direct feature bundles ABI 3.0 and
+ABI 3.3, so those metrics cannot isolate the new product. One profile confirms
+mixed helpers are active and exposes repeated Small-shadow projection and
+canonical operation dispatch. The decrement still uses canonical `GcBif2`;
+frame operations, compound moves and the tail edge also retain callbacks.
+Each successful callback materializes and reprojects shadows through qualified
+process contexts. Compound projection reopens a lightweight lexical source
+for selected-object proof; it does not rebuild the owning heap or its cold
+directory. More native control therefore has not removed the complete
+operation boundary. Reject and delete this candidate under its stop rule.
+Use these facts to redesign the borrowed operation interface before another
+coverage extension. The [failed screen](runs/c1-c3-broader-runtime-2026-10-11.md#mixed-counter-loop-first-cpu-screen-2026-10-12)
+owns the measurements and limits. The broader performance goal remains open.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
@@ -1201,15 +1217,16 @@ Deferring scaling measurements does not defer those ownership obligations.
 
 ## Suggested next sequence
 
-1. Immediate P0 structural hypothesis: qualify the complete mixed-scalar loop
-   together with the canonical CallExt/BIF completion boundary selected by
-   [ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md).
+1. Immediate P0 structural hypothesis: remove the repeated complete-operation
+   boundary exposed by rejected [ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md).
+   Prove a borrowed operation interface can keep scalar work native and avoid
+   requalifying unrelated compound slots after every canonical source.
    Use the maintained counter and identity-append baselines in the [broader
    runtime record](runs/c1-c3-broader-runtime-2026-10-11.md#saved-ordinary-baseline-for-mixed-scalar-and-callext-work-2026-10-12).
    Prove generated activity, exact debit and poll behavior, physical frame and
    root transitions, one-shot effect completion and pinned-OTP results before
-   interpreting CPU changes. The saved rows are baselines, not candidate
-   measurements.
+   interpreting CPU changes. Preserve the failed candidate's evidence and
+   delete its execution surface before selecting another product contract.
 2. Keep compound comparison and message publication as other high-impact
    operation owners. Use current caller evidence to select complete boundaries
    and retain their existing correctness and ownership contracts.

@@ -1907,3 +1907,54 @@ The candidate manifest is `manifest.txt`; the screen logs are
 `candidate-counters-raw/run.zrpoQ314/counters_add_d`. The cold generated
 service law log is
 `/home/devuser/dream-main-disk/tmp/luna-mixed-counter-cold-retirement-law-retry-20261012.log`.
+
+#### One bounded diagnostic profile
+
+The saved candidate binary was profiled once on the same `+S4`
+`subsys_counters:run(4,3000000)` invocation, pinned to CPUs 0-3. The command
+used the existing `perf` tool without rebuilding or changing binary flags:
+
+```console
+env TMPDIR=/home/devuser/dream-main-disk/tmp taskset -c 0-3 perf record -F 99 -e cycles:u --call-graph dwarf -o /home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/candidate-counters-profile/profile.data -- /home/devuser/dream-main-disk/tmp/luna-mixed-cold-candidate-b1b790504-20261012/dreamvm erl +S 4 -noshell -pz /home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/candidate-counters-raw/run.zrpoQ314/ebin -eval 'io:format("~p~n", [subsys_counters:run(4, 3000000)]), halt(0).'
+```
+
+The profiled command returned `{4,3000000,12000000}`. `perf` recorded 3,394
+`cycles:u` samples over 9.105 seconds with zero lost samples. The saved
+`profile.data` SHA-256 is
+`c1e5af98e96b713817171aa6305196b09b1407242876c13beb1baf88408202ba`. The
+binary had its normal release symbols and unwind information. `perf report`
+resolved the following self-sample rows:
+
+| Sampled location | Samples | Self share |
+| --- | ---: | ---: |
+| `RegionSetOwner::owner_lexical_small` | 407 | 12.38% |
+| `Dispatcher::dispatch_native_term_operation` | 376 | 11.53% |
+| `NativeMixedScalarLoopInvocationScope::dispatch_prepaid_source` | 199 | 6.34% |
+| `NativeTermControlLoan::with_term_context` | 97 | 2.95% |
+| `NativeMixedScalarLoopInvocationScope::refresh_successor` | 91 | 2.77% |
+| `mixed_scalar_loop_invocation::mixed_scalar_loop_site` | 5 | 0.15% |
+| `NativeCodeService::selected_mixed_scalar_loop_entry_ready` | 1 | 0.02% |
+| `BifTable` counter backend | 25 | 0.76% |
+| selected `counters:add/3` shim | 14 | 0.43% |
+
+The rows are self samples, not inclusive caller totals, and are not added
+together. Perf recognized three samples as `[JIT]` (0.09%); all three were
+anonymous addresses with no generated function names. The call graph did not
+resolve callers for the `owner_lexical_small` samples. Source inspection shows
+that `refresh_successor` calls `project_small_shadows`, which visits
+initialized X/Y slots through `owner_lexical_small`
+(`selected_native_term_control.rs:2990,3123` and
+`storage.rs:44832`). This is a source-backed possible path, not proof that all
+407 samples came from that caller. Likewise, `dispatch_prepaid_source`
+contains the canonical source callback route, but its self share does not
+measure the callback's inclusive cost. The counter BIF's backend and shim
+have much smaller self shares in this profile; it does not isolate the cost
+of the complete BIF body.
+
+This one diagnostic profile identifies substantial sampled interpreter-side
+term projection and source-dispatch work, with only a few samples in generated
+RX. It does not provide a source-level cost breakdown for the anonymous JIT
+addresses, prove which row instructions used the generated body, or change
+the failed CPU result. No additional profile or timing run was made. The raw
+profile and report files remain under
+`/home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/candidate-counters-profile/`.
