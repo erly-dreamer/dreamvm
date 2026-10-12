@@ -86977,8 +86977,11 @@ mod tests {
                 .prepare_term_build(
                     lease,
                     plan,
-                    TermBuildRootMap::from_complete_inventory_ordinals(root_count, Box::new([]))
-                        .expect("test root inventory is exact"),
+                    TermBuildRootMap::from_complete_inventory_ordinals(
+                        root_count,
+                        (0..root_count).collect::<Vec<_>>().into_boxed_slice(),
+                    )
+                    .expect("test root inventory is exact"),
                     |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
                     |admission| {
                         let roots = if let Some(prior_root) = prior_root {
