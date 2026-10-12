@@ -58,9 +58,15 @@ pub use integer_recursion_initialization::{
     InitializedIntegerWords, IntegerRecursionInitialization,
     IntegerRecursionInitializationRejection, prove_integer_recursion_initialization,
 };
+mod borrowed_loop;
 mod integer_recursion_parents;
 mod liveness;
 mod term_control;
+pub use borrowed_loop::{
+    BorrowedLoopBif, BorrowedLoopGuard, BorrowedLoopOperand, BorrowedLoopOperation,
+    BorrowedLoopPlan, BorrowedLoopRegisterState, BorrowedLoopRejection, BorrowedLoopShape,
+    BorrowedLoopSite, BorrowedLoopTarget, BorrowedLoopValue, prepare_borrowed_loop_plan,
+};
 pub use integer_recursion_parents::{
     IntegerRecursionParentRejection, IntegerRecursionParentSchema,
     VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,

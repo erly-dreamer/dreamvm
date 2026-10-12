@@ -1,5 +1,12 @@
 # dreamvm-native-statepoint
 
+ADR 0056's borrowed-loop plan owns exact source operations, CFG targets,
+initialization and symbolic X/Y roles, logical frame transitions and the
+self-tail argument mapping. It contains no term words, frame pointers or
+runtime leases. Its source commitment supplies compiler proof input only;
+runtime owner materialization and actual generated behavior remain separate
+qualification requirements. The existing ABI 3.0 one-slot plan is unchanged.
+
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose
