@@ -147,29 +147,62 @@ struct CountersAllocation {
     cells: Vec<AtomicI64>,
 }
 
+/// Lifetime brand for one nonescaping prepared counters-add invocation.
+///
+/// Values are created only by [`with_prepared_counters_add_scope`]. The
+/// higher-ranked callback prevents a prepared capability from being returned
+/// or stored beyond that invocation.
+#[doc(hidden)]
+pub struct PreparedCountersAddScope<'scope> {
+    _scope: std::marker::PhantomData<fn(&'scope mut ()) -> &'scope mut ()>,
+    _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+/// Run `callback` inside one generative counters-add scope.
+///
+/// The scope brand is invariant and cannot escape through `R`. The interpreter
+/// uses it to keep the prepared capability inside the same borrowed loop
+/// invocation that holds the canonical reference roots.
+#[doc(hidden)]
+pub fn with_prepared_counters_add_scope<R>(
+    callback: impl for<'scope> FnOnce(PreparedCountersAddScope<'scope>) -> R,
+) -> R {
+    callback(PreparedCountersAddScope {
+        _scope: std::marker::PhantomData,
+        _thread_bound: std::marker::PhantomData,
+    })
+}
+
+/// Result of one exact selected `counters:add/3` prepared call.
+#[doc(hidden)]
+pub enum PreparedCountersAddAttempt<'call> {
+    /// Preparation declined before any return or resource effect was staged.
+    Declined,
+    /// The ordinary fixed result was staged and one atomic update completed.
+    Applied(NativeOutcome<'call>),
+    /// Result staging failed before this call's atomic update.
+    StagedFailure(NativeOutcome<'call>),
+}
+
 /// Invocation-local capability for one selected `counters:add/3` target.
 ///
 /// The token owns the allocation descriptor and checked scalar operands. It
 /// does not own a BEAM term or root, so callers must keep the original
 /// reference rooted and retire this token before its last canonical root is
-/// lost. It is deliberately thread-bound and non-cloneable.
+/// lost. Its invariant lifetime is bound to the generative invocation scope;
+/// it is deliberately thread-bound and non-cloneable.
 #[doc(hidden)]
-pub struct PreparedCountersAddEffect {
+pub struct PreparedCountersAddEffect<'scope> {
     allocation: Arc<CountersAllocation>,
     backend: Backend,
     index: usize,
     delta: i64,
+    _scope: std::marker::PhantomData<&'scope PreparedCountersAddScope<'scope>>,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
-impl PreparedCountersAddEffect {
-    /// Apply one already-validated update through the canonical counter cell.
-    ///
-    /// This operation does not allocate, inspect terms, or fail. The caller
-    /// stages the ordinary fixed `ok` return first and invokes this exactly
-    /// once for each source operation.
-    #[doc(hidden)]
-    pub fn apply_one(&self) {
+impl PreparedCountersAddEffect<'_> {
+    fn apply_one(&self) {
         apply_counter_add(&self.allocation, self.index, self.delta, self.backend);
     }
 }
@@ -625,8 +658,10 @@ fn selected_counters_add_owner(
 /// which preserves the exact exception and error cause. The returned token
 /// retains only the typed counter allocation and scalar operands. It does not
 /// root the BEAM reference.
-#[doc(hidden)]
-pub fn prepare_counters_add_effect(args: BifArgs<'_>) -> Option<PreparedCountersAddEffect> {
+fn prepare_counters_add_effect<'scope>(
+    _scope: &PreparedCountersAddScope<'scope>,
+    args: BifArgs<'_>,
+) -> Option<PreparedCountersAddEffect<'scope>> {
     let index = selected_integer(args, 1).ok()?;
     let delta = selected_integer(args, 2)
         .ok()
@@ -638,8 +673,57 @@ pub fn prepare_counters_add_effect(args: BifArgs<'_>) -> Option<PreparedCounters
         backend,
         index,
         delta,
+        _scope: std::marker::PhantomData,
         _thread_bound: std::marker::PhantomData,
     })
+}
+
+/// Stage the ordinary fixed result and apply one exact selected
+/// `counters:add/3` effect through the invocation-local capability.
+///
+/// The call route has already selected the registered BIF. A fresh capability
+/// follows ordinary argument validation order; if validation declines, the
+/// caller must use the ordinary BIF body at this source. For both fresh and
+/// retained capabilities, the canonical `ok` result is staged before the
+/// atomic update. A staged failure has no effect for this source and is
+/// terminal to the caller because prior loop iterations may already have
+/// completed effects.
+#[doc(hidden)]
+pub fn try_dispatch_prepared_counters_add_effect<'call, 'scope>(
+    scope: &PreparedCountersAddScope<'scope>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+    prepared: &mut Option<PreparedCountersAddEffect<'scope>>,
+) -> PreparedCountersAddAttempt<'call> {
+    let fresh = if prepared.is_none() {
+        let Some(effect) = prepare_counters_add_effect(scope, args) else {
+            return PreparedCountersAddAttempt::Declined;
+        };
+        Some(effect)
+    } else {
+        None
+    };
+
+    let outcome = match call.return_prepared_atom(args, Atom::known("ok")) {
+        Ok(outcome) => outcome,
+        Err(_) => {
+            return PreparedCountersAddAttempt::StagedFailure(selected_exception(
+                call,
+                ArgumentRejection::Invariant,
+            ));
+        }
+    };
+
+    if let Some(effect) = fresh {
+        effect.apply_one();
+        *prepared = Some(effect);
+    } else {
+        prepared
+            .as_ref()
+            .expect("a retained counters effect remains available")
+            .apply_one();
+    }
+    PreparedCountersAddAttempt::Applied(outcome)
 }
 
 fn apply_counter_add(allocation: &CountersAllocation, index: usize, delta: i64, backend: Backend) {
@@ -1345,16 +1429,33 @@ mod selected_test_support {
     #[test]
     fn prepared_add_effect_reuses_the_canonical_atomic_cell() {
         let (resident, counters) = resident_mutation_args(7);
-        let brand = NativeCallBrand::new();
-        let scope = TermScope::from_backend(&brand, &resident);
-        let args = BifArgs::from_scope(scope);
-        let effect = prepare_counters_add_effect(args)
-            .expect("the canonical selected arguments prepare an add effect");
-
         assert_eq!(counters.cells[0].load(Ordering::SeqCst), 0);
-        effect.apply_one();
-        assert_eq!(counters.cells[0].load(Ordering::SeqCst), 7);
-        effect.apply_one();
-        assert_eq!(counters.cells[0].load(Ordering::SeqCst), 14);
+        with_prepared_counters_add_scope(|scope| {
+            let mut prepared = None;
+            for expected in [7, 14] {
+                let brand = NativeCallBrand::new();
+                let term_scope = TermScope::from_backend(&brand, &resident);
+                let args = BifArgs::from_scope(term_scope);
+                let mut terminal = RecordingTerminal {
+                    prepared: PreparedOk::Exact,
+                    returned: false,
+                    exception: None,
+                };
+                let mut call = NativeCall::from_backend(&brand, &mut terminal);
+                let outcome = try_dispatch_prepared_counters_add_effect(
+                    &scope,
+                    &mut call,
+                    args,
+                    &mut prepared,
+                );
+                assert!(matches!(
+                    outcome,
+                    PreparedCountersAddAttempt::Applied(NativeOutcome::Return(_))
+                ));
+                assert!(terminal.returned);
+                assert!(terminal.exception.is_none());
+                assert_eq!(counters.cells[0].load(Ordering::SeqCst), expected);
+            }
+        });
     }
 }

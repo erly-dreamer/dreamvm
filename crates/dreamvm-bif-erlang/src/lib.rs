@@ -109,7 +109,10 @@ mod checksum;
 mod cmp;
 mod counters;
 #[doc(hidden)]
-pub use counters::{PreparedCountersAddEffect, prepare_counters_add_effect};
+pub use counters::{
+    PreparedCountersAddAttempt, PreparedCountersAddEffect, PreparedCountersAddScope,
+    try_dispatch_prepared_counters_add_effect, with_prepared_counters_add_scope,
+};
 
 mod display_string_ffi;
 #[cfg(feature = "test-observability")]
