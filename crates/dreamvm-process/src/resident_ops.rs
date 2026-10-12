@@ -1770,6 +1770,10 @@ trait CurrentProcessHeapBackend {
         &mut self,
         visit: &mut dyn for<'loan> FnMut(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>),
     );
+    fn with_term_read_loan(
+        &mut self,
+        visit: &mut dyn for<'loan> FnMut(&dreamvm_term::RegionSetTermReadLoan<'loan>),
+    );
     #[allow(clippy::too_many_arguments)]
     fn start_or_resume_resident_map_snapshot(
         &mut self,
@@ -1916,6 +1920,13 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         visit: &mut dyn for<'loan> FnMut(&mut dreamvm_term::RegionSetSemanticPairLoan<'loan>),
     ) {
         dreamvm_gc::ProcessTermScope::with_yielding_semantic_pair_loan(self, |loan| visit(loan));
+    }
+
+    fn with_term_read_loan(
+        &mut self,
+        visit: &mut dyn for<'loan> FnMut(&dreamvm_term::RegionSetTermReadLoan<'loan>),
+    ) {
+        dreamvm_gc::ProcessTermScope::with_term_read_loan(self, |loan| visit(loan));
     }
 
     fn try_rooted_cons_build(
@@ -5422,6 +5433,28 @@ fn resident_mailbox_await_match(
 }
 
 impl ProcessTermContext<'_> {
+    /// Keep one process heap backend borrow across related lexical term reads.
+    ///
+    /// The term loan lazily opens one immutable B5 source and requalifies each
+    /// word as it is read. The callback cannot retain the loan and must not
+    /// reenter this context; it must return before heap mutation, collection,
+    /// settlement, or resident handoff.
+    #[doc(hidden)]
+    pub fn with_term_read_loan<R>(
+        &self,
+        visit: impl for<'loan> FnOnce(&dreamvm_term::RegionSetTermReadLoan<'loan>) -> R,
+    ) -> R {
+        let mut visit = Some(visit);
+        let mut result = None;
+        self.heap.borrow_mut().with_term_read_loan(&mut |loan| {
+            let visit = visit
+                .take()
+                .expect("the process heap lends one term read loan");
+            result = Some(visit(loan));
+        });
+        result.expect("the process heap invokes its term read loan callback")
+    }
+
     /// Keep one process heap backend borrow across a bounded semantic pair
     /// advance and its nonmoving descendant-root fulfillment.
     ///

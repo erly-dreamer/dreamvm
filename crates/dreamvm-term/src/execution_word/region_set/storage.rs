@@ -7120,7 +7120,113 @@ type PreparedMapUpdateCandidateRoute<'receipt> = (
     OtpHamtQueryRoute<ResidentMapOriginToken, ResidentMapOriginToken>,
 );
 
+impl<'owner> RegionSetTermReadLoan<'owner> {
+    fn source_for<'loan>(
+        &'loan self,
+        decoded: DecodedExecutionWord,
+    ) -> Result<Option<&'loan LiveB5Source<'owner>>, RegionSetTermRefRejection> {
+        if !matches!(
+            decoded,
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_)
+        ) {
+            return Ok(None);
+        }
+        if self.source.get().is_none() {
+            let source = LiveB5Source::open_region_set_detach(self.owner)
+                .map_err(map_root_storage_rejection)
+                .map_err(RegionSetTermRefRejection::Root)?;
+            let _ = self.source.set(source);
+        }
+        Ok(self.source.get())
+    }
+
+    /// Lend one exact owner-joined word through this shared lexical source.
+    ///
+    /// The root is decoded and qualified on every call. Any yielded view is
+    /// confined to the callback and cannot outlive this loan.
+    #[doc(hidden)]
+    pub fn with_term_ref<R>(
+        &self,
+        word: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        let decoded = word.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        let source = self.source_for(decoded)?;
+        self.owner
+            .validate_decoded_owner_term_in_source(decoded, source)?;
+        Ok(read(RegionSetTermRef {
+            owner: self.owner,
+            word,
+            source,
+            _thread_bound: PhantomData,
+        }))
+    }
+
+    /// Lend two exact owner-joined words through one shared source.
+    ///
+    /// Validation preserves left-to-right order. Both yielded views are
+    /// confined to the callback and cannot outlive this loan.
+    #[doc(hidden)]
+    pub fn with_term_ref_pair<R>(
+        &self,
+        left: ExecutionWord,
+        right: ExecutionWord,
+        read: impl for<'view> FnOnce(RegionSetTermRef<'view>, RegionSetTermRef<'view>) -> R,
+    ) -> Result<R, RegionSetTermRefRejection> {
+        let left_decoded = left.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        let left_source = self.source_for(left_decoded)?;
+        self.owner
+            .validate_decoded_owner_term_in_source(left_decoded, left_source)?;
+
+        let right_decoded = right.decode().map_err(|error| {
+            RegionSetTermRefRejection::Root(RegionRootValidationRejection::Word(error))
+        })?;
+        let right_source = self.source_for(right_decoded)?;
+        self.owner
+            .validate_decoded_owner_term_in_source(right_decoded, right_source)?;
+
+        let source = self.source.get();
+        Ok(read(
+            RegionSetTermRef {
+                owner: self.owner,
+                word: left,
+                source,
+                _thread_bound: PhantomData,
+            },
+            RegionSetTermRef {
+                owner: self.owner,
+                word: right,
+                source,
+                _thread_bound: PhantomData,
+            },
+        ))
+    }
+}
+
 impl RegionSetOwner {
+    /// Run several lexical term reads under one lazily opened immutable source.
+    ///
+    /// Each word is decoded and qualified at its own read, while owner-backed
+    /// projections reuse the source opened by the first such read. The callback
+    /// cannot retain the loan, and the source is dropped before this method
+    /// returns.
+    #[doc(hidden)]
+    pub fn with_owner_term_read_loan<R>(
+        &self,
+        visit: impl for<'loan> FnOnce(&RegionSetTermReadLoan<'loan>) -> R,
+    ) -> R {
+        let loan = RegionSetTermReadLoan {
+            owner: self,
+            source: std::cell::OnceCell::new(),
+            _thread_bound: PhantomData,
+        };
+        visit(&loan)
+    }
+
     /// Run one yielding map semantic pair under a single immutable owner loan.
     ///
     /// The loan retains only an immutable B5 source and private parent
@@ -13785,6 +13891,20 @@ pub struct RegionSetTermRef<'owner> {
     owner: &'owner RegionSetOwner,
     source: Option<&'owner LiveB5Source<'owner>>,
     word: ExecutionWord,
+    _thread_bound: PhantomData<std::rc::Rc<()>>,
+}
+
+/// One lexical read loan that can reuse a qualified immutable B5 source
+/// across several argument reads.
+///
+/// The source opens lazily on the first owner-backed word. Each word is still
+/// decoded and qualified at its own read, and every view is confined to its
+/// higher-ranked callback. The loan is read-only and must end before any heap
+/// mutation, collection, or resident handoff.
+#[doc(hidden)]
+pub struct RegionSetTermReadLoan<'owner> {
+    owner: &'owner RegionSetOwner,
+    source: std::cell::OnceCell<LiveB5Source<'owner>>,
     _thread_bound: PhantomData<std::rc::Rc<()>>,
 }
 
@@ -65346,6 +65466,27 @@ mod tests {
             owner.with_owner_term_ref(interior, old_exact_probe)
         );
 
+        owner.with_owner_term_read_loan(|loan| {
+            for word in [root, small, nil, atom_word, unknown_atom, non_value, interior] {
+                assert_eq!(
+                    loan.with_term_ref(word, old_exact_probe),
+                    owner.with_owner_term_ref(word, old_exact_probe)
+                );
+            }
+            assert_eq!(
+                loan.with_term_ref(root, old_exact_probe),
+                owner.with_owner_term_ref(root, old_exact_probe)
+            );
+            assert_eq!(
+                loan.with_term_ref_pair(root, small, |left, right| {
+                    (old_exact_probe(left), old_exact_probe(right))
+                }),
+                owner.with_owner_term_ref_pair(root, small, |left, right| {
+                    (old_exact_probe(left), old_exact_probe(right))
+                })
+            );
+        });
+
         drop(domain);
         // Root storage is still present, but projection must reject its dead domain.
         assert_eq!(
@@ -65360,6 +65501,16 @@ mod tests {
             owner.owner_lexical_exact_probe(root),
             owner.with_owner_term_ref(root, old_exact_probe)
         );
+        owner.with_owner_term_read_loan(|loan| {
+            assert_eq!(
+                loan.with_term_ref(root, old_exact_probe),
+                owner.with_owner_term_ref(root, old_exact_probe)
+            );
+            assert_eq!(
+                loan.with_term_ref(small, old_exact_probe),
+                owner.with_owner_term_ref(small, old_exact_probe)
+            );
+        });
         for word in [small, nil, atom_word, unknown_atom] {
             assert_eq!(
                 owner.owner_lexical_class(word),

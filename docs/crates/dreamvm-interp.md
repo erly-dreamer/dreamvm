@@ -1934,6 +1934,13 @@ recipes reuse the existing interpreter continuations. Guard exceptions branch
 without constructing an exception, while non-guard exceptions reenter the
 resident unwind authority.
 
+Within the slot's `ProcessTermContext`, cost calculation and the selected BIF
+body share one callback-scoped term-read loan. The immutable source opens only
+when a compound argument needs it; each access still decodes and qualifies its
+word against the current owner. The loan ends as soon as the callback returns,
+before settlement, root publication, collection, or handoff. A callback that
+has staged an effect is never replayed after settlement refusal.
+
 For a non-tail lexical `CallExt` with the slot's term context, the interpreter
 pre-admits the owner, cleanup seat, destination, and argument storage before
 invoking the selected BIF once over the original X-register roots. A plain

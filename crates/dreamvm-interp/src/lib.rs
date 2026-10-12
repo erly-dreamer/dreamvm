@@ -7992,17 +7992,80 @@ impl TermScopeBackend for ResidentStatelessBifTermBackend<'_, '_> {
     }
 }
 
-/// Lexical argument backend over the running process's existing X prefix.
-///
-/// The backend borrows the one call-scoped [`ProcessTermContext`] installed by
-/// the scheduler. It does not allocate a shadow operand cohort or create a
-/// second heap lender.
-struct DirectProcessBifTermBackend<'call, 'scope> {
-    arguments: &'call [ProcessWord],
-    context: &'call dreamvm_process::ProcessTermContext<'scope>,
+trait DirectProcessBifTermReadAccess {
+    fn with_term_ref(
+        &self,
+        word: ProcessWord,
+        read: &mut dyn for<'view> FnMut(RegionSetTermRef<'view>),
+    ) -> Result<(), BifArgAccessRejection>;
+
+    fn with_term_ref_pair(
+        &self,
+        left: ProcessWord,
+        right: ProcessWord,
+        read: &mut dyn for<'view> FnMut(RegionSetTermRef<'view>, RegionSetTermRef<'view>),
+    ) -> Result<(), BifArgAccessRejection>;
 }
 
-impl TermScopeBackend for DirectProcessBifTermBackend<'_, '_> {
+impl DirectProcessBifTermReadAccess for &dreamvm_process::ProcessTermContext<'_> {
+    fn with_term_ref(
+        &self,
+        word: ProcessWord,
+        read: &mut dyn for<'view> FnMut(RegionSetTermRef<'view>),
+    ) -> Result<(), BifArgAccessRejection> {
+        dreamvm_process::ProcessTermContext::with_term_ref(self, word, read)
+            .map_err(BifArgAccessRejection::Resident)
+    }
+
+    fn with_term_ref_pair(
+        &self,
+        left: ProcessWord,
+        right: ProcessWord,
+        read: &mut dyn for<'view> FnMut(RegionSetTermRef<'view>, RegionSetTermRef<'view>),
+    ) -> Result<(), BifArgAccessRejection> {
+        dreamvm_process::ProcessTermContext::with_term_ref_pair(self, left, right, read)
+            .map_err(BifArgAccessRejection::Resident)
+    }
+}
+
+impl DirectProcessBifTermReadAccess for &dreamvm_term::RegionSetTermReadLoan<'_> {
+    fn with_term_ref(
+        &self,
+        word: ProcessWord,
+        read: &mut dyn for<'view> FnMut(RegionSetTermRef<'view>),
+    ) -> Result<(), BifArgAccessRejection> {
+        (*self)
+            .with_term_ref(word, |value| read(value))
+            .map(|_| ())
+            .map_err(BifArgAccessRejection::Resident)
+    }
+
+    fn with_term_ref_pair(
+        &self,
+        left: ProcessWord,
+        right: ProcessWord,
+        read: &mut dyn for<'view> FnMut(RegionSetTermRef<'view>, RegionSetTermRef<'view>),
+    ) -> Result<(), BifArgAccessRejection> {
+        (*self)
+            .with_term_ref_pair(left, right, |left, right| read(left, right))
+            .map(|_| ())
+            .map_err(BifArgAccessRejection::Resident)
+    }
+}
+
+/// Lexical argument backend over the running process's existing X prefix.
+///
+/// The reader is either the ordinary call-scoped context or the scoped
+/// callback loan used across one canonical stateless BIF invocation. Neither
+/// path allocates a shadow operand cohort or creates a second heap lender.
+struct DirectProcessBifTermBackend<'call, Reader> {
+    arguments: &'call [ProcessWord],
+    context: Reader,
+}
+
+impl<Reader: DirectProcessBifTermReadAccess> TermScopeBackend
+    for DirectProcessBifTermBackend<'_, Reader>
+{
     fn argument_count(&self) -> usize {
         self.arguments.len()
     }
@@ -8022,7 +8085,6 @@ impl TermScopeBackend for DirectProcessBifTermBackend<'_, '_> {
             })?;
         self.context
             .with_term_ref(word, &mut |value| visitor.visit(value))
-            .map_err(BifArgAccessRejection::Resident)
     }
 
     fn with_argument_pair(
@@ -8051,7 +8113,6 @@ impl TermScopeBackend for DirectProcessBifTermBackend<'_, '_> {
             .with_term_ref_pair(left_word, right_word, &mut |left, right| {
                 visitor.visit(left, right);
             })
-            .map_err(BifArgAccessRejection::Resident)
     }
 
     fn argument_structural_len(&self, index: usize) -> Result<u32, BifArgAccessRejection> {
@@ -8064,13 +8125,11 @@ impl TermScopeBackend for DirectProcessBifTermBackend<'_, '_> {
                 len: self.arguments.len(),
             })?;
         let mut measured = None;
-        self.context
-            .with_term_ref(word, &mut |value| {
-                measured = Some(
-                    value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT),
-                );
-            })
-            .map_err(BifArgAccessRejection::Resident)?;
+        self.context.with_term_ref(word, &mut |value| {
+            measured = Some(
+                value.bounded_structural_len(dreamvm_bif_traits::BIF_COST_LIST_CELL_LIMIT),
+            );
+        })?;
         measured
             .expect("one accepted resident term read invokes its visitor once")
             .map_err(BifArgAccessRejection::Projection)
@@ -45359,18 +45418,23 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     .x_regs
                     .get(..admission.arguments.len())
                     .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
-                let term_backend = DirectProcessBifTermBackend { arguments, context };
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    Self::invoke_resident_stateless_body(
-                        request.target,
-                        request.site,
-                        &mut admission.retirement_incident,
-                        &mut admission.trace_session_retirement,
-                        &mut self.fcalls,
-                        &term_backend,
-                        table,
-                        prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
-                    )
+                    context.with_term_read_loan(|loan| {
+                        let term_backend = DirectProcessBifTermBackend {
+                            arguments,
+                            context: loan,
+                        };
+                        Self::invoke_resident_stateless_body(
+                            request.target,
+                            request.site,
+                            &mut admission.retirement_incident,
+                            &mut admission.trace_session_retirement,
+                            &mut self.fcalls,
+                            &term_backend,
+                            table,
+                            prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                        )
+                    })
                 }))
             };
             match outcome {
@@ -45397,20 +45461,22 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             {
                 return Ok(None);
             }
-            let term_backend = DirectProcessBifTermBackend {
-                arguments: &holder.arguments,
-                context,
-            };
-            Self::invoke_resident_stateless_body(
-                holder.target,
-                holder.site,
-                &mut holder.retirement_incident,
-                &mut holder.trace_session_retirement,
-                &mut self.fcalls,
-                &term_backend,
-                table,
-                prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
-            )?
+            context.with_term_read_loan(|loan| {
+                let term_backend = DirectProcessBifTermBackend {
+                    arguments: &holder.arguments,
+                    context: loan,
+                };
+                Self::invoke_resident_stateless_body(
+                    holder.target,
+                    holder.site,
+                    &mut holder.retirement_incident,
+                    &mut holder.trace_session_retirement,
+                    &mut self.fcalls,
+                    &term_backend,
+                    table,
+                    prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                )
+            })?
         };
         Ok(Some((target, invocation, prepared_fixed_atom)))
     }

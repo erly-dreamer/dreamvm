@@ -2089,6 +2089,12 @@ immediate execution word or a typed packing rejection; the API exposes no
 `RegionSetOwner`, owning term, or heap escape. Interpreter terminals use this
 surface only after any lexical term view has closed.
 
+For a canonical stateless BIF callback, `ProcessTermContext` can lend one
+bounded term-read loan across cost calculation and the selected body. It
+reuses the immutable source across related reads and closes the process heap
+borrow when the callback returns. The callback must not reenter the context or
+perform settlement, collection, or handoff while the loan is active.
+
 Resident lexical class, Small-order and exact-equality probes use the same
 current lender and return only typed scalar results. Their operations retain
 the existing owner root and canonical checks; literals continue through the

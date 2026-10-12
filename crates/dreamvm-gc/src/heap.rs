@@ -2231,6 +2231,19 @@ pub struct ProcessTermScope<'scope> {
 }
 
 impl ProcessTermScope<'_> {
+    /// Lend one immutable process-owned source across several lexical reads.
+    ///
+    /// The loan lazily opens the source on the first owner-backed word and
+    /// qualifies every word independently. It cannot outlive this callback,
+    /// which must finish before mutation, collection, or resident handoff.
+    #[doc(hidden)]
+    pub fn with_term_read_loan<R>(
+        &mut self,
+        visit: impl for<'loan> FnOnce(&dreamvm_term::RegionSetTermReadLoan<'loan>) -> R,
+    ) -> R {
+        self.heap.region_set.with_owner_term_read_loan(visit)
+    }
+
     /// Lend one immutable RegionSet source through a bounded yielding
     /// semantic pair operation and its nonmoving descendant fulfillment.
     #[doc(hidden)]

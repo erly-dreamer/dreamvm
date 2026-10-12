@@ -168,6 +168,10 @@ vectors. A lexical `ProcessTermScope` borrows the exact current
 `ProcessHeap`; it can project, build, transfer, account, and collect without
 returning a raw word, storage owner, or second heap capability.
 
+Its callback-scoped term-read loan forwards the term owner's lazy immutable
+source reuse across several exact lexical reads. The loan closes when the
+callback returns, before heap mutation, collection, or resident handoff.
+
 The selected `Rootset` stores mutable `ExecutionWord` slots. The scheduler's
 typed `RootInventory` is the sole classification authority and supplies the
 complete category-major inventory to the stopped heap transaction. An

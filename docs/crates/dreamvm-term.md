@@ -690,6 +690,12 @@ scheduler turn keeps its prepared source and roots until commit or contained
 retirement. RegionSet validates generation and provenance before dereference;
 no caller may turn an inert word into a Rust owner.
 
+The callback-scoped `RegionSetTermReadLoan` can reuse one lazily opened
+immutable B5 source across several reads. It still decodes and qualifies each
+word against the exact owner when read, and it exposes views only through
+higher-ranked callbacks. The loan ends before mutation, collection, or resident
+handoff; it retains neither a root memo nor a second owner authority.
+
 Fragment lifecycle requested-byte telemetry measures retained structural
 storage, root tables, lineage storage, detached-origin arrays, and manifest
 payloads. It excludes the inline `SealedFragmentBacking` shell and its shared
