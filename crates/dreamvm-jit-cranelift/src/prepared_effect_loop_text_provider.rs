@@ -28,8 +28,17 @@ pub(crate) enum PreparedEffectLoopTextProviderError {
     Key,
     #[error("prepared-effect provider commitment differs")]
     Commitment,
-    #[error("prepared-effect graph or object emission refused")]
-    Artifact,
+    #[error("prepared-effect {stage} failed: {source}")]
+    Artifact {
+        stage: &'static str,
+        #[source]
+        source: Box<dyn std::error::Error>,
+    },
+    #[error("prepared-effect {stage} invariant failed: {reason}")]
+    ArtifactInvariant {
+        stage: &'static str,
+        reason: &'static str,
+    },
 }
 
 pub(crate) struct PreparedEffectLoopTextArtifactBuild {
@@ -177,9 +186,10 @@ impl PreparedEffectLoopTextArtifactBuild {
         let plan = prepared
             .into_consumer_for_key(&key)
             .map_err(|_| Error::Key)?;
-        let mut object = baseline_object_module(&key).map_err(|_| Error::Artifact)?;
-        let arena =
-            ArtifactModuleBindingArena::declare(&mut object, &plan).map_err(|_| Error::Artifact)?;
+        let mut object = baseline_object_module(&key)
+            .map_err(|source| artifact_error("baseline object", source))?;
+        let arena = ArtifactModuleBindingArena::declare(&mut object, &plan)
+            .map_err(|source| artifact_error("declare graph", source))?;
 
         let entry_id = arena.definitions[&entry].func_id;
         let body_id = arena.definitions[&body].func_id;
@@ -194,19 +204,30 @@ impl PreparedEffectLoopTextArtifactBuild {
             entry_draft.body_call,
             body_id,
         )
-        .map_err(|_| Error::Artifact)?;
+        .map_err(|reason| Error::ArtifactInvariant {
+            stage: "entry local edge",
+            reason,
+        })?;
         replace_placeholder_with_local_call(
             &mut object,
             &mut body_draft.context,
             body_draft.boundary_call,
             callout_id,
         )
-        .map_err(|_| Error::Artifact)?;
+        .map_err(|reason| Error::ArtifactInvariant {
+            stage: "body local edge",
+            reason,
+        })?;
 
-        for (identity, func_id, context) in [
-            (entry, entry_id, &mut entry_draft.context),
-            (body, body_id, &mut body_draft.context),
-            (callout, callout_id, &mut callout_draft.context),
+        for (identity, func_id, context, stage) in [
+            (entry, entry_id, &mut entry_draft.context, "entry context"),
+            (body, body_id, &mut body_draft.context, "body context"),
+            (
+                callout,
+                callout_id,
+                &mut callout_draft.context,
+                "callout context",
+            ),
         ] {
             context.func.name = UserFuncName::user(0, func_id.as_u32());
             if context.func.signature.call_conv != CallConv::SystemV {
@@ -214,27 +235,29 @@ impl PreparedEffectLoopTextArtifactBuild {
             }
             arena
                 .validate_completed_clif(identity, &context.func)
-                .map_err(|_| Error::Artifact)?;
+                .map_err(|source| artifact_error(stage, source))?;
         }
 
         object
             .define_function(entry_id, &mut entry_draft.context)
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|source| artifact_error("define entry", source))?;
         object
             .define_function(body_id, &mut body_draft.context)
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|source| artifact_error("define body", source))?;
         object
             .define_function(callout_id, &mut callout_draft.context)
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|source| artifact_error("define callout", source))?;
 
         let product = object.finish();
         let mut buffer = BoundedObjectBuffer::new(Some(max_object_bytes));
         let emission = product.object.emit(&mut buffer);
-        let (bytes, _) = buffer.finish(emission).map_err(|_| Error::Artifact)?;
+        let (bytes, _) = buffer
+            .finish(emission)
+            .map_err(|source| artifact_error("emit object", source))?;
         let inspected = inspect_artifact_module_object(&bytes, &plan, &BTreeMap::new())
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|source| artifact_error("inspect object", source))?;
         let manifest = artifact_manifest_from_inspection(&key, &bytes, &plan, &inspected)
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|source| artifact_error("validate manifest", source))?;
         let (source_plan, effect_bif) = draft.into_parts();
         Ok(EmittedPreparedEffectLoopArtifact {
             artifact: StaticModuleArtifact {
@@ -244,6 +267,16 @@ impl PreparedEffectLoopTextArtifactBuild {
             plan: source_plan,
             effect_bif,
         })
+    }
+}
+
+fn artifact_error(
+    stage: &'static str,
+    source: impl std::error::Error + 'static,
+) -> PreparedEffectLoopTextProviderError {
+    PreparedEffectLoopTextProviderError::Artifact {
+        stage,
+        source: Box::new(source),
     }
 }
 
@@ -271,9 +304,9 @@ fn replace_placeholder_with_local_call(
     context: &mut Context,
     instruction: cranelift_codegen::ir::Inst,
     target: cranelift_module::FuncId,
-) -> Result<(), ()> {
+) -> Result<(), &'static str> {
     let InstructionData::CallIndirect { args, .. } = context.func.dfg.insts[instruction] else {
-        return Err(());
+        return Err("placeholder is not an indirect call");
     };
     let func_ref = object.declare_func_in_func(target, &mut context.func);
     context.func.dfg.insts[instruction] = InstructionData::Call {
