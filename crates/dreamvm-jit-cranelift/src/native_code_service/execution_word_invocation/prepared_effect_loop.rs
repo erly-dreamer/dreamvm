@@ -82,7 +82,9 @@ pub(crate) fn enter_in_scope(
         effect_bif,
         |loan, effect_scope, code_epoch, trace_generation| {
             #[cfg(test)]
-            scope_entered = true;
+            {
+                scope_entered = true;
+            }
             invoke(
                 Some(text),
                 plan,

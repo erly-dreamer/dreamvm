@@ -3413,7 +3413,7 @@ mod tests {
         not(miri),
         feature = "prepared-effect-loop-jit"
     ))]
-    #[path = "tests/prepared_effect_loop_law.rs"]
+    #[path = "prepared_effect_loop_law.rs"]
     mod prepared_effect_loop_law;
 
     fn plan() -> Arc<VmNativeTextPlan> {
