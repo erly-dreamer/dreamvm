@@ -1,0 +1,344 @@
+//! Private ABI 2.1 invocation for one prepared BIF loop.
+//!
+//! The source plan and BIF capability remain in the original selected owner
+//! scope. The generated body receives only scalar receipts and a pointer to
+//! this invocation-local callback context.
+
+use core::sync::atomic::{AtomicU64, Ordering};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use dreamvm_interp::{
+    LatencyPolicy, NativePreparedCountersAddScope, NativePreparedEffectLoopCalloutKind,
+    NativePreparedEffectLoopCalloutOutcome, NativePreparedEffectLoopEntryReceipt,
+    NativePreparedEffectLoopLoan, NativePreparedEffectLoopSourceReceipt,
+};
+use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
+use dreamvm_native_statepoint::{PreparedEffectLoopPlan, PreparedEffectLoopTarget};
+
+use crate::execution_word_lowering::prepared_effect_loop::{
+    PreparedEffectLoopCodePrefix, PreparedEffectLoopFramePrefix, PreparedEffectLoopRuntimePrefix,
+};
+
+const CONTINUE: u32 = 0;
+const TERMINAL: u32 = 1;
+const PROTOCOL_FAILURE: u32 = u32::MAX;
+
+pub(crate) enum PreparedEffectLoopEntry {
+    Refused,
+    Entered(PreparedEffectLoopInvocationResult),
+}
+
+pub(crate) struct PreparedEffectLoopInvocationResult {
+    pub(crate) status: u32,
+    pub(crate) outcome: Option<NativePreparedEffectLoopCalloutOutcome>,
+    pub(crate) panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+struct CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand> {
+    loan: &'call mut NativePreparedEffectLoopLoan<
+        'scope,
+        'loan,
+        'dispatch,
+        'heap,
+        'plan,
+        LatencyPolicy,
+    >,
+    effect_scope: &'call mut NativePreparedCountersAddScope<'brand>,
+    outcome: Option<NativePreparedEffectLoopCalloutOutcome>,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
+    text: Option<&crate::safe_artifact_loader::TextArtifact>,
+    plan: &'plan PreparedEffectLoopPlan,
+    loan: &'borrow mut NativePreparedEffectLoopLoan<
+        'scope,
+        'loan,
+        'dispatch,
+        'heap,
+        'plan,
+        LatencyPolicy,
+    >,
+    effect_scope: &'borrow mut NativePreparedCountersAddScope<'brand>,
+    code_epoch: &AtomicU64,
+    trace_generation: &AtomicU64,
+) -> PreparedEffectLoopEntry {
+    if loan.plan().fingerprint() != plan.fingerprint() {
+        return PreparedEffectLoopEntry::Refused;
+    }
+    let Some(entry) = text.and_then(|text| text.qualified_prepared_effect_loop_entry(plan)) else {
+        return PreparedEffectLoopEntry::Refused;
+    };
+    let Ok(receipt) = loan.entry_receipt() else {
+        return PreparedEffectLoopEntry::Refused;
+    };
+    if !entry_receipt_matches(plan, receipt) {
+        return PreparedEffectLoopEntry::Refused;
+    }
+
+    let mut callout_context = CalloutContext {
+        loan,
+        effect_scope,
+        outcome: None,
+        panic: None,
+    };
+    let runtime = PreparedEffectLoopRuntimePrefix {
+        header: AbiHeader::new(
+            AbiKind::RUNTIME_CTX,
+            AbiVersion::new(2, 1),
+            AbiLayout::of::<PreparedEffectLoopRuntimePrefix>(),
+        ),
+        callout,
+        code_epoch: core::ptr::from_ref(code_epoch),
+        trace_generation: core::ptr::from_ref(trace_generation),
+    };
+    let code = PreparedEffectLoopCodePrefix {
+        header: AbiHeader::new(
+            AbiKind::CODE_CTX,
+            AbiVersion::new(2, 1),
+            AbiLayout::of::<PreparedEffectLoopCodePrefix>(),
+        ),
+    };
+    let capacity = receipt.capacity;
+    let mut frame = PreparedEffectLoopFramePrefix {
+        header: AbiHeader::new(
+            AbiKind::NATIVE_FRAME,
+            AbiVersion::new(2, 1),
+            AbiLayout::of::<PreparedEffectLoopFramePrefix>(),
+        ),
+        scope: core::ptr::from_mut(&mut callout_context).cast(),
+        source_ordinal: receipt.ordinal,
+        paid_debit: 0,
+        slot_steps_before: receipt.slot_steps,
+        slot_steps: receipt.slot_steps,
+        fcalls: receipt.fcalls,
+        counter: receipt.counter,
+        logical_frame: encode_frame(receipt.frame),
+        gc_live: encode_gc_live(receipt.gc_live),
+        capacity_words: capacity.cap_words() as u64,
+        occupied_words: capacity.occupied_words() as u64,
+        base_stack_words: capacity.base_stack_words() as u64,
+        young_pressure: u32::from(capacity.pressure()),
+        yield_enabled: u32::from(receipt.yield_enabled),
+        callout_kind: 0,
+        expected_code_epoch: code_epoch.load(Ordering::Acquire),
+        expected_trace_generation: trace_generation.load(Ordering::Acquire),
+    };
+
+    // SAFETY: the exact role-21 entry was selected from the sealed ABI-2.1
+    // artifact for this plan. These stack prefixes match the provider's
+    // committed geometry and remain live until the synchronous entry returns.
+    // The only raw scope pointer reaches the typed callback below and never
+    // escapes this invocation. Canonical Process X/Y words stay in the owner.
+    let status = unsafe {
+        let entry: unsafe extern "C" fn(
+            *mut PreparedEffectLoopRuntimePrefix,
+            *const PreparedEffectLoopCodePrefix,
+            *mut PreparedEffectLoopFramePrefix,
+        ) -> u32 = core::mem::transmute(entry.as_ptr());
+        entry(&runtime as *const _ as *mut _, &code, &mut frame)
+    };
+
+    let outcome = callout_context.outcome.take();
+    let panic = callout_context.panic.take();
+    let result = PreparedEffectLoopInvocationResult {
+        status,
+        outcome,
+        panic,
+    };
+    PreparedEffectLoopEntry::Entered(result)
+}
+
+extern "C" fn callout<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
+    raw_frame: *mut (),
+) -> u32 {
+    if raw_frame.is_null() {
+        return PROTOCOL_FAILURE;
+    }
+
+    // SAFETY: only the provider's closed boundary thunk calls this function,
+    // passing the exact frame pointer supplied to the role-21 entry. Both the
+    // frame and its invocation-local scope remain live for the synchronous
+    // generated call. No pointer is retained after this function returns.
+    let frame = unsafe { &mut *raw_frame.cast::<PreparedEffectLoopFramePrefix>() };
+    let expected_header = AbiHeader::new(
+        AbiKind::NATIVE_FRAME,
+        AbiVersion::new(2, 1),
+        AbiLayout::of::<PreparedEffectLoopFramePrefix>(),
+    );
+    if frame.header != expected_header || frame.scope.is_null() {
+        return PROTOCOL_FAILURE;
+    }
+
+    // SAFETY: `invoke` stores a pointer to this exact stack context in the
+    // frame immediately before entering the closed artifact. The generated
+    // code does not mutate the scope pointer.
+    let context = unsafe {
+        &mut *frame
+            .scope
+            .cast::<CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>>()
+    };
+    let Ok(kind) = NativePreparedEffectLoopCalloutKind::try_from(frame.callout_kind) else {
+        context.outcome = Some(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
+        return PROTOCOL_FAILURE;
+    };
+    let Some(frame_state) = decode_frame(frame.logical_frame) else {
+        context.outcome = Some(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
+        return PROTOCOL_FAILURE;
+    };
+    let Some(gc_live) = decode_gc_live(frame.gc_live) else {
+        context.outcome = Some(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
+        return PROTOCOL_FAILURE;
+    };
+    let receipt = NativePreparedEffectLoopSourceReceipt {
+        ordinal: frame.source_ordinal,
+        paid_debit: frame.paid_debit,
+        slot_steps_before: frame.slot_steps_before,
+        slot_steps_after: frame.slot_steps,
+        fcalls: frame.fcalls,
+        counter: frame.counter,
+        frame: frame_state,
+        gc_live,
+    };
+
+    let dispatched = catch_unwind(AssertUnwindSafe(|| {
+        context
+            .loan
+            .dispatch_callout(kind, receipt, context.effect_scope)
+    }));
+    let outcome = match dispatched {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_refusal)) => {
+            context.outcome = Some(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
+            return PROTOCOL_FAILURE;
+        }
+        Err(payload) => {
+            context.panic = Some(payload);
+            return PROTOCOL_FAILURE;
+        }
+    };
+
+    match outcome {
+        NativePreparedEffectLoopCalloutOutcome::Continue { next_ip, refreshed } => {
+            if !continue_route_matches(
+                context.loan.plan(),
+                kind,
+                receipt.ordinal,
+                next_ip,
+                refreshed,
+            ) {
+                context.outcome = Some(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
+                return PROTOCOL_FAILURE;
+            }
+            write_refreshed_frame(frame, refreshed);
+            CONTINUE
+        }
+        terminal => {
+            context.outcome = Some(terminal);
+            TERMINAL
+        }
+    }
+}
+
+fn continue_route_matches(
+    plan: &PreparedEffectLoopPlan,
+    kind: NativePreparedEffectLoopCalloutKind,
+    ordinal: u32,
+    next_ip: usize,
+    refreshed: NativePreparedEffectLoopEntryReceipt,
+) -> bool {
+    let shape = plan.shape();
+    let expected_ordinal = match kind {
+        NativePreparedEffectLoopCalloutKind::Effect if ordinal == shape.effect_call => plan
+            .sites()
+            .get(ordinal as usize)
+            .and_then(|site| site.success)
+            .and_then(|target| match target {
+                PreparedEffectLoopTarget::Site(ordinal) => Some(ordinal),
+                PreparedEffectLoopTarget::OriginalExit => None,
+            }),
+        NativePreparedEffectLoopCalloutKind::AllocateMiss if ordinal == shape.allocate => plan
+            .sites()
+            .get(ordinal as usize)
+            .and_then(|site| site.success)
+            .and_then(|target| match target {
+                PreparedEffectLoopTarget::Site(ordinal) => Some(ordinal),
+                PreparedEffectLoopTarget::OriginalExit => None,
+            }),
+        NativePreparedEffectLoopCalloutKind::TailTransfer if ordinal == shape.backedge => {
+            Some(plan.entry())
+        }
+        _ => None,
+    };
+    let Some(expected_ordinal) = expected_ordinal else {
+        return false;
+    };
+    let Some(expected_site) = plan
+        .sites()
+        .get(expected_ordinal as usize)
+        .filter(|site| site.ordinal == expected_ordinal)
+    else {
+        return false;
+    };
+    refreshed.ordinal == expected_ordinal
+        && refreshed.frame == expected_site.pre_frame
+        && next_ip == expected_site.source.offset.index()
+}
+
+fn write_refreshed_frame(
+    frame: &mut PreparedEffectLoopFramePrefix,
+    refreshed: NativePreparedEffectLoopEntryReceipt,
+) {
+    frame.fcalls = refreshed.fcalls;
+    frame.counter = refreshed.counter;
+    frame.slot_steps_before = refreshed.slot_steps;
+    frame.slot_steps = refreshed.slot_steps;
+    frame.logical_frame = encode_frame(refreshed.frame);
+    frame.gc_live = encode_gc_live(refreshed.gc_live);
+    frame.capacity_words = refreshed.capacity.cap_words() as u64;
+    frame.occupied_words = refreshed.capacity.occupied_words() as u64;
+    frame.base_stack_words = refreshed.capacity.base_stack_words() as u64;
+    frame.young_pressure = u32::from(refreshed.capacity.pressure());
+    frame.yield_enabled = u32::from(refreshed.yield_enabled);
+}
+
+fn entry_receipt_matches(
+    plan: &PreparedEffectLoopPlan,
+    receipt: NativePreparedEffectLoopEntryReceipt,
+) -> bool {
+    plan.sites().get(plan.entry() as usize).is_some_and(|site| {
+        receipt.ordinal == plan.entry()
+            && receipt.frame == site.pre_frame
+            && receipt.frame == dreamvm_ir::FrameState::NoFrame
+    })
+}
+
+fn encode_frame(frame: dreamvm_ir::FrameState) -> u32 {
+    match frame {
+        dreamvm_ir::FrameState::NoFrame => 0,
+        dreamvm_ir::FrameState::Open { slots } => u32::from(slots),
+    }
+}
+
+fn decode_frame(raw: u32) -> Option<dreamvm_ir::FrameState> {
+    if raw == 0 {
+        Some(dreamvm_ir::FrameState::NoFrame)
+    } else {
+        Some(dreamvm_ir::FrameState::Open {
+            slots: u16::try_from(raw).ok()?,
+        })
+    }
+}
+
+fn encode_gc_live(live: Option<u16>) -> u32 {
+    live.map_or(u32::MAX, u32::from)
+}
+
+fn decode_gc_live(raw: u32) -> Option<Option<u16>> {
+    if raw == u32::MAX {
+        Some(None)
+    } else {
+        Some(Some(u16::try_from(raw).ok()?))
+    }
+}
