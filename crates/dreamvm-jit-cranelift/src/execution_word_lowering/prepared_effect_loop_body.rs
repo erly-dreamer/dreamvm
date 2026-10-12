@@ -1218,8 +1218,8 @@ mod tests {
 
         let body = lower_prepared_effect_loop_body(&module, &source)
             .expect("source-bound scalar loop lowering");
-        let entry = super::super::prepared_effect_loop::lower_prepared_effect_loop_entry();
-        let boundary = super::super::prepared_effect_loop::lower_prepared_effect_loop_boundary();
+        let entry = lower_prepared_effect_loop_entry();
+        let boundary = lower_prepared_effect_loop_boundary();
         let flags = settings::Flags::new(settings::builder());
         for context in [&body.context, &entry.context, &boundary.context] {
             cranelift_codegen::verify_function(&context.func, &flags)
@@ -1228,10 +1228,12 @@ mod tests {
         let count_indirect = |context: &Context| {
             context
                 .func
-                .dfg
-                .insts
-                .values()
-                .filter(|instruction| instruction.opcode() == Opcode::CallIndirect)
+                .layout
+                .blocks()
+                .flat_map(|block| context.func.layout.block_insts(block))
+                .filter(|instruction| {
+                    context.func.dfg.insts[*instruction].opcode() == Opcode::CallIndirect
+                })
                 .count()
         };
         assert_eq!(
