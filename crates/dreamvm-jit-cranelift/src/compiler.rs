@@ -2315,6 +2315,8 @@ enum ArtifactObjectError {
     Preparation(#[from] PreparedTextArtifactBuildError),
     #[error("artifact key differs from the current provider at {kind:?}")]
     DimensionMismatch { kind: ArtifactDimensionKind },
+    #[error("borrowed-loop artifacts are not available in this provider")]
+    BorrowedLoopProductUnavailable,
     #[error(transparent)]
     InvalidBifInventory(#[from] crate::static_catalog::StaticBifInventoryError),
     #[error("artifact compiler identity is not the accepted Cranelift {expected} baseline")]
@@ -3471,6 +3473,9 @@ fn artifact_abi_requirements(
         }
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
+        }
+        NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
+            return Err(ArtifactObjectError::BorrowedLoopProductUnavailable);
         }
     })
 }
