@@ -65206,6 +65206,25 @@ mod tests {
 
     #[test]
     fn lexical_class_preserves_tuple_validation_and_expired_domain_refusal() {
+        fn old_exact_probe(
+            term: RegionSetTermRef<'_>,
+        ) -> Result<RegionSetExactProbe, RegionSetTermProjectionRejection> {
+            if let Some(value) = term.as_small() {
+                return Ok(RegionSetExactProbe::Immediate(
+                    RegionSetExactImmediate::Small(value),
+                ));
+            }
+            if term.is_nil() {
+                return Ok(RegionSetExactProbe::Immediate(RegionSetExactImmediate::Nil));
+            }
+            if let Some(atom) = term.as_atom()? {
+                return Ok(RegionSetExactProbe::Immediate(
+                    RegionSetExactImmediate::Atom(atom),
+                ));
+            }
+            term.class().map(RegionSetExactProbe::OtherClass)
+        }
+
         let domain = Domain::new();
         let owner = RegionSetOwner::build(
             &domain.lease,
@@ -65231,24 +65250,130 @@ mod tests {
             .direct_execution_word_for_test(DirectSpace::Young, 0, DirectKind::Boxed)
             .unwrap();
         assert_eq!(
+            owner.owner_lexical_class(root),
+            owner.with_owner_term_ref(root, |term| term.class())
+        );
+        assert_eq!(
             owner
                 .with_owner_term_ref(root, |term| term.class())
                 .unwrap()
                 .unwrap(),
             LexicalTermClass::Tuple { arity: 1 }
         );
-        assert!(matches!(
-            owner.with_owner_term_ref(ExecutionWord::non_value(), |term| term.class()),
-            Err(RegionSetTermRefRejection::NonValue)
-        ));
+        assert_eq!(
+            owner.owner_lexical_small(root),
+            owner.with_owner_term_ref(root, |term| term.as_small())
+        );
+        assert_eq!(
+            owner.owner_lexical_exact_probe(root),
+            owner.with_owner_term_ref(root, old_exact_probe)
+        );
+
+        let small = ExecutionWord::small(27).unwrap();
+        let nil = ExecutionWord::nil();
+        for word in [small, nil] {
+            assert_eq!(
+                owner.owner_lexical_class(word),
+                owner.with_owner_term_ref(word, |term| term.class())
+            );
+            assert_eq!(
+                owner.owner_lexical_small(word),
+                owner.with_owner_term_ref(word, |term| term.as_small())
+            );
+            assert_eq!(
+                owner.owner_lexical_exact_probe(word),
+                owner.with_owner_term_ref(word, old_exact_probe)
+            );
+        }
+
+        let atom = crate::atom_registry::intern("lexical_class_scalar_probe_atom");
+        let atom_word = ExecutionWord::atom(atom.index()).unwrap();
+        assert_eq!(
+            owner.owner_lexical_class(atom_word),
+            owner.with_owner_term_ref(atom_word, |term| term.class())
+        );
+        assert_eq!(
+            owner.owner_lexical_small(atom_word),
+            owner.with_owner_term_ref(atom_word, |term| term.as_small())
+        );
+        assert_eq!(
+            owner.owner_lexical_exact_probe(atom_word),
+            owner.with_owner_term_ref(atom_word, old_exact_probe)
+        );
+
+        let unknown_atom = ExecutionWord::atom(super::super::super::MAX_ATOM_INDEX).unwrap();
+        assert!(crate::atom_registry::resolve(super::super::super::MAX_ATOM_INDEX).is_none());
+        assert_eq!(
+            owner.owner_lexical_class(unknown_atom),
+            owner.with_owner_term_ref(unknown_atom, |term| term.class())
+        );
+        assert_eq!(
+            owner.owner_lexical_small(unknown_atom),
+            owner.with_owner_term_ref(unknown_atom, |term| term.as_small())
+        );
+        assert_eq!(
+            owner.owner_lexical_exact_probe(unknown_atom),
+            owner.with_owner_term_ref(unknown_atom, old_exact_probe)
+        );
+
+        let non_value = ExecutionWord::non_value();
+        assert_eq!(
+            owner.owner_lexical_class(non_value),
+            owner.with_owner_term_ref(non_value, |term| term.class())
+        );
+        assert_eq!(
+            owner.owner_lexical_small(non_value),
+            owner.with_owner_term_ref(non_value, |term| term.as_small())
+        );
+        assert_eq!(
+            owner.owner_lexical_exact_probe(non_value),
+            owner.with_owner_term_ref(non_value, old_exact_probe)
+        );
+
+        let interior = owner
+            .direct_address_word_for_test(DirectSpace::Young, 1, DirectKind::Boxed)
+            .unwrap();
+        assert_eq!(
+            owner.owner_lexical_class(interior),
+            owner.with_owner_term_ref(interior, |term| term.class())
+        );
+        assert_eq!(
+            owner.owner_lexical_small(interior),
+            owner.with_owner_term_ref(interior, |term| term.as_small())
+        );
+        assert_eq!(
+            owner.owner_lexical_exact_probe(interior),
+            owner.with_owner_term_ref(interior, old_exact_probe)
+        );
+
         drop(domain);
         // Root storage is still present, but projection must reject its dead domain.
-        assert!(
-            owner
-                .with_owner_term_ref(root, |term| term.class())
-                .unwrap()
-                .is_err()
+        assert_eq!(
+            owner.owner_lexical_class(root),
+            owner.with_owner_term_ref(root, |term| term.class())
         );
+        assert_eq!(
+            owner.owner_lexical_small(root),
+            owner.with_owner_term_ref(root, |term| term.as_small())
+        );
+        assert_eq!(
+            owner.owner_lexical_exact_probe(root),
+            owner.with_owner_term_ref(root, old_exact_probe)
+        );
+        for word in [small, nil, atom_word, unknown_atom] {
+            assert_eq!(
+                owner.owner_lexical_class(word),
+                owner.with_owner_term_ref(word, |term| term.class())
+            );
+            assert_eq!(
+                owner.owner_lexical_small(word),
+                owner.with_owner_term_ref(word, |term| term.as_small())
+            );
+            assert_eq!(
+                owner.owner_lexical_exact_probe(word),
+                owner.with_owner_term_ref(word, old_exact_probe)
+            );
+        }
         owner.close();
     }
 
