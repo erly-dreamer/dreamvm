@@ -14,6 +14,10 @@ use dreamvm_interp::{
 };
 use dreamvm_native_code::{AbiHeader, AbiKind, AbiLayout, AbiVersion};
 use dreamvm_native_statepoint::{PreparedEffectLoopPlan, PreparedEffectLoopTarget};
+use dreamvm_sched::{
+    SelectedNativeContinuation, SelectedNativeOutcome, SelectedNativeRunLease,
+    SelectedNativeRunResult, SelectedNativeScopedRunResult,
+};
 
 use crate::execution_word_lowering::prepared_effect_loop::{
     PreparedEffectLoopCodePrefix, PreparedEffectLoopFramePrefix, PreparedEffectLoopRuntimePrefix,
@@ -32,6 +36,102 @@ pub(crate) struct PreparedEffectLoopInvocationResult {
     pub(crate) status: u32,
     pub(crate) outcome: Option<NativePreparedEffectLoopCalloutOutcome>,
     pub(crate) panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// Keep only the original selected-call identity across an owner yield. The
+/// generated body and its BIF capability have already retired; resume returns
+/// to the Dispatcher at the exact source published by the owner.
+pub(crate) struct PreparedEffectLoopYieldContinuation {
+    request: dreamvm_interp::NativeLocalCallEntryRequest,
+    _binding: super::super::CodeBindingLease,
+}
+
+impl SelectedNativeContinuation for PreparedEffectLoopYieldContinuation {
+    fn invocation(&self) -> &dreamvm_interp::NativeLocalCallEntryRequest {
+        &self.request
+    }
+
+    fn requires_process_term_context(&self) -> bool {
+        true
+    }
+
+    fn resume_in_scope(
+        self: Box<Self>,
+        _scope: dreamvm_sched::SelectedNativeRunScope<'_, '_, '_>,
+    ) -> SelectedNativeScopedRunResult {
+        SelectedNativeScopedRunResult::new(SelectedNativeOutcome::ContinueBytecode, Some(self))
+    }
+
+    fn resume<'store>(
+        self: Box<Self>,
+        lease: SelectedNativeRunLease<'store>,
+    ) -> SelectedNativeRunResult<'store> {
+        SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode)
+    }
+}
+
+pub(crate) fn finish_invocation(
+    invocation: PreparedEffectLoopInvocationResult,
+    request: dreamvm_interp::NativeLocalCallEntryRequest,
+    binding: super::super::CodeBindingLease,
+) -> SelectedNativeScopedRunResult {
+    // Selected native execution defers provider retirement until the original
+    // scheduler borrower is restored. Keep the binding in the result's
+    // retirement slot for every non-yield terminal too.
+    let retirement = Box::new(PreparedEffectLoopYieldContinuation {
+        request,
+        _binding: binding,
+    });
+    if let Some(payload) = invocation.panic {
+        return SelectedNativeScopedRunResult::new(
+            SelectedNativeOutcome::FrameworkPanic {
+                payload,
+                displaced: None,
+            },
+            Some(retirement),
+        );
+    }
+
+    if invocation.status != TERMINAL {
+        return SelectedNativeScopedRunResult::new(
+            SelectedNativeOutcome::ProtocolFailure { displaced: None },
+            Some(retirement),
+        );
+    }
+
+    let Some(outcome) = invocation.outcome else {
+        return SelectedNativeScopedRunResult::new(
+            SelectedNativeOutcome::ProtocolFailure { displaced: None },
+            Some(retirement),
+        );
+    };
+    match outcome {
+        NativePreparedEffectLoopCalloutOutcome::Completed { .. }
+        | NativePreparedEffectLoopCalloutOutcome::BeforeInstruction
+        | NativePreparedEffectLoopCalloutOutcome::Handoff { pending: None } => {
+            SelectedNativeScopedRunResult::new(
+                SelectedNativeOutcome::ContinueBytecode,
+                Some(retirement),
+            )
+        }
+        NativePreparedEffectLoopCalloutOutcome::BudgetYield => {
+            SelectedNativeScopedRunResult::new(SelectedNativeOutcome::Yield(retirement), None)
+        }
+        NativePreparedEffectLoopCalloutOutcome::Pending(error)
+        | NativePreparedEffectLoopCalloutOutcome::Handoff {
+            pending: Some(error),
+        } => SelectedNativeScopedRunResult::new(
+            SelectedNativeOutcome::Pending(error),
+            Some(retirement),
+        ),
+        NativePreparedEffectLoopCalloutOutcome::ProtocolFailure
+        | NativePreparedEffectLoopCalloutOutcome::Continue { .. } => {
+            SelectedNativeScopedRunResult::new(
+                SelectedNativeOutcome::ProtocolFailure { displaced: None },
+                Some(retirement),
+            )
+        }
+    }
 }
 
 struct CalloutContext<'call, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand> {
