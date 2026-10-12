@@ -453,12 +453,12 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_native_statepoint::BorrowedLoopPlan,
-        callback: impl for<'scope, 'loan, 'dispatch, 'heap> FnOnce(
+        callback: impl for<'invocation> FnOnce(
             &mut dreamvm_interp::NativeBorrowedLoopInvocationScope<
-                'scope,
-                'loan,
-                'dispatch,
-                'heap,
+                'invocation,
+                '_,
+                '_,
+                '_,
                 'plan,
                 crate::LatencyPolicy,
             >,
