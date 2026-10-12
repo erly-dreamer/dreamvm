@@ -8,8 +8,8 @@ use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
 use cranelift_codegen::ir::{
-    AbiParam, Block, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Signature, Value,
-    ValueDef,
+    AbiParam, Block, FuncRef, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Signature,
+    Value, ValueDef,
 };
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
@@ -115,6 +115,7 @@ pub(crate) struct CounterLoopDraft {
     observed_epoch_value: Value,
     trace_pointer_value: Value,
     captured_trace_value: Value,
+    direct_call_ext_thunk: Option<FuncRef>,
 }
 
 impl CounterLoopDraft {
@@ -303,13 +304,40 @@ impl CounterLoopDraft {
             }
             if site.role == CounterLoopRole::CallExt {
                 let call = receipt.call_ext.ok_or(CounterLoopLoweringError::Semantic)?;
-                if function.layout.inst_block(call).is_none()
-                    || function.dfg.insts[call].opcode() != Opcode::CallIndirect
-                {
+                if function.layout.inst_block(call).is_none() {
                     return Err(CounterLoopLoweringError::Semantic);
                 }
                 let args = function.dfg.inst_args(call);
-                if args.len() != 5 || constant_i64(function, args[4]) != Some(ordinal as i64) {
+                if let Some(expected_thunk) = self.direct_call_ext_thunk {
+                    let InstructionData::Call { func_ref, .. } = function.dfg.insts[call] else {
+                        return Err(CounterLoopLoweringError::Semantic);
+                    };
+                    let signature =
+                        &function.dfg.signatures[function.dfg.ext_funcs[func_ref].signature];
+                    if func_ref != expected_thunk
+                        || signature.call_conv != CallConv::SystemV
+                        || signature.params
+                            != [AbiParam::new(I64); 4]
+                                .into_iter()
+                                .chain([AbiParam::new(I32)])
+                                .collect::<Vec<_>>()
+                        || signature.returns != [AbiParam::new(I32)]
+                        || args.len() != 5
+                        || args[..4]
+                            != [
+                                self.call_ext_address,
+                                self.runtime_value,
+                                self.code_value,
+                                self.frame_value,
+                            ]
+                        || constant_i64(function, args[4]) != Some(ordinal as i64)
+                    {
+                        return Err(CounterLoopLoweringError::Semantic);
+                    }
+                } else if function.dfg.insts[call].opcode() != Opcode::CallIndirect
+                    || args.len() != 5
+                    || constant_i64(function, args[4]) != Some(ordinal as i64)
+                {
                     return Err(CounterLoopLoweringError::Semantic);
                 }
                 call_exts.push(call);
@@ -502,7 +530,18 @@ impl CounterLoopDraft {
                 .flat_map(|block| function.layout.block_insts(block))
                 .filter(|inst| function.dfg.insts[*inst].opcode() == Opcode::CallIndirect)
                 .count()
-                != 4
+                != if self.direct_call_ext_thunk.is_some() {
+                    3
+                } else {
+                    4
+                }
+            || function
+                .layout
+                .blocks()
+                .flat_map(|block| function.layout.block_insts(block))
+                .filter(|inst| function.dfg.insts[*inst].opcode() == Opcode::Call)
+                .count()
+                != usize::from(self.direct_call_ext_thunk.is_some())
             || self
                 .boundaries
                 .iter()
@@ -524,12 +563,29 @@ impl CounterLoopDraft {
         {
             return Err(CounterLoopLoweringError::Semantic);
         }
-        self.verify_helper_call(
-            call_exts[0],
-            self.call_ext_signature,
-            4,
-            &[I64, I64, I64, I32],
-        )?;
+        if self.direct_call_ext_thunk.is_some() {
+            let InstructionData::Call { func_ref, .. } = function.dfg.insts[call_exts[0]] else {
+                return Err(CounterLoopLoweringError::Semantic);
+            };
+            let signature = &function.dfg.signatures[function.dfg.ext_funcs[func_ref].signature];
+            if signature.call_conv != CallConv::SystemV
+                || signature.params
+                    != [AbiParam::new(I64); 4]
+                        .into_iter()
+                        .chain([AbiParam::new(I32)])
+                        .collect::<Vec<_>>()
+                || signature.returns != [AbiParam::new(I32)]
+            {
+                return Err(CounterLoopLoweringError::Semantic);
+            }
+        } else {
+            self.verify_helper_call(
+                call_exts[0],
+                self.call_ext_signature,
+                4,
+                &[I64, I64, I64, I32],
+            )?;
+        }
         for boundary in &self.boundaries {
             if function.layout.inst_block(boundary.call) != Some(boundary.block)
                 || function.dfg.insts[boundary.call].opcode() != Opcode::CallIndirect
@@ -670,6 +726,45 @@ impl CounterLoopDraft {
         Ok(())
     }
 
+    fn verify_prepared_call_ext(
+        &self,
+        call: Inst,
+        ordinal: u32,
+    ) -> Result<(), CounterLoopLoweringError> {
+        let function = &self.context.func;
+        let expected_thunk = self
+            .direct_call_ext_thunk
+            .ok_or(CounterLoopLoweringError::Semantic)?;
+        let InstructionData::Call { func_ref, .. } = function.dfg.insts[call] else {
+            return Err(CounterLoopLoweringError::Semantic);
+        };
+        let signature = &function.dfg.signatures[function.dfg.ext_funcs[func_ref].signature];
+        let args = function.dfg.inst_args(call);
+        if func_ref != expected_thunk
+            || function.dfg.insts[call].opcode() != Opcode::Call
+            || function.layout.inst_block(call).is_none()
+            || signature.call_conv != CallConv::SystemV
+            || signature.params
+                != [AbiParam::new(I64); 4]
+                    .into_iter()
+                    .chain([AbiParam::new(I32)])
+                    .collect::<Vec<_>>()
+            || signature.returns != [AbiParam::new(I32)]
+            || args.len() != 5
+            || args[..4]
+                != [
+                    self.call_ext_address,
+                    self.runtime_value,
+                    self.code_value,
+                    self.frame_value,
+                ]
+            || constant_i64(function, args[4]) != Some(i64::from(ordinal))
+        {
+            return Err(CounterLoopLoweringError::Semantic);
+        }
+        Ok(())
+    }
+
     fn has_saturating_subtraction(&self, block: Block, result: Value, debit: u32) -> bool {
         let function = &self.context.func;
         let Some(select) = value_result_inst(function, result) else {
@@ -800,6 +895,16 @@ pub(crate) enum CounterLoopLoweringError {
     Storage,
     #[error("counter-loop backend requires the canonical erlang:-/2 BIF key")]
     SubtractBif,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum CounterLoopEmissionError {
+    #[error(transparent)]
+    Lowering(#[from] CounterLoopLoweringError),
+    #[error(transparent)]
+    EntryAdapter(#[from] super::counter_loop_entry_adapter::CounterLoopEntryAdapterError),
+    #[error(transparent)]
+    Module(#[from] cranelift_module::ModuleError),
 }
 
 /// Lower one committed counters:add/3 whole-loop plan into scalar CLIF.
@@ -1487,9 +1592,125 @@ pub(crate) fn lower_counter_loop(
         observed_epoch_value: observed_epoch,
         trace_pointer_value: trace_pointer,
         captured_trace_value: captured_trace,
+        direct_call_ext_thunk: None,
     };
     draft.verify_source_receipts(module)?;
     Ok(draft)
+}
+
+/// Define the checked entry, scalar body, and prepared CallExt thunk in one
+/// object. The body retains one direct edge to the local thunk; the thunk
+/// dispatches through the callback pointer carried by the checked runtime
+/// prefix.
+#[allow(
+    clippy::result_large_err,
+    reason = "retain the original source refusal and prepared module errors"
+)]
+pub(crate) fn emit_prepared_counter_loop_definitions(
+    object: &mut cranelift_object::ObjectModule,
+    mut draft: CounterLoopDraft,
+    entry_name: &str,
+    body_name: &str,
+    call_ext_thunk_name: &str,
+    version: dreamvm_native_code::AbiVersion,
+) -> Result<CounterLoopPlan, CounterLoopEmissionError> {
+    use cranelift_module::{Linkage, Module};
+
+    if draft.direct_call_ext_thunk.is_some() {
+        return Err(CounterLoopLoweringError::Semantic.into());
+    }
+    let call_ext = draft
+        .sources
+        .iter()
+        .find(|receipt| receipt.role == CounterLoopRole::CallExt)
+        .and_then(|receipt| receipt.call_ext)
+        .ok_or(CounterLoopLoweringError::Semantic)?;
+    draft.verify_helper_call(call_ext, draft.call_ext_signature, 4, &[I64, I64, I64, I32])?;
+    let ordinal = draft
+        .sources
+        .iter()
+        .find(|receipt| receipt.role == CounterLoopRole::CallExt)
+        .map(|receipt| receipt.ordinal)
+        .ok_or(CounterLoopLoweringError::Semantic)?;
+    let call_args = draft.context.func.dfg.inst_args(call_ext);
+    if call_args.len() != 5
+        || constant_i64(&draft.context.func, call_args[4]) != Some(i64::from(ordinal))
+    {
+        return Err(CounterLoopLoweringError::Semantic.into());
+    }
+
+    let mut thunk_context = object.make_context();
+    thunk_context.func.signature.call_conv = CallConv::SystemV;
+    thunk_context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 4]);
+    thunk_context.func.signature.params.push(AbiParam::new(I32));
+    thunk_context
+        .func
+        .signature
+        .returns
+        .push(AbiParam::new(I32));
+    let thunk = object.declare_function(
+        call_ext_thunk_name,
+        Linkage::Local,
+        &thunk_context.func.signature,
+    )?;
+    let thunk_ref = object.declare_func_in_func(thunk, &mut draft.context.func);
+    let InstructionData::CallIndirect { args, .. } = draft.context.func.dfg.insts[call_ext] else {
+        return Err(CounterLoopLoweringError::Semantic.into());
+    };
+    draft.context.func.dfg.insts[call_ext] = InstructionData::Call {
+        opcode: Opcode::Call,
+        func_ref: thunk_ref,
+        args,
+    };
+    draft.direct_call_ext_thunk = Some(thunk_ref);
+    draft.verify_prepared_call_ext(call_ext, ordinal)?;
+
+    let body = object.declare_function(body_name, Linkage::Local, &draft.context.func.signature)?;
+    let entry = super::counter_loop_entry_adapter::emit_counter_loop_entry_adapter(
+        object, body, entry_name, version,
+    )?;
+
+    let mut callback_signature = Signature::new(CallConv::SystemV);
+    callback_signature.params.extend([AbiParam::new(I64); 3]);
+    callback_signature.params.push(AbiParam::new(I32));
+    callback_signature.returns.push(AbiParam::new(I32));
+    let callback_signature = thunk_context.func.import_signature(callback_signature);
+    let mut frontend = FunctionBuilderContext::new();
+    let mut builder = FunctionBuilder::new(&mut thunk_context.func, &mut frontend);
+    let block = builder.create_block();
+    builder.append_block_params_for_function_params(block);
+    builder.switch_to_block(block);
+    let params: [Value; 5] = builder
+        .block_params(block)
+        .try_into()
+        .map_err(|_| CounterLoopLoweringError::Semantic)?;
+    let callback = builder
+        .ins()
+        .call_indirect(callback_signature, params[0], &params[1..]);
+    let status = builder.inst_results(callback)[0];
+    builder.ins().return_(&[status]);
+    builder.seal_all_blocks();
+    builder.finalize();
+    if thunk_context.func.dfg.inst_args(callback) != params
+        || thunk_context.func.signature.call_conv != CallConv::SystemV
+        || thunk_context.func.signature.params
+            != [AbiParam::new(I64); 4]
+                .into_iter()
+                .chain([AbiParam::new(I32)])
+                .collect::<Vec<_>>()
+        || thunk_context.func.signature.returns != [AbiParam::new(I32)]
+    {
+        return Err(CounterLoopLoweringError::Semantic.into());
+    }
+
+    object.define_function(thunk, &mut thunk_context)?;
+    object.define_function(body, &mut draft.context)?;
+    object.define_function(entry.function, &mut entry.context)?;
+    Ok(draft.plan)
 }
 
 fn verify_plan_sources(
