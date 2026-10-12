@@ -58295,6 +58295,10 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 }
             }
         };
+        #[allow(
+            clippy::large_enum_variant,
+            reason = "keep the move-only interpreter error inline without boxing"
+        )]
         enum LoanOutcome {
             Progress(Result<
                 PreparedMapUpdateCandidateSemanticProgress,

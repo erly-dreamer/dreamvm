@@ -942,6 +942,10 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
     ///
     /// # Errors
     /// Refuses a workspace barrier or foreign VM before any effects.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the call, workspace, lease and VM authority keep independent borrow contracts"
+    )]
     pub fn new(
         loan: &'services mut NativeTermControlLoan<'scope, 'loan, 'heap, 'dispatch, 'plan, P>,
         workspace: &'services mut PreparedLexicalSemanticWorkspace,
