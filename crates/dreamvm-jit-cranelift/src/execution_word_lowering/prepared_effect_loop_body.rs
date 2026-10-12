@@ -1,9 +1,10 @@
 //! Source-ordered scalar CLIF body for a prepared BIF loop.
 //!
-//! The body keeps only the Small counter in machine SSA. Canonical terms and
-//! the physical X/Y banks stay with the original Dispatcher. Observable
-//! boundaries use the one product callout, qualified by the current source
-//! ordinal and source phase in the native frame.
+//! The body keeps both the iteration-entry count and current Small counter in
+//! SSA and leaves canonical terms and X/Y roots with the original Dispatcher.
+//! All owner transitions converge
+//! on one body-to-boundary call. The object emitter rewrites that placeholder
+//! to the local boundary thunk, which owns the runtime function-pointer call.
 
 use std::collections::BTreeMap;
 use std::mem::offset_of;
@@ -11,80 +12,70 @@ use std::mem::offset_of;
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::types::{I32, I64};
-use cranelift_codegen::ir::{
-    AbiParam, Block, InstBuilder, MemFlagsData, Signature, Value,
-};
+use cranelift_codegen::ir::{AbiParam, Block, Inst, InstBuilder, MemFlagsData, Signature, Value};
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
-use dreamvm_ir::{
-    DreamModule, FrameState, Instruction, Operand, Register,
-};
+use dreamvm_ir::{DreamModule, FrameState, Instruction, Operand, Register};
 use dreamvm_native_statepoint::{
     PreparedEffectLoopGuard, PreparedEffectLoopOperation, PreparedEffectLoopPlan,
     PreparedEffectLoopTarget, PreparedEffectLoopValue,
 };
-use dreamvm_term::fixnum::{FIXNUM_MIN};
+use dreamvm_term::fixnum::FIXNUM_MIN;
 
 use super::{
-    PreparedEffectLoopCodePrefix, PreparedEffectLoopDraft, PreparedEffectLoopFramePrefix,
-    PreparedEffectLoopRuntimePrefix,
+    PreparedEffectLoopDraft, PreparedEffectLoopFramePrefix, PreparedEffectLoopRuntimePrefix,
 };
 
 /// Callout kinds carried in `PreparedEffectLoopFramePrefix::callout_kind`.
-/// These values are private to ABI 2.1 and are consumed by the typed
-/// interpreter bridge, never by a generic source-operation dispatcher.
+/// These values are private to ABI 2.1 and consumed by the typed interpreter
+/// bridge, never by a generic source-operation dispatcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub(crate) enum PreparedEffectLoopCalloutKind {
-    /// Perform the planned canonical CallExt and its prepared BIF effect.
+    /// Perform the planned canonical CallExt and prepared BIF effect.
     Effect = 1,
-    /// Re-enter the already-paid Allocate source after an exact miss.
+    /// Re-enter the already-paid Allocate source after an exact capacity miss.
     AllocateMiss = 2,
-    /// Check and commit the exact same-function tail transfer.
+    /// Execute the exact source self-tail transfer and continue if accepted.
     TailTransfer = 3,
     /// Retire before an instruction, observer, epoch, or arithmetic boundary.
     BeforeInstruction = 4,
-    /// Publish the original budget/pressure yield at this source.
+    /// Publish the original budget or pressure yield at this source.
     BudgetYield = 5,
 }
 
-/// Private return convention for the body-to-owner callback edge.
-///
-/// Zero is an internal continue result only for effect completion, a
-/// successful Allocate miss callback, or an accepted tail transfer. Every
-/// retirement path returns the original typed outcome through a nonzero
-/// status and the invocation's owner-side custody.
+/// Zero means internal continuation. Nonzero values preserve the owner's
+/// typed pending, handoff, and retirement result in the invocation custody.
 pub(crate) const PREPARED_EFFECT_LOOP_CONTINUE: u32 = 0;
 
-const CALLBACK_FAILURE: u32 = 1;
+const CALLBACK_PROTOCOL_FAILURE: u32 = u32::MAX;
 const SLOT_STEP_CAP: u32 = 500_000;
-
-// The source plan is private and the caller verifies ABI headers before the
-// body call. The code prefix is extended with these two immutable snapshots
-// when the provider is wired. Keeping the offsets local makes this draft
-// independent from the provider's current layout checkpoint.
-const CODE_EXPECTED_EPOCH_OFFSET: i32 = 24;
-const CODE_EXPECTED_TRACE_GENERATION_OFFSET: i32 = 32;
 
 #[derive(Debug, Clone, Copy)]
 struct BodyVars {
+    /// Function argument value at the current iteration entry. It stays
+    /// unchanged across the decrement source so aliases of the old count keep
+    /// their source meaning.
+    entry_count: Variable,
+    /// Current loop control count, updated by the proven SmallSubtract.
     counter: Variable,
     fcalls: Variable,
     steps: Variable,
 }
 
-/// Actual source-derived body CFG and the context that owns its CLIF values.
+/// Actual source-derived body CFG, ready for its one local boundary call.
 pub(crate) struct PreparedEffectLoopBodyDraft {
     pub(crate) context: Context,
     pub(crate) source_blocks: Vec<Block>,
-    pub(crate) callout_calls: Vec<(u32, PreparedEffectLoopCalloutKind, cranelift_codegen::ir::Inst)>,
+    /// The one placeholder indirect call rewritten to the local boundary thunk.
+    pub(crate) boundary_call: Inst,
 }
 
 /// Lower the exact bound plan into scalar CLIF blocks.
 ///
-/// Every branch follows the sealed source target. The source instruction is
-/// resolved again through its bound execution IR; the plan's operation class
-/// alone is never used to synthesize an instruction.
+/// Every branch follows a sealed source target. The source instruction is
+/// resolved through its bound execution IR; the plan's operation class alone
+/// is never used to synthesize an instruction.
 pub(crate) fn lower_prepared_effect_loop_body(
     module: &DreamModule,
     draft: &PreparedEffectLoopDraft,
@@ -95,9 +86,11 @@ pub(crate) fn lower_prepared_effect_loop_body(
         .bind(module)
         .map_err(|_| PreparedEffectLoopBodyError::Binding)?;
     if plan.sites().is_empty()
-        || plan.sites().iter().enumerate().any(|(ordinal, site)| {
-            usize::try_from(site.ordinal).ok() != Some(ordinal)
-        })
+        || plan
+            .sites()
+            .iter()
+            .enumerate()
+            .any(|(ordinal, site)| usize::try_from(site.ordinal).ok() != Some(ordinal))
     {
         return Err(PreparedEffectLoopBodyError::Binding);
     }
@@ -118,7 +111,11 @@ pub(crate) fn lower_prepared_effect_loop_body(
 
     let mut context = Context::new();
     context.func.signature.call_conv = CallConv::SystemV;
-    context.func.signature.params.extend([AbiParam::new(I64); 3]);
+    context
+        .func
+        .signature
+        .params
+        .extend([AbiParam::new(I64); 3]);
     context.func.signature.returns.push(AbiParam::new(I32));
 
     let mut frontend = FunctionBuilderContext::new();
@@ -128,12 +125,16 @@ pub(crate) fn lower_prepared_effect_loop_body(
     builder.switch_to_block(entry);
     let params = builder.block_params(entry);
     let runtime = params[0];
-    let code = params[1];
+    let _code = params[1];
     let frame = params[2];
 
-    let source_blocks: Vec<_> = (0..plan.sites().len())
-        .map(|_| builder.create_block())
-        .collect();
+    let mut source_blocks = Vec::new();
+    source_blocks
+        .try_reserve_exact(plan.sites().len())
+        .map_err(|_| PreparedEffectLoopBodyError::Storage)?;
+    for _ in plan.sites() {
+        source_blocks.push(builder.create_block());
+    }
     let by_ordinal: BTreeMap<u32, Block> = plan
         .sites()
         .iter()
@@ -142,50 +143,55 @@ pub(crate) fn lower_prepared_effect_loop_body(
         .collect();
 
     let vars = BodyVars {
+        entry_count: builder.declare_var(I64),
         counter: builder.declare_var(I64),
         fcalls: builder.declare_var(I32),
         steps: builder.declare_var(I32),
     };
-    let counter = load_frame_i64(&mut builder, frame, offset_of!(PreparedEffectLoopFramePrefix, counter));
-    let fcalls = load_frame_i32(&mut builder, frame, offset_of!(PreparedEffectLoopFramePrefix, fcalls));
-    let steps = load_frame_i32(&mut builder, frame, offset_of!(PreparedEffectLoopFramePrefix, slot_steps));
-    builder.def_var(vars.counter, counter);
-    builder.def_var(vars.fcalls, fcalls);
-    builder.def_var(vars.steps, steps);
+    reload_body_vars(&mut builder, frame, vars);
+    let first_entry_count = builder.use_var(vars.counter);
+    builder.def_var(vars.entry_count, first_entry_count);
 
-    let entry_ordinal = builder.ins().load(
-        I32,
-        MemFlagsData::trusted(),
+    // Entry is accepted only from the plan's unpaid cold source and a receipt
+    // whose before/after dispatcher counts are identical.
+    let entry_ordinal = load_frame_i32(
+        &mut builder,
         frame,
-        offset_of!(PreparedEffectLoopFramePrefix, source_ordinal) as i32,
+        offset_of!(PreparedEffectLoopFramePrefix, source_ordinal),
     );
-    let expected_entry = builder.ins().iconst(I32, i64::from(plan.entry()));
-    let entry_matches = builder.ins().icmp(IntCC::Equal, entry_ordinal, expected_entry);
+    let expected_entry = i32_const(&mut builder, i64::from(plan.entry()));
+    let entry_matches = builder
+        .ins()
+        .icmp(IntCC::Equal, entry_ordinal, expected_entry);
+    let paid_debit = load_frame_i32(
+        &mut builder,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, paid_debit),
+    );
+    let unpaid = builder.ins().icmp_imm(IntCC::Equal, paid_debit, 0);
+    let steps_before = load_frame_i32(
+        &mut builder,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, slot_steps_before),
+    );
+    let steps_after = load_frame_i32(
+        &mut builder,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, slot_steps),
+    );
+    let steps_equal = builder.ins().icmp(IntCC::Equal, steps_before, steps_after);
+    let entry_valid = builder.ins().band(entry_matches, unpaid);
+    let entry_valid = builder.ins().band(entry_valid, steps_equal);
     let entry_ok = builder.create_block();
     let refused = builder.create_block();
-    builder.ins().brif(entry_matches, entry_ok, &[], refused, &[]);
-    builder.switch_to_block(refused);
-    let refused_status = builder.ins().iconst(I32, i64::from(CALLBACK_FAILURE));
-    builder.ins().return_(&[refused_status]);
+    builder.ins().brif(entry_valid, entry_ok, &[], refused, &[]);
     builder.switch_to_block(entry_ok);
-    builder.ins().jump(
-        *by_ordinal
-            .get(&plan.entry())
-            .ok_or(PreparedEffectLoopBodyError::Binding)?,
-        &[],
-    );
+    let entry_block = *by_ordinal
+        .get(&plan.entry())
+        .ok_or(PreparedEffectLoopBodyError::Binding)?;
+    builder.ins().jump(entry_block, &[]);
 
-    let callout_signature = {
-        let mut signature = Signature::new(CallConv::SystemV);
-        signature.params.push(AbiParam::new(I64));
-        signature.returns.push(AbiParam::new(I32));
-        builder.func.import_signature(signature)
-    };
-    let mut callout_calls = Vec::new();
-    callout_calls
-        .try_reserve(plan.sites().len())
-        .map_err(|_| PreparedEffectLoopBodyError::Storage)?;
-
+    let gateway = builder.create_block();
     for (site, instruction) in plan.sites().iter().zip(&resolved) {
         let block = *by_ordinal
             .get(&site.ordinal)
@@ -202,205 +208,171 @@ pub(crate) fn lower_prepared_effect_loop_body(
             frame,
             offset_of!(PreparedEffectLoopFramePrefix, young_pressure),
         );
+        let yield_enabled = load_frame_i32(
+            &mut builder,
+            frame,
+            offset_of!(PreparedEffectLoopFramePrefix, yield_enabled),
+        );
         let spent = builder
             .ins()
             .icmp_imm(IntCC::SignedLessThanOrEqual, fcalls_now, 0);
-        let step_limit = builder
-            .ins()
-            .icmp_imm(IntCC::UnsignedGreaterThanOrEqual, steps_now, i64::from(SLOT_STEP_CAP));
+        let step_limit = builder.ins().icmp_imm(
+            IntCC::UnsignedGreaterThanOrEqual,
+            steps_now,
+            i64::from(SLOT_STEP_CAP),
+        );
         let pressure_set = builder.ins().icmp_imm(IntCC::NotEqual, pressure, 0);
         let spent_or_capped = builder.ins().bor(spent, step_limit);
-        let must_yield = builder.ins().bor(spent_or_capped, pressure_set);
-        builder.ins().brif(must_yield, budget_block, &[], operation_block, &[]);
+        let would_yield = builder.ins().bor(spent_or_capped, pressure_set);
+        let is_preemptible = builder.ins().icmp_imm(IntCC::NotEqual, yield_enabled, 0);
+        let must_yield = builder.ins().band(would_yield, is_preemptible);
+        builder
+            .ins()
+            .brif(must_yield, budget_block, &[], operation_block, &[]);
 
+        // Dispatcher pays the opcode and counts the attempt before this poll.
+        // The owner callback retains the exact source and paid debit.
         builder.switch_to_block(budget_block);
-        emit_callout_context(
+        request_callout(
             &mut builder,
             frame,
             site.ordinal,
             StandardCost::cost(instruction),
             encode_frame(site.pre_frame),
-            current_gc_live(site, instruction),
+            None,
             PreparedEffectLoopCalloutKind::BudgetYield,
+            gateway,
         );
-        let budget_status = emit_callout(&mut builder, runtime, frame, callout_signature);
-        callout_calls.push((site.ordinal, PreparedEffectLoopCalloutKind::BudgetYield, budget_status));
-        let nonzero = builder.ins().icmp_imm(IntCC::NotEqual, budget_status, 0);
-        let budget_return = builder.create_block();
-        let protocol_failure = builder.create_block();
-        builder
-            .ins()
-            .brif(nonzero, budget_return, &[], protocol_failure, &[]);
-        builder.switch_to_block(budget_return);
-        builder.ins().return_(&[budget_status]);
-        builder.switch_to_block(protocol_failure);
-        let protocol_status = builder.ins().iconst(I32, i64::from(CALLBACK_FAILURE));
-        builder.ins().return_(&[protocol_status]);
 
         builder.switch_to_block(operation_block);
         emit_generation_guard(
             &mut builder,
             runtime,
-            code,
             frame,
             site.ordinal,
             StandardCost::cost(instruction),
             site.pre_frame,
-            current_gc_live(site, instruction),
-            callout_signature,
-            &mut callout_calls,
+            None,
+            gateway,
         );
 
         match instruction {
             Instruction::FuncInfo { .. }
             | Instruction::Label { .. }
             | Instruction::Line { .. }
-            | Instruction::DebugLine { .. } => {
-                jump_to_target(&mut builder, site.success, &by_ordinal, refused)?;
-            }
-            Instruction::Move { .. } => {
-                // Register effects are virtual between source boundaries. The
-                // source-sealed role recipe materializes them through the
-                // original owner before any effect, poll retirement, or exit.
-                jump_to_target(&mut builder, site.success, &by_ordinal, refused)?;
-            }
-            Instruction::Jump { .. } => {
-                jump_to_target(&mut builder, site.success, &by_ordinal, refused)?;
-            }
-            Instruction::Allocate { stack_need, live } => {
-                emit_allocate(
-                    &mut builder,
-                    runtime,
-                    code,
-                    frame,
-                    vars,
-                    site.ordinal,
-                    *stack_need,
-                    *live,
-                    site.success,
-                    &by_ordinal,
-                    callout_signature,
-                    &mut callout_calls,
-                    refused,
-                )?;
-            }
-            Instruction::CallExt { .. } => {
-                emit_callout_context(
-                    &mut builder,
-                    frame,
-                    site.ordinal,
-                    StandardCost::cost(instruction),
-                    encode_frame(site.pre_frame),
-                    current_gc_live(site, instruction),
-                    PreparedEffectLoopCalloutKind::Effect,
-                );
-                let status = emit_callout(&mut builder, runtime, frame, callout_signature);
-                callout_calls.push((site.ordinal, PreparedEffectLoopCalloutKind::Effect, status));
-                emit_internal_continue(
-                    &mut builder,
-                    status,
-                    site.success,
-                    &by_ordinal,
-                    refused,
-                    frame,
-                    vars,
-                )?;
-            }
-            Instruction::GcBif2 { a, b, dst, .. } => {
-                emit_small_decrement(
-                    &mut builder,
-                    frame,
-                    vars,
-                    plan,
-                    site.ordinal,
-                    site.pre_frame,
-                    current_gc_live(site, instruction),
-                    a,
-                    b,
-                    *dst,
-                    site.success,
-                    &by_ordinal,
-                    runtime,
-                    callout_signature,
-                    &mut callout_calls,
-                    refused,
-                )?;
-            }
+            | Instruction::DebugLine { .. }
+            | Instruction::Move { .. }
+            | Instruction::Jump { .. } => emit_target_or_retire(
+                &mut builder,
+                site.success,
+                &by_ordinal,
+                gateway,
+                frame,
+                site.ordinal,
+                StandardCost::cost(instruction),
+                encode_frame(site.pre_frame),
+                None,
+            )?,
+            Instruction::Allocate { stack_need, live } => emit_allocate(
+                &mut builder,
+                frame,
+                site.ordinal,
+                StandardCost::cost(instruction),
+                *stack_need,
+                *live,
+                site.success,
+                &by_ordinal,
+                gateway,
+            )?,
+            Instruction::CallExt { .. } => request_callout(
+                &mut builder,
+                frame,
+                site.ordinal,
+                StandardCost::cost(instruction),
+                encode_frame(site.pre_frame),
+                None,
+                PreparedEffectLoopCalloutKind::Effect,
+                gateway,
+            ),
+            Instruction::GcBif2 { a, b, dst, .. } => emit_small_decrement(
+                &mut builder,
+                frame,
+                vars,
+                plan,
+                site.ordinal,
+                site.pre_frame,
+                StandardCost::cost(instruction),
+                a,
+                b,
+                *dst,
+                site.success,
+                &by_ordinal,
+                gateway,
+            )?,
             Instruction::Deallocate { .. } => {
-                let no_frame = builder.ins().iconst(I32, 0);
-                builder.ins().store(
-                    MemFlagsData::trusted(),
-                    no_frame,
-                    frame,
-                    offset_of!(PreparedEffectLoopFramePrefix, logical_frame) as i32,
-                );
-                jump_to_target(&mut builder, site.success, &by_ordinal, refused)?;
+                if let Some(PreparedEffectLoopTarget::Site(target)) = site.success {
+                    let no_frame = i32_const(&mut builder, 0);
+                    builder.ins().store(
+                        MemFlagsData::trusted(),
+                        no_frame,
+                        frame,
+                        offset_of!(PreparedEffectLoopFramePrefix, logical_frame) as i32,
+                    );
+                    let target = *by_ordinal
+                        .get(&target)
+                        .ok_or(PreparedEffectLoopBodyError::Binding)?;
+                    builder.ins().jump(target, &[]);
+                } else {
+                    request_callout(
+                        &mut builder,
+                        frame,
+                        site.ordinal,
+                        StandardCost::cost(instruction),
+                        encode_frame(site.pre_frame),
+                        None,
+                        PreparedEffectLoopCalloutKind::BeforeInstruction,
+                        gateway,
+                    );
+                }
             }
-            Instruction::CallOnly { .. } => {
-                emit_callout_context(
-                    &mut builder,
-                    frame,
-                    site.ordinal,
-                    StandardCost::cost(instruction),
-                    encode_frame(site.pre_frame),
-                    current_gc_live(site, instruction),
-                    PreparedEffectLoopCalloutKind::TailTransfer,
-                );
-                let status = emit_callout(&mut builder, runtime, frame, callout_signature);
-                callout_calls.push((site.ordinal, PreparedEffectLoopCalloutKind::TailTransfer, status));
-                emit_internal_continue(
-                    &mut builder,
-                    status,
-                    site.success,
-                    &by_ordinal,
-                    refused,
-                    frame,
-                    vars,
-                )?;
-            }
-            Instruction::Return => {
-                emit_callout_context(
-                    &mut builder,
-                    frame,
-                    site.ordinal,
-                    StandardCost::cost(instruction),
-                    encode_frame(site.pre_frame),
-                    current_gc_live(site, instruction),
-                    PreparedEffectLoopCalloutKind::BeforeInstruction,
-                );
-                let status = emit_callout(&mut builder, runtime, frame, callout_signature);
-                callout_calls.push((site.ordinal, PreparedEffectLoopCalloutKind::BeforeInstruction, status));
-                let nonzero = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
-                let return_status = builder.create_block();
-                let protocol_failure = builder.create_block();
-                builder.ins().brif(nonzero, return_status, &[], protocol_failure, &[]);
-                builder.switch_to_block(return_status);
-                builder.ins().return_(&[status]);
-                builder.switch_to_block(protocol_failure);
-                let status = builder.ins().iconst(I32, i64::from(CALLBACK_FAILURE));
-                builder.ins().return_(&[status]);
-            }
+            Instruction::CallOnly { .. } => request_callout(
+                &mut builder,
+                frame,
+                site.ordinal,
+                StandardCost::cost(instruction),
+                encode_frame(site.pre_frame),
+                None,
+                PreparedEffectLoopCalloutKind::TailTransfer,
+                gateway,
+            ),
+            Instruction::Return => request_callout(
+                &mut builder,
+                frame,
+                site.ordinal,
+                StandardCost::cost(instruction),
+                encode_frame(site.pre_frame),
+                None,
+                PreparedEffectLoopCalloutKind::BeforeInstruction,
+                gateway,
+            ),
             Instruction::IsInteger { src, .. } => {
                 let value = scalar_for_operand(plan, site.ordinal, src, &mut builder, vars)?;
-                let integer = match value {
-                    ScalarValue::Small(_) => builder.ins().iconst(I32, 1),
-                    ScalarValue::Counter(_) => builder.ins().iconst(I32, 1),
+                let is_small_integer = match value {
+                    ScalarValue::Small(_) | ScalarValue::Counter(_) => i32_const(&mut builder, 1),
                 };
-                let succeeds = builder.ins().icmp_imm(IntCC::NotEqual, integer, 0);
+                let succeeds = builder.ins().icmp_imm(IntCC::NotEqual, is_small_integer, 0);
                 branch_guard(
                     &mut builder,
                     succeeds,
                     site.success,
                     site.failure,
                     &by_ordinal,
-                    refused,
                     frame,
-                    runtime,
                     site.ordinal,
+                    StandardCost::cost(instruction),
                     site.pre_frame,
-                    current_gc_live(site, instruction),
-                    callout_signature,
-                    &mut callout_calls,
+                    None,
+                    gateway,
                 )?;
             }
             Instruction::IsEqExact { a, b, .. }
@@ -408,7 +380,8 @@ pub(crate) fn lower_prepared_effect_loop_body(
             | Instruction::IsLt { a, b, .. } => {
                 let left = scalar_for_operand(plan, site.ordinal, a, &mut builder, vars)?;
                 let right = scalar_for_operand(plan, site.ordinal, b, &mut builder, vars)?;
-                let (left, right) = (left.value(&mut builder), right.value(&mut builder));
+                let left = left.value(&mut builder);
+                let right = right.value(&mut builder);
                 let condition = match instruction {
                     Instruction::IsEqExact { .. } => IntCC::Equal,
                     Instruction::IsGe { .. } => IntCC::SignedGreaterThanOrEqual,
@@ -422,22 +395,42 @@ pub(crate) fn lower_prepared_effect_loop_body(
                     site.success,
                     site.failure,
                     &by_ordinal,
-                    refused,
                     frame,
-                    runtime,
                     site.ordinal,
+                    StandardCost::cost(instruction),
                     site.pre_frame,
-                    current_gc_live(site, instruction),
-                    callout_signature,
-                    &mut callout_calls,
+                    None,
+                    gateway,
                 )?;
             }
             _ => return Err(PreparedEffectLoopBodyError::Unsupported),
         }
     }
 
+    // This is the only dynamic call edge emitted by the body. The object
+    // emitter rewrites it to a direct relocation to the local boundary thunk.
+    builder.switch_to_block(gateway);
+    let placeholder = builder.ins().load(
+        I64,
+        MemFlagsData::trusted(),
+        runtime,
+        offset_of!(PreparedEffectLoopRuntimePrefix, callout) as i32,
+    );
+    let boundary_signature = builder.func.import_signature({
+        let mut signature = Signature::new(CallConv::SystemV);
+        signature.params.extend([AbiParam::new(I64); 2]);
+        signature.returns.push(AbiParam::new(I32));
+        signature
+    });
+    let boundary_call =
+        builder
+            .ins()
+            .call_indirect(boundary_signature, placeholder, &[runtime, frame]);
+    let status = builder.inst_results(boundary_call)[0];
+    emit_gateway_continuations(&mut builder, plan, &by_ordinal, frame, vars, status)?;
+
     builder.switch_to_block(refused);
-    let refused_status = builder.ins().iconst(I32, i64::from(CALLBACK_FAILURE));
+    let refused_status = i32_const(&mut builder, i64::from(CALLBACK_PROTOCOL_FAILURE));
     builder.ins().return_(&[refused_status]);
     builder.seal_all_blocks();
     builder.finalize();
@@ -445,7 +438,7 @@ pub(crate) fn lower_prepared_effect_loop_body(
     Ok(PreparedEffectLoopBodyDraft {
         context,
         source_blocks,
-        callout_calls,
+        boundary_call,
     })
 }
 
@@ -458,7 +451,7 @@ enum ScalarValue {
 impl ScalarValue {
     fn value(self, builder: &mut FunctionBuilder<'_>) -> Value {
         match self {
-            Self::Small(value) => builder.ins().iconst(I64, value),
+            Self::Small(value) => i64_const(builder, value),
             Self::Counter(value) => value,
         }
     }
@@ -486,20 +479,18 @@ fn scalar_for_operand(
             _ => return Err(PreparedEffectLoopBodyError::Unsupported),
         },
     };
-    Ok(match role {
-        PreparedEffectLoopValue::Small(value) => ScalarValue::Small(value),
-        PreparedEffectLoopValue::Argument(argument)
-            if argument == plan.shape().count_argument =>
-        {
-            ScalarValue::Counter(builder.use_var(vars.counter))
+    match role {
+        PreparedEffectLoopValue::Small(value) => Ok(ScalarValue::Small(value)),
+        PreparedEffectLoopValue::Argument(argument) if argument == plan.shape().count_argument => {
+            Ok(ScalarValue::Counter(builder.use_var(vars.entry_count)))
         }
         PreparedEffectLoopValue::CounterMinusOne(argument)
             if argument == plan.shape().count_argument =>
         {
-            ScalarValue::Counter(builder.use_var(vars.counter))
+            Ok(ScalarValue::Counter(builder.use_var(vars.counter)))
         }
-        _ => return Err(PreparedEffectLoopBodyError::Unsupported),
-    })
+        _ => Err(PreparedEffectLoopBodyError::Unsupported),
+    }
 }
 
 fn emit_source_charge(
@@ -510,40 +501,44 @@ fn emit_source_charge(
     instruction: &Instruction,
 ) -> Result<(), PreparedEffectLoopBodyError> {
     let cost = dreamvm_interp::StandardCost::cost(instruction);
-    let fcalls = builder.use_var(vars.fcalls);
-    let steps = builder.use_var(vars.steps);
-    let fcalls = if cost == 0 {
-        fcalls
+    let fcalls_before = builder.use_var(vars.fcalls);
+    let steps_before = builder.use_var(vars.steps);
+    let fcalls_after = if cost == 0 {
+        fcalls_before
     } else {
-        builder.ins().ssub_sat(fcalls, i32_const(builder, cost as i64))
+        let debit = i32_const(builder, i64::from(cost));
+        builder.ins().ssub_sat(fcalls_before, debit)
     };
-    let steps = if cost == 0 {
-        steps
-    } else {
-        builder.ins().uadd_sat(steps, i32_const(builder, cost as i64))
-    };
-    builder.def_var(vars.fcalls, fcalls);
-    builder.def_var(vars.steps, steps);
+    let one = i32_const(builder, 1);
+    let steps_after = builder.ins().uadd_sat(steps_before, one);
+    builder.def_var(vars.fcalls, fcalls_after);
+    builder.def_var(vars.steps, steps_after);
     builder.ins().store(
         MemFlagsData::trusted(),
-        fcalls,
+        fcalls_after,
         frame,
         offset_of!(PreparedEffectLoopFramePrefix, fcalls) as i32,
     );
     builder.ins().store(
         MemFlagsData::trusted(),
-        steps,
+        steps_before,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, slot_steps_before) as i32,
+    );
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        steps_after,
         frame,
         offset_of!(PreparedEffectLoopFramePrefix, slot_steps) as i32,
     );
-    let source = builder.ins().iconst(I32, i64::from(site.ordinal));
+    let source = i32_const(builder, i64::from(site.ordinal));
     builder.ins().store(
         MemFlagsData::trusted(),
         source,
         frame,
         offset_of!(PreparedEffectLoopFramePrefix, source_ordinal) as i32,
     );
-    let debit = i32_const(builder, cost as i64);
+    let debit = i32_const(builder, i64::from(cost));
     builder.ins().store(
         MemFlagsData::trusted(),
         debit,
@@ -556,59 +551,55 @@ fn emit_source_charge(
 fn emit_generation_guard(
     builder: &mut FunctionBuilder<'_>,
     runtime: Value,
-    code: Value,
     frame: Value,
     ordinal: u32,
     debit: u32,
     frame_state: FrameState,
     gc_live: Option<u16>,
-    callout_signature: cranelift_codegen::ir::SigRef,
-    calls: &mut Vec<(u32, PreparedEffectLoopCalloutKind, cranelift_codegen::ir::Inst)>,
+    gateway: Block,
 ) {
-    let runtime_code_epoch = builder.ins().load(
+    let epoch_pointer = builder.ins().load(
         I64,
         MemFlagsData::trusted(),
         runtime,
         offset_of!(PreparedEffectLoopRuntimePrefix, code_epoch) as i32,
     );
-    let runtime_trace_generation = builder.ins().load(
+    let trace_pointer = builder.ins().load(
         I64,
         MemFlagsData::trusted(),
         runtime,
         offset_of!(PreparedEffectLoopRuntimePrefix, trace_generation) as i32,
     );
-    let current_code_epoch = builder
+    let current_epoch = builder
         .ins()
-        .atomic_load(I64, MemFlagsData::trusted(), runtime_code_epoch);
-    let current_trace_generation = builder
+        .atomic_load(I64, MemFlagsData::trusted(), epoch_pointer);
+    let current_trace = builder
         .ins()
-        .atomic_load(I64, MemFlagsData::trusted(), runtime_trace_generation);
-    let expected_code_epoch = builder.ins().load(
-        I64,
-        MemFlagsData::trusted(),
-        code,
-        CODE_EXPECTED_EPOCH_OFFSET,
+        .atomic_load(I64, MemFlagsData::trusted(), trace_pointer);
+    let expected_epoch = load_frame_i64(
+        builder,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, expected_code_epoch),
     );
-    let expected_trace_generation = builder.ins().load(
-        I64,
-        MemFlagsData::trusted(),
-        code,
-        CODE_EXPECTED_TRACE_GENERATION_OFFSET,
+    let expected_trace = load_frame_i64(
+        builder,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, expected_trace_generation),
     );
-    let code_changed = builder
+    let epoch_changed = builder
         .ins()
-        .icmp(IntCC::NotEqual, current_code_epoch, expected_code_epoch);
-    let trace_changed = builder.ins().icmp(
-        IntCC::NotEqual,
-        current_trace_generation,
-        expected_trace_generation,
-    );
-    let changed = builder.ins().bor(code_changed, trace_changed);
+        .icmp(IntCC::NotEqual, current_epoch, expected_epoch);
+    let trace_changed = builder
+        .ins()
+        .icmp(IntCC::NotEqual, current_trace, expected_trace);
+    let changed = builder.ins().bor(epoch_changed, trace_changed);
     let retire = builder.create_block();
     let continue_block = builder.create_block();
-    builder.ins().brif(changed, retire, &[], continue_block, &[]);
+    builder
+        .ins()
+        .brif(changed, retire, &[], continue_block, &[]);
     builder.switch_to_block(retire);
-    emit_callout_context(
+    request_callout(
         builder,
         frame,
         ordinal,
@@ -616,41 +607,31 @@ fn emit_generation_guard(
         encode_frame(frame_state),
         gc_live,
         PreparedEffectLoopCalloutKind::BeforeInstruction,
+        gateway,
     );
-    let status = emit_callout(builder, runtime, frame, callout_signature);
-    calls.push((ordinal, PreparedEffectLoopCalloutKind::BeforeInstruction, status));
-    builder.ins().return_(&[status]);
     builder.switch_to_block(continue_block);
 }
 
 fn emit_allocate(
     builder: &mut FunctionBuilder<'_>,
-    runtime: Value,
-    _code: Value,
     frame: Value,
-    _vars: BodyVars,
     ordinal: u32,
+    debit: u32,
     slots: u16,
     live: u16,
     success: Option<PreparedEffectLoopTarget>,
     blocks: &BTreeMap<u32, Block>,
-    callout_signature: cranelift_codegen::ir::SigRef,
-    calls: &mut Vec<(u32, PreparedEffectLoopCalloutKind, cranelift_codegen::ir::Inst)>,
-    refused: Block,
+    gateway: Block,
 ) -> Result<(), PreparedEffectLoopBodyError> {
+    // This source publishes gc_live before asking the original capacity
+    // predicate. The frame remains logically closed until that predicate
+    // succeeds or the exact owner callback performs the already-paid source.
     let live_value = i32_const(builder, i64::from(live));
     builder.ins().store(
         MemFlagsData::trusted(),
         live_value,
         frame,
         offset_of!(PreparedEffectLoopFramePrefix, gc_live) as i32,
-    );
-    let frame_value = i32_const(builder, i64::from(slots));
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        frame_value,
-        frame,
-        offset_of!(PreparedEffectLoopFramePrefix, logical_frame) as i32,
     );
     let cap = load_frame_i64(
         builder,
@@ -667,15 +648,11 @@ fn emit_allocate(
         frame,
         offset_of!(PreparedEffectLoopFramePrefix, base_stack_words),
     );
-
-    // Match request_young_capacity(slots + 1): its shared exact predicate
-    // adds baseline stack, requested stack words, and one reserved word in
-    // this order with saturating arithmetic.
-    let requested = builder
-        .ins()
-        .uadd_sat(base_stack, i64_const(builder, i64::from(slots) + 1));
-    let with_reserved = builder.ins().uadd_sat(requested, i64_const(builder, 1));
-    let total = builder.ins().uadd_sat(occupied, with_reserved);
+    let source_words = i64_const(builder, i64::from(slots) + 1);
+    let reserved_words = i64_const(builder, 1);
+    let stack_and_source = builder.ins().uadd_sat(base_stack, source_words);
+    let stack_and_reserved = builder.ins().uadd_sat(stack_and_source, reserved_words);
+    let total = builder.ins().uadd_sat(occupied, stack_and_reserved);
     let unlimited = builder.ins().icmp_imm(IntCC::Equal, cap, 0);
     let within_capacity = builder
         .ins()
@@ -686,33 +663,40 @@ fn emit_allocate(
     builder.ins().brif(fits, success_block, &[], miss, &[]);
 
     builder.switch_to_block(miss);
-    emit_callout_context(
+    let no_frame = i32_const(builder, 0);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        no_frame,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, logical_frame) as i32,
+    );
+    request_callout(
         builder,
         frame,
         ordinal,
-        0,
+        debit,
         encode_frame(FrameState::NoFrame),
         Some(live),
         PreparedEffectLoopCalloutKind::AllocateMiss,
+        gateway,
     );
-    let status = emit_callout(builder, runtime, frame, callout_signature);
-    calls.push((ordinal, PreparedEffectLoopCalloutKind::AllocateMiss, status));
-    emit_internal_continue(
-        builder,
-        status,
-        success,
-        blocks,
-        refused,
-        frame,
-        BodyVars {
-            counter: builder.declare_var(I64),
-            fcalls: builder.declare_var(I32),
-            steps: builder.declare_var(I32),
-        },
-    )?;
 
     builder.switch_to_block(success_block);
-    jump_to_target(builder, success, blocks, refused)
+    let open_frame = i32_const(builder, encode_frame(FrameState::Open { slots }) as i64);
+    builder.ins().store(
+        MemFlagsData::trusted(),
+        open_frame,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, logical_frame) as i32,
+    );
+    let Some(PreparedEffectLoopTarget::Site(target)) = success else {
+        return Err(PreparedEffectLoopBodyError::Unsupported);
+    };
+    let target = *blocks
+        .get(&target)
+        .ok_or(PreparedEffectLoopBodyError::Binding)?;
+    builder.ins().jump(target, &[]);
+    Ok(())
 }
 
 fn emit_small_decrement(
@@ -722,20 +706,23 @@ fn emit_small_decrement(
     plan: &PreparedEffectLoopPlan,
     ordinal: u32,
     frame_state: FrameState,
-    gc_live: Option<u16>,
+    debit: u32,
     left: &Operand,
     right: &Operand,
     destination: Register,
     success: Option<PreparedEffectLoopTarget>,
     blocks: &BTreeMap<u32, Block>,
-    runtime: Value,
-    callout_signature: cranelift_codegen::ir::SigRef,
-    calls: &mut Vec<(u32, PreparedEffectLoopCalloutKind, cranelift_codegen::ir::Inst)>,
-    refused: Block,
+    gateway: Block,
 ) -> Result<(), PreparedEffectLoopBodyError> {
     if !matches!(destination, Register::X(_))
-        || !matches!(scalar_for_operand(plan, ordinal, left, builder, vars)?, ScalarValue::Counter(_))
-        || !matches!(scalar_for_operand(plan, ordinal, right, builder, vars)?, ScalarValue::Small(1))
+        || !matches!(
+            scalar_for_operand(plan, ordinal, left, builder, vars)?,
+            ScalarValue::Counter(_)
+        )
+        || !matches!(
+            scalar_for_operand(plan, ordinal, right, builder, vars)?,
+            ScalarValue::Small(1)
+        )
     {
         return Err(PreparedEffectLoopBodyError::Unsupported);
     }
@@ -747,19 +734,16 @@ fn emit_small_decrement(
     let overflow = builder.create_block();
     builder.ins().brif(no_overflow, safe, &[], overflow, &[]);
     builder.switch_to_block(overflow);
-    emit_callout_context(
+    request_callout(
         builder,
         frame,
         ordinal,
-        0,
+        debit,
         encode_frame(frame_state),
-        gc_live,
+        None,
         PreparedEffectLoopCalloutKind::BeforeInstruction,
+        gateway,
     );
-    let status = emit_callout(builder, runtime, frame, callout_signature);
-    calls.push((ordinal, PreparedEffectLoopCalloutKind::BeforeInstruction, status));
-    builder.ins().return_(&[status]);
-
     builder.switch_to_block(safe);
     let one = i64_const(builder, 1);
     let decremented = builder.ins().isub(counter, one);
@@ -770,7 +754,17 @@ fn emit_small_decrement(
         frame,
         offset_of!(PreparedEffectLoopFramePrefix, counter) as i32,
     );
-    jump_to_target(builder, success, blocks, refused)
+    emit_target_or_retire(
+        builder,
+        success,
+        blocks,
+        gateway,
+        frame,
+        ordinal,
+        debit,
+        encode_frame(frame_state),
+        None,
+    )
 }
 
 fn branch_guard(
@@ -779,62 +773,233 @@ fn branch_guard(
     success: Option<PreparedEffectLoopTarget>,
     failure: Option<PreparedEffectLoopTarget>,
     blocks: &BTreeMap<u32, Block>,
-    refused: Block,
     frame: Value,
-    runtime: Value,
     ordinal: u32,
+    debit: u32,
     frame_state: FrameState,
     gc_live: Option<u16>,
-    callout_signature: cranelift_codegen::ir::SigRef,
-    calls: &mut Vec<(u32, PreparedEffectLoopCalloutKind, cranelift_codegen::ir::Inst)>,
+    gateway: Block,
 ) -> Result<(), PreparedEffectLoopBodyError> {
-    let success_block = target_block(success, blocks, refused)?;
-    let failure_block = match failure {
-        Some(PreparedEffectLoopTarget::Site(target)) => *blocks
-            .get(&target)
-            .ok_or(PreparedEffectLoopBodyError::Binding)?,
-        Some(PreparedEffectLoopTarget::OriginalExit) | None => {
-            let block = builder.create_block();
-            builder.switch_to_block(block);
-            emit_callout_context(
-                builder,
-                frame,
-                ordinal,
-                0,
-                encode_frame(frame_state),
-                gc_live,
-                PreparedEffectLoopCalloutKind::BeforeInstruction,
-            );
-            let status = emit_callout(builder, runtime, frame, callout_signature);
-            calls.push((ordinal, PreparedEffectLoopCalloutKind::BeforeInstruction, status));
-            builder.ins().return_(&[status]);
-            block
-        }
-    };
-    builder.ins().brif(succeeds, success_block, &[], failure_block, &[]);
+    let success_block = target_or_exit_block(builder, success, blocks)?;
+    let failure_block = target_or_exit_block(builder, failure, blocks)?;
+    builder
+        .ins()
+        .brif(succeeds, success_block, &[], failure_block, &[]);
+    if !matches!(success, Some(PreparedEffectLoopTarget::Site(_))) {
+        builder.switch_to_block(success_block);
+        request_callout(
+            builder,
+            frame,
+            ordinal,
+            debit,
+            encode_frame(frame_state),
+            gc_live,
+            PreparedEffectLoopCalloutKind::BeforeInstruction,
+            gateway,
+        );
+    }
+    if !matches!(failure, Some(PreparedEffectLoopTarget::Site(_))) {
+        builder.switch_to_block(failure_block);
+        request_callout(
+            builder,
+            frame,
+            ordinal,
+            debit,
+            encode_frame(frame_state),
+            gc_live,
+            PreparedEffectLoopCalloutKind::BeforeInstruction,
+            gateway,
+        );
+    }
     Ok(())
 }
 
-fn emit_internal_continue(
+fn target_or_exit_block(
     builder: &mut FunctionBuilder<'_>,
-    status: Value,
-    successor: Option<PreparedEffectLoopTarget>,
+    target: Option<PreparedEffectLoopTarget>,
     blocks: &BTreeMap<u32, Block>,
-    refused: Block,
+) -> Result<Block, PreparedEffectLoopBodyError> {
+    match target {
+        Some(PreparedEffectLoopTarget::Site(ordinal)) => blocks
+            .get(&ordinal)
+            .copied()
+            .ok_or(PreparedEffectLoopBodyError::Binding),
+        Some(PreparedEffectLoopTarget::OriginalExit) | None => Ok(builder.create_block()),
+    }
+}
+
+fn emit_target_or_retire(
+    builder: &mut FunctionBuilder<'_>,
+    target: Option<PreparedEffectLoopTarget>,
+    blocks: &BTreeMap<u32, Block>,
+    gateway: Block,
+    frame: Value,
+    ordinal: u32,
+    debit: u32,
+    frame_state: u32,
+    gc_live: Option<u16>,
+) -> Result<(), PreparedEffectLoopBodyError> {
+    match target {
+        Some(PreparedEffectLoopTarget::Site(ordinal)) => {
+            let target = *blocks
+                .get(&ordinal)
+                .ok_or(PreparedEffectLoopBodyError::Binding)?;
+            builder.ins().jump(target, &[]);
+        }
+        Some(PreparedEffectLoopTarget::OriginalExit) | None => request_callout(
+            builder,
+            frame,
+            ordinal,
+            debit,
+            frame_state,
+            gc_live,
+            PreparedEffectLoopCalloutKind::BeforeInstruction,
+            gateway,
+        ),
+    }
+    Ok(())
+}
+
+fn request_callout(
+    builder: &mut FunctionBuilder<'_>,
+    frame: Value,
+    ordinal: u32,
+    debit: u32,
+    logical_frame: u32,
+    gc_live: Option<u16>,
+    kind: PreparedEffectLoopCalloutKind,
+    gateway: Block,
+) {
+    for (offset, raw) in [
+        (
+            offset_of!(PreparedEffectLoopFramePrefix, source_ordinal),
+            ordinal,
+        ),
+        (offset_of!(PreparedEffectLoopFramePrefix, paid_debit), debit),
+        (
+            offset_of!(PreparedEffectLoopFramePrefix, logical_frame),
+            logical_frame,
+        ),
+        (
+            offset_of!(PreparedEffectLoopFramePrefix, callout_kind),
+            kind as u32,
+        ),
+    ] {
+        let value = i32_const(builder, i64::from(raw));
+        builder
+            .ins()
+            .store(MemFlagsData::trusted(), value, frame, offset as i32);
+    }
+    if let Some(live) = gc_live {
+        let value = i32_const(builder, i64::from(live));
+        builder.ins().store(
+            MemFlagsData::trusted(),
+            value,
+            frame,
+            offset_of!(PreparedEffectLoopFramePrefix, gc_live) as i32,
+        );
+    }
+    builder.ins().jump(gateway, &[]);
+}
+
+fn emit_gateway_continuations(
+    builder: &mut FunctionBuilder<'_>,
+    plan: &PreparedEffectLoopPlan,
+    blocks: &BTreeMap<u32, Block>,
     frame: Value,
     vars: BodyVars,
+    status: Value,
 ) -> Result<(), PreparedEffectLoopBodyError> {
-    let continue_block = builder.create_block();
-    let stop_block = builder.create_block();
-    let is_continue = builder
-        .ins()
-        .icmp_imm(IntCC::Equal, status, i64::from(PREPARED_EFFECT_LOOP_CONTINUE));
+    let return_status = builder.create_block();
+    let continue_route = builder.create_block();
+    let terminal = builder.ins().icmp_imm(IntCC::NotEqual, status, 0);
     builder
         .ins()
-        .brif(is_continue, continue_block, &[], stop_block, &[]);
-    builder.switch_to_block(stop_block);
+        .brif(terminal, return_status, &[], continue_route, &[]);
+    builder.switch_to_block(return_status);
     builder.ins().return_(&[status]);
-    builder.switch_to_block(continue_block);
+    builder.switch_to_block(continue_route);
+
+    let ordinal = load_frame_i32(
+        builder,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, source_ordinal),
+    );
+    let kind = load_frame_i32(
+        builder,
+        frame,
+        offset_of!(PreparedEffectLoopFramePrefix, callout_kind),
+    );
+
+    let shape = plan.shape();
+    let routes = [
+        (
+            shape.effect_call,
+            PreparedEffectLoopCalloutKind::Effect,
+            None,
+        ),
+        (
+            shape.allocate,
+            PreparedEffectLoopCalloutKind::AllocateMiss,
+            None,
+        ),
+        (
+            shape.backedge,
+            PreparedEffectLoopCalloutKind::TailTransfer,
+            Some(plan.entry()),
+        ),
+    ];
+    let mut route_block = continue_route;
+    for (site_ordinal, callout_kind, forced_successor) in routes {
+        let site = plan
+            .sites()
+            .get(site_ordinal as usize)
+            .filter(|site| site.ordinal == site_ordinal)
+            .ok_or(PreparedEffectLoopBodyError::Binding)?;
+        let successor_ordinal = match forced_successor {
+            Some(successor) => successor,
+            None => match site.success {
+                Some(PreparedEffectLoopTarget::Site(successor)) => successor,
+                _ => return Err(PreparedEffectLoopBodyError::Binding),
+            },
+        };
+        let successor = *blocks
+            .get(&successor_ordinal)
+            .ok_or(PreparedEffectLoopBodyError::Binding)?;
+
+        builder.switch_to_block(route_block);
+        let ordinal_matches =
+            builder
+                .ins()
+                .icmp_imm(IntCC::Equal, ordinal, i64::from(site_ordinal));
+        let kind_matches =
+            builder
+                .ins()
+                .icmp_imm(IntCC::Equal, kind, i64::from(callout_kind as u32));
+        let matches = builder.ins().band(ordinal_matches, kind_matches);
+        let matched = builder.create_block();
+        let next_route = builder.create_block();
+        builder.ins().brif(matches, matched, &[], next_route, &[]);
+        builder.switch_to_block(matched);
+        reload_body_vars(builder, frame, vars);
+        if callout_kind == PreparedEffectLoopCalloutKind::TailTransfer {
+            // The original CallOnly has installed the next iteration's
+            // canonical X arguments. Its transferred count is the current
+            // post-decrement value, which becomes the next entry argument.
+            let next_entry_count = builder.use_var(vars.counter);
+            builder.def_var(vars.entry_count, next_entry_count);
+        }
+        builder.ins().jump(successor, &[]);
+        route_block = next_route;
+    }
+
+    builder.switch_to_block(route_block);
+    let failure = i32_const(builder, i64::from(CALLBACK_PROTOCOL_FAILURE));
+    builder.ins().return_(&[failure]);
+    Ok(())
+}
+
+fn reload_body_vars(builder: &mut FunctionBuilder<'_>, frame: Value, vars: BodyVars) {
     let counter = load_frame_i64(
         builder,
         frame,
@@ -853,107 +1018,6 @@ fn emit_internal_continue(
     builder.def_var(vars.counter, counter);
     builder.def_var(vars.fcalls, fcalls);
     builder.def_var(vars.steps, steps);
-    jump_to_target(builder, successor, blocks, refused)
-}
-
-fn emit_callout_context(
-    builder: &mut FunctionBuilder<'_>,
-    frame: Value,
-    ordinal: u32,
-    debit: u32,
-    logical_frame: u32,
-    gc_live: Option<u16>,
-    kind: PreparedEffectLoopCalloutKind,
-) {
-    for (offset, value) in [
-        (
-            offset_of!(PreparedEffectLoopFramePrefix, source_ordinal) as i32,
-            i32_const(builder, i64::from(ordinal)),
-        ),
-        (
-            offset_of!(PreparedEffectLoopFramePrefix, paid_debit) as i32,
-            i32_const(builder, i64::from(debit)),
-        ),
-        (
-            offset_of!(PreparedEffectLoopFramePrefix, logical_frame) as i32,
-            i32_const(builder, i64::from(logical_frame)),
-        ),
-        (
-            offset_of!(PreparedEffectLoopFramePrefix, callout_kind) as i32,
-            i32_const(builder, i64::from(kind as u32)),
-        ),
-    ] {
-        builder
-            .ins()
-            .store(MemFlagsData::trusted(), value, frame, offset);
-    }
-    let live_present = builder.ins().iconst(I32, i64::from(gc_live.is_some()));
-    let live = i32_const(builder, i64::from(gc_live.unwrap_or_default()));
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        live_present,
-        frame,
-        (offset_of!(PreparedEffectLoopFramePrefix, gc_live) + 4) as i32,
-    );
-    builder.ins().store(
-        MemFlagsData::trusted(),
-        live,
-        frame,
-        offset_of!(PreparedEffectLoopFramePrefix, gc_live) as i32,
-    );
-}
-
-fn emit_callout(
-    builder: &mut FunctionBuilder<'_>,
-    runtime: Value,
-    frame: Value,
-    signature: cranelift_codegen::ir::SigRef,
-) -> cranelift_codegen::ir::Inst {
-    let address = builder.ins().load(
-        I64,
-        MemFlagsData::trusted(),
-        runtime,
-        offset_of!(PreparedEffectLoopRuntimePrefix, callout) as i32,
-    );
-    builder.ins().call_indirect(signature, address, &[frame])
-}
-
-fn jump_to_target(
-    builder: &mut FunctionBuilder<'_>,
-    target: Option<PreparedEffectLoopTarget>,
-    blocks: &BTreeMap<u32, Block>,
-    refused: Block,
-) -> Result<(), PreparedEffectLoopBodyError> {
-    let target = target_block(target, blocks, refused)?;
-    builder.ins().jump(target, &[]);
-    Ok(())
-}
-
-fn target_block(
-    target: Option<PreparedEffectLoopTarget>,
-    blocks: &BTreeMap<u32, Block>,
-    refused: Block,
-) -> Result<Block, PreparedEffectLoopBodyError> {
-    match target {
-        Some(PreparedEffectLoopTarget::Site(ordinal)) => blocks
-            .get(&ordinal)
-            .copied()
-            .ok_or(PreparedEffectLoopBodyError::Binding),
-        Some(PreparedEffectLoopTarget::OriginalExit) | None => Ok(refused),
-    }
-}
-
-fn current_gc_live(
-    site: &dreamvm_native_statepoint::PreparedEffectLoopSite,
-    instruction: &Instruction,
-) -> Option<u16> {
-    if let Instruction::Allocate { live, .. } = instruction {
-        Some(*live)
-    } else if site.pre_frame == FrameState::NoFrame {
-        None
-    } else {
-        None
-    }
 }
 
 fn encode_frame(frame: FrameState) -> u32 {
@@ -988,10 +1052,18 @@ fn matches_source(operation: PreparedEffectLoopOperation, instruction: &Instruct
     use PreparedEffectLoopOperation as O;
     matches!(
         (operation, instruction),
-        (O::Marker, I::FuncInfo { .. } | I::Label { .. } | I::Line { .. } | I::DebugLine { .. })
-            | (O::Move, I::Move { .. })
-            | (O::Guard(PreparedEffectLoopGuard::IsEqExact), I::IsEqExact { .. })
-            | (O::Guard(PreparedEffectLoopGuard::IsInteger), I::IsInteger { .. })
+        (
+            O::Marker,
+            I::FuncInfo { .. } | I::Label { .. } | I::Line { .. } | I::DebugLine { .. }
+        ) | (O::Move, I::Move { .. })
+            | (
+                O::Guard(PreparedEffectLoopGuard::IsEqExact),
+                I::IsEqExact { .. }
+            )
+            | (
+                O::Guard(PreparedEffectLoopGuard::IsInteger),
+                I::IsInteger { .. }
+            )
             | (O::Guard(PreparedEffectLoopGuard::IsGe), I::IsGe { .. })
             | (O::Guard(PreparedEffectLoopGuard::IsLt), I::IsLt { .. })
             | (O::Allocate, I::Allocate { .. })

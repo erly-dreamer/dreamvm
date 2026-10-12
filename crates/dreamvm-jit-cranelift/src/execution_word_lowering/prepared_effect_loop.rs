@@ -36,23 +36,31 @@ pub(crate) struct PreparedEffectLoopFramePrefix {
     pub(crate) scope: *mut (),
     pub(crate) source_ordinal: u32,
     pub(crate) paid_debit: u32,
+    /// Dispatcher count before this source's attempted step.
+    pub(crate) slot_steps_before: u32,
+    /// Dispatcher count after this source's attempted step.
     pub(crate) slot_steps: u32,
     pub(crate) fcalls: i32,
     pub(crate) counter: i64,
     pub(crate) logical_frame: u32,
+    /// Current `gc_live`, with `u32::MAX` representing `None`.
     pub(crate) gc_live: u32,
     pub(crate) capacity_words: u64,
     pub(crate) occupied_words: u64,
     pub(crate) base_stack_words: u64,
     pub(crate) young_pressure: u32,
+    pub(crate) yield_enabled: u32,
     pub(crate) callout_kind: u32,
+    /// Generation snapshots captured while the original owner is held.
+    pub(crate) expected_code_epoch: u64,
+    pub(crate) expected_trace_generation: u64,
 }
 
 const _: [(); 48] = [(); size_of::<PreparedEffectLoopRuntimePrefix>()];
 const _: [(); 8] = [(); core::mem::align_of::<PreparedEffectLoopRuntimePrefix>()];
 const _: [(); 24] = [(); size_of::<PreparedEffectLoopCodePrefix>()];
 const _: [(); 4] = [(); core::mem::align_of::<PreparedEffectLoopCodePrefix>()];
-const _: [(); 96] = [(); size_of::<PreparedEffectLoopFramePrefix>()];
+const _: [(); 128] = [(); size_of::<PreparedEffectLoopFramePrefix>()];
 const _: [(); 8] = [(); core::mem::align_of::<PreparedEffectLoopFramePrefix>()];
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +74,7 @@ pub(crate) struct PreparedEffectLoopPrefixGeometry {
     pub(crate) scope: usize,
     pub(crate) source_ordinal: usize,
     pub(crate) paid_debit: usize,
+    pub(crate) slot_steps_before: usize,
     pub(crate) slot_steps: usize,
     pub(crate) fcalls: usize,
     pub(crate) counter: usize,
@@ -75,7 +84,10 @@ pub(crate) struct PreparedEffectLoopPrefixGeometry {
     pub(crate) occupied_words: usize,
     pub(crate) base_stack_words: usize,
     pub(crate) young_pressure: usize,
+    pub(crate) yield_enabled: usize,
     pub(crate) callout_kind: usize,
+    pub(crate) expected_code_epoch: usize,
+    pub(crate) expected_trace_generation: usize,
 }
 
 pub(crate) fn prepared_effect_loop_prefix_geometry() -> PreparedEffectLoopPrefixGeometry {
@@ -89,6 +101,7 @@ pub(crate) fn prepared_effect_loop_prefix_geometry() -> PreparedEffectLoopPrefix
         scope: offset_of!(PreparedEffectLoopFramePrefix, scope),
         source_ordinal: offset_of!(PreparedEffectLoopFramePrefix, source_ordinal),
         paid_debit: offset_of!(PreparedEffectLoopFramePrefix, paid_debit),
+        slot_steps_before: offset_of!(PreparedEffectLoopFramePrefix, slot_steps_before),
         slot_steps: offset_of!(PreparedEffectLoopFramePrefix, slot_steps),
         fcalls: offset_of!(PreparedEffectLoopFramePrefix, fcalls),
         counter: offset_of!(PreparedEffectLoopFramePrefix, counter),
@@ -98,7 +111,13 @@ pub(crate) fn prepared_effect_loop_prefix_geometry() -> PreparedEffectLoopPrefix
         occupied_words: offset_of!(PreparedEffectLoopFramePrefix, occupied_words),
         base_stack_words: offset_of!(PreparedEffectLoopFramePrefix, base_stack_words),
         young_pressure: offset_of!(PreparedEffectLoopFramePrefix, young_pressure),
+        yield_enabled: offset_of!(PreparedEffectLoopFramePrefix, yield_enabled),
         callout_kind: offset_of!(PreparedEffectLoopFramePrefix, callout_kind),
+        expected_code_epoch: offset_of!(PreparedEffectLoopFramePrefix, expected_code_epoch),
+        expected_trace_generation: offset_of!(
+            PreparedEffectLoopFramePrefix,
+            expected_trace_generation
+        ),
     }
 }
 
@@ -124,7 +143,7 @@ pub(crate) fn prepared_effect_loop_layout_fingerprint() -> dreamvm_native_code::
     use sha2::{Digest, Sha256};
     let geometry = prepared_effect_loop_prefix_geometry();
     let mut digest = Sha256::new();
-    digest.update(b"DREAM.prepared-bif-effect-loop.provider-layout.v1\0");
+    digest.update(b"DREAM.prepared-bif-effect-loop.provider-layout.v3\0");
     digest.update(ABI_MAGIC);
     for requirement in [
         prepared_effect_loop_provider_requirements().runtime_ctx(),
@@ -152,6 +171,7 @@ pub(crate) fn prepared_effect_loop_layout_fingerprint() -> dreamvm_native_code::
         geometry.scope,
         geometry.source_ordinal,
         geometry.paid_debit,
+        geometry.slot_steps_before,
         geometry.slot_steps,
         geometry.fcalls,
         geometry.counter,
@@ -161,14 +181,21 @@ pub(crate) fn prepared_effect_loop_layout_fingerprint() -> dreamvm_native_code::
         geometry.occupied_words,
         geometry.base_stack_words,
         geometry.young_pressure,
+        geometry.yield_enabled,
         geometry.callout_kind,
+        geometry.expected_code_epoch,
+        geometry.expected_trace_generation,
     ] {
         digest.update((offset as u64).to_le_bytes());
     }
-    // SystemV, three pointer arguments, I32 result, source-preserving statuses.
-    for value in [1u64, 3, 1, 32, 0, 1, 2, 3, 4, 5, 6] {
-        digest.update(value.to_le_bytes());
-    }
+    // Include the frame encoding and callout protocol, not only field offsets.
+    // The owner treats the maximum gc_live value as None. Callout kind values
+    // are private ABI 2.1 values and zero remains the only continuation.
+    digest.update(b"systemv;entry(runtime,code,frame)->i32\0");
+    digest.update(u32::MAX.to_le_bytes());
+    digest.update([0, 1, 2, 3, 4, 5]);
+    digest.update(b"one-step-per-source;standard-cost-fcalls-debit\0");
+    digest.update(b"nonzero-owner-status-preserved;u32-max-is-protocol-failure\0");
     dreamvm_native_code::Fingerprint::new(digest.finalize().into())
 }
 
@@ -203,6 +230,9 @@ impl PreparedEffectLoopDraft {
         }
 
         let shape = plan.shape();
+        if plan.entry() != shape.entry_guard {
+            return Err(PreparedEffectLoopError::Binding);
+        }
         let ordinal_is = |ordinal: u32, expected: PreparedEffectLoopOperation| {
             plan.sites()
                 .get(ordinal as usize)
