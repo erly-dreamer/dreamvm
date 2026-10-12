@@ -14233,6 +14233,61 @@ impl ResidentLexicalSemanticHolder {
 // Boxing its Err path would allocate after effects or during storage refusal.
 #[allow(clippy::result_large_err)]
 impl<P: SchedulingPolicy> ProcessImpl<P> {
+    fn reserve_fresh_resident_lexical_pair_roots(
+        &mut self,
+        required: usize,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        let holder = &mut self.resident_lexical_semantic;
+        if holder.identity.is_some()
+            || !holder.semantics.is_clear()
+            || !holder.roots.is_empty()
+            || holder.semantic_root_admission.is_some()
+        {
+            holder.clear();
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        holder
+            .roots
+            .try_reserve_exact(required)
+            .map_err(|_| PreparedLexicalSemanticWorkspaceRejection::Allocation)
+    }
+
+    fn promote_fresh_resident_lexical_pair(
+        &mut self,
+        resume_ip: usize,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: Option<ProcessWord>,
+        right: Option<ProcessWord>,
+    ) -> Result<(), PreparedLexicalSemanticWorkspaceRejection> {
+        let holder = &mut self.resident_lexical_semantic;
+        let required = usize::from(left.is_some()) + usize::from(right.is_some());
+        if holder.identity.is_some()
+            || !holder.roots.is_empty()
+            || holder.semantic_root_admission.is_some()
+            || holder.roots.capacity() < required
+        {
+            holder.clear();
+            return Err(PreparedLexicalSemanticWorkspaceRejection::PurposeMismatch);
+        }
+        let left_role = left.map(|word| {
+            let role = holder.roots.len();
+            holder.roots.push(word);
+            role
+        });
+        let right_role = right.map(|word| {
+            let role = holder.roots.len();
+            holder.roots.push(word);
+            role
+        });
+        holder.identity = Some(ResidentLexicalSemanticIdentity::Pair {
+            resume_ip,
+            purpose,
+            left_role,
+            right_role,
+        });
+        Ok(())
+    }
+
     fn prepare_resident_lexical_pair(
         &mut self,
         resume_ip: usize,
@@ -58180,7 +58235,47 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
         LexicalSemanticOperand::Activated(_) => None,
     };
     if resident_left.is_some() || resident_right.is_some() {
-        let (left_role, right_role) =
+        let optimistic_pair = matches!(
+            purpose,
+            PreparedLexicalSemanticPurpose::ExactEquality
+                | PreparedLexicalSemanticPurpose::EquivalentEquality
+                | PreparedLexicalSemanticPurpose::ArithmeticOrder
+                | PreparedLexicalSemanticPurpose::TotalOrder
+        ) && process.resident_lexical_semantic.identity.is_none();
+        let mut transient_roots = [process.nil_word; 2];
+        let mut transient_root_count = 0;
+        let (left_role, right_role) = if optimistic_pair {
+            let required =
+                usize::from(resident_left.is_some()) + usize::from(resident_right.is_some());
+            match process.reserve_fresh_resident_lexical_pair_roots(required) {
+                Ok(()) => {
+                    let left_role = resident_left.map(|word| {
+                        let role = transient_root_count;
+                        transient_roots[role] = word;
+                        transient_root_count += 1;
+                        role
+                    });
+                    let right_role = resident_right.map(|word| {
+                        let role = transient_root_count;
+                        transient_roots[role] = word;
+                        transient_root_count += 1;
+                        role
+                    });
+                    (left_role, right_role)
+                }
+                Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                    return Err(InterpError::LexicalSemanticService {
+                        resume_ip: ip,
+                        allocation_retry: true,
+                    });
+                }
+                Err(rejection) => {
+                    process.finish_resident_lexical_semantic();
+                    context.workspace.finish_instruction_barrier();
+                    return Err(InterpError::LexicalSemanticFailure(rejection));
+                }
+            }
+        } else {
             match process.prepare_resident_lexical_pair(ip, purpose, resident_left, resident_right)
             {
                 Ok(roles) => roles,
@@ -58195,23 +58290,57 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                     context.workspace.finish_instruction_barrier();
                     return Err(InterpError::LexicalSemanticFailure(rejection));
                 }
+            }
+        };
+        let progress = {
+            let holder = &mut process.resident_lexical_semantic;
+            let roots = if optimistic_pair {
+                PreparedMapUpdateResidentRootSet::new(&transient_roots[..transient_root_count], &[])
+            } else {
+                let base_len = usize::from(left_role.is_some()) + usize::from(right_role.is_some());
+                let (base_roots, semantic_roots) = holder.roots.split_at(base_len);
+                PreparedMapUpdateResidentRootSet::new(base_roots, semantic_roots)
             };
-        let progress = start_or_resume_rooted_lexical_semantic_operands(
-            terms,
-            lease,
-            &mut process.resident_lexical_semantic,
-            ip,
-            &capability,
-            purpose,
-            &left,
-            left_role,
-            &right,
-            right_role,
-            work_budget,
-        )
+            start_or_resume_rooted_lexical_semantic_operands(
+                terms,
+                lease,
+                &mut holder.semantics,
+                roots,
+                ip,
+                &capability,
+                purpose,
+                &left,
+                left_role,
+                &right,
+                right_role,
+                work_budget,
+            )
+        }
         .inspect_err(|_error| {
             process.finish_resident_lexical_semantic();
         })?;
+        let retain_cursor = matches!(
+            &progress,
+            Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot { .. }
+                | PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot { .. })
+        );
+        if optimistic_pair && retain_cursor {
+            if let Err(rejection) = process.promote_fresh_resident_lexical_pair(
+                ip,
+                purpose,
+                resident_left,
+                resident_right,
+            ) {
+                process.finish_resident_lexical_semantic();
+                context.workspace.finish_instruction_barrier();
+                return Err(InterpError::LexicalSemanticFailure(rejection));
+            }
+        }
         return match progress {
             Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
                 charge_lexical_semantic_work(fcalls, work_charged);
@@ -84253,7 +84382,8 @@ fn start_or_resume_lexical_semantic_operands(
 fn start_or_resume_rooted_lexical_semantic_operands(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     lease: &SchedulerTermLease,
-    holder: &mut ResidentLexicalSemanticHolder,
+    workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+    roots: PreparedMapUpdateResidentRootSet<'_>,
     resume_ip: usize,
     capability: &ActivatedModuleLiteralSemanticCapability<'_>,
     purpose: PreparedLexicalSemanticPurpose,
@@ -84269,9 +84399,6 @@ fn start_or_resume_rooted_lexical_semantic_operands(
     >,
     InterpError,
 > {
-    let base_len = usize::from(left_role.is_some()) + usize::from(right_role.is_some());
-    let (base_roots, semantic_roots) = holder.roots.split_at(base_len);
-    let roots = PreparedMapUpdateResidentRootSet::new(base_roots, semantic_roots);
     let generation = u64::try_from(resume_ip)
         .ok()
         .and_then(|ip| ip.checked_add(1))
@@ -84283,7 +84410,7 @@ fn start_or_resume_rooted_lexical_semantic_operands(
             Ok(terms.start_or_resume_map_update_semantic_pair(
                 lease,
                 generation,
-                &mut holder.semantics,
+                workspace,
                 roots,
                 capability,
                 purpose,
@@ -84301,7 +84428,7 @@ fn start_or_resume_rooted_lexical_semantic_operands(
                 terms.start_or_resume_map_update_semantic_pair(
                     lease,
                     generation,
-                    &mut holder.semantics,
+                    workspace,
                     roots,
                     capability,
                     purpose,
@@ -84320,7 +84447,7 @@ fn start_or_resume_rooted_lexical_semantic_operands(
                 terms.start_or_resume_map_update_semantic_pair(
                     lease,
                     generation,
-                    &mut holder.semantics,
+                    workspace,
                     roots,
                     capability,
                     purpose,
@@ -84340,7 +84467,7 @@ fn start_or_resume_rooted_lexical_semantic_operands(
                     terms.start_or_resume_map_update_semantic_pair(
                         lease,
                         generation,
-                        &mut holder.semantics,
+                        workspace,
                         roots,
                         capability,
                         purpose,
@@ -86732,6 +86859,303 @@ mod tests {
 
     fn make_process() -> Process {
         test_process(test_pid())
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn selected_resident_lexical_pair_uses_local_roots_then_promotes_partial_cursor() {
+        use core::convert::Infallible;
+        use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap, atom_registry};
+
+        fn call_pair(
+            process: &mut Process,
+            module: &ActivatedExecutionModule,
+            heap: &mut dreamvm_gc::ProcessHeap,
+            lease: &dreamvm_term::SchedulerTermLease,
+            workspace: &mut PreparedLexicalSemanticWorkspace,
+            read_used_this_lease: &mut bool,
+            left: ProcessWord,
+            right: ProcessWord,
+            ip: usize,
+            fcalls: &mut i32,
+        ) -> Result<PreparedLexicalSemanticResult, InterpError> {
+            heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let mut context = ProcessBifLexicalSemantics {
+                    workspace,
+                    read_used_this_lease,
+                };
+                shared_selected_semantic_pair(
+                    process,
+                    module,
+                    &terms,
+                    &mut context,
+                    lease,
+                    &Operand::Register(Register::X(0)),
+                    Some(left),
+                    &Operand::Register(Register::X(1)),
+                    Some(right),
+                    ip,
+                    fcalls,
+                    PreparedLexicalSemanticPurpose::ExactEquality,
+                )
+            })
+        }
+
+        fn build_tuple(
+            scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+            lease: &dreamvm_term::SchedulerTermLease,
+            destination: &mut ProcessWord,
+            prior_root: Option<&mut ProcessWord>,
+            fields: &[i64],
+        ) {
+            let root_count = usize::from(prior_root.is_some());
+            let plan = PreparedTermBuildPlan::build(root_count, |builder, _| {
+                let mut built_fields = Vec::with_capacity(fields.len());
+                for field in fields {
+                    built_fields.push(builder.small(*field)?);
+                }
+                let tuple = builder.tuple(&built_fields)?;
+                builder.select_result(tuple)
+            })
+            .expect("test tuple plan is valid");
+            let built = scope
+                .prepare_term_build(
+                    lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(root_count, Box::new([]))
+                        .expect("test root inventory is exact"),
+                    |atom| Ok::<_, Infallible>(atom_registry::intern_atom(&atom)),
+                    |admission| {
+                        let roots = if let Some(prior_root) = prior_root {
+                            admission.admit(*prior_root).unwrap();
+                            let mut roots = dreamvm_gc::Rootset::with_capacity(1);
+                            roots.push(prior_root);
+                            roots
+                        } else {
+                            dreamvm_gc::Rootset::with_capacity(0)
+                        };
+                        Ok::<_, Infallible>(roots)
+                    },
+                )
+                .expect("test tuple admits its exact roots")
+                .build()
+                .expect("test tuple builds")
+                .into_parts()
+                .0;
+            built.publish_into(destination);
+        }
+
+        let atoms = Arc::new(make_atom_table());
+        let mut activation = TestCodeActivation::new(atoms);
+        let domain = activation
+            .server
+            .lock()
+            .unwrap()
+            .vm_identity_domain()
+            .clone();
+        let portable = portable_empty_module(
+            erly_symbols::Atom::from_utf8(b"resident_lexical_pair_local_roots")
+                .expect("test module name is a canonical atom"),
+            Vec::new(),
+            dreamvm_ir::LabelOffsets::new(),
+        );
+        let info = dreamvm_loader::LoadedModuleInfo {
+            name: portable.module_name().clone(),
+            md5: [0; 16],
+            on_load: None,
+        };
+        let module = activation.publish(Arc::new(portable), info, None);
+        let mut process = test_process(domain.mint_pid(0, 0).unwrap());
+        let lease = &activation.lease;
+        let mut heap = dreamvm_gc::ProcessHeap::new_in_term_domain(lease).unwrap();
+        let proof = dreamvm_term::execution_word_proof();
+
+        let mut short_left = proof.nil();
+        let mut short_right = proof.nil();
+        heap.with_term_scope(|mut scope| {
+            build_tuple(&mut scope, lease, &mut short_left, None, &[1, 2]);
+            build_tuple(
+                &mut scope,
+                lease,
+                &mut short_right,
+                Some(&mut short_left),
+                &[1, 2],
+            );
+        });
+        // The cold comparison may yield to reserve exact semantic capacity.
+        // Its terminal cleanup retains that high-water storage for later pairs.
+        let mut warm_workspace = PreparedLexicalSemanticWorkspace::new();
+        let mut read_used_this_lease = false;
+        let mut warmed = false;
+        for _ in 0..8 {
+            read_used_this_lease = false;
+            let mut warm_fcalls = 64;
+            match call_pair(
+                &mut process,
+                &module,
+                &mut heap,
+                lease,
+                &mut warm_workspace,
+                &mut read_used_this_lease,
+                short_left,
+                short_right,
+                10,
+                &mut warm_fcalls,
+            ) {
+                Ok(PreparedLexicalSemanticResult::Equality(true)) => {
+                    warmed = true;
+                    break;
+                }
+                Err(InterpError::LexicalSemanticService {
+                    allocation_retry: false,
+                    ..
+                }) => {}
+                other => panic!("cold tuple comparison admits exact capacity: {other:?}"),
+            }
+        }
+        assert!(
+            warmed,
+            "the cold tuple comparison completes after capacity admission"
+        );
+
+        let mut mixed_workspace = PreparedLexicalSemanticWorkspace::new();
+        let mut mixed_read_used = false;
+        let mut mixed_fcalls = 64;
+        let activated_left = Operand::Literal(Box::new(dreamvm_ir::ModuleValue::Small(17)));
+        let resident_right = proof.small(17).unwrap();
+        assert_eq!(
+            heap.with_term_scope(|mut scope| {
+                let terms = dreamvm_process::ProcessTermContext::new(&mut scope);
+                let mut context = ProcessBifLexicalSemantics {
+                    workspace: &mut mixed_workspace,
+                    read_used_this_lease: &mut mixed_read_used,
+                };
+                shared_selected_semantic_pair(
+                    &mut process,
+                    &module,
+                    &terms,
+                    &mut context,
+                    lease,
+                    &activated_left,
+                    None,
+                    &Operand::Register(Register::X(1)),
+                    Some(resident_right),
+                    11,
+                    &mut mixed_fcalls,
+                    PreparedLexicalSemanticPurpose::ExactEquality,
+                )
+            }),
+            Ok(PreparedLexicalSemanticResult::Equality(true)),
+            "an activated left role keeps the one resident root at role zero"
+        );
+        assert!(process.resident_lexical_semantic.identity.is_none());
+        assert!(process.resident_lexical_semantic.roots.is_empty());
+
+        let mut short_workspace = PreparedLexicalSemanticWorkspace::new();
+        let mut short_read_used = false;
+        let mut short_fcalls = 64;
+        assert_eq!(
+            call_pair(
+                &mut process,
+                &module,
+                &mut heap,
+                lease,
+                &mut short_workspace,
+                &mut short_read_used,
+                short_left,
+                short_right,
+                12,
+                &mut short_fcalls,
+            ),
+            Ok(PreparedLexicalSemanticResult::Equality(true)),
+            "a shallow resident compound comparison completes in its first slice"
+        );
+        assert!(process.resident_lexical_semantic.identity.is_none());
+        assert!(process.resident_lexical_semantic.roots.is_empty());
+
+        let wide_fields: Vec<i64> = (0..256).collect();
+        let mut wide_left = proof.nil();
+        let mut wide_right = proof.nil();
+        heap.with_term_scope(|mut scope| {
+            build_tuple(&mut scope, lease, &mut wide_left, None, &wide_fields);
+            build_tuple(
+                &mut scope,
+                lease,
+                &mut wide_right,
+                Some(&mut wide_left),
+                &wide_fields,
+            );
+        });
+        let mut wide_workspace = PreparedLexicalSemanticWorkspace::new();
+        let mut wide_read_used = false;
+        let mut wide_fcalls = 64;
+        assert!(matches!(
+            call_pair(
+                &mut process,
+                &module,
+                &mut heap,
+                lease,
+                &mut wide_workspace,
+                &mut wide_read_used,
+                wide_left,
+                wide_right,
+                13,
+                &mut wide_fcalls,
+            ),
+            Err(InterpError::LexicalSemanticService {
+                allocation_retry: false,
+                ..
+            })
+        ));
+        assert_eq!(
+            wide_fcalls, 0,
+            "the first slice spends its exact work budget"
+        );
+        assert_eq!(
+            process.resident_lexical_semantic.identity,
+            Some(ResidentLexicalSemanticIdentity::Pair {
+                resume_ip: 13,
+                purpose: PreparedLexicalSemanticPurpose::ExactEquality,
+                left_role: Some(0),
+                right_role: Some(1),
+            })
+        );
+        assert_eq!(
+            process.resident_lexical_semantic.roots,
+            [wide_left, wide_right]
+        );
+        assert!(!process.resident_lexical_semantic.semantics.is_clear());
+
+        for _ in 0..8 {
+            wide_read_used = false;
+            wide_fcalls = 64;
+            match call_pair(
+                &mut process,
+                &module,
+                &mut heap,
+                lease,
+                &mut wide_workspace,
+                &mut wide_read_used,
+                wide_left,
+                wide_right,
+                13,
+                &mut wide_fcalls,
+            ) {
+                Ok(PreparedLexicalSemanticResult::Equality(equal)) => {
+                    assert!(equal);
+                    assert!(process.resident_lexical_semantic.identity.is_none());
+                    assert!(process.resident_lexical_semantic.roots.is_empty());
+                    return;
+                }
+                Err(InterpError::LexicalSemanticService {
+                    allocation_retry: false,
+                    ..
+                }) => {}
+                other => panic!("wide exact comparison resumes its retained cursor: {other:?}"),
+            }
+        }
+        panic!("wide exact comparison completes within bounded test slices");
     }
 
     #[test]

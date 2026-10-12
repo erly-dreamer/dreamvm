@@ -454,6 +454,14 @@ refreshes the workspace's publication-relative identities while preserving
 its schedule and cursor. Success, guard branching, exception, cancellation,
 and fatal containment each retire the holder once.
 
+For a fresh resident Equality or Ordering pair, the interpreter first lends
+the exact base roots from a call-local two-word slice. A Ready result retires
+the semantic workspace without publishing those words into the process root
+holder. If the bounded operation needs another slice, capacity, or a resident
+descendant root, the interpreter promotes the same workspace and its original
+operand roots into that holder before returning to the scheduler. Existing
+resident retries continue from the retained cursor and root roles.
+
 Selected nonempty `trace_pattern` source compilation follows the same resident
 ownership law without sharing the lexical semantic holder. The call first
 installs one bounded source-detach session for X1 and yields so the next slot
