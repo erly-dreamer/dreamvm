@@ -285,6 +285,20 @@ pub(super) enum NativeCallExtDispatchOutcome {
     Pending(InterpError),
 }
 
+fn with_checked_call_ext_successor<R>(
+    source_ip: usize,
+    success_ip: usize,
+    before_effect: impl FnOnce() -> R,
+) -> Result<(usize, R), NativeLocalCallEntryRefusal> {
+    let canonical_success_ip = source_ip
+        .checked_add(1)
+        .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+    if success_ip != canonical_success_ip {
+        return Err(NativeLocalCallEntryRefusal::Publication);
+    }
+    Ok((canonical_success_ip, before_effect()))
+}
+
 /// Result of one source-qualified CallExt dispatched under a prepared effect
 /// scope. Only `PreparedCompleted` permits the generated caller to continue.
 #[doc(hidden)]
@@ -1505,7 +1519,10 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
-        let call_ext = self.op_call_ext(arity, dest, &module);
+        let (success_ip, call_ext) =
+            with_checked_call_ext_successor(source.offset.index(), success_ip, || {
+                self.op_call_ext(arity, dest, &module)
+            })?;
         let step = match call_ext {
             Ok(step) => step,
             Err(InterpError::StatelessBifDispatchRequested { mut request })
@@ -2239,3 +2256,19 @@ pub use term_control::{
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
+
+#[cfg(test)]
+mod call_ext_successor_tests {
+    use super::{NativeLocalCallEntryRefusal, with_checked_call_ext_successor};
+
+    #[test]
+    fn wrong_successor_refuses_before_call_ext_effect() {
+        let mut effect_called = false;
+        let result = with_checked_call_ext_successor(17, 19, || {
+            effect_called = true;
+        });
+
+        assert_eq!(result, Err(NativeLocalCallEntryRefusal::Publication));
+        assert!(!effect_called, "successor validation must precede CallExt");
+    }
+}
