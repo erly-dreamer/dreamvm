@@ -13,6 +13,9 @@ use dreamvm_sched::{
 };
 use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 
+#[cfg(feature = "scoped-term-control-jit")]
+mod mixed_scalar_loop_invocation;
+
 /// Construct a fresh lifecycle owner and its weak selected executor per VM.
 #[doc(hidden)]
 pub fn selected_native_code_service_factory() -> SelectedNativeServiceFactory {
@@ -218,6 +221,15 @@ impl SelectedNativeExecutor for Executor {
             .binding
             .artifact
             .as_ref()
+            .is_some_and(|artifact| artifact.mixed_scalar_loop_packet().is_some())
+        {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        }
+        #[cfg(feature = "scoped-term-control-jit")]
+        if binding
+            .binding
+            .artifact
+            .as_ref()
             .is_some_and(|artifact| artifact.term_packet().is_some())
         {
             return run_term(lease, Box::new(TermContinuation { request, binding }));
@@ -257,6 +269,18 @@ impl SelectedNativeExecutor for Executor {
             });
             let binding = binding.flatten()?;
             drop(service);
+            #[cfg(feature = "scoped-term-control-jit")]
+            if binding
+                .binding
+                .artifact
+                .as_ref()
+                .is_some_and(|artifact| artifact.mixed_scalar_loop_packet().is_some())
+            {
+                let continuation = Box::new(
+                    mixed_scalar_loop_invocation::MixedContinuation::new(request, binding),
+                );
+                return Some(continuation.resume_in_scope(scope));
+            }
             let term_entry = binding
                 .binding
                 .artifact
