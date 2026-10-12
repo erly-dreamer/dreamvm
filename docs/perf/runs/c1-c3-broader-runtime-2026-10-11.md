@@ -1821,3 +1821,89 @@ planning and frame transitions, not generated execution. These focused logs
 are in the external `runs/` directory as `term-loan-owner-law.log`,
 `interp-call-ext-loan-law.log`, `native-code-mixed-product-laws.log`, and
 `native-statepoint-mixed-loop-final.log`.
+
+### Mixed counter-loop first CPU screen, 2026-10-12
+
+The first bounded release screen compared the saved ordinary default baseline
+at source `ebf45fc644f5cb56b6a129002f95b430d0e56a40` with a candidate built
+from clean source `b1b7905041a1e8a583d4c34f8623760cb2da46db`. The baseline
+binary SHA-256 is
+`7e0b12b99d7e8c11a39b8b5a6d59bfd0d7be178405ccc44c42ce463b041c41ac`, Build
+ID `79dce75171016d009a676598cad0cb6c61c918c2`. The candidate enabled the
+direct default-off
+`dreamvm-jit-cranelift/scoped-term-control-jit` feature in the ordinary
+optimized release profile, with `RUSTFLAGS` and
+`CARGO_ENCODED_RUSTFLAGS` unset. Its SHA-256 is
+`f5e45900a36ac80ff326786fc411c975f631f992254036f36bf39f3e5fffb108`, Build
+ID `5330c87200026c92bd15b7554879abf286a95b7f`. Its exact build command was:
+
+```console
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp mise exec -- cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/scoped-term-control-jit
+```
+
+This is a combined candidate containing the reader-loan change, the existing
+ABI 3.0 term-control experiment and the mixed ABI 3.3 counter loop. The direct
+feature enables both scoped products; this screen cannot isolate their costs.
+The baseline's sibling `../erly` source state was not captured at build time.
+The candidate manifest records the clean sibling checkout at
+`1493771451d02e677afb7aaac6495ae8a9438cd1`. The
+`subsys_counters.beam` SHA-256 was
+`def6d2a80d8503e5137f57ae8d137d0e2f0544b71c2f3eb86c73e2d12ba29b5a` for the
+candidate. Both runs used pinned OTP 29.0.5 and the same maintained fixture.
+
+One baseline run followed by one candidate run used the existing
+`scripts/perf-subsystems.sh` counters row, four workers and 3,000,000
+increments per worker, `REPEAT=1`, with `+S1` pinned to CPU 2 and `+S4` pinned
+to CPUs 0-3. The script SHA-256 is
+`3101c3760264c0e915a8fbd69cc7d3245eee1e76abf17b0e3f25e4214e9a6341`. Both
+script invocations exited successfully after comparing the DREAM answer with
+pinned OTP; the answer was `{4,3000000,12000000}`. Positive changes are
+candidate regressions.
+
+| Scheduler row and counters | Ordinary | Candidate | Change |
+| --- | ---: | ---: | ---: |
+| +S4 whole-row task-clock | 21,541.30 ms | 33,286.36 ms | +54.52% |
+| +S4 whole-row cycles | 108.998B | 167.822B | +53.97% |
+| +S4 whole-row instructions | 221.758B | 429.045B | +93.47% |
+| +S1 boot-subtracted cycles | 90.169B | 148.575B | +64.77% |
+| +S1 boot-subtracted instructions | 215.021B | 421.017B | +95.80% |
+| +S4 boot-subtracted cycles | 106.224B | 164.372B | +54.74% |
+| +S4 boot-subtracted instructions | 215.175B | 421.299B | +95.79% |
+
+The whole-row event totals are the retained raw +S4 perf-stat invocation. The
+existing script reuses one raw filename for both scheduler rows, so the
+`+S1` raw task-clock was overwritten by the later `+S4` run and is unavailable.
+The `+S1` figures above are only the script's boot-subtracted cycles and
+instructions. No +S1 whole-row task-clock is inferred from them. This is one
+observation per binary, not a paired median. The +S4 whole-row regression is
+well beyond the no-regression limit and fails the performance screen. ADR 0055
+requires at least a 20 percent paired CPU improvement on the target rows; this
+screen establishes no such improvement. Following the stop rule, the
+candidate's 5M identity-append row was not run, and no repeats or 200M run
+were added.
+
+The cold real-scheduler law
+`real_scheduler_mixed_counter_loop_runs_generated_sources_and_canonical_effects`
+passed before this screen. It exercises cold nomination and generated entry
+with the maintained counter fixture, plus the exact `{1,20000,20000}` result,
+partial-effect yield, and budget-retirement observations. That test does not
+count generated entries in the measured 3M-per-worker release row. The large
+screen regression therefore is not attributed to one source path. The direct
+feature stays default-off; mixed epoch interruption and moving-GC during a
+compound CallExt also remain unqualified. The result grants no product
+promotion or performance claim. One bounded profile of the saved candidate
+may help locate the measured work, but cannot repair this failed screen or
+qualify the combined candidate for promotion.
+
+Build manifest, build log, per-run logs, raw perf data and saved binaries are
+outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-mixed-cold-candidate-b1b790504-20261012/`
+and
+`/home/devuser/dream-main-disk/tmp/luna-mixed-cold-cpu-screen-b1b790504-20261012/`.
+The candidate manifest is `manifest.txt`; the screen logs are
+`baseline-counters.log` and `candidate-counters.log`. The raw whole-row
+`+S4` files are
+`baseline-counters-raw/run.p7M3guUZ/counters_add_d` and
+`candidate-counters-raw/run.zrpoQ314/counters_add_d`. The cold generated
+service law log is
+`/home/devuser/dream-main-disk/tmp/luna-mixed-counter-cold-retirement-law-retry-20261012.log`.
