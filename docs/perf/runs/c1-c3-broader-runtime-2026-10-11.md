@@ -1699,3 +1699,45 @@ log is under
 `/home/devuser/dream-main-disk/tmp/luna-semantic-pair-continuity-nextest-ab82f1e9d-20261012/`;
 the final Clippy log is under
 `/home/devuser/dream-main-disk/tmp/luna-semantic-pair-final-clippy-0637a706c-20261012/`.
+
+### Cold term refusal readiness screen, 2026-10-12
+
+This bounded screen compared the saved direct-feature release at parent source
+`8603129925ea00d9f4593b6ba55242a963620fd6` with the cold-readiness candidate at
+`b246baa3fc72e57e3b0297db8bac82be35c0394f`. The candidate change skips term
+head-directory discovery while the authoritative directory is empty and
+scopes negative-cache eligibility to the integer product. Both binaries enabled
+`dreamvm-jit-cranelift/scoped-term-control-jit` in the ordinary release profile,
+with `RUSTFLAGS` and `CARGO_ENCODED_RUSTFLAGS` unset. The baseline binary SHA-256
+is `553eb8c413f07497fd5551ea29471afa325c81c8267a70a146e05dfb398e4c41` with
+Build ID `85cb6e4e20ea068b76870a14e6055ecaf3e768e5`. The candidate binary
+SHA-256 is `c4cc9df0b50d056e0e5cbd8914dbab67c68ec9881450cf4c88ae8ff0a291cf88`
+with Build ID `e258d16a67ea6de20b1443d592cfc08dd232d799`.
+
+Three paired Plug Bandit Mix invocations used CPU 2, `ROUNDS=1`,
+`SCHEDULERS=1`, in baseline/candidate, candidate/baseline, baseline/candidate
+order. The existing `scripts/perf-macro.sh` SHA-256 is
+`50394c0700dd808ccd2805c1d84c53d7f36cb1d1225e66aff0058373b3c81a0f`. An
+external wrapper SHA-256
+`1d9aca77bf9e3a0478dea7b829c6401228d09667320f477e365d0e3b764d535a` measured
+whole-command `task-clock:u`, `cycles:u`, and `instructions:u` for the exact
+DREAM `mix compile --verbose` rebuild and no-op commands. Both roles used
+pinned OTP 29.0.5 and the same fixture and lockfile.
+
+| Workload and counter | Pair 1 | Pair 2 | Pair 3 | Paired median | Range |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rebuild task-clock | -0.28% | -0.59% | -0.79% | -0.59% | -0.79% to -0.28% |
+| Rebuild cycles | -0.23% | -0.63% | -0.72% | -0.63% | -0.72% to -0.23% |
+| Rebuild instructions | -0.86% | -0.87% | -0.87% | -0.87% | -0.87% to -0.86% |
+| No-op task-clock | -1.01% | -0.57% | -1.60% | -1.01% | -1.60% to -0.57% |
+| No-op cycles | -1.03% | -0.60% | -1.58% | -1.03% | -1.58% to -0.60% |
+| No-op instructions | -0.63% | -0.62% | -0.62% | -0.62% | -0.63% to -0.62% |
+
+All six macro invocations passed the pinned OTP and harness artifact checks.
+Rebuilds compiled the expected sources; each following no-op compiled none and
+preserved its manifest. Every perf event was counted at 100%, and fixture
+hashes were unchanged. These small lower measurements show no material regression,
+but do not establish meaningful speedup, structural recovery, or JIT promotion.
+The screen qualifies only the direct-feature cold-readiness change. Build logs,
+raw perf CSVs, fixture hashes, manifests, and binaries remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-cold-term-admission-mix-20261012/`.
