@@ -1972,3 +1972,134 @@ Logs remain outside Git under
 `/home/devuser/dream-main-disk/tmp/luna-mixed-rejection-cleanup-20261012/`.
 These checks qualify deletion and the retained composition, not performance
 recovery or a new native product. No integrated gate or preflight is claimed.
+
+### Complete borrowed-loop candidate screen, 2026-10-12
+
+After the ABI 3.3 candidate was deleted, a separate complete-loop candidate
+was screened under ADR 0056. The baseline is the saved ordinary default
+release from source `ebf45fc644f5cb56b6a129002f95b430d0e56a40`, binary SHA-256
+`7e0b12b99d7e8c11a39b8b5a6d59bfd0d7be178405ccc44c42ce463b041c41ac`, Build
+ID `79dce75171016d009a676598cad0cb6c61c918c2`. Its sibling `../erly` source
+state was not captured when it was built. The candidate was built from clean
+DREAM source `0663c4d74e1e14e4431c9e984d16f39adfcee686` and clean sibling
+`../erly` source `1493771451d02e677afb7aaac6495ae8a9438cd1`, using OTP 29.0.5,
+rustc 1.95.0 and Cargo 1.95.0. It retained default features and enabled only
+the direct `dreamvm-jit-cranelift/borrowed-loop-jit` feature. Both Rust flag
+variables were unset. The exact build command was:
+
+```console
+env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS CARGO_TARGET_DIR=/home/devuser/dream-main-disk TMPDIR=/home/devuser/dream-main-disk/tmp cargo build --release -p dreamvm-cli --bin dreamvm --features dreamvm-jit-cranelift/borrowed-loop-jit
+```
+
+The candidate binary SHA-256 is
+`a1077c2b134996055f98008403fab4c9c1b171fe401bff61b9471df97e8d5a10`, Build
+ID `9ffc0f956c05919f325f722a1d95c465c18111e5`. The saved executable is
+`/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/artifacts/candidate-dreamvm`.
+The retained `subsys_counters.beam` SHA-256 is
+`def6d2a80d8503e5137f57ae8d137d0e2f0544b71c2f3eb86c73e2d12ba29b5a`.
+
+Three interleaved pairs, baseline/candidate, candidate/baseline,
+baseline/candidate, used the maintained `scripts/perf-subsystems.sh`
+`counters_add` row: four workers, 3,000,000 additions per worker, `REPEAT=1`,
+`+S1` pinned to CPU 2 and `+S4` pinned to CPUs 0-3. The maintained harness
+SHA-256 is `3101c3760264c0e915a8fbd69cc7d3245eee1e76abf17b0e3f25e4214e9a6341`.
+The external copy changed only the checkout root and scheduler-specific raw
+filenames so the two rows remained available; its SHA-256 is
+`a5e754f2d25c871cc3d15bee85638605cdde888ff799f21439366107db7b641b`. Each
+candidate and baseline answer matched pinned OTP at
+`{4,3000000,12000000}`. CPU values below are milliseconds; cycle and
+instruction values are billions. Negative candidate changes mean lower
+counters.
+
+| Scheduler | Pair | Whole task-clock, baseline/candidate | Net task-clock, baseline/candidate |
+| --- | ---: | ---: | ---: |
+| +S1 | 1 | 17493.86 / 14898.46 | 16784.26 / 14143.58 |
+| +S1 | 2 | 17947.22 / 15068.27 | 17254.99 / 14336.72 |
+| +S1 | 3 | 17415.13 / 14876.73 | 16716.30 / 14130.96 |
+| +S4 | 1 | 21566.78 / 16526.93 | 20956.99 / 15867.44 |
+| +S4 | 2 | 21609.06 / 16577.53 | 20989.99 / 15924.08 |
+| +S4 | 3 | 21416.94 / 16725.15 | 20826.99 / 16070.89 |
+
+| Scheduler | Counter | Baseline median | Candidate median |
+| --- | --- | ---: | ---: |
+| +S1 | Whole task-clock (ms) | 17493.86 | 14898.46 |
+| +S1 | Net task-clock (ms) | 16784.26 | 14143.58 |
+| +S1 | Whole cycles (B) | 89.43 | 76.11 |
+| +S1 | Net cycles (B) | 86.66 | 73.12 |
+| +S1 | Whole instructions (B) | 221.60 | 198.85 |
+| +S1 | Net instructions (B) | 215.03 | 191.98 |
+| +S4 | Whole task-clock (ms) | 21566.78 | 16577.53 |
+| +S4 | Net task-clock (ms) | 20956.99 | 15924.08 |
+| +S4 | Whole cycles (B) | 108.93 | 83.32 |
+| +S4 | Net cycles (B) | 106.16 | 80.29 |
+| +S4 | Whole instructions (B) | 221.86 | 199.02 |
+| +S4 | Net instructions (B) | 215.27 | 192.14 |
+
+| Scheduler | Counter | Median candidate change | Paired range |
+| --- | --- | ---: | ---: |
+| +S1 | Whole task-clock | -14.84% | -16.04% to -14.58% |
+| +S1 | Net task-clock | -15.73% | -16.91% to -15.47% |
+| +S1 | Whole cycles | -14.89% | -16.08% to -14.58% |
+| +S1 | Net cycles | -15.63% | -16.79% to -15.32% |
+| +S1 | Whole instructions | -10.27% | -10.28% to -10.27% |
+| +S1 | Net instructions | -10.72% | -10.74% to -10.72% |
+| +S4 | Whole task-clock | -23.28% | -23.37% to -21.91% |
+| +S4 | Net task-clock | -24.13% | -24.29% to -22.84% |
+| +S4 | Whole cycles | -23.51% | -23.76% to -22.20% |
+| +S4 | Net cycles | -24.36% | -24.57% to -22.99% |
+| +S4 | Whole instructions | -10.29% | -10.30% to -10.19% |
+| +S4 | Net instructions | -10.75% | -10.76% to -10.64% |
+
+ADR 0056 requires at least 20 percent paired CPU improvement on both target
+rows. The +S1 whole-command task-clock median improved by 14.84 percent, so
+the candidate fails the gate even though +S4 improved by 23.28 percent. The
+candidate is not promoted. The retained earlier pre-arc shared-counter record
+reported 0.723 seconds at +S1 and 0.877 seconds at +S4, with 12.403B and
+12.390B net instructions. Those are historical measurements, not reruns in
+this screen; this candidate remains far above that reference. Against the
+adjacent pinned OTP net counters, candidate medians were 66.55x instructions
+and 79.15x cycles at +S1, and 66.56x instructions and 100.43x cycles at +S4.
+All six answer checks still matched OTP. No append row, regression control,
+rescue repeat or additional timing run was made.
+
+#### One bounded candidate profile
+
+The saved candidate was profiled once with the same `run(4,3000000)` workload,
+`+S1`, and CPU 2. The command used the existing executable and fixture bytes:
+
+```console
+env TMPDIR=/home/devuser/dream-main-disk/tmp taskset -c 2 perf record -F 99 -e cycles:u --call-graph dwarf -o /home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/candidate-counters-profile/profile.data -- /home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/artifacts/candidate-dreamvm erl +S 1 -noshell -pz /home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/runs/pair3-candidate/raw/run.iILEnpUw/ebin -eval 'io:format("~p~n", [subsys_counters:run(4, 3000000)]), halt(0).'
+```
+
+The profile returned `{4,3000000,12000000}`. It recorded 1,491 samples over
+15.087 seconds, approximately 75.83B cycles, with zero lost samples. The
+profile SHA-256 is
+`8343d8deb7f1d1ffa3233da7de59c52c39d23770c5007c762b1e111adc5b7523`.
+The executable contains `.eh_frame` unwind data and `.symtab`, but no
+`.debug_*` sections. Rust symbols resolve, while source lines and usable caller
+chains do not. The largest resolved self rows were:
+
+| Sampled location | Self share |
+| --- | ---: |
+| Unresolved `libc.so.6` offset | 10.87% |
+| `with_native_local_call_parts` | 10.29% |
+| `borrowed_loop_invocation::source_receipt` | 8.04% |
+| `__rust_alloc` | 3.57% |
+| `Dispatcher::dispatch_static_bif_call` | 3.54% |
+| `RegionSetTermReadLoan::with_term_ref` | 3.14% |
+| `NativeBorrowedLoopInvocationScope::validate_owner_cursor` | 2.59% |
+| `Dispatcher::dispatch_native_call_ext` | 1.84% |
+| `borrowed_loop::register_roles` | 1.43% |
+| `snapshot_successor_receipt` | 0.82% |
+| `NativeBorrowedLoopInvocationScope::call_ext` | 0.75% |
+| selected `counters:add/3` shim | 0.61% |
+
+The report also contains a 0.14 percent anonymous `[JIT]` row, with no
+generated symbol or source location. `perf report` and `perf script` provided
+no usable callers for the sampled runtime functions, so these self shares do
+not identify inclusive cost or prove which row instructions entered generated
+code. The profile is diagnostic only and does not change the failed CPU gate.
+The raw profile, report and script output remain under
+`/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/candidate-counters-profile/`;
+the paired screen, logs, copied harnesses and binaries remain under
+`/home/devuser/dream-main-disk/tmp/luna-borrowed-loop-screen-20261012-0663c4d74/`.

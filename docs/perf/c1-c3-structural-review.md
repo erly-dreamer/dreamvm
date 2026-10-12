@@ -289,7 +289,7 @@ percentage of the entire recovery goal.
 
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
-| P0 | Complete loop and canonical CallExt/BIF operation boundary | Failed ADR 0055 counter CPU screen, mixed helper profile and maintained baselines | Remove repeated operation qualification and scalar interpreter crossings before another native coverage trial |
+| P0 | Complete synchronous operation and native CallExt/BIF boundaries | ADR 0056 improves CPU but fails the +S1 retention gate; its profile has runtime self costs without usable callers | Delete the rejected engine; reassess the complete operation interface before another coverage or local tuning trial |
 | P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
 | Addressed P1 | Historical code publication copied existing collections into each successor snapshot; current snapshots share unchanged buckets | Historical no-op/boot attribution and current changed-bucket source | Do not carry the full-copy mechanism forward as a current Mix cause; the residual Mix gap remains unresolved |
@@ -708,17 +708,16 @@ Small projection without an explicit reason. Reacquire after effects only
 under the same qualified owner. Hoist immutable source facts, while retaining
 the exact dynamic owner, generation, successor and once-only effect gates.
 
-The selected [complete borrowed-loop contract](../decisions/0056-complete-borrowed-native-loops.md)
-asks whether one original Dispatcher loan can carry a source cursor and
-proven Small values across pure operations, with generated arithmetic and
-same-entry control instead of per-source callbacks. It requires exact
-allocation/refusal behavior, physical-root materialization, and once-only
-effect custody. The original register and root inventory remains the only
-term authority. The `borrowed-loop-jit` owning feature isolates this product
-from the older ABI 3.0 experiment. The contract is accepted for bounded
-implementation, with no qualification or predicted savings. Implementation
-must pass the existing real-fixture laws and complete-row CPU gate before
-retention or promotion.
+The complete borrowed-loop contract in
+[ADR 0056](../decisions/0056-complete-borrowed-native-loops.md) was evaluated
+behind the direct `borrowed-loop-jit` feature, without activating the older
+ABI 3.0 experiment. Its real counter row improved at both scheduler counts,
+but +S1 missed the required 20 percent paired CPU threshold, so the candidate
+was rejected. The bounded profile found runtime self samples but no usable
+caller chains. Source deletion is pending. The exact paired results and
+profile limits are in the [run record](runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12).
+Do not treat the design contract, focused law or partial CPU improvement as
+promotion or a reason to continue tuning this candidate.
 
 ### P1: construction and import lack a uniform inexpensive success path
 
@@ -1248,19 +1247,17 @@ Deferring scaling measurements does not defer those ownership obligations.
 
 ## Suggested next sequence
 
-1. Immediate P0 structural hypothesis: remove the repeated complete-operation
-   boundary exposed by rejected [ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md).
-   Prove a borrowed operation interface can keep scalar work native and avoid
-   requalifying unrelated compound slots after every canonical source.
-   Use the maintained counter and identity-append baselines in the [broader
-   runtime record](runs/c1-c3-broader-runtime-2026-10-11.md#saved-ordinary-baseline-for-mixed-scalar-and-callext-work-2026-10-12).
-   Prove generated activity, exact debit and poll behavior, physical frame and
-   root transitions, one-shot effect completion and pinned-OTP results before
-   interpreting CPU changes. Preserve the failed candidate's evidence and
-   delete its execution surface before selecting another product contract.
-2. Keep compound comparison and message publication as other high-impact
-   operation owners. Use current caller evidence to select complete boundaries
-   and retain their existing correctness and ownership contracts.
+1. Delete the rejected [ADR 0056](../decisions/0056-complete-borrowed-native-loops.md)
+   candidate and preserve its implementation and performance evidence in
+   history. The +S1 complete-row CPU gate failed, and the bounded profile did
+   not identify usable callers. Do not run another candidate screen or tune
+   this implementation without new decision-changing evidence.
+2. Reassess complete synchronous operations alongside compound comparison and
+   message publication as active high-impact owners. The rejected engine's
+   context and source-receipt self costs identify producer work to inspect,
+   but do not attribute the ordinary runtime's inclusive cost or predict gains.
+   Use current caller evidence to select complete boundaries and retain their
+   existing correctness and ownership contracts.
 3. Apply current Mix callers to material writable, file-return, import and
    semantic boundaries. Identify actual replacement and refusal choices before
    another writer change; do not use old dominance percentages.

@@ -1,7 +1,20 @@
 # 0056: Execute complete borrowed native loop regions
 
-Status: Accepted contract (implementation and qualification pending)
+Status: Rejected after the +S1 CPU gate; implementation deletion pending
 Date: 2026-10-12
+
+## Rejection
+
+The candidate passed its focused real-loop result, effect and retirement law,
+but failed the required complete-row CPU gate. Across three paired runs, the
+median whole-command task-clock reduction was 14.84 percent at +S1 and 23.28
+percent at +S4. ADR 0056 requires at least 20 percent improvement on both
+target rows. The +S1 result rejects the candidate. The run stopped before the
+append and regression-control rows; it does not qualify promotion. The
+implementation remains behind its direct default-off feature pending source
+deletion. The [performance record](../perf/runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12)
+preserves the paired metrics, OTP answers and one bounded profile, whose
+unresolved callers do not attribute the remaining cost to a specific path.
 
 ## Context
 
@@ -95,9 +108,9 @@ the broader recovery goal's per-metric reference ceilings and final acceptance.
 
 ## Consequences
 
-This selects a bounded complete-loop implementation under the owning feature.
-It extends neither ABI 3.0 nor ABI 3.3. Production promotion requires actual
-semantic and performance qualification; the accepted contract supplies no
-speedup claim. The immutable BIF reader loan remains a separate scoped behavior;
-its participation in a failed combined screen does not establish a standalone
-whole-row result.
+This contract records the bounded complete-loop design that was evaluated.
+It extended neither ABI 3.0 nor ABI 3.3. The candidate failed the required
+CPU gate and supplies no production authority or recovery claim. Its source
+deletion is pending. The immutable BIF reader loan remains a separate scoped
+behavior; its participation in a failed combined screen does not establish a
+standalone whole-row result.
