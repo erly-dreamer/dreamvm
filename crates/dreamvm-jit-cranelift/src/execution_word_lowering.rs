@@ -24,6 +24,7 @@ use dreamvm_ir::{
 
 pub(crate) mod entry_adapter;
 mod integer_body;
+pub(crate) mod prepared_effect_loop;
 pub(crate) mod term_control;
 pub(crate) mod term_entry_adapter;
 pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body};

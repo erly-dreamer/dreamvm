@@ -1,0 +1,322 @@
+//! Source-bound plan input for one prepared-BIF scalar loop.
+//!
+//! The plan is only compiler input. The original Dispatcher remains the
+//! authority for call selection, BIF cost, postludes, and owner settlement.
+
+use core::mem::{offset_of, size_of};
+use core::sync::atomic::AtomicU64;
+
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction, InstructionSource};
+use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout};
+use dreamvm_native_statepoint::{
+    PreparedEffectLoopOperation, PreparedEffectLoopPlan, PreparedEffectLoopRejection,
+    PreparedEffectLoopTarget, prepare_prepared_effect_loop_plan,
+};
+use dreamvm_term::BifRef;
+
+#[repr(C)]
+pub(crate) struct PreparedEffectLoopRuntimePrefix {
+    pub(crate) header: AbiHeader,
+    pub(crate) callout: extern "C" fn(*mut ()) -> u32,
+    pub(crate) code_epoch: *const AtomicU64,
+    pub(crate) trace_generation: *const AtomicU64,
+}
+
+#[repr(C)]
+pub(crate) struct PreparedEffectLoopCodePrefix {
+    pub(crate) header: AbiHeader,
+}
+
+/// Pointer-free scalar receipt fields plus one opaque invocation-lender
+/// reference. Register words remain in the original process X/Y banks.
+#[repr(C)]
+pub(crate) struct PreparedEffectLoopFramePrefix {
+    pub(crate) header: AbiHeader,
+    pub(crate) scope: *mut (),
+    pub(crate) source_ordinal: u32,
+    pub(crate) paid_debit: u32,
+    pub(crate) slot_steps: u32,
+    pub(crate) fcalls: i32,
+    pub(crate) counter: i64,
+    pub(crate) logical_frame: u32,
+    pub(crate) gc_live: u32,
+    pub(crate) capacity_words: u64,
+    pub(crate) occupied_words: u64,
+    pub(crate) base_stack_words: u64,
+    pub(crate) young_pressure: u32,
+    pub(crate) callout_kind: u32,
+}
+
+const _: [(); 48] = [(); size_of::<PreparedEffectLoopRuntimePrefix>()];
+const _: [(); 8] = [(); core::mem::align_of::<PreparedEffectLoopRuntimePrefix>()];
+const _: [(); 24] = [(); size_of::<PreparedEffectLoopCodePrefix>()];
+const _: [(); 4] = [(); core::mem::align_of::<PreparedEffectLoopCodePrefix>()];
+const _: [(); 96] = [(); size_of::<PreparedEffectLoopFramePrefix>()];
+const _: [(); 8] = [(); core::mem::align_of::<PreparedEffectLoopFramePrefix>()];
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PreparedEffectLoopPrefixGeometry {
+    pub(crate) runtime: AbiLayout,
+    pub(crate) code: AbiLayout,
+    pub(crate) frame: AbiLayout,
+    pub(crate) callout: usize,
+    pub(crate) code_epoch: usize,
+    pub(crate) trace_generation: usize,
+    pub(crate) scope: usize,
+    pub(crate) source_ordinal: usize,
+    pub(crate) paid_debit: usize,
+    pub(crate) slot_steps: usize,
+    pub(crate) fcalls: usize,
+    pub(crate) counter: usize,
+    pub(crate) logical_frame: usize,
+    pub(crate) gc_live: usize,
+    pub(crate) capacity_words: usize,
+    pub(crate) occupied_words: usize,
+    pub(crate) base_stack_words: usize,
+    pub(crate) young_pressure: usize,
+}
+
+pub(crate) fn prepared_effect_loop_prefix_geometry() -> PreparedEffectLoopPrefixGeometry {
+    PreparedEffectLoopPrefixGeometry {
+        runtime: AbiLayout::of::<PreparedEffectLoopRuntimePrefix>(),
+        code: AbiLayout::of::<PreparedEffectLoopCodePrefix>(),
+        frame: AbiLayout::of::<PreparedEffectLoopFramePrefix>(),
+        callout: offset_of!(PreparedEffectLoopRuntimePrefix, callout),
+        code_epoch: offset_of!(PreparedEffectLoopRuntimePrefix, code_epoch),
+        trace_generation: offset_of!(PreparedEffectLoopRuntimePrefix, trace_generation),
+        scope: offset_of!(PreparedEffectLoopFramePrefix, scope),
+        source_ordinal: offset_of!(PreparedEffectLoopFramePrefix, source_ordinal),
+        paid_debit: offset_of!(PreparedEffectLoopFramePrefix, paid_debit),
+        slot_steps: offset_of!(PreparedEffectLoopFramePrefix, slot_steps),
+        fcalls: offset_of!(PreparedEffectLoopFramePrefix, fcalls),
+        counter: offset_of!(PreparedEffectLoopFramePrefix, counter),
+        logical_frame: offset_of!(PreparedEffectLoopFramePrefix, logical_frame),
+        gc_live: offset_of!(PreparedEffectLoopFramePrefix, gc_live),
+        capacity_words: offset_of!(PreparedEffectLoopFramePrefix, capacity_words),
+        occupied_words: offset_of!(PreparedEffectLoopFramePrefix, occupied_words),
+        base_stack_words: offset_of!(PreparedEffectLoopFramePrefix, base_stack_words),
+        young_pressure: offset_of!(PreparedEffectLoopFramePrefix, young_pressure),
+    }
+}
+
+pub(crate) fn prepared_effect_loop_provider_requirements()
+-> dreamvm_native_code::ArtifactAbiRequirements {
+    use dreamvm_native_code::{AbiRequirement, AbiVersion, HELPER_CATALOG_VERSION, NativeHelper};
+    let geometry = prepared_effect_loop_prefix_geometry();
+    let requirement = |kind, minimum_layout| AbiRequirement {
+        kind,
+        minimum_version: AbiVersion::new(2, 1),
+        minimum_layout,
+    };
+    dreamvm_native_code::ArtifactAbiRequirements::new(
+        requirement(AbiKind::RUNTIME_CTX, geometry.runtime),
+        requirement(AbiKind::CODE_CTX, geometry.code),
+        requirement(AbiKind::NATIVE_FRAME, geometry.frame),
+        HELPER_CATALOG_VERSION,
+        NativeHelper::COUNT as u32,
+    )
+}
+
+pub(crate) fn prepared_effect_loop_layout_fingerprint() -> dreamvm_native_code::Fingerprint {
+    use sha2::{Digest, Sha256};
+    let geometry = prepared_effect_loop_prefix_geometry();
+    let mut digest = Sha256::new();
+    digest.update(b"DREAM.prepared-bif-effect-loop.provider-layout.v1\0");
+    digest.update(ABI_MAGIC);
+    for requirement in [
+        prepared_effect_loop_provider_requirements().runtime_ctx(),
+        prepared_effect_loop_provider_requirements().code_ctx(),
+        prepared_effect_loop_provider_requirements().native_frame(),
+    ] {
+        for value in [
+            u64::from(requirement.kind.get()),
+            u64::from(requirement.minimum_version.major()),
+            u64::from(requirement.minimum_version.minor()),
+            u64::from(requirement.minimum_layout.size()),
+            u64::from(requirement.minimum_layout.align()),
+        ] {
+            digest.update(value.to_le_bytes());
+        }
+    }
+    for offset in [
+        AbiHeader::magic_offset(),
+        AbiHeader::kind_offset(),
+        AbiHeader::version_offset(),
+        AbiHeader::layout_offset(),
+        geometry.callout,
+        geometry.code_epoch,
+        geometry.trace_generation,
+        geometry.scope,
+        geometry.source_ordinal,
+        geometry.paid_debit,
+        geometry.slot_steps,
+        geometry.fcalls,
+        geometry.counter,
+        geometry.logical_frame,
+        geometry.gc_live,
+        geometry.capacity_words,
+        geometry.occupied_words,
+        geometry.base_stack_words,
+        geometry.young_pressure,
+    ] {
+        digest.update((offset as u64).to_le_bytes());
+    }
+    // SystemV, three pointer arguments, I32 result, source-preserving statuses.
+    for value in [1u64, 3, 1, 32, 0, 1, 2, 3, 4, 5, 6] {
+        digest.update(value.to_le_bytes());
+    }
+    dreamvm_native_code::Fingerprint::new(digest.finalize().into())
+}
+
+/// A source plan whose exact call site is the selected prepared counters BIF.
+///
+/// No module words, process references, or BIF capability are retained here.
+pub(crate) struct PreparedEffectLoopDraft {
+    plan: PreparedEffectLoopPlan,
+    effect_bif: BifRef,
+}
+
+impl PreparedEffectLoopDraft {
+    /// Build and bind the complete source plan against this module and BIF
+    /// table. Every operation and the selected callback are checked again at
+    /// the consumer boundary before lowering.
+    pub(crate) fn prepare(
+        module: &DreamModule,
+        function: &FunctionIr,
+        bifs: &BifTable,
+    ) -> Result<Self, PreparedEffectLoopError> {
+        let plan = prepare_prepared_effect_loop_plan(module, function, bifs)
+            .map_err(PreparedEffectLoopError::Source)?;
+        let binding = plan
+            .execution()
+            .bind(module)
+            .map_err(|_| PreparedEffectLoopError::Binding)?;
+        if binding.function().entry != function.entry
+            || binding.function().arity != function.arity
+            || plan.sites().is_empty()
+        {
+            return Err(PreparedEffectLoopError::Binding);
+        }
+
+        let shape = plan.shape();
+        let ordinal_is = |ordinal: u32, expected: PreparedEffectLoopOperation| {
+            plan.sites()
+                .get(ordinal as usize)
+                .is_some_and(|site| site.ordinal == ordinal && site.operation == expected)
+        };
+        if !ordinal_is(shape.effect_call, PreparedEffectLoopOperation::CallExt)
+            || !ordinal_is(
+                shape.small_decrement,
+                PreparedEffectLoopOperation::SmallSubtract,
+            )
+            || !ordinal_is(shape.allocate, PreparedEffectLoopOperation::Allocate)
+            || !ordinal_is(shape.deallocate, PreparedEffectLoopOperation::Deallocate)
+            || !ordinal_is(shape.backedge, PreparedEffectLoopOperation::CallOnly)
+            || !ordinal_is(shape.base_return, PreparedEffectLoopOperation::Return)
+        {
+            return Err(PreparedEffectLoopError::Binding);
+        }
+
+        let mut effect_count = 0usize;
+        let mut effect_bif = None;
+        for (ordinal, site) in plan.sites().iter().enumerate() {
+            if usize::try_from(site.ordinal).ok() != Some(ordinal) {
+                return Err(PreparedEffectLoopError::Binding);
+            }
+            let instruction = binding
+                .resolve_instruction(site.source)
+                .ok_or(PreparedEffectLoopError::Binding)?;
+            if !operation_matches(site.operation, instruction) {
+                return Err(PreparedEffectLoopError::Binding);
+            }
+            if site.ordinal == shape.effect_call {
+                let Instruction::CallExt { arity, dest } = instruction else {
+                    return Err(PreparedEffectLoopError::Binding);
+                };
+                if *arity != shape.arity || dest.arity != shape.arity {
+                    return Err(PreparedEffectLoopError::Binding);
+                }
+                let bif = dest.bif_ref().ok_or(PreparedEffectLoopError::SelectedBif)?;
+                let target = plan.call_target();
+                if target.source() != site.source
+                    || target.module() != "counters"
+                    || target.function() != "add"
+                    || target.arity() != 3
+                    || !bifs.is_selected_counters_add(bif)
+                    || !bifs
+                        .selected_nonreplayable_fixed_return_atom(bif)
+                        .is_some_and(|atom| atom.as_str() == "ok")
+                {
+                    return Err(PreparedEffectLoopError::SelectedBif);
+                }
+                effect_count += 1;
+                effect_bif = Some(bif);
+            }
+        }
+        if effect_count != 1 {
+            return Err(PreparedEffectLoopError::Binding);
+        }
+
+        let roots = plan.resource_root_recipe();
+        if roots.argument != shape.resource_argument
+            || roots.call_frame != plan.sites()[shape.effect_call as usize].pre_frame
+            || roots.before_call_registers == 0
+            || roots.after_call_registers == 0
+            || roots.before_tail_registers == 0
+            || usize::from(roots.tail_argument) >= plan.tail_arguments().len()
+            || !matches!(
+                plan.sites()[shape.effect_call as usize].success,
+                Some(PreparedEffectLoopTarget::Site(_))
+            )
+        {
+            return Err(PreparedEffectLoopError::Binding);
+        }
+
+        Ok(Self {
+            plan,
+            effect_bif: effect_bif.ok_or(PreparedEffectLoopError::Binding)?,
+        })
+    }
+
+    pub(crate) fn plan(&self) -> &PreparedEffectLoopPlan {
+        &self.plan
+    }
+
+    pub(crate) const fn effect_bif(&self) -> BifRef {
+        self.effect_bif
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum PreparedEffectLoopError {
+    #[error("prepared-effect source plan rejected the function")]
+    Source(#[source] PreparedEffectLoopRejection),
+    #[error("prepared-effect source binding did not match its exact plan")]
+    Binding,
+    #[error("prepared-effect target is not the selected fixed-result counters BIF")]
+    SelectedBif,
+}
+
+fn operation_matches(operation: PreparedEffectLoopOperation, instruction: &Instruction) -> bool {
+    use Instruction as I;
+    use PreparedEffectLoopOperation as O;
+    matches!(
+        (operation, instruction),
+        (
+            O::Marker,
+            I::FuncInfo { .. } | I::Label { .. } | I::Line { .. } | I::DebugLine { .. }
+        ) | (O::Move, I::Move { .. })
+            | (
+                O::Guard(_),
+                I::IsEqExact { .. } | I::IsInteger { .. } | I::IsGe { .. } | I::IsLt { .. }
+            )
+            | (O::Allocate, I::Allocate { .. })
+            | (O::CallExt, I::CallExt { .. })
+            | (O::SmallSubtract, I::GcBif2 { .. })
+            | (O::Deallocate, I::Deallocate { .. })
+            | (O::CallOnly, I::CallOnly { .. })
+            | (O::Return, I::Return)
+            | (O::Jump, I::Jump { .. })
+    )
+}
