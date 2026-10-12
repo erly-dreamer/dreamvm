@@ -899,6 +899,12 @@ impl TextArtifactDescriptor {
                     .scoped_term_control_fingerprints()
                     .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
+            NativeExecutionProduct::MixedScalarCallExtAbi33 => {
+                manifest
+                    .key()
+                    .mixed_scalar_call_ext_fingerprints()
+                    .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
+            }
             NativeExecutionProduct::LegacyOwningAbi12 => {}
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                 manifest

@@ -920,6 +920,15 @@ impl ArtifactManifest {
         };
         match self.key.dimensions().product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {}
+            NativeExecutionProduct::MixedScalarCallExtAbi33 => {
+                if self
+                    .definitions
+                    .iter()
+                    .any(|definition| selected_product_role(definition.identity.role()))
+                {
+                    return Err(ArtifactManifestError::IntegerProductGraph);
+                }
+            }
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -989,7 +998,7 @@ impl ArtifactManifest {
     }
 
     fn validate_scoped_product_graph(&self) -> Result<(), ArtifactManifestError> {
-        let term_role = |role| {
+        let scoped_role = |role| {
             matches!(
                 role,
                 NativeFunctionRole::ScopedTermControlEntry
@@ -997,37 +1006,66 @@ impl ArtifactManifest {
                     | NativeFunctionRole::ScopedTermControlOperationThunk
             )
         };
-        let (entry_role, body_role, thunk_role) = match self.key.dimensions().product {
-            crate::NativeExecutionProduct::ScopedTermControlAbi30 => {
-                self.key
-                    .scoped_term_control_fingerprints()
-                    .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?;
-                (
-                    NativeFunctionRole::ScopedTermControlEntry,
-                    NativeFunctionRole::ScopedTermControlBody,
-                    NativeFunctionRole::ScopedTermControlOperationThunk,
-                )
-            }
-            crate::NativeExecutionProduct::LegacyOwningAbi12
-            | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-                if self
-                    .definitions
-                    .iter()
-                    .any(|definition| term_role(definition.identity.role()))
-                {
-                    return Err(ArtifactManifestError::ScopedTermProductGraph);
-                }
-                return Ok(());
-            }
+        let mixed_role = |role| {
+            matches!(
+                role,
+                NativeFunctionRole::MixedScalarCallExtEntry
+                    | NativeFunctionRole::MixedScalarCallExtBody
+                    | NativeFunctionRole::MixedScalarCallExtThunk
+            )
         };
+        let (entry_role, body_role, thunk_role, graph_error, fixed_layouts) =
+            match self.key.dimensions().product {
+                crate::NativeExecutionProduct::ScopedTermControlAbi30 => {
+                    self.key
+                        .scoped_term_control_fingerprints()
+                        .map_err(|_| ArtifactManifestError::ScopedTermProductGraph)?;
+                    (
+                        NativeFunctionRole::ScopedTermControlEntry,
+                        NativeFunctionRole::ScopedTermControlBody,
+                        NativeFunctionRole::ScopedTermControlOperationThunk,
+                        ArtifactManifestError::ScopedTermProductGraph,
+                        Some([
+                            AbiLayout::new(40, 8),
+                            AbiLayout::new(32, 8),
+                            AbiLayout::new(40, 8),
+                        ]),
+                    )
+                }
+                crate::NativeExecutionProduct::MixedScalarCallExtAbi33 => {
+                    self.key
+                        .mixed_scalar_call_ext_fingerprints()
+                        .map_err(|_| ArtifactManifestError::MixedScalarCallExtProductGraph)?;
+                    (
+                        NativeFunctionRole::MixedScalarCallExtEntry,
+                        NativeFunctionRole::MixedScalarCallExtBody,
+                        NativeFunctionRole::MixedScalarCallExtThunk,
+                        ArtifactManifestError::MixedScalarCallExtProductGraph,
+                        None,
+                    )
+                }
+                crate::NativeExecutionProduct::LegacyOwningAbi12
+                | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
+                    for definition in &self.definitions {
+                        let role = definition.identity.role();
+                        if mixed_role(role) {
+                            return Err(ArtifactManifestError::MixedScalarCallExtProductGraph);
+                        }
+                        if scoped_role(role) {
+                            return Err(ArtifactManifestError::ScopedTermProductGraph);
+                        }
+                    }
+                    return Ok(());
+                }
+            };
         if self.definitions.len() != 3 || self.relocations.len() < 2 {
-            return Err(ArtifactManifestError::ScopedTermProductGraph);
+            return Err(graph_error);
         }
         let find = |role| {
             self.definitions
                 .iter()
                 .find(|definition| definition.identity.role() == role)
-                .ok_or(ArtifactManifestError::ScopedTermProductGraph)
+                .ok_or_else(|| graph_error.clone())
         };
         let entry = find(entry_role)?;
         let body = find(body_role)?;
@@ -1045,7 +1083,7 @@ impl ArtifactManifest {
                     || !definition.materials.is_empty()
             })
         {
-            return Err(ArtifactManifestError::ScopedTermProductGraph);
+            return Err(graph_error.clone());
         }
         let mut entry_calls = 0;
         let mut body_calls = 0;
@@ -1060,32 +1098,31 @@ impl ArtifactManifest {
                     ArtifactRelocationEncoding::Generic | ArtifactRelocationEncoding::X86Branch
                 )
             {
-                return Err(ArtifactManifestError::ScopedTermProductGraph);
+                return Err(graph_error.clone());
             }
             if relocation.source == entry.identity && relocation.target == body.identity {
                 entry_calls += 1;
             } else if relocation.source == body.identity && relocation.target == thunk.identity {
                 body_calls += 1;
             } else {
-                return Err(ArtifactManifestError::ScopedTermProductGraph);
+                return Err(graph_error.clone());
             }
         }
         if entry_calls != 1 || body_calls == 0 {
-            return Err(ArtifactManifestError::ScopedTermProductGraph);
+            return Err(graph_error);
         }
-        for (actual, expected) in [
-            self.abi.runtime_ctx.minimum_layout,
-            self.abi.code_ctx.minimum_layout,
-            self.abi.native_frame.minimum_layout,
-        ]
-        .into_iter()
-        .zip([
-            AbiLayout::new(40, 8),
-            AbiLayout::new(32, 8),
-            AbiLayout::new(40, 8),
-        ]) {
-            if actual != expected {
-                return Err(ArtifactManifestError::ScopedTermProductGraph);
+        if let Some(expected_layouts) = fixed_layouts {
+            for (actual, expected) in [
+                self.abi.runtime_ctx.minimum_layout,
+                self.abi.code_ctx.minimum_layout,
+                self.abi.native_frame.minimum_layout,
+            ]
+            .into_iter()
+            .zip(expected_layouts)
+            {
+                if actual != expected {
+                    return Err(graph_error.clone());
+                }
             }
         }
         Ok(())
@@ -1149,6 +1186,8 @@ pub enum ArtifactManifestError {
     IntegerProductGraph,
     /// The scoped term product lacks its exact entry/body/thunk graph.
     ScopedTermProductGraph,
+    /// The mixed scalar CallExt product lacks its exact entry/body/thunk graph.
+    MixedScalarCallExtProductGraph,
     /// The fixed manifest prefix did not match.
     InvalidMagic,
     /// Only the exact current pre-1.0 schema is accepted.
@@ -1569,6 +1608,9 @@ impl<'a> ManifestDecoder<'a> {
             9 => NativeFunctionRole::ScopedTermControlEntry,
             10 => NativeFunctionRole::ScopedTermControlBody,
             11 => NativeFunctionRole::ScopedTermControlOperationThunk,
+            15 => NativeFunctionRole::MixedScalarCallExtEntry,
+            16 => NativeFunctionRole::MixedScalarCallExtBody,
+            17 => NativeFunctionRole::MixedScalarCallExtThunk,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",
@@ -1764,8 +1806,44 @@ mod tests {
         .expect("raw fixture has a persistent key")
     }
 
+    fn mixed_key() -> PersistentArtifactKey {
+        let legacy = key();
+        let mut dimensions = legacy.dimensions().clone();
+        dimensions.product = crate::NativeExecutionProduct::MixedScalarCallExtAbi33;
+        PersistentArtifactKey::try_new_mixed_scalar_call_ext(
+            dreamvm_loader::BeamSourceIdentity::RawBeam(legacy.beam()),
+            dimensions,
+            Fingerprint::new([0x41; 32]),
+            Fingerprint::new([0x42; 32]),
+        )
+        .expect("mixed product has both persistent commitments")
+    }
+
     fn abi() -> ArtifactAbiRequirements {
         let version = crate::NativeExecutionProduct::LegacyOwningAbi12.abi_version();
+        ArtifactAbiRequirements::new(
+            AbiRequirement {
+                kind: AbiKind::RUNTIME_CTX,
+                minimum_version: version,
+                minimum_layout: AbiLayout::new(48, 8),
+            },
+            AbiRequirement {
+                kind: AbiKind::CODE_CTX,
+                minimum_version: version,
+                minimum_layout: AbiLayout::new(72, 8),
+            },
+            AbiRequirement {
+                kind: AbiKind::NATIVE_FRAME,
+                minimum_version: version,
+                minimum_layout: AbiLayout::new(96, 8),
+            },
+            HELPER_CATALOG_VERSION,
+            NativeHelper::COUNT as u32,
+        )
+    }
+
+    fn mixed_abi() -> ArtifactAbiRequirements {
+        let version = crate::NativeExecutionProduct::MixedScalarCallExtAbi33.abi_version();
         ArtifactAbiRequirements::new(
             AbiRequirement {
                 kind: AbiKind::RUNTIME_CTX,
@@ -1916,6 +1994,87 @@ mod tests {
                 "_e00000002_r00_o00000000_k01"
             )
         );
+    }
+
+    #[test]
+    fn mixed_scalar_manifest_accepts_only_its_closed_entry_body_thunk_graph() {
+        let entry = NativeFunctionIdentity::new(17, NativeFunctionRole::MixedScalarCallExtEntry);
+        let body = NativeFunctionIdentity::new(17, NativeFunctionRole::MixedScalarCallExtBody);
+        let thunk = NativeFunctionIdentity::new(17, NativeFunctionRole::MixedScalarCallExtThunk);
+        let definitions = vec![
+            ArtifactDefinition::new(
+                entry,
+                ArtifactDefinitionLinkage::CatalogEntry,
+                ArtifactCallConvention::SystemV,
+                16,
+                vec![body],
+                Vec::new(),
+            ),
+            ArtifactDefinition::new(
+                body,
+                ArtifactDefinitionLinkage::InternalBody,
+                ArtifactCallConvention::SystemV,
+                16,
+                vec![thunk],
+                Vec::new(),
+            ),
+            ArtifactDefinition::new(
+                thunk,
+                ArtifactDefinitionLinkage::InternalBody,
+                ArtifactCallConvention::SystemV,
+                16,
+                Vec::new(),
+                Vec::new(),
+            ),
+        ];
+        let relocations = vec![
+            ArtifactRelocation::new(
+                entry,
+                4,
+                body,
+                ArtifactRelocationKind::PltRelative,
+                ArtifactRelocationEncoding::X86Branch,
+                32,
+                -4,
+            ),
+            ArtifactRelocation::new(
+                body,
+                8,
+                thunk,
+                ArtifactRelocationKind::PltRelative,
+                ArtifactRelocationEncoding::X86Branch,
+                32,
+                -4,
+            ),
+        ];
+        let manifest = ArtifactManifest::try_new(
+            mixed_key(),
+            ArtifactObjectIdentity::from_bytes(b"mixed scalar object"),
+            mixed_abi(),
+            definitions.clone(),
+            Vec::new(),
+            relocations.clone(),
+        )
+        .expect("mixed product graph has one entry, body, and thunk");
+        assert_eq!(
+            ArtifactManifest::decode(
+                &manifest.canonical_bytes(),
+                ArtifactManifestDecodeLimits::default(),
+            ),
+            Ok(manifest)
+        );
+
+        assert!(matches!(
+            ArtifactManifest::try_new(
+                mixed_key(),
+                ArtifactObjectIdentity::from_bytes(b"mixed scalar object"),
+                mixed_abi(),
+                definitions,
+                Vec::new(),
+                vec![relocations[0]],
+            ),
+            Err(ArtifactManifestError::MixedScalarCallExtProductGraph)
+        ));
     }
 
     #[test]
