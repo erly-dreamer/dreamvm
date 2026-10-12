@@ -770,7 +770,6 @@ impl ArtifactManifest {
         self.validate_abi()?;
         self.validate_integer_product()?;
         self.validate_scoped_product_graph()?;
-        self.validate_borrowed_loop_product_graph()?;
         if self.definitions.is_empty() {
             return Err(ArtifactManifestError::EmptyDefinitions);
         }
@@ -921,17 +920,6 @@ impl ArtifactManifest {
         };
         match self.key.dimensions().product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {}
-            NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
-                if self.definitions.iter().any(|definition| {
-                    matches!(
-                        definition.identity.role(),
-                        NativeFunctionRole::ExecutionWordIntegerEntry
-                            | NativeFunctionRole::ExecutionWordIntegerBody
-                    )
-                }) {
-                    return Err(ArtifactManifestError::IntegerProductGraph);
-                }
-            }
             NativeExecutionProduct::LegacyOwningAbi12 => {
                 if self
                     .definitions
@@ -1028,8 +1016,7 @@ impl ArtifactManifest {
                     )
                 }
                 crate::NativeExecutionProduct::LegacyOwningAbi12
-                | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20
-                | crate::NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
+                | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                     for definition in &self.definitions {
                         let role = definition.identity.role();
                         if scoped_role(role) {
@@ -1109,106 +1096,6 @@ impl ArtifactManifest {
         Ok(())
     }
 
-    fn validate_borrowed_loop_product_graph(&self) -> Result<(), ArtifactManifestError> {
-        let borrowed_role = |role| {
-            matches!(
-                role,
-                NativeFunctionRole::BorrowedNativeLoopEntry
-                    | NativeFunctionRole::BorrowedNativeLoopBody
-                    | NativeFunctionRole::BorrowedNativeLoopCallExtBoundary
-            )
-        };
-        let graph_error = ArtifactManifestError::BorrowedNativeLoopProductGraph;
-        match self.key.dimensions().product {
-            crate::NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
-                self.key
-                    .borrowed_native_loop_fingerprints()
-                    .map_err(|_| graph_error.clone())?;
-            }
-            crate::NativeExecutionProduct::LegacyOwningAbi12
-            | crate::NativeExecutionProduct::ExecutionWordIntegerAbi20
-            | crate::NativeExecutionProduct::ScopedTermControlAbi30 => {
-                if self
-                    .definitions
-                    .iter()
-                    .any(|definition| borrowed_role(definition.identity.role()))
-                {
-                    return Err(graph_error);
-                }
-                return Ok(());
-            }
-        }
-        if self.definitions.len() != 3 || self.relocations.len() < 2 {
-            return Err(graph_error);
-        }
-        let find = |role| {
-            self.definitions
-                .iter()
-                .find(|definition| definition.identity.role() == role)
-                .ok_or_else(|| graph_error.clone())
-        };
-        let entry = find(NativeFunctionRole::BorrowedNativeLoopEntry)?;
-        let body = find(NativeFunctionRole::BorrowedNativeLoopBody)?;
-        let boundary = find(NativeFunctionRole::BorrowedNativeLoopCallExtBoundary)?;
-        if entry.linkage != ArtifactDefinitionLinkage::CatalogEntry
-            || body.linkage != ArtifactDefinitionLinkage::InternalBody
-            || boundary.linkage != ArtifactDefinitionLinkage::InternalBody
-            || entry.identity.entry_label() != body.identity.entry_label()
-            || entry.identity.entry_label() != boundary.identity.entry_label()
-            || entry.local_contexts != [body.identity]
-            || body.local_contexts != [boundary.identity]
-            || !boundary.local_contexts.is_empty()
-            || self.definitions.iter().any(|definition| {
-                definition.calling_convention != ArtifactCallConvention::SystemV
-                    || !definition.materials.is_empty()
-            })
-        {
-            return Err(graph_error);
-        }
-        let mut entry_calls = 0;
-        let mut boundary_calls = 0;
-        for relocation in &self.relocations {
-            if relocation.size_bits != 32
-                || !matches!(
-                    relocation.kind,
-                    ArtifactRelocationKind::Relative | ArtifactRelocationKind::PltRelative
-                )
-                || !matches!(
-                    relocation.encoding,
-                    ArtifactRelocationEncoding::Generic | ArtifactRelocationEncoding::X86Branch
-                )
-            {
-                return Err(graph_error);
-            }
-            if relocation.source == entry.identity && relocation.target == body.identity {
-                entry_calls += 1;
-            } else if relocation.source == body.identity && relocation.target == boundary.identity {
-                boundary_calls += 1;
-            } else {
-                return Err(graph_error);
-            }
-        }
-        if entry_calls != 1 || boundary_calls == 0 {
-            return Err(graph_error);
-        }
-        for (actual, expected) in [
-            self.abi.runtime_ctx.minimum_layout,
-            self.abi.code_ctx.minimum_layout,
-            self.abi.native_frame.minimum_layout,
-        ]
-        .into_iter()
-        .zip([
-            AbiLayout::new(56, 8),
-            AbiLayout::new(48, 8),
-            AbiLayout::new(264, 8),
-        ]) {
-            if actual != expected {
-                return Err(graph_error);
-            }
-        }
-        Ok(())
-    }
-
     fn validate_abi(&self) -> Result<(), ArtifactManifestError> {
         let version = self.key.dimensions().product.abi_version();
         for (what, requirement, expected_kind) in [
@@ -1267,8 +1154,6 @@ pub enum ArtifactManifestError {
     IntegerProductGraph,
     /// The scoped term product lacks its exact entry/body/thunk graph.
     ScopedTermProductGraph,
-    /// The borrowed-loop product lacks its exact entry/body/boundary graph.
-    BorrowedNativeLoopProductGraph,
     /// The fixed manifest prefix did not match.
     InvalidMagic,
     /// Only the exact current pre-1.0 schema is accepted.
@@ -1689,9 +1574,6 @@ impl<'a> ManifestDecoder<'a> {
             9 => NativeFunctionRole::ScopedTermControlEntry,
             10 => NativeFunctionRole::ScopedTermControlBody,
             11 => NativeFunctionRole::ScopedTermControlOperationThunk,
-            18 => NativeFunctionRole::BorrowedNativeLoopEntry,
-            19 => NativeFunctionRole::BorrowedNativeLoopBody,
-            20 => NativeFunctionRole::BorrowedNativeLoopCallExtBoundary,
             tag => {
                 return Err(ArtifactManifestError::UnknownTag {
                     kind: "native function role",
@@ -1914,41 +1796,6 @@ mod tests {
         )
     }
 
-    fn borrowed_key() -> PersistentArtifactKey {
-        let mut dimensions = key().dimensions().clone();
-        dimensions.product = crate::NativeExecutionProduct::BorrowedNativeLoopAbi34;
-        PersistentArtifactKey::try_new_borrowed_native_loop(
-            fixture_source(),
-            dimensions,
-            Fingerprint::new([0x91; 32]),
-            Fingerprint::new([0x92; 32]),
-        )
-        .expect("borrowed product key includes plan and layout commitments")
-    }
-
-    fn borrowed_abi() -> ArtifactAbiRequirements {
-        let version = crate::NativeExecutionProduct::BorrowedNativeLoopAbi34.abi_version();
-        ArtifactAbiRequirements::new(
-            AbiRequirement {
-                kind: AbiKind::RUNTIME_CTX,
-                minimum_version: version,
-                minimum_layout: AbiLayout::new(56, 8),
-            },
-            AbiRequirement {
-                kind: AbiKind::CODE_CTX,
-                minimum_version: version,
-                minimum_layout: AbiLayout::new(48, 8),
-            },
-            AbiRequirement {
-                kind: AbiKind::NATIVE_FRAME,
-                minimum_version: version,
-                minimum_layout: AbiLayout::new(264, 8),
-            },
-            HELPER_CATALOG_VERSION,
-            NativeHelper::COUNT as u32,
-        )
-    }
-
     fn identities() -> (NativeFunctionIdentity, NativeFunctionIdentity) {
         (
             NativeFunctionIdentity::new(2, NativeFunctionRole::Entry),
@@ -2077,110 +1924,6 @@ mod tests {
                 "abababababababababababababababababababababababababababababababab",
                 "_e00000002_r00_o00000000_k01"
             )
-        );
-    }
-
-    #[test]
-    fn borrowed_loop_manifest_requires_the_exact_entry_body_boundary_graph() {
-        let entry = NativeFunctionIdentity::new(44, NativeFunctionRole::BorrowedNativeLoopEntry);
-        let body = NativeFunctionIdentity::new(44, NativeFunctionRole::BorrowedNativeLoopBody);
-        let boundary =
-            NativeFunctionIdentity::new(44, NativeFunctionRole::BorrowedNativeLoopCallExtBoundary);
-        let definitions = vec![
-            ArtifactDefinition::new(
-                entry,
-                ArtifactDefinitionLinkage::CatalogEntry,
-                ArtifactCallConvention::SystemV,
-                32,
-                vec![body],
-                Vec::new(),
-            ),
-            ArtifactDefinition::new(
-                body,
-                ArtifactDefinitionLinkage::InternalBody,
-                ArtifactCallConvention::SystemV,
-                64,
-                vec![boundary],
-                Vec::new(),
-            ),
-            ArtifactDefinition::new(
-                boundary,
-                ArtifactDefinitionLinkage::InternalBody,
-                ArtifactCallConvention::SystemV,
-                32,
-                Vec::new(),
-                Vec::new(),
-            ),
-        ];
-        let entry_relocation = ArtifactRelocation::new(
-            entry,
-            8,
-            body,
-            ArtifactRelocationKind::PltRelative,
-            ArtifactRelocationEncoding::X86Branch,
-            32,
-            -4,
-        );
-        let boundary_relocation = ArtifactRelocation::new(
-            body,
-            16,
-            boundary,
-            ArtifactRelocationKind::PltRelative,
-            ArtifactRelocationEncoding::X86Branch,
-            32,
-            -4,
-        );
-        let valid = ArtifactManifest::try_new(
-            borrowed_key(),
-            ArtifactObjectIdentity::from_bytes(b"borrowed loop object"),
-            borrowed_abi(),
-            definitions.clone(),
-            Vec::new(),
-            vec![entry_relocation, boundary_relocation],
-        )
-        .expect("closed borrowed-loop definition graph");
-        assert_eq!(
-            ArtifactManifest::decode(
-                &valid.canonical_bytes(),
-                ArtifactManifestDecodeLimits::default()
-            ),
-            Ok(valid.clone())
-        );
-
-        assert_eq!(
-            ArtifactManifest::try_new(
-                borrowed_key(),
-                ArtifactObjectIdentity::from_bytes(b"borrowed loop missing boundary"),
-                borrowed_abi(),
-                definitions,
-                Vec::new(),
-                vec![entry_relocation],
-            ),
-            Err(ArtifactManifestError::BorrowedNativeLoopProductGraph)
-        );
-
-        let actual_abi = borrowed_abi();
-        let incorrect_runtime = AbiRequirement {
-            minimum_layout: AbiLayout::new(64, 8),
-            ..actual_abi.runtime_ctx()
-        };
-        let incorrect_abi = ArtifactAbiRequirements::new(
-            incorrect_runtime,
-            actual_abi.code_ctx(),
-            actual_abi.native_frame(),
-            actual_abi.helper_catalog(),
-            actual_abi.helper_count(),
-        );
-        assert_eq!(
-            ArtifactManifest::try_new(
-                borrowed_key(),
-                ArtifactObjectIdentity::from_bytes(b"borrowed loop wrong prefix"),
-                incorrect_abi,
-                valid.definitions.clone(),
-                Vec::new(),
-                valid.relocations.clone(),
-            ),
-            Err(ArtifactManifestError::BorrowedNativeLoopProductGraph)
         );
     }
 
@@ -2483,7 +2226,7 @@ mod tests {
         let key_len = u64::from_le_bytes(bytes[16..24].try_into().expect("key length")) as usize;
         let definition_start = 24 + key_len + 40 + (3 * 16) + 8 + 8;
 
-        for role_tag in [12, 13, 14, 15, 16, 17] {
+        for role_tag in 12..=20 {
             let mut unknown_role = bytes.clone();
             unknown_role[definition_start + 4] = role_tag;
             assert!(matches!(
@@ -2492,18 +2235,6 @@ mod tests {
                     kind: "native function role",
                     tag,
                 }) if tag == role_tag
-            ));
-        }
-
-        for role_tag in [18, 19, 20] {
-            let mut recognized_role = bytes.clone();
-            recognized_role[definition_start + 4] = role_tag;
-            assert!(!matches!(
-                ArtifactManifest::decode(&recognized_role, ArtifactManifestDecodeLimits::default()),
-                Err(ArtifactManifestError::UnknownTag {
-                    kind: "native function role",
-                    ..
-                })
             ));
         }
 

@@ -906,12 +906,6 @@ impl TextArtifactDescriptor {
                     .execution_word_integer_fingerprints()
                     .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
             }
-            NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
-                manifest
-                    .key()
-                    .borrowed_native_loop_fingerprints()
-                    .map_err(|_| TextArtifactDescriptorError::UnsupportedProduct(product))?;
-            }
         }
         if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {
             return Err(TextArtifactDescriptorError::UnsupportedTarget);

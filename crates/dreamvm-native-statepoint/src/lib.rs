@@ -58,15 +58,9 @@ pub use integer_recursion_initialization::{
     InitializedIntegerWords, IntegerRecursionInitialization,
     IntegerRecursionInitializationRejection, prove_integer_recursion_initialization,
 };
-mod borrowed_loop;
 mod integer_recursion_parents;
 mod liveness;
 mod term_control;
-pub use borrowed_loop::{
-    BorrowedLoopBif, BorrowedLoopGuard, BorrowedLoopOperand, BorrowedLoopOperation,
-    BorrowedLoopPlan, BorrowedLoopRegisterState, BorrowedLoopRejection, BorrowedLoopShape,
-    BorrowedLoopSite, BorrowedLoopTarget, BorrowedLoopValue, prepare_borrowed_loop_plan,
-};
 pub use integer_recursion_parents::{
     IntegerRecursionParentRejection, IntegerRecursionParentSchema,
     VerifiedIntegerRecursionParentRecords, verify_integer_recursion_parent_schema,
@@ -4858,141 +4852,5 @@ mod tests {
             blocker,
             StatepointSchemaBlocker::MissingExceptionTrace { .. }
         )));
-    }
-
-    #[test]
-    fn borrowed_loop_plan_binds_real_counter_fixture_and_symbolic_tail() {
-        let bifs = BifTable::new();
-        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("subsys_counters"))
-            .expect("committed counter fixture parses");
-        let module = lower(&repr, &bifs).expect("committed counter fixture lowers");
-        let function = module
-            .functions
-            .iter()
-            .find(|function| {
-                module
-                    .atom(function.name)
-                    .is_some_and(|name| name.as_str() == "add_loop")
-                    && function.arity == 2
-            })
-            .expect("fixture contains the recursive counter loop");
-
-        let plan = prepare_borrowed_loop_plan(&module, function, &bifs)
-            .expect("real counter loop is within the closed borrowed-loop grammar");
-        let shape = plan.shape();
-        assert_eq!(shape.arity, 2);
-        assert_eq!(shape.count_argument, 1);
-        assert_eq!(shape.frame_slots, 2);
-        assert_eq!(
-            plan.entry_argument_role(0),
-            Some(BorrowedLoopValue::Argument(0))
-        );
-        assert_eq!(
-            plan.entry_argument_role(1),
-            Some(BorrowedLoopValue::Counter)
-        );
-        assert_eq!(plan.entry_argument_role(2), None);
-        match plan.sites()[shape.effect_call as usize].operation {
-            BorrowedLoopOperation::CallExt {
-                arity: 3,
-                module: module_atom,
-                function: function_atom,
-            } => {
-                assert_eq!(
-                    module.atom(module_atom).map(|atom| atom.as_str()),
-                    Some("counters")
-                );
-                assert_eq!(
-                    module.atom(function_atom).map(|atom| atom.as_str()),
-                    Some("add")
-                );
-            }
-            operation => panic!("unexpected effect operation: {operation:?}"),
-        }
-        let decrement = plan.sites()[shape.small_decrement as usize];
-        assert!(
-            matches!(
-                decrement.operation,
-                BorrowedLoopOperation::SmallSubtract {
-                    bif: BorrowedLoopBif::ErlangSubtract,
-                    left: Register::Y(0),
-                    right: BorrowedLoopOperand::Literal(ModuleValue::Small(1)),
-                    destination: Register::X(1),
-                    live: 0,
-                }
-            ),
-            "unexpected decrement source fact: {:?}",
-            decrement.operation
-        );
-        assert_eq!(
-            decrement.registers_before.value(Register::Y(0)),
-            BorrowedLoopValue::Counter
-        );
-        let effect = plan.sites()[shape.effect_call as usize];
-        assert_eq!(
-            effect.registers_before.value(Register::X(0)),
-            BorrowedLoopValue::LoopCarriedArgument(0)
-        );
-        assert_eq!(
-            effect.registers_before.value(Register::X(1)),
-            BorrowedLoopValue::Literal(ModuleValue::Small(1))
-        );
-        assert_eq!(
-            plan.tail_arguments()[usize::from(shape.count_argument)],
-            BorrowedLoopValue::CounterMinusOne
-        );
-        assert_eq!(
-            plan.backedge_argument_role(0),
-            Some(BorrowedLoopValue::LoopCarriedArgument(0))
-        );
-        assert_eq!(
-            plan.backedge_argument_role(1),
-            Some(BorrowedLoopValue::CounterMinusOne)
-        );
-        assert_eq!(plan.backedge_argument_role(2), None);
-        assert_eq!(
-            plan.sites()[shape.deallocate as usize].post_frame,
-            FrameState::NoFrame
-        );
-    }
-
-    #[test]
-    fn borrowed_loop_plan_seals_effect_result_backedge_argument() {
-        let bifs = BifTable::new();
-        let repr = parse_beam(dreamvm_test_fixtures::fixture_bytes("callext_bif_loop"))
-            .expect("committed CallExt loop fixture parses");
-        let module = lower(&repr, &bifs).expect("committed CallExt loop fixture lowers");
-        let function = module
-            .functions
-            .iter()
-            .find(|function| {
-                module
-                    .atom(function.name)
-                    .is_some_and(|name| name.as_str() == "run")
-                    && function.arity == 2
-            })
-            .expect("fixture contains the CallExt loop");
-
-        let plan = prepare_borrowed_loop_plan(&module, function, &bifs)
-            .expect("real CallExt loop is within the closed borrowed-loop grammar");
-        let shape = plan.shape();
-        assert_eq!(shape.count_argument, 0);
-        assert_eq!(
-            plan.entry_argument_role(1),
-            Some(BorrowedLoopValue::Argument(1))
-        );
-        let effect = plan.sites()[shape.effect_call as usize];
-        assert_eq!(
-            effect.registers_before.value(Register::X(0)),
-            BorrowedLoopValue::LoopCarriedArgument(1)
-        );
-        assert_eq!(
-            plan.backedge_argument_role(0),
-            Some(BorrowedLoopValue::CounterMinusOne)
-        );
-        assert_eq!(
-            plan.backedge_argument_role(1),
-            Some(BorrowedLoopValue::EffectResult)
-        );
     }
 }

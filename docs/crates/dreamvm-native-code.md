@@ -51,18 +51,6 @@ plan, layout and complete object before service admission. This metadata
 boundary grants no invocation or default feature forwarding. The scoped
 bridge and its publication qualification remain separate activation gates.
 
-[ADR 0056](../decisions/0056-complete-borrowed-native-loops.md) selects a
-separate `BorrowedNativeLoopAbi34` identity with product tag 7 and definition
-roles 18 through 20. The persistent key requires plan and emitted-layout
-commitments. Its manifest admits only one catalog entry, one loop body and one
-canonical CallExt boundary with the exact local call graph. This identity is
-available only to the owning JIT crate's direct default-off feature; it adds no
-facade forwarding, diagnostic roles, or runtime activation. Fixed prefix
-geometries are 56, 48 and 264 bytes, each aligned to eight bytes, from the
-actual runtime, code and frame prefixes. The manifest enforces those values;
-the producer and loader still bind the emitted layout commitment to the actual
-types and function signatures.
-
 Layer: 5 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## What this crate is
@@ -204,10 +192,8 @@ implemented generation-seal prerequisite without creating a service request.
 - Runtime classification rejects the historical product before concrete
   `AbiHeader` prefix validation. Passive prefix checks preserve historical
   layout compatibility without granting execution authority.
-- Product discriminators 4 through 6 remain unrecognized, while tag 7 names
-  only the accepted ABI 3.4 borrowed-loop product. Manifest role codes 12
-  through 17 remain unknown; roles 18 through 20 belong only to its closed
-  entry/body/CallExt graph.
+- Product discriminators 4 through 7 remain unrecognized. Manifest role
+  codes 12 through 20 remain unknown.
 - Artifact-key-v2 carries the exact product once. Manifest-v1 embeds the
   complete key and remains the sole owner of one `ArtifactAbiRequirements`
   record; the key does not duplicate runtime/code/frame prefix requirements.

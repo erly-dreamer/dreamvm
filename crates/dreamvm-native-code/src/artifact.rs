@@ -527,10 +527,6 @@ enum PersistentProductInputs {
         plan: Fingerprint,
         layout: Fingerprint,
     },
-    BorrowedNativeLoop {
-        plan: Fingerprint,
-        layout: Fingerprint,
-    },
     ExecutionWordInteger {
         reconstruction: Fingerprint,
         layout: Fingerprint,
@@ -609,9 +605,7 @@ impl PersistentArtifactKey {
                 reconstruction,
                 layout,
             } => Ok((reconstruction, layout)),
-            PersistentProductInputs::Legacy
-            | PersistentProductInputs::ScopedTermControl { .. }
-            | PersistentProductInputs::BorrowedNativeLoop { .. } => {
+            PersistentProductInputs::Legacy | PersistentProductInputs::ScopedTermControl { .. } => {
                 Err(PersistentArtifactError::WrongProduct)
             }
         }
@@ -637,43 +631,6 @@ impl PersistentArtifactKey {
                 inputs: PersistentProductInputs::ScopedTermControl { plan, layout },
             }),
             BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
-        }
-    }
-
-    /// Construct a borrowed-loop key with its exact plan and generated-layout
-    /// commitments.
-    ///
-    /// # Errors
-    /// Rejects synthetic source or a different execution product.
-    pub fn try_new_borrowed_native_loop(
-        source: BeamSourceIdentity,
-        dimensions: ArtifactDimensions,
-        plan: Fingerprint,
-        layout: Fingerprint,
-    ) -> Result<Self, PersistentArtifactError> {
-        if dimensions.product != NativeExecutionProduct::BorrowedNativeLoopAbi34 {
-            return Err(PersistentArtifactError::WrongProduct);
-        }
-        match source {
-            BeamSourceIdentity::RawBeam(beam) => Ok(Self {
-                beam,
-                dimensions,
-                inputs: PersistentProductInputs::BorrowedNativeLoop { plan, layout },
-            }),
-            BeamSourceIdentity::Synthetic => Err(PersistentArtifactError::SyntheticSource),
-        }
-    }
-
-    /// Return the borrowed-loop product's plan and generated-layout commitments.
-    ///
-    /// # Errors
-    /// Rejects every other execution product.
-    pub fn borrowed_native_loop_fingerprints(
-        &self,
-    ) -> Result<(Fingerprint, Fingerprint), PersistentArtifactError> {
-        match self.inputs {
-            PersistentProductInputs::BorrowedNativeLoop { plan, layout } => Ok((plan, layout)),
-            _ => Err(PersistentArtifactError::WrongProduct),
         }
     }
 
@@ -712,10 +669,6 @@ impl PersistentArtifactKey {
         out.u8(self.dimensions.product.artifact_discriminant());
         match self.inputs {
             PersistentProductInputs::ScopedTermControl { plan, layout } => {
-                out.fixed(plan.as_bytes());
-                out.fixed(layout.as_bytes());
-            }
-            PersistentProductInputs::BorrowedNativeLoop { plan, layout } => {
                 out.fixed(plan.as_bytes());
                 out.fixed(layout.as_bytes());
             }
@@ -830,12 +783,6 @@ impl PersistentArtifactKey {
         let inputs = match product {
             NativeExecutionProduct::ScopedTermControlAbi30 => {
                 PersistentProductInputs::ScopedTermControl {
-                    plan: Fingerprint::new(decoder.array()?),
-                    layout: Fingerprint::new(decoder.array()?),
-                }
-            }
-            NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
-                PersistentProductInputs::BorrowedNativeLoop {
                     plan: Fingerprint::new(decoder.array()?),
                     layout: Fingerprint::new(decoder.array()?),
                 }
@@ -1396,43 +1343,6 @@ mod tests {
     }
 
     #[test]
-    fn borrowed_loop_key_keeps_plan_and_layout_commitments_distinct() {
-        let mut selected = dimensions(false);
-        selected.product = NativeExecutionProduct::BorrowedNativeLoopAbi34;
-        let plan = Fingerprint::new([0x81; 32]);
-        let layout = Fingerprint::new([0x82; 32]);
-        assert_eq!(
-            PersistentArtifactKey::try_new(fixture_source(), selected.clone()),
-            Err(PersistentArtifactError::RequiredProductFingerprints)
-        );
-        assert_eq!(
-            PersistentArtifactKey::try_new_scoped_term_control(
-                fixture_source(),
-                selected.clone(),
-                plan,
-                layout
-            ),
-            Err(PersistentArtifactError::WrongProduct)
-        );
-        let key = PersistentArtifactKey::try_new_borrowed_native_loop(
-            fixture_source(),
-            selected,
-            plan,
-            layout,
-        )
-        .expect("borrowed product binds both commitments");
-        assert_eq!(key.borrowed_native_loop_fingerprints(), Ok((plan, layout)));
-        assert_eq!(
-            key.scoped_term_control_fingerprints(),
-            Err(PersistentArtifactError::WrongProduct)
-        );
-        assert_eq!(
-            PersistentArtifactKey::decode_canonical(&key.canonical_bytes()),
-            Ok(key)
-        );
-    }
-
-    #[test]
     fn integer_product_key_requires_both_closed_fingerprint_fields() {
         let mut selected_dimensions = dimensions(false);
         selected_dimensions.product = NativeExecutionProduct::ExecutionWordIntegerAbi20;
@@ -1561,7 +1471,7 @@ mod tests {
             Ok(key.clone())
         );
 
-        for tag in [4, 5, 6] {
+        for tag in [4, 5, 6, 7] {
             let mut rejected_product = bytes.clone();
             rejected_product[42] = tag;
             assert_eq!(

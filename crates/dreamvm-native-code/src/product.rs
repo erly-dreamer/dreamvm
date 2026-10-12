@@ -17,9 +17,6 @@ pub enum NativeExecutionProduct {
     /// Scoped canonical term-control product with native ABI 3.0.
     /// Invocation remains gated independently from artifact inspection.
     ScopedTermControlAbi30,
-    /// Complete borrowed native loop product with native ABI 3.4.
-    /// Invocation remains gated independently from artifact inspection.
-    BorrowedNativeLoopAbi34,
 }
 
 impl NativeExecutionProduct {
@@ -31,7 +28,6 @@ impl NativeExecutionProduct {
             Self::LegacyOwningAbi12 => AbiVersion::new(1, 2),
             Self::ExecutionWordIntegerAbi20 => AbiVersion::new(2, 0),
             Self::ScopedTermControlAbi30 => AbiVersion::new(3, 0),
-            Self::BorrowedNativeLoopAbi34 => AbiVersion::new(3, 4),
         }
     }
 
@@ -40,7 +36,6 @@ impl NativeExecutionProduct {
             Self::LegacyOwningAbi12 => Self::LEGACY_OWNING_ABI12_DISCRIMINANT,
             Self::ExecutionWordIntegerAbi20 => 2,
             Self::ScopedTermControlAbi30 => 3,
-            Self::BorrowedNativeLoopAbi34 => 7,
         }
     }
 
@@ -49,7 +44,6 @@ impl NativeExecutionProduct {
             Self::LEGACY_OWNING_ABI12_DISCRIMINANT => Some(Self::LegacyOwningAbi12),
             2 => Some(Self::ExecutionWordIntegerAbi20),
             3 => Some(Self::ScopedTermControlAbi30),
-            7 => Some(Self::BorrowedNativeLoopAbi34),
             _ => None,
         }
     }
@@ -65,8 +59,7 @@ mod tests {
         match product {
             NativeExecutionProduct::LegacyOwningAbi12 => {}
             NativeExecutionProduct::ExecutionWordIntegerAbi20
-            | NativeExecutionProduct::ScopedTermControlAbi30
-            | NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
+            | NativeExecutionProduct::ScopedTermControlAbi30 => {
                 panic!("historical identity changed")
             }
         }
@@ -104,17 +97,6 @@ mod tests {
             None,
             "the rejected ABI 3.3 product remains unrecognized"
         );
-        assert_eq!(
-            NativeExecutionProduct::BorrowedNativeLoopAbi34.abi_version(),
-            AbiVersion::new(3, 4)
-        );
-        assert_eq!(
-            NativeExecutionProduct::BorrowedNativeLoopAbi34.artifact_discriminant(),
-            7
-        );
-        assert_eq!(
-            NativeExecutionProduct::from_artifact_discriminant(7),
-            Some(NativeExecutionProduct::BorrowedNativeLoopAbi34)
-        );
+        assert_eq!(NativeExecutionProduct::from_artifact_discriminant(7), None);
     }
 }

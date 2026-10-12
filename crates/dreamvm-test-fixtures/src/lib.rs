@@ -219,7 +219,6 @@ static FACTORIAL_NO_TYPE_OPT_BEAM: &[u8] = include_bytes!("../fixtures/factorial
 // synchronously wait for a native fiber body to finish.
 static BOOT_ACTION_NATIVE_FIBER_BEAM: &[u8] =
     include_bytes!("../fixtures/boot_action_native_fiber.beam");
-static BORROWED_LOOP_SWAP_BEAM: &[u8] = include_bytes!("../fixtures/borrowed_loop_swap.beam");
 // Fiber process-home resolver callbacks. These deliberately return a pid from
 // a non-pid name so tests cannot pass without executing whereis_name/1.
 static FIBER_VIA_REGISTRY_BEAM: &[u8] = include_bytes!("../fixtures/fiber_via_registry.beam");
@@ -2262,7 +2261,6 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "factorial" => FACTORIAL_BEAM,
         "factorial_no_type_opt" => FACTORIAL_NO_TYPE_OPT_BEAM,
         "boot_action_native_fiber" => BOOT_ACTION_NATIVE_FIBER_BEAM,
-        "borrowed_loop_swap" => BORROWED_LOOP_SWAP_BEAM,
         "fiber_via_registry" => FIBER_VIA_REGISTRY_BEAM,
         "embedded_shutdown_hook" => EMBEDDED_SHUTDOWN_HOOK_BEAM,
         "dreamvm_native_get_state_mailbox" => DREAMVM_NATIVE_GET_STATE_MAILBOX_BEAM,
@@ -2952,7 +2950,6 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "bitstring_badarg",
         "bitstring_predicates",
         "boot_action_native_fiber",
-        "borrowed_loop_swap",
         "bounded_io_parity",
         "bs_float_match",
         "bs_match_fail_restore",
