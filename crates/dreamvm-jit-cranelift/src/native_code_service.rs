@@ -2064,7 +2064,11 @@ impl NativeCodeService {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
-
+        if state.occupied_term_entries == 0 {
+            // No generation or head can be ready while the authoritative term
+            // artifact directory is empty. Skip both directory lookups.
+            return false;
+        }
         let product = dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30;
         let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
         if state.cold_entries[range].iter().flatten().any(|row| {
@@ -2201,21 +2205,23 @@ impl NativeCodeService {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
-        // A complete canonical preparation found no definition in this exact
-        // generation. Other heads cannot make that immutable source eligible.
-        let start = state
-            .cold_entries
-            .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source < source));
-        let end = start
-            + state.cold_entries[start..]
-                .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source == source));
-        if state.cold_entries[start..end].iter().flatten().any(|row| {
-            product == dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
-                && row.product() == product
-                && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
-                && row.generation.matches(callable)
-        }) {
-            return false;
+        if product == dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 {
+            // Integer ABI 2.0 eligibility is source-wide. Other heads cannot
+            // make a complete source refusal eligible, so check its cached
+            // refusal across this source's rows only for that product.
+            let start = state
+                .cold_entries
+                .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source < source));
+            let end = start
+                + state.cold_entries[start..]
+                    .partition_point(|slot| slot.as_ref().is_some_and(|row| row.source == source));
+            if state.cold_entries[start..end].iter().flatten().any(|row| {
+                row.product() == product
+                    && matches!(row.policy, ColdEntryPolicy::NoDefinitions)
+                    && row.generation.matches(callable)
+            }) {
+                return false;
+            }
         }
         let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
         let row_index = state.cold_entries[range.clone()]
@@ -5480,7 +5486,7 @@ mod tests {
 
     #[cfg(all(feature = "execution-word-jit", feature = "scoped-term-control-jit",))]
     #[test]
-    fn cold_term_no_definitions_only_suppresses_its_exact_head() {
+    fn cold_term_refusals_preserve_exact_head_readiness() {
         let mut bifs = BifTable::new();
         bifs.extend_process_bif_resolver();
         let plan = production_plan(&bifs);
@@ -5519,6 +5525,16 @@ mod tests {
         for _ in 0..7 {
             assert!(!service.observe_cold_product_entry(&callable, supported, 2, product,));
         }
+        assert_eq!(lock(&service.inner.state).occupied_term_entries, 0);
+        reset_term_control_head_directory_lookups();
+        for _ in 0..8 {
+            assert!(!service.selected_term_control_entry_ready(&callable, supported, 2));
+        }
+        assert_eq!(
+            term_control_head_directory_lookups(),
+            0,
+            "the empty authoritative term directory is a complete negative"
+        );
         assert!(service.observe_cold_product_entry(&callable, supported, 2, product,));
         {
             let state = lock(&service.inner.state);
@@ -5539,6 +5555,20 @@ mod tests {
                     && row.count == INTEGER_COLD_OBSERVATIONS
             }));
         }
+
+        let request =
+            service.request_term_head(&module, supported, 2, &bifs, declaration(plan.limits()));
+        service.observe_cold_product_result(&callable, supported, 2, &request, product);
+        let waiter = pending(request);
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        reset_term_control_head_directory_lookups();
+        assert!(!service.selected_term_control_entry_ready(&callable, unsupported, 2));
+        assert!(service.selected_term_control_entry_ready(&callable, supported, 2));
+        assert_eq!(
+            term_control_head_directory_lookups(),
+            1,
+            "the exact refusal skips discovery while the published sibling remains ready"
+        );
         drop(callable);
         drop(harness.server);
         service.close();
