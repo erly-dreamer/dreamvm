@@ -9,9 +9,10 @@
 use std::collections::VecDeque;
 
 use dreamvm_ir::{
-    CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, FrameState, FunctionIr, Instruction,
-    InstructionOffset, InstructionReachability, InstructionSource, InstructionSubsite,
-    ModuleAtomIndex, ModuleValue, Operand, Register,
+    CompilerExecutionIr, ControlFlowEdgeKind, DreamModule, ExecutionAction, FrameState,
+    FrameTransfer, FunctionIr, Instruction, InstructionOffset, InstructionReachability,
+    InstructionSource, InstructionSubsite, ModuleAtomIndex, ModuleValue, Operand, Register,
+    XRegisterClobber,
 };
 use dreamvm_term::BifSymbolizer;
 use sha2::{Digest, Sha256};
@@ -550,13 +551,17 @@ fn prepare_plan(
         &source_instructions,
         symbolizer,
     )?;
-    let (registers, tail_arguments, resource_argument) = derive_register_roles(
+    let (registers, tail_arguments, resource_argument, count_argument) = derive_register_roles(
+        &execution,
         canonical_function,
         &sites,
         &source_instructions,
+        &source_ordinals,
+        start,
         entry,
         shape,
     )?;
+    shape.count_argument = count_argument;
     shape.resource_argument = resource_argument;
     for (site, state) in sites.iter_mut().zip(registers) {
         site.registers_before = state.ok_or(PreparedEffectLoopRejection::Initialization)?;
@@ -703,7 +708,6 @@ fn find_shape(
     let mut backedge = None;
     let mut base_return = None;
     let mut entry_guard = None;
-    let mut count_argument = None;
     let mut frame_slots = None;
     let mut effect_count = 0usize;
     let mut return_count = 0usize;
@@ -817,19 +821,18 @@ fn find_shape(
                 Instruction::IsEqExact { a, b, .. },
             ) => {
                 let zero_guard = match (a, b) {
-                    (Operand::Register(Register::X(index)), Operand::Literal(value))
-                    | (Operand::Literal(value), Operand::Register(Register::X(index)))
+                    (Operand::Register(_), Operand::Literal(value))
+                    | (Operand::Literal(value), Operand::Register(_))
                         if **value == ModuleValue::Small(0) =>
                     {
-                        Some(index)
+                        true
                     }
-                    _ => None,
+                    _ => false,
                 };
-                if let Some(argument) = zero_guard {
+                if zero_guard {
                     if entry_guard.replace(site.ordinal).is_some() {
                         return Err(PreparedEffectLoopRejection::Unsupported);
                     }
-                    count_argument = Some(*argument);
                 }
             }
             (_, Instruction::Move { .. })
@@ -853,7 +856,6 @@ fn find_shape(
     let backedge = backedge.ok_or(PreparedEffectLoopRejection::Unsupported)?;
     let base_return = base_return.ok_or(PreparedEffectLoopRejection::Unsupported)?;
     let entry_guard = entry_guard.ok_or(PreparedEffectLoopRejection::Unsupported)?;
-    let count_argument = count_argument.ok_or(PreparedEffectLoopRejection::Unsupported)?;
     if effect_count != 1 || return_count != 1 || function.arity != 2 {
         return Err(PreparedEffectLoopRejection::Unsupported);
     }
@@ -901,7 +903,7 @@ fn find_shape(
         deallocate,
         backedge,
         base_return,
-        count_argument,
+        count_argument: 0,
         resource_argument: 0,
         arity: function.arity,
         frame_slots: frame_slots.ok_or(PreparedEffectLoopRejection::Semantic)?,
@@ -952,15 +954,19 @@ fn reaches(
 }
 
 fn derive_register_roles(
+    execution: &CompilerExecutionIr,
     function: &FunctionIr,
     sites: &[PreparedEffectLoopSite],
     instructions: &[&Instruction],
+    source_ordinals: &[Option<u32>],
+    source_start: usize,
     entry_ordinal: u32,
     shape: PreparedEffectLoopShape,
 ) -> Result<
     (
         Vec<Option<PreparedEffectLoopRegisterState>>,
         Vec<PreparedEffectLoopValue>,
+        u16,
         u16,
     ),
     PreparedEffectLoopRejection,
@@ -983,11 +989,16 @@ fn derive_register_roles(
     }
     let entry_site =
         usize::try_from(entry_ordinal).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
-    states[entry_site] = Some(entry);
+    let entry_initialized = sites
+        .get(entry_site)
+        .ok_or(PreparedEffectLoopRejection::Semantic)?
+        .initialized;
+    states[entry_site] = Some(restrict_initialized(entry, entry_initialized));
     let mut pending = VecDeque::from([entry_ordinal]);
     let mut work = 0usize;
     let mut tail_arguments = None;
     let mut resource_argument = None;
+    let mut count_argument = None;
     while let Some(ordinal) = pending.pop_front() {
         work = work
             .checked_add(1)
@@ -1003,6 +1014,10 @@ fn derive_register_roles(
         let instruction = *instructions
             .get(index)
             .ok_or(PreparedEffectLoopRejection::Semantic)?;
+        if ordinal == shape.entry_guard {
+            let argument = zero_guard_argument(&before, instruction)?;
+            count_argument = Some(argument);
+        }
         if ordinal == shape.effect_call {
             let resource = before
                 .value(Register::X(0))
@@ -1017,41 +1032,8 @@ fn derive_register_roles(
                 return Err(PreparedEffectLoopRejection::Unsupported);
             }
         }
-        let mut after = before;
-        match instruction {
-            Instruction::Move { src, dst } => {
-                let role = role_for_operand(&before, src)?;
-                after.set(*dst, Some(role));
-            }
-            Instruction::Allocate { stack_need, .. } => {
-                for slot in 0..*stack_need {
-                    after.set(Register::Y(slot), Some(PreparedEffectLoopValue::Nil));
-                }
-            }
-            Instruction::CallExt { .. } => {
-                after.set(Register::X(0), Some(PreparedEffectLoopValue::EffectResult));
-            }
-            Instruction::GcBif2 { a, b, dst, .. } => {
-                let left = role_for_operand(&before, a)?;
-                if !matches!(
-                    role_for_operand(&before, b)?,
-                    PreparedEffectLoopValue::Small(1)
-                ) {
-                    return Err(PreparedEffectLoopRejection::Unsupported);
-                }
-                let PreparedEffectLoopValue::Argument(argument) = left else {
-                    return Err(PreparedEffectLoopRejection::Unsupported);
-                };
-                if argument != shape.count_argument {
-                    return Err(PreparedEffectLoopRejection::Unsupported);
-                }
-                after.set(
-                    *dst,
-                    Some(PreparedEffectLoopValue::CounterMinusOne(argument)),
-                );
-            }
-            Instruction::Deallocate { n } => after.clear_y(*n),
-            Instruction::CallOnly { arity, .. } if ordinal == shape.backedge => {
+        if ordinal == shape.backedge {
+            if let Instruction::CallOnly { arity, .. } = instruction {
                 if *arity != function.arity {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
@@ -1073,12 +1055,9 @@ fn derive_register_roles(
                             .ok_or(PreparedEffectLoopRejection::Initialization)?,
                     );
                 }
-                let count = transferred.get(shape.count_argument as usize).copied();
-                if count
-                    != Some(PreparedEffectLoopValue::CounterMinusOne(
-                        shape.count_argument,
-                    ))
-                {
+                let count_argument = count_argument.ok_or(PreparedEffectLoopRejection::Semantic)?;
+                let count = transferred.get(count_argument as usize).copied();
+                if count != Some(PreparedEffectLoopValue::CounterMinusOne(count_argument)) {
                     return Err(PreparedEffectLoopRejection::Unsupported);
                 }
                 let resource = resource_argument.ok_or(PreparedEffectLoopRejection::Unsupported)?;
@@ -1096,53 +1075,49 @@ fn derive_register_roles(
                 tail_arguments = Some(transferred);
                 continue;
             }
-            _ => {}
+            return Err(PreparedEffectLoopRejection::Semantic);
         }
-        let mut propagate = |target: Option<PreparedEffectLoopTarget>,
-                             next: PreparedEffectLoopRegisterState|
-         -> Result<(), PreparedEffectLoopRejection> {
-            let Some(PreparedEffectLoopTarget::Site(target)) = target else {
-                return Ok(());
+
+        let node = execution
+            .instruction(site.source.offset)
+            .ok_or(PreparedEffectLoopRejection::Semantic)?;
+        let mut saw_action = false;
+        for action in node.actions() {
+            saw_action = true;
+            if action.source.source() != site.source
+                || action.source.subsite() != InstructionSubsite::Instruction
+            {
+                return Err(PreparedEffectLoopRejection::Semantic);
+            }
+            let Some(target) = action.target else {
+                continue;
             };
-            if target == entry_ordinal {
-                if ordinal != shape.backedge {
-                    return Err(PreparedEffectLoopRejection::Unsupported);
-                }
-                return Ok(());
+            if target.function() != execution.source {
+                continue;
             }
-            let target_index =
-                usize::try_from(target).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
-            let slot = states
-                .get_mut(target_index)
+            if target.subsite() != InstructionSubsite::Instruction {
+                return Err(PreparedEffectLoopRejection::Unsupported);
+            }
+            let target_local = target
+                .offset()
+                .index()
+                .checked_sub(source_start)
                 .ok_or(PreparedEffectLoopRejection::Semantic)?;
-            match slot {
-                Some(existing) if *existing != next => {
-                    Err(PreparedEffectLoopRejection::Unsupported)
-                }
-                Some(_) => Ok(()),
-                None => {
-                    *slot = Some(next);
-                    pending.push_back(target);
-                    Ok(())
-                }
+            let target_ordinal = source_ordinals
+                .get(target_local)
+                .and_then(|ordinal| *ordinal)
+                .ok_or(PreparedEffectLoopRejection::Semantic)?;
+            if target_ordinal == entry_ordinal {
+                return Err(PreparedEffectLoopRejection::Unsupported);
             }
-        };
-        if matches!(instruction, Instruction::GcBif2 { .. }) {
-            propagate(site.success, after)?;
-            propagate(site.failure, before)?;
-        } else if matches!(
-            instruction,
-            Instruction::IsEqExact { .. }
-                | Instruction::IsInteger { .. }
-                | Instruction::IsGe { .. }
-                | Instruction::IsLt { .. }
-        ) {
-            propagate(site.success, before)?;
-            propagate(site.failure, before)?;
-        } else {
-            propagate(site.success, after)?;
-            if site.failure.is_some() {
-                propagate(site.failure, before)?;
+            let next = transfer_register_roles(&before, instruction, action, count_argument)?;
+            propagate_register_roles(target_ordinal, next, sites, &mut states, &mut pending)?;
+        }
+        if !saw_action && ordinal != shape.base_return {
+            // A source exit is valid only when the shape or its exact action
+            // graph already gives it terminal meaning.
+            if !matches!(site.operation, PreparedEffectLoopOperation::Return) {
+                return Err(PreparedEffectLoopRejection::Unsupported);
             }
         }
     }
@@ -1159,7 +1134,171 @@ fn derive_register_roles(
         states,
         tail_arguments,
         resource_argument.ok_or(PreparedEffectLoopRejection::Unsupported)?,
+        count_argument.ok_or(PreparedEffectLoopRejection::Unsupported)?,
     ))
+}
+
+fn zero_guard_argument(
+    state: &PreparedEffectLoopRegisterState,
+    instruction: &Instruction,
+) -> Result<u16, PreparedEffectLoopRejection> {
+    let Instruction::IsEqExact { a, b, .. } = instruction else {
+        return Err(PreparedEffectLoopRejection::Semantic);
+    };
+    let register = match (a, b) {
+        (Operand::Register(register), Operand::Literal(value))
+        | (Operand::Literal(value), Operand::Register(register))
+            if **value == ModuleValue::Small(0) =>
+        {
+            *register
+        }
+        _ => return Err(PreparedEffectLoopRejection::Unsupported),
+    };
+    match role_for_operand(state, &Operand::Register(register))? {
+        PreparedEffectLoopValue::Argument(argument) => Ok(argument),
+        _ => Err(PreparedEffectLoopRejection::Unsupported),
+    }
+}
+
+fn transfer_register_roles(
+    before: &PreparedEffectLoopRegisterState,
+    instruction: &Instruction,
+    action: &ExecutionAction,
+    count_argument: Option<u16>,
+) -> Result<PreparedEffectLoopRegisterState, PreparedEffectLoopRejection> {
+    let mut after = *before;
+    if let XRegisterClobber::From(first) = action.transfer.x_clobber {
+        for index in usize::try_from(first).unwrap_or(usize::MAX)..X_REGISTER_LIMIT {
+            after.set(Register::X(index as u16), None);
+        }
+    }
+    match &action.transfer.frame {
+        FrameTransfer::Preserve => {}
+        FrameTransfer::Open { slots } if *slots as usize <= Y_REGISTER_LIMIT => {
+            after.clear_y(Y_REGISTER_LIMIT as u16);
+        }
+        FrameTransfer::Close { slots } if *slots as usize <= Y_REGISTER_LIMIT => {
+            after.clear_y(Y_REGISTER_LIMIT as u16);
+        }
+        FrameTransfer::Open { .. }
+        | FrameTransfer::Close { .. }
+        | FrameTransfer::Trim { .. }
+        | FrameTransfer::Restore(_)
+        | FrameTransfer::ProofDependent { .. } => {
+            return Err(PreparedEffectLoopRejection::Unsupported);
+        }
+    }
+    for destination in action.transfer.term_definitions() {
+        if !after.set(*destination, None) {
+            return Err(PreparedEffectLoopRejection::Unsupported);
+        }
+    }
+    match instruction {
+        Instruction::Move { src, dst } => {
+            if action.transfer.term_definitions().contains(dst) {
+                if !after.set(*dst, Some(role_for_operand(before, src)?)) {
+                    return Err(PreparedEffectLoopRejection::Unsupported);
+                }
+            }
+        }
+        Instruction::CallExt { .. } => {
+            if !action.transfer.term_definitions().contains(&Register::X(0)) {
+                return Err(PreparedEffectLoopRejection::Unsupported);
+            }
+            for destination in action.transfer.term_definitions() {
+                if *destination != Register::X(0) {
+                    return Err(PreparedEffectLoopRejection::Unsupported);
+                }
+                if !after.set(*destination, Some(PreparedEffectLoopValue::EffectResult)) {
+                    return Err(PreparedEffectLoopRejection::Unsupported);
+                }
+            }
+        }
+        Instruction::GcBif2 { a, b, dst, .. } => {
+            let count_argument = count_argument.ok_or(PreparedEffectLoopRejection::Semantic)?;
+            if role_for_operand(before, a)? != PreparedEffectLoopValue::Argument(count_argument)
+                || role_for_operand(before, b)? != PreparedEffectLoopValue::Small(1)
+            {
+                return Err(PreparedEffectLoopRejection::Unsupported);
+            }
+            match action.transfer.term_definitions() {
+                [] => {}
+                [definition] if definition == dst => {
+                    if !after.set(
+                        *dst,
+                        Some(PreparedEffectLoopValue::CounterMinusOne(count_argument)),
+                    ) {
+                        return Err(PreparedEffectLoopRejection::Unsupported);
+                    }
+                }
+                _ => return Err(PreparedEffectLoopRejection::Unsupported),
+            }
+        }
+        Instruction::Allocate { .. } | Instruction::Deallocate { .. } => {}
+        Instruction::FuncInfo { .. }
+        | Instruction::Label { .. }
+        | Instruction::Line { .. }
+        | Instruction::DebugLine { .. }
+        | Instruction::IsEqExact { .. }
+        | Instruction::IsInteger { .. }
+        | Instruction::IsGe { .. }
+        | Instruction::IsLt { .. }
+        | Instruction::Jump { .. }
+        | Instruction::Return => {
+            if !action.transfer.term_definitions().is_empty() {
+                return Err(PreparedEffectLoopRejection::Unsupported);
+            }
+        }
+        Instruction::CallOnly { .. } => return Err(PreparedEffectLoopRejection::Unsupported),
+        _ => return Err(PreparedEffectLoopRejection::Unsupported),
+    }
+    Ok(after)
+}
+
+fn propagate_register_roles(
+    target: u32,
+    state: PreparedEffectLoopRegisterState,
+    sites: &[PreparedEffectLoopSite],
+    states: &mut [Option<PreparedEffectLoopRegisterState>],
+    pending: &mut VecDeque<u32>,
+) -> Result<(), PreparedEffectLoopRejection> {
+    let target_index =
+        usize::try_from(target).map_err(|_| PreparedEffectLoopRejection::Semantic)?;
+    let target_site = sites
+        .get(target_index)
+        .ok_or(PreparedEffectLoopRejection::Semantic)?;
+    let state = restrict_initialized(state, target_site.initialized);
+    let slot = states
+        .get_mut(target_index)
+        .ok_or(PreparedEffectLoopRejection::Semantic)?;
+    match slot {
+        Some(existing) if *existing != state => Err(PreparedEffectLoopRejection::Unsupported),
+        Some(_) => Ok(()),
+        None => {
+            *slot = Some(state);
+            pending.push_back(target);
+            Ok(())
+        }
+    }
+}
+
+fn restrict_initialized(
+    mut state: PreparedEffectLoopRegisterState,
+    initialized: InitializedIntegerWords,
+) -> PreparedEffectLoopRegisterState {
+    for index in 0..X_REGISTER_LIMIT {
+        let register = Register::X(index as u16);
+        if !initialized.contains(register) {
+            state.set(register, None);
+        }
+    }
+    for index in 0..Y_REGISTER_LIMIT {
+        let register = Register::Y(index as u16);
+        if !initialized.contains(register) {
+            state.set(register, None);
+        }
+    }
+    state
 }
 
 fn role_for_operand(
@@ -1197,7 +1336,8 @@ fn validate_resource_root_recipe(
     if resource_argument != shape.resource_argument {
         return Err(PreparedEffectLoopRejection::Unsupported);
     }
-    let before_call_registers = root_register_mask(&call.registers_before, resource_argument);
+    let before_call_registers =
+        root_register_mask(&call.registers_before, call.initialized, resource_argument);
     if before_call_registers == 0 {
         return Err(PreparedEffectLoopRejection::Unsupported);
     }
@@ -1210,14 +1350,19 @@ fn validate_resource_root_recipe(
     let successor = sites
         .get(successor_ordinal as usize)
         .ok_or(PreparedEffectLoopRejection::Semantic)?;
-    let after_call_registers = root_register_mask(&successor.registers_before, resource_argument);
+    let after_call_registers = root_register_mask(
+        &successor.registers_before,
+        successor.initialized,
+        resource_argument,
+    );
     if after_call_registers == 0 {
         return Err(PreparedEffectLoopRejection::Unsupported);
     }
     let tail = sites
         .get(shape.backedge as usize)
         .ok_or(PreparedEffectLoopRejection::Semantic)?;
-    let before_tail_registers = root_register_mask(&tail.registers_before, resource_argument);
+    let before_tail_registers =
+        root_register_mask(&tail.registers_before, tail.initialized, resource_argument);
     if before_tail_registers == 0 {
         return Err(PreparedEffectLoopRejection::Unsupported);
     }
@@ -1228,6 +1373,7 @@ fn validate_resource_root_recipe(
         if !site
             .registers_before
             .resource_is_present(PreparedEffectLoopValue::Argument(resource_argument))
+            || !register_state_has_initialized_root(site, resource_argument)
         {
             return Err(PreparedEffectLoopRejection::Unsupported);
         }
@@ -1248,20 +1394,31 @@ fn validate_resource_root_recipe(
     })
 }
 
-fn root_register_mask(state: &PreparedEffectLoopRegisterState, argument: u16) -> u32 {
+fn root_register_mask(
+    state: &PreparedEffectLoopRegisterState,
+    initialized: InitializedIntegerWords,
+    argument: u16,
+) -> u32 {
     let wanted = PreparedEffectLoopValue::Argument(argument);
     let mut mask = 0u32;
     for index in 0..X_REGISTER_LIMIT {
-        if state.values[index] == Some(wanted) {
+        let register = Register::X(index as u16);
+        if initialized.contains(register) && state.values[index] == Some(wanted) {
             mask |= 1u32 << index;
         }
     }
     for index in 0..Y_REGISTER_LIMIT {
-        if state.values[X_REGISTER_LIMIT + index] == Some(wanted) {
+        let register = Register::Y(index as u16);
+        if initialized.contains(register) && state.values[X_REGISTER_LIMIT + index] == Some(wanted)
+        {
             mask |= 1u32 << (X_REGISTER_LIMIT + index);
         }
     }
     mask
+}
+
+fn register_state_has_initialized_root(site: &PreparedEffectLoopSite, argument: u16) -> bool {
+    root_register_mask(&site.registers_before, site.initialized, argument) != 0
 }
 
 fn prepared_effect_loop_fingerprint(

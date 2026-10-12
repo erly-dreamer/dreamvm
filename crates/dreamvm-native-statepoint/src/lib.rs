@@ -3605,7 +3605,7 @@ mod tests {
     use dreamvm_bif_erlang::BifTable;
     use dreamvm_ir::{
         BsMatchProofGap, DreamModule, FrameState, FrameTransfer, Instruction, InternalSiteProofGap,
-        ModuleValue, Operand, Register, lower,
+        Operand, Register, lower,
     };
     use dreamvm_loader::parse_beam;
 
@@ -4914,6 +4914,7 @@ mod tests {
         assert_eq!(roots.tail_argument, 0);
         assert_ne!(roots.before_call_registers, 0);
         assert_ne!(roots.after_call_registers, 0);
+        assert_eq!(roots.after_call_registers & (1 << 0), 0);
         assert_ne!(roots.before_tail_registers, 0);
         assert_eq!(roots.call_frame, FrameState::Open { slots: 2 });
         assert_eq!(roots.after_call_frame, FrameState::Open { slots: 2 });

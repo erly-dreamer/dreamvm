@@ -1012,6 +1012,10 @@ impl ArtifactManifest {
     }
 
     fn validate_scoped_product_graph(&self) -> Result<(), ArtifactManifestError> {
+        let prepared_effect_product = matches!(
+            self.key.dimensions().product,
+            crate::NativeExecutionProduct::PreparedBifEffectLoopAbi21
+        );
         let scoped_role = |role| {
             matches!(
                 role,
@@ -1123,7 +1127,13 @@ impl ArtifactManifest {
                 return Err(graph_error.clone());
             }
         }
-        if entry_calls != 1 || body_calls == 0 {
+        if entry_calls != 1
+            || if prepared_effect_product {
+                body_calls != 1
+            } else {
+                body_calls == 0
+            }
+        {
             return Err(graph_error);
         }
         if let Some(expected_layouts) = fixed_layouts {
@@ -1848,6 +1858,99 @@ mod tests {
         )
     }
 
+    fn prepared_effect_manifest(
+        body_callouts: usize,
+    ) -> Result<ArtifactManifest, ArtifactManifestError> {
+        let mut dimensions = key().dimensions().clone();
+        dimensions.product = crate::NativeExecutionProduct::PreparedBifEffectLoopAbi21;
+        let plan = Fingerprint::new([0x41; 32]);
+        let layout = Fingerprint::new([0x42; 32]);
+        let prepared_key = PersistentArtifactKey::try_new_prepared_bif_effect_loop(
+            fixture_source(),
+            dimensions,
+            plan,
+            layout,
+        )
+        .expect("prepared-effect product key has closed commitments");
+
+        let version = crate::NativeExecutionProduct::PreparedBifEffectLoopAbi21.abi_version();
+        let prepared_abi = ArtifactAbiRequirements::new(
+            AbiRequirement {
+                kind: AbiKind::RUNTIME_CTX,
+                minimum_version: version,
+                minimum_layout: AbiLayout::new(48, 8),
+            },
+            AbiRequirement {
+                kind: AbiKind::CODE_CTX,
+                minimum_version: version,
+                minimum_layout: AbiLayout::new(24, 4),
+            },
+            AbiRequirement {
+                kind: AbiKind::NATIVE_FRAME,
+                minimum_version: version,
+                minimum_layout: AbiLayout::new(96, 8),
+            },
+            HELPER_CATALOG_VERSION,
+            NativeHelper::COUNT as u32,
+        );
+        let entry = NativeFunctionIdentity::new(2, NativeFunctionRole::PreparedBifEffectLoopEntry);
+        let body = NativeFunctionIdentity::new(2, NativeFunctionRole::PreparedBifEffectLoopBody);
+        let callout = NativeFunctionIdentity::new(2, NativeFunctionRole::PreparedBifEffectCallout);
+        let mut relocations = vec![ArtifactRelocation::new(
+            entry,
+            4,
+            body,
+            ArtifactRelocationKind::Relative,
+            ArtifactRelocationEncoding::X86Branch,
+            32,
+            -4,
+        )];
+        for index in 0..body_callouts {
+            relocations.push(ArtifactRelocation::new(
+                body,
+                8 + (u64::try_from(index).expect("small test index") * 8),
+                callout,
+                ArtifactRelocationKind::Relative,
+                ArtifactRelocationEncoding::X86Branch,
+                32,
+                -4,
+            ));
+        }
+        ArtifactManifest::try_new(
+            prepared_key,
+            ArtifactObjectIdentity::from_bytes(b"prepared-effect-object"),
+            prepared_abi,
+            vec![
+                ArtifactDefinition::new(
+                    entry,
+                    ArtifactDefinitionLinkage::CatalogEntry,
+                    ArtifactCallConvention::SystemV,
+                    32,
+                    vec![body],
+                    Vec::new(),
+                ),
+                ArtifactDefinition::new(
+                    body,
+                    ArtifactDefinitionLinkage::InternalBody,
+                    ArtifactCallConvention::SystemV,
+                    32,
+                    vec![callout],
+                    Vec::new(),
+                ),
+                ArtifactDefinition::new(
+                    callout,
+                    ArtifactDefinitionLinkage::InternalBody,
+                    ArtifactCallConvention::SystemV,
+                    16,
+                    Vec::new(),
+                    Vec::new(),
+                ),
+            ],
+            Vec::new(),
+            relocations,
+        )
+    }
+
     fn identities() -> (NativeFunctionIdentity, NativeFunctionIdentity) {
         (
             NativeFunctionIdentity::new(2, NativeFunctionRole::Entry),
@@ -2098,6 +2201,15 @@ mod tests {
                 Vec::new(),
             ),
             Err(ArtifactManifestError::RejectedEntryDefined { .. })
+        ));
+    }
+
+    #[test]
+    fn prepared_effect_graph_requires_one_body_callout_edge() {
+        assert!(prepared_effect_manifest(1).is_ok());
+        assert!(matches!(
+            prepared_effect_manifest(2),
+            Err(ArtifactManifestError::PreparedEffectLoopProductGraph)
         ));
     }
 
