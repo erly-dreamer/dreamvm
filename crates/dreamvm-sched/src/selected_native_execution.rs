@@ -206,7 +206,7 @@ impl<'store> SelectedNativeRunLease<'store> {
         let environment = &self.environment;
         let term_lease = self.term_lease;
         let identity_domain = self.identity_domain;
-        let zero_charge_lexical_root_admissions =
+        let mut zero_charge_lexical_root_admissions =
             &mut *self.zero_charge_lexical_root_admissions;
         self.lease
             .with_active_beam(|scope| {
