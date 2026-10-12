@@ -728,7 +728,11 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         })?
     }
 
-    fn observed_code_epoch(&mut self) -> Result<u64, NativeLocalCallEntryRefusal> {
+    /// Read the code epoch observed by the original entry instruction.
+    ///
+    /// The generated code keeps this observation fixed for its bounded run and
+    /// compares the live process epoch before each source effect.
+    pub fn observed_code_epoch(&mut self) -> Result<u64, NativeLocalCallEntryRefusal> {
         self.loan.original.with_process(|process| {
             process
                 .native_local_call
