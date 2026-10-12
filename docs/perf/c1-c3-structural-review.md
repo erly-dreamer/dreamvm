@@ -611,96 +611,57 @@ grouped candidate added to it but did not remove canonical per-operation
 dispatch. This source-observed call chain is not a measured explanation of
 either regression.
 
-#### Deferred mixed scalar and compound loop hypothesis
+#### Proposed mixed scalar and canonical CallExt region
 
-A distinct candidate could keep one proven `Small` loop value in generated
-SSA while the compound accumulator remains only in canonical X/Y. Store the
-scalar at each original callback or exit, then reload it only after successful
-completion. Start with the existing `callext_bif_loop:run/2` source plan, with
-no new opcode family or term-word bank. Reuse only the existing arithmetic
-and comparison emitters in
-[`integer_body.rs`](../../crates/dreamvm-jit-cranelift/src/execution_word_lowering/integer_body.rs):
-they currently assume scalar X0/X1/Y0 and do not provide the mixed root
-contract. ABI 3's per-site thunk receipts and lack of scalar-frame publication
-also require a fresh private product contract.
+[ADR 0055](../decisions/0055-mixed-scalar-canonical-callext-regions.md) proposes
+a fresh product contract. It does not restore the rejected ABI 3.1 or 3.2
+products. The target is the existing mixed source shape in
+`callext_bif_loop:run/2` and `subsys_counters:add_loop/2`: generated Small
+control and decrement work, compound values in canonical X/Y, one canonical
+CallExt per iteration, and an exact same-function tail edge. The candidate
+must execute that whole region under the original RunLease. A loop that
+returns through the interpreter for each iteration or merely replaces the
+per-site thunk while retaining the same callback boundary is not the proposed
+cut.
 
-Keep `Allocate`, `Move`, `Deallocate`, `CallExt`, `CallOnly` and `Return` on
-their original canonical paths. CallExt and its adjacent CallOnly remain
-separate source sites; adjacency does not make them atomic. Every site keeps
-its exact debit and poll. Integer reduction and epoch polling alone do not
-preserve the term loop's slot-step cap, allocation-pressure check, latency
-yield strategy, or canonical dispatch boundaries for collection, signals and
-effects. Store the exact scalar and source before callbacks or exits, reload
-only after successful completion, and return Pending, handoff, deopt, yield or
-interrupt through original custody without continuing generated code.
+The generated body may retain only proven Small values in SSA. It must
+synchronize them to original physical slots before callbacks and exits. The
+source plan proves initialization, X/Y coordinates, physical Allocate/Move/
+Deallocate transitions and the exact tail backedge. Every original source
+keeps its debit, poll, step bound, latency and allocation-pressure behavior.
+CallExt still uses the original Dispatcher for target selection, trace,
+interception, breakpoint, generation and post-call owner checks. Only an exact
+Completed successor can continue the same generated invocation. Pending,
+yield, signal, deopt, epoch change and terminal results exit once through
+original custody. Unsupported work refuses before effects; a completed BIF is
+never replayed after settlement refusal.
 
-The real three-iteration fixture law proves result, CallExt debits and guard
-failure. It does not prove generated activity on the maintained row, a
-charged-call stop before CallOnly without effect replay, Pending settlement,
-dynamic trace/intercept/epoch gates, or a moving accumulator across collection
-and resume. Y0 is a `Small` integer in this fixture, so this scope does not
-require a compound Y-root case. Defer a private experiment until the pending
-ETF screen completes. If opened, require generated-activity proof, at least
-20% paired CPU improvement on the five-million row, and no regression on
-affected maintained controls. Stop on the first failed required law or gate.
-The 3.25x and 3.11x whole-row regressions do not attribute cost to helper
-crossings.
+The current stateless BIF path already creates one `BifArgs` for cost and
+body, and `stateless_vacant` already supplies reusable allocation-only call
+storage. The proposed additional cut is a generic immutable term-reader loan
+over that BIF's `BifCostFn` and selected body callback, reading the original
+live X arguments. It ends before settlement, result installation, full
+dispatch postlude, collection or handoff. It copies no argument words and
+adds no owner ledger. This is a structural hypothesis; existing whole-row
+profiles do not isolate the current reader opens or attribute a likely gain
+to this boundary.
 
-Do not enlarge the operation inventory or isolate the three `Move` sites as
-the next intervention. Any future grouped candidate must bind immutable
-source and selected BIF service qualification once for a complete loop under
-the original loan and reduce crossings across each semantic run. It must
-retain per-operation debit and polls, the BIF body's per-call cost, dynamic
-trace, interception, breakpoint and epoch gates, owner checks, and after-effect
-custody. No speed estimate follows from this design criterion. The scoped ABI
-3 remains a private, default-off enabling core; the rejected grouped trial
-does not promote it.
-
-Cold term entry in the surviving private ABI 3 core runs against the original
-Dispatcher and slot `ProcessBifCtx`.
-It borrows the process heap and `ResidentOps` for each term operation, then
-releases those borrows before BIF services run. Dispatcher ownership, ordered
-preflight, callback attribution and scheduler settlement remain on their
-existing paths. The focused laws qualify bounded completion, handoff and a
-three-iteration generated loop, but do not qualify collection or suspension.
-The original lender owns X/Y and frame roots and performs destination writes.
-Pending, exception, trap, yield and other retained outcomes leave through the
-existing one-shot terminal after borrower restoration, with exact source and
-paid phase. A committed effect is never replayed. No term words cross the
-native ABI, and no heap loan survives suspension.
-
-The surviving generic loop admits the pinned `callext_bif_loop:run/2` shape:
-`IsInteger`, `IsGe`, `GcBif2` decrement, `Allocate 1`, moves through Y0,
-non-tail `CallExt erlang:'++'/2`, and the lowered atomic `Deallocate 1` plus
-`CallOnly` self-tail edge. The source plan admits these operations,
-frames of at most one slot, and only the provenance-qualified same-function
-backedge. The bounded real-fixture law exercises that loop. Grouped operation
-spans are deleted. Reuse the
-[existing `IntegerRecursionInitialization` proof](../../crates/dreamvm-native-statepoint/src/integer_recursion_initialization.rs)
-and the [lowered `call_last` provenance law](../../crates/dreamvm-ir/tests/lower_tests.rs)
-rather than adding parallel initialization or lowering authorities.
-
-Further qualification must preserve live X/Y roots through collection and
-suspension, the decrement-error path, and charge and poll each source
-operation and selected BIF cost exactly once. In this fixture Y0 holds the
-decremented small integer, while the heap accumulator is in X0 at the BIF
-poll and X1 at the tail poll. The short loop law therefore does not prove a
-moving heap value in Y0. The retained real guard-failure case covers the
-`function_clause` path.
-Bind immutable source and selected-BIF qualification once per original loan,
-while retaining dynamic trace, intercept, breakpoint, and epoch checks on
-every `CallExt`. The self-tail edge must preserve lowered deallocate/call
-provenance and return to the same loan without per-iteration Task entry or
-rebinding. The retained law proves three repeated executions, exact result,
-CallExt debit count, one generated invocation and guard-failure handoff. It
-does not prove root movement or no replay across collection and suspension.
-The first same-source 5-million-iteration counter screen completed on
-2026-10-11 and regressed median paired whole-command task-clock by 225.25%.
-The post-binding grouped-operation screen regressed it by 211.45%, failing ADR
-0054's 20% improvement gate. The maintained 200-million-iteration row was not
-run. The bounded zero-slot completion and handoff law also passed, but no
-product performance claim or promotion follows from either regression.
-Historical loss identifies missing capability, not recoverable CPU share.
+The retained three-iteration law proves result, CallExt debit and guard
+failure, but not generated activity on maintained rows, moving X/Y roots,
+collection, suspension, once-only effect custody or a compound Y-root. The
+scoped ABI 3.0 five-million counter row regressed paired task-clock by
+225.25%; its later grouped-operation and source-binding trial regressed by
+211.45% ([first screen](runs/c1-c3-broader-runtime-2026-10-11.md#scoped-term-control-loop-screen-2026-10-11),
+[grouped screen](runs/c1-c3-broader-runtime-2026-10-11.md#grouped-operation-and-source-binding-screen-2026-10-11)).
+The separate ABI 3.1 maintained counter row improved task-clock by about
+2.2%, below the 20% gate, and did not establish generated activity on the
+full row. ABI 3.2 failed at the X1-to-Y0 move before observing a selected
+`counters:add/3` call and has no CPU result. None qualifies or estimates this
+distinct proposal. Reuse the existing real fixtures, pinned-OTP oracles and
+complete-row harness. Require actual activity, physical frame/root,
+exact-successor and once-only handoff proof, then at least 20% paired CPU
+improvement on the target rows with no affected regression. Stop at the first
+failed semantic law or gate. The broader performance goal remains open.
 
 ### P1: construction and import lack a uniform inexpensive success path
 

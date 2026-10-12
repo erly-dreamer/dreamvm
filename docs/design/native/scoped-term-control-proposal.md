@@ -25,6 +25,47 @@ artifact and binding owner, and the resident Store remains the process and
 RunLease authority. A generated block chooses control flow. It does not
 acquire a heap, collect, resolve a generation or execute a BIF independently.
 
+## Proposed mixed scalar and CallExt region
+
+[ADR 0055](../../decisions/0055-mixed-scalar-canonical-callext-regions.md) is
+proposed, not accepted. It describes a fresh product contract after the
+rejected ABI 3.1 and 3.2 experiments. It does not restore their code or
+product identities. The proposed product keeps proven `Small` loop state in
+generated SSA while compound values remain in the original canonical X/Y
+registers and frame. Source-qualified Small arithmetic and comparisons may
+take the exact source CFG edges. Unsupported types, checked overflow and
+unsupported operations exit before the exact original source for ordinary
+interpretation.
+
+The source plan must prove initialization, register coordinates, physical
+frame transitions and the exact same-function tail edge. Before a callback
+or exit, generated scalar state is synchronized with its original canonical
+slot. Only an exact canonical `Completed` CallExt successor with the same
+owner and generation can continue the same generated invocation. Original
+`Allocate`, `Move`, `Deallocate`, `CallExt`, `CallOnly` and Return semantics
+remain under the canonical lender. Every source retains its debit, poll,
+slot-step bound, latency policy, allocation-pressure check and epoch
+observation. The full X/Y inventory remains authoritative at collection and
+handoff. No raw term word or register pointer crosses the generated ABI.
+
+For an eligible stateless BIF, the proposed reader loan covers its canonical
+cost callback and selected body callback over the original live X arguments.
+It ends when the callback returns its staged result, before settlement,
+result installation, full dispatch postlude, collection or handoff. Canonical
+CallExt qualification, trace and interception remain outside the loan. The
+existing `stateless_vacant` owner and storage path is reused; this proposal
+does not remove its allocations or create another owner ledger. A BIF that
+has run is never retried through interpreter fallback. Pending and other
+non-completed outcomes leave through the existing one-shot custody path.
+
+The proposed ABI is a new identity, not an extension of ABI 3.0's
+per-operation graph or the deleted ABI 3.2 graph. Its artifact key, roles,
+layout and source fingerprint must be joined from their actual owning types
+before admission. It remains behind the direct default-off JIT feature.
+Actual generated activity, frame/root transitions, exact-once callback
+handoff and complete maintained-row CPU measurements are still required; the
+proposal makes no speed claim.
+
 ## Entry and helper ABI
 
 ADR 0054 assigns the distinct product discriminator, ABI version, source plan
