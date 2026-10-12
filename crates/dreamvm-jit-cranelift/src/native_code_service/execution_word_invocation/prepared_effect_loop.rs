@@ -140,8 +140,21 @@ pub(crate) fn invoke<'borrow, 'scope, 'loan, 'dispatch, 'heap, 'plan, 'brand>(
         entry(&runtime as *const _ as *mut _, &code, &mut frame)
     };
 
-    let outcome = callout_context.outcome.take();
+    let mut outcome = callout_context.outcome.take();
     let panic = callout_context.panic.take();
+    let status = if panic.is_some() {
+        // Never let a framework panic look like a successful internal
+        // continuation, even if the generated artifact returned zero.
+        PROTOCOL_FAILURE
+    } else if status == CONTINUE || outcome.is_none() {
+        // The body returns only after a typed owner terminal. Zero is reserved
+        // for a callback that is continuing inside the body, and every
+        // nonzero return must have terminal custody already captured.
+        outcome = Some(NativePreparedEffectLoopCalloutOutcome::ProtocolFailure);
+        PROTOCOL_FAILURE
+    } else {
+        status
+    };
     let result = PreparedEffectLoopInvocationResult {
         status,
         outcome,
