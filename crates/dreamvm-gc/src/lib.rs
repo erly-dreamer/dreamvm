@@ -198,6 +198,21 @@ pub fn request_young_capacity(words: usize) -> bool {
     dreamvm_term::request_young_capacity(words)
 }
 
+/// Capture immutable capacity facts from the current process slot.
+///
+/// `excluded_frame_words` is the exact physical extent of a retained frame in
+/// the selected native interval. The returned snapshot contains the logical
+/// stack baseline before that frame and performs no allocation request. Keep
+/// it only while the original slot loan remains active, and refresh it after
+/// every heap-capable operation before evaluating another allocation edge.
+#[doc(hidden)]
+#[inline]
+pub fn snapshot_young_capacity(
+    excluded_frame_words: usize,
+) -> Option<dreamvm_term::YoungCapacitySnapshot> {
+    dreamvm_term::snapshot_young_capacity(excluded_frame_words)
+}
+
 /// Consume the heap reservation that caused the running process to yield.
 ///
 /// This is the scheduler half of [`request_young_capacity`]. Ordinary

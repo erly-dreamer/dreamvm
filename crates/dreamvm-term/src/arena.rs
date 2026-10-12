@@ -30,8 +30,102 @@ thread_local! {
     static YOUNG_ALLOC_STATE: YoungAllocCells = const { YoungAllocCells::empty() };
 }
 
+struct CapacityRequest {
+    non_heap_need: usize,
+    fits: bool,
+}
+
+#[inline]
+const fn capacity_request(
+    cap: usize,
+    occupied: usize,
+    stack_words: usize,
+    words: usize,
+) -> CapacityRequest {
+    let non_heap_need = stack_words
+        .saturating_add(words)
+        .saturating_add(STACK_HEAP_RESERVED_WORDS);
+    CapacityRequest {
+        non_heap_need,
+        fits: cap == 0 || occupied.saturating_add(non_heap_need) <= cap,
+    }
+}
+
 /// One word C BEAM reserves between heap and stack in optimized builds.
 pub const STACK_HEAP_RESERVED_WORDS: usize = 1;
+
+/// Immutable young-heap facts captured from the active process slot.
+///
+/// Runtime consumers may retain this value only while they keep the original
+/// slot loan and do not cross a yield, collection, or owner transfer. The
+/// fields are private so callers cannot construct capacity authority from
+/// unrelated heap state.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct YoungCapacitySnapshot {
+    cap_words: usize,
+    occupied_words: usize,
+    base_stack_words: usize,
+    pressure: bool,
+}
+
+impl YoungCapacitySnapshot {
+    /// Configured young-heap capacity, or zero when capacity is unlimited.
+    #[doc(hidden)]
+    pub const fn cap_words(self) -> usize {
+        self.cap_words
+    }
+
+    /// Heap occupancy captured with this snapshot.
+    #[doc(hidden)]
+    pub const fn occupied_words(self) -> usize {
+        self.occupied_words
+    }
+
+    /// Logical stack occupancy before the selected loop frame.
+    #[doc(hidden)]
+    pub const fn base_stack_words(self) -> usize {
+        self.base_stack_words
+    }
+
+    /// Sticky allocation-pressure state captured with this snapshot.
+    #[doc(hidden)]
+    pub const fn pressure(self) -> bool {
+        self.pressure
+    }
+
+    /// Whether an allocation request fits using the canonical saturating
+    /// arithmetic, without changing the slot's pending request or pressure.
+    #[doc(hidden)]
+    pub const fn request_fits(self, words: usize) -> bool {
+        capacity_request(
+            self.cap_words,
+            self.occupied_words,
+            self.base_stack_words,
+            words,
+        )
+        .fits
+    }
+}
+
+/// Capture capacity facts for one active process slot.
+///
+/// `excluded_frame_words` is the exact physical extent of a retained frame
+/// belonging to the selected native interval. The returned base stack is the
+/// same stack extent ordinary allocation would see before that frame opens.
+/// The subtraction is checked so stale frame geometry fails closed.
+#[doc(hidden)]
+#[inline]
+pub fn snapshot_young_capacity(excluded_frame_words: usize) -> Option<YoungCapacitySnapshot> {
+    YOUNG_ALLOC_STATE.with(|state| {
+        Some(YoungCapacitySnapshot {
+            cap_words: state.cap.get(),
+            occupied_words: state.count.get(),
+            base_stack_words: state.stack_words.get().checked_sub(excluded_frame_words)?,
+            pressure: state.pressure.get(),
+        })
+    })
+}
 
 /// Publish the running process's young-generation soft cap and occupancy.
 #[inline]
@@ -119,18 +213,11 @@ pub fn young_alloc_pressure() -> bool {
 pub fn request_young_capacity(words: usize) -> bool {
     YOUNG_ALLOC_STATE.with(|state| {
         let cap = state.cap.get();
-        if cap == 0 {
+        let request = capacity_request(cap, state.count.get(), state.stack_words.get(), words);
+        if request.fits {
             return true;
         }
-        let non_heap_need = state
-            .stack_words
-            .get()
-            .saturating_add(words)
-            .saturating_add(STACK_HEAP_RESERVED_WORDS);
-        if state.count.get().saturating_add(non_heap_need) <= cap {
-            return true;
-        }
-        state.need.set(state.need.get().max(non_heap_need));
+        state.need.set(state.need.get().max(request.non_heap_need));
         state.pressure.set(true);
         false
     })
@@ -141,4 +228,58 @@ pub fn request_young_capacity(words: usize) -> bool {
 pub fn take_young_capacity_request() -> Option<usize> {
     let words = YOUNG_ALLOC_STATE.with(|state| state.need.replace(0));
     (words != 0).then_some(words)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::YoungCapacitySnapshot;
+
+    #[test]
+    fn snapshot_request_matches_canonical_saturating_capacity_order() {
+        let fits = YoungCapacitySnapshot {
+            cap_words: 11,
+            occupied_words: 5,
+            base_stack_words: 3,
+            pressure: false,
+        };
+        assert!(fits.request_fits(2));
+        assert!(!fits.request_fits(3));
+
+        let unlimited = YoungCapacitySnapshot {
+            cap_words: 0,
+            occupied_words: usize::MAX,
+            base_stack_words: usize::MAX,
+            pressure: true,
+        };
+        assert!(unlimited.request_fits(usize::MAX));
+
+        let saturated = YoungCapacitySnapshot {
+            cap_words: usize::MAX,
+            occupied_words: usize::MAX - 1,
+            base_stack_words: usize::MAX,
+            pressure: false,
+        };
+        assert!(saturated.request_fits(0));
+    }
+
+    #[test]
+    fn request_and_snapshot_share_fit_and_failure_side_effects() {
+        super::clear_young_alloc_cap();
+        super::set_young_alloc_cap(11, 5);
+        super::set_young_stack_words(3);
+        let snapshot = super::snapshot_young_capacity(0).expect("base stack fits");
+
+        assert!(snapshot.request_fits(2));
+        assert!(super::request_young_capacity(2));
+        assert!(!super::request_young_capacity(3));
+        assert_eq!(super::take_young_capacity_request(), Some(7));
+        assert!(super::young_alloc_pressure());
+
+        // Pressure is sticky, while an individual request still uses the
+        // exact fit predicate and can succeed after an earlier refusal.
+        assert!(!snapshot.pressure());
+        assert!(super::request_young_capacity(0));
+        assert!(super::young_alloc_pressure());
+        super::clear_young_alloc_cap();
+    }
 }

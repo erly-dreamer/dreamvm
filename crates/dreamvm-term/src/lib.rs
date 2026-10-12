@@ -63,9 +63,9 @@ pub mod fixnum {
 }
 
 pub use arena::{
-    STACK_HEAP_RESERVED_WORDS, clear_young_alloc_cap, request_young_capacity, set_young_alloc_cap,
-    set_young_stack_words, take_young_capacity_request, young_alloc_pressure,
-    young_native_stack_limit, young_stack_words,
+    STACK_HEAP_RESERVED_WORDS, YoungCapacitySnapshot, clear_young_alloc_cap,
+    request_young_capacity, set_young_alloc_cap, set_young_stack_words, snapshot_young_capacity,
+    take_young_capacity_request, young_alloc_pressure, young_native_stack_limit, young_stack_words,
 };
 pub use atom_index::AtomIndex;
 pub use atom_registry::{AtomEntry, AtomRegistry};
