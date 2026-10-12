@@ -45,6 +45,8 @@ pub enum TermControlOperation {
     IsInteger,
     /// Original signed greater-than-or-equal guard.
     IsGe,
+    /// Original signed less-than guard.
+    IsLt,
     /// Original two-argument GC-capable BIF.
     GcBif2,
     /// Source-atomic same-function tail call back to this plan's entry.
@@ -311,6 +313,7 @@ pub fn prepare_term_control_plan(
             }
             Instruction::IsInteger { .. } => Some(TermControlOperation::IsInteger),
             Instruction::IsGe { .. } => Some(TermControlOperation::IsGe),
+            Instruction::IsLt { .. } => Some(TermControlOperation::IsLt),
             Instruction::GcBif2 { .. } => Some(TermControlOperation::GcBif2),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(TermControlOperation::ExactEqualityGuard)
@@ -551,6 +554,7 @@ pub fn prepare_term_control_plan(
                     TermControlOperation::IsGe => 17,
                     TermControlOperation::GcBif2 => 18,
                     TermControlOperation::CallOnly => 19,
+                    TermControlOperation::IsLt => 20,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {

@@ -5,8 +5,8 @@
 //! terms, roots, generation lease, or execution permission.
 
 use dreamvm_ir::{
-    CompilerExecutionIr, DreamModule, FrameState, FunctionIr, Instruction, InstructionReachability,
-    InstructionSource, Operand, Register,
+    DreamModule, FrameState, FunctionIr, Instruction, InstructionReachability, InstructionSource,
+    Register,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -29,6 +29,8 @@ pub enum MixedScalarCandidate {
     IsInteger,
     /// BEAM term-order comparison, direct only for two admitted Small values.
     IsGe,
+    /// Inverse BEAM term-order comparison, direct only for two admitted Small values.
+    IsLt,
     /// Exact comparison, direct only for two admitted Small values.
     ExactEquality,
     /// Two-argument GC BIF candidate. A JIT BIF table must identify the exact
@@ -236,6 +238,7 @@ pub fn prepare_mixed_scalar_loop_plan(
             Instruction::Move { .. } => Some(MixedScalarCandidate::Move),
             Instruction::IsInteger { .. } => Some(MixedScalarCandidate::IsInteger),
             Instruction::IsGe { .. } => Some(MixedScalarCandidate::IsGe),
+            Instruction::IsLt { .. } => Some(MixedScalarCandidate::IsLt),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(MixedScalarCandidate::ExactEquality)
             }
@@ -266,6 +269,7 @@ pub fn prepare_mixed_scalar_loop_plan(
             )
             | (Instruction::IsInteger { .. }, Some(TermControlOperation::IsInteger))
             | (Instruction::IsGe { .. }, Some(TermControlOperation::IsGe))
+            | (Instruction::IsLt { .. }, Some(TermControlOperation::IsLt))
             | (Instruction::GcBif2 { .. }, Some(TermControlOperation::GcBif2))
             | (Instruction::Allocate { .. }, Some(TermControlOperation::Allocate))
             | (Instruction::Deallocate { .. }, Some(TermControlOperation::Deallocate))
@@ -401,6 +405,7 @@ fn candidate_tag(candidate: Option<MixedScalarCandidate>) -> u8 {
         Some(MixedScalarCandidate::IsGe) => 3,
         Some(MixedScalarCandidate::ExactEquality) => 4,
         Some(MixedScalarCandidate::GcBif2) => 5,
+        Some(MixedScalarCandidate::IsLt) => 6,
     }
 }
 
