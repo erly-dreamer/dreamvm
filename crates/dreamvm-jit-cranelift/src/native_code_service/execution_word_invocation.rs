@@ -1,9 +1,11 @@
 //! Private selected entry under the original scheduler lease and typed loan.
 use super::*;
 use crate::execution_word_lowering::entry_adapter::IntegerEntryInputs;
+#[cfg(feature = "borrowed-loop-jit")]
+use dreamvm_interp::NativeLocalCallEntryMode;
 use dreamvm_interp::{
-    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryMode,
-    NativeLocalCallEntryProbe, NativeLocalCallEntryRequest, NativeLocalCallLoan,
+    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryProbe,
+    NativeLocalCallEntryRequest, NativeLocalCallLoan,
 };
 use dreamvm_sched::{
     PreparedNativeExternalCaller, SelectedNativeContinuation, SelectedNativeExecutor,
