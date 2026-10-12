@@ -98,6 +98,13 @@ it. Compile early to resolve actual API types, and let Luna handle mechanical
 repairs. Passing loop coverage does not justify more opcode work when paired
 CPU shows the per-site bridge still wraps ordinary semantic dispatch.
 
+For source admission, inspect both committed BEAM fixtures before naming the
+missing operation. Erlang guard syntax can lower differently from an IR
+example, and an append loop can have a different frame shape from a counter
+loop. Compare preserved behavior against the revision before speculative
+edits, since a recent checkpoint may already contain the mistake. Report the
+fixture and original planner result in the first failed law.
+
 For moving-heap cursors, ask fresh Luna review to prove forward progress as
 well as memory safety across collection between production-sized slices.
 The scalar cons-span review finds reachable starvation when collection
