@@ -190,11 +190,6 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
-#[cfg(all(feature = "borrowed-loop-jit", feature = "test-observability"))]
-#[doc(hidden)]
-pub use selected_native_entry::{
-    NativeBorrowedLoopCallExtStage, NativeBorrowedLoopMaterializeStage,
-};
 #[cfg(feature = "borrowed-loop-jit")]
 #[doc(hidden)]
 pub use selected_native_entry::{

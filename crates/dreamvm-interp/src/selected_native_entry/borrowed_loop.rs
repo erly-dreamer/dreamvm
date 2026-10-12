@@ -11,8 +11,6 @@ use dreamvm_native_statepoint::{
     BorrowedLoopValue,
 };
 use dreamvm_term::YoungAllocCapacityFacts;
-#[cfg(feature = "test-observability")]
-use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Typed Small register shadows carried across the private borrowed-loop ABI.
@@ -108,58 +106,6 @@ pub struct NativeBorrowedLoopSourceReceipt {
     pub young_pressure: bool,
 }
 
-/// Test-only stage reached by the most recent borrowed-loop CallExt boundary.
-#[cfg(feature = "test-observability")]
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum NativeBorrowedLoopCallExtStage {
-    /// Validate the exact original owner cursor.
-    OwnerCursor = 1,
-    /// Validate source ordinal, debit, and slot-step receipt.
-    SourceReceipt = 2,
-    /// Validate the CallExt plan shape and exact successor.
-    SourceShape = 3,
-    /// Validate the source receipt's poll fields.
-    PollReceipt = 4,
-    /// Check whether the original poll would yield before the CallExt.
-    PollWouldYield = 5,
-    /// Validate the original bytecode instruction and MFA.
-    BytecodeInstruction = 6,
-    /// Materialize canonical roots and frame before the effect.
-    MaterializeRoots = 7,
-    /// Publish the exact paid source before original dispatch.
-    PublishSource = 8,
-    /// Dispatch the canonical CallExt through the original owner.
-    Dispatch = 9,
-    /// Validate and capture the exact post-effect successor.
-    SuccessorReceipt = 10,
-    /// The effect and successor receipt both completed.
-    Complete = 11,
-}
-
-/// Test-only substage reached while materializing roots for CallExt.
-#[cfg(feature = "test-observability")]
-#[doc(hidden)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
-pub enum NativeBorrowedLoopMaterializeStage {
-    /// Check the logical frame against the admitted shape.
-    FrameAdmission = 1,
-    /// Validate the retained physical frame geometry.
-    PhysicalFrameGeometry = 2,
-    /// Resolve one target X or Y register from its symbolic role.
-    TargetRoleResolution = 3,
-    /// Record the live-register hint before changing the frame.
-    LiveRegisterHint = 4,
-    /// Apply the exact logical frame transition to the original process.
-    FrameTransition = 5,
-    /// Write the staged canonical X and Y roots.
-    CanonicalRootWrites = 6,
-    /// Root and frame materialization completed.
-    Complete = 7,
-}
-
 /// Exact uncommon stop observed by the generated loop.
 #[doc(hidden)]
 #[repr(u32)]
@@ -248,16 +194,6 @@ pub struct NativeBorrowedLoopInvocationScope<
     physical_y_slots: u16,
     /// Exact move-only result escrowed by a generated callback.
     output: Option<NativeBorrowedLoopInvocationOutput>,
-    /// Diagnostic-only CallExt stage, absent from ordinary runtime builds.
-    #[cfg(feature = "test-observability")]
-    last_call_ext_stage: Option<NativeBorrowedLoopCallExtStage>,
-    /// Last nested root-materialization check, including its typed target.
-    #[cfg(feature = "test-observability")]
-    last_call_ext_materialize_detail: Option<(
-        NativeBorrowedLoopMaterializeStage,
-        Option<u8>,
-        Option<BorrowedLoopValue>,
-    )>,
 }
 
 impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
@@ -385,10 +321,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
             backedge_transfer_pending: false,
             physical_y_slots,
             output: None,
-            #[cfg(feature = "test-observability")]
-            last_call_ext_stage: None,
-            #[cfg(feature = "test-observability")]
-            last_call_ext_materialize_detail: None,
         })
     }
 
@@ -396,26 +328,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     #[must_use]
     pub fn matches_borrowed_loop_plan(&self, plan: &BorrowedLoopPlan) -> bool {
         core::ptr::eq(self.plan, plan)
-    }
-
-    /// Return the last diagnostic stage for a CallExt refusal.
-    #[cfg(feature = "test-observability")]
-    #[must_use]
-    pub fn last_call_ext_stage(&self) -> Option<NativeBorrowedLoopCallExtStage> {
-        self.last_call_ext_stage
-    }
-
-    /// Return the nested root-materialization diagnostic for the last CallExt.
-    #[cfg(feature = "test-observability")]
-    #[must_use]
-    pub fn last_call_ext_materialize_detail(
-        &self,
-    ) -> Option<(
-        NativeBorrowedLoopMaterializeStage,
-        Option<u8>,
-        Option<BorrowedLoopValue>,
-    )> {
-        self.last_call_ext_materialize_detail
     }
 
     /// Capture exact original entry state before generated instructions run.
@@ -524,23 +436,8 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         &mut self,
         receipt: NativeBorrowedLoopSourceReceipt,
     ) -> Result<NativeBorrowedLoopStep, NativeLocalCallEntryRefusal> {
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::OwnerCursor);
-            self.last_call_ext_materialize_detail = None;
-        }
         self.validate_owner_cursor()?;
-
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::SourceReceipt);
-        }
         let site = self.validate_source_receipt(receipt)?;
-
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::SourceShape);
-        }
         let BorrowedLoopOperation::CallExt {
             arity,
             module,
@@ -586,24 +483,11 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::PollReceipt);
-        }
         self.validate_poll_receipt(receipt)?;
-
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::PollWouldYield);
-        }
         if self.source_poll_would_yield(receipt) {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::BytecodeInstruction);
-        }
         let request = self.original.request;
         let source_module = request.owner.module();
         let Some(Instruction::CallExt {
@@ -627,15 +511,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         // independently published generations at the owner boundary to close
         // the race between that poll and the canonical effect.
         if self.code_epoch.load(Ordering::Acquire) != self.observed_code_epoch {
-            #[cfg(feature = "test-observability")]
-            {
-                self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::MaterializeRoots);
-            }
             self.materialize_source_roots(site, receipt, arity, Some(expected_live))?;
-            #[cfg(feature = "test-observability")]
-            {
-                self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::PublishSource);
-            }
             self.publish_current_source(receipt)?;
             return Ok(NativeBorrowedLoopStep::Retire(
                 NativeBorrowedLoopExit::Epoch,
@@ -644,41 +520,21 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         if self.trace_pattern_generation.load(Ordering::Acquire)
             != self.observed_trace_pattern_generation
         {
-            #[cfg(feature = "test-observability")]
-            {
-                self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::MaterializeRoots);
-            }
             self.materialize_source_roots(site, receipt, arity, Some(expected_live))?;
-            #[cfg(feature = "test-observability")]
-            {
-                self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::PublishSource);
-            }
             self.publish_current_source(receipt)?;
             return Ok(NativeBorrowedLoopStep::Retire(
                 NativeBorrowedLoopExit::TraceChanged,
             ));
         }
 
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::MaterializeRoots);
-        }
         self.materialize_source_roots(site, receipt, arity, Some(expected_live))?;
         let success_ip = successor.source.offset.index();
 
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::PublishSource);
-        }
         self.publish_current_source(receipt)?;
         // The canonical CallExt is dispatched as the already-attempted
         // source. Preserve its post-attempt step receipt after publishing the
         // current source's pre-attempt cursor coordinate.
         self.original.dispatcher.slot_steps = receipt.slot_steps_after;
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::Dispatch);
-        }
         match self
             .original
             .dispatch_call_ext(site.source, success_ip, site.opcode_debit)
@@ -712,11 +568,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 let mut small = receipt.small;
                 small.mask &= !1;
                 small.values[0] = 0;
-                #[cfg(feature = "test-observability")]
-                {
-                    self.last_call_ext_stage =
-                        Some(NativeBorrowedLoopCallExtStage::SuccessorReceipt);
-                }
                 let successor_receipt = self.snapshot_successor_receipt(
                     successor,
                     receipt.counter,
@@ -725,10 +576,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                     receipt.gc_live,
                 )?;
                 self.backedge_transfer_pending = true;
-                #[cfg(feature = "test-observability")]
-                {
-                    self.last_call_ext_stage = Some(NativeBorrowedLoopCallExtStage::Complete);
-                }
                 Ok(NativeBorrowedLoopStep::Continue {
                     successor_ordinal,
                     receipt: successor_receipt,
@@ -861,21 +708,11 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
         arity: u32,
         gc_live: Option<u16>,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
-        #[cfg(feature = "test-observability")]
-        let mut detail = (
-            NativeBorrowedLoopMaterializeStage::FrameAdmission,
-            None,
-            None,
-        );
         let slots = match receipt.logical_frame {
             FrameState::NoFrame => 0,
             FrameState::Open { slots } => slots,
         };
         if slots != 0 && (slots != self.plan.shape().frame_slots || slots > 2) {
-            #[cfg(feature = "test-observability")]
-            {
-                self.last_call_ext_materialize_detail = Some(detail);
-            }
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
@@ -890,19 +727,9 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
             && slots == 0
             && !is_source_atomic_loop_tail_deallocation(self.original.request, plan)
         {
-            #[cfg(feature = "test-observability")]
-            {
-                self.last_call_ext_materialize_detail = Some(detail);
-            }
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
-        #[cfg(feature = "test-observability")]
-        let detail_stage = Cell::new(NativeBorrowedLoopMaterializeStage::FrameAdmission);
-        #[cfg(feature = "test-observability")]
-        let detail_register = Cell::new(None::<u8>);
-        #[cfg(feature = "test-observability")]
-        let detail_role = Cell::new(None::<BorrowedLoopValue>);
         let materialized = self
             .original
             .with_parts(|process, context, request, published| {
@@ -916,8 +743,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                     return Err(NativeLocalCallEntryRefusal::Allocation);
                 }
 
-                #[cfg(feature = "test-observability")]
-                detail_stage.set(NativeBorrowedLoopMaterializeStage::PhysicalFrameGeometry);
                 let state = process
                     .native_local_call
                     .active
@@ -945,12 +770,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 for index in 0..18 {
                     let register = register_at(index);
                     let role = target.value(register);
-                    #[cfg(feature = "test-observability")]
-                    {
-                        detail_stage.set(NativeBorrowedLoopMaterializeStage::TargetRoleResolution);
-                        detail_register.set(Some(index as u8));
-                        detail_role.set(Some(role));
-                    }
                     if index < 16 {
                         if role == BorrowedLoopValue::Unknown {
                             if index < arity as usize {
@@ -992,18 +811,10 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                     }
                 }
 
-                #[cfg(feature = "test-observability")]
-                detail_stage.set(NativeBorrowedLoopMaterializeStage::LiveRegisterHint);
                 if let Some(live) = gc_live {
                     process.record_gc_live(u32::from(live));
                 }
 
-                #[cfg(feature = "test-observability")]
-                {
-                    detail_stage.set(NativeBorrowedLoopMaterializeStage::FrameTransition);
-                    detail_register.set(None);
-                    detail_role.set(None);
-                }
                 match (physical_y_slots, slots) {
                     (0, 0) => {}
                     (0, open_slots) => process.open_y_frame(usize::from(open_slots)),
@@ -1016,8 +827,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                     (open_slots, target_slots) if open_slots == target_slots => {}
                     _ => return Err(NativeLocalCallEntryRefusal::Stale),
                 }
-                #[cfg(feature = "test-observability")]
-                detail_stage.set(NativeBorrowedLoopMaterializeStage::CanonicalRootWrites);
                 for (index, word) in staged.iter().copied().take(16).enumerate() {
                     process.x_regs[index] = word;
                 }
@@ -1026,17 +835,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 }
                 Ok(())
             });
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_materialize_detail =
-                Some((detail_stage.get(), detail_register.get(), detail_role.get()));
-        }
         materialized??;
-        #[cfg(feature = "test-observability")]
-        {
-            self.last_call_ext_materialize_detail =
-                Some((NativeBorrowedLoopMaterializeStage::Complete, None, None));
-        }
         self.physical_y_slots = slots;
         // Preserve each producer role as the identity of the word written to
         // that canonical root. Resolution of LoopCarriedArgument happens

@@ -2129,8 +2129,6 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallContextLoan<'_, '_, '_, P> {
 #[cfg(feature = "borrowed-loop-jit")]
 #[path = "selected_native_entry/borrowed_loop.rs"]
 mod borrowed_loop;
-#[cfg(all(feature = "borrowed-loop-jit", feature = "test-observability"))]
-pub use borrowed_loop::{NativeBorrowedLoopCallExtStage, NativeBorrowedLoopMaterializeStage};
 #[cfg(feature = "borrowed-loop-jit")]
 pub use borrowed_loop::{
     NativeBorrowedLoopEntryReceipt, NativeBorrowedLoopExit, NativeBorrowedLoopFrame,
