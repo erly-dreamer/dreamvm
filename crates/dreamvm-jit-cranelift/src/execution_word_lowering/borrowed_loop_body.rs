@@ -92,6 +92,9 @@ pub(crate) fn emit_borrowed_loop_definitions(
     let plan = prepare_borrowed_loop_sources(module, function, bifs)?;
     emit_prepared_borrowed_loop_definitions(
         object,
+        module,
+        function,
+        bifs,
         plan,
         entry_name,
         body_name,

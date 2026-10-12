@@ -2,17 +2,34 @@
 use super::*;
 use crate::execution_word_lowering::entry_adapter::IntegerEntryInputs;
 use dreamvm_interp::{
-    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryProbe,
-    NativeLocalCallEntryRequest, NativeLocalCallLoan,
+    NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryMode,
+    NativeLocalCallEntryProbe, NativeLocalCallEntryRequest, NativeLocalCallLoan,
 };
 use dreamvm_sched::{
     PreparedNativeExternalCaller, SelectedNativeContinuation, SelectedNativeExecutor,
-    SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult,
-    SelectedNativeRunScope, SelectedNativeScopedRunResult,
-    SelectedNativeServiceBackendFactory, SelectedNativeServiceConstruction,
-    SelectedNativeServiceFactory,
+    SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeRunScope,
+    SelectedNativeScopedRunResult, SelectedNativeServiceBackendFactory,
+    SelectedNativeServiceConstruction, SelectedNativeServiceFactory,
 };
 use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
+
+#[cfg(feature = "borrowed-loop-jit")]
+#[path = "execution_word_invocation/borrowed_loop_invocation.rs"]
+mod borrowed_loop_invocation;
+
+#[cfg(all(test, feature = "borrowed-loop-jit"))]
+pub(super) use borrowed_loop_invocation::{
+    borrowed_loop_observation_reset, borrowed_loop_observation_snapshot,
+};
+
+#[cfg(all(test, feature = "borrowed-loop-jit"))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(in crate::native_code_service) struct BorrowedLoopObservation {
+    pub generated_entries: u64,
+    pub call_ext_completions: u64,
+    pub budget_exits: u64,
+    pub call_ext_retirements: u64,
+}
 
 /// Construct a fresh lifecycle owner and its weak selected executor per VM.
 #[doc(hidden)]
@@ -67,6 +84,20 @@ struct Executor {
     service: Weak<NativeCodeService>,
 }
 impl NativeLocalCallEntryProbe for Executor {
+    #[cfg(feature = "borrowed-loop-jit")]
+    fn should_nominate_borrowed_loop(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+    ) -> bool {
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        borrowed_loop_invocation::should_nominate(&service, callable, entry_ip, arity, bifs)
+    }
+
     #[cfg(feature = "scoped-term-control-jit")]
     fn should_nominate_term_control(
         &self,
@@ -204,6 +235,10 @@ impl SelectedNativeExecutor for Executor {
         mut lease: SelectedNativeRunLease<'store>,
         request: NativeLocalCallEntryRequest,
     ) -> SelectedNativeRunResult<'store> {
+        #[cfg(feature = "borrowed-loop-jit")]
+        if request.entry_mode() == NativeLocalCallEntryMode::BorrowedLoop {
+            return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
+        }
         let Some(service) = self.service.upgrade() else {
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
         };
@@ -242,6 +277,10 @@ impl SelectedNativeExecutor for Executor {
         scope: SelectedNativeRunScope<'_, '_, '_>,
         request: NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
+        #[cfg(feature = "borrowed-loop-jit")]
+        if request.entry_mode() == NativeLocalCallEntryMode::BorrowedLoop {
+            return borrowed_loop_invocation::enter_in_scope(scope, request, self.service.clone());
+        }
         #[cfg(feature = "scoped-term-control-jit")]
         {
             let mut scope = scope;

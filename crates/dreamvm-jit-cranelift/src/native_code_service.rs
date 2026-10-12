@@ -473,22 +473,22 @@ impl OutcomeReceipt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct AdmissionIdentity {
     source: RawBeamSha256,
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
     canonical: Option<ArtifactKeyDigest>,
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
     term_head: Option<(usize, u32)>,
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
     product: Option<dreamvm_native_code::NativeExecutionProduct>,
 }
 impl AdmissionIdentity {
     fn integer(source: RawBeamSha256) -> Self {
         Self {
             source,
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
             canonical: None,
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
             term_head: None,
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
             product: None,
         }
     }
@@ -539,7 +539,7 @@ enum ColdEntryPolicy {
 }
 #[cfg(feature = "execution-word-jit")]
 struct ColdEntryObservation {
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
     product: dreamvm_native_code::NativeExecutionProduct,
     generation: dreamvm_code_server::CallableGenerationObserver,
     source: RawBeamSha256,
@@ -551,11 +551,11 @@ struct ColdEntryObservation {
 #[cfg(feature = "execution-word-jit")]
 impl ColdEntryObservation {
     fn product(&self) -> dreamvm_native_code::NativeExecutionProduct {
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
         {
             self.product
         }
-        #[cfg(not(feature = "scoped-term-control-jit"))]
+        #[cfg(not(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit")))]
         {
             dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
         }
@@ -712,6 +712,8 @@ enum SelectedPacket {
     Integer(OwnedIntegerRecursionStatepoints),
     #[cfg(feature = "scoped-term-control-jit")]
     Term(dreamvm_native_statepoint::TermControlPlan),
+    #[cfg(feature = "borrowed-loop-jit")]
+    BorrowedLoop(dreamvm_native_statepoint::BorrowedLoopPlan),
 }
 impl SelectedPacket {
     fn retained_heap_bytes(&self) -> Option<u64> {
@@ -719,6 +721,8 @@ impl SelectedPacket {
             Self::Integer(packet) => packet.retained_heap_bytes(),
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => packet.retained_heap_bytes(),
+            #[cfg(feature = "borrowed-loop-jit")]
+            Self::BorrowedLoop(packet) => packet.retained_heap_bytes(),
         }
     }
     fn bind(&self, module: &DreamModule) -> Result<(), SelectedBindingError> {
@@ -732,6 +736,13 @@ impl SelectedPacket {
             }
             #[cfg(feature = "scoped-term-control-jit")]
             Self::Term(packet) => {
+                packet
+                    .execution()
+                    .bind(module)
+                    .map_err(|_| SelectedBindingError::Source)?;
+            }
+            #[cfg(feature = "borrowed-loop-jit")]
+            Self::BorrowedLoop(packet) => {
                 packet
                     .execution()
                     .bind(module)
@@ -754,6 +765,8 @@ impl SelectedArtifactOwner {
             SelectedPacket::Integer(packet) => Some(packet),
             #[cfg(feature = "scoped-term-control-jit")]
             SelectedPacket::Term(_) => None,
+            #[cfg(feature = "borrowed-loop-jit")]
+            SelectedPacket::BorrowedLoop(_) => None,
         }
     }
     #[cfg(feature = "scoped-term-control-jit")]
@@ -761,6 +774,17 @@ impl SelectedArtifactOwner {
         match self.packet.as_ref()? {
             SelectedPacket::Term(packet) => Some(packet),
             SelectedPacket::Integer(_) => None,
+            #[cfg(feature = "borrowed-loop-jit")]
+            SelectedPacket::BorrowedLoop(_) => None,
+        }
+    }
+    #[cfg(feature = "borrowed-loop-jit")]
+    fn borrowed_loop_packet(&self) -> Option<&dreamvm_native_statepoint::BorrowedLoopPlan> {
+        match self.packet.as_ref()? {
+            SelectedPacket::BorrowedLoop(packet) => Some(packet),
+            SelectedPacket::Integer(_) => None,
+            #[cfg(feature = "scoped-term-control-jit")]
+            SelectedPacket::Term(_) => None,
         }
     }
     fn arm_retirement(&self, inner: Arc<ServiceInner>) {
@@ -818,7 +842,7 @@ struct StoreState {
     free_outcome_slots: Vec<usize>,
     source_index: HashMap<AdmissionIdentity, usize>,
     artifact_index: HashMap<ArtifactKeyDigest, usize>,
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
     occupied_term_entries: usize,
     initial_source_index_capacity: usize,
     initial_artifact_index_capacity: usize,
@@ -884,7 +908,7 @@ impl StoreState {
             free_outcome_slots,
             source_index,
             artifact_index,
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
             occupied_term_entries: 0,
             initial_source_index_capacity,
             initial_artifact_index_capacity,
@@ -966,7 +990,7 @@ impl StoreState {
         )
     }
 
-    #[cfg(feature = "scoped-term-control-jit")]
+    #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
     fn find_product_head(
         &self,
         source: RawBeamSha256,
@@ -1050,7 +1074,7 @@ impl StoreState {
         let entry = self.entries[slot]
             .take()
             .expect("indexed entry slot remains populated");
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
         if entry.identity.term_head.is_some() {
             self.occupied_term_entries = self
                 .occupied_term_entries
@@ -1158,7 +1182,7 @@ impl StoreState {
                 outcome_slot,
             },
         });
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
         if identity.term_head.is_some() {
             self.occupied_term_entries = self
                 .occupied_term_entries
@@ -1251,7 +1275,7 @@ impl StoreState {
         if product.source != source {
             return Err(NativeTextTerminal::InvalidSourceIdentity);
         }
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
         if self
             .entry(index)
             .identity
@@ -1437,9 +1461,9 @@ impl StoreState {
     }
 
     fn finish_close(&mut self) {
-        #[cfg(feature = "scoped-term-control-jit")]
+        #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
         let term_entries_drained = self.occupied_term_entries == 0;
-        #[cfg(not(feature = "scoped-term-control-jit"))]
+        #[cfg(not(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit")))]
         let term_entries_drained = true;
         if self.lifecycle == ServiceLifecycle::Closing
             && self.source_index.is_empty()
@@ -1864,6 +1888,11 @@ enum WorkerBuild {
         source: RawBeamSha256,
         prepared: crate::compiler::term_text_provider::PreparedTermTextArtifactBuild,
     },
+    #[cfg(feature = "borrowed-loop-jit")]
+    BorrowedLoopProduction {
+        source: RawBeamSha256,
+        prepared: crate::compiler::borrowed_loop_text_provider::PreparedBorrowedLoopTextArtifactBuild,
+    },
     #[cfg(test)]
     Test(TestBuild),
 }
@@ -2070,6 +2099,114 @@ impl NativeCodeService {
         )
     }
 
+    #[cfg(feature = "borrowed-loop-jit")]
+    fn request_borrowed_loop_head(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        use dreamvm_native_code::NativeExecutionProduct as Product;
+
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return self.inner.reject_invalid_source();
+        };
+        {
+            let mut state = lock(&self.inner.state);
+            let identity = state
+                .find_product_head(source, entry_ip, arity, Product::BorrowedNativeLoopAbi34)
+                .map(|index| state.entry(index).identity);
+            if let Some(identity) = identity
+                && let Some(request) = self.inner.join_identity_locked(&mut state, identity)
+            {
+                increment_counter!(state.counters, requests);
+                return request;
+            }
+            if state.lifecycle != ServiceLifecycle::Open {
+                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+            }
+        }
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        };
+        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        }
+        let prepared = match crate::compiler::borrowed_loop_text_provider::
+            PreparedBorrowedLoopTextArtifactBuild::prepare(
+                module,
+                head,
+                bifs,
+                self.inner.plan.runtime().clone(),
+            ) {
+            Ok(prepared) => prepared,
+            Err(crate::compiler::borrowed_loop_text_provider::BorrowedLoopTextProviderError::Source(
+                crate::execution_word_lowering::borrowed_loop::BorrowedLoopLoweringError::Source(
+                    dreamvm_native_statepoint::BorrowedLoopRejection::Unsupported
+                    | dreamvm_native_statepoint::BorrowedLoopRejection::Initialization
+                    | dreamvm_native_statepoint::BorrowedLoopRejection::BifIdentity,
+                ),
+            )) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
+            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
+        };
+        self.submit(
+            source,
+            declaration,
+            WorkerBuild::BorrowedLoopProduction { source, prepared },
+        )
+    }
+
+    #[cfg(feature = "borrowed-loop-jit")]
+    fn selected_borrowed_loop_entry_ready(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
+        use dreamvm_native_code::NativeExecutionProduct as Product;
+
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return false;
+        };
+        let state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return false;
+        }
+        let Some(index) = state.find_product_head(
+            source,
+            entry_ip,
+            arity,
+            Product::BorrowedNativeLoopAbi34,
+        ) else {
+            return false;
+        };
+        let EntryState::Owned { product, .. } = &state.entry(index).state else {
+            return false;
+        };
+        let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
+            return false;
+        };
+        let (Some(packet), Some(text)) = (artifact.borrowed_loop_packet(), artifact.text.as_ref())
+        else {
+            return false;
+        };
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return false;
+        };
+        if head.arity != arity
+            || module.label_offsets.get(&head.entry) != Some(&entry_ip)
+            || packet.execution().source.entry != head.entry
+            || packet.shape().arity != arity
+            || packet.execution().bind(module).is_err()
+        {
+            return false;
+        }
+        text.qualified_borrowed_loop_entry(packet).is_some()
+    }
+
     #[cfg(feature = "scoped-term-control-jit")]
     fn selected_term_control_entry_ready(
         &self,
@@ -2138,6 +2275,15 @@ impl NativeCodeService {
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
                 product: Some(dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30),
+            },
+            #[cfg(feature = "borrowed-loop-jit")]
+            WorkerBuild::BorrowedLoopProduction { prepared, .. } => AdmissionIdentity {
+                source,
+                canonical: Some(prepared.key().digest()),
+                term_head: Some(prepared.entry_shape()),
+                product: Some(
+                    dreamvm_native_code::NativeExecutionProduct::BorrowedNativeLoopAbi34,
+                ),
             },
             _ => AdmissionIdentity::integer(source),
         };
@@ -2263,17 +2409,27 @@ impl NativeCodeService {
                 ColdEntryPolicy::Pending
             );
             let source_status = if pending {
-                #[cfg(feature = "scoped-term-control-jit")]
+                #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
                 let source_slot = match product {
                     dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
                         state.find_entry(source)
                     }
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
-                        state.find_term_head(source, entry_ip, arity)
+                        #[cfg(feature = "scoped-term-control-jit")]
+                        {
+                            state.find_term_head(source, entry_ip, arity)
+                        }
+                        #[cfg(not(feature = "scoped-term-control-jit"))]
+                        {
+                            None
+                        }
+                    }
+                    dreamvm_native_code::NativeExecutionProduct::BorrowedNativeLoopAbi34 => {
+                        state.find_product_head(source, entry_ip, arity, product)
                     }
                     dreamvm_native_code::NativeExecutionProduct::LegacyOwningAbi12 => None,
                 };
-                #[cfg(not(feature = "scoped-term-control-jit"))]
+                #[cfg(not(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit")))]
                 let source_slot = state.find_entry(source);
                 source_slot.map(|slot| matches!(state.entry(slot).state, EntryState::Owned { .. }))
             } else {
@@ -2311,7 +2467,7 @@ impl NativeCodeService {
             cold_product_range(&state.cold_entries, source, entry_ip, arity, product).end;
         state.cold_entries[insertion..=live].rotate_right(1);
         state.cold_entries[insertion] = Some(ColdEntryObservation {
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
             product,
             generation: callable.observe(),
             source,
@@ -2466,17 +2622,29 @@ impl NativeCodeService {
             if state.lifecycle != ServiceLifecycle::Open {
                 return Err(Error::Closed);
             }
-            #[cfg(feature = "scoped-term-control-jit")]
+            #[cfg(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit"))]
             let index = match product {
                 Some(product) => {
                     head.and_then(|(ip, arity)| state.find_product_head(source, ip, arity, product))
                 }
-                None => head
-                    .and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
-                    .or_else(|| state.find_entry(source)),
+                None => {
+                    #[cfg(feature = "scoped-term-control-jit")]
+                    let index = head
+                        .and_then(|(ip, arity)| state.find_term_head(source, ip, arity));
+                    #[cfg(not(feature = "scoped-term-control-jit"))]
+                    let index = head.and_then(|(ip, arity)| {
+                        state.find_product_head(
+                            source,
+                            ip,
+                            arity,
+                            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+                        )
+                    });
+                    index.or_else(|| state.find_entry(source))
+                }
             }
             .ok_or(Error::Unavailable)?;
-            #[cfg(not(feature = "scoped-term-control-jit"))]
+            #[cfg(not(any(feature = "scoped-term-control-jit", feature = "borrowed-loop-jit")))]
             let index = {
                 let _ = (head, product);
                 state.find_entry(source).ok_or(Error::Unavailable)?
@@ -2790,6 +2958,27 @@ fn build_product(
                 SelectedPacket::Term(emitted.packet),
             )
         }
+        #[cfg(feature = "borrowed-loop-jit")]
+        WorkerBuild::BorrowedLoopProduction { source, prepared } => {
+            let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
+            let key = prepared.key().clone();
+            if key.beam() != source {
+                return Err(NativeTextTerminal::InvalidSourceIdentity);
+            }
+            let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
+                NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
+            })?;
+            let emitted = prepared
+                .emit(max)
+                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            finish_selected_product(
+                &inner,
+                source,
+                &key,
+                emitted.artifact,
+                SelectedPacket::BorrowedLoop(emitted.plan),
+            )
+        }
         #[cfg(test)]
         WorkerBuild::Test(build) => {
             let inner = inner.upgrade().ok_or(NativeTextTerminal::StoreClosed)?;
@@ -3042,6 +3231,19 @@ mod tests {
     use erly_symbols::Atom;
 
     use super::*;
+    #[cfg(all(feature = "borrowed-loop-jit", target_arch = "x86_64", target_os = "linux", not(miri)))]
+    use super::execution_word_invocation::{
+        borrowed_loop_observation_reset, borrowed_loop_observation_snapshot,
+    };
+
+    #[cfg(all(
+        feature = "borrowed-loop-jit",
+        target_arch = "x86_64",
+        target_os = "linux",
+        not(miri)
+    ))]
+    #[path = "native_code_service/borrowed_loop_law.rs"]
+    mod borrowed_loop_law;
 
     fn plan() -> Arc<VmNativeTextPlan> {
         let runtime = RuntimeIdentity {
