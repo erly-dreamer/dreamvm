@@ -45,8 +45,6 @@ pub enum TermControlOperation {
     IsInteger,
     /// Original signed greater-than-or-equal guard.
     IsGe,
-    /// Original signed less-than guard.
-    IsLt,
     /// Original two-argument GC-capable BIF.
     GcBif2,
     /// Source-atomic same-function tail call back to this plan's entry.
@@ -186,25 +184,22 @@ pub fn prepare_term_control_plan(
     module: &DreamModule,
     function: &FunctionIr,
 ) -> Result<TermControlPlan, TermControlRejection> {
-    prepare_term_control_plan_inner(module, function, false)
+    prepare_term_control_plan_inner(module, function, 1)
 }
 
-/// Build the mixed-loop source plan, which additionally permits the exact
-/// source-bound `IsLt` scalar guard used by maintained positive-count loops.
-/// The scoped term-control product continues to use
-/// [`prepare_term_control_plan`] and therefore retains its older operation
-/// vocabulary.
+/// Build the mixed-loop source plan with its bounded two-slot frame shape.
+/// The existing scoped term-control product retains its one-slot bound.
 pub(crate) fn prepare_mixed_scalar_term_control_plan(
     module: &DreamModule,
     function: &FunctionIr,
 ) -> Result<TermControlPlan, TermControlRejection> {
-    prepare_term_control_plan_inner(module, function, true)
+    prepare_term_control_plan_inner(module, function, 2)
 }
 
 fn prepare_term_control_plan_inner(
     module: &DreamModule,
     function: &FunctionIr,
-    mixed_scalar_is_lt: bool,
+    max_frame_slots: u16,
 ) -> Result<TermControlPlan, TermControlRejection> {
     let facts = module
         .analyze_function(function)
@@ -239,12 +234,11 @@ fn prepare_term_control_plan_inner(
                 return Err(TermControlRejection::Unsupported);
             }
         };
-        if state.active_handler.is_some()
-            || !matches!(
-                state.frame,
-                dreamvm_ir::FrameState::NoFrame | dreamvm_ir::FrameState::Open { slots: 0 | 1 }
-            )
-        {
+        let frame_within_bound = match state.frame {
+            dreamvm_ir::FrameState::NoFrame => true,
+            dreamvm_ir::FrameState::Open { slots } => slots <= max_frame_slots,
+        };
+        if state.active_handler.is_some() || !frame_within_bound {
             return Err(TermControlRejection::Unsupported);
         }
         let initialized = initialization
@@ -283,7 +277,7 @@ fn prepare_term_control_plan_inner(
                     });
                     match deallocate {
                         Some((deallocate_ip, Instruction::Deallocate { n }))
-                            if *n <= 1
+                            if *n <= max_frame_slots
                                 && module
                                     .is_source_atomic_tail_call_deallocation(deallocate_ip) =>
                         {
@@ -319,13 +313,13 @@ fn prepare_term_control_plan_inner(
                 self_tail_target.map(|_| TermControlOperation::CallOnly)
             }
             Instruction::CallExt { .. } => Some(TermControlOperation::CallExt),
-            Instruction::Allocate { stack_need, .. } if *stack_need <= 1 => {
+            Instruction::Allocate { stack_need, .. } if *stack_need <= max_frame_slots => {
                 if state.frame != dreamvm_ir::FrameState::NoFrame {
                     return Err(TermControlRejection::Unsupported);
                 }
                 Some(TermControlOperation::Allocate)
             }
-            Instruction::Deallocate { n } if *n <= 1 => {
+            Instruction::Deallocate { n } if *n <= max_frame_slots => {
                 if state.frame != (dreamvm_ir::FrameState::Open { slots: *n }) {
                     return Err(TermControlRejection::Unsupported);
                 }
@@ -333,7 +327,6 @@ fn prepare_term_control_plan_inner(
             }
             Instruction::IsInteger { .. } => Some(TermControlOperation::IsInteger),
             Instruction::IsGe { .. } => Some(TermControlOperation::IsGe),
-            Instruction::IsLt { .. } if mixed_scalar_is_lt => Some(TermControlOperation::IsLt),
             Instruction::GcBif2 { .. } => Some(TermControlOperation::GcBif2),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(TermControlOperation::ExactEqualityGuard)
@@ -574,7 +567,6 @@ fn prepare_term_control_plan_inner(
                     TermControlOperation::IsGe => 17,
                     TermControlOperation::GcBif2 => 18,
                     TermControlOperation::CallOnly => 19,
-                    TermControlOperation::IsLt => 20,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {

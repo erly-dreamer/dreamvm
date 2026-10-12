@@ -30,8 +30,6 @@ pub enum MixedScalarCandidate {
     IsInteger,
     /// BEAM term-order comparison, direct only for two admitted Small values.
     IsGe,
-    /// Inverse BEAM term-order comparison, direct only for two admitted Small values.
-    IsLt,
     /// Exact comparison, direct only for two admitted Small values.
     ExactEquality,
     /// Two-argument GC BIF candidate. A JIT BIF table must identify the exact
@@ -240,7 +238,6 @@ pub fn prepare_mixed_scalar_loop_plan(
             Instruction::Move { .. } => Some(MixedScalarCandidate::Move),
             Instruction::IsInteger { .. } => Some(MixedScalarCandidate::IsInteger),
             Instruction::IsGe { .. } => Some(MixedScalarCandidate::IsGe),
-            Instruction::IsLt { .. } => Some(MixedScalarCandidate::IsLt),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(MixedScalarCandidate::ExactEquality)
             }
@@ -271,7 +268,6 @@ pub fn prepare_mixed_scalar_loop_plan(
             )
             | (Instruction::IsInteger { .. }, Some(TermControlOperation::IsInteger))
             | (Instruction::IsGe { .. }, Some(TermControlOperation::IsGe))
-            | (Instruction::IsLt { .. }, Some(TermControlOperation::IsLt))
             | (Instruction::GcBif2 { .. }, Some(TermControlOperation::GcBif2))
             | (Instruction::Allocate { .. }, Some(TermControlOperation::Allocate))
             | (Instruction::Deallocate { .. }, Some(TermControlOperation::Deallocate))
@@ -407,7 +403,6 @@ fn candidate_tag(candidate: Option<MixedScalarCandidate>) -> u8 {
         Some(MixedScalarCandidate::IsGe) => 3,
         Some(MixedScalarCandidate::ExactEquality) => 4,
         Some(MixedScalarCandidate::GcBif2) => 5,
-        Some(MixedScalarCandidate::IsLt) => 6,
     }
 }
 
@@ -497,14 +492,22 @@ mod tests {
         {
             let module = fixture_module(fixture);
             let function = function(&module, function_name, 2);
-            if fixture == "callext_bif_loop" {
-                assert!(matches!(
-                    crate::prepare_term_control_plan(&module, function),
-                    Err(TermControlRejection::Unsupported)
-                ));
+            let original_plan = crate::prepare_term_control_plan(&module, function);
+            let original_outcome = match &original_plan {
+                Ok(plan) => format!("accepted {} source sites", plan.sites().len()),
+                Err(rejection) => format!("rejected {rejection:?}"),
+            };
+            if fixture == "subsys_counters" {
+                assert!(
+                    matches!(original_plan, Err(TermControlRejection::Unsupported)),
+                    "the existing one-slot plan must retain its refusal for {fixture}: {original_outcome}"
+                );
             }
-            let plan = prepare_mixed_scalar_loop_plan(&module, function)
-                .expect("generic mixed scalar and CallExt source shape");
+            let plan = prepare_mixed_scalar_loop_plan(&module, function).unwrap_or_else(|rejection| {
+                panic!(
+                    "{fixture}:{function_name} mixed plan rejected {rejection:?}; original plan {original_outcome}"
+                )
+            });
             assert_eq!(
                 plan.sites().len(),
                 plan.term_control().sites().len(),
@@ -530,18 +533,20 @@ mod tests {
                 let mixed = &plan.sites()[ordinal];
                 let instruction = &module.instructions[source_site.source.offset.index()];
                 match instruction {
-                    Instruction::Allocate { .. } => {
+                    Instruction::Allocate { stack_need, .. } => {
                         let target = mixed.success.expect("Allocate has exact successor");
                         assert_eq!(mixed.frame_before, FrameState::NoFrame);
-                        assert!(matches!(target.frame, FrameState::Open { slots: 1 }));
-                        assert!(!target.initialized.contains(Register::Y(0)));
-                        assert_eq!(target.y_top_delta(), 1);
-                        assert_eq!(target.stack_words_delta(), 2);
+                        assert_eq!(target.frame, FrameState::Open { slots: *stack_need });
+                        for slot in 0..*stack_need {
+                            assert!(!target.initialized.contains(Register::Y(slot)));
+                        }
+                        assert_eq!(target.y_top_delta(), u32::from(*stack_need));
+                        assert_eq!(target.stack_words_delta(), u32::from(*stack_need) + 1);
                         saw_open = true;
                     }
-                    Instruction::Deallocate { n: 1 } => {
+                    Instruction::Deallocate { n } => {
                         let target = mixed.success.expect("Deallocate has exact successor");
-                        assert!(matches!(mixed.frame_before, FrameState::Open { slots: 1 }));
+                        assert_eq!(mixed.frame_before, FrameState::Open { slots: *n });
                         assert_eq!(target.frame, FrameState::NoFrame);
                         assert_eq!(target.y_top_delta(), 0);
                         assert_eq!(target.stack_words_delta(), 0);
@@ -551,7 +556,10 @@ mod tests {
                         src: Operand::Register(_),
                         dst: Register::Y(0),
                     } => {
-                        assert!(matches!(mixed.frame_before, FrameState::Open { slots: 1 }));
+                        assert!(matches!(
+                            mixed.frame_before,
+                            FrameState::Open { slots: 1..=2 }
+                        ));
                         if let Some(target) = mixed.success {
                             assert!(target.initialized.contains(Register::Y(0)));
                             saw_initialized_y_move = true;
@@ -562,7 +570,7 @@ mod tests {
             }
             assert!(
                 saw_open && saw_close,
-                "the plan proves one-slot frame deltas"
+                "the plan proves the bounded source frame deltas"
             );
             assert!(
                 saw_initialized_y_move,
@@ -575,7 +583,7 @@ mod tests {
                 .enumerate()
                 .rev()
                 .find_map(|(ip, instruction)| {
-                    matches!(instruction, Instruction::Deallocate { n: 1 }).then_some(ip)
+                    matches!(instruction, Instruction::Deallocate { .. }).then_some(ip)
                 })
                 .expect("source-atomic Deallocate before CallOnly");
             assert!(module.is_source_atomic_tail_call_deallocation(deallocate_source));
