@@ -18,14 +18,16 @@ use dreamvm_native_statepoint::MixedScalarLoopPlan;
 pub(crate) enum MixedScalarLoopTextProviderError {
     #[error("mixed scalar loop source preparation refused: {0}")]
     Source(#[from] MixedScalarLoopLoweringError),
+    #[error("mixed scalar loop entry/body/thunk lowering refused: {0:?}")]
+    Emission(MixedScalarLoopLoweringError),
     #[error("mixed scalar loop artifact storage refused")]
     Storage,
     #[error("mixed scalar loop persistent key or prepared closure refused")]
     Key,
     #[error("mixed scalar loop producer commitment differs")]
     Commitment,
-    #[error("mixed scalar loop machine object emission or inspection refused")]
-    Artifact,
+    #[error("mixed scalar loop artifact stage refused: {0}")]
+    Artifact(&'static str),
 }
 
 pub(crate) struct PreparedMixedScalarLoopTextArtifactBuild {
@@ -183,7 +185,8 @@ impl PreparedMixedScalarLoopTextArtifactBuild {
         let plan = prepared
             .into_consumer_for_key(&key)
             .map_err(|_| Error::Key)?;
-        let mut object = baseline_object_module(&key).map_err(|_| Error::Artifact)?;
+        let mut object = baseline_object_module(&key)
+            .map_err(|_| Error::Artifact("baseline object creation"))?;
         let _arena =
             ArtifactModuleBindingArena::declare(&mut object, &plan).map_err(|_| Error::Key)?;
         let packet = emit_prepared_mixed_scalar_loop_definitions(
@@ -193,15 +196,17 @@ impl PreparedMixedScalarLoopTextArtifactBuild {
             &plan.definitions[&body].symbol,
             &plan.definitions[&thunk].symbol,
         )
-        .map_err(|_| Error::Artifact)?;
+        .map_err(Error::Emission)?;
         let product = object.finish();
         let mut buffer = BoundedObjectBuffer::new(Some(max_object_bytes));
         let emission = product.object.emit(&mut buffer);
-        let (bytes, _) = buffer.finish(emission).map_err(|_| Error::Artifact)?;
+        let (bytes, _) = buffer
+            .finish(emission)
+            .map_err(|_| Error::Artifact("bounded object write"))?;
         let inspected = inspect_artifact_module_object(&bytes, &plan, &BTreeMap::new())
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|_| Error::Artifact("object and relocation inspection"))?;
         let manifest = artifact_manifest_from_inspection(&key, &bytes, &plan, &inspected)
-            .map_err(|_| Error::Artifact)?;
+            .map_err(|_| Error::Artifact("manifest construction"))?;
         Ok(EmittedMixedScalarLoopTextArtifact {
             artifact: StaticModuleArtifact {
                 object: bytes,

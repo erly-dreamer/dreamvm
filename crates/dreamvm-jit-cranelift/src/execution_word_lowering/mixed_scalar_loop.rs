@@ -6,7 +6,7 @@
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::types::{I32, I64};
+use cranelift_codegen::ir::types::{I8, I32, I64};
 use cranelift_codegen::ir::{
     AbiParam, Block, BlockArg, Inst, InstBuilder, InstructionData, MemFlagsData, Opcode, Signature,
     Value, ValueDef,
@@ -476,26 +476,15 @@ pub(crate) fn lower_mixed_scalar_loop(
         let execute = builder.create_block();
         let poll_branch = builder.ins().brif(poll, poll_exit, &[], execute, &[]);
         builder.switch_to_block(poll_exit);
-        store_frame(
-            &mut builder,
-            frame,
-            &geometry,
-            ordinal_u32,
-            term.opcode_debit,
-            true,
-            steps_before,
-            fcalls_after,
-            vars,
-        )?;
         if epoch.is_some() {
             let budget_block = builder.create_block();
             let epoch_block = builder.create_block();
             builder
                 .ins()
                 .brif(poll_due, budget_block, &[], epoch_block, &[]);
+            builder.switch_to_block(budget_block);
             emit_exit_callback(
                 &mut builder,
-                budget_block,
                 helper_sig,
                 callback,
                 runtime,
@@ -510,9 +499,9 @@ pub(crate) fn lower_mixed_scalar_loop(
                 &geometry,
                 &mut helper_calls,
             )?;
+            builder.switch_to_block(epoch_block);
             emit_exit_callback(
                 &mut builder,
-                epoch_block,
                 helper_sig,
                 callback,
                 runtime,
@@ -530,7 +519,6 @@ pub(crate) fn lower_mixed_scalar_loop(
         } else {
             emit_exit_callback(
                 &mut builder,
-                poll_exit,
                 helper_sig,
                 callback,
                 runtime,
@@ -880,7 +868,6 @@ fn store_frame(
 
 fn emit_exit_callback(
     builder: &mut FunctionBuilder<'_>,
-    block: Block,
     signature: cranelift_codegen::ir::SigRef,
     callback: Value,
     runtime: Value,
@@ -895,7 +882,6 @@ fn emit_exit_callback(
     geometry: &abi::MixedScalarLoopPrefixGeometry,
     receipts: &mut Vec<HelperCall>,
 ) -> Result<(), MixedScalarLoopLoweringError> {
-    builder.switch_to_block(block);
     store_frame(
         builder, frame, geometry, ordinal, debit, true, steps, fcalls, vars,
     )?;
@@ -1074,7 +1060,7 @@ fn emit_direct_guard(
 }
 
 fn bool_const(builder: &mut FunctionBuilder<'_>, value: bool) -> Value {
-    builder.ins().iconst(I32, i64::from(u32::from(value)))
+    builder.ins().iconst(I8, i64::from(u8::from(value)))
 }
 
 fn read_shadow(
