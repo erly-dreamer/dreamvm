@@ -67,6 +67,48 @@ struct Executor {
 }
 impl NativeLocalCallEntryProbe for Executor {
     #[cfg(feature = "scoped-term-control-jit")]
+    fn should_nominate_counter_loop(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+    ) -> bool {
+        let Some(service) = self.service.upgrade() else {
+            return false;
+        };
+        if service.selected_counter_loop_entry_ready(callable, entry_ip, arity) {
+            return true;
+        }
+
+        let product = dreamvm_native_code::NativeExecutionProduct::ScopedCounterLoopAbi32;
+        if service.observe_cold_product_entry(callable, entry_ip, arity, product) {
+            let declaration = service
+                .inner
+                .plan
+                .limits()
+                .artifact()
+                .prebuild_declaration();
+            let request = service.request_counter_loop_head(
+                callable.module().module(),
+                entry_ip,
+                arity,
+                bifs,
+                declaration,
+            );
+            let ready = matches!(&request, NativeTextRequest::Owned)
+                && service.counter_loop_entry_ready(callable, entry_ip, arity);
+            let pending = matches!(&request, NativeTextRequest::Pending(_));
+            service.observe_cold_product_result(callable, entry_ip, arity, &request, product);
+            drop(request);
+            if ready || pending {
+                return ready;
+            }
+        }
+        false
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
     fn should_nominate_term_control(
         &self,
         callable: &dreamvm_code_server::CallableGenerationLease,
