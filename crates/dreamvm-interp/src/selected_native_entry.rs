@@ -31,6 +31,20 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
     ) -> bool {
         false
     }
+
+    /// Observe one exact complete counters loop source product.
+    ///
+    /// A cold request only nominates preparation. It grants no callable,
+    /// source, execution, or original-owner authority.
+    fn should_nominate_counter_loop(
+        &self,
+        _callable: &CallableGenerationLease,
+        _entry_ip: usize,
+        _arity: u32,
+        _bifs: &dreamvm_bif_erlang::BifTable,
+    ) -> bool {
+        false
+    }
 }
 
 /// Canonical scalar value of one selected integer slot.
@@ -108,6 +122,8 @@ pub enum NativeLocalCallEntryMode {
     Direct,
     /// The accepted entry needs the current slot Dispatcher and BIF context.
     TermControl,
+    /// The accepted entry uses a complete source-bound scalar counter loop.
+    CounterLoop,
 }
 /// Exact accepted local call. This retains its original callable owner.
 #[doc(hidden)]
@@ -243,6 +259,7 @@ pub(super) struct NativeLocalCallState {
     resume: u64,
     source: InstructionSource,
     observed: u64,
+    observed_trace_pattern_generation: u64,
     paid: Option<u32>,
     returned_x_clobber: bool,
 }
@@ -610,7 +627,48 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             return Ok(DispatchStep::Continue);
         };
         #[cfg(feature = "scoped-term-control-jit")]
-        let term_ready = {
+        let counter_ready = {
+            let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
+            else {
+                return Ok(DispatchStep::Continue);
+            };
+            if arity != 2 {
+                false
+            } else {
+                let Some(terms) = ctx.term_context else {
+                    return Ok(DispatchStep::Continue);
+                };
+                let Ok(word) = self.process.resident_process_word(Register::X(1)) else {
+                    return Ok(DispatchStep::Continue);
+                };
+                let mut counter = None;
+                if terms
+                    .with_term_ref(word, &mut |term| counter = term.as_small())
+                    .is_err()
+                    || !counter.is_some_and(|counter| counter > 0)
+                {
+                    false
+                } else {
+                    let owner = self.cur_module.owner().dispatch_borrow();
+                    let Some(function) = owner.function_at_ip(target_ip) else {
+                        return Ok(DispatchStep::Continue);
+                    };
+                    function.arity == arity
+                        && probe.should_nominate_counter_loop(
+                            callable,
+                            target_ip,
+                            arity,
+                            self.bif_table,
+                        )
+                }
+            }
+        };
+        #[cfg(not(feature = "scoped-term-control-jit"))]
+        let counter_ready = false;
+        #[cfg(feature = "scoped-term-control-jit")]
+        let term_ready = if counter_ready {
+            false
+        } else {
             let ExecutionModuleOwnerKind::Callable(callable) = &self.cur_module.owner().record.kind
             else {
                 return Ok(DispatchStep::Continue);
@@ -627,7 +685,8 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         };
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let term_ready = false;
-        if !term_ready {
+        let scoped_ready = counter_ready || term_ready;
+        if !scoped_ready {
             // With term control absent this retains the original integer fast
             // refusal before callable lookup or any readiness observation.
             if !(1..=2).contains(&arity) {
@@ -661,7 +720,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             return Ok(DispatchStep::Continue);
         };
         if function.arity != arity
-            || (!term_ready && !probe.should_nominate(callable, target_ip, arity, self.bif_table))
+            || (!scoped_ready && !probe.should_nominate(callable, target_ip, arity, self.bif_table))
         {
             return Ok(DispatchStep::Continue);
         }
@@ -694,6 +753,8 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 .sessions_with_call_memory
                 .load(std::sync::atomic::Ordering::Relaxed)
                 != 0;
+        let observed_trace_pattern_generation =
+            dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
         drop(sessions);
         if call_routes
             || profiles
@@ -727,7 +788,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             entry_ip: target_ip,
             arity,
             kind,
-            entry_mode: if term_ready {
+            entry_mode: if counter_ready {
+                NativeLocalCallEntryMode::CounterLoop
+            } else if term_ready {
                 NativeLocalCallEntryMode::TermControl
             } else {
                 NativeLocalCallEntryMode::Direct
@@ -741,6 +804,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             resume: 0,
             source,
             observed,
+            observed_trace_pattern_generation,
             paid: None,
             returned_x_clobber: false,
         });
@@ -751,7 +815,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 entry_ip: target_ip,
                 arity,
                 kind,
-                entry_mode: if term_ready {
+                entry_mode: if counter_ready {
+                    NativeLocalCallEntryMode::CounterLoop
+                } else if term_ready {
                     NativeLocalCallEntryMode::TermControl
                 } else {
                     NativeLocalCallEntryMode::Direct
@@ -2063,4 +2129,14 @@ mod term_control;
 pub use term_control::{
     NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
     NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+};
+
+#[cfg(feature = "scoped-term-control-jit")]
+#[path = "selected_native_counter_loop.rs"]
+mod counter_loop;
+#[cfg(feature = "scoped-term-control-jit")]
+pub use counter_loop::{
+    NativeCounterLoopBoundaryMode, NativeCounterLoopInvocationEscape,
+    NativeCounterLoopInvocationScope, NativeCounterLoopLoan, NativeCounterLoopResult,
+    NativeCounterLoopScalars, NativeCounterLoopStep,
 };

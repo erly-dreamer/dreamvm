@@ -190,6 +190,13 @@ mod selected_native_entry;
 #[doc(hidden)]
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
+#[cfg(feature = "scoped-term-control-jit")]
+#[doc(hidden)]
+pub use selected_native_entry::{
+    NativeCounterLoopBoundaryMode, NativeCounterLoopInvocationEscape,
+    NativeCounterLoopInvocationScope, NativeCounterLoopLoan, NativeCounterLoopResult,
+    NativeCounterLoopScalars, NativeCounterLoopStep,
+};
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
@@ -58795,7 +58802,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !matches!(
             &result,
             Err(InterpError::NativeLocalCallEntryRequested(request))
-                if request.entry_mode() == NativeLocalCallEntryMode::TermControl
+                if matches!(
+                    request.entry_mode(),
+                    NativeLocalCallEntryMode::TermControl
+                        | NativeLocalCallEntryMode::CounterLoop
+                )
                     && !request.is_return_resume()
         ) {
             self.save_dispatch_module();
@@ -59590,7 +59601,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     if matches!(
                         &e,
                         InterpError::NativeLocalCallEntryRequested(request)
-                            if request.entry_mode() == NativeLocalCallEntryMode::TermControl
+                            if matches!(
+                                request.entry_mode(),
+                                NativeLocalCallEntryMode::TermControl
+                                    | NativeLocalCallEntryMode::CounterLoop
+                            )
                                 && !request.is_return_resume()
                     ) {
                         return Err(e);
