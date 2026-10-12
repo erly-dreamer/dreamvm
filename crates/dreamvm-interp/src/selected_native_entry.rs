@@ -1030,7 +1030,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 receipt,
                 published_steps,
             )
-        })??
+        })?
     }
 
     /// Apply a previously validated role/frame update using only Process-owned
