@@ -35,6 +35,13 @@ validated. Generic standalone slot entry lacks this runtime-owner borrow and
 keeps ordinary identity lifecycle checks. This availability distinction changes
 neither backing identity nor execution policy.
 
+The mixed scalar loop opens only from this active Dispatcher slot. Its
+interpreter lender keeps the same process, call, atom, epoch and signal
+authorities for the generated invocation. A direct process lease has no slot
+owner and refuses before entry. Generated budget exits publish the completed
+source count and use the same signal drain and module-save path as ordinary
+dispatch; the native frame is not a second slot-step authority.
+
 Fired receive, fiber and mailbox-await deadlines remain owned by the original
 arming wheel until one current-home control admission succeeds. The receiving owner compares and
 clears the exact retained timer Ref before recording the resume IP; duplicate

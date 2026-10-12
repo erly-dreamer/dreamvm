@@ -1199,11 +1199,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         site: dreamvm_native_statepoint::TermControlSite,
         epoch: &std::sync::atomic::AtomicU64,
         steps: u32,
+        poll: bool,
         lease: &SchedulerTermLease,
         identity_domain: &dreamvm_term::VmIdentityDomain,
     ) -> Result<NativeTermControlResult, NativeLocalCallEntryRefusal> {
-        if let Some(stop) = charge_and_poll_term_site(process, epoch, &site, steps)? {
-            return Ok(stop);
+        if poll {
+            if let Some(stop) = charge_and_poll_term_site(process, epoch, &site, steps)? {
+                return Ok(stop);
+            }
         }
         let owner = request.owner.shared_dispatch_borrow();
         let instruction = binding
@@ -1710,6 +1713,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                             site,
                             epoch,
                             steps,
+                            true,
                             lease,
                             identity_domain,
                         )
@@ -2200,4 +2204,970 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
         self.loan.mark_published();
         Some(core::mem::take(&mut self.escape))
     }
+}
+
+/// Four borrowed scalar shadows published by the mixed-loop lender.
+///
+/// The ABI carries these values as signed integers and a presence mask. It
+/// never carries a term word, register pointer, or duplicate process owner.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeMixedScalarLoopFrame {
+    /// Exact current source ordinal.
+    pub source_ordinal: u32,
+    /// Original debit attached to the current source when `paid_present`.
+    pub paid_debit: u32,
+    /// Whether the current source debit is already applied.
+    pub paid_present: bool,
+    /// Completed original source attempts before `source_ordinal`.
+    pub slot_steps: u32,
+    /// Original process reductions after any paid debit.
+    pub fcalls: i32,
+    /// Current young-generation allocation pressure observation.
+    pub young_pressure: bool,
+    /// Original Dispatcher preemption gate combined with policy support.
+    pub yield_enabled: bool,
+    /// Physical Y-top baseline captured at invocation entry.
+    pub base_y_top: u64,
+    /// Physical stack-word baseline captured at invocation entry.
+    pub base_stack_words: u64,
+    /// Valid Small values in X0, X1, Y0, Y1 order.
+    pub small_mask: u32,
+    /// Scalar shadows in X0, X1, Y0, Y1 order.
+    pub small: [i64; 4],
+}
+
+/// Exact before-instruction reason reported by the generated source loop.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum NativeMixedScalarLoopExit {
+    /// Leave the current source to ordinary bytecode.
+    Deopt = 0,
+    /// Leave through the original Dispatcher budget and signal path.
+    Budget = 1,
+    /// Leave because an exact required code-epoch poll changed.
+    Epoch = 2,
+}
+
+impl TryFrom<u32> for NativeMixedScalarLoopExit {
+    type Error = NativeLocalCallEntryRefusal;
+
+    fn try_from(value: u32) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Deopt),
+            1 => Ok(Self::Budget),
+            2 => Ok(Self::Epoch),
+            _ => Err(NativeLocalCallEntryRefusal::Publication),
+        }
+    }
+}
+
+/// Original interpreter and Dispatcher custody for one mixed scalar loop.
+///
+/// Scalar instructions execute in generated code with typed `Small` shadows.
+/// Canonical frame operations and external calls are published through the
+/// same live Dispatcher that admitted the original call. The generated side
+/// has no retained term bank or independent reduction authority.
+#[doc(hidden)]
+pub struct NativeMixedScalarLoopInvocationScope<
+    'services,
+    'scope,
+    'loan,
+    'heap,
+    'dispatch,
+    'plan,
+    P: SchedulingPolicy,
+> {
+    inner: NativeTermControlInvocationScope<
+        'services,
+        'scope,
+        'loan,
+        'heap,
+        'dispatch,
+        'plan,
+        P,
+    >,
+    plan: &'plan dreamvm_native_statepoint::MixedScalarLoopPlan,
+    observed_epoch: u64,
+    base_y_top: u64,
+    base_stack_words: u64,
+    anchor: Option<u32>,
+}
+
+impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
+    NativeMixedScalarLoopInvocationScope<
+        'services,
+        'scope,
+        'loan,
+        'heap,
+        'dispatch,
+        'plan,
+        P,
+    >
+{
+    /// Create the adapter over the exact accepted call and live slot context.
+    ///
+    /// # Errors
+    /// Refuses a different source plan, absent Dispatcher, or stale owner.
+    pub fn new_with_process_bif_context(
+        loan: &'services mut NativeTermControlLoan<
+            'scope,
+            'loan,
+            'heap,
+            'dispatch,
+            'plan,
+            P,
+        >,
+        plan: &'plan dreamvm_native_statepoint::MixedScalarLoopPlan,
+        atoms: &'services dreamvm_atom_table::AtomTable,
+        epoch: &'services std::sync::atomic::AtomicU64,
+    ) -> Result<Self, NativeLocalCallEntryRefusal> {
+        if !core::ptr::eq(loan.plan, plan.term_control())
+            || loan.plan.sites().len() != plan.sites().len()
+            || loan.plan.sites().iter().zip(plan.sites()).any(|(term, mixed)| {
+                term.source != mixed.source
+            })
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let inner = NativeTermControlInvocationScope::new_with_process_bif_context(
+            loan, atoms, epoch,
+        )?;
+        let (base_y_top, base_stack_words, observed_epoch) = inner
+            .loan
+            .with_process(|process, request, published| {
+                let state = process
+                    .native_local_call
+                    .active
+                    .as_ref()
+                    .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+                if *published
+                    || state.generation != request.generation
+                    || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                    || state.source.function != plan.term_control().execution().source
+                {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                Ok((process.y_top, process.stack_words, state.observed))
+            })??;
+        let (base_y_top, base_stack_words) = (
+            u64::try_from(base_y_top).map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+            u64::try_from(base_stack_words)
+                .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+        );
+        Ok(Self {
+            inner,
+            plan,
+            observed_epoch,
+            base_y_top,
+            base_stack_words,
+            anchor: None,
+        })
+    }
+
+    /// Whether this lender owns the exact mixed source and term plan pair.
+    #[must_use]
+    pub fn matches_plan(
+        &self,
+        plan: &dreamvm_native_statepoint::MixedScalarLoopPlan,
+    ) -> bool {
+        core::ptr::eq(self.plan, plan)
+            && self.inner.matches_plan(plan.term_control())
+    }
+
+    /// Captured epoch for the original accepted callable generation.
+    #[must_use]
+    pub const fn observed_epoch(&self) -> u64 {
+        self.observed_epoch
+    }
+
+    /// Borrow the original code epoch for generated acquire polls.
+    #[must_use]
+    pub fn code_epoch(&self) -> &'services std::sync::atomic::AtomicU64 {
+        self.inner.code_epoch()
+    }
+
+    /// Seed scalar shadows and exact scheduler accounting at an original site.
+    ///
+    /// # Errors
+    /// Refuses a stale source, invalid frame, or non-Dispatcher invocation.
+    pub fn entry_state(
+        &mut self,
+        ordinal: u32,
+    ) -> Result<NativeMixedScalarLoopFrame, NativeLocalCallEntryRefusal> {
+        let mixed = *self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let term = *self
+            .plan
+            .term_control()
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if mixed.source != term.source {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let (slot_steps, preemptible) = self.context_dispatch_state()?;
+        let entry = self.inner.loan.with_term_lexical_context(
+            &mut self.inner.lexical,
+            |process,
+             terms,
+             _workspace,
+             _read_used,
+             _zero_charge_lexical_root_admissions,
+             request,
+             published,
+             _lease,
+             _identity_domain| {
+            let state = process
+                .native_local_call
+                .active
+                .as_ref()
+                .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+            if *published
+                || state.generation != request.generation
+                || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                || process.ip != mixed.source.offset.index()
+                || state.source != mixed.source
+                || state.observed != self.observed_epoch
+            {
+                return Err(NativeLocalCallEntryRefusal::Stale);
+            }
+            if !mixed_frame_matches(
+                process.y_top,
+                process.stack_words,
+                self.base_y_top,
+                self.base_stack_words,
+                mixed.frame_before,
+            ) {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            let mut small = [0; 4];
+            let mask = project_small_shadows(process, terms, mixed.initialized_before, &mut small)?;
+            Ok((state.paid, process.fcalls, mask, small))
+        },
+        )??;
+        self.anchor = Some(ordinal);
+        Ok(NativeMixedScalarLoopFrame {
+            source_ordinal: ordinal,
+            paid_debit: entry.0.unwrap_or(0),
+            paid_present: entry.0.is_some(),
+            slot_steps,
+            fcalls: entry.1,
+            young_pressure: dreamvm_gc::young_alloc_pressure(),
+            yield_enabled: preemptible && P::ALLOW_PREEMPTION,
+            base_y_top: self.base_y_top,
+            base_stack_words: self.base_stack_words,
+            small_mask: entry.2,
+            small: entry.3,
+        })
+    }
+
+    /// Publish an already charged canonical source through the original slot.
+    ///
+    /// The generated loop owns the source's debit, step increment, budget
+    /// poll, and required epoch acquire. This callback materializes typed
+    /// Small shadows, attaches that exact paid phase, and invokes only the
+    /// original Dispatcher operation once.
+    ///
+    /// # Errors
+    /// Refuses an invalid source, paid receipt, frame, or owner before effects.
+    pub fn dispatch_prepaid_source(
+        &mut self,
+        ordinal: u32,
+        is_call_ext: bool,
+        frame: &mut NativeMixedScalarLoopFrame,
+    ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
+        let site = *self
+            .plan
+            .term_control()
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let mixed = *self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if mixed.source != site.source
+            || frame.source_ordinal != ordinal
+            || !frame.paid_present
+            || frame.paid_debit != site.opcode_debit
+            || frame.base_y_top != self.base_y_top
+            || frame.base_stack_words != self.base_stack_words
+            || frame.small_mask & !0x0f != 0
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let source_steps = frame.slot_steps.saturating_add(1);
+        let (operation, success_ip, failure_ip) = match site.flow {
+            dreamvm_native_statepoint::TermControlFlow::Operation {
+                operation,
+                success,
+                failure,
+            } => {
+                if matches!(operation, dreamvm_native_statepoint::TermControlOperation::CallExt)
+                    != is_call_ext
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                let success_ip = success
+                    .map(|target| {
+                        self.plan
+                            .term_control()
+                            .sites()
+                            .get(target as usize)
+                            .map(|site| site.source.offset.index())
+                            .ok_or(NativeLocalCallEntryRefusal::Publication)
+                    })
+                    .transpose()?;
+                let failure_ip = failure
+                    .map(|target| {
+                        self.plan
+                            .term_control()
+                            .sites()
+                            .get(target as usize)
+                            .map(|site| site.source.offset.index())
+                            .ok_or(NativeLocalCallEntryRefusal::Publication)
+                    })
+                    .transpose()?;
+                (operation, success_ip, failure_ip)
+            }
+            _ => return Err(NativeLocalCallEntryRefusal::Publication),
+        };
+        let expected_yield = P::ALLOW_PREEMPTION && self.context_dispatch_state()?.1;
+        if frame.yield_enabled != expected_yield
+            || frame.slot_steps < self.context_dispatch_state()?.0
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let current_ready = self.inner.loan.with_term_lexical_context(
+            &mut self.inner.lexical,
+            |process,
+             terms,
+             workspace,
+             _read_used,
+             _zero_charge_lexical_root_admissions,
+             request,
+             published,
+             lease,
+             identity_domain| {
+                let state = process
+                    .native_local_call
+                    .active
+                    .as_ref()
+                    .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+                if *published
+                    || state.generation != request.generation
+                    || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                    || state.source.function != site.source.function
+                    || state.observed != self.observed_epoch
+                    || !workspace.is_clear()
+                    || workspace.has_instruction_barrier()
+                    || !lease.belongs_to_vm(identity_domain)
+                    || !request
+                        .owner
+                        .activated_module()
+                        .belongs_to_vm(identity_domain)
+                    || !mixed_frame_matches(
+                        process.y_top,
+                        process.stack_words,
+                        self.base_y_top,
+                        self.base_stack_words,
+                        mixed.frame_before,
+                    )
+                {
+                    return Err(NativeLocalCallEntryRefusal::Stale);
+                }
+                if frame.small_mask & !initialized_small_mask(mixed.initialized_before) != 0 {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                if let Some(current) = state.paid
+                    && current != site.opcode_debit
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                materialize_small_shadows(process, terms, frame.small_mask, frame.small)?;
+                process.ip = site.source.offset.index();
+                process.fcalls = frame.fcalls;
+                let state = process
+                    .native_local_call
+                    .active
+                    .as_mut()
+                    .expect("qualified original mixed-loop holder");
+                state.source = site.source;
+                state.resume = site.source.offset.index() as u64 + 1;
+                state.paid = Some(site.opcode_debit);
+                Ok(())
+            },
+        )??;
+        let _ = current_ready;
+        if source_steps < self.context_dispatch_state()?.0 {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        self.set_context_slot_steps(source_steps)?;
+
+        let result = if is_call_ext {
+            let Some(success_ip) = success_ip else {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            };
+            match self
+                .inner
+                .loan
+                .original
+                .dispatch_call_ext(site.source, success_ip, site.opcode_debit)?
+            {
+                NativeCallExtDispatchOutcome::Completed { next_ip } => {
+                    NativeTermControlResult::Completed { next_ip }
+                }
+                NativeCallExtDispatchOutcome::Handoff { pending } => {
+                    NativeTermControlResult::AfterEffectHandoff { pending }
+                }
+                NativeCallExtDispatchOutcome::Pending(error) => {
+                    NativeTermControlResult::Pending(error)
+                }
+            }
+        } else if operation
+            == dreamvm_native_statepoint::TermControlOperation::ExactEqualityGuard
+        {
+            let epoch = self.inner.epoch;
+            let NativeTermControlLoan {
+                original,
+                plan,
+                binding,
+            } = &mut *self.inner.loan;
+            let plan = *plan;
+            let binding = &*binding;
+            original.with_term_lexical_context(
+                &mut self.inner.lexical,
+                |process,
+                 terms,
+                 workspace,
+                 read_used,
+                 zero_charge_lexical_root_admissions,
+                 request,
+                 published,
+                 lease,
+                 identity_domain| {
+                    NativeTermControlLoan::<P>::qualify_site_parts(
+                        plan,
+                        binding,
+                        process,
+                        request,
+                        *published,
+                        ordinal,
+                        site.opcode_debit,
+                        site.poll_before_operation,
+                    )?;
+                    if !workspace.is_clear()
+                        || workspace.has_instruction_barrier()
+                        || !lease.belongs_to_vm(identity_domain)
+                        || !request
+                            .owner
+                            .activated_module()
+                            .belongs_to_vm(identity_domain)
+                    {
+                        return Err(NativeLocalCallEntryRefusal::Stale);
+                    }
+                    NativeTermControlInvocationScope::<'_, '_, '_, '_, '_, '_, P>::consume_exact_guard_with_context(
+                        plan,
+                        binding,
+                        process,
+                        request,
+                        terms,
+                        workspace,
+                        read_used,
+                        zero_charge_lexical_root_admissions,
+                        site,
+                        epoch,
+                        source_steps,
+                        false,
+                        lease,
+                        identity_domain,
+                    )
+                },
+                )??
+        } else if !matches!(
+            operation,
+            dreamvm_native_statepoint::TermControlOperation::Move
+                | dreamvm_native_statepoint::TermControlOperation::Allocate
+                | dreamvm_native_statepoint::TermControlOperation::Deallocate
+                | dreamvm_native_statepoint::TermControlOperation::IsInteger
+                | dreamvm_native_statepoint::TermControlOperation::IsGe
+                | dreamvm_native_statepoint::TermControlOperation::GcBif2
+                | dreamvm_native_statepoint::TermControlOperation::CallOnly
+        ) {
+            NativeTermControlResult::BeforeInstructionDeopt
+        } else {
+            match self.inner.loan.original.dispatch_term_operation(
+                site.source,
+                site.opcode_debit,
+                operation,
+                success_ip,
+                failure_ip,
+            )? {
+                NativeTermOperationDispatchOutcome::Completed { next_ip } => {
+                    NativeTermControlResult::Completed { next_ip }
+                }
+                NativeTermOperationDispatchOutcome::Handoff { pending } => {
+                    NativeTermControlResult::AfterEffectHandoff { pending }
+                }
+                NativeTermOperationDispatchOutcome::Pending(error) => {
+                    NativeTermControlResult::Pending(error)
+                }
+                NativeTermOperationDispatchOutcome::Declined => {
+                    NativeTermControlResult::BeforeInstructionDeopt
+                }
+            }
+        };
+        let step = self.finish_site_result(site, result)?;
+        if let Some(next_ordinal) = match step {
+            NativeTermControlStep::Success { ordinal }
+            | NativeTermControlStep::BranchFailure { ordinal } => Some(ordinal),
+            _ => None,
+        } {
+            let (success, failure) = match site.flow {
+                dreamvm_native_statepoint::TermControlFlow::Operation {
+                    success, failure, ..
+                } => (success, failure),
+                _ => return Err(NativeLocalCallEntryRefusal::Publication),
+            };
+            let target = if success == Some(next_ordinal) {
+                mixed.success
+            } else if failure == Some(next_ordinal) {
+                mixed.failure
+            } else {
+                None
+            }
+            .filter(|target| target.ordinal == next_ordinal)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+            let refreshed = self.refresh_successor(next_ordinal, target, source_steps)?;
+            *frame = refreshed;
+            self.anchor = Some(next_ordinal);
+        }
+        Ok(step)
+    }
+
+    /// Publish an exact before-instruction phase and stop generated execution.
+    ///
+    /// # Errors
+    /// Refuses a source, debit receipt, poll cause, or frame mismatch before
+    /// the original owner is published.
+    pub fn publish_before_instruction_exit(
+        &mut self,
+        ordinal: u32,
+        exit: NativeMixedScalarLoopExit,
+        frame: &mut NativeMixedScalarLoopFrame,
+    ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
+        let site = *self
+            .plan
+            .term_control()
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        let mixed = *self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if mixed.source != site.source
+            || frame.source_ordinal != ordinal
+            || frame.base_y_top != self.base_y_top
+            || frame.base_stack_words != self.base_stack_words
+            || frame.small_mask & !0x0f != 0
+            || frame.small_mask & !initialized_small_mask(mixed.initialized_before) != 0
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let (dispatcher_steps, preemptible) = self.context_dispatch_state()?;
+        if frame.slot_steps < dispatcher_steps {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let yield_enabled = preemptible && P::ALLOW_PREEMPTION;
+        if frame.yield_enabled != yield_enabled {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        if exit != NativeMixedScalarLoopExit::Deopt {
+            let source_steps = frame.slot_steps.saturating_add(1);
+            if !frame.paid_present || frame.paid_debit != site.opcode_debit {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            match exit {
+                NativeMixedScalarLoopExit::Budget
+                    if !yield_enabled
+                        || !(P::YieldStrategy::should_yield(frame.fcalls)
+                            || source_steps >= SLOT_STEP_CAP
+                            || frame.young_pressure) =>
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                NativeMixedScalarLoopExit::Epoch
+                    if !site.poll_before_operation =>
+                {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                }
+                _ => {}
+            }
+        }
+        if !frame.paid_present && frame.paid_debit != 0 {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let state_result = self.inner.loan.with_term_lexical_context(
+            &mut self.inner.lexical,
+            |process,
+             terms,
+             _workspace,
+             _read_used,
+             _zero_charge_lexical_root_admissions,
+             request,
+             published,
+             _lease,
+             _identity_domain| {
+            let state = process
+                .native_local_call
+                .active
+                .as_ref()
+                .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+            if *published
+                || state.generation != request.generation
+                || !Arc::ptr_eq(&state.owner.0, &request.owner.0)
+                || state.observed != self.observed_epoch
+                || !mixed_frame_matches(
+                    process.y_top,
+                    process.stack_words,
+                    self.base_y_top,
+                    self.base_stack_words,
+                    mixed.frame_before,
+                )
+            {
+                return Err(NativeLocalCallEntryRefusal::Stale);
+            }
+            materialize_small_shadows(process, terms, frame.small_mask, frame.small)?;
+            process.ip = site.source.offset.index();
+            process.fcalls = frame.fcalls;
+            let state = process
+                .native_local_call
+                .active
+                .as_mut()
+                .expect("qualified original mixed-loop holder");
+            state.source = site.source;
+            state.resume = site.source.offset.index() as u64 + 1;
+            state.paid = frame.paid_present.then_some(frame.paid_debit);
+            Ok(())
+        },
+        )??;
+        let _ = state_result;
+        let published_steps = match exit {
+            NativeMixedScalarLoopExit::Deopt => frame.slot_steps,
+            NativeMixedScalarLoopExit::Budget | NativeMixedScalarLoopExit::Epoch => {
+                frame.slot_steps.saturating_add(1)
+            }
+        };
+        self.set_context_slot_steps(published_steps)?;
+
+        let (result, step) = match exit {
+            NativeMixedScalarLoopExit::Deopt => (
+                NativeTermControlResult::BeforeInstructionDeopt,
+                NativeTermControlStep::BeforeInstructionDeopt,
+            ),
+            NativeMixedScalarLoopExit::Budget => {
+                let yielded = self.publish_dispatcher_budget_yield(
+                    site.source.offset.index(),
+                    frame.fcalls,
+                    published_steps,
+                );
+                match yielded {
+                    Ok(()) => (
+                        NativeTermControlResult::BudgetBeforeInstruction,
+                        NativeTermControlStep::Yield,
+                    ),
+                    Err(error) => (
+                        NativeTermControlResult::Pending(error),
+                        NativeTermControlStep::Pending,
+                    ),
+                }
+            }
+            NativeMixedScalarLoopExit::Epoch => (
+                NativeTermControlResult::EpochBeforeInstruction,
+                NativeTermControlStep::Interrupt,
+            ),
+        };
+        self.inner.escape.output = Some(result);
+        self.anchor = Some(ordinal);
+        Ok(step)
+    }
+
+    /// Retain the exact framework panic from the generated callback boundary.
+    pub fn retain_framework_panic(
+        &mut self,
+        payload: Box<dyn core::any::Any + Send>,
+    ) -> Result<(), Box<dyn core::any::Any + Send>> {
+        self.inner.retain_framework_panic(payload)
+    }
+
+    /// Transfer original operation output and caught panic after execution stops.
+    #[must_use]
+    pub fn take_output(&mut self) -> Option<NativeTermControlInvocationEscape> {
+        self.inner.take_output()
+    }
+
+    fn context_dispatch_state(&mut self) -> Result<(u32, bool), NativeLocalCallEntryRefusal> {
+        match &mut self.inner.loan.original {
+            NativeTermControlOriginal::Context(context) => {
+                Ok((context.slot_steps(), context.preemptible()))
+            }
+            NativeTermControlOriginal::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
+        }
+    }
+
+    fn set_context_slot_steps(
+        &mut self,
+        steps: u32,
+    ) -> Result<(), NativeLocalCallEntryRefusal> {
+        match &mut self.inner.loan.original {
+            NativeTermControlOriginal::Context(context) => {
+                context.set_slot_steps(steps);
+                Ok(())
+            }
+            NativeTermControlOriginal::Direct(_) => Err(NativeLocalCallEntryRefusal::Stale),
+        }
+    }
+
+    fn publish_dispatcher_budget_yield(
+        &mut self,
+        ip: usize,
+        fcalls: i32,
+        steps: u32,
+    ) -> Result<(), InterpError> {
+        match &mut self.inner.loan.original {
+            NativeTermControlOriginal::Context(context) => {
+                context.publish_native_budget_yield(ip, fcalls, steps)
+            }
+            NativeTermControlOriginal::Direct(_) => unreachable!("mixed loop requires Dispatcher"),
+        }
+    }
+
+    fn refresh_successor(
+        &mut self,
+        ordinal: u32,
+        target: dreamvm_native_statepoint::MixedScalarFlowTarget,
+        slot_steps: u32,
+    ) -> Result<NativeMixedScalarLoopFrame, NativeLocalCallEntryRefusal> {
+        let (dispatcher_steps, preemptible) = self.context_dispatch_state()?;
+        if dispatcher_steps != slot_steps {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let mixed = *self
+            .plan
+            .sites()
+            .get(ordinal as usize)
+            .ok_or(NativeLocalCallEntryRefusal::Publication)?;
+        if mixed.frame_before != target.frame
+            || mixed.initialized_before != target.initialized
+        {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let (fcalls, small_mask, small) = self.inner.loan.with_term_context(|process, terms| {
+            if process.ip != mixed.source.offset.index()
+                || !mixed_frame_matches(
+                    process.y_top,
+                    process.stack_words,
+                    self.base_y_top,
+                    self.base_stack_words,
+                    target.frame,
+                )
+            {
+                return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            let mut small = [0; 4];
+            let mask = project_small_shadows(process, terms, target.initialized, &mut small)?;
+            Ok((process.fcalls, mask, small))
+        })??;
+        Ok(NativeMixedScalarLoopFrame {
+            source_ordinal: ordinal,
+            paid_debit: 0,
+            paid_present: false,
+            slot_steps,
+            fcalls,
+            young_pressure: dreamvm_gc::young_alloc_pressure(),
+            yield_enabled: preemptible && P::ALLOW_PREEMPTION,
+            base_y_top: self.base_y_top,
+            base_stack_words: self.base_stack_words,
+            small_mask,
+            small,
+        })
+    }
+
+    fn finish_site_result(
+        &mut self,
+        site: dreamvm_native_statepoint::TermControlSite,
+        result: NativeTermControlResult,
+    ) -> Result<NativeTermControlStep, NativeLocalCallEntryRefusal> {
+        let step = match &result {
+            NativeTermControlResult::Completed { next_ip } => {
+                let dreamvm_native_statepoint::TermControlFlow::Operation {
+                    success, failure, ..
+                } = site.flow
+                else {
+                    return Err(NativeLocalCallEntryRefusal::Publication);
+                };
+                let names = |ordinal: u32| {
+                    self.plan
+                        .term_control()
+                        .sites()
+                        .get(ordinal as usize)
+                        .is_some_and(|next| next.source.offset.index() == *next_ip)
+                };
+                if let Some(ordinal) = success.filter(|ordinal| names(*ordinal)) {
+                    NativeTermControlStep::Success { ordinal }
+                } else if let Some(ordinal) = failure.filter(|ordinal| names(*ordinal)) {
+                    NativeTermControlStep::BranchFailure { ordinal }
+                } else {
+                    self.inner.escape.output = Some(NativeTermControlResult::Pending(
+                        InterpError::MalformedLexicalOperand,
+                    ));
+                    return Ok(NativeTermControlStep::Terminal);
+                }
+            }
+            NativeTermControlResult::Pending(error) => {
+                if matches!(
+                    site.flow,
+                    dreamvm_native_statepoint::TermControlFlow::Operation {
+                        operation: dreamvm_native_statepoint::TermControlOperation::CallExt
+                            | dreamvm_native_statepoint::TermControlOperation::Move
+                            | dreamvm_native_statepoint::TermControlOperation::Allocate
+                            | dreamvm_native_statepoint::TermControlOperation::Deallocate
+                            | dreamvm_native_statepoint::TermControlOperation::IsInteger
+                            | dreamvm_native_statepoint::TermControlOperation::IsGe
+                            | dreamvm_native_statepoint::TermControlOperation::GcBif2
+                            | dreamvm_native_statepoint::TermControlOperation::CallOnly,
+                        ..
+                    }
+                ) || matches!(
+                    error,
+                    InterpError::MapUpdateSettlementRequested { .. }
+                        | InterpError::GetMapElementsSettlementRequested { .. }
+                        | InterpError::PutTupleConstructionRequested { .. }
+                        | InterpError::TupleElementProjectionRequested { .. }
+                        | InterpError::OperandMaterializationRequested { .. }
+                        | InterpError::LexicalSemanticService { .. }
+                        | InterpError::LexicalSemanticRootRequested { .. }
+                        | InterpError::LexicalSemanticWorkspaceRequested { .. }
+                ) {
+                    NativeTermControlStep::Pending
+                } else {
+                    NativeTermControlStep::Terminal
+                }
+            }
+            NativeTermControlResult::AfterEffectHandoff { .. } => {
+                NativeTermControlStep::AfterEffectHandoff
+            }
+            NativeTermControlResult::BudgetBeforeInstruction => NativeTermControlStep::Yield,
+            NativeTermControlResult::EpochBeforeInstruction => NativeTermControlStep::Interrupt,
+            NativeTermControlResult::BeforeInstructionDeopt
+            | NativeTermControlResult::HeapCheckPending => {
+                NativeTermControlStep::BeforeInstructionDeopt
+            }
+            NativeTermControlResult::Return(_) => NativeTermControlStep::Return,
+            NativeTermControlResult::RepeatOriginalOpcode => {
+                NativeTermControlStep::RepeatOriginalOpcode
+            }
+        };
+        if !matches!(&result, NativeTermControlResult::Completed { .. }) {
+            self.inner.escape.output = Some(result);
+        }
+        Ok(step)
+    }
+}
+
+fn initialized_small_mask(initialized: dreamvm_native_statepoint::InitializedIntegerWords) -> u32 {
+    use dreamvm_ir::Register;
+    let mut mask = 0;
+    for (bit, register) in [Register::X(0), Register::X(1), Register::Y(0), Register::Y(1)]
+        .into_iter()
+        .enumerate()
+    {
+        if initialized.contains(register) {
+            mask |= 1 << bit;
+        }
+    }
+    mask
+}
+
+fn mixed_frame_matches(
+    y_top: usize,
+    stack_words: usize,
+    base_y_top: u64,
+    base_stack_words: u64,
+    frame: dreamvm_ir::FrameState,
+) -> bool {
+    let (y_delta, stack_delta) = match frame {
+        dreamvm_ir::FrameState::NoFrame => (0u64, 0u64),
+        dreamvm_ir::FrameState::Open { slots } => {
+            (u64::from(slots), u64::from(slots) + 1)
+        }
+    };
+    u64::try_from(y_top).ok()
+        == base_y_top.checked_add(y_delta)
+        && u64::try_from(stack_words).ok()
+            == base_stack_words.checked_add(stack_delta)
+}
+
+fn project_small_shadows(
+    process: &ProcessImpl<impl SchedulingPolicy>,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    initialized: dreamvm_native_statepoint::InitializedIntegerWords,
+    small: &mut [i64; 4],
+) -> Result<u32, NativeLocalCallEntryRefusal> {
+    use dreamvm_ir::Register;
+    let mut mask = 0;
+    for (bit, register) in [Register::X(0), Register::X(1), Register::Y(0), Register::Y(1)]
+        .into_iter()
+        .enumerate()
+    {
+        if !initialized.contains(register) {
+            continue;
+        }
+        let Ok(word) = process.resident_process_word(register) else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        let value = terms
+            .owner_lexical_small(word)
+            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+        if let Some(value) = value {
+            small[bit] = value;
+            mask |= 1 << bit;
+        }
+    }
+    Ok(mask)
+}
+
+fn materialize_small_shadows(
+    process: &mut ProcessImpl<impl SchedulingPolicy>,
+    terms: &dreamvm_process::ProcessTermContext<'_>,
+    mask: u32,
+    small: [i64; 4],
+) -> Result<(), NativeLocalCallEntryRefusal> {
+    use dreamvm_ir::Register;
+    if mask & !0x0f != 0 {
+        return Err(NativeLocalCallEntryRefusal::Publication);
+    }
+    for (bit, register) in [Register::X(0), Register::X(1), Register::Y(0), Register::Y(1)]
+        .into_iter()
+        .enumerate()
+    {
+        if mask & (1 << bit) == 0 {
+            continue;
+        }
+        let word = terms
+            .small_word(small[bit])
+            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+        process
+            .write_process_word(register, word)
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+    }
+    Ok(())
 }
