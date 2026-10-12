@@ -658,7 +658,14 @@ fn selected_counters_add_owner(
 /// which preserves the exact exception and error cause. The returned token
 /// retains only the typed counter allocation and scalar operands. It does not
 /// root the BEAM reference.
-fn prepare_counters_add_effect<'scope>(
+/// Prepare the typed resource and operands for one exact `counters:add/3`
+/// selection without staging a result or applying the atomic update.
+///
+/// The interpreter uses this only after canonical CallExt routing and cost
+/// evaluation. `None` preserves the ordinary BIF body as the owner of the
+/// argument error and exception path.
+#[doc(hidden)]
+pub fn prepare_counters_add_effect_for_scope<'scope>(
     _scope: &PreparedCountersAddScope<'scope>,
     args: BifArgs<'_>,
 ) -> Option<PreparedCountersAddEffect<'scope>> {
@@ -696,7 +703,7 @@ pub fn try_dispatch_prepared_counters_add_effect<'call, 'scope>(
     prepared: &mut Option<PreparedCountersAddEffect<'scope>>,
 ) -> PreparedCountersAddAttempt<'call> {
     let fresh = if prepared.is_none() {
-        let Some(effect) = prepare_counters_add_effect(scope, args) else {
+        let Some(effect) = prepare_counters_add_effect_for_scope(scope, args) else {
             return PreparedCountersAddAttempt::Declined;
         };
         Some(effect)

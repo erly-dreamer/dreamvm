@@ -111,7 +111,8 @@ mod counters;
 #[doc(hidden)]
 pub use counters::{
     PreparedCountersAddAttempt, PreparedCountersAddEffect, PreparedCountersAddScope,
-    try_dispatch_prepared_counters_add_effect, with_prepared_counters_add_scope,
+    prepare_counters_add_effect_for_scope, try_dispatch_prepared_counters_add_effect,
+    with_prepared_counters_add_scope,
 };
 
 mod display_string_ffi;

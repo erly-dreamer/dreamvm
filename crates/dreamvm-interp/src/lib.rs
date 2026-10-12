@@ -192,10 +192,16 @@ mod selected_native_entry;
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
-    NativeLocalCallEntryMode, NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal,
-    NativeLocalCallEntryRequest, NativeLocalCallKind, NativeLocalCallLoan,
-    NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
-    NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+    NativeLocalCallContextLoan, NativeLocalCallEntryMode, NativeLocalCallEntryProbe,
+    NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest, NativeLocalCallKind,
+    NativeLocalCallLoan, NativeTermControlInvocationEscape, NativeTermControlInvocationScope,
+    NativeTermControlLoan, NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+};
+#[cfg(feature = "prepared-effect-loop-jit")]
+#[doc(hidden)]
+pub use selected_native_entry::{
+    NativePreparedCallExtOutcome, NativePreparedCountersAddScope,
+    with_native_prepared_counters_add_scope,
 };
 
 mod selected_atomic_load;
@@ -45207,6 +45213,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             &term_backend,
             table,
             prepared_fixed_atom,
+            None,
         )
     }
 
@@ -45225,6 +45232,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         term_backend: &dyn TermScopeBackend,
         table: &dreamvm_bif_erlang::BifTable,
         prepared_fixed_atom: Option<erly_symbols::Atom>,
+        mut prepared_scope: Option<&mut NativePreparedCountersAddScope<'_>>,
     ) -> Result<ResidentStatelessBifInvocation, ResidentStatelessBifFailure> {
         let brand = NativeCallBrand::new();
         let term_scope = TermScope::from_backend(&brand, term_backend);
@@ -45281,7 +45289,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             trace_session_retirement,
         );
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
-        let dispatch = table.dispatch(bif, &mut call, args);
+        let prepared_dispatch = if site == ResidentStatelessBifSite::CallExt
+            && let Some(scope) = prepared_scope.as_deref_mut()
+            && bif == scope.expected_bif()
+            && table.is_selected_counters_add(bif)
+        {
+            match scope.try_apply(&mut call, args) {
+                dreamvm_bif_erlang::PreparedCountersAddAttempt::Applied(outcome)
+                | dreamvm_bif_erlang::PreparedCountersAddAttempt::StagedFailure(outcome) => {
+                    Some(Ok(outcome))
+                }
+                dreamvm_bif_erlang::PreparedCountersAddAttempt::Declined => None,
+            }
+        } else {
+            if let Some(scope) = prepared_scope.as_deref_mut() {
+                scope.retire();
+            }
+            None
+        };
+        let dispatch = match prepared_dispatch {
+            Some(outcome) => outcome,
+            None => table.dispatch(bif, &mut call, args),
+        };
         let extra = call.take_extra_reductions();
         let scaled_extra = extra
             .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
@@ -45337,6 +45366,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         context: &dreamvm_process::ProcessTermContext<'_>,
         table: &dreamvm_bif_erlang::BifTable,
         atom_table: &dreamvm_atom_table::AtomTable,
+        prepared_scope: Option<&mut NativePreparedCountersAddScope<'_>>,
     ) -> Result<
         Option<(
             PreparedResidentStatelessBifTarget,
@@ -45430,6 +45460,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             &term_backend,
                             table,
                             prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                            prepared_scope,
                         )
                     })
                 }))
@@ -45472,6 +45503,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     &term_backend,
                     table,
                     prepared_fixed_atom.as_ref().map(|(atom, _)| atom.clone()),
+                    None,
                 )
             })?
         };
@@ -59948,8 +59980,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     mut request,
                 })) => {
                     self.process.fcalls = fcalls_before_instruction;
-                    let inline =
-                        self.try_inline_stateless_bif_request(&mut request, !semantic_continuation);
+                    let inline = self.try_inline_stateless_bif_request(
+                        &mut request,
+                        !semantic_continuation,
+                        None,
+                    );
                     match inline {
                         Ok(InlineStatelessBifSettlement::Direct) => {
                             let opcode_debit = cost as i32;
@@ -77454,6 +77489,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         request: &mut ResidentStatelessBifRequest,
         allow_inline: bool,
+        prepared_scope: Option<&mut NativePreparedCountersAddScope<'_>>,
     ) -> Result<InlineStatelessBifSettlement, InterpError> {
         if allow_inline
             && let Some(ctx) = self.proc_ctx.as_deref_mut()
@@ -77469,6 +77505,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     context,
                     self.bif_table,
                     ctx.atom_table,
+                    prepared_scope,
                 )
                 .map_err(InterpError::StatelessBifDispatchFailed)?;
             #[cfg(test)]
@@ -92322,7 +92359,13 @@ mod tests {
             heap.with_term_scope(|mut scope| {
                 let context = dreamvm_process::ProcessTermContext::new(&mut scope);
                 let (target, invocation, _prepared_fixed_atom) = process
-                    .invoke_resident_stateless_bif_in_context(&mut request, &context, &bifs, &atoms)
+                    .invoke_resident_stateless_bif_in_context(
+                        &mut request,
+                        &context,
+                        &bifs,
+                        &atoms,
+                        None,
+                    )
                     .unwrap()
                     .unwrap();
                 if immediate {

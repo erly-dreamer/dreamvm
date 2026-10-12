@@ -285,6 +285,100 @@ pub(super) enum NativeCallExtDispatchOutcome {
     Pending(InterpError),
 }
 
+/// Result of one source-qualified CallExt dispatched under a prepared effect
+/// scope. Only `PreparedCompleted` permits the generated caller to continue.
+#[doc(hidden)]
+pub enum NativePreparedCallExtOutcome {
+    /// The exact selected prepared BIF completed and retained its successor.
+    PreparedCompleted { next_ip: usize },
+    /// Canonical bytecode dispatch completed, so generated execution retires.
+    Completed { next_ip: usize },
+    /// The original dispatcher transferred ownership or requested a boundary.
+    Handoff { pending: Option<InterpError> },
+    /// The original dispatcher retained its exact pending outcome.
+    Pending(InterpError),
+}
+
+/// Invocation-local counters capability and the original selected target.
+///
+/// The private constructor is reached only through the generative helper
+/// below. The token stores no BEAM word; its canonical reference stays in the
+/// original Process X/Y roots owned by the dispatcher.
+#[doc(hidden)]
+pub struct NativePreparedCountersAddScope<'scope> {
+    expected_bif: BifRef,
+    brand: dreamvm_bif_erlang::PreparedCountersAddScope<'scope>,
+    prepared: Option<dreamvm_bif_erlang::PreparedCountersAddEffect<'scope>>,
+    current_call_applied: bool,
+}
+
+impl NativePreparedCountersAddScope<'_> {
+    /// Drop the invocation-local capability before leaving the original
+    /// dispatcher loan or exposing a boundary to the scheduler.
+    pub fn retire(&mut self) {
+        self.prepared.take();
+    }
+
+    pub(super) fn begin_call(&mut self) {
+        self.current_call_applied = false;
+    }
+
+    pub(super) fn expected_bif(&self) -> BifRef {
+        self.expected_bif
+    }
+
+    pub(super) fn mark_applied(&mut self) {
+        self.current_call_applied = true;
+    }
+
+    pub(super) fn current_call_applied(&self) -> bool {
+        self.current_call_applied
+    }
+
+    pub(super) fn try_apply<'call>(
+        &mut self,
+        call: &mut NativeCall<'call>,
+        args: BifArgs<'call>,
+    ) -> dreamvm_bif_erlang::PreparedCountersAddAttempt<'call> {
+        let attempt = dreamvm_bif_erlang::try_dispatch_prepared_counters_add_effect(
+            &self.brand,
+            call,
+            args,
+            &mut self.prepared,
+        );
+        if matches!(
+            attempt,
+            dreamvm_bif_erlang::PreparedCountersAddAttempt::Applied(_)
+        ) {
+            self.current_call_applied = true;
+        }
+        attempt
+    }
+}
+
+/// Run a callback inside a nonescaping prepared counters-add invocation.
+///
+/// The higher-ranked callback prevents the BIF capability from escaping the
+/// scheduler's original dispatcher loan.
+#[cfg(feature = "prepared-effect-loop-jit")]
+#[doc(hidden)]
+pub fn with_native_prepared_counters_add_scope<R>(
+    expected_bif: BifRef,
+    callback: impl for<'scope> FnOnce(&mut NativePreparedCountersAddScope<'scope>) -> R,
+) -> R {
+    dreamvm_bif_erlang::with_prepared_counters_add_scope(|brand| {
+        let mut scope = NativePreparedCountersAddScope {
+            expected_bif,
+            brand,
+            prepared: None,
+            current_call_applied: false,
+        };
+        let result = callback(&mut scope);
+        scope.retire();
+        result
+    })
+}
+
 pub(super) enum NativeTermOperationDispatchOutcome {
     Completed { next_ip: usize },
     Handoff { pending: Option<InterpError> },
@@ -1383,6 +1477,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         source: InstructionSource,
         success_ip: usize,
         opcode_debit: u32,
+        mut prepared_scope: Option<&mut NativePreparedCountersAddScope<'_>>,
     ) -> Result<NativeCallExtDispatchOutcome, NativeLocalCallEntryRefusal> {
         self.process
             .validate_native_local_call_entry_for_owner(request, self.cur_module.owner())?;
@@ -1420,7 +1515,25 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             Err(InterpError::StatelessBifDispatchRequested { mut request })
                 if request.inline_admission.is_some() =>
             {
-                match self.try_inline_stateless_bif_request(&mut request, true) {
+                let selected_prepared_scope = match prepared_scope.take() {
+                    Some(scope)
+                        if matches!(request.target(), ResidentBifTarget::Stateless(bif)
+                            if bif == scope.expected_bif()
+                                && self.bif_table.is_selected_counters_add(bif)) =>
+                    {
+                        Some(scope)
+                    }
+                    Some(mut scope) => {
+                        scope.retire();
+                        None
+                    }
+                    None => None,
+                };
+                match self.try_inline_stateless_bif_request(
+                    &mut request,
+                    true,
+                    selected_prepared_scope,
+                ) {
                     Ok(InlineStatelessBifSettlement::Direct) => {
                         self.process.ip = success_ip;
                         DispatchStep::Continue
@@ -1677,7 +1790,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 Err(DispatchStop::Error(InterpError::StatelessBifDispatchRequested {
                     mut request,
                 })) if request.inline_admission.is_some() && operation == Operation::GcBif2 => {
-                    match self.try_inline_stateless_bif_request(&mut request, true) {
+                    match self.try_inline_stateless_bif_request(&mut request, true, None) {
                         Ok(InlineStatelessBifSettlement::Direct) => {
                             let Some(next_ip) = success_ip else {
                                 return Ok(NativeTermOperationDispatchOutcome::Pending(
@@ -1968,7 +2081,56 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
             published,
             ..
         } = self;
-        dispatcher.dispatch_native_call_ext(request, *published, source, success_ip, opcode_debit)
+        dispatcher.dispatch_native_call_ext(
+            request,
+            *published,
+            source,
+            success_ip,
+            opcode_debit,
+            None,
+        )
+    }
+
+    #[cfg(feature = "prepared-effect-loop-jit")]
+    #[doc(hidden)]
+    pub fn dispatch_prepared_call_ext(
+        &mut self,
+        source: InstructionSource,
+        success_ip: usize,
+        opcode_debit: u32,
+        prepared_scope: &mut NativePreparedCountersAddScope<'_>,
+    ) -> Result<NativePreparedCallExtOutcome, NativeLocalCallEntryRefusal> {
+        let NativeLocalCallContextLoan {
+            dispatcher,
+            request,
+            published,
+            ..
+        } = self;
+        prepared_scope.begin_call();
+        let outcome = dispatcher.dispatch_native_call_ext(
+            request,
+            *published,
+            source,
+            success_ip,
+            opcode_debit,
+            Some(prepared_scope),
+        )?;
+        Ok(match outcome {
+            NativeCallExtDispatchOutcome::Completed { next_ip }
+                if prepared_scope.current_call_applied() =>
+            {
+                NativePreparedCallExtOutcome::PreparedCompleted { next_ip }
+            }
+            NativeCallExtDispatchOutcome::Completed { next_ip } => {
+                NativePreparedCallExtOutcome::Completed { next_ip }
+            }
+            NativeCallExtDispatchOutcome::Handoff { pending } => {
+                NativePreparedCallExtOutcome::Handoff { pending }
+            }
+            NativeCallExtDispatchOutcome::Pending(error) => {
+                NativePreparedCallExtOutcome::Pending(error)
+            }
+        })
     }
 
     fn with_parts<R>(
