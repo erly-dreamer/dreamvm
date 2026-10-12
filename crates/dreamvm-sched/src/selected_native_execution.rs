@@ -429,12 +429,12 @@ impl<'scope, 'heap, 'dispatch> SelectedNativeRunScope<'scope, 'heap, 'dispatch> 
         &mut self,
         request: &dreamvm_interp::NativeLocalCallEntryRequest,
         plan: &'plan dreamvm_native_statepoint::CounterLoopPlan,
-        callback: impl for<'services, 'source, 'loan, 'heap, 'native_dispatch> FnOnce(
+        callback: impl for<'services, 'source, 'loan, 'native_heap, 'native_dispatch> FnOnce(
             &mut dreamvm_interp::NativeCounterLoopInvocationScope<
                 'services,
                 'source,
                 'loan,
-                'heap,
+                'native_heap,
                 'native_dispatch,
                 'plan,
                 crate::LatencyPolicy,
