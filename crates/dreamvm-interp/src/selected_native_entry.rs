@@ -714,6 +714,20 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         {
             return Ok(DispatchStep::Continue);
         }
+        #[cfg(feature = "borrowed-loop-jit")]
+        let entry_mode = if borrowed_loop_ready {
+            NativeLocalCallEntryMode::BorrowedLoop
+        } else if term_ready {
+            NativeLocalCallEntryMode::TermControl
+        } else {
+            NativeLocalCallEntryMode::Direct
+        };
+        #[cfg(not(feature = "borrowed-loop-jit"))]
+        let entry_mode = if term_ready {
+            NativeLocalCallEntryMode::TermControl
+        } else {
+            NativeLocalCallEntryMode::Direct
+        };
         // Observe the epoch before the canonical rows. A later publication
         // either appears under this read guard or invalidates the observed epoch.
         let observed = self.process.code_load_epoch().load();
@@ -780,13 +794,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             entry_ip: target_ip,
             arity,
             kind,
-            entry_mode: if borrowed_loop_ready {
-                NativeLocalCallEntryMode::BorrowedLoop
-            } else if term_ready {
-                NativeLocalCallEntryMode::TermControl
-            } else {
-                NativeLocalCallEntryMode::Direct
-            },
+            entry_mode,
             base_y: self.process.y_top,
             base_words: self.process.stack_words,
             base_calls: self.process.call_stack.len(),
@@ -808,13 +816,7 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 entry_ip: target_ip,
                 arity,
                 kind,
-                entry_mode: if borrowed_loop_ready {
-                    NativeLocalCallEntryMode::BorrowedLoop
-                } else if term_ready {
-                    NativeLocalCallEntryMode::TermControl
-                } else {
-                    NativeLocalCallEntryMode::Direct
-                },
+                entry_mode,
                 return_resume: false,
                 slot_steps: 0,
             },
