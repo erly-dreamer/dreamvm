@@ -2277,6 +2277,14 @@ impl NativeCodeService {
             )) => return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions),
             Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
         };
+        if prepared
+            .transient_source_snapshot_bytes()
+            .is_none_or(|bytes| bytes > declaration.transient_build_bytes().get())
+        {
+            return NativeTextRequest::Bypass(NativeTextTerminal::Capacity(
+                VmNativeTextBudgetDimension::TransientBuildBytes,
+            ));
+        }
         self.submit(
             source,
             declaration,
@@ -3084,6 +3092,7 @@ fn build_product(
                 &key,
                 artifact,
                 SelectedPacket::Integer(statepoints),
+                0,
             )
         }
         #[cfg(feature = "scoped-term-control-jit")]
@@ -3105,6 +3114,7 @@ fn build_product(
                 &key,
                 emitted.artifact,
                 SelectedPacket::Term(emitted.packet),
+                0,
             )
         }
         #[cfg(feature = "prepared-effect-loop-jit")]
@@ -3117,9 +3127,19 @@ fn build_product(
             let max = usize::try_from(declaration.object_bytes().get()).map_err(|_| {
                 NativeTextTerminal::Capacity(VmNativeTextBudgetDimension::ObjectBytes)
             })?;
-            let emitted = prepared
-                .emit(max)
-                .map_err(|_| NativeTextTerminal::BackendRejected)?;
+            let max_transient = declaration.transient_build_bytes().get();
+            let emitted = prepared.emit(max, max_transient).map_err(|error| {
+                match error {
+                    crate::compiler::prepared_effect_loop_text_provider::
+                        PreparedEffectLoopTextProviderError::SourceSnapshotBudget =>
+                    {
+                        NativeTextTerminal::Capacity(
+                            VmNativeTextBudgetDimension::TransientBuildBytes,
+                        )
+                    }
+                    _ => NativeTextTerminal::BackendRejected,
+                }
+            })?;
             finish_selected_product(
                 &inner,
                 source,
@@ -3129,6 +3149,7 @@ fn build_product(
                     plan: emitted.plan,
                     effect_bif: emitted.effect_bif,
                 },
+                emitted.transient_source_snapshot_bytes,
             )
         }
         #[cfg(test)]
@@ -3145,6 +3166,7 @@ fn finish_selected_product(
     key: &dreamvm_native_code::PersistentArtifactKey,
     artifact: crate::StaticModuleArtifact,
     packet: SelectedPacket,
+    transient_input_bytes: u64,
 ) -> Result<(BuildProduct, bool), NativeTextTerminal> {
     let artifact = load_static_module_artifact_for_store(artifact, &inner.accounting)
         .map_err(|_| NativeTextTerminal::BackendRejected)?;
@@ -3171,6 +3193,7 @@ fn finish_selected_product(
     actual.transient_build_bytes = actual
         .transient_build_bytes
         .checked_add(packet_bytes)
+        .and_then(|bytes| bytes.checked_add(transient_input_bytes))
         .ok_or(NativeTextTerminal::ActualExceedsDeclaration)?;
     inner.product_accounting.record_creation(actual);
     let owner = Arc::new(SelectedArtifactOwner {

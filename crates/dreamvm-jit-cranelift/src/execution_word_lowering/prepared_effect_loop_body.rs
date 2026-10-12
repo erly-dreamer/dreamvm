@@ -16,7 +16,7 @@ use cranelift_codegen::ir::{AbiParam, Block, Inst, InstBuilder, MemFlagsData, Si
 use cranelift_codegen::isa::CallConv;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use dreamvm_interp::{CostModel, StandardCost};
-use dreamvm_ir::{DreamModule, FrameState, Instruction, Operand, Register};
+use dreamvm_ir::{FrameState, Instruction, Operand, Register};
 use dreamvm_native_statepoint::{
     PreparedEffectLoopGuard, PreparedEffectLoopOperation, PreparedEffectLoopPlan,
     PreparedEffectLoopTarget, PreparedEffectLoopValue,
@@ -163,19 +163,15 @@ pub(crate) fn lower_prepared_effect_loop_boundary() -> PreparedEffectLoopBoundar
 
 /// Lower the exact bound plan into scalar CLIF blocks.
 ///
-/// Every branch follows a sealed source target. The source instruction is
-/// resolved through its bound execution IR; the plan's operation class alone
-/// is never used to synthesize an instruction.
+/// Every branch follows a sealed source target. Each exact instruction was
+/// copied from the bound execution IR during admission; the plan's operation
+/// class alone is never used to synthesize an instruction.
 pub(crate) fn lower_prepared_effect_loop_body(
-    module: &DreamModule,
     draft: &PreparedEffectLoopDraft,
 ) -> Result<PreparedEffectLoopBodyDraft, PreparedEffectLoopBodyError> {
     let plan = draft.plan();
-    let binding = plan
-        .execution()
-        .bind(module)
-        .map_err(|_| PreparedEffectLoopBodyError::Binding)?;
     if plan.sites().is_empty()
+        || draft.instructions().len() != plan.sites().len()
         || plan
             .sites()
             .iter()
@@ -189,10 +185,10 @@ pub(crate) fn lower_prepared_effect_loop_body(
     resolved
         .try_reserve_exact(plan.sites().len())
         .map_err(|_| PreparedEffectLoopBodyError::Storage)?;
-    for site in plan.sites() {
-        let instruction = binding
-            .resolve_instruction(site.source)
-            .ok_or(PreparedEffectLoopBodyError::Binding)?;
+    for (site, (source, instruction)) in plan.sites().iter().zip(draft.instructions()) {
+        if site.source != *source {
+            return Err(PreparedEffectLoopBodyError::Binding);
+        }
         if !matches_source(site.operation, instruction) {
             return Err(PreparedEffectLoopBodyError::Binding);
         }
@@ -1241,8 +1237,8 @@ mod tests {
             PreparedEffectLoopOperation::CallExt
         ));
 
-        let body = lower_prepared_effect_loop_body(&module, &source)
-            .expect("source-bound scalar loop lowering");
+        let body =
+            lower_prepared_effect_loop_body(&source).expect("source-bound scalar loop lowering");
         let entry = lower_prepared_effect_loop_entry();
         let boundary = lower_prepared_effect_loop_boundary();
         let flags = settings::Flags::new(settings::builder());

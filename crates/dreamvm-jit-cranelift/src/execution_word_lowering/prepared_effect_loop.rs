@@ -208,6 +208,9 @@ pub(crate) fn prepared_effect_loop_layout_fingerprint() -> dreamvm_native_code::
 pub(crate) struct PreparedEffectLoopDraft {
     plan: PreparedEffectLoopPlan,
     effect_bif: BifRef,
+    /// Exact bound source instructions, retained as a small immutable worker
+    /// input. CLIF Context construction happens only after build admission.
+    instructions: Box<[(dreamvm_ir::InstructionSource, Instruction)]>,
 }
 
 impl PreparedEffectLoopDraft {
@@ -255,6 +258,10 @@ impl PreparedEffectLoopDraft {
             return Err(PreparedEffectLoopError::Binding);
         }
 
+        let mut instructions = Vec::new();
+        instructions
+            .try_reserve_exact(plan.sites().len())
+            .map_err(|_| PreparedEffectLoopError::Binding)?;
         let mut effect_count = 0usize;
         let mut effect_bif = None;
         for (ordinal, site) in plan.sites().iter().enumerate() {
@@ -267,6 +274,7 @@ impl PreparedEffectLoopDraft {
             if !operation_matches(site.operation, instruction) {
                 return Err(PreparedEffectLoopError::Binding);
             }
+            instructions.push((site.source, instruction.clone()));
             if site.ordinal == shape.effect_call {
                 let Instruction::CallExt { arity, dest } = instruction else {
                     return Err(PreparedEffectLoopError::Binding);
@@ -314,6 +322,7 @@ impl PreparedEffectLoopDraft {
         Ok(Self {
             plan,
             effect_bif: effect_bif.ok_or(PreparedEffectLoopError::Binding)?,
+            instructions: instructions.into_boxed_slice(),
         })
     }
 
@@ -325,8 +334,68 @@ impl PreparedEffectLoopDraft {
         self.effect_bif
     }
 
+    pub(crate) fn instructions(&self) -> &[(dreamvm_ir::InstructionSource, Instruction)] {
+        &self.instructions
+    }
+
+    pub(crate) fn source_snapshot_bytes(&self) -> Option<u64> {
+        // The plan moves into SelectedPacket and is accounted there. This
+        // value covers only the separately owned source snapshot, so finish
+        // accounting does not count the plan twice.
+        let instruction_bytes = self.instructions.len().checked_mul(core::mem::size_of::<(
+            dreamvm_ir::InstructionSource,
+            Instruction,
+        )>())?;
+        let literal_bytes =
+            self.instructions
+                .iter()
+                .try_fold(0usize, |bytes, (_, instruction)| {
+                    let boxes = literal_box_count(instruction);
+                    let payload = usize::from(boxes)
+                        .checked_mul(core::mem::size_of::<dreamvm_ir::ModuleValue>())?;
+                    bytes.checked_add(payload)
+                })?;
+        u64::try_from(instruction_bytes.checked_add(literal_bytes)?).ok()
+    }
+
     pub(crate) fn into_parts(self) -> (PreparedEffectLoopPlan, BifRef) {
         (self.plan, self.effect_bif)
+    }
+}
+
+/// Count the fixed-size `ModuleValue` payload allocations cloned into the
+/// source snapshot. `ModuleValue` is `Copy` and contains only scalar loci, so
+/// these boxes do not clone module term images or other variable-size data.
+fn literal_box_count(instruction: &Instruction) -> u8 {
+    use dreamvm_ir::Operand;
+    let is_literal = |operand: &Operand| u8::from(matches!(operand, Operand::Literal(_)));
+    match instruction {
+        Instruction::Move { src, .. } | Instruction::IsInteger { src, .. } => is_literal(src),
+        Instruction::IsEqExact { a, b, .. }
+        | Instruction::IsGe { a, b, .. }
+        | Instruction::IsLt { a, b, .. }
+        | Instruction::GcBif2 { a, b, .. } => is_literal(a) + is_literal(b),
+        _ => 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::literal_box_count;
+    use dreamvm_ir::{Instruction, ModuleValue, Operand, Register};
+
+    #[test]
+    fn source_snapshot_counts_each_cloned_literal_payload() {
+        let instruction = Instruction::GcBif2 {
+            fail: dreamvm_ir::Label::NO_FAIL,
+            live: 1,
+            bif: dreamvm_term::BifRef::new(0),
+            a: Operand::Literal(Box::new(ModuleValue::Small(1))),
+            b: Operand::Register(Register::X(0)),
+            dst: Register::X(0),
+        };
+
+        assert_eq!(literal_box_count(&instruction), 1);
     }
 }
 

@@ -2,14 +2,17 @@
 //!
 //! The entry and body edges are local relocations. The only indirect call is
 //! in the boundary thunk, where the original invocation supplies its private
-//! audited callback. This module creates object and manifest values only.
+//! audited callback. Source binding and the bounded instruction snapshot are
+//! prepared on the request side; full CLIF Context lowering happens only in
+//! the admitted worker. The source snapshot remains a bounded pre-submit
+//! allocation, like the existing text providers' source preparation.
 
 use super::*;
 use crate::execution_word_lowering::prepared_effect_loop::{
     PreparedEffectLoopDraft, PreparedEffectLoopError, prepared_effect_loop_layout_fingerprint,
 };
 use crate::execution_word_lowering::prepared_effect_loop_body::{
-    PreparedEffectLoopBodyDraft, PreparedEffectLoopBodyError, lower_prepared_effect_loop_body,
+    PreparedEffectLoopBodyError, lower_prepared_effect_loop_body,
     lower_prepared_effect_loop_boundary, lower_prepared_effect_loop_entry,
 };
 use cranelift_codegen::ir::UserFuncName;
@@ -28,6 +31,8 @@ pub(crate) enum PreparedEffectLoopTextProviderError {
     Key,
     #[error("prepared-effect provider commitment differs")]
     Commitment,
+    #[error("prepared-effect source snapshot exceeds its admitted transient budget")]
+    SourceSnapshotBudget,
     #[error("prepared-effect {stage} failed: {source}")]
     Artifact {
         stage: &'static str,
@@ -45,7 +50,6 @@ pub(crate) struct PreparedEffectLoopTextArtifactBuild {
     prepared: PreparedTextArtifactBuild,
     key: PersistentArtifactKey,
     draft: PreparedEffectLoopDraft,
-    body_draft: PreparedEffectLoopBodyDraft,
     source: dreamvm_ir::BeamSourceIdentity,
     entry: NativeFunctionIdentity,
     body: NativeFunctionIdentity,
@@ -56,9 +60,14 @@ pub(crate) struct EmittedPreparedEffectLoopArtifact {
     pub(crate) artifact: StaticModuleArtifact,
     pub(crate) plan: dreamvm_native_statepoint::PreparedEffectLoopPlan,
     pub(crate) effect_bif: dreamvm_term::BifRef,
+    pub(crate) transient_source_snapshot_bytes: u64,
 }
 
 impl PreparedEffectLoopTextArtifactBuild {
+    pub(crate) fn transient_source_snapshot_bytes(&self) -> Option<u64> {
+        self.draft.source_snapshot_bytes()
+    }
+
     pub(crate) fn entry_shape(&self) -> (usize, u32) {
         let plan = self.draft.plan();
         (
@@ -76,7 +85,6 @@ impl PreparedEffectLoopTextArtifactBuild {
         use PreparedEffectLoopTextProviderError as Error;
 
         let draft = PreparedEffectLoopDraft::prepare(module, head, bif_table)?;
-        let body_draft = lower_prepared_effect_loop_body(module, &draft)?;
         runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
         runtime.bif_abi =
             crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;
@@ -155,7 +163,6 @@ impl PreparedEffectLoopTextArtifactBuild {
             prepared,
             key,
             draft,
-            body_draft,
             source: module.metadata.source_identity,
             entry,
             body,
@@ -170,6 +177,7 @@ impl PreparedEffectLoopTextArtifactBuild {
     pub(crate) fn emit(
         self,
         max_object_bytes: usize,
+        max_transient_build_bytes: u64,
     ) -> Result<EmittedPreparedEffectLoopArtifact, PreparedEffectLoopTextProviderError> {
         use PreparedEffectLoopTextProviderError as Error;
 
@@ -177,7 +185,6 @@ impl PreparedEffectLoopTextArtifactBuild {
             prepared,
             key,
             draft,
-            body_draft,
             source,
             entry,
             body,
@@ -196,6 +203,15 @@ impl PreparedEffectLoopTextArtifactBuild {
         if source != dreamvm_ir::BeamSourceIdentity::RawBeam(key.beam()) {
             return Err(Error::Commitment);
         }
+        let transient_source_snapshot_bytes = draft
+            .source_snapshot_bytes()
+            .ok_or(Error::SourceSnapshotBudget)?;
+        if transient_source_snapshot_bytes > max_transient_build_bytes {
+            return Err(Error::SourceSnapshotBudget);
+        }
+        // Context construction is intentionally inside the admitted worker
+        // build. Same-head requests can coalesce before any CLIF body is made.
+        let body_draft = lower_prepared_effect_loop_body(&draft)?;
 
         let plan = prepared
             .into_consumer_for_key(&key)
@@ -280,6 +296,7 @@ impl PreparedEffectLoopTextArtifactBuild {
             },
             plan: source_plan,
             effect_bif,
+            transient_source_snapshot_bytes,
         })
     }
 }
@@ -373,7 +390,7 @@ mod tests {
         };
         let artifact = PreparedEffectLoopTextArtifactBuild::prepare(&module, head, &bifs, runtime)
             .expect("real source plan prepares")
-            .emit(1 << 20)
+            .emit(1 << 20, 64 << 20)
             .expect("closed object and manifest emit");
 
         let definitions = artifact.artifact.manifest.definitions();
