@@ -58345,20 +58345,18 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
             }) => Some(*work_charged),
             _ => None,
         };
-        if optimistic_pair {
-            if let Some(retained_work) = retained_work {
-                if let Err(rejection) = process.promote_fresh_resident_lexical_pair(
-                    ip,
-                    purpose,
-                    resident_left,
-                    resident_right,
-                ) {
-                    charge_lexical_semantic_work(fcalls, retained_work);
-                    process.finish_resident_lexical_semantic();
-                    context.workspace.finish_instruction_barrier();
-                    return Err(InterpError::LexicalSemanticFailure(rejection));
-                }
-            }
+        let promotion_failure = match (optimistic_pair, retained_work) {
+            (true, Some(retained_work)) => process
+                .promote_fresh_resident_lexical_pair(ip, purpose, resident_left, resident_right)
+                .err()
+                .map(|rejection| (retained_work, rejection)),
+            _ => None,
+        };
+        if let Some((retained_work, rejection)) = promotion_failure {
+            charge_lexical_semantic_work(fcalls, retained_work);
+            process.finish_resident_lexical_semantic();
+            context.workspace.finish_instruction_barrier();
+            return Err(InterpError::LexicalSemanticFailure(rejection));
         }
         return match progress {
             Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
@@ -86886,6 +86884,10 @@ mod tests {
         use core::convert::Infallible;
         use dreamvm_term::{PreparedTermBuildPlan, TermBuildRootMap, atom_registry};
 
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "keep exact resident pair operands and receipt state visible in this test helper"
+        )]
         fn call_pair(
             process: &mut Process,
             module: &ActivatedExecutionModule,
@@ -86921,6 +86923,10 @@ mod tests {
             })
         }
 
+        #[allow(
+            clippy::too_many_arguments,
+            reason = "keep exact activated and resident operands visible in this test helper"
+        )]
         fn call_activated_resident_pair(
             process: &mut Process,
             module: &ActivatedExecutionModule,
@@ -86965,7 +86971,7 @@ mod tests {
         ) {
             let capability = module.lexical_semantic_capability();
             let outcome = heap
-                .with_term_scope(|mut scope| {
+                .with_term_scope(|scope| {
                     process.with_resident_lexical_semantic_root_slots(
                         &mut admission,
                         |generation, role, need, source, target| {
