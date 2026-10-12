@@ -100,6 +100,81 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
     }
 }
 
+/// Invoke only text borrowed from the exact selected artifact and binding.
+/// All compound values remain in the original interpreter banks and holders.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "retain the original scoped ABI lifetime extents"
+)]
+pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
+    text: Option<&crate::safe_artifact_loader::TextArtifact>,
+    packet: &'plan TermControlPlan,
+    scope: &mut dreamvm_interp::NativeTermControlInvocationScope<
+        'services,
+        'scope,
+        'loan,
+        'heap,
+        'dispatch,
+        'plan,
+        dreamvm_interp::LatencyPolicy,
+    >,
+) -> TermInvocationResult {
+    let Some(source_ordinal) = scope.source_ordinal() else {
+        return TermInvocationResult {
+            status: 7,
+            output: scope.take_output(),
+        };
+    };
+    let entry = text.and_then(|text| text.qualified_term_entry(packet));
+    if entry.is_none() || !scope.matches_plan(packet) {
+        return TermInvocationResult {
+            status: 7,
+            output: scope.take_output(),
+        };
+    }
+    let entry = entry.expect("qualified selected term entry");
+    let epoch = scope.code_epoch();
+    let mut runtime = TermRuntimePrefix {
+        header: AbiHeader::new(
+            AbiKind::RUNTIME_CTX,
+            AbiVersion::new(3, 0),
+            AbiLayout::of::<TermRuntimePrefix<'_>>(),
+        ),
+        operation,
+        interrupt: epoch,
+    };
+    let code = TermCodePrefix {
+        header: AbiHeader::new(
+            AbiKind::CODE_CTX,
+            AbiVersion::new(3, 0),
+            AbiLayout::of::<TermCodePrefix<'_>>(),
+        ),
+        packet,
+    };
+    let mut frame = TermFramePrefix {
+        header: AbiHeader::new(
+            AbiKind::NATIVE_FRAME,
+            AbiVersion::new(3, 0),
+            AbiLayout::of::<TermFramePrefix<'_, '_, '_, '_, '_, '_, '_>>(),
+        ),
+        lender: scope,
+        source_ordinal,
+    };
+    // SAFETY: The caller lends an RX entry from its exact selected artifact
+    // under its retained binding. The header-qualified closed ABI3 entry and
+    // body consume only these live stack prefixes for this synchronous call.
+    let status = unsafe {
+        let entry: unsafe extern "C" fn(
+            *mut TermRuntimePrefix<'_>,
+            *const TermCodePrefix<'_>,
+            *mut TermFramePrefix<'_, '_, '_, '_, '_, '_, '_>,
+        ) -> u32 = core::mem::transmute(entry.as_ptr());
+        entry(&mut runtime, &code, &mut frame)
+    };
+    let output = frame.lender.take_output();
+    TermInvocationResult { status, output }
+}
+
 #[cfg(test)]
 pub(crate) mod test_observation {
     use std::cell::Cell;
@@ -184,79 +259,4 @@ pub(crate) mod test_observation {
             ..COUNTS.get()
         });
     }
-}
-
-/// Invoke only text borrowed from the exact selected artifact and binding.
-/// All compound values remain in the original interpreter banks and holders.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "retain the original scoped ABI lifetime extents"
-)]
-pub(crate) fn invoke<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan>(
-    text: Option<&crate::safe_artifact_loader::TextArtifact>,
-    packet: &'plan TermControlPlan,
-    scope: &mut dreamvm_interp::NativeTermControlInvocationScope<
-        'services,
-        'scope,
-        'loan,
-        'heap,
-        'dispatch,
-        'plan,
-        dreamvm_interp::LatencyPolicy,
-    >,
-) -> TermInvocationResult {
-    let Some(source_ordinal) = scope.source_ordinal() else {
-        return TermInvocationResult {
-            status: 7,
-            output: scope.take_output(),
-        };
-    };
-    let entry = text.and_then(|text| text.qualified_term_entry(packet));
-    if entry.is_none() || !scope.matches_plan(packet) {
-        return TermInvocationResult {
-            status: 7,
-            output: scope.take_output(),
-        };
-    }
-    let entry = entry.expect("qualified selected term entry");
-    let epoch = scope.code_epoch();
-    let mut runtime = TermRuntimePrefix {
-        header: AbiHeader::new(
-            AbiKind::RUNTIME_CTX,
-            AbiVersion::new(3, 0),
-            AbiLayout::of::<TermRuntimePrefix<'_>>(),
-        ),
-        operation,
-        interrupt: epoch,
-    };
-    let code = TermCodePrefix {
-        header: AbiHeader::new(
-            AbiKind::CODE_CTX,
-            AbiVersion::new(3, 0),
-            AbiLayout::of::<TermCodePrefix<'_>>(),
-        ),
-        packet,
-    };
-    let mut frame = TermFramePrefix {
-        header: AbiHeader::new(
-            AbiKind::NATIVE_FRAME,
-            AbiVersion::new(3, 0),
-            AbiLayout::of::<TermFramePrefix<'_, '_, '_, '_, '_, '_, '_>>(),
-        ),
-        lender: scope,
-        source_ordinal,
-    };
-    // SAFETY: The caller lends an RX entry from its exact selected artifact
-    // under its retained binding. The header-qualified closed ABI3 entry and
-    // body consume only these live stack prefixes for this synchronous call.
-    let status = unsafe {
-        let entry: unsafe extern "C" fn(
-            *mut TermRuntimePrefix<'_>,
-            *const TermCodePrefix<'_>,
-            *mut TermFramePrefix<'_, '_, '_, '_, '_, '_, '_>,
-        ) -> u32 = core::mem::transmute(entry.as_ptr());
-        entry(&mut runtime, &code, &mut frame)
-    };
-    let output = frame.lender.take_output();
-    TermInvocationResult { status, output }
 }
