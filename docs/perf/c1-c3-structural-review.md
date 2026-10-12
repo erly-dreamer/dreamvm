@@ -542,6 +542,28 @@ See the [full ETF campaign](runs/c1-c3-broader-runtime-2026-10-11.md#etf-full-au
 law proving progress when collection follows each pending slice. Keep broader
 compiler semantic and service costs open.
 
+The next bounded interface cut lends the existing collector-visible semantic
+root vector exclusively to the term operation for one current work slice.
+Qualify the holder, generation, purpose and seed root IDs once under that
+borrow; resolve descendant needs and bind their ordinals inside the operation.
+This replaces repeated interpreter prepare, slot-lending and finish handoffs.
+Exact child projection and payload checks remain required. The root vector,
+Active/Done memo and post-collection identity refresh remain the canonical
+authorities. End the borrow before Pending, preserve the current work receipts
+and pair-to-single capacity fallback, and roll back only an incomplete child
+transaction on failure.
+
+This is a generic root-admission boundary, not the rejected scalar-cons cursor
+or another source-cache change. Its CPU benefit is unqualified. A 20% whole
+ETF reduction would require removing about 70% of the attributed comparison
+branch, which current samples do not establish. Measure the unchanged ETF row
+against a frozen ordinary parent, then check affected Mix work. A reviewed
+simplification may remain without that speedup if it removes duplicated
+machinery and avoids material regression; record it as a design improvement,
+not structural performance recovery. Reject a relocation of the same checks
+or added complexity without a demonstrated benefit. Do not extend or retune
+the trial to chase the threshold.
+
 Sources: [`ProcessImpl` semantic consumers](../../crates/dreamvm-interp/src/lib.rs)
 (`shared_selected_semantic_pair`, `release_completed_lexical_semantic_read`,
 running map consumers), [`storage.rs` semantic sources](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs),
