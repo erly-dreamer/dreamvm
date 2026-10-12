@@ -2606,7 +2606,17 @@ impl NativeCodeService {
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
-        self.bind_callable_head_with(code_server, callable, head)
+        self.bind_callable_head_with(code_server, callable, head, false)
+    }
+
+    #[cfg(feature = "scoped-term-control-jit")]
+    fn bind_counter_loop_head(
+        &self,
+        code_server: &mut dreamvm_code_server::CodeServer,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        head: (usize, u32),
+    ) -> Result<CodeBindingLease, SelectedBindingError> {
+        self.bind_callable_head_with(code_server, callable, Some(head), true)
     }
 
     fn bind_callable_head_with(
@@ -2614,6 +2624,7 @@ impl NativeCodeService {
         code_server: &mut dreamvm_code_server::CodeServer,
         callable: &dreamvm_code_server::CallableGenerationLease,
         head: Option<(usize, u32)>,
+        counter_loop: bool,
     ) -> Result<CodeBindingLease, SelectedBindingError> {
         use SelectedBindingError as Error;
         let source = match callable.module().module().metadata.source_identity {
@@ -2627,13 +2638,16 @@ impl NativeCodeService {
                 return Err(Error::Closed);
             }
             #[cfg(feature = "scoped-term-control-jit")]
-            let index = head
-                .and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
-                .or_else(|| state.find_entry(source))
-                .ok_or(Error::Unavailable)?;
+            let index = if counter_loop {
+                head.and_then(|(ip, arity)| state.find_counter_loop_head(source, ip, arity))
+            } else {
+                head.and_then(|(ip, arity)| state.find_term_head(source, ip, arity))
+                    .or_else(|| state.find_entry(source))
+            }
+            .ok_or(Error::Unavailable)?;
             #[cfg(not(feature = "scoped-term-control-jit"))]
             let index = {
-                let _ = head;
+                let _ = (head, counter_loop);
                 state.find_entry(source).ok_or(Error::Unavailable)?
             };
             let identity = state.entry(index).identity;
