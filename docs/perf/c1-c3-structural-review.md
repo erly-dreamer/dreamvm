@@ -462,17 +462,19 @@ The repeated-resume source check found no growing role-prefix scan to remove.
 `lexical_root_scan_identity` reads the current owner stamp in constant time;
 new resident roles are canonicalized incrementally. The only pass over all
 retained roles is the explicit post-collection identity refresh, which must
-rebuild raw object keys after movement. Reader reuse applies to one lower term
-invocation, not necessarily the scheduler's whole 64-work slice. A child-root
-request ends that invocation; `advance_semantic_pair` services admission and
-loops within the remaining slice budget, opening a fresh source and projection
-cache on the next invocation. Paired admission reduces those crossings but
-does not eliminate them. The existing borrowed root view must end before its
-holder vector grows, and no reader can survive collection. A scoped reader
-across nonmoving root service would need a narrower borrowing contract and
-fresh root views, preserving current ordinals, receipts and memoization. This
-source finding identifies a testable boundary; the profile does not isolate
-the cost of each source reopen or establish expected savings.
+rebuild raw object keys after movement. The scheduler's
+[`drive_running_yielding_semantic_pair`](../../crates/dreamvm-sched/src/process_kernel.rs)
+keeps one `RegionSetSemanticPairLoan` around its bounded slice through
+[`with_yielding_semantic_pair_loan`](../../crates/dreamvm-term/src/execution_word/region_set/storage.rs).
+Each advance and nonmoving descendant-root fulfillment requalifies fresh root
+views through the same immutable source and projection cache; those views end
+before the holder root vector grows. When budget remains, a fulfilled root
+returns to advance without reopening the source. The loan ends when `Pending`
+returns, so it does not cross a scheduler yield or collection. After
+collection, roots and publication-relative identities are refreshed, and the
+next external resume opens a new loan. The direct interpreter path is separate
+and remains the target for analogous work. This source boundary does not
+isolate the cost of a source open or establish expected savings.
 
 Completed comparison roles also retain the identity needed for DAG memoization.
 The pair table records `Active` and `Done` object-locus pairs; rooted resident
