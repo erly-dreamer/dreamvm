@@ -1496,3 +1496,38 @@ source plan were deleted; see
 [ADR 0054](../../decisions/0054-scoped-term-control-native-product.md). The
 focused diagnostic remains outside Git at
 `/home/devuser/dream-main-disk/tmp/nextest-counter-loop-scheduler-d80ccd27e.log`.
+
+### Current default Mix rebuild caller profile, 2026-10-12
+
+The first of two `mix compile --verbose` invocations rebuilt the Plug Bandit
+fixture from an empty application ebin. Only that rebuild was recorded, on CPU
+2 with `perf record -F 99 -e cycles:u --call-graph fp`; the profile contains
+about 3K samples and zero lost samples. The second invocation was an unprofiled
+no-op, compiled no source files, and left the rebuild manifest unchanged. This
+is a caller profile, not a CPU comparison. The default build used
+`RUSTFLAGS='-C force-frame-pointers=yes'`, with the integer native product on
+and `scoped-term-control-jit` off. Source checkout was
+`63ba02d99087f2322f8cc83bc812ceda1dea6f35`, Rust was 1.95.0, and the executable
+Build ID was `6041c1ce4ec751a40298385f33121046694b1aa1`.
+
+The current profile attributes 7.11% inclusive to
+`Dispatcher::try_settle_lexical_map_update`, with nested shares of 6.23% for
+`drive_map_update_settlement` and 3.29% for
+`start_or_resume_flat_map_update_point`. The get-map settlement entry is
+2.97%, with 2.55% in its nested settlement; selected equality is 4.71%, with
+4.57% in shared selected equality. Non-send materialization is 3.74%; its ETS
+settlement branch is 1.82%, including a 0.99% imported-term installation path,
+0.91% in multi-fragment heap-copy preparation, and 0.55% in relocated direct
+space initialization. These inclusive shares overlap by ancestry and are not
+additive. The enclosing lexical workspace and dispatcher frames account for
+about 47% inclusive in `ProcessBifCtx::with_lexical_semantics` and
+`run_dispatcher_with_native_term_entry` (47.59% and 47.48%). The full lexical
+workspace slot is 51.40%. These are enclosing attribution frames, not factory
+cost.
+
+The capture shows substantial current lexical semantic processing. The
+smaller nested copy and installation path does not by itself support another
+fit-specific recipe. See the [structural review](../c1-c3-structural-review.md)
+for the existing workload priorities. Raw reports, executable, and capture
+metadata remain outside Git under
+`/home/devuser/dream-main-disk/tmp/luna-current-mix-rebuild-fp-63ba02d99-20261012/`.
