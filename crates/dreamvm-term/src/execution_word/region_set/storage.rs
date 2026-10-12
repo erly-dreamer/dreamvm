@@ -104875,9 +104875,9 @@ mod tests {
             assert!(calls <= 512, "yielding pair did not make bounded progress");
             let semantic_roots_before = semantic_roots.clone();
             // First admit the two immediate children one at a time. A larger
-            // advance then reaches the paired grandchild frontier, while the
-            // retry after rollback stays at one unit to test indivisible pair
-            // receipt accounting.
+            // advance then reaches the paired grandchild frontier. After
+            // rollback, the observed receipt is the smallest budget that
+            // retries that exact pair frontier.
             let work_budget = if semantic_roots.len() < 2 {
                 WORK_BUDGET
             } else if pair_failure_seen && semantic_roots.len() == 2 {
@@ -104939,7 +104939,7 @@ mod tests {
                         if work_charged == step.reductions
                 ));
                 assert_eq!(Some(step.reductions), pair_retry_budget);
-                assert!(step.reductions <= 65);
+                assert_eq!(step.reductions, work_budget);
 
                 let mut inventory = Vec::with_capacity(2 + semantic_roots.len());
                 inventory.extend(seed_roots);
@@ -104983,20 +104983,20 @@ mod tests {
                     work_charged,
                     ..
                 } => {
-                    assert!(work_charged <= WORK_BUDGET);
+                    assert!(work_charged <= work_budget);
                     workspace.try_reserve_pending_pair_capacity().unwrap();
                 }
                 PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
                     work_charged,
                     ..
                 } => {
-                    assert!(work_charged <= WORK_BUDGET);
+                    assert!(work_charged <= work_budget);
                     workspace.try_reserve_pending_binding_capacity().unwrap();
                 }
                 PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
                     work_charged,
                 } => {
-                    assert!(work_charged <= WORK_BUDGET);
+                    assert!(work_charged <= work_budget);
                     workspace
                         .try_reserve_pending_resident_identity_capacity()
                         .unwrap();
@@ -105004,7 +105004,7 @@ mod tests {
                 PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
                     work_charged,
                 } => {
-                    assert!(work_charged <= WORK_BUDGET);
+                    assert!(work_charged <= work_budget);
                     workspace
                         .try_reserve_pending_hybrid_schedule_capacity()
                         .unwrap();
@@ -105013,7 +105013,7 @@ mod tests {
                     work_charged,
                     equal,
                 } => {
-                    assert!(work_charged <= WORK_BUDGET);
+                    assert!(work_charged <= work_budget);
                     assert!(pair_failure_seen);
                     assert!(collected_after_pair);
                     assert!(equal);
