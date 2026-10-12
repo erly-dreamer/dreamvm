@@ -2311,6 +2311,8 @@ enum ArtifactObjectError {
     SourceMismatch,
     #[error("artifact consumer digest does not match the complete persistent key")]
     ArtifactIdentityMismatch,
+    #[error("prepared-effect artifact provider is not connected yet")]
+    PreparedEffectLoopUnavailable,
     #[error("artifact build preparation failed: {0}")]
     Preparation(#[from] PreparedTextArtifactBuildError),
     #[error("artifact key differs from the current provider at {kind:?}")]
@@ -3471,6 +3473,9 @@ fn artifact_abi_requirements(
         }
         NativeExecutionProduct::ScopedTermControlAbi30 => {
             crate::execution_word_lowering::term_entry_adapter::term_provider_requirements()
+        }
+        NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
+            return Err(ArtifactObjectError::PreparedEffectLoopUnavailable);
         }
     })
 }

@@ -7,7 +7,7 @@ use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicU64;
 
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_ir::{DreamModule, FunctionIr, Instruction, InstructionSource};
+use dreamvm_ir::{DreamModule, FunctionIr, Instruction};
 use dreamvm_native_code::{ABI_MAGIC, AbiHeader, AbiKind, AbiLayout};
 use dreamvm_native_statepoint::{
     PreparedEffectLoopOperation, PreparedEffectLoopPlan, PreparedEffectLoopRejection,
@@ -75,6 +75,7 @@ pub(crate) struct PreparedEffectLoopPrefixGeometry {
     pub(crate) occupied_words: usize,
     pub(crate) base_stack_words: usize,
     pub(crate) young_pressure: usize,
+    pub(crate) callout_kind: usize,
 }
 
 pub(crate) fn prepared_effect_loop_prefix_geometry() -> PreparedEffectLoopPrefixGeometry {
@@ -97,6 +98,7 @@ pub(crate) fn prepared_effect_loop_prefix_geometry() -> PreparedEffectLoopPrefix
         occupied_words: offset_of!(PreparedEffectLoopFramePrefix, occupied_words),
         base_stack_words: offset_of!(PreparedEffectLoopFramePrefix, base_stack_words),
         young_pressure: offset_of!(PreparedEffectLoopFramePrefix, young_pressure),
+        callout_kind: offset_of!(PreparedEffectLoopFramePrefix, callout_kind),
     }
 }
 
@@ -159,6 +161,7 @@ pub(crate) fn prepared_effect_loop_layout_fingerprint() -> dreamvm_native_code::
         geometry.occupied_words,
         geometry.base_stack_words,
         geometry.young_pressure,
+        geometry.callout_kind,
     ] {
         digest.update((offset as u64).to_le_bytes());
     }

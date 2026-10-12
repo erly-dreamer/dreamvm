@@ -192,6 +192,8 @@ enum SafeArtifactLoadError {
     IntegerProductCommitment,
     #[error("selected term artifact ABI or layout differs from this physical provider")]
     TermProductCommitment,
+    #[error("prepared-effect artifact provider is not connected yet")]
+    PreparedEffectLoopUnavailable,
     #[error("artifact target is not the exact baseline x86_64 Linux target")]
     UnsupportedTarget,
     #[error("artifact object cannot be parsed: {0}")]
@@ -4372,6 +4374,9 @@ fn load_parts_with_hooks(
             {
                 return Err(SafeArtifactLoadError::TermProductCommitment);
             }
+        }
+        NativeExecutionProduct::PreparedBifEffectLoopAbi21 => {
+            return Err(SafeArtifactLoadError::PreparedEffectLoopUnavailable);
         }
     }
     if manifest.key().dimensions().target != TargetSpec::baseline_x86_64_linux() {
