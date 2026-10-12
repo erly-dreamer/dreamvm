@@ -50505,6 +50505,85 @@ impl RegionSetSemanticPairLoan<'_> {
         work_budget: usize,
     ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
     {
+        self.advance_with_root_admission(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            purpose,
+            left,
+            left_resident_role,
+            left_activated_ordinal,
+            right,
+            right_resident_role,
+            right_activated_ordinal,
+            work_budget,
+            true,
+        )
+    }
+
+    /// Advance the pair while retaining the original single-root admission
+    /// protocol.
+    ///
+    /// Interpreter lexical comparisons use this entrypoint because their
+    /// holder admits and publishes one descendant at a time.
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn advance_single_root(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+    ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
+    {
+        self.advance_with_root_admission(
+            lease,
+            update_generation,
+            workspace,
+            roots,
+            capability,
+            purpose,
+            left,
+            left_resident_role,
+            left_activated_ordinal,
+            right,
+            right_resident_role,
+            right_activated_ordinal,
+            work_budget,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn advance_with_root_admission(
+        &mut self,
+        lease: &SchedulerTermLease,
+        update_generation: u64,
+        workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
+        roots: PreparedMapUpdateResidentRootSet<'_>,
+        capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+        purpose: PreparedLexicalSemanticPurpose,
+        left: PreparedLexicalSemanticOperandRef<'_>,
+        left_resident_role: Option<usize>,
+        left_activated_ordinal: Option<usize>,
+        right: PreparedLexicalSemanticOperandRef<'_>,
+        right_resident_role: Option<usize>,
+        right_activated_ordinal: Option<usize>,
+        work_budget: usize,
+        allow_root_pair: bool,
+    ) -> Result<PreparedMapUpdateCandidateSemanticProgress, PreparedMapUpdateCandidateSemanticFailure>
+    {
         let mut wire_identity = None;
         self.owner.start_or_resume_map_update_semantic_pair_inner(
             lease,
@@ -50520,7 +50599,7 @@ impl RegionSetSemanticPairLoan<'_> {
             right_resident_role,
             right_activated_ordinal,
             work_budget,
-            true,
+            allow_root_pair,
             &mut self.open_source,
             &mut self.parent_projection_cache,
             &mut wire_identity,
@@ -50547,6 +50626,47 @@ impl RegionSetSemanticPairLoan<'_> {
         let identity = self
             .owner
             .root_scan_identity(lease)
+            .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
+        self.owner
+            .fulfill_map_update_resident_semantic_root_with_identity(
+                &identity,
+                source,
+                source_role,
+                need,
+                placeholder,
+                &mut self.open_source,
+            )
+    }
+
+    /// Fulfill one exact lexical descendant need through the same source loan.
+    ///
+    /// The current module capability remains part of qualification, and the
+    /// reader opened by an earlier advance remains private to this loan.
+    #[doc(hidden)]
+    pub fn fulfill_lexical(
+        &mut self,
+        lease: &SchedulerTermLease,
+        capability: &ActivatedModuleLiteralSemanticCapability<'_>,
+        source: ExecutionWord,
+        update_generation: u64,
+        source_role: usize,
+        need: &PreparedMapUpdateResidentSemanticRootNeed,
+        placeholder: &mut ExecutionWord,
+    ) -> Result<(), PreparedMapUpdateSemanticPlanRejection> {
+        RegionSetOwner::validate_map_update_resident_semantic_root_fulfillment(
+            update_generation,
+            source_role,
+            need,
+            placeholder,
+        )?;
+        if !lease.belongs_to_vm(capability.vm()) {
+            return Err(PreparedMapUpdateSemanticPlanRejection::TermDomain(
+                TermDomainClockRejection::DomainMismatch,
+            ));
+        }
+        let identity = self
+            .owner
+            .lexical_root_scan_identity(capability.vm())
             .map_err(PreparedMapUpdateSemanticPlanRejection::TermDomain)?;
         self.owner
             .fulfill_map_update_resident_semantic_root_with_identity(

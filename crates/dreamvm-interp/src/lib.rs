@@ -1157,6 +1157,7 @@ pub struct ProcessBifCtx<'a> {
 pub struct ProcessBifLexicalSemantics<'a> {
     workspace: &'a mut PreparedLexicalSemanticWorkspace,
     read_used_this_lease: &'a mut bool,
+    zero_charge_lexical_root_admissions: &'a mut usize,
 }
 
 impl<'a> ProcessBifCtx<'a> {
@@ -1166,6 +1167,7 @@ impl<'a> ProcessBifCtx<'a> {
         &mut self,
         workspace: &'a mut PreparedLexicalSemanticWorkspace,
         read_used_this_lease: &'a mut bool,
+        zero_charge_lexical_root_admissions: &'a mut usize,
         run: impl FnOnce(&mut Self) -> R,
     ) -> R {
         assert!(
@@ -1175,6 +1177,7 @@ impl<'a> ProcessBifCtx<'a> {
         self.lexical_semantics = Some(ProcessBifLexicalSemantics {
             workspace,
             read_used_this_lease,
+            zero_charge_lexical_root_admissions,
         });
         let result = run(self);
         self.lexical_semantics = None;
@@ -58292,72 +58295,199 @@ fn shared_selected_semantic_pair<P: SchedulingPolicy>(
                 }
             }
         };
-        let progress = {
-            let holder = &mut process.resident_lexical_semantic;
-            let roots = if optimistic_pair {
-                PreparedMapUpdateResidentRootSet::new(&transient_roots[..transient_root_count], &[])
-            } else {
-                let base_len = usize::from(left_role.is_some()) + usize::from(right_role.is_some());
-                let (base_roots, semantic_roots) = holder.roots.split_at(base_len);
-                PreparedMapUpdateResidentRootSet::new(base_roots, semantic_roots)
-            };
-            start_or_resume_rooted_lexical_semantic_operands(
-                terms,
-                lease,
-                &mut holder.semantics,
-                roots,
-                ip,
-                &capability,
-                purpose,
-                &left,
-                left_role,
-                &right,
-                right_role,
-                work_budget,
-            )
+        enum LoanOutcome {
+            Progress(Result<
+                PreparedMapUpdateCandidateSemanticProgress,
+                dreamvm_term::PreparedMapUpdateCandidateSemanticFailure,
+            >),
+            Service { allocation_retry: bool },
+            PromotionFailure {
+                work_charged: usize,
+                rejection: PreparedLexicalSemanticWorkspaceRejection,
+            },
+            RootFailure(PreparedLexicalSemanticWorkspaceRejection),
         }
-        .inspect_err(|_error| {
-            process.finish_resident_lexical_semantic();
-        })?;
-        let retained_work = match &progress {
-            Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged })
-            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+
+        let loan_outcome = terms.with_yielding_semantic_pair_loan(|loan| {
+            let mut promoted = !optimistic_pair;
+            loop {
+                let work_budget = usize::try_from((*fcalls).max(1))
+                    .unwrap_or(1)
+                    .min(SEMANTIC_SLICE_WORK);
+                let progress = {
+                    let holder = &mut process.resident_lexical_semantic;
+                    let roots = if optimistic_pair && !promoted {
+                        PreparedMapUpdateResidentRootSet::new(
+                            &transient_roots[..transient_root_count],
+                            &[],
+                        )
+                    } else {
+                        let base_len = usize::from(left_role.is_some())
+                            + usize::from(right_role.is_some());
+                        let (base_roots, semantic_roots) = holder.roots.split_at(base_len);
+                        PreparedMapUpdateResidentRootSet::new(base_roots, semantic_roots)
+                    };
+                    advance_rooted_lexical_semantic_operands(
+                        loan,
+                        lease,
+                        &mut holder.semantics,
+                        roots,
+                        ip,
+                        &capability,
+                        purpose,
+                        &left,
+                        left_role,
+                        &right,
+                        right_role,
+                        work_budget,
+                    )
+                };
+                let retained_work = match &progress {
+                    Ok(PreparedMapUpdateCandidateSemanticProgress::Pending {
+                        work_charged,
+                    })
+                    | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedPairCapacity {
+                        work_charged,
+                        ..
+                    })
+                    | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
+                        work_charged,
+                        ..
+                    })
+                    | Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
+                            work_charged,
+                        },
+                    )
+                    | Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
+                            work_charged,
+                        },
+                    )
+                    | Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                            work_charged,
+                            ..
+                        },
+                    )
+                    | Ok(
+                        PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
+                            work_charged,
+                            ..
+                        },
+                    ) => Some(*work_charged),
+                    _ => None,
+                };
+                if optimistic_pair
+                    && !promoted
+                    && let Some(work_charged) = retained_work
+                {
+                    if let Err(rejection) = process.promote_fresh_resident_lexical_pair(
+                        ip,
+                        purpose,
+                        resident_left,
+                        resident_right,
+                    ) {
+                        return LoanOutcome::PromotionFailure {
+                            work_charged,
+                            rejection,
+                        };
+                    }
+                    promoted = true;
+                }
+
+                let Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
+                    work_charged,
+                    need,
+                }) = progress
+                else {
+                    return LoanOutcome::Progress(progress);
+                };
+                charge_lexical_semantic_work(fcalls, work_charged);
+                let mut admission = match process.prepare_resident_lexical_semantic_root(ip, need) {
+                    Ok(admission) => admission,
+                    Err(PreparedLexicalSemanticWorkspaceRejection::Allocation) => {
+                        return LoanOutcome::Service {
+                            allocation_retry: true,
+                        };
+                    }
+                    Err(rejection) => return LoanOutcome::RootFailure(rejection),
+                };
+                let fulfilled = process.with_resident_lexical_semantic_root_slots(
+                    &mut admission,
+                    |generation, source_role, need, source, target| {
+                        loan.fulfill_lexical(
+                            lease,
+                            &capability,
+                            source,
+                            generation,
+                            source_role,
+                            need,
+                            target,
+                        )
+                    },
+                );
+                match fulfilled {
+                    Ok(Ok(())) => {}
+                    Ok(Err(dreamvm_term::PreparedMapUpdateSemanticPlanRejection::Allocation)) => {
+                        let _ = process.cancel_resident_lexical_semantic_root(admission);
+                        return LoanOutcome::Service {
+                            allocation_retry: true,
+                        };
+                    }
+                    Ok(Err(rejection)) => {
+                        let _ = process.cancel_resident_lexical_semantic_root(admission);
+                        return LoanOutcome::RootFailure(
+                            map_map_update_semantic_plan_rejection_to_lexical(rejection),
+                        );
+                    }
+                    Err(rejection) => {
+                        let _ = process.cancel_resident_lexical_semantic_root(admission);
+                        return LoanOutcome::RootFailure(rejection);
+                    }
+                }
+                if let Err(rejection) = process.finish_resident_lexical_semantic_root(admission) {
+                    return LoanOutcome::RootFailure(rejection);
+                }
+
+                if *fcalls <= 0 {
+                    return LoanOutcome::Service {
+                        allocation_retry: false,
+                    };
+                }
+                if work_charged == 0 {
+                    if *context.zero_charge_lexical_root_admissions >= 128 {
+                        return LoanOutcome::Service {
+                            allocation_retry: false,
+                        };
+                    }
+                    *context.zero_charge_lexical_root_admissions += 1;
+                }
+            }
+        });
+        let progress = match loan_outcome {
+            LoanOutcome::Progress(progress) => progress,
+            LoanOutcome::Service { allocation_retry } => {
+                return Err(InterpError::LexicalSemanticService {
+                    resume_ip: ip,
+                    allocation_retry,
+                });
+            }
+            LoanOutcome::PromotionFailure {
                 work_charged,
-                ..
-            })
-            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedBindingCapacity {
-                work_charged,
-                ..
-            })
-            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentIdentityCapacity {
-                work_charged,
-            })
-            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedHybridScheduleCapacity {
-                work_charged,
-            })
-            | Ok(PreparedMapUpdateCandidateSemanticProgress::NeedResidentSemanticRoot {
-                work_charged,
-                ..
-            })
-            | Ok(PreparedMapUpdateCandidateSemanticProgress::RetireDuplicateResidentRoot {
-                work_charged,
-                ..
-            }) => Some(*work_charged),
-            _ => None,
+                rejection,
+            } => {
+                charge_lexical_semantic_work(fcalls, work_charged);
+                process.finish_resident_lexical_semantic();
+                context.workspace.finish_instruction_barrier();
+                return Err(InterpError::LexicalSemanticFailure(rejection));
+            }
+            LoanOutcome::RootFailure(rejection) => {
+                process.finish_resident_lexical_semantic();
+                context.workspace.finish_instruction_barrier();
+                return Err(InterpError::LexicalSemanticFailure(rejection));
+            }
         };
-        let promotion_failure = match (optimistic_pair, retained_work) {
-            (true, Some(retained_work)) => process
-                .promote_fresh_resident_lexical_pair(ip, purpose, resident_left, resident_right)
-                .err()
-                .map(|rejection| (retained_work, rejection)),
-            _ => None,
-        };
-        if let Some((retained_work, rejection)) = promotion_failure {
-            charge_lexical_semantic_work(fcalls, retained_work);
-            process.finish_resident_lexical_semantic();
-            context.workspace.finish_instruction_barrier();
-            return Err(InterpError::LexicalSemanticFailure(rejection));
-        }
         return match progress {
             Ok(PreparedMapUpdateCandidateSemanticProgress::Pending { work_charged }) => {
                 charge_lexical_semantic_work(fcalls, work_charged);
@@ -84396,8 +84526,8 @@ fn start_or_resume_lexical_semantic_operands(
 #[allow(clippy::too_many_arguments)]
 // Keep the canonical move-only interpreter handoff inline on the Err path.
 #[allow(clippy::result_large_err)]
-fn start_or_resume_rooted_lexical_semantic_operands(
-    terms: &dreamvm_process::ProcessTermContext<'_>,
+fn advance_rooted_lexical_semantic_operands(
+    loan: &mut dreamvm_term::RegionSetSemanticPairLoan<'_>,
     lease: &SchedulerTermLease,
     workspace: &mut PreparedMapUpdateCandidateSemanticWorkspace,
     roots: PreparedMapUpdateResidentRootSet<'_>,
@@ -84424,7 +84554,7 @@ fn start_or_resume_rooted_lexical_semantic_operands(
         ))?;
     match (left, right) {
         (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Resident(right)) => {
-            Ok(terms.start_or_resume_map_update_semantic_pair(
+            Ok(loan.advance_single_root(
                 lease,
                 generation,
                 workspace,
@@ -84442,7 +84572,7 @@ fn start_or_resume_rooted_lexical_semantic_operands(
         }
         (LexicalSemanticOperand::Resident(left), LexicalSemanticOperand::Activated(right)) => right
             .with_term_ref(|right| {
-                terms.start_or_resume_map_update_semantic_pair(
+                loan.advance_single_root(
                     lease,
                     generation,
                     workspace,
@@ -84461,7 +84591,7 @@ fn start_or_resume_rooted_lexical_semantic_operands(
             .map_err(|_| InterpError::MalformedLexicalOperand),
         (LexicalSemanticOperand::Activated(left), LexicalSemanticOperand::Resident(right)) => left
             .with_term_ref(|left| {
-                terms.start_or_resume_map_update_semantic_pair(
+                loan.advance_single_root(
                     lease,
                     generation,
                     workspace,
@@ -84481,7 +84611,7 @@ fn start_or_resume_rooted_lexical_semantic_operands(
         (LexicalSemanticOperand::Activated(left), LexicalSemanticOperand::Activated(right)) => left
             .with_term_ref(|left| {
                 right.with_term_ref(|right| {
-                    terms.start_or_resume_map_update_semantic_pair(
+                    loan.advance_single_root(
                         lease,
                         generation,
                         workspace,
