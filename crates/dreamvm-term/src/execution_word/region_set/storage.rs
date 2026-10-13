@@ -61795,12 +61795,14 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
     }
 
     let mut hybrid_nodes = BuildVec::new_in(allocator.clone());
-    hybrid_nodes
-        .try_reserve(nodes.len())
-        .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-    for (ordinal, node) in nodes.iter().enumerate() {
-        if node.hybrid {
-            hybrid_nodes.push(ordinal);
+    if nodes.iter().any(|node| node.hybrid) {
+        hybrid_nodes
+            .try_reserve(nodes.len())
+            .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
+        for (ordinal, node) in nodes.iter().enumerate() {
+            if node.hybrid {
+                hybrid_nodes.push(ordinal);
+            }
         }
     }
     let mut hybrid_dependencies = BuildVec::new_in(allocator.clone());
