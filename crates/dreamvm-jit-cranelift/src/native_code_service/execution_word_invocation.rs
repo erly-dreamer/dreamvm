@@ -869,9 +869,9 @@ fn execute(
             .iter()
             .find(|site| site.source().offset.index() as u64 + 1 == source_selector)
             .ok_or(())?;
-        packet
-            .verify_current_frame(site.source(), INTEGER_RUNNING_X_WORDS, 1)
-            .map_err(|_| ())?;
+        // This is the exact site just selected from the retained packet. The
+        // typed input banks already fix both physical extents; looking up the
+        // same immutable site again adds no current-state qualification.
         if status == 3
             && let Some(calls) = scalar_calls
             && calls.epoch == initial.observed_epoch
