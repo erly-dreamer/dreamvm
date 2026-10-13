@@ -118,24 +118,53 @@ fn cold_counter_run_yields_after_effects_and_resumes_after_scope_retirement() {
         source, loop_entry, 2,
     );
 
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let mut result = None;
-    for _ in 0..10_000 {
-        match scheduler.run_one() {
-            RunResult::Exited(owner, reason, value) if owner == pid => {
-                assert!(matches!(reason, SchedulerExitReason::Normal));
+    let mut last_result = "no scheduler turn".to_owned();
+    let mut drained_slots = 0;
+    let mut pending_trap_waits = 0;
+    let mut drive = scheduler.drive_context();
+    while std::time::Instant::now() < deadline {
+        let turn = drive.run_one();
+        last_result = format!("{turn:?}");
+        match turn {
+            RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
                 result = Some(dreamvm_etf::owned_to_etf(value).expect("counter result"));
                 break;
             }
-            RunResult::Exception(owner, error) if owner == pid => {
-                panic!("the real counter fixture raised: {error:?}")
+            RunResult::Exited(_, SchedulerExitReason::Normal, _) => {}
+            RunResult::Exited(owner, reason, value) => panic!(
+                "counter process exited abnormally: owner={owner:?}, reason={reason:?}, value={value:?}, prepared={:?}",
+                crate::native_code_service::execution_word_invocation::observation::snapshot()
+            ),
+            RunResult::Exception(owner, error) => panic!(
+                "counter process raised: owner={owner:?}, error={error:?}, prepared={:?}",
+                crate::native_code_service::execution_word_invocation::observation::snapshot()
+            ),
+            RunResult::Drained => {
+                drained_slots += 1;
+                if drive.park_for_pending_trap(10) {
+                    pending_trap_waits += 1;
+                } else if !drive.has_runnable_work() {
+                    drive.park_for_io_public(10);
+                }
             }
-            RunResult::Exited(_, reason, _) if matches!(reason, SchedulerExitReason::Normal) => {}
-            RunResult::NodeTerminated(_) | RunResult::HaltRequested(_) => {
-                panic!("the scheduler stopped during the counter fixture")
-            }
-            _ => {}
+            RunResult::ProcessCapacityWait(wait) => drive.park_for_process_capacity(wait),
+            RunResult::ResidentActionWait(_)
+            | RunResult::ProfileDeliveryWait
+            | RunResult::TraceLifecycleWait => drive.park_for_io_public(10),
+            RunResult::Yielded(_) | RunResult::Waiting(_) => {}
+            RunResult::NodeTerminated(reason) => panic!(
+                "node terminated during counter fixture: reason={reason:?}, prepared={:?}",
+                crate::native_code_service::execution_word_invocation::observation::snapshot()
+            ),
+            RunResult::HaltRequested(code) => panic!(
+                "scheduler halted during counter fixture: code={code}, prepared={:?}",
+                crate::native_code_service::execution_word_invocation::observation::snapshot()
+            ),
         }
     }
+    let prepared = crate::native_code_service::execution_word_invocation::observation::snapshot();
     assert_eq!(
         result,
         Some(Term::Tuple(vec![
@@ -143,10 +172,11 @@ fn cold_counter_run_yields_after_effects_and_resumes_after_scope_retirement() {
             Term::Integer(CALLS),
             Term::Integer(CALLS),
         ])),
-        "run(1, 20000) returns the exact counter total",
+        "run(1, 20000) returns the exact counter total; last RunResult={last_result}, drained_slots={drained_slots}, pending_trap_waits={pending_trap_waits}, traps_pending={}, runnable={}, prepared={prepared:?}",
+        drive.has_pending_traps(),
+        drive.has_runnable_work(),
     );
 
-    let prepared = crate::native_code_service::execution_word_invocation::observation::snapshot();
     assert!(
         prepared.prepared_entries > 1,
         "the resumed ordinary counter loop reenters generated code: {prepared:?}"
