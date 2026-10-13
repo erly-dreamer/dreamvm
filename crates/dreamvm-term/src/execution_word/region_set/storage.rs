@@ -51681,8 +51681,7 @@ struct LiveRegionSemanticSource<'owner> {
 }
 
 enum LiveRegionSemanticStorage<'owner> {
-    // Keep the uncommon standalone source from widening every borrowed reader.
-    Owned(Box<LiveB5Source<'owner>>),
+    Owned(LiveB5Source<'owner>),
     Borrowed(&'owner LiveB5Source<'owner>),
 }
 
@@ -51710,7 +51709,7 @@ impl<'owner> LiveRegionSemanticSource<'owner> {
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
         Ok(Self {
             owner,
-            source: LiveRegionSemanticStorage::Owned(Box::new(source)),
+            source: LiveRegionSemanticStorage::Owned(source),
             root,
             local_node,
             local_creation,
