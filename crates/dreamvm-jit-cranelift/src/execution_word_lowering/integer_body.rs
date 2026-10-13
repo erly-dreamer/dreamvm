@@ -730,7 +730,7 @@ pub(crate) fn lower_integer_body(
         if !sites.contains_key(&ip) {
             continue;
         }
-        validate_instruction(instruction, bif_table)?;
+        validate_integer_instruction(instruction, bif_table)?;
         if matches!(
             instruction,
             Instruction::Call { .. }
@@ -1474,7 +1474,7 @@ fn selector_for(ip: usize) -> Result<i64, RecursiveCallPublicationError> {
         .ok_or(RecursiveCallPublicationError::Offset)
 }
 
-fn validate_instruction(
+pub(crate) fn validate_integer_instruction(
     instruction: &Instruction,
     bif_table: &BifTable,
 ) -> Result<(), RecursiveCallPublicationError> {

@@ -160,9 +160,28 @@ impl NativeLocalCallEntryProbe for Executor {
         entry_ip: usize,
         arity: u32,
         bifs: &BifTable,
+        needs_word_transport: bool,
     ) -> bool {
         if !(1..=2).contains(&arity) {
             return false;
+        }
+        if needs_word_transport {
+            let module = callable.module().module();
+            let Some(head) = module.function_at_ip(entry_ip) else {
+                return false;
+            };
+            let Some(range) = module.function_instruction_range(head) else {
+                return false;
+            };
+            if module.instructions[range].iter().any(|instruction| {
+                crate::execution_word_lowering::validate_integer_instruction(instruction, bifs)
+                    .is_err()
+            }) {
+                // This exact immutable source cannot use the current product,
+                // for scalar or compound inputs. Reuse its existing skip bitmap.
+                module.jit_skip_mark(entry_ip);
+                return false;
+            }
         }
         let Some(service) = self.service.upgrade() else {
             return false;

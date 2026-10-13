@@ -30,7 +30,7 @@ pub(crate) mod prepared_effect_loop;
 pub(crate) mod prepared_effect_loop_body;
 pub(crate) mod term_control;
 pub(crate) mod term_entry_adapter;
-pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body};
+pub(crate) use integer_body::{IntegerBodyDraft, lower_integer_body, validate_integer_instruction};
 
 // Initial publication support is bounded independently of the later native
 // admission policy. These limits keep this exact dataflow proof small.

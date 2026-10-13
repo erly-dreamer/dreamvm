@@ -19,6 +19,7 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
         entry_ip: usize,
         arity: u32,
         bifs: &dreamvm_bif_erlang::BifTable,
+        needs_word_transport: bool,
     ) -> bool;
 
     /// Observe an exact ready sealed term body, or submit its original cold source.
@@ -2193,6 +2194,17 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         #[cfg(not(feature = "scoped-term-control-jit"))]
         let term_ready = false;
         let context_ready = prepared_effect_ready || term_ready;
+        if !context_ready
+            && self
+                .cur_module
+                .owner()
+                .dispatch_borrow()
+                .module()
+                .jit_skip_get(target_ip)
+        {
+            return Ok(DispatchStep::Continue);
+        }
+        let mut needs_word_transport = false;
         if !context_ready {
             // With term control absent this retains the original integer fast
             // refusal before callable lookup or any readiness observation.
@@ -2209,8 +2221,10 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 };
                 // This is only inert-word eligibility. The original heap loan
                 // qualifies carried terms before generated execution or publication.
-                if proof.classify_public(word).is_err() {
-                    return Ok(DispatchStep::Continue);
+                match proof.classify_public(word) {
+                    Ok(dreamvm_term::DecodedExecutionWord::Small(_)) => {}
+                    Ok(_) => needs_word_transport = true,
+                    Err(_) => return Ok(DispatchStep::Continue),
                 }
             }
         } else if ctx.term_context.is_none() {
@@ -2226,7 +2240,13 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         };
         if function.arity != arity
             || (!context_ready
-                && !probe.should_nominate(callable, target_ip, arity, self.bif_table))
+                && !probe.should_nominate(
+                    callable,
+                    target_ip,
+                    arity,
+                    self.bif_table,
+                    needs_word_transport,
+                ))
         {
             return Ok(DispatchStep::Continue);
         }

@@ -56,6 +56,14 @@ the interpreter requalifies resident words before publication. This spike's
 focused yield, deoptimization and word/error checks do not establish complete
 compound-root GC, tracing, reload or fairness qualification.
 
+Compound-input nomination shares the emitter's instruction admission check
+before accessing the native service. A definitively unsupported immutable
+head is recorded in the module's existing skip bitmap; later direct calls
+decline before callable/readiness work. Optional native products retain their
+distinct readiness route. The bit grants no execution authority and affects
+only eligibility. This prototype still needs review of shared module/BIF
+table compositions before production qualification.
+
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.

@@ -3350,6 +3350,12 @@ the original direct loan; the generated body's scalar loads or operation
 guards still decline unsupported values. The existing request, trace
 exclusion, epoch and opcode debit still govern entry.
 
+Direct nomination observes the original module's existing unsupported-head
+skip bit before callable probing. Compound arguments supply only a tag-derived
+boolean to the native consumer, which uses its emitter's instruction admission
+check before setting that bit. Optional ready term/effect products retain
+their separate route; no heap word or new selector is retained by the probe.
+
 The private `scoped-term-control-jit` component is default-off. Without it,
 bounded arity and public inert-word refusal stay before callable lookup and
 readiness service work. The owning backend forwards the optional term consumer
