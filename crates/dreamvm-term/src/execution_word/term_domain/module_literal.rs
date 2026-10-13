@@ -1055,6 +1055,34 @@ impl ActivatedModuleLiteralSelection<'_> {
 }
 
 impl ActivatedModuleLiteralSelection<'_> {
+    /// Project one signed small integer from this exact activated selection.
+    ///
+    /// Inline values use their validated scalar storage. Compound selections
+    /// retain the ordinary sealed-graph projection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the selected literal cannot be read.
+    #[inline]
+    pub fn as_small(&self) -> Result<Option<i64>, RegionSetTermProjectionRejection> {
+        let inline = match &self.storage {
+            ActivatedModuleLiteralSelectionStorage::Inline(value) => Some(value),
+            ActivatedModuleLiteralSelectionStorage::Role(role) => match &role.storage {
+                ActivatedModuleLiteralRoleStorage::Inline(value) => Some(value),
+                _ => None,
+            },
+        };
+        match inline {
+            Some(ActivatedModuleLiteralInline::Small(value)) => Ok(Some(
+                CanonicalSmall::new(*value)
+                    .map_err(map_semantic_projection_rejection)?
+                    .value(),
+            )),
+            Some(_) => Ok(None),
+            None => self.with_term_ref(|term| term.as_small())?,
+        }
+    }
+
     /// Lend this exact activated value through one non-escaping semantic view.
     ///
     /// # Errors

@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+Activated literal selections expose signed small integers without constructing
+a general term view for inline storage. The original activation owns the
+selection, canonical Small validation remains in the projection, and compound
+selections retain their ordinary sealed-graph read. No source word or backing
+escapes this scalar result.
+
 Fitting Fragment import qualifies each retained root's current owner locus,
 VM domain and descriptor slot, then validates the complete incoming graph and
 its destination staging. It does not traverse retained descendants. Ordinary

@@ -92,6 +92,16 @@ pub struct ActivatedModuleOperandRef<'activation> {
 }
 
 impl<'activation> ActivatedModuleOperandRef<'activation> {
+    /// Project a signed small integer without retaining the selected source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the selected literal cannot be read.
+    #[inline]
+    pub fn as_small(&self) -> Result<Option<i64>, dreamvm_term::RegionSetTermProjectionRejection> {
+        self.selection.as_small()
+    }
+
     /// Lend this operand through one non-escaping activated semantic view.
     ///
     /// The callback observes no portable coordinate, execution word, Fragment
@@ -303,6 +313,7 @@ impl ActivatedExecutionModule {
     /// operand does not belong to this module image, or
     /// [`ActivatedModuleOperandRejection::InlineRepresentation`] when an
     /// inline value cannot fit the selected execution-word representation.
+    #[inline]
     pub fn operand(
         &self,
         value: &ModuleValue,

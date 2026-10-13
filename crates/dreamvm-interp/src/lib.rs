@@ -85469,12 +85469,14 @@ fn selected_operand_small<P: SchedulingPolicy>(
             .owner_lexical_small(word)
             .map_err(|_| InterpError::MalformedLexicalOperand);
     }
-    with_lexical_operand(op, process, module, terms, |term| match term {
-        LexicalOperandRef::Resident(term) => Ok(term.as_small()),
-        LexicalOperandRef::Activated(term) => term
-            .as_small()
-            .map_err(|_| InterpError::MalformedLexicalOperand),
-    })
+    let Operand::Literal(value) = op else {
+        unreachable!("a register operand has an admitted resident word");
+    };
+    module
+        .operand(value)
+        .map_err(|_| InterpError::ForeignActivatedOperand)?
+        .as_small()
+        .map_err(|_| InterpError::MalformedLexicalOperand)
 }
 
 #[allow(

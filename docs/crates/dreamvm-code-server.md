@@ -18,6 +18,11 @@ Rust application-controller path.
 The canonical activated module and literal authority is unconditional. There is
 no migration selector or alternate owning-term registry path.
 
+An activated operand can project a signed small integer directly through its
+original selection. This exposes only the scalar value; inline range checks
+and sealed-graph fallback remain with the term authority. Interpreter scalar
+reads need not construct a general semantic view for an inline literal.
+
 ## Ownership and concurrency
 
 Each scheduler environment owns one `CodeServer` and one `CodePath`. They are
