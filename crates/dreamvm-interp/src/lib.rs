@@ -59076,19 +59076,17 @@ fn shared_selected_equality<P: SchedulingPolicy>(
             // Audit spike: isolate the retained child-root protocol from the
             // same canonical comparison performed in one immutable loan.
             // This does not qualify long-operation scheduling or work debits.
-            if let (
+            if matches!(
+                (&left_probe, &right_probe),
+                (LexicalExactProbe::OtherClass(_), LexicalExactProbe::OtherClass(_))
+            ) && let (
                 Ok(LexicalSemanticOperand::Resident(left_word)),
                 Ok(LexicalSemanticOperand::Resident(right_word)),
             ) = (
                 resolve_lexical_semantic_operand(left, process, module),
                 resolve_lexical_semantic_operand(right, process, module),
             ) {
-                if left_word != right_word
-                    && matches!(
-                        (&left_probe, &right_probe),
-                        (LexicalExactProbe::OtherClass(_), LexicalExactProbe::OtherClass(_))
-                    )
-                {
+                if left_word != right_word {
                     if let Ok(Ok(equal)) = terms.with_term_read_loan(|loan| {
                         loan.with_term_ref_pair(left_word, right_word, |left, right| {
                             left.exact_equal(&right)
