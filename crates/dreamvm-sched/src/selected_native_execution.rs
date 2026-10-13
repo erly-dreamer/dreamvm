@@ -183,6 +183,14 @@ impl<'store> SelectedNativeRunLease<'store> {
         callback(&mut server, &self.environment.bifs.bif_table)
     }
 
+    /// Observe the original VM code/policy epoch for a lexical scalar projection.
+    /// This snapshot grants no binding or invocation authority. The execution
+    /// loan must still compare it with its original epoch before every use.
+    #[doc(hidden)]
+    pub fn observed_code_epoch(&self) -> u64 {
+        self.environment.code_load_epoch.load()
+    }
+
     /// Lend the original stopped resident and services to a sealed term invocation.
     ///
     /// # Errors

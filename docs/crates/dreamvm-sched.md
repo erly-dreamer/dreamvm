@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+The private selected-native lease exposes the original VM code/policy epoch
+as a data snapshot for lexical scalar call projections. It grants no binding
+or execution authority. Each projection use must compare that snapshot with
+the original live execution loan's epoch; module and trace changes retain
+their ordinary invalidation path.
+
 Resident address observation consumes one fresh canonical route lookup and
 checks its PID, directory generation, phase, home and resident epoch against
 the current seat. Later withdrawal and mutation still perform their own fresh

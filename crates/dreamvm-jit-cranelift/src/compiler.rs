@@ -5010,7 +5010,10 @@ fn ordered_local_targets(instrs: &[Instruction], targets: &HashSet<u32>) -> Vec<
 // Instruction range for a function
 // ---------------------------------------------------------------------------
 
-fn function_instruction_range(module: &DreamModule, func_ir: &FunctionIr) -> (usize, usize) {
+pub(crate) fn function_instruction_range(
+    module: &DreamModule,
+    func_ir: &FunctionIr,
+) -> (usize, usize) {
     let entry_ip = *module.label_offsets.get(&func_ir.entry).unwrap_or(&0);
 
     // `func_ir.entry` is the label immediately *after* this function's own

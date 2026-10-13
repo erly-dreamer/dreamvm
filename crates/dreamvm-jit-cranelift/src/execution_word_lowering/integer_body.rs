@@ -991,6 +991,15 @@ pub(crate) fn lower_integer_body(
                 builder.def_var(register_variable(&variables, *dst)?, value);
                 jump_next(&mut builder, next)?;
             }
+            Instruction::Swap { a, b } => {
+                let a = register_variable(&variables, *a)?;
+                let b = register_variable(&variables, *b)?;
+                let original_a = builder.use_var(a);
+                let original_b = builder.use_var(b);
+                builder.def_var(a, original_b);
+                builder.def_var(b, original_a);
+                jump_next(&mut builder, next)?;
+            }
             Instruction::IsEqExact { fail, a, b }
             | Instruction::IsGe { fail, a, b }
             | Instruction::IsLt { fail, a, b } => {
@@ -1458,6 +1467,7 @@ fn validate_instruction(
         | Instruction::Jump { .. }
         | Instruction::TestHeap { .. } => true,
         Instruction::Move { src, dst } => valid_operand(src) && valid_register(*dst),
+        Instruction::Swap { a, b } => valid_register(*a) && valid_register(*b),
         Instruction::Allocate { stack_need, .. } | Instruction::AllocateHeap { stack_need, .. } => {
             *stack_need <= 1
         }

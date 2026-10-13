@@ -21,6 +21,19 @@ refusal keeps its separate meaning. Readiness and cold observation share one
 current store borrow. This does not inline external calls or broaden scalar
 operand and frame restrictions.
 
+The integer emitter supports bounded register swaps using the original
+initialization proof. Raw BEAM `call_last` already lowers to the existing
+deallocation and tail-call pair with its original provenance.
+
+The private runtime bridge may project a current exported scalar arithmetic
+leaf and complete its checked add, subtract or multiply within the same loan.
+It captures only numeric operation data, compares the VM code/policy epoch
+before every use, and charges the leaf's original return cost. Insufficient
+budget, overflow, unsupported bodies and changed code keep ordinary external
+dispatch. Scalar scratch is reused across that dispatch and reloaded from
+the canonical stacks. This prototype does not qualify broader external
+effects, all reload races or scheduler fairness.
+
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.
