@@ -2504,7 +2504,15 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         bif: BifRef,
         arguments: [NativeIntegerSlot; 2],
     ) -> Result<Option<(usize, i32)>, NativeLocalCallEntryRefusal> {
-        let words = [self.word(arguments[0])?, self.word(arguments[1])?];
+        let mut words = [self.heap.nil(); 2];
+        for (word, argument) in words.iter_mut().zip(arguments) {
+            *word = match argument {
+                // The canonical BIF reader qualifies every projected argument
+                // under the loan below; avoid a separate discarded projection.
+                NativeIntegerSlot::Resident(resident) => resident,
+                _ => self.word(argument)?,
+            };
+        }
         let Some(table) = self.process.bif_table.as_deref() else {
             return Ok(None);
         };

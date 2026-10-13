@@ -4468,20 +4468,19 @@ pub fn bif_append_op_selected<'call>(
 }
 
 pub(crate) fn append_identity_argument(args: BifArgs<'_>) -> Option<usize> {
-    if matches!(args.with_term_ref(0, |left| left.is_nil()), Ok(true)) {
-        return Some(1);
-    }
-    let right_is_nil = matches!(args.with_term_ref(1, |right| right.is_nil()), Ok(true));
-    if right_is_nil
-        && matches!(
-            args.with_term_ref(0, |left| left.with_cons(|_head, tail| tail.is_nil())),
-            Ok(Ok(Some(true)))
-        )
-    {
-        Some(0)
-    } else {
-        None
-    }
+    args.with_term_ref_pair(0, 1, |left, right| {
+        if left.is_nil() {
+            Some(1)
+        } else if right.is_nil()
+            && matches!(left.with_cons(|_head, tail| tail.is_nil()), Ok(Some(true)))
+        {
+            Some(0)
+        } else {
+            None
+        }
+    })
+    .ok()
+    .flatten()
 }
 
 const APPEND_ROOT_CHUNK: usize = 64;

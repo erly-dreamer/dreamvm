@@ -119,6 +119,11 @@ reference and callback identity. Its scoped argument-return probe shares the
 ordinary append body's bounded proper-list test and cost. It yields an
 argument ordinal under the original process heap loan, without retaining
 argument roots or constructing a separate BIF result.
+The identity test lends both original arguments together, retaining one
+qualified left view through its nil and singleton-tail checks. The native
+bridge leaves argument qualification to that same reader instead of first
+opening a discarded resident view. Return publication still qualifies the
+result against the original heap.
 
 The selected `nodes/{0,1,2}` providers parse type lists through retained lexical
 roots and read one scalar snapshot from the calling VM's canonical node-entry
