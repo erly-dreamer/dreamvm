@@ -131,6 +131,10 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
 /// - `sync_nodes_timeout`, positive integer milliseconds (saturating at
 ///   `u64::MAX`), or the atom `infinity`.
 ///
+/// Native budgets retain values above `u32::MAX`. OTP's later timer worker
+/// instead raises `timeout_value` for those values; extraction alone does not
+/// reproduce that consuming failure.
+///
 /// This function walks the `kernel` section of `sys.config` and extracts those
 /// three keys into a [`crate::SyncNodesConfig`]. It is called before seeding
 /// so the boot path can implement the wait loop without parsing the raw ETS table.
@@ -239,8 +243,9 @@ fn extract_timeout(term: &erly_etf::Term) -> Result<Option<u64>, BadSyncOpt> {
         T::SmallInteger(n) => Ok(Some(u64::from(*n))),
         T::Integer(n) if *n > 0 => Ok(Some(u64::from(n.unsigned_abs()))),
         T::BigInt(bi) => {
-            // A positive BigInt is a very large but valid timeout; OTP allows
-            // arbitrary-precision integers. Cap at u64::MAX. A non-positive
+            // OTP's get_sync_timeout accepts positive arbitrary-precision
+            // integers. The native budget saturates at u64::MAX; OTP's later
+            // timer worker rejects values above u32::MAX. A non-positive
             // BigInt is a badopt (OTP requires T > 0).
             use erly_etf::Sign;
             if bi.sign == Sign::Negative || bi.digits.iter().all(|&b| b == 0) {

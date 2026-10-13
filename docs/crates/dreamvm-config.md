@@ -136,7 +136,7 @@ applies it to the VM's owning directory without adding a term dependency.
 The exact `+D` flag carries an enabled debugger mode to VM startup; absent
 `+D` leaves the debugger disabled, as in OTP.
 
-Unknown or malformed `+` flags are returned to the caller. Normal startup logs
+Unrecognized `+` entries are returned to the caller. Normal startup logs
 a warning; `DREAM_STRICT_VM_FLAGS=1` turns the first one into a startup error.
 `+sbt` and `+stbt` bind normal scheduler threads according to the requested
 policy. Safe affinity application and restoration currently support Linux.
@@ -178,7 +178,10 @@ mirror owns that value.
 `sync_nodes_mandatory`, and `sync_nodes_timeout` from the parsed kernel
 environment for the daemon's boot wait loop. Positive integer timeouts wider
 than 32 bits retain their millisecond value in DREAM's `u64` wait budget; larger values
-saturate at `u64::MAX`.
+saturate at `u64::MAX`. The native wait accepts these larger budgets, while
+OTP's `kernel_config:send_timeout/2` timer worker raises `timeout_value` above
+`u32::MAX`. The [parity register](../reference/otp-parity-gaps.md) owns that
+consuming-timer gap alongside the missing-timeout and merged-policy gaps.
 `parse_hosts_erlang` and `read_hosts_erlang` support OTP's host-file format;
 `resolve` also caches that list in `VmConfig` for Rust-side boot tooling.
 

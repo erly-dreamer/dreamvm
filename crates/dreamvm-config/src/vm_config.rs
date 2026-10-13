@@ -932,7 +932,9 @@ pub struct BootConfig {
 ///   `None` represents an unbounded wait. Current extraction also uses `None`
 ///   for an absent timeout, so configured nodes can make native startup wait
 ///   indefinitely. Specify a positive timeout to bound that wait. OTP instead
-///   disables synchronization when the timeout is absent.
+///   disables synchronization when the timeout is absent. Native budgets also
+///   accept values above `u32::MAX`, which OTP's timer worker rejects with
+///   `timeout_value`.
 ///
 /// These are the BEAM analogue of Elixir's `libcluster` gossip/topology
 /// callbacks but are OTP-native and synchronous. DREAM reads them from
@@ -2043,10 +2045,10 @@ impl EnvOverrides {
     /// is not an OTP logger level; `DREAM_LOG_FORMAT` is not `text` or
     /// `json`; `ERL_CRASH_DUMP_SECONDS`, `ERL_DIST_PORT`, or
     /// `ERL_EPMD_PORT` does not parse as the expected integer type;
-    /// `ERL_EPMD_ADDRESS` (combined with `ERL_EPMD_PORT`) does not form a
-    /// valid IPv4 socket address; `RELEASE_DISTRIBUTION` is not `name`,
-    /// `sname`, or `none`; `DREAM_HEALTH_BIND` does not parse as a
-    /// `host:port` socket address; or `DREAM_COOKIE_MODE` /
+    /// `ERL_EPMD_ADDRESS` is not a single raw IPv4 or IPv6 address;
+    /// `RELEASE_DISTRIBUTION` is not `name`, `sname`, or `none`;
+    /// `DREAM_HEALTH_BIND` does not parse as a `host:port` socket address;
+    /// or `DREAM_COOKIE_MODE` /
     /// `DREAM_EPMD_MODE` does not match a recognized mode name.
     pub fn from_env() -> Result<Self, ConfigError> {
         Self::from_env_with(|name| std::env::var_os(name))
