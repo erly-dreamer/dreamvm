@@ -28,8 +28,21 @@
 //! rejects malformed bytecode. A truncated container, a corrupt instruction
 //! stream, or a chunk whose declared counts disagree with its bytes all
 //! surface as a typed error. It also matches the reference runtime's policy of
-//! rejecting modules compiled with the pre-OTP-20 latin-1-only `Atom` table, so
-//! the accept/reject boundary matches C BEAM.
+//! rejecting modules compiled with the pre-OTP-20 latin-1-only `Atom` table.
+//!
+//! # Input limits
+//!
+//! Loading currently requires an uncompressed IFF container, a `StrT` chunk
+//! even when unused, and starts bytecode at `Code` payload offset 20 regardless
+//! of the declared sub-header size. Repeated chunk IDs select their first
+//! occurrence. Present optional chunks must contain decodable payloads; empty
+//! payloads are rejected. Compile information must be a proper list, with a
+//! string-valued `source` entry when present. The instruction
+//! decoder accepts `Type` versions 2, 3, and 4 and validates their contents.
+//! These restrictions differ from OTP 29.0.5's executable loader, which accepts
+//! compressed files, extended code headers, arbitrary well-formed compile
+//! metadata, and empty optional chunks, selects final chunk occurrences, and
+//! uses type-table facts only for versions 3 and 4.
 //!
 //! # Main entry points
 //!
@@ -325,8 +338,8 @@ pub enum LoaderError {
     /// C BEAM rejects these: when the `AtU8` chunk is absent and the obsolete
     /// `Atom` chunk is present, `beamfile_read` sets
     /// `BEAMFILE_READ_OBSOLETE_ATOM_TABLE`, which `beam_load` turns into the
-    /// `PLEASE_RECOMPILE` load error. DREAM matches that rejection so the
-    /// loader's accept/reject behaviour is identical to C BEAM's.
+    /// `PLEASE_RECOMPILE` load error. DREAM matches that obsolete-table
+    /// rejection.
     #[error(
         "please re-compile this module with a modern Erlang/OTP compiler \
          or update your Erlang/OTP version (obsolete latin-1 atom table; \

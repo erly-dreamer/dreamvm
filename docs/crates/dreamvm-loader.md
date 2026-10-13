@@ -164,6 +164,20 @@ Native-record compact-integer diagnostics identify the first byte of the
 failing operand even when the decoder consumed its complete magnitude before
 discovering the range error.
 
+### Known runtime-admission gaps
+
+The current erly container and disassembly entry points follow tooling rules
+that differ from ERTS loading: first-occurrence chunk selection, strict compile
+source metadata, a fixed code-header offset, an unconditional `StrT` gate,
+decoding of empty optional chunks, and validation of ignored type-table
+versions. Whole-file gzip decoding is also absent. The
+[parity register](../reference/otp-parity-gaps.md#address-parity-gaps-to-close)
+owns the individual triggers, pinned-OTP evidence, and closure requirements.
+Closing these gaps requires a coordinated runtime-decoding boundary in erly
+and its adoption here, with executable-loading differentials in addition to
+the existing tooling projection oracle. Raw SHA-256 must continue to cover the
+complete original accepted input, including compression framing when present.
+
 ## Boundaries
 
 This crate owns BEAM-to-`ModuleRepr` decoding and the format-derived
