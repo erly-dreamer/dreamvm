@@ -64561,6 +64561,44 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.selected_call_trace_preflight_surface(callee_module, target_ip, tail_call, false)
     }
 
+    // Share the canonical inactive-trace admission with named external calls.
+    // A retained evaluation or completed entry always uses the original path.
+    fn selected_call_trace_is_idle(&self) -> bool {
+        if self.process.selected_call_trace.is_some()
+            || self.process.selected_completed_call_trace_entry.is_some()
+        {
+            return false;
+        }
+        let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
+            return false;
+        };
+        // Meta breakpoints need no tracee flags, so inspect the canonical rows.
+        let sessions = vm
+            .trace
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let has_routes = sessions.0.values().any(|registry| {
+            !registry.meta_patterns.is_empty()
+                || registry
+                    .selected_tracees
+                    .get(&self.process.pid)
+                    .is_some_and(|(flags, _, _)| flags & dreamvm_trace::flags::TRACE_CALLS != 0)
+        });
+        !has_routes
+            && vm
+                .sessions_with_call_count
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            && vm
+                .sessions_with_call_time
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+            && vm
+                .sessions_with_call_memory
+                .load(std::sync::atomic::Ordering::Relaxed)
+                == 0
+    }
+
     fn selected_call_trace_preflight_surface(
         &mut self,
         callee_module: &ExecutionModuleDispatchBorrow,
@@ -64571,41 +64609,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let function = callee_module
             .function_at_ip(target_ip)
             .ok_or(InterpError::InvalidLabel(Label(target_ip as u32)))?;
-        if self.process.selected_call_trace.is_none()
-            && self.process.selected_completed_call_trace_entry.is_none()
-            && let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries)
-        {
-            // Read the canonical session rows on every admission. Meta
-            // breakpoints do not require tracee flags and are not included
-            // in sessions_with_patterns. Retained evaluations and completed
-            // entries must still finish even after their session is removed.
-            let sessions = vm
-                .trace
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let has_routes = sessions.0.values().any(|registry| {
-                !registry.meta_patterns.is_empty()
-                    || registry
-                        .selected_tracees
-                        .get(&self.process.pid)
-                        .is_some_and(|(flags, _, _)| flags & dreamvm_trace::flags::TRACE_CALLS != 0)
-            });
-            if !has_routes
-                && vm
-                    .sessions_with_call_count
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    == 0
-                && vm
-                    .sessions_with_call_time
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    == 0
-                && vm
-                    .sessions_with_call_memory
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                    == 0
-            {
-                return Ok(None);
-            }
+        if self.selected_call_trace_is_idle() {
+            return Ok(None);
         }
         let module = callee_module.atom(callee_module.name).atom().clone();
         let name = callee_module.atom(function.name).atom().clone();
@@ -65436,6 +65441,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             {
                 return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
             }
+            return Ok(());
+        }
+        if self.selected_call_trace_is_idle() {
             return Ok(());
         }
         if self.process.selected_call_trace.is_none()
