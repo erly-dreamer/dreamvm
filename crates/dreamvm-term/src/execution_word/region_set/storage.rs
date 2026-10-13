@@ -14677,7 +14677,9 @@ impl RegionSetTermRef<'_> {
                     return Ok(Some(true));
                 }
             }
-            Ok(Some(false))
+            // Imported fragments can retain a different physical key order.
+            // A failed search cannot certify absence; retain the original query.
+            Ok(None)
         })
     }
 
