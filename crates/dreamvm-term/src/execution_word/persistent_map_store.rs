@@ -1980,6 +1980,21 @@ impl SemanticBinary<'_> {
                     return None;
                 }
                 let width = u8::try_from((bit_len - start).min(64)).ok()?;
+                if width == 64 {
+                    let absolute = bit_start.checked_add(start)?;
+                    let byte_start = usize::try_from(absolute / 8).ok()?;
+                    let packed: [u8; 8] = data
+                        .get(byte_start..byte_start.checked_add(8)?)?
+                        .try_into()
+                        .ok()?;
+                    let mut chunk = u64::from_be_bytes(packed);
+                    let shift = absolute % 8;
+                    if shift != 0 {
+                        let next = u64::from(*data.get(byte_start.checked_add(8)?)?);
+                        chunk = (chunk << shift) | (next >> (8 - shift));
+                    }
+                    return Some((chunk, width));
+                }
                 let mut chunk = 0_u64;
                 for offset in 0..u64::from(width) {
                     let absolute = bit_start.checked_add(start)?.checked_add(offset)?;
@@ -2063,6 +2078,33 @@ where
     let SemanticValue::Scalar(SemanticScalar::Binary(binary)) = source.root_value()? else {
         return Ok(Err(BuildError::Badarg(ValueFail::Type)));
     };
+    if let SemanticBinary::Borrowed {
+        data,
+        bit_start,
+        bit_len,
+    } = binary
+    {
+        let available =
+            usize::try_from(bit_len).map_err(|_| PersistentMapRejection::CounterOverflow)?;
+        let take_bits = size_bits.unwrap_or(available);
+        if bit_start.is_multiple_of(8)
+            && take_bits.is_multiple_of(8)
+            && take_bits <= available
+            && (size_bits.is_some() || unit <= 1 || available.is_multiple_of(unit as usize))
+        {
+            let start = usize::try_from(bit_start / 8)
+                .map_err(|_| PersistentMapRejection::CounterOverflow)?;
+            let end = start
+                .checked_add(take_bits / 8)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+            let bytes = data
+                .get(start..end)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            return Ok(builder
+                .push_selected_bytes(bytes)
+                .map(|()| take_bits as u64));
+        }
+    }
     Ok(
         builder.push_selected_semantic_bitstring(binary.bit_len(), size_bits, unit, |start| {
             binary.chunk_bits(start)

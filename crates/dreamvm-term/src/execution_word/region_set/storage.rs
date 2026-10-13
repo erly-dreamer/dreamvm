@@ -52363,6 +52363,48 @@ impl<'source> LiveRegionSemanticSource<'source> {
                                     .map_err(|_| {
                                         PersistentMapRejection::InvalidFragmentProjection
                                     })?;
+                                if let Some(bit_start) = window.bit_start {
+                                    let lease = window
+                                        .lease
+                                        .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+                                    let one_based = u32::try_from(lease.slot_index)
+                                        .ok()
+                                        .and_then(|slot| slot.checked_add(1))
+                                        .and_then(NonZeroU32::new)
+                                        .ok_or(PersistentMapRejection::CounterOverflow)?;
+                                    let reference = self
+                                        .owner
+                                        .descriptor_reference_in_source(
+                                            one_based,
+                                            Some(&self.source),
+                                        )
+                                        .map_err(|_| {
+                                            PersistentMapRejection::InvalidFragmentProjection
+                                        })?;
+                                    if reference.generation != lease.slot_generation {
+                                        return Err(
+                                            PersistentMapRejection::InvalidFragmentProjection,
+                                        );
+                                    }
+                                    let ResidentDescriptorView::BinaryLease(descriptor) = self
+                                        .owner
+                                        .project_descriptor_in_source(reference, Some(&self.source))
+                                        .map_err(|_| {
+                                            PersistentMapRejection::InvalidFragmentProjection
+                                        })?
+                                    else {
+                                        return Err(
+                                            PersistentMapRejection::InvalidFragmentProjection,
+                                        );
+                                    };
+                                    return Ok(SemanticValue::Scalar(SemanticScalar::Binary(
+                                        SemanticBinary::Borrowed {
+                                            data: descriptor.owner.accessible_bytes(),
+                                            bit_start,
+                                            bit_len: window.bit_len,
+                                        },
+                                    )));
+                                }
                                 let index = u64::try_from(start)
                                     .map_err(|_| PersistentMapRejection::CounterOverflow)?;
                                 let token = index
