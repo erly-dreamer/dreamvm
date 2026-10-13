@@ -906,8 +906,16 @@ When source `call_last` or `call_ext_last` lowers into `Deallocate` followed by
 a tail call, exact lowering provenance proves that the removed frame cannot be
 restored between those instructions. Both interpreter dispatch paths replace
 only that physical Y range with nil before lowering `y_top`. A standalone
-`Deallocate` keeps its latent slots intact because an outer catch may restore
-the prior watermark.
+`Deallocate` keeps any latent slots that an outer catch can restore at the
+prior watermark.
+
+Each pushed return frame records the maximum Y extent restorable by that frame
+and the frames below it, including debugger X spills. Pop and truncation expose
+the prior maximum without rescanning surviving return frames. Deallocation and
+return combine it with active Y depth and surviving catch depths, then retire
+only the initialized tail above that ceiling. The Y vector retains its capacity
+for later frames. Catch-restorable values remain in the complete root inventory;
+already dead slots are not cleared repeatedly during a deep unwind.
 
 ### BIF and runtime-call precedence
 
@@ -1643,7 +1651,7 @@ their entire encode or decode. Fun environments, native-record values, map
 snapshot children, and decoded build roles enter it only through typed
 semantic requests. A caught yielding exception keeps its original arguments
 long enough to build the synthetic MFA frame, while unwind and deallocation
-nil every abandoned physical Y slot before the complete inventory can move.
+retire every abandoned physical Y slot before the complete inventory can move.
 The lexical map snapshot uses the exact executing module capability and
 requires the scheduler lease to belong to the same VM before it observes or
 mutates continuation workspace. Flat and HAMT maps therefore survive bounded

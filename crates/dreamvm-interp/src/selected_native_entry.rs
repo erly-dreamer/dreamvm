@@ -2739,13 +2739,14 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             self.process.y_stack[base_y + index] = self
                 .word(parent.y0)
                 .expect("scalar validated before publication");
-            self.process.call_stack.push(ReturnFrame {
+            self.process.push_return_frame(ReturnFrame {
                 return_ip: (parent.return_coordinate - 1) as usize,
                 return_module: None,
                 caller_y_top: base_y + index + 1,
                 caller_stack_words: base_words + (index + 1) * 2,
                 return_trace: None,
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });

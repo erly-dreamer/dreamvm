@@ -3446,6 +3446,8 @@ pub struct ReturnFrame {
     /// Restoring this alongside `caller_y_top` keeps that accounting exact
     /// across non-tail returns.
     caller_stack_words: usize,
+    /// Highest restorable Y extent in this frame and the frames below it.
+    retained_y_ceiling: usize,
     /// Return-trace arming for the CALLEE this frame returns from.
     ///
     /// `Some(mark)` when a `call`-trace match spec for the callee MFA ran the
@@ -15221,9 +15223,10 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     /// Invariant: `y_stack.len() >= y_top` at all times.
     ///
     /// `Allocate` increments `y_top` (and grows `y_stack` if needed).
-    /// `Deallocate` / `Trim` / `raise_exception` decrement `y_top` but
-    /// never truncate `y_stack`, so data above the watermark is preserved
-    /// for outer-catch restoration.  Y(idx) reads/writes are bounds-checked
+    /// `Deallocate` / `Trim` / `raise_exception` decrement `y_top`. Slots
+    /// above the watermark remain initialized while a return or outer catch
+    /// can restore them. Only the unrestorable tail is retired; the Vec keeps
+    /// its allocation for reuse. Y(idx) reads/writes are bounds-checked
     /// against `y_top`, not `y_stack.len()`.
     ///
     /// OTP analogue: BEAM's E-pointer advances on Deallocate without
@@ -20132,20 +20135,39 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// Retire only the physical Y tail that no surviving return or catch edge
     /// can restore.
     fn scrub_unrestorable_y_tail(&mut self) {
+        let call_ceiling = self
+            .call_stack
+            .last()
+            .map_or(0, |frame| frame.retained_y_ceiling);
+        debug_assert_eq!(
+            call_ceiling,
+            self.call_stack.iter().fold(0, |ceiling, frame| {
+                ceiling.max(frame.debugger_saved_x.map_or(frame.caller_y_top, |bank| {
+                    frame.caller_y_top.max(bank.start + bank.live)
+                }))
+            })
+        );
         let retained_y_ceiling = self
             .catch_stack
             .iter()
             .map(|frame| frame.y_stack_depth as usize)
-            .chain(self.call_stack.iter().map(|frame| {
-                frame.debugger_saved_x.map_or(frame.caller_y_top, |bank| {
-                    frame.caller_y_top.max(bank.start + bank.live)
-                })
-            }))
-            .fold(self.y_top, usize::max);
+            .fold(self.y_top.max(call_ceiling), usize::max);
         debug_assert!(retained_y_ceiling <= self.y_stack.len());
-        if retained_y_ceiling < self.y_stack.len() {
-            self.scrub_abandoned_y_slots(retained_y_ceiling, self.y_stack.len());
-        }
+        // Keep the allocation for later frames, but retire the initialized dead
+        // tail once instead of filling it with nil again at every return.
+        self.y_stack.truncate(retained_y_ceiling);
+    }
+
+    fn push_return_frame(&mut self, mut frame: ReturnFrame) {
+        let previous = self
+            .call_stack
+            .last()
+            .map_or(0, |frame| frame.retained_y_ceiling);
+        let own = frame.debugger_saved_x.map_or(frame.caller_y_top, |bank| {
+            frame.caller_y_top.max(bank.start + bank.live)
+        });
+        frame.retained_y_ceiling = previous.max(own);
+        self.call_stack.push(frame);
     }
 
     fn nil_value(&self) -> ProcessWord {
@@ -46964,13 +46986,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .replace(prepared.owner)
             .expect("a validated direct call retains its dispatch owner");
         if let Some(return_ip) = continuation {
-            self.call_stack.push(ReturnFrame {
+            self.push_return_frame(ReturnFrame {
                 return_ip,
                 return_module: Some(caller),
                 caller_y_top: self.y_top,
                 caller_stack_words: self.stack_words,
                 return_trace: None,
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });
@@ -47071,13 +47094,14 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             .replace(prepared.owner)
             .expect("a validated direct call retains its dispatch owner");
         if let Some(return_ip) = continuation {
-            self.call_stack.push(ReturnFrame {
+            self.push_return_frame(ReturnFrame {
                 return_ip,
                 return_module: Some(caller),
                 caller_y_top: self.y_top,
                 caller_stack_words: self.stack_words,
                 return_trace: None,
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });
@@ -48010,7 +48034,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
                         || frame.return_trace.is_some() =>
                 {
-                    self.call_stack.push(frame);
+                    self.push_return_frame(frame);
                     self.resume_via_sentinel_return = true;
                 }
                 Some(frame) => {
@@ -60381,7 +60405,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     ) -> Result<DispatchStep, InterpError> {
         // Restore the sentinel the caller popped: the slot-entry one-shot runs
         // `tail_return_step`, which pops + interprets it on wake.
-        self.process.call_stack.push(frame);
+        self.process.push_return_frame(frame);
         self.process.resume_via_sentinel_return = true;
         Err(InterpError::Trapped {
             resume_ip: self.process.ip,
@@ -60676,7 +60700,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.push_tail_trace_return_frame(return_trace);
         } else {
             let caller = self.cur_module.replace(target_owner);
-            self.process.call_stack.push(ReturnFrame {
+            self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module: Some(caller),
                 caller_y_top: self.process.y_top,
@@ -60684,6 +60708,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace,
 
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });
@@ -60815,7 +60840,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let caller = self
                     .cur_module
                     .replace(ExecutionModuleOwner::activated(handler_mod));
-                self.process.call_stack.push(ReturnFrame {
+                self.process.push_return_frame(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
@@ -60823,6 +60848,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace: None,
 
                     resident_ets_fold: None,
+                    retained_y_ceiling: 0,
                     debugger_saved_x: None,
                     native_caller: None,
                 });
@@ -60944,7 +60970,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.enter_tail_module(module_owner);
             } else {
                 let caller = self.cur_module.replace(module_owner);
-                self.process.call_stack.push(ReturnFrame {
+                self.process.push_return_frame(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
@@ -60952,6 +60978,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace: None,
 
                     resident_ets_fold: None,
+                    retained_y_ceiling: 0,
                     debugger_saved_x: None,
                     native_caller: None,
                 });
@@ -65494,7 +65521,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if tail_call {
             self.push_tail_trace_return_frame(mark);
         } else if mark.is_some() {
-            self.process.call_stack.push(ReturnFrame {
+            self.process.push_return_frame(ReturnFrame {
                 return_ip: ip
                     .checked_add(1)
                     .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?,
@@ -65503,6 +65530,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 caller_stack_words: self.process.stack_words,
                 return_trace: mark,
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });
@@ -65567,7 +65595,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // "inherit the module from the frame above" (see
         // the selected stacktrace plan), so a same-module run of `None` frames
         // reports the right module.
-        self.process.call_stack.push(ReturnFrame {
+        self.process.push_return_frame(ReturnFrame {
             return_ip: self.process.ip + 1,
             return_module: None,
             caller_y_top: self.process.y_top,
@@ -65575,6 +65603,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_trace: return_trace_mark,
 
             resident_ets_fold: None,
+            retained_y_ceiling: 0,
             debugger_saved_x: None,
             native_caller: None,
         });
@@ -70350,7 +70379,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.push_tail_trace_return_frame(return_trace);
             } else {
                 let caller = self.cur_module.replace(owner);
-                self.process.call_stack.push(ReturnFrame {
+                self.process.push_return_frame(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
@@ -70358,6 +70387,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace,
 
                     resident_ets_fold: None,
+                    retained_y_ceiling: 0,
                     debugger_saved_x: None,
                     native_caller: None,
                 });
@@ -71807,13 +71837,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.enter_tail_module(owner);
         } else {
             let caller = self.cur_module.replace(owner);
-            self.process.call_stack.push(ReturnFrame {
+            self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module: Some(caller),
                 caller_y_top: self.process.y_top,
                 caller_stack_words: self.process.stack_words,
                 return_trace: None,
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });
@@ -71920,7 +71951,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.enter_tail_module(target_owner);
         } else {
             let return_module = Some(self.cur_module.replace(target_owner));
-            self.process.call_stack.push(ReturnFrame {
+            self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module,
                 caller_y_top: self.process.y_top,
@@ -71928,6 +71959,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace: None,
 
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });
@@ -74472,13 +74504,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         }
                     };
                     self.process.x_regs[..3].copy_from_slice(&roots);
-                    self.process.call_stack.push(ReturnFrame {
+                    self.process.push_return_frame(ReturnFrame {
                         return_ip: APPLY_FUN_RETURN_SENTINEL,
                         return_module: Some(self.cur_module.owner().shared_execution_handle()),
                         caller_y_top: self.process.y_top,
                         caller_stack_words: self.process.stack_words,
                         return_trace: None,
                         resident_ets_fold: Some(sentinel),
+                        retained_y_ceiling: 0,
                         debugger_saved_x: None,
                         native_caller: None,
                     });
@@ -75859,7 +75892,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.process.y_top = end;
         self.process.grow_stack_words(live.saturating_add(2));
         let caller = self.cur_module.replace(owner);
-        self.process.call_stack.push(ReturnFrame {
+        self.process.push_return_frame(ReturnFrame {
             return_ip: self.process.ip + 1,
             return_module: Some(caller),
             caller_y_top,
@@ -75867,6 +75900,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_trace: None,
             resident_ets_fold: None,
             native_caller: None,
+            retained_y_ceiling: 0,
             debugger_saved_x: Some(DebuggerSavedX {
                 start,
                 live,
@@ -76368,7 +76402,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let caller = self
                 .cur_module
                 .replace(ExecutionModuleOwner::activated(handler_mod));
-            self.process.call_stack.push(ReturnFrame {
+            self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module: Some(caller),
                 caller_y_top: self.process.y_top,
@@ -76376,6 +76410,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace: None,
 
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });
@@ -78012,7 +78047,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                                 if frame.return_ip == APPLY_FUN_RETURN_SENTINEL
                                     || frame.return_trace.is_some() =>
                             {
-                                self.process.call_stack.push(frame);
+                                self.process.push_return_frame(frame);
                                 self.process.resume_via_sentinel_return = true;
                             }
                             Some(frame) => {
@@ -78428,7 +78463,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     false,
                 );
                 let caller = self.cur_module.replace(target_owner);
-                self.process.call_stack.push(ReturnFrame {
+                self.process.push_return_frame(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
@@ -78436,6 +78471,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace: return_trace_mark,
 
                     resident_ets_fold: None,
+                    retained_y_ceiling: 0,
                     debugger_saved_x: None,
                     native_caller,
                 });
@@ -78567,7 +78603,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     DispatchOutcome::UserModule,
                 );
                 let caller = self.cur_module.replace(target_owner);
-                self.process.call_stack.push(ReturnFrame {
+                self.process.push_return_frame(ReturnFrame {
                     return_ip: self.process.ip + 1,
                     return_module: Some(caller),
                     caller_y_top: self.process.y_top,
@@ -78575,6 +78611,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     return_trace: None,
 
                     resident_ets_fold: None,
+                    retained_y_ceiling: 0,
                     debugger_saved_x: None,
                     native_caller: None,
                 });
@@ -82681,7 +82718,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     self.enter_tail_module(target_owner);
                 } else {
                     let return_module = Some(self.cur_module.replace(target_owner));
-                    self.process.call_stack.push(ReturnFrame {
+                    self.process.push_return_frame(ReturnFrame {
                         return_ip: self.process.ip + 1,
                         return_module,
                         caller_y_top: self.process.y_top,
@@ -82689,6 +82726,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                         return_trace: None,
 
                         resident_ets_fold: None,
+                        retained_y_ceiling: 0,
                         debugger_saved_x: None,
                         native_caller: None,
                     });
@@ -82826,7 +82864,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             self.push_tail_trace_return_frame(return_trace_mark);
         } else {
             let return_module = Some(self.cur_module.replace(target_owner));
-            self.process.call_stack.push(ReturnFrame {
+            self.process.push_return_frame(ReturnFrame {
                 return_ip: self.process.ip + 1,
                 return_module,
                 caller_y_top: self.process.y_top,
@@ -82834,6 +82872,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return_trace: return_trace_mark,
 
                 resident_ets_fold: None,
+                retained_y_ceiling: 0,
                 debugger_saved_x: None,
                 native_caller: None,
             });
@@ -82933,7 +82972,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         {
             return;
         }
-        self.process.call_stack.push(ReturnFrame {
+        self.process.push_return_frame(ReturnFrame {
             return_ip: TAIL_TRACE_RETURN_SENTINEL,
             return_module: None,
             caller_y_top: self.process.y_top,
@@ -82941,6 +82980,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return_trace: Some(mark),
 
             resident_ets_fold: None,
+            retained_y_ceiling: 0,
             debugger_saved_x: None,
             native_caller: None,
         });
@@ -83033,7 +83073,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
                         let return_trace = None;
                         let caller = self.cur_module.replace(owner);
-                        self.process.call_stack.push(ReturnFrame {
+                        self.process.push_return_frame(ReturnFrame {
                             return_ip: self.process.ip + 1,
                             return_module: Some(caller),
                             caller_y_top: self.process.y_top,
@@ -83041,6 +83081,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             return_trace,
 
                             resident_ets_fold: None,
+                            retained_y_ceiling: 0,
                             debugger_saved_x: None,
                             native_caller: None,
                         });
@@ -89215,13 +89256,14 @@ mod tests {
         let key = dreamvm_term::execution_word_proof().small(43).unwrap();
         let mut process = make_process();
         process.x_regs[0] = key;
-        process.call_stack.push(ReturnFrame {
+        process.push_return_frame(ReturnFrame {
             return_ip: 0,
             return_module: Some(outer_owner),
             caller_y_top: 0,
             caller_stack_words: 0,
             return_trace: None,
             resident_ets_fold: None,
+            retained_y_ceiling: 0,
             debugger_saved_x: None,
             native_caller: None,
         });
