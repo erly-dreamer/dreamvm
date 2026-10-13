@@ -1197,9 +1197,6 @@ trigger.
   `alloc_error_hook` is stable.
 - **Oracle-format crate.** Split the committed-TOML parser/assert core from
   `dreamvm-test` when an out-of-tree consumer would otherwise pull fixtures.
-- **`dreamvm-types`.** Move the tier-2 preparation crate to the `tier2-prep`
-  branch and remove it from main. Reintroduce it only when JIT tier 2 is active
-  and after a new ADR.
 - **JIT Y-stack.** Port the model only if the JIT grows cross-catch unwinding.
 - **IR move elimination.** Reopen only if
   `safe_move_elimination_opportunities_are_zero_on_the_real_corpus` becomes

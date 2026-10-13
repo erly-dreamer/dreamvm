@@ -2580,8 +2580,7 @@ fn layer_map() -> HashMap<&'static str, u32> {
         ("dreamvm-node", 9),
         ("dreamvm-cli", 9),
         // v0.4 new crates (W0 stub burst).
-        // Layer 6: pure BIF crates + type adapter.
-        ("dreamvm-types", 6),
+        // Layer 6: pure BIF crates.
         ("dreamvm-bif-asn1", 6),
         ("dreamvm-bif-inet", 6),
         // Layer 7: BIF crates that compose layer-6 BIFs.

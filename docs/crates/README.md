@@ -91,8 +91,6 @@ own.
 - [`dreamvm-process`](dreamvm-process.md) — DREAM's process lifecycle state and
   the operations that make processes interact: spawning, message delivery,
   links, monitors, exits, registered names, aliases,….
-- [`dreamvm-types`](dreamvm-types.md) — the compact type lattice used by
-  DREAM's JIT guards.
 
 ### Layer 7
 

@@ -277,9 +277,9 @@ conclude the bar requires Tier 2.
 
 ## Consequences
 
-- `dreamvm-jit-cranelift` and `dreamvm-types` stay `grow*` (CONTINGENT)
-  in the roadmap table: unchanged classification, now with a formal
-  ADR behind the contingency instead of scattered crate-doc notes.
+- At adoption, `dreamvm-jit-cranelift` and `dreamvm-types` remained
+  `grow*` (CONTINGENT) in the roadmap table: unchanged classification, with a
+  formal ADR behind the contingency instead of scattered crate-doc notes.
 - The JIT *correctness* items remain v0.6-IN regardless of this DEFER:
   JIT reduction accounting (anti-spin) and `BifReturn::Trap` shim
   correctness. This ADR governs the *perf* contingency only.
@@ -291,10 +291,11 @@ conclude the bar requires Tier 2.
   re-measured data: no new ADR, because this ADR pre-specifies the
   trigger and the Tier 2 definition. (An *optimizing* JIT beyond the
   BeamAsm-shaped Tier 2 defined here would need its own ADR.)
-- `dreamvm-types` continues to exist as the lattice the contingent Tier
-  2 would consume. It is not retired by this DEFER; the backlog's
-  "move dreamvm-types to a tier2-prep branch" suggestion is a separate
-  workspace-hygiene call, not decided here.
+- `dreamvm-types` and its scope document are preserved on `tier2-prep` and
+  removed from the active workspace. This implements the separate
+  workspace-hygiene decision; this ADR's Tier 2 contingency does not require
+  retaining an unused lattice in main. Reintroducing the preparation crate
+  requires active JIT Tier 2 and a new ADR.
 
 ## Alternatives considered
 
@@ -337,9 +338,9 @@ any in-scope lever, which the current evidence does not show.
   sieve lever), still behind `dreamvm-gc/unsafe-arena`.
 - `docs/stewardship/performance.md`: the bar; gets the honesty
   note.
-- `docs/crates/dreamvm-jit-cranelift.md`, `dreamvm-types.md`: the Tier
-  2 design hooks (`JitFrame::fcalls`, Y->X pre-materialisation, the
-  lattice consumer).
+- `docs/crates/dreamvm-jit-cranelift.md`: the Tier 2 design hooks
+  (`JitFrame::fcalls`, Y->X pre-materialisation). The historical lattice
+  scope is `docs/crates/dreamvm-types.md` on `tier2-prep`.
 - `docs/perf/status.md`: the measured gap.
 - `~/github/erlang/otp/erts/emulator/internal_doc/BeamAsm.md`: the
   primary evidence that BeamAsm is a ~2x template JIT, not an optimizing

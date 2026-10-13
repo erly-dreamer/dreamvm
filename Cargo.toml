@@ -60,7 +60,6 @@ members = [
     "crates/dreamvm-etf",
     "crates/dreamvm-node",
     # v0.4 new crates (W0 stub burst; implementations land in A6/B1/B2/B3/C1/C2/C3).
-    "crates/dreamvm-types",
     "crates/dreamvm-rust-process",
     "crates/dreamvm-bif-asn1",
     "crates/dreamvm-bif-inet",

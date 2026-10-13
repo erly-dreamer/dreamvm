@@ -528,6 +528,29 @@ baseline without measuring anything more.
   committed language-generated `.beam` and can define its compiler inputs and
   provenance precisely.
 
+## Native inspection build blocker
+
+The native inspection formatters omit existing variants from
+`dreamvm-native-code`. Four exhaustive matches therefore fail with `E0004`:
+
+- `boot_aot_inventory::function_role` and `inspect_native_code::role_name`
+  omit `NativeFunctionRole::{PreparedBifEffectLoopEntry,
+  PreparedBifEffectLoopBody, PreparedBifEffectCallout}`.
+- `inspect_native_code::render_dimensions` and
+  `native_text_corpus::dimensions_json` omit
+  `NativeExecutionProduct::PreparedBifEffectLoopAbi21`.
+
+Both `mise exec -- cargo test -p xtask --no-fail-fast` and
+`mise exec -- cargo clippy -p xtask --all-targets --no-deps -- -D warnings`
+fail before tests or lint validation can complete. The three formatter source
+files and both enum definitions are byte-identical to their versions before
+the unrelated `dreamvm-types` removal; that crate had no consumers.
+
+Complete the four matches using each formatter's existing naming convention,
+verify that rendered inspection output preserves the product and role
+identities, then rerun those focused commands. Remove this blocker entry once
+they pass.
+
 ## Definition of done
 
 - `check-layers` is wired into `just gate` and `just preflight` and
