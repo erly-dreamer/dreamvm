@@ -46,9 +46,10 @@ use super::super::{
     FragmentBuildRejection, FragmentNumericPayloadRejection, FragmentObjectShape,
     FragmentReferenceKind, FragmentResourcePayloadRejection, FragmentRootShape,
     FragmentShareRejection, FragmentStorageWord, FragmentStorageWordError, LexicalFconvF64,
-    LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, RegionSetTermProjectionRejection,
-    SegmentId, SharedFragmentRoot, StructuralFragmentSealRejection, UniqueFragmentIdentity,
-    WordCount, WordOffset, execution_word_proof, prepare_activated_module_literal_hamt_cohort,
+    LexicalFunctionArityArgument, LexicalTermClass, ObjectKind, RegionSetExactImmediate,
+    RegionSetExactProbe, RegionSetTermProjectionRejection, SegmentId, SharedFragmentRoot,
+    StructuralFragmentSealRejection, UniqueFragmentIdentity, WordCount, WordOffset,
+    execution_word_proof, prepare_activated_module_literal_hamt_cohort,
 };
 use super::SchedulerTermLease;
 
@@ -1055,6 +1056,17 @@ impl ActivatedModuleLiteralSelection<'_> {
 }
 
 impl ActivatedModuleLiteralSelection<'_> {
+    #[inline]
+    fn inline_value(&self) -> Option<&ActivatedModuleLiteralInline> {
+        match &self.storage {
+            ActivatedModuleLiteralSelectionStorage::Inline(value) => Some(value),
+            ActivatedModuleLiteralSelectionStorage::Role(role) => match &role.storage {
+                ActivatedModuleLiteralRoleStorage::Inline(value) => Some(value),
+                _ => None,
+            },
+        }
+    }
+
     /// Project one signed small integer from this exact activated selection.
     ///
     /// Inline values use their validated scalar storage. Compound selections
@@ -1065,13 +1077,7 @@ impl ActivatedModuleLiteralSelection<'_> {
     /// Returns a projection rejection if the selected literal cannot be read.
     #[inline]
     pub fn as_small(&self) -> Result<Option<i64>, RegionSetTermProjectionRejection> {
-        let inline = match &self.storage {
-            ActivatedModuleLiteralSelectionStorage::Inline(value) => Some(value),
-            ActivatedModuleLiteralSelectionStorage::Role(role) => match &role.storage {
-                ActivatedModuleLiteralRoleStorage::Inline(value) => Some(value),
-                _ => None,
-            },
-        };
+        let inline = self.inline_value();
         match inline {
             Some(ActivatedModuleLiteralInline::Small(value)) => Ok(Some(
                 CanonicalSmall::new(*value)
@@ -1081,6 +1087,48 @@ impl ActivatedModuleLiteralSelection<'_> {
             Some(_) => Ok(None),
             None => self.with_term_ref(|term| term.as_small())?,
         }
+    }
+
+    /// Probe exact scalar equality through the original activated selection.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the selected literal cannot be read.
+    #[inline]
+    pub fn exact_probe(&self) -> Result<RegionSetExactProbe, RegionSetTermProjectionRejection> {
+        let immediate = match self.inline_value() {
+            Some(ActivatedModuleLiteralInline::Small(value)) => RegionSetExactImmediate::Small(
+                CanonicalSmall::new(*value)
+                    .map_err(map_semantic_projection_rejection)?
+                    .value(),
+            ),
+            Some(ActivatedModuleLiteralInline::Atom(atom)) => {
+                RegionSetExactImmediate::Atom(atom.atom().clone())
+            }
+            Some(ActivatedModuleLiteralInline::Nil) => RegionSetExactImmediate::Nil,
+            None => {
+                return self.with_term_ref(|term| {
+                    if let Some(atom) = term.direct_atom() {
+                        return Ok(RegionSetExactProbe::Immediate(
+                            RegionSetExactImmediate::Atom(atom.clone()),
+                        ));
+                    }
+                    match term.class()? {
+                        LexicalTermClass::Nil => {
+                            Ok(RegionSetExactProbe::Immediate(RegionSetExactImmediate::Nil))
+                        }
+                        LexicalTermClass::Integer => match term.as_small()? {
+                            Some(value) => Ok(RegionSetExactProbe::Immediate(
+                                RegionSetExactImmediate::Small(value),
+                            )),
+                            None => term.class().map(RegionSetExactProbe::OtherClass),
+                        },
+                        class => Ok(RegionSetExactProbe::OtherClass(class)),
+                    }
+                })?;
+            }
+        };
+        Ok(RegionSetExactProbe::Immediate(immediate))
     }
 
     /// Lend this exact activated value through one non-escaping semantic view.

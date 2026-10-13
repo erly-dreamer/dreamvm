@@ -102,6 +102,19 @@ impl<'activation> ActivatedModuleOperandRef<'activation> {
         self.selection.as_small()
     }
 
+    /// Probe exact scalar equality without retaining the selected source.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection if the selected literal cannot be read.
+    #[inline]
+    pub fn exact_probe(
+        &self,
+    ) -> Result<dreamvm_term::RegionSetExactProbe, dreamvm_term::RegionSetTermProjectionRejection>
+    {
+        self.selection.exact_probe()
+    }
+
     /// Lend this operand through one non-escaping activated semantic view.
     ///
     /// The callback observes no portable coordinate, execution word, Fragment

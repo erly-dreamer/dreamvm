@@ -85283,37 +85283,6 @@ type LexicalExactImmediate = RegionSetExactImmediate;
 type LexicalExactProbe = RegionSetExactProbe;
 
 impl LexicalOperandRef<'_> {
-    fn exact_immediate(&self) -> Result<LexicalExactProbe, RegionSetTermProjectionRejection> {
-        let immediate = match self {
-            Self::Resident(term) => {
-                if let Some(value) = term.as_small() {
-                    Some(LexicalExactImmediate::Small(value))
-                } else if term.is_nil() {
-                    Some(LexicalExactImmediate::Nil)
-                } else {
-                    term.as_atom()?.map(LexicalExactImmediate::Atom)
-                }
-            }
-            Self::Activated(term) => {
-                if let Some(atom) = term.direct_atom() {
-                    Some(LexicalExactImmediate::Atom(atom.clone()))
-                } else {
-                    match term.class()? {
-                        LexicalTermClass::Nil => Some(LexicalExactImmediate::Nil),
-                        LexicalTermClass::Integer => {
-                            term.as_small()?.map(LexicalExactImmediate::Small)
-                        }
-                        class => return Ok(LexicalExactProbe::OtherClass(class)),
-                    }
-                }
-            }
-        };
-        match immediate {
-            Some(value) => Ok(LexicalExactProbe::Immediate(value)),
-            None => self.class().map(LexicalExactProbe::OtherClass),
-        }
-    }
-
     fn tuple_arity(&self) -> Result<Option<usize>, RegionSetTermProjectionRejection> {
         match self {
             Self::Resident(term) => term.tuple_arity(),
@@ -85495,10 +85464,14 @@ fn selected_exact_probe<P: SchedulingPolicy>(
             .map_err(|_| InterpError::MalformedLexicalOperand)?
             .map_err(|_| InterpError::MalformedLexicalOperand);
     }
-    with_lexical_operand(op, process, module, terms, |term| {
-        term.exact_immediate()
-            .map_err(|_| InterpError::MalformedLexicalOperand)
-    })
+    let Operand::Literal(value) = op else {
+        unreachable!("a register operand has an admitted resident word");
+    };
+    module
+        .operand(value)
+        .map_err(|_| InterpError::ForeignActivatedOperand)?
+        .exact_probe()
+        .map_err(|_| InterpError::MalformedLexicalOperand)
 }
 
 // ---------------------------------------------------------------------------
