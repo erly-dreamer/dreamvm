@@ -101,7 +101,7 @@ pub struct PreparedEffectLoopRegisterState {
 
 impl PreparedEffectLoopRegisterState {
     /// Resolve a role for one bounded X or Y register.
-    pub fn value(self, register: Register) -> Option<PreparedEffectLoopValue> {
+    pub fn value(&self, register: Register) -> Option<PreparedEffectLoopValue> {
         register_slot(register).and_then(|slot| self.values.get(slot).copied().flatten())
     }
 
@@ -119,7 +119,7 @@ impl PreparedEffectLoopRegisterState {
         }
     }
 
-    fn resource_is_present(self, resource: PreparedEffectLoopValue) -> bool {
+    fn resource_is_present(&self, resource: PreparedEffectLoopValue) -> bool {
         self.values.iter().any(|value| *value == Some(resource))
     }
 }
