@@ -9,6 +9,10 @@ no win is worth more than a missing file, because it stops the next person
 re-treading it. Entries are updated in place as a lever progresses rather than
 being deleted when it fails.
 
+When a lever's change is not adopted, its verdict also goes in the owning
+crate's file under [`../rejected/`](../rejected/README.md), linking back here;
+that is where a reader looks first.
+
 [`TEMPLATE.md`](TEMPLATE.md) is the shape for a new entry. Dated measurement
 records live in [`../runs/`](../runs/README.md); the method and current
 standing are in [`../README.md`](../README.md) and

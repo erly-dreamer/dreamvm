@@ -51,8 +51,9 @@ current pause boundary. Startup work is sequenced in the
 
 This directory is organised as method, standing, levers, and evidence:
 [`status.md`](status.md) is where things stand now,
-[`experiments/`](experiments/README.md) holds one file per lever including the
-negative results, [`runs/`](runs/README.md) holds dated immutable measurement
+[`rejected/`](rejected/README.md) holds one file per crate listing the changes
+tried and not adopted, with verdicts, [`experiments/`](experiments/README.md)
+holds the longer logbook of a multi-step lever, [`runs/`](runs/README.md) holds dated immutable measurement
 records with their sidecar data, and [`ideal/`](ideal/README.md) is a bounded
 study. The rigs those runs execute are executables and live in
 `scripts/perf-rigs/`.

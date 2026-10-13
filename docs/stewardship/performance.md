@@ -87,8 +87,9 @@ can tell "slower" from "not worth its complexity" and does not mistake an
 untested idea for a rejected one.
 
 A negative result is useful when it prevents the same idea from being repeated.
-Keep a concise dated note under `docs/perf/runs/` or the relevant design page
-with the baseline, experiment, result, and decision. Do not turn the repository
+Record every change that was tried and not adopted in the owning crate's file
+under [`docs/perf/rejected/`](../perf/rejected/README.md), with its verdict,
+evidence, the change itself, and when to reopen it. Do not turn the repository
 into a step-by-step lab transcript.
 
 ## Safe Rust is the default
