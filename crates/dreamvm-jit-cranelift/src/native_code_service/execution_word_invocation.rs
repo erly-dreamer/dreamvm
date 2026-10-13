@@ -166,11 +166,10 @@ impl NativeLocalCallEntryProbe for Executor {
         let Some(service) = self.service.upgrade() else {
             return false;
         };
-        if service.integer_entry_ready(callable, entry_ip, arity) {
-            return true;
-        }
-        if !service.observe_cold_integer_entry(callable, entry_ip, arity) {
-            return false;
+        match service.probe_integer_entry(callable, entry_ip, arity) {
+            IntegerEntryProbe::Ready => return true,
+            IntegerEntryProbe::Declined => return false,
+            IntegerEntryProbe::Request => {}
         }
         let declaration = service
             .inner
@@ -178,10 +177,16 @@ impl NativeLocalCallEntryProbe for Executor {
             .limits()
             .artifact()
             .prebuild_declaration();
-        let request = service.request_module(callable.module().module(), bifs, declaration);
+        let request = service.request_integer_head(
+            callable.module().module(),
+            entry_ip,
+            arity,
+            bifs,
+            declaration,
+        );
         let ready = matches!(&request, NativeTextRequest::Owned)
             && service.integer_entry_ready(callable, entry_ip, arity);
-        service.observe_cold_request_result(callable, entry_ip, arity, &request);
+        service.observe_cold_integer_head_result(callable, entry_ip, arity, &request);
         drop(request);
         ready
     }
@@ -206,7 +211,13 @@ fn bind_requested_entry(
         .limits()
         .artifact()
         .prebuild_declaration();
-    match service.request_module(request.callable().module().module(), bifs, declaration) {
+    match service.request_integer_head(
+        request.callable().module().module(),
+        request.entry_ip(),
+        request.arity(),
+        bifs,
+        declaration,
+    ) {
         NativeTextRequest::Owned => service
             .bind_callable_head(
                 server,

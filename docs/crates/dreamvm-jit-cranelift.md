@@ -12,9 +12,14 @@ provider fingerprints; larger banks and frames retain bytecode fallback.
 
 Integer source preparation shares the consumer's existing short scalar leaf
 nomination policy. A leaf that ordinary execution always declines cannot
-occupy the source's sole selected artifact and prevent a later eligible loop
-from receiving native text. Selection still stops at the first eligible entry;
-complete multi-entry source coverage remains separate work.
+prevent a later eligible loop from receiving native text. Ordinary integer
+requests qualify the exact function entry and arity in the existing bounded
+store. Each selected artifact keeps its own packet and exact generation
+binding; the same VM owner accounts for all entries. An unsupported head's
+weak refusal is scoped to that entry and generation, while a complete-source
+refusal keeps its separate meaning. Readiness and cold observation share one
+current store borrow. This does not inline external calls or broaden scalar
+operand and frame restrictions.
 
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk

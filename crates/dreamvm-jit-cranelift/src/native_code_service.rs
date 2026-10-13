@@ -477,6 +477,7 @@ impl OutcomeReceipt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct AdmissionIdentity {
     source: RawBeamSha256,
+    integer_head: Option<(usize, u32)>,
     #[cfg(any(
         feature = "scoped-term-control-jit",
         feature = "prepared-effect-loop-jit"
@@ -494,9 +495,16 @@ struct AdmissionIdentity {
     product: Option<dreamvm_native_code::NativeExecutionProduct>,
 }
 impl AdmissionIdentity {
+    fn integer_head(source: RawBeamSha256, entry_ip: usize, arity: u32) -> Self {
+        Self {
+            integer_head: Some((entry_ip, arity)),
+            ..Self::integer(source)
+        }
+    }
     fn integer(source: RawBeamSha256) -> Self {
         Self {
             source,
+            integer_head: None,
             #[cfg(any(
                 feature = "scoped-term-control-jit",
                 feature = "prepared-effect-loop-jit"
@@ -552,9 +560,17 @@ const INTEGER_COLD_OBSERVATIONS: u8 = 8;
 #[cfg(feature = "execution-word-jit")]
 const COLD_ENTRY_RECLAIM_BATCH: usize = 32;
 #[cfg(feature = "execution-word-jit")]
+enum IntegerEntryProbe {
+    Ready,
+    Request,
+    Declined,
+}
+
+#[cfg(feature = "execution-word-jit")]
 #[derive(Clone, Copy)]
 enum ColdEntryPolicy {
     Observing,
+    UnsupportedHead,
     Pending,
     InterpreterOnly,
     NoDefinitions,
@@ -968,6 +984,15 @@ impl StoreState {
             counters: NativeCodeServiceCounters::default(),
             physical,
         }
+    }
+
+    fn find_integer_head(
+        &self,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) -> Option<usize> {
+        self.find_identity(AdmissionIdentity::integer_head(source, entry_ip, arity))
     }
 
     fn find_entry(&self, source: RawBeamSha256) -> Option<usize> {
@@ -2001,6 +2026,7 @@ impl Drop for FinalInsertGuard {
 
 struct ProductionBuildRequest {
     source: RawBeamSha256,
+    head: Option<(usize, u32)>,
     prepared: PreparedIntegerTextArtifactBuild,
 }
 
@@ -2168,7 +2194,72 @@ impl NativeCodeService {
         self.submit(
             source,
             declaration,
-            WorkerBuild::Production(ProductionBuildRequest { source, prepared }),
+            WorkerBuild::Production(ProductionBuildRequest {
+                source,
+                head: None,
+                prepared,
+            }),
+        )
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn request_integer_head(
+        &self,
+        module: &DreamModule,
+        entry_ip: usize,
+        arity: u32,
+        bifs: &BifTable,
+        declaration: VmNativeTextPrebuildDeclaration,
+    ) -> NativeTextRequest {
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return self.inner.reject_invalid_source();
+        };
+        let identity = AdmissionIdentity::integer_head(source, entry_ip, arity);
+        {
+            let mut state = lock(&self.inner.state);
+            if let Some(request) = self.inner.join_identity_locked(&mut state, identity) {
+                increment_counter!(state.counters, requests);
+                return request;
+            }
+            if state.lifecycle != ServiceLifecycle::Open {
+                return NativeTextRequest::Bypass(NativeTextTerminal::StoreClosed);
+            }
+        }
+        let Some(head) = module.function_at_ip(entry_ip) else {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        };
+        if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        }
+        let prepared = match PreparedIntegerTextArtifactBuild::prepare(
+            module,
+            head,
+            bifs,
+            self.inner.plan.runtime().clone(),
+        ) {
+            Ok(prepared) => prepared,
+            Err(IntegerTextProviderError::Unsupported) => {
+                return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+            }
+            Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
+        };
+        if prepared
+            .statepoints()
+            .execution()
+            .iter()
+            .find(|member| member.source.entry == head.entry)
+            .is_some_and(|member| integer_member_is_short_scalar_leaf(module, member))
+        {
+            return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+        }
+        self.submit(
+            source,
+            declaration,
+            WorkerBuild::Production(ProductionBuildRequest {
+                source,
+                head: Some((entry_ip, arity)),
+                prepared,
+            }),
         )
     }
 
@@ -2404,9 +2495,16 @@ impl NativeCodeService {
         build: WorkerBuild,
     ) -> NativeTextRequest {
         let identity = match &build {
+            WorkerBuild::Production(request) if request.head.is_some() => {
+                let (ip, arity) = request
+                    .head
+                    .expect("selected integer build retains its head");
+                AdmissionIdentity::integer_head(source, ip, arity)
+            }
             #[cfg(feature = "scoped-term-control-jit")]
             WorkerBuild::TermProduction { prepared, .. } => AdmissionIdentity {
                 source,
+                integer_head: None,
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
                 product: Some(dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30),
@@ -2414,6 +2512,7 @@ impl NativeCodeService {
             #[cfg(feature = "prepared-effect-loop-jit")]
             WorkerBuild::PreparedEffectLoopProduction { prepared, .. } => AdmissionIdentity {
                 source,
+                integer_head: None,
                 canonical: Some(prepared.key().digest()),
                 term_head: Some(prepared.entry_shape()),
                 product: Some(
@@ -2505,6 +2604,21 @@ impl NativeCodeService {
             return false;
         };
         let mut state = lock(&self.inner.state);
+        self.observe_cold_product_entry_locked(
+            &mut state, callable, source, entry_ip, arity, product,
+        )
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn observe_cold_product_entry_locked(
+        &self,
+        state: &mut StoreState,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+        product: dreamvm_native_code::NativeExecutionProduct,
+    ) -> bool {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
@@ -2549,9 +2663,9 @@ impl NativeCodeService {
                     feature = "prepared-effect-loop-jit"
                 ))]
                 let source_slot = match product {
-                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => {
-                        state.find_entry(source)
-                    }
+                    dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20 => state
+                        .find_integer_head(source, entry_ip, arity)
+                        .or_else(|| state.find_entry(source)),
                     dreamvm_native_code::NativeExecutionProduct::ScopedTermControlAbi30 => {
                         #[cfg(feature = "scoped-term-control-jit")]
                         {
@@ -2578,7 +2692,9 @@ impl NativeCodeService {
                     feature = "scoped-term-control-jit",
                     feature = "prepared-effect-loop-jit"
                 )))]
-                let source_slot = state.find_entry(source);
+                let source_slot = state
+                    .find_integer_head(source, entry_ip, arity)
+                    .or_else(|| state.find_entry(source));
                 source_slot.map(|slot| matches!(state.entry(slot).state, EntryState::Owned { .. }))
             } else {
                 None
@@ -2587,7 +2703,9 @@ impl NativeCodeService {
                 .as_mut()
                 .expect("matched cold row remains present");
             match row.policy {
-                ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::NoDefinitions => {
+                ColdEntryPolicy::InterpreterOnly
+                | ColdEntryPolicy::NoDefinitions
+                | ColdEntryPolicy::UnsupportedHead => {
                     return false;
                 }
                 ColdEntryPolicy::Pending => match source_status {
@@ -2655,10 +2773,47 @@ impl NativeCodeService {
         request: &NativeTextRequest,
         product: dreamvm_native_code::NativeExecutionProduct,
     ) {
+        self.observe_cold_product_result_with_scope(
+            callable, entry_ip, arity, request, product, true,
+        );
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn observe_cold_integer_head_result(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        request: &NativeTextRequest,
+    ) {
+        self.observe_cold_product_result_with_scope(
+            callable,
+            entry_ip,
+            arity,
+            request,
+            dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
+            false,
+        );
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn observe_cold_product_result_with_scope(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+        request: &NativeTextRequest,
+        product: dreamvm_native_code::NativeExecutionProduct,
+        source_wide: bool,
+    ) {
         let policy = match request {
             NativeTextRequest::Owned => ColdEntryPolicy::InterpreterOnly,
             NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions) => {
-                ColdEntryPolicy::NoDefinitions
+                if source_wide {
+                    ColdEntryPolicy::NoDefinitions
+                } else {
+                    ColdEntryPolicy::UnsupportedHead
+                }
             }
             NativeTextRequest::Pending(_) => ColdEntryPolicy::Pending,
             NativeTextRequest::Bypass(_) => ColdEntryPolicy::Observing,
@@ -2676,7 +2831,9 @@ impl NativeCodeService {
             .find(|row| row.generation.matches(callable))
             && !matches!(
                 row.policy,
-                ColdEntryPolicy::InterpreterOnly | ColdEntryPolicy::NoDefinitions
+                ColdEntryPolicy::InterpreterOnly
+                    | ColdEntryPolicy::NoDefinitions
+                    | ColdEntryPolicy::UnsupportedHead
             )
         {
             row.policy = policy;
@@ -2695,10 +2852,25 @@ impl NativeCodeService {
             return false;
         };
         let state = lock(&self.inner.state);
+        self.integer_entry_ready_locked(&state, module, source, entry_ip, arity)
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn integer_entry_ready_locked(
+        &self,
+        state: &StoreState,
+        module: &DreamModule,
+        source: RawBeamSha256,
+        entry_ip: usize,
+        arity: u32,
+    ) -> bool {
         if state.lifecycle != ServiceLifecycle::Open {
             return false;
         }
-        let Some(index) = state.find_entry(source) else {
+        let Some(index) = state
+            .find_integer_head(source, entry_ip, arity)
+            .or_else(|| state.find_entry(source))
+        else {
             return false;
         };
         let EntryState::Owned { product, .. } = &state.entry(index).state else {
@@ -2737,6 +2909,41 @@ impl NativeCodeService {
             dreamvm_native_code::NativeFunctionRole::ExecutionWordIntegerEntry,
         );
         text.integer_entry_bytes(identity).is_some()
+    }
+
+    #[cfg(feature = "execution-word-jit")]
+    fn probe_integer_entry(
+        &self,
+        callable: &dreamvm_code_server::CallableGenerationLease,
+        entry_ip: usize,
+        arity: u32,
+    ) -> IntegerEntryProbe {
+        let module = callable.module().module();
+        let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+            return IntegerEntryProbe::Declined;
+        };
+        let mut state = lock(&self.inner.state);
+        if state.lifecycle != ServiceLifecycle::Open {
+            return IntegerEntryProbe::Declined;
+        }
+        let product = dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20;
+        let range = cold_product_range(&state.cold_entries, source, entry_ip, arity, product);
+        if state.cold_entries[range].iter().flatten().any(|row| {
+            matches!(row.policy, ColdEntryPolicy::UnsupportedHead)
+                && row.generation.matches(callable)
+        }) {
+            return IntegerEntryProbe::Declined;
+        }
+        if self.integer_entry_ready_locked(&state, module, source, entry_ip, arity) {
+            return IntegerEntryProbe::Ready;
+        }
+        if self.observe_cold_product_entry_locked(
+            &mut state, callable, source, entry_ip, arity, product,
+        ) {
+            IntegerEntryProbe::Request
+        } else {
+            IntegerEntryProbe::Declined
+        }
     }
 
     /// Bind the retained original packet to this exact callable generation.
@@ -2792,7 +2999,16 @@ impl NativeCodeService {
             ))]
             let index = match product {
                 Some(product) => {
-                    head.and_then(|(ip, arity)| state.find_product_head(source, ip, arity, product))
+                    if product
+                        == dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20
+                    {
+                        head.and_then(|(ip, arity)| state.find_integer_head(source, ip, arity))
+                            .or_else(|| state.find_entry(source))
+                    } else {
+                        head.and_then(|(ip, arity)| {
+                            state.find_product_head(source, ip, arity, product)
+                        })
+                    }
                 }
                 None => {
                     #[cfg(feature = "scoped-term-control-jit")]
@@ -2807,7 +3023,11 @@ impl NativeCodeService {
                             dreamvm_native_code::NativeExecutionProduct::ExecutionWordIntegerAbi20,
                         )
                     });
-                    index.or_else(|| state.find_entry(source))
+                    index
+                        .or_else(|| {
+                            head.and_then(|(ip, arity)| state.find_integer_head(source, ip, arity))
+                        })
+                        .or_else(|| state.find_entry(source))
                 }
             }
             .ok_or(Error::Unavailable)?;
@@ -2816,8 +3036,10 @@ impl NativeCodeService {
                 feature = "prepared-effect-loop-jit"
             )))]
             let index = {
-                let _ = (head, product);
-                state.find_entry(source).ok_or(Error::Unavailable)?
+                let _ = product;
+                head.and_then(|(ip, arity)| state.find_integer_head(source, ip, arity))
+                    .or_else(|| state.find_entry(source))
+                    .ok_or(Error::Unavailable)?
             };
             let identity = state.entry(index).identity;
             let artifact = match &state.entry(index).state {
