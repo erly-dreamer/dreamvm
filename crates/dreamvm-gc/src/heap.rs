@@ -12170,7 +12170,7 @@ impl ProcessTermScope<'_> {
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
         ) -> Result<
-            Option<dreamvm_term::PreparedTermBuildCohortPlan>,
+            dreamvm_term::PreparedResidentBinaryMatchCompletion,
             E,
         >,
     ) -> Result<

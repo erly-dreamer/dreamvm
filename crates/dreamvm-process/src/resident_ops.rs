@@ -1403,7 +1403,7 @@ trait CurrentProcessHeapBackend {
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
         ) -> Result<
-            Option<dreamvm_term::PreparedTermBuildCohortPlan>,
+            dreamvm_term::PreparedResidentBinaryMatchCompletion,
             (),
         >,
     ) -> Result<
@@ -1937,7 +1937,7 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
         ) -> Result<
-            Option<dreamvm_term::PreparedTermBuildCohortPlan>,
+            dreamvm_term::PreparedResidentBinaryMatchCompletion,
             (),
         >,
     ) -> Result<
@@ -2898,7 +2898,7 @@ impl<'scope> ProcessTermContext<'scope> {
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
         ) -> Result<
-            Option<dreamvm_term::PreparedTermBuildCohortPlan>,
+            dreamvm_term::PreparedResidentBinaryMatchCompletion,
             E,
         >,
     ) -> Result<

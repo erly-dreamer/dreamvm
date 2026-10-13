@@ -240,6 +240,13 @@ The resident match source reads complete aligned bytes directly from its
 qualified backing slice. Partial and unaligned fields retain bit assembly;
 signed and endian conversion remain in the same integer extractor.
 
+Scalar match completion returns a source-free cursor intent through the
+existing binary-match build callback. After every output word and capacity is
+prepared, the owner bounds and commits that cursor inside the same qualified
+source borrow. Ordinary mismatches and callback refusal mutate nothing;
+non-scalar results retain their complete build transaction. Owned match
+snapshots carry no cursor writer and keep their thread-transfer contract.
+
 Binary matching and active-writer tail completion open the existing local
 source reader. Safely published owner geometry remains authoritative; each
 operation checks its actual direct window and referenced record extent, kind,

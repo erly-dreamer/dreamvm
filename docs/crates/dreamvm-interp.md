@@ -24,6 +24,13 @@ Fitting destination receipts are retained from the original reservation pass,
 before operand snapshots. Wider command groups preserve destination
 reservation before fallible receipt-storage admission.
 
+Fitting scalar match completion prepares its entire Small result cohort before
+returning a cursor intent to the same source loan. The term owner commits that
+bounded cursor before the interpreter publishes its already admitted register
+slots. This avoids reopening the heap/window solely for a cursor update.
+Mismatch, output refusal and ordinary non-scalar builds retain their original
+publication ordering and opcode debit.
+
 Writable settlement and initialization requests keep their ordinary lexical
 markers. Their inert transfer custody retains only the original scalar
 generation, resume position and register extents, without projection or writer

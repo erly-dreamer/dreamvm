@@ -32434,7 +32434,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         source,
                     )?
                     else {
-                        return Ok(None);
+                        return Ok(dreamvm_term::PreparedResidentBinaryMatchCompletion::NoBuild);
                     };
                     if evaluated.include_context
                         && evaluated.source.has_original_context_cursor()
@@ -32442,41 +32442,46 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             matches!(value, PreparedResidentBinaryMatchValue::Small(_))
                         })
                     {
-                        let position = (!evaluated.source.has_unchanged_context_cursor())
-                            .then_some(evaluated.source.bit_position());
-                        scalar_completion = Some((evaluated.values, position));
-                        return Ok(None);
+                        let mut words = smallvec::SmallVec::<[ProcessWord; 4]>::new();
+                        words
+                            .try_reserve_exact(evaluated.values.len())
+                            .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                        for value in &evaluated.values {
+                            let PreparedResidentBinaryMatchValue::Small(value) = value else {
+                                unreachable!("the scalar completion admitted only small values");
+                            };
+                            words.push(
+                                dreamvm_term::execution_word_proof()
+                                    .small(*value)
+                                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                            );
+                        }
+                        let position = evaluated.source.bit_position();
+                        scalar_completion = Some(words);
+                        return Ok(
+                            dreamvm_term::PreparedResidentBinaryMatchCompletion::ScalarCursor(
+                                position,
+                            ),
+                        );
                     }
                     match answer.plan_from_evaluation(evaluated)? {
-                        PreparedResidentBinaryMatchPlan::Mismatch => Ok(None),
+                        PreparedResidentBinaryMatchPlan::Mismatch => {
+                            Ok(dreamvm_term::PreparedResidentBinaryMatchCompletion::NoBuild)
+                        }
                         PreparedResidentBinaryMatchPlan::Matched {
                             plan,
                             cursor_update: update,
                         } => {
                             cursor_update = update;
-                            Ok(Some(plan))
+                            Ok(dreamvm_term::PreparedResidentBinaryMatchCompletion::Build(
+                                plan,
+                            ))
                         }
                     }
                 },
             )
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
-        if let Some((values, position)) = scalar_completion {
-            let mut words = smallvec::SmallVec::<[ProcessWord; 4]>::new();
-            words
-                .try_reserve_exact(values.len())
-                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-            for value in &values {
-                let PreparedResidentBinaryMatchValue::Small(value) = value else {
-                    unreachable!("the scalar completion admitted only small values");
-                };
-                words.push(
-                    heap.small_word(*value)
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
-                );
-            }
-            if let Some(position) = position {
-                publish_vm_match_cursor(heap, arguments[0], position)?;
-            }
+        if let Some(words) = scalar_completion {
             let mut destinations = prepared_destinations.into_iter();
             *self.prepared_operand_destination_slot(
                 destinations

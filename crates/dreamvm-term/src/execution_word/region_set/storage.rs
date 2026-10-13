@@ -2522,6 +2522,17 @@ pub struct ResidentBinaryMatchSource<'source> {
 #[doc(hidden)]
 pub type PreparedResidentBinaryMatchSource = ResidentBinaryMatchSource<'static>;
 
+/// Completion prepared under one original binary-match source borrow.
+#[doc(hidden)]
+pub enum PreparedResidentBinaryMatchCompletion {
+    /// A mismatch or completed source-free observation, without mutation.
+    NoBuild,
+    /// Complete scalar outputs are prepared; commit only this source cursor.
+    ScalarCursor(u64),
+    /// Build the ordinary complete result cohort.
+    Build(PreparedTermBuildCohortPlan),
+}
+
 /// Root qualification and scalar preparation inside one original cons loan.
 /// No source projection, movement or root publication is available here.
 #[doc(hidden)]
@@ -31675,7 +31686,7 @@ impl RegionSetOwner {
         base: RegionSetFragmentInstallVHeapBase,
         prepare: impl for<'source> FnOnce(
             Result<Option<ResidentBinaryMatchSource<'source>>, RegionSetTermBuildRejection>,
-        ) -> Result<Option<PreparedTermBuildCohortPlan>, E>,
+        ) -> Result<PreparedResidentBinaryMatchCompletion, E>,
     ) -> Result<
         Result<
             Option<
@@ -31726,8 +31737,31 @@ impl RegionSetOwner {
             .prepare_binary_match_source_with_window(&source, &mut qualification)
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm);
         let portable = match prepare(prepared_source) {
-            Ok(Some(plan)) => plan.into_transaction_plan(),
-            Ok(None) => return Ok(Ok(None)),
+            Ok(PreparedResidentBinaryMatchCompletion::Build(plan)) => plan.into_transaction_plan(),
+            Ok(PreparedResidentBinaryMatchCompletion::NoBuild) => return Ok(Ok(None)),
+            Ok(PreparedResidentBinaryMatchCompletion::ScalarCursor(position)) => {
+                let (_, _, Some((_, end))) =
+                    qualification.ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                else {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                };
+                if position > end {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let DecodedExecutionWord::External(reference) = word
+                    .decode()
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+                else {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                };
+                // The same source borrow already qualifies this exact context,
+                // backing window and cursor. No graph edge changes here.
+                let context = source
+                    .project_match_context((reference.owner_slot() - 1) as usize)
+                    .map_err(map_term_build_relocation_rejection)?;
+                context.bit_position.set(position);
+                return Ok(Ok(None));
+            }
             Err(error) => return Ok(Err(error)),
         };
         let qualified =
@@ -100198,7 +100232,7 @@ mod tests {
         let refused =
             owner.try_binary_match_source_tail_build(&domain.lease, original, base, |source| {
                 assert!(source.unwrap().is_some());
-                Err::<Option<PreparedTermBuildCohortPlan>, _>(())
+                Err::<PreparedResidentBinaryMatchCompletion, _>(())
             });
         assert!(matches!(refused, Ok(Err(()))));
         assert_eq!(owner_projection_state(&owner), before);
@@ -100211,7 +100245,7 @@ mod tests {
                         builder.binary_match_context_from_root(local.get(0).unwrap(), &source)?;
                     builder.select_cohort_results(&[context])
                 })
-                .map(Some)
+                .map(PreparedResidentBinaryMatchCompletion::Build)
             });
         let commit = match attempt {
             Ok(Ok(Some(Ok(commit)))) => commit,
