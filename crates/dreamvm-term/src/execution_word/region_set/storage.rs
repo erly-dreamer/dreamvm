@@ -52841,6 +52841,30 @@ impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
         } else {
             None
         };
+        if width == 64 {
+            if let Some((bit_start, bytes)) = leased {
+                let absolute = bit_start.checked_add(start)?;
+                if absolute.is_multiple_of(8) {
+                    let byte_start = usize::try_from(absolute / 8).ok()?;
+                    let packed: [u8; 8] = bytes
+                        .get(byte_start..byte_start.checked_add(8)?)?
+                        .try_into()
+                        .ok()?;
+                    return Some((u64::from_be_bytes(packed), width));
+                }
+            } else if start.is_multiple_of(64) {
+                let word = self
+                    .source
+                    .word(
+                        space,
+                        object_start
+                            .checked_add(3)?
+                            .checked_add(usize::try_from(start / 64).ok()?)?,
+                    )
+                    .ok()?;
+                return Some((word.raw(), width));
+            }
+        }
         let mut chunk = 0_u64;
         for offset in 0..u64::from(width) {
             let bit = if let Some((bit_start, bytes)) = leased {
