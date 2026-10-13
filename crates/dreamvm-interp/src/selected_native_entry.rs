@@ -386,6 +386,7 @@ pub enum NativePreparedEffectLoopCalloutKind {
     BudgetYield = 5,
 }
 
+#[cfg(feature = "prepared-effect-loop-jit")]
 impl TryFrom<u32> for NativePreparedEffectLoopCalloutKind {
     type Error = NativeLocalCallEntryRefusal;
 
