@@ -16815,17 +16815,23 @@ impl RegionSetTermRef<'_> {
         }
         let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
         self.with_published_source(|source| {
-            let semantic = LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
-                .map_err(map_live_semantic_rejection)?;
+            let semantic =
+                LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
+                    .map_err(map_live_semantic_rejection)?;
             let mut tasks = Vec::new();
             let mut seen = HashMap::new();
-            tasks.try_reserve(1).map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+            tasks
+                .try_reserve(1)
+                .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
             tasks.push(Task::Values(self.word, other.word));
             let mut work = 0usize;
             while let Some(task) = tasks.pop() {
                 let (left, right) = match task {
                     Task::Finish(left, right) => {
-                        seen.insert((left.raw(), right.raw()), PreparedLexicalSemanticPairVisit::Done);
+                        seen.insert(
+                            (left.raw(), right.raw()),
+                            PreparedLexicalSemanticPairVisit::Done,
+                        );
                         continue;
                     }
                     Task::Values(left, right) => (left, right),
@@ -16838,14 +16844,18 @@ impl RegionSetTermRef<'_> {
                 let right_decoded = right.decode().map_err(|_| malformed())?;
                 match (left_decoded, right_decoded) {
                     (DecodedExecutionWord::Small(left), DecodedExecutionWord::Small(right)) => {
-                        if left != right { return Ok(Some(false)); }
+                        if left != right {
+                            return Ok(Some(false));
+                        }
                         continue;
                     }
                     (DecodedExecutionWord::Nil, DecodedExecutionWord::Nil) => continue,
                     _ => {}
                 }
-                if let (DecodedExecutionWord::Direct(left_ref), DecodedExecutionWord::Direct(right_ref)) =
-                    (left_decoded, right_decoded)
+                if let (
+                    DecodedExecutionWord::Direct(left_ref),
+                    DecodedExecutionWord::Direct(right_ref),
+                ) = (left_decoded, right_decoded)
                 {
                     let (left_space, left_start, left_kind) = source
                         .direct_coordinate(left_ref, RelocationWordLocation::Root(0))
@@ -16856,53 +16866,87 @@ impl RegionSetTermRef<'_> {
                     let shape = match (left_kind, right_kind) {
                         (DirectKind::Cons, DirectKind::Cons) => Some((left_start, right_start, 2)),
                         (DirectKind::Boxed, DirectKind::Boxed) => {
-                            let left_header = LiveRegionSemanticSource::direct_header(source, left_space, left_start)
-                                .map_err(map_live_semantic_rejection)?;
-                            let right_header = LiveRegionSemanticSource::direct_header(source, right_space, right_start)
-                                .map_err(map_live_semantic_rejection)?;
-                            if left_header.kind() == ObjectKind::Tuple && right_header.kind() == ObjectKind::Tuple {
+                            let left_header = LiveRegionSemanticSource::direct_header(
+                                source, left_space, left_start,
+                            )
+                            .map_err(map_live_semantic_rejection)?;
+                            let right_header = LiveRegionSemanticSource::direct_header(
+                                source,
+                                right_space,
+                                right_start,
+                            )
+                            .map_err(map_live_semantic_rejection)?;
+                            if left_header.kind() == ObjectKind::Tuple
+                                && right_header.kind() == ObjectKind::Tuple
+                            {
                                 if left_header.payload_words() != right_header.payload_words() {
                                     return Ok(Some(false));
                                 }
-                                let count = usize::try_from(left_header.payload_words()).map_err(|_| malformed())?;
+                                let count = usize::try_from(left_header.payload_words())
+                                    .map_err(|_| malformed())?;
                                 Some((left_start + 1, right_start + 1, count))
-                            } else { None }
+                            } else {
+                                None
+                            }
                         }
                         _ => None,
                     };
                     if let Some((left_offset, right_offset, count)) = shape {
-                        if left == right { continue; }
+                        if left == right {
+                            continue;
+                        }
                         let key = (left.raw(), right.raw());
                         match seen.get(&key) {
                             Some(PreparedLexicalSemanticPairVisit::Done) => continue,
-                            Some(PreparedLexicalSemanticPairVisit::Active) => return Err(malformed()),
+                            Some(PreparedLexicalSemanticPairVisit::Active) => {
+                                return Err(malformed());
+                            }
                             None => {}
                         }
-                        if count > 1_000_000 { return Ok(None); }
-                        seen.try_reserve(1).map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
-                        tasks.try_reserve(count + 1).map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                        if count > 1_000_000 {
+                            return Ok(None);
+                        }
+                        seen.try_reserve(1)
+                            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
+                        tasks
+                            .try_reserve(count + 1)
+                            .map_err(|_| RegionSetTermProjectionRejection::Allocation)?;
                         seen.insert(key, PreparedLexicalSemanticPairVisit::Active);
                         tasks.push(Task::Finish(left, right));
                         for index in (0..count).rev() {
-                            let left = source.word(left_space, left_offset + index)
-                                .map_err(|_| malformed())?.decode_execution().map_err(|_| malformed())?;
-                            let right = source.word(right_space, right_offset + index)
-                                .map_err(|_| malformed())?.decode_execution().map_err(|_| malformed())?;
+                            let left = source
+                                .word(left_space, left_offset + index)
+                                .map_err(|_| malformed())?
+                                .decode_execution()
+                                .map_err(|_| malformed())?;
+                            let right = source
+                                .word(right_space, right_offset + index)
+                                .map_err(|_| malformed())?
+                                .decode_execution()
+                                .map_err(|_| malformed())?;
                             tasks.push(Task::Values(left, right));
                         }
                         continue;
                     }
                 }
-                let left = semantic.word_value(left).map_err(map_live_semantic_rejection)?;
-                let right = semantic.word_value(right).map_err(map_live_semantic_rejection)?;
+                let left = semantic
+                    .word_value(left)
+                    .map_err(map_live_semantic_rejection)?;
+                let right = semantic
+                    .word_value(right)
+                    .map_err(map_live_semantic_rejection)?;
                 match (left, right) {
                     (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) => {
-                        if !super::super::persistent_map_store::scalar_equal_with(&left, &right, relation) {
+                        if !super::super::persistent_map_store::scalar_equal_with(
+                            &left, &right, relation,
+                        ) {
                             return Ok(Some(false));
                         }
                     }
                     (SemanticValue::Scalar(_), SemanticValue::Object(_))
-                    | (SemanticValue::Object(_), SemanticValue::Scalar(_)) => return Ok(Some(false)),
+                    | (SemanticValue::Object(_), SemanticValue::Scalar(_)) => {
+                        return Ok(Some(false));
+                    }
                     _ => return Ok(None),
                 }
             }

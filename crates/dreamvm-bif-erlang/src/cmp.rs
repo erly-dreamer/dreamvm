@@ -217,9 +217,8 @@ pub fn bif_eq_selected<'call>(
     // Audit spike: use the existing nonmoving semantic reader to measure the
     // cost of per-descendant roots and scheduler resumptions. This does not
     // qualify long-operation fairness or continuation reduction accounting.
-    if let Ok(Ok(equal)) = args.with_term_ref_pair(0, 1, |left, right| {
-        left.equivalent_equal(right)
-    }) {
+    if let Ok(Ok(equal)) = args.with_term_ref_pair(0, 1, |left, right| left.equivalent_equal(right))
+    {
         return call
             .return_bool(args, equal)
             .expect("the audit comparison installs one canonical boolean");
@@ -242,9 +241,7 @@ pub fn bif_exact_eq_selected<'call>(
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
     // See the equivalent-equality spike above. Both inputs remain rooted in
     // the original process throughout this immutable loan.
-    if let Ok(Ok(equal)) = args.with_term_ref_pair(0, 1, |left, right| {
-        left.exact_equal(right)
-    }) {
+    if let Ok(Ok(equal)) = args.with_term_ref_pair(0, 1, |left, right| left.exact_equal(right)) {
         return call
             .return_bool(args, equal)
             .expect("the audit comparison installs one canonical boolean");

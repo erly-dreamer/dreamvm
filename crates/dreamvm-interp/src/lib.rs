@@ -59078,7 +59078,10 @@ fn shared_selected_equality<P: SchedulingPolicy>(
             // This does not qualify long-operation scheduling or work debits.
             if matches!(
                 (&left_probe, &right_probe),
-                (LexicalExactProbe::OtherClass(_), LexicalExactProbe::OtherClass(_))
+                (
+                    LexicalExactProbe::OtherClass(_),
+                    LexicalExactProbe::OtherClass(_)
+                )
             ) && let (
                 Ok(LexicalSemanticOperand::Resident(left_word)),
                 Ok(LexicalSemanticOperand::Resident(right_word)),
