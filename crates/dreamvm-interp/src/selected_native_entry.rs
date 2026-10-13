@@ -2148,6 +2148,14 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         target_ip: usize,
         kind: NativeLocalCallKind,
     ) -> Result<DispatchStep, InterpError> {
+        // Audit-only matched control, sampled once per executable. Both modes
+        // retain this exact interpreter, heap, allocator and embedded runtime.
+        static INTERPRETER_ONLY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *INTERPRETER_ONLY
+            .get_or_init(|| std::env::var_os("DREAM_AUDIT_INTERPRETER_ONLY").is_some())
+        {
+            return Ok(DispatchStep::Continue);
+        }
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return Ok(DispatchStep::Continue);
         };
