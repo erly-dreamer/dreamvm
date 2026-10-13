@@ -231,8 +231,10 @@ this does not change ordinary binary extraction's copy policy. The initial
 match-context type query qualifies fun and HAMT arguments through their
 existing typed descriptor projectors before reporting a non-match. It retains
 owner, slot, generation, record, and VM validation. Private map-origin records
-remain invalid as public roots; genuine contexts retain their checked backing
-and cursor normalization.
+remain invalid as public roots. The type-only query validates a genuine
+context's descriptor and cursor without reopening its binary window. Matching,
+position reads and updates, and collection retain the complete source/window
+validation. Fun and HAMT non-match answers use their existing typed projectors.
 
 Binary matching and active-writer tail completion open the existing local
 source reader. Safely published owner geometry remains authoritative; each

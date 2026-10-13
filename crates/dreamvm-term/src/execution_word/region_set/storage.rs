@@ -15351,18 +15351,53 @@ impl RegionSetTermRef<'_> {
     /// Ordinary binaries and other term families return false.
     ///
     /// # Errors
-    /// Returns the scalar cursor projection's source, window, or lease rejection.
+    /// Returns the exact descriptor or cursor qualification rejection. Backing
+    /// windows are qualified by the operation that reads or advances the cursor.
     #[doc(hidden)]
     pub fn is_binary_match_context(&self) -> Result<bool, RegionSetTermProjectionRejection> {
         let decoded = self
             .word
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        if !matches!(decoded, DecodedExecutionWord::External(_)) {
+        let DecodedExecutionWord::External(reference) = decoded else {
             return Ok(false);
-        }
-        self.binary_match_position()
-            .map(|position| position.is_some())
+        };
+        self.with_published_source(|source| {
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if qualified.kind == DescriptorRecordKind::ResidentMatchContext {
+                // validate_external checks the typed record and cursor. A type
+                // test consumes no backing bytes or source-relative position.
+                return Ok(true);
+            }
+            // Detached fun and HAMT records have their own typed projectors;
+            // the generic descriptor projector deliberately refuses them.
+            match qualified.kind {
+                DescriptorRecordKind::ResidentFun => {
+                    self.owner
+                        .project_fun_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(false);
+                }
+                DescriptorRecordKind::HamtMap => {
+                    self.owner
+                        .project_hamt_descriptor_in_source(qualified, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    return Ok(false);
+                }
+                _ => {}
+            }
+            // Other descriptor families retain the original type-query path.
+            self.binary_match_position_in_source(source)
+                .map(|position| position.is_some())
+        })
     }
 
     /// Read the qualified source-relative match cursor without retaining or
