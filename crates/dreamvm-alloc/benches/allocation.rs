@@ -24,6 +24,8 @@
 //!   (contention on shard locks and the category counter).
 //! - `threads_host`: the same threads with no scope (the backend allocator
 //!   and the untracked free path, without the category counter).
+//! - `threads_growth`: eight threads splitting `tracked_growth` in one
+//!   category (tracked resizes from several threads at once).
 
 #![allow(missing_docs)]
 
@@ -91,6 +93,22 @@ fn main() {
             for _ in 0..THREADS {
                 let context = processes.clone();
                 scope.spawn(move || context.with_scope(|| pairs(PAIRS / THREADS)));
+            }
+        }),
+        "threads_growth" => std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                let context = processes.clone();
+                scope.spawn(move || {
+                    context.with_scope(|| {
+                        for _ in 0..GROWTH_ROUNDS / THREADS {
+                            let mut values = Vec::new();
+                            for index in 0..GROWTH_LEN {
+                                values.push(black_box(index as u64));
+                            }
+                            black_box(values);
+                        }
+                    });
+                });
             }
         }),
         "threads_host" => std::thread::scope(|scope| {

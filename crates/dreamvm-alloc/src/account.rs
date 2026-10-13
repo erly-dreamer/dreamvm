@@ -6,8 +6,10 @@ use std::{
     },
 };
 
-// Each thread charges its own stripe, so schedulers allocating in the same
-// category do not fight over one cache line. A read sums the stripes.
+// Threads are assigned stripes round-robin as they first charge, so up to
+// sixteen threads allocating in one category each update their own cache
+// line; beyond that, threads whose assignments differ by sixteen share one.
+// A read sums the stripes.
 const STRIPES: usize = 16;
 
 // 128 bytes covers CPUs that fetch adjacent cache-line pairs.

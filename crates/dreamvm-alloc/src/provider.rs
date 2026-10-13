@@ -15,7 +15,7 @@
 use crate::{
     account::Account,
     accounting::GlobalObservation,
-    index::{Entry, Index},
+    index::Index,
     scope,
 };
 use allocator_api2::alloc::{AllocError, Allocator as ApiAllocator, Global};
@@ -102,32 +102,19 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
         let Ok(new) = Layout::from_size_align(new_size, old.align()) else {
             return std::ptr::null_mut();
         };
-        // Take the entry out before the backend resizes: once it moves the
-        // block, the old address can be handed to another thread at once.
-        let entry = self.index.remove(pointer.addr());
-        // SAFETY: the caller passes a live block, its layout, and a nonzero
-        // size that keeps the alignment valid.
-        let resized = unsafe { self.inner.realloc(pointer, old, new.size()) };
-        // A host block stays a host block, even if resized inside a scope. A
-        // tracked block stays charged to the account that allocated it,
-        // whatever scope is active now.
-        if let Some(entry) = entry {
-            if resized.is_null() {
-                self.index.reinsert(pointer.addr(), entry);
-            } else {
-                if new.size() > old.size() {
-                    entry.account.charge(new.size() - old.size());
-                } else {
-                    entry.account.release(old.size() - new.size());
-                }
-                let entry = Entry {
-                    account: entry.account,
-                    bytes: new.size(),
-                };
-                self.index.reinsert(resized.addr(), entry);
-            }
+        // SAFETY (both calls): the caller passes a live block, its layout, and
+        // a nonzero size that keeps the alignment valid.
+        //
+        // A tracked block stays charged to the account that allocated it,
+        // whatever scope is active now. A host block stays a host block, even
+        // if resized inside a scope.
+        let tracked = self.index.resize(pointer.addr(), new.size(), || unsafe {
+            self.inner.realloc(pointer, old, new.size())
+        });
+        match tracked {
+            Some(resized) => resized,
+            None => unsafe { self.inner.realloc(pointer, old, new.size()) },
         }
-        resized
     }
 }
 

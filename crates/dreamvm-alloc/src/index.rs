@@ -117,21 +117,47 @@ impl Index {
         Ok(())
     }
 
-    /// Records a block whose bytes are already charged, after a resize. If the
-    /// shard cannot grow, the charge is released and the block continues as
-    /// an untracked block: the count is low, but stays balanced.
-    pub(crate) fn reinsert(&self, address: usize, entry: Entry) {
+    /// Resizes a tracked block through `resize` while its shard is locked,
+    /// and moves its entry and charge to the result. Returns `None`, without
+    /// calling `resize`, for an untracked block.
+    ///
+    /// The lock stays held across the backend call so that, if the block
+    /// moves, its old address cannot be handed out and admitted by another
+    /// thread before its entry is gone. A refused resize changes nothing.
+    pub(crate) fn resize(
+        &self,
+        address: usize,
+        new_bytes: usize,
+        resize: impl FnOnce() -> *mut u8,
+    ) -> Option<*mut u8> {
         let mut entries = self.shard(address);
-        #[cfg(test)]
-        let refused = FAIL_RESERVATION.with(|armed| armed.replace(false));
-        #[cfg(not(test))]
-        let refused = false;
-        if refused || entries.try_reserve(1).is_err() {
-            drop(entries);
-            entry.account.release(entry.bytes);
-            return;
+        let entry = entries.get_mut(&address)?;
+        let resized = resize();
+        if resized.is_null() {
+            return Some(resized);
         }
-        if entries.insert(address, entry).is_some() {
+        if new_bytes > entry.bytes {
+            entry.account.charge(new_bytes - entry.bytes);
+        } else {
+            entry.account.release(entry.bytes - new_bytes);
+        }
+        entry.bytes = new_bytes;
+        if resized.addr() != address {
+            let Some(entry) = entries.remove(&address) else {
+                std::process::abort();
+            };
+            drop(entries);
+            self.record_moved(resized.addr(), entry);
+        }
+        Some(resized)
+    }
+
+    // The block has already moved, so it can be neither refused nor left
+    // uncounted. If the shard cannot grow, the allocator is out of memory for
+    // its own metadata: abort, as an out-of-memory allocation would.
+    fn record_moved(&self, address: usize, entry: Entry) {
+        let mut entries = self.shard(address);
+        if entries.try_reserve(1).is_err() || entries.insert(address, entry).is_some() {
             std::process::abort();
         }
     }
@@ -155,8 +181,7 @@ impl Index {
 #[cfg(test)]
 thread_local! { static FAIL_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
-/// Makes the next `admit` or `reinsert` on this thread fail as if the shard
-/// could not grow.
+/// Makes the next `admit` on this thread fail as if the shard could not grow.
 #[cfg(test)]
 pub(crate) fn refuse_next_reservation() {
     FAIL_RESERVATION.with(|armed| armed.set(true));

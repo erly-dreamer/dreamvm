@@ -57,15 +57,19 @@ shut down still release correctly.
 - The index map allocates from `System` directly, so it never re-enters the
   observing allocator while holding a shard lock.
 - Resizes stay in the backend's own `realloc`; the charge moves by the size
-  difference. A tracked block's entry leaves the index before the backend
-  resizes it, because a moved block's old address can be reused at once. If
-  the index cannot take the entry back, the block continues untracked with its
-  charge released: the count is low but balanced.
+  difference. A tracked block is resized while its index shard is locked, so
+  if it moves, its old address cannot be handed out and admitted by another
+  thread before its entry moves. A refused resize changes nothing. If the
+  index cannot record a moved block because the process is out of memory for
+  allocator metadata, the process aborts, as an out-of-memory allocation
+  would; counts are never silently left short.
 - A refused allocation frees only the block it just obtained. A resize the
   backend refuses leaves the original block, its bytes, and its charge
   untouched.
-- Each thread charges its own cache-padded stripe of an account, so threads
-  allocating in one category do not contend on one cache line. A block may be
+- Each account has sixteen cache-padded stripes, assigned to threads
+  round-robin as they first charge, so up to sixteen threads allocating in
+  one category update separate cache lines; beyond sixteen, threads share
+  stripes. A block may be
   released on a different stripe than it was charged to, so only the sum of
   stripes is meaningful; a snapshot that races a charge and its release can
   read a negative sum and reports it as zero.

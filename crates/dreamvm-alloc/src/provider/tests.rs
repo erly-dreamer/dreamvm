@@ -188,7 +188,7 @@ fn refused_allocations_and_resizes_leave_everything_as_it_was() {
 }
 
 #[test]
-fn index_refusal_frees_a_new_block_and_untracks_a_resized_one() {
+fn index_refusal_frees_the_new_block() {
     let allocator = Allocator::from_allocator(Observed::new());
     let account = Account::new();
     let layout = Layout::from_size_align(37, 64).unwrap();
@@ -196,21 +196,25 @@ fn index_refusal_frees_a_new_block_and_untracks_a_resized_one() {
     crate::index::refuse_next_reservation();
     assert!(with_account(&account, || unsafe { allocator.alloc(layout) }).is_null());
     assert_eq!(account.live_bytes(), 0);
-    assert!(allocator.inner.balanced());
+    assert!(allocator.inner.balanced(), "the refused block was freed");
+}
 
+#[test]
+fn refused_resize_keeps_its_charge_even_when_the_index_cannot_grow() {
+    let allocator = Allocator::from_allocator(Observed::new());
+    let account = Account::new();
+    let layout = Layout::from_size_align(37, 64).unwrap();
     let pointer = with_account(&account, || unsafe { allocator.alloc(layout) });
-    unsafe { pointer.write_bytes(0x6b, layout.size()) };
-    crate::index::refuse_next_reservation();
-    let resized = unsafe { allocator.realloc(pointer, layout, 97) };
-    assert!(!resized.is_null(), "the backend resized it");
-    assert!(filled(resized, layout.size(), 0x6b));
-    assert_eq!(
-        account.live_bytes(),
-        0,
-        "an untracked block carries no charge"
-    );
 
-    unsafe { allocator.dealloc(resized, Layout::from_size_align(97, 64).unwrap()) };
+    allocator.inner.refuse.store(true, Ordering::Relaxed);
+    // Before resizes ran under the shard lock, a refused resize had to put
+    // its entry back, which could fail and drop the charge.
+    crate::index::refuse_next_reservation();
+    assert!(unsafe { allocator.realloc(pointer, layout, 97) }.is_null());
+    allocator.inner.refuse.store(false, Ordering::Relaxed);
+    assert_eq!(account.live_bytes(), 37, "the unchanged block is still charged");
+
+    unsafe { allocator.dealloc(pointer, layout) };
     assert_eq!(account.live_bytes(), 0);
     assert!(allocator.inner.balanced());
 }
