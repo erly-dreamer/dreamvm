@@ -43030,6 +43030,43 @@ impl RegionSetOwner {
             });
         }
 
+        // A positive Flat atom lookup needs no descendant-root admission.
+        // Bound the probe by this invocation's work allowance; failed probes
+        // keep the original membership continuation and refusal ordering.
+        if purpose == PreparedLexicalSemanticPurpose::MapMembership
+            && starting_clear
+            && let Some(query) = root_atom_registry_index(right)
+            && let PreparedLexicalSemanticOperandRef::Resident(word) = left
+            && self.map_update_flat_descriptor(word).is_some()
+        {
+            let term = RegionSetTermRef {
+                owner: self,
+                word,
+                source: open_source.as_ref(),
+                _thread_bound: PhantomData,
+            };
+            if let Ok(Some(ResidentDescriptorView::FlatMap(map))) = term.external_descriptor()
+                && map.order == FlatMapPhysicalOrder::CanonicalAtBuild
+                && let Some(selected) = map
+                    .children
+                    .slots
+                    .chunks_exact(2)
+                    .take(work_budget)
+                    .position(|pair| {
+                        matches!(pair[0].decode(),
+                        Ok(DecodedExecutionWord::Atom(index)) if index == query)
+                    })
+            {
+                workspace.clear();
+                return Ok(
+                    PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                        work_charged: selected + 1,
+                        selected: Some(selected),
+                    },
+                );
+            }
+        }
+
         let mut work_charged = 0_usize;
         // The owner and role slices are immutably borrowed for this invocation.
         // Canonical identities only gain descendants while its tasks advance;
