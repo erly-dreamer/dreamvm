@@ -1919,11 +1919,16 @@ impl SelectedEtfTermBuildRecipe {
             .checked_mul(usize::BITS as usize)
             .and_then(|work| work.checked_add(count))
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
-        let semantic_work = self
+        // Canonical-map preparation counts scalar bytes (including atom names)
+        // in its source census. A term-count-only envelope rejects valid maps.
+        let source_work = self
             .semantic_work
-            .checked_mul(self.semantic_work)
+            .checked_add(self.scalar_bytes)
+            .ok_or(RegionSetTermBuildRejection::Capacity)?;
+        let semantic_work = source_work
+            .checked_mul(source_work)
             .and_then(|work| work.checked_mul(comparisons.max(1)))
-            .and_then(|work| work.checked_add(self.semantic_work))
+            .and_then(|work| work.checked_add(source_work))
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let workspace = self
             .semantic_work
