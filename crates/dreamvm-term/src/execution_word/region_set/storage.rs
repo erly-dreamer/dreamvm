@@ -52858,75 +52858,38 @@ impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
             .source
             .validate_binary_window(space, object_start, header)
             .ok()?;
-        if start >= window.bit_len {
+        // Leased windows use the borrowed semantic byte view. This source
+        // token is constructed only for inline resident payloads.
+        if window.bit_start.is_some() || start >= window.bit_len {
             return None;
         }
         let width = u8::try_from((window.bit_len - start).min(64)).ok()?;
-        let leased = if let Some(bit_start) = window.bit_start {
-            let lease = window.lease?;
-            let one_based = NonZeroU32::new(u32::try_from(lease.slot_index).ok()?.checked_add(1)?)?;
-            let reference = self
-                .owner
-                .descriptor_reference_in_source(one_based, Some(&self.source))
+        if width == 64 && start.is_multiple_of(64) {
+            let word = self
+                .source
+                .word(
+                    space,
+                    object_start
+                        .checked_add(3)?
+                        .checked_add(usize::try_from(start / 64).ok()?)?,
+                )
                 .ok()?;
-            if reference.generation != lease.slot_generation {
-                return None;
-            }
-            let ResidentDescriptorView::BinaryLease(descriptor) = self
-                .owner
-                .project_descriptor_in_source(reference, Some(&self.source))
-                .ok()?
-            else {
-                return None;
-            };
-            Some((bit_start, descriptor.owner.accessible_bytes()))
-        } else {
-            None
-        };
-        if width == 64 {
-            if let Some((bit_start, bytes)) = leased {
-                let absolute = bit_start.checked_add(start)?;
-                if absolute.is_multiple_of(8) {
-                    let byte_start = usize::try_from(absolute / 8).ok()?;
-                    let packed: [u8; 8] = bytes
-                        .get(byte_start..byte_start.checked_add(8)?)?
-                        .try_into()
-                        .ok()?;
-                    return Some((u64::from_be_bytes(packed), width));
-                }
-            } else if start.is_multiple_of(64) {
-                let word = self
-                    .source
-                    .word(
-                        space,
-                        object_start
-                            .checked_add(3)?
-                            .checked_add(usize::try_from(start / 64).ok()?)?,
-                    )
-                    .ok()?;
-                return Some((word.raw(), width));
-            }
+            return Some((word.raw(), width));
         }
         let mut chunk = 0_u64;
         for offset in 0..u64::from(width) {
-            let bit = if let Some((bit_start, bytes)) = leased {
-                let absolute = bit_start.checked_add(start)?.checked_add(offset)?;
-                let byte = *bytes.get(usize::try_from(absolute / 8).ok()?)?;
-                u64::from((byte >> (7 - (absolute % 8))) & 1)
-            } else {
-                let absolute = start.checked_add(offset)?;
-                let word = self
-                    .source
-                    .word(
-                        space,
-                        object_start
-                            .checked_add(3)?
-                            .checked_add(usize::try_from(absolute / 64).ok()?)?,
-                    )
-                    .ok()?
-                    .raw();
-                (word >> (63 - (absolute % 64))) & 1
-            };
+            let absolute = start.checked_add(offset)?;
+            let word = self
+                .source
+                .word(
+                    space,
+                    object_start
+                        .checked_add(3)?
+                        .checked_add(usize::try_from(absolute / 64).ok()?)?,
+                )
+                .ok()?
+                .raw();
+            let bit = (word >> (63 - (absolute % 64))) & 1;
             chunk |= bit << (63 - offset);
         }
         Some((chunk, width))
