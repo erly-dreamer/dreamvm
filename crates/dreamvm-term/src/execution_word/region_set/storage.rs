@@ -43059,6 +43059,48 @@ impl RegionSetOwner {
             );
         }
 
+        if starting_clear
+            && matches!(
+                purpose,
+                PreparedLexicalSemanticPurpose::ExactEquality
+                    | PreparedLexicalSemanticPurpose::EquivalentEquality
+                    | PreparedLexicalSemanticPurpose::TotalOrder
+                    | PreparedLexicalSemanticPurpose::ArithmeticOrder
+                    | PreparedLexicalSemanticPurpose::FlatMapKeyOrder
+                    | PreparedLexicalSemanticPurpose::LoaderMapKeyOrder
+            )
+        {
+            let root_small = |operand: PreparedLexicalSemanticOperandRef<'_>| match operand {
+                PreparedLexicalSemanticOperandRef::Resident(word) => match word.decode() {
+                    Ok(DecodedExecutionWord::Small(value)) => Some(value),
+                    _ => None,
+                },
+                PreparedLexicalSemanticOperandRef::Activated(source) => {
+                    source.as_small().ok().flatten()
+                }
+            };
+            if let (Some(left), Some(right)) = (root_small(left), root_small(right)) {
+                workspace.clear();
+                return Ok(
+                    if matches!(
+                        purpose,
+                        PreparedLexicalSemanticPurpose::ExactEquality
+                            | PreparedLexicalSemanticPurpose::EquivalentEquality
+                    ) {
+                        PreparedMapUpdateCandidateSemanticProgress::Ready {
+                            work_charged: 1,
+                            equal: left == right,
+                        }
+                    } else {
+                        PreparedMapUpdateCandidateSemanticProgress::ReadyOrder {
+                            work_charged: 1,
+                            order: left.cmp(&right),
+                        }
+                    },
+                );
+            }
+        }
+
         let mut work_charged = 0_usize;
         // The owner and role slices are immutably borrowed for this invocation.
         // Canonical identities only gain descendants while its tasks advance;
