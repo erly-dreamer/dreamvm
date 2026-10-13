@@ -14604,8 +14604,8 @@ impl RegionSetTermRef<'_> {
     /// Audit prototype: project an immediate-key flat-map field into a slot.
     ///
     /// `None` declines another representation, lifecycle order, or a compound
-    /// key encountered during search. A
-    /// missing key returns `Some(false)` without changing the output.
+    /// key encountered during search. A failed probe leaves the original
+    /// query responsible for deciding absence, without changing the output.
     ///
     /// # Errors
     /// Returns the ordinary resident projection rejection for malformed data.
