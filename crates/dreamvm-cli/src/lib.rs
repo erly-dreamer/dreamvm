@@ -2590,7 +2590,7 @@ fn cmd_run(
     };
     memory_accounting.certify_complete_contexts(observation);
     let _run_accounting = memory_accounting
-        .context(dreamvm_alloc::AllocationCategory::System)
+        .context(dreamvm_alloc::AllocationCategory::Other)
         .enter();
     let mut vm = dreamvm::Vm::with_atom_limit_and_accounting(
         dreamvm::AtomLimit::default(),

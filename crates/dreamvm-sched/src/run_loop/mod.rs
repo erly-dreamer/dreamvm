@@ -3112,7 +3112,7 @@ impl VmGlobalGuard {
     fn snapshot(accounting: &dreamvm_alloc::VmAccounting) -> Self {
         Self {
             _accounting: accounting
-                .context(dreamvm_alloc::AllocationCategory::System)
+                .context(dreamvm_alloc::AllocationCategory::Other)
                 .enter(),
             vm: dreamvm_bif_erlang::vm_registries::snapshot_current_vm(),
             clock: dreamvm_timer::snapshot_virtual_clock(),

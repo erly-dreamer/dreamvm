@@ -2167,7 +2167,7 @@ fn run_inner(
         .map_err(|_| DaemonError::exception("cannot observe the installed allocation provider"))?;
     memory_accounting.certify_complete_contexts(observation);
     let _boot_accounting = memory_accounting
-        .context(dreamvm_alloc::AllocationCategory::System)
+        .context(dreamvm_alloc::AllocationCategory::Other)
         .enter();
     let atom_table_size = extract_atom_table_size(&args, pre_effective_vm_args);
     let atom_table = memory_accounting
@@ -2414,7 +2414,7 @@ where
     F::Output: Send + 'static,
 {
     let context = dreamvm_alloc::capture_context()
-        .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::System));
+        .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Other));
     let future = crate::health_probe::AccountedFuture::new(future, context.clone());
     match context {
         Some(context) => context.with_scope(|| tokio::spawn(future)),
@@ -2444,7 +2444,7 @@ fn run_node_on_scheduler_thread(
         .spawn(move || {
             let accounting = resources
                 .memory_accounting
-                .context(dreamvm_alloc::AllocationCategory::System);
+                .context(dreamvm_alloc::AllocationCategory::Other);
             let result = runtime.block_on(async {
                 let future = run_node(
                     args,
@@ -3951,7 +3951,7 @@ async fn start_static_configured_distribution(
 
     let allocation_context = vm_regs
         .memory_accounting
-        .context(dreamvm_alloc::AllocationCategory::System);
+        .context(dreamvm_alloc::AllocationCategory::Other);
     let mut node = {
         let _scope = allocation_context.enter();
         DreamNode::with_epmd_in_domain(
@@ -4042,7 +4042,7 @@ async fn start_dynamic_remsh_distribution(
     let allocation_context = scheduler
         .vm_registries()
         .memory_accounting
-        .context(dreamvm_alloc::AllocationCategory::System);
+        .context(dreamvm_alloc::AllocationCategory::Other);
     let mut node = {
         let _scope = allocation_context.enter();
         DreamNode::dynamic_with_epmd_in_domain(
@@ -4413,7 +4413,7 @@ async fn run_node(
     {
         let ready_clone = health_ready.clone();
         let listener_context = dreamvm_alloc::capture_context()
-            .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::System));
+            .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Other));
         spawn_daemon_future(async move {
             if let Err(e) = serve_health_probe(bind_addr, ready_clone, listener_context).await {
                 tracing::warn!(
@@ -7615,7 +7615,7 @@ fn run_erl_shim_flags_scaled(
             let accounting = sib
                 .vm_registries()
                 .memory_accounting
-                .context(dreamvm_alloc::AllocationCategory::System);
+                .context(dreamvm_alloc::AllocationCategory::Other);
             std::thread::Builder::new()
                 .name(format!("dreamvm-scheduler-{}", i + 2))
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
@@ -11262,7 +11262,7 @@ async fn drive_scheduler_until_signal(
             let accounting = sib
                 .vm_registries()
                 .memory_accounting
-                .context(dreamvm_alloc::AllocationCategory::System);
+                .context(dreamvm_alloc::AllocationCategory::Other);
             std::thread::Builder::new()
                 .name(format!("dreamvm-scheduler-{}", i + 2))
                 .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)

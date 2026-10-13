@@ -69,8 +69,9 @@ fn memory_query_structure_and_errors_match_pinned_otp() {
         .activate_portable_module(Arc::new(module))
         .expect("activate pinned memory fixture");
 
-    let observation = dreamvm_alloc::GlobalObservation::probe()
-        .expect("the test executable must observe System allocations and releases");
+    let observation = ALLOCATOR
+        .observe_global()
+        .expect("the test executable installs the observing allocator");
     scheduler
         .vm_registries()
         .memory_accounting

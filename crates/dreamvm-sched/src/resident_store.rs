@@ -4841,7 +4841,7 @@ impl ResidentStore {
         process_pid: &Pid,
         limited: bool,
     ) -> Result<PreparedResidentSeat<'_>, ResidentSeatError> {
-        let _scope = self.accounting_scope(dreamvm_alloc::AllocationCategory::System);
+        let _scope = self.accounting_scope(dreamvm_alloc::AllocationCategory::Other);
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }

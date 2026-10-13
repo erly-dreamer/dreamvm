@@ -35,7 +35,7 @@ fn imported_and_detached_fragments_keep_original_allocation_until_final_drop() {
     // ordinary VM construction nor the production memory query is certified.
     importer.certify_complete_contexts(observation);
     destination.certify_complete_contexts(observation);
-    let imported_system = importer.context(AllocationCategory::System);
+    let imported_system = importer.context(AllocationCategory::Other);
     let destination_processes = destination.context(AllocationCategory::Processes);
     let destination_code = destination.context(AllocationCategory::Code);
 

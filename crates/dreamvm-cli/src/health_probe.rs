@@ -286,7 +286,7 @@ mod tests {
         }
 
         let owner = VmAccounting::new();
-        let selected = owner.context(AllocationCategory::System);
+        let selected = owner.context(AllocationCategory::Other);
         let ambient = owner.context(AllocationCategory::Processes);
         let _ambient = ambient.enter();
         let waker = Waker::from(Arc::new(NoopWake));
@@ -310,8 +310,8 @@ mod tests {
         assert_eq!(
             *selected_observations.lock().expect("scope observations"),
             vec![
-                Some(AllocationCategory::System),
-                Some(AllocationCategory::System)
+                Some(AllocationCategory::Other),
+                Some(AllocationCategory::Other)
             ]
         );
 

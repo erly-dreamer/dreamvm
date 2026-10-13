@@ -240,7 +240,7 @@ fn build_named_node(
         let allocation_context = scheduler
             .vm_registries()
             .memory_accounting
-            .context(dreamvm_alloc::AllocationCategory::System);
+            .context(dreamvm_alloc::AllocationCategory::Other);
         let constructed = allocation_context.with_scope(|| {
             DreamNode::with_epmd_in_domain(
                 config.name.clone(),

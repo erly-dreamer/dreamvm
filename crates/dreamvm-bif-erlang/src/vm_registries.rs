@@ -1422,7 +1422,7 @@ impl VmRegistries {
         memory_accounting: dreamvm_alloc::VmAccounting,
     ) -> Self {
         memory_accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .with_scope(|| {
                 let atomics_magic_references =
                     crate::erts_internal::AtomicsMagicReferenceDomain::new(identity_domain.clone());

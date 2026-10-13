@@ -1,134 +1,117 @@
-use crate::{OriginAccount, origin};
-use std::{
-    future::Future,
-    pin::Pin,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-    task::{Context, Poll},
+use crate::{account::Account, scope};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
-/// Allocation categories within an existing VM's supplied accounting owner.
+/// The memory categories `erlang:memory/0,1` reports, as charged by DREAM.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
 pub enum AllocationCategory {
-    /// Process-owned allocations.
+    /// Process heaps, stacks, mailboxes, and other per-process memory.
     Processes,
-    /// Atom storage.
+    /// The atom table and atom names.
     Atom,
-    /// Binary backing allocated by the runtime.
+    /// Binary data.
     Binary,
-    /// Loaded code and its runtime metadata.
+    /// Loaded code and its metadata.
     Code,
-    /// ETS table storage.
+    /// ETS tables.
     Ets,
-    /// Other VM allocations, excluding the system subsets above.
-    System,
+    /// VM memory that belongs to none of the categories above.
+    Other,
 }
 
 #[derive(Debug)]
 struct Owner {
-    accounts: [OriginAccount; 6],
+    accounts: [Account; 6],
     complete: AtomicBool,
 }
 
-/// Accounting owner supplied by one VM, without defining a VM identity.
+/// One VM's accounts, one per [`AllocationCategory`].
+///
+/// Clones share the same accounts. Hand out [`AccountingContext`]s from
+/// [`VmAccounting::context`] to the code that allocates for each category.
 #[derive(Clone, Debug)]
 pub struct VmAccounting(Arc<Owner>);
 
-/// Exact requested allocated extents from independent category observations.
+/// Live requested bytes per category, from [`VmAccounting::snapshot`].
 ///
-/// Reads are non-atomic across categories. System includes atom, binary, code
-/// and ETS once. Used-block values are deliberately absent until their owning
-/// pool contracts are qualified; this is not a complete `erlang:memory` result.
+/// Categories are read one after another, not atomically together, so a
+/// snapshot taken while other threads allocate can mix slightly different
+/// moments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocationSnapshot {
-    /// Process allocations.
+    /// Bytes in [`AllocationCategory::Processes`].
     pub processes: usize,
-    /// All non-process allocations.
+    /// Bytes in every category except processes: atom, binary, code, ETS, and
+    /// other. This is `erlang:memory(system)`.
     pub system: usize,
-    /// Atom allocations, a system subset.
+    /// Bytes in [`AllocationCategory::Atom`]; part of `system`.
     pub atom: usize,
-    /// Binary allocations, a system subset.
+    /// Bytes in [`AllocationCategory::Binary`]; part of `system`.
     pub binary: usize,
-    /// Code allocations, a system subset.
+    /// Bytes in [`AllocationCategory::Code`]; part of `system`.
     pub code: usize,
-    /// ETS allocations, a system subset.
+    /// Bytes in [`AllocationCategory::Ets`]; part of `system`.
     pub ets: usize,
-    /// Checked sum of processes and system.
+    /// `processes + system`.
     pub total: usize,
 }
 
-/// A capability or arithmetic refusal from allocation observation.
+/// Why allocation accounting cannot answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountingError {
-    /// The actual global allocation probe was not observed exactly.
+    /// [`Allocator::observe_global`](crate::Allocator::observe_global) found
+    /// that this `Allocator` is not the installed global allocator, or a
+    /// different instance was already confirmed.
     GlobalObservationUnavailable,
-    /// The adapter has not certified every allocating runtime context.
+    /// [`VmAccounting::certify_complete_contexts`] has not been called, so the
+    /// counts may be missing allocations made outside any scope.
     IncompleteContexts,
-    /// Independently observed extents cannot be represented in one sum.
-    ExtentOverflow,
 }
+
 impl std::fmt::Display for AccountingError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::GlobalObservationUnavailable => "global allocation observation unavailable",
             Self::IncompleteContexts => "runtime allocation contexts incomplete",
-            Self::ExtentOverflow => "allocation extent overflow",
         })
     }
 }
+
 impl std::error::Error for AccountingError {}
 
-/// Evidence from a controlled allocation through the installed global allocator.
+/// Proof that this crate's [`Allocator`](crate::Allocator) is the installed
+/// global allocator. Obtained from
+/// [`Allocator::observe_global`](crate::Allocator::observe_global) and
+/// required by [`VmAccounting::certify_complete_contexts`].
 #[derive(Clone, Copy, Debug)]
 pub struct GlobalObservation {
     _private: (),
 }
-impl GlobalObservation {
-    pub(crate) fn proved_provider() -> Self {
-        Self { _private: () }
-    }
 
-    /// Probes exact global allocation and final release in a fresh origin.
-    ///
-    /// The black-boxed live allocation must charge exactly its requested extent,
-    /// then return to zero. Elision or another global allocator produces refusal.
-    /// No unrelated counter change or direct provider call establishes capability.
-    ///
-    /// # Errors
-    /// Returns unavailable if either original allocation or release is unobserved.
-    pub fn probe() -> Result<Self, AccountingError> {
-        let account = OriginAccount::new();
-        let observed = account.origin().with_scope(|| {
-            let value = std::hint::black_box(Box::new(std::hint::black_box([0_u8; 257])));
-            std::hint::black_box(value.as_ptr());
-            let live = account.snapshot().live_bytes;
-            drop(value);
-            live == 257 && account.snapshot().live_bytes == 0
-        });
-        if observed {
-            Ok(Self { _private: () })
-        } else {
-            Err(AccountingError::GlobalObservationUnavailable)
-        }
+impl GlobalObservation {
+    pub(crate) fn new() -> Self {
+        Self { _private: () }
     }
 }
 
 impl VmAccounting {
-    /// Constructs all accounting metadata in explicit Host scope.
+    /// Creates empty accounts for every category. Snapshots are refused until
+    /// [`certify_complete_contexts`](Self::certify_complete_contexts) is
+    /// called.
     #[must_use]
     pub fn new() -> Self {
-        origin::host_scope(|| {
+        scope::host_scope(|| {
             Self(Arc::new(Owner {
-                accounts: std::array::from_fn(|_| OriginAccount::new()),
+                accounts: std::array::from_fn(|_| Account::new()),
                 complete: AtomicBool::new(false),
             }))
         })
     }
 
-    /// Captures this same owner and category without allocating.
+    /// Returns a context that charges allocations to `category` when entered.
     #[must_use]
     pub fn context(&self, category: AllocationCategory) -> AccountingContext {
         AccountingContext {
@@ -137,38 +120,34 @@ impl VmAccounting {
         }
     }
 
-    /// Certifies that the integrating adapter scopes every allocating context.
+    /// Allows [`snapshot`](Self::snapshot) to report counts.
     ///
-    /// Call only after construction, loading, drive, auxiliary work, native polls
-    /// and all category producers join this same owner. This explicit coverage
-    /// assertion is not inferred from counters and cannot be revoked. Its global
-    /// capability must come from the actual allocation probe. This does not
-    /// certify used-block ownership or enable the complete BEAM memory query.
+    /// Call this once the embedder has arranged for every VM allocation to
+    /// happen inside a scope from this `VmAccounting`: construction, code
+    /// loading, scheduling, native polls, and every category producer. Until
+    /// then the counts would miss allocations, so `snapshot` refuses. The
+    /// [`GlobalObservation`] shows the observing allocator is installed. This
+    /// cannot be undone.
     pub fn certify_complete_contexts(&self, _observation: GlobalObservation) {
         self.0.complete.store(true, Ordering::Release);
     }
 
-    /// Observes allocated category extents after explicit context certification.
+    /// Reports live requested bytes per category.
     ///
     /// # Errors
-    /// Returns incomplete until certified, or overflow on an unrepresentable sum.
+    ///
+    /// [`AccountingError::IncompleteContexts`] until
+    /// [`certify_complete_contexts`](Self::certify_complete_contexts) has been
+    /// called.
     pub fn snapshot(&self) -> Result<AllocationSnapshot, AccountingError> {
         if !self.0.complete.load(Ordering::Acquire) {
             return Err(AccountingError::IncompleteContexts);
         }
-        let values = self
-            .0
-            .accounts
-            .each_ref()
-            .map(|account| account.snapshot().live_bytes);
-        let [processes, atom, binary, code, ets, other] = values;
-        let system = [atom, binary, code, ets, other]
-            .into_iter()
-            .try_fold(0_usize, usize::checked_add)
-            .ok_or(AccountingError::ExtentOverflow)?;
-        let total = processes
-            .checked_add(system)
-            .ok_or(AccountingError::ExtentOverflow)?;
+        let [processes, atom, binary, code, ets, other] =
+            self.0.accounts.each_ref().map(Account::live_bytes);
+        // The counts are live requested bytes of disjoint allocations, so
+        // their sum fits in the address space.
+        let system = atom + binary + code + ets + other;
         Ok(AllocationSnapshot {
             processes,
             system,
@@ -176,27 +155,33 @@ impl VmAccounting {
             binary,
             code,
             ets,
-            total,
+            total: processes + system,
         })
     }
 }
+
 impl Default for VmAccounting {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// Captured original owner/category, retained across suspension and shutdown.
+/// A VM's account for one category, ready to be entered on any thread.
+///
+/// Get one from [`VmAccounting::context`] or [`capture_context`](crate::capture_context).
+/// It can be cloned, sent to other threads, and kept after the VM shuts
+/// down; its account stays valid as long as the context does.
 #[derive(Clone, Debug)]
 pub struct AccountingContext {
     owner: VmAccounting,
     category: AllocationCategory,
 }
+
 impl AccountingContext {
-    /// Selects another category of this same original accounting owner.
+    /// Returns a context for another category of the same VM.
     ///
-    /// This clones existing handles without allocating. Existing backing keeps
-    /// its original attribution; only new allocations enter the selected category.
+    /// Only allocations made while the new context is entered are charged to
+    /// `category`; earlier allocations stay where they were charged.
     #[must_use]
     pub fn with_category(&self, category: AllocationCategory) -> Self {
         Self {
@@ -205,46 +190,45 @@ impl AccountingContext {
         }
     }
 
-    /// Returns the captured category.
+    /// The category this context charges.
     #[must_use]
     pub fn category(&self) -> AllocationCategory {
         self.category
     }
 
-    /// Installs this context and returns an owned thread-bound restoration guard.
+    /// Charges new allocations on this thread to this context until the guard
+    /// is dropped, then restores the previous scope.
     ///
-    /// Admission clones existing handles without allocating. Drop nested guards
-    /// in reverse entry order, and end the guard before asynchronous suspension.
+    /// Entering allocates nothing. See [`AccountingScopeGuard`](crate::AccountingScopeGuard)
+    /// for the rules on dropping the guard.
     pub fn enter(&self) -> crate::AccountingScopeGuard {
-        let origin = self.owner.0.accounts[self.category as usize].origin();
-        origin::enter_context(self.clone(), origin)
+        scope::enter_context(self.clone())
     }
 
-    /// Enters this context for synchronous work without allocating.
+    /// Runs `f` with this context entered, restoring the previous scope when
+    /// `f` returns or unwinds.
+    ///
+    /// `f` must not suspend; enter again on each poll instead.
     pub fn with_scope<R>(&self, f: impl FnOnce() -> R) -> R {
         let _guard = self.enter();
         f()
     }
 
-    /// Polls the caller's original pinned future in its captured context.
-    /// The scope ends before returning Pending; no future or owner is replaced.
-    pub fn poll<F: Future>(&self, future: Pin<&mut F>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        self.with_scope(|| future.poll(cx))
+    pub(crate) fn account(&self) -> &Account {
+        &self.owner.0.accounts[self.category as usize]
     }
 }
 
-/// Captures the current exact owner/category, or None outside a VM scope.
-#[must_use]
-pub fn capture_context() -> Option<AccountingContext> {
-    origin::capture_context()
-}
-
-/// Runs in another category of the current owner, preserving the scope if absent.
+/// Runs `f` charging to `category` of the current VM scope.
+///
+/// With no VM scope entered, `f` runs unchanged and its allocations stay
+/// wherever they would have gone.
 pub fn with_current_category<R>(category: AllocationCategory, f: impl FnOnce() -> R) -> R {
-    match capture_context() {
+    match scope::capture_context() {
         Some(mut context) => {
             context.category = category;
-            context.with_scope(f)
+            let _guard = scope::enter_context(context);
+            f()
         }
         None => f(),
     }
@@ -253,86 +237,132 @@ pub fn with_current_category<R>(category: AllocationCategory, f: impl FnOnce() -
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{capture_context, test_global::GLOBAL};
+
+    fn certified() -> VmAccounting {
+        let accounting = VmAccounting::new();
+        accounting.certify_complete_contexts(GLOBAL.observe_global().unwrap());
+        accounting
+    }
+
+    fn hold(bytes: usize) -> Box<[u8]> {
+        std::hint::black_box(vec![0_u8; bytes].into_boxed_slice())
+    }
 
     #[test]
-    fn owned_guard_outlives_entry_handle_and_restores_after_nested_unwind() {
-        fn install(context: AccountingContext) -> crate::AccountingScopeGuard {
-            let guard = context.enter();
-            drop(context);
-            guard
-        }
-        let first = VmAccounting::new();
-        let second = VmAccounting::new();
-        let observation = GlobalObservation::probe().unwrap();
-        first.certify_complete_contexts(observation);
-        second.certify_complete_contexts(observation);
-        let outer = install(first.context(AllocationCategory::Processes));
-        let _ = std::panic::catch_unwind(|| {
-            let _inner = install(second.context(AllocationCategory::Processes));
-            panic!("nested owned scope unwind");
+    fn snapshot_is_refused_until_certified() {
+        let accounting = VmAccounting::new();
+        assert_eq!(accounting.snapshot(), Err(AccountingError::IncompleteContexts));
+        accounting.certify_complete_contexts(GLOBAL.observe_global().unwrap());
+        assert_eq!(accounting.snapshot().unwrap().total, 0);
+    }
+
+    #[test]
+    fn snapshot_reports_each_category_and_the_system_and_total_sums() {
+        let accounting = certified();
+        let sizes = [
+            (AllocationCategory::Processes, 16),
+            (AllocationCategory::Atom, 1),
+            (AllocationCategory::Binary, 32),
+            (AllocationCategory::Code, 8),
+            (AllocationCategory::Ets, 64),
+            (AllocationCategory::Other, 3),
+        ];
+        let held: Vec<_> = sizes
+            .iter()
+            .map(|&(category, bytes)| accounting.context(category).with_scope(|| hold(bytes)))
+            .collect();
+        assert_eq!(
+            accounting.snapshot().unwrap(),
+            AllocationSnapshot {
+                processes: 16,
+                system: 1 + 32 + 8 + 64 + 3,
+                atom: 1,
+                binary: 32,
+                code: 8,
+                ets: 64,
+                total: 16 + 1 + 32 + 8 + 64 + 3,
+            }
+        );
+        drop(held);
+        assert_eq!(accounting.snapshot().unwrap().total, 0);
+    }
+
+    #[test]
+    fn current_category_switches_within_the_same_vm_and_restores() {
+        let first = certified();
+        let second = certified();
+        let (process, binary) = first.context(AllocationCategory::Processes).with_scope(|| {
+            let process = hold(16);
+            let binary = with_current_category(AllocationCategory::Binary, || hold(32));
+            assert_eq!(capture_context().unwrap().category(), AllocationCategory::Processes);
+            (process, binary)
         });
+        let code = second.context(AllocationCategory::Code).with_scope(|| hold(8));
+        assert!(capture_context().is_none());
+
+        let snapshot = first.snapshot().unwrap();
+        assert_eq!((snapshot.processes, snapshot.binary, snapshot.total), (16, 32, 48));
+        assert_eq!(second.snapshot().unwrap().total, 8);
+
+        assert_eq!(with_current_category(AllocationCategory::Atom, || hold(5)).len(), 5);
+        assert_eq!(first.snapshot().unwrap().atom, 0, "with no scope, nothing is charged");
+
+        drop((process, binary, code));
+        assert_eq!(first.snapshot().unwrap().total, 0);
+        assert_eq!(second.snapshot().unwrap().total, 0);
+    }
+
+    #[test]
+    fn guard_restores_the_previous_vm_after_nested_unwind() {
+        let first = certified();
+        let second = certified();
+        let outer = first.context(AllocationCategory::Processes).enter();
+        let _ = std::panic::catch_unwind(|| {
+            let _inner = second.context(AllocationCategory::Processes).enter();
+            panic!("nested scope unwind");
+        });
+        // The panic itself allocates inside the second VM's scope, and the
+        // test harness keeps some of that, so compare deltas.
         let first_before = first.snapshot().unwrap().processes;
         let second_before = second.snapshot().unwrap().processes;
-        let value = std::hint::black_box(Box::new([1_u8; 8]));
+        let value = hold(8);
         assert_eq!(first.snapshot().unwrap().processes, first_before + 8);
         assert_eq!(second.snapshot().unwrap().processes, second_before);
         drop(value);
-        let inner = install(second.context(AllocationCategory::Code));
-        assert_eq!(
-            capture_context().unwrap().category(),
-            AllocationCategory::Code
-        );
+
+        let inner = second.context(AllocationCategory::Code).enter();
+        assert_eq!(capture_context().unwrap().category(), AllocationCategory::Code);
         drop(inner);
+        let value = hold(4);
         assert_eq!(
-            capture_context().unwrap().category(),
-            AllocationCategory::Processes
+            first.snapshot().unwrap().processes,
+            first_before + 4,
+            "the first VM is current again"
         );
+        drop(value);
         drop(outer);
         assert!(capture_context().is_none());
     }
 
     #[test]
-    fn complete_context_snapshot_keeps_vm_categories_and_poll_scope_distinct() {
+    fn creating_accounts_inside_a_scope_charges_nothing_to_it() {
+        let outer = certified();
+        let created = outer
+            .context(AllocationCategory::Processes)
+            .with_scope(|| (VmAccounting::new(), crate::account::Account::new()));
+        assert_eq!(outer.snapshot().unwrap().total, 0);
+        drop(created);
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    #[should_panic(expected = "accounting scope guards dropped out of order")]
+    fn dropping_guards_out_of_order_is_caught() {
         let first = VmAccounting::new();
         let second = VmAccounting::new();
-        assert_eq!(first.snapshot(), Err(AccountingError::IncompleteContexts));
-        let observation = GlobalObservation::probe().unwrap();
-        first.certify_complete_contexts(observation);
-        second.certify_complete_contexts(observation);
-        let (process, binary) = first.context(AllocationCategory::Processes).with_scope(|| {
-            let process = std::hint::black_box(Box::new([1_u8; 16]));
-            let binary = with_current_category(AllocationCategory::Binary, || {
-                std::hint::black_box(Box::new([2_u8; 32]))
-            });
-            assert_eq!(
-                capture_context().unwrap().category(),
-                AllocationCategory::Processes
-            );
-            (process, binary)
-        });
-        let code = second
-            .context(AllocationCategory::Code)
-            .with_scope(|| std::hint::black_box(Box::new([3_u8; 8])));
-        let snapshot = first.snapshot().unwrap();
-        assert_eq!(snapshot.processes, 16);
-        assert_eq!(snapshot.binary, 32);
-        assert_eq!(snapshot.system, 32);
-        assert_eq!(snapshot.total, 48);
-        assert_eq!(second.snapshot().unwrap().code, 8);
-        assert!(capture_context().is_none());
-        let context = first.context(AllocationCategory::System);
-        let mut future = std::future::poll_fn(|_| {
-            assert_eq!(
-                capture_context().unwrap().category(),
-                AllocationCategory::System
-            );
-            Poll::<()>::Pending
-        });
-        let mut cx = Context::from_waker(std::task::Waker::noop());
-        assert!(context.poll(Pin::new(&mut future), &mut cx).is_pending());
-        assert!(capture_context().is_none());
-        drop((process, binary, code));
-        assert_eq!(first.snapshot().unwrap().total, 0);
-        assert_eq!(second.snapshot().unwrap().total, 0);
+        let outer = first.context(AllocationCategory::Processes).enter();
+        let _inner = second.context(AllocationCategory::Processes).enter();
+        drop(outer);
     }
 }

@@ -657,7 +657,7 @@ impl UdpSocketState {
         io_accounting: Arc<dreamvm_resources::io_accounting::IoAccounting>,
     ) -> Self {
         let allocation_context = dreamvm_alloc::capture_context()
-            .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::System));
+            .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Other));
         let _scope = allocation_context
             .as_ref()
             .map(dreamvm_alloc::AccountingContext::enter);

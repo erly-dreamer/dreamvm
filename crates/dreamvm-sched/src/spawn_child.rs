@@ -2474,7 +2474,7 @@ impl<'a> ChildAdmission<'a> {
                 .scheduler
                 .vm_registries()
                 .memory_accounting
-                .context(dreamvm_alloc::AllocationCategory::System),
+                .context(dreamvm_alloc::AllocationCategory::Other),
             startup_slot: std::sync::OnceLock::new(),
             resource_owner: std::sync::Mutex::new(resource_owner),
             resident_effects,

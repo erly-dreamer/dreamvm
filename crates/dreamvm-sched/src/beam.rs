@@ -1469,7 +1469,7 @@ impl Drop for Scheduler {
             .env
             .vm_registries
             .memory_accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         fn retain_first_panic(
             result: std::thread::Result<()>,
@@ -2091,7 +2091,7 @@ impl Scheduler {
         accounting: dreamvm_alloc::VmAccounting,
     ) -> Result<Self, dreamvm_timer::ClockError> {
         let _scope = accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         let clock = Arc::new(dreamvm_timer::VmClock::new(
             dreamvm_timer::TimeWarpMode::Multi,
@@ -2117,7 +2117,7 @@ impl Scheduler {
     ) -> Result<Self, dreamvm_timer::ClockError> {
         let accounting = dreamvm_alloc::VmAccounting::new();
         let _accounting_scope = accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         let clock = Arc::new(dreamvm_timer::VmClock::new(
             dreamvm_timer::TimeWarpMode::Multi,
@@ -2164,7 +2164,7 @@ impl Scheduler {
         accounting: dreamvm_alloc::VmAccounting,
     ) -> Self {
         let _accounting_scope = accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         Self::build_with_clock(
             dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Atom, || {
@@ -2190,7 +2190,7 @@ impl Scheduler {
     ) -> Self {
         let (clock, accounting) = clock_and_accounting;
         let _accounting_scope = accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         // Host filesystem probes belong to VM setup, before any BEAM process
         // can occupy this scheduler. `system_info/1` reads the cached snapshot.
@@ -2581,7 +2581,7 @@ impl Scheduler {
             .env
             .vm_registries
             .memory_accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         let env = Arc::clone(&self.env);
         let slot_context_cache = SlotContextCache::new(&env);
@@ -5844,7 +5844,7 @@ impl Scheduler {
             .env
             .vm_registries
             .memory_accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         self.kernel.install_migration_home(Box::new(home));
     }

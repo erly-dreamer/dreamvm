@@ -23,8 +23,8 @@ own.
 
 ### Layer 4
 
-- [`dreamvm-alloc`](dreamvm-alloc.md): inactive allocation-origin provider
-  qualification, without a runtime consumer.
+- [`dreamvm-alloc`](dreamvm-alloc.md): counts each VM's heap allocations by
+  memory category for `erlang:memory`.
 - [`dreamvm-loader`](dreamvm-loader.md) — `dreamvm-loader` turns a BEAM file
   into the representation that `dreamvm-ir` lowers for execution.
 - [`dreamvm-term`](dreamvm-term.md) — DREAM's in-VM representation of BEAM

@@ -76547,7 +76547,7 @@ impl ProcessKernel {
         let sender = match self.vm_registries.as_ref() {
             Some(vm) => sender.with_accounting_context(
                 vm.memory_accounting
-                    .context(dreamvm_alloc::AllocationCategory::System),
+                    .context(dreamvm_alloc::AllocationCategory::Other),
             ),
             None => sender,
         };

@@ -20,3 +20,7 @@ default = []
 [dependencies]
 hashbrown = { version = "0.17", default-features = false, features = ["allocator-api2"] }
 allocator-api2 = { version = "0.2.21" }
+
+[[bench]]
+name = "allocation"
+harness = false

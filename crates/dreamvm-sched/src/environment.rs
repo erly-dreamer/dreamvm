@@ -1301,7 +1301,7 @@ impl Drop for Environment {
         let _accounting = self
             .vm_registries
             .memory_accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         // Fail-safe teardown preserves the same order as explicit shutdown.
         // Consume the opaque service so its worker joins and text retires

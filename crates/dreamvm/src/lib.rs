@@ -437,7 +437,7 @@ impl SchedulerSeed {
         atom_limit: AtomLimit,
         accounting: dreamvm_alloc::VmAccounting,
     ) -> Self {
-        let context = accounting.context(dreamvm_alloc::AllocationCategory::System);
+        let context = accounting.context(dreamvm_alloc::AllocationCategory::Other);
         let _scope = context.enter();
         Self {
             atom_table: Accounted::new(
@@ -489,7 +489,7 @@ impl SchedulerSeed {
     pub fn configure_code_path(&mut self, path: dreamvm_code_server::CodePath) {
         let _scope = self
             .accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         *self.code_path = path;
     }
@@ -501,7 +501,7 @@ impl SchedulerSeed {
     pub fn enable_test_capability(&mut self, tag: &'static str) {
         let _scope = self
             .accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         if !self.test_capabilities.contains(&tag) {
             self.test_capabilities.push(tag);
@@ -531,7 +531,7 @@ impl SchedulerSeed {
     ) {
         let _scope = self
             .accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         *self.native_code_service = Some((input, factory.into()));
     }
@@ -551,7 +551,7 @@ impl SchedulerSeed {
     fn configure_logging(&mut self, capacity: usize, threshold: dreamvm_logging::Threshold) {
         let _scope = self
             .accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         self.logging_backend.configure(capacity, threshold);
     }
@@ -612,7 +612,7 @@ impl SchedulerSeed {
     > {
         let _scope = self
             .accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         // ADR 0036: the construction-time capability set gates which
         // capability-tagged `#[bif]`s enter this VM's table. Empty on production,
@@ -754,7 +754,7 @@ impl Vm {
         atom_limit: AtomLimit,
         accounting: dreamvm_alloc::VmAccounting,
     ) -> Self {
-        let context = accounting.context(dreamvm_alloc::AllocationCategory::System);
+        let context = accounting.context(dreamvm_alloc::AllocationCategory::Other);
         let _scope = context.enter();
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -812,7 +812,7 @@ impl Vm {
         let _scope = self
             .seed
             .accounting
-            .context(dreamvm_alloc::AllocationCategory::System)
+            .context(dreamvm_alloc::AllocationCategory::Other)
             .enter();
         self.seed.logging_backend.recent_events()
     }
@@ -1072,7 +1072,7 @@ impl Vm {
         let context = self
             .seed
             .accounting
-            .context(dreamvm_alloc::AllocationCategory::System);
+            .context(dreamvm_alloc::AllocationCategory::Other);
         let _scope = context.enter();
         std::thread::scope(|scope| {
             // Entering a current-thread handle does not poll spawned host work
@@ -1085,7 +1085,7 @@ impl Vm {
                     let _scope = self
                         .seed
                         .accounting
-                        .context(dreamvm_alloc::AllocationCategory::System)
+                        .context(dreamvm_alloc::AllocationCategory::Other)
                         .enter();
                     self.runtime.block_on(async {
                         let _ = runtime_stop.await;
@@ -1101,7 +1101,7 @@ impl Vm {
                     let _scope = self
                         .seed
                         .accounting
-                        .context(dreamvm_alloc::AllocationCategory::System)
+                        .context(dreamvm_alloc::AllocationCategory::Other)
                         .enter();
                     let _runtime = self.runtime.handle().enter();
                     self.execute_entry_on_beam_thread(

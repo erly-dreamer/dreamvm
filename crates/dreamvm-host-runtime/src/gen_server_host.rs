@@ -409,7 +409,7 @@ where
             sched
                 .vm_registries()
                 .memory_accounting
-                .context(dreamvm_alloc::AllocationCategory::System),
+                .context(dreamvm_alloc::AllocationCategory::Other),
         ),
         #[cfg(not(feature = "beam"))]
         accounting: None,

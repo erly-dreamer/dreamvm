@@ -3058,7 +3058,7 @@ impl Scheduler {
                 .env
                 .vm_registries
                 .memory_accounting
-                .context(dreamvm_alloc::AllocationCategory::System);
+                .context(dreamvm_alloc::AllocationCategory::Other);
             let work = move || {
                 let _allocation_scope = allocation_context.enter();
                 #[cfg(feature = "test-observability")]

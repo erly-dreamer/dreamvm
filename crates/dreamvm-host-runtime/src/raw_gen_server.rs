@@ -1124,7 +1124,7 @@ impl ReplyRouter {
                     sched
                         .vm_registries()
                         .memory_accounting
-                        .context(dreamvm_alloc::AllocationCategory::System),
+                        .context(dreamvm_alloc::AllocationCategory::Other),
                 ),
                 handle: Some(runtime.clone()),
                 query: Some(dreamvm_node_substrate::QueryHandle::new(
