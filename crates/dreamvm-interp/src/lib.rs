@@ -79114,6 +79114,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     "+" => left.checked_add(right),
                     "-" => left.checked_sub(right),
                     "*" => left.checked_mul(right),
+                    "div" => left.checked_div(right),
+                    "rem" => left.checked_rem(right),
+                    "band" => Some(left & right),
+                    "bor" => Some(left | right),
+                    "bxor" => Some(left ^ right),
                     _ => unreachable!("the exact canonical arithmetic callback qualified"),
                 };
                 if let Some(value) = value

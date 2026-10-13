@@ -1064,18 +1064,18 @@ impl BifTable {
         {
             return None;
         }
-        let callback: dreamvm_bif_traits::BifFn = match entry.function {
-            "+" => crate::arith::bif_add_selected_shim,
-            "-" => crate::arith::bif_sub_selected_shim,
-            "*" => crate::arith::bif_mul_selected_shim,
+        let (operator, callback): (&'static str, dreamvm_bif_traits::BifFn) = match entry.function {
+            "+" => ("+", crate::arith::bif_add_selected_shim),
+            "-" => ("-", crate::arith::bif_sub_selected_shim),
+            "*" => ("*", crate::arith::bif_mul_selected_shim),
+            "div" => ("div", crate::arith::bif_div_selected_shim),
+            "rem" => ("rem", crate::arith::bif_rem_selected_shim),
+            "band" => ("band", crate::bitwise::bif_band_selected_shim),
+            "bor" => ("bor", crate::bitwise::bif_bor_selected_shim),
+            "bxor" => ("bxor", crate::bitwise::bif_bxor_selected_shim),
             _ => return None,
         };
-        std::ptr::fn_addr_eq(entry.func, callback).then_some(match entry.function {
-            "+" => "+",
-            "-" => "-",
-            "*" => "*",
-            _ => unreachable!("the canonical arithmetic callback qualified"),
-        })
+        std::ptr::fn_addr_eq(entry.func, callback).then_some(operator)
     }
 
     /// Check the source-selected `counters:add/3` implementation without
