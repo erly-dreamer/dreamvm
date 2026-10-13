@@ -179,7 +179,7 @@ fn cold_counter_run_yields_after_effects_and_resumes_after_scope_retirement() {
     assert_eq!(
         result,
         Some(Term::Tuple(vec![
-            Term::Integer(1),
+            Term::SmallInteger(1),
             Term::Integer(CALLS),
             Term::Integer(CALLS),
         ])),
