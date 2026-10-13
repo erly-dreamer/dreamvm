@@ -2118,7 +2118,13 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             return false;
         };
         let debit = P::CostModel::cost(instruction);
-        state.entry_mode == NativeLocalCallEntryMode::TermControl
+        let entry_mode_matches = match state.entry_mode {
+            NativeLocalCallEntryMode::Direct => false,
+            NativeLocalCallEntryMode::TermControl => true,
+            #[cfg(feature = "prepared-effect-loop-jit")]
+            NativeLocalCallEntryMode::PreparedEffectLoop => true,
+        };
+        entry_mode_matches
             && state.entry_ip == entry_ip
             && state.arity == arity
             && self.cur_module.label_offsets.get(&function.entry).copied() == Some(entry_ip)
