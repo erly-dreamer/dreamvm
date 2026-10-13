@@ -1097,6 +1097,28 @@ impl BifTable {
             && std::ptr::fn_addr_eq(entry.func, callback)
     }
 
+    /// Audit a source-selected pure return of one original argument.
+    /// The ordinary BIF and this caller share the same bounded shape probe.
+    #[doc(hidden)]
+    pub fn probe_argument_forwarding(
+        &self,
+        bif: BifRef,
+        args: BifArgs<'_>,
+    ) -> Option<(usize, u32)> {
+        let entry = self.entry_view(bif)?;
+        let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
+        if entry.module != "erlang"
+            || entry.function != "++"
+            || entry.arity != 2
+            || !std::ptr::fn_addr_eq(entry.func, callback)
+        {
+            return None;
+        }
+        let argument = crate::stdlib::append_identity_argument(args)?;
+        let cost = self.reduction_cost(bif, args).ok()?;
+        Some((argument, cost))
+    }
+
     /// Evaluate one selected stateless reduction cost against the exact
     /// lexical operand cohort used by dispatch.
     ///

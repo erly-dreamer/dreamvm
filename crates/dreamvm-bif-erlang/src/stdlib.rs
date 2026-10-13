@@ -4453,30 +4453,8 @@ pub fn bif_append_op_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    // OTP returns the exact RHS without inspecting it when the LHS is nil.
-    // This also preserves the historical `[] ++ NonList` behavior.
-    if matches!(args.with_term_ref(0, |left| left.is_nil()), Ok(true)) {
-        return match call.return_argument(args, 1) {
-            Ok(outcome) => outcome,
-            Err(rejection) => {
-                let exception = crate::arith::selected_install_exception(rejection);
-                call.raise(exception)
-                    .expect("a rejected append return leaves the exception terminal available")
-            }
-        };
-    }
-
-    // A singleton left list with nil RHS can return its original root after
-    // checking the one-cell tail. Longer or improper left lists, and declined
-    // projections, retain the continuation's original roots and debit.
-    let right_is_nil = matches!(args.with_term_ref(1, |right| right.is_nil()), Ok(true));
-    if right_is_nil
-        && matches!(
-            args.with_term_ref(0, |left| left.with_cons(|_head, tail| tail.is_nil())),
-            Ok(Ok(Some(true)))
-        )
-    {
-        return match call.return_argument(args, 0) {
+    if let Some(argument) = append_identity_argument(args) {
+        return match call.return_argument(args, argument) {
             Ok(outcome) => outcome,
             Err(rejection) => {
                 let exception = crate::arith::selected_install_exception(rejection);
@@ -4487,6 +4465,23 @@ pub fn bif_append_op_selected<'call>(
     }
 
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(YieldingBifStart::new(AppendSeed))
+}
+
+pub(crate) fn append_identity_argument(args: BifArgs<'_>) -> Option<usize> {
+    if matches!(args.with_term_ref(0, |left| left.is_nil()), Ok(true)) {
+        return Some(1);
+    }
+    let right_is_nil = matches!(args.with_term_ref(1, |right| right.is_nil()), Ok(true));
+    if right_is_nil
+        && matches!(
+            args.with_term_ref(0, |left| left.with_cons(|_head, tail| tail.is_nil())),
+            Ok(Ok(Some(true)))
+        )
+    {
+        Some(0)
+    } else {
+        None
+    }
 }
 
 const APPEND_ROOT_CHUNK: usize = 64;

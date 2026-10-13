@@ -78056,6 +78056,49 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             ResidentStatelessBifSite::CallExt
         };
+        if module_name == "erlang"
+            && func_name == "++"
+            && arg_count == 2
+            && self.process.resident_stateless_bif.is_none()
+            && self.process.selected_call_trace.is_none()
+            && self.process.resident_lexical_semantic.identity.is_none()
+            && self.proc_ctx.as_deref().is_some_and(|ctx| {
+                self.cur_module
+                    .activated_module()
+                    .belongs_to_vm(ctx.services.identity_domain())
+                    && ctx.lexical_semantics.as_ref().is_some_and(|semantic| {
+                        semantic.workspace.is_clear()
+                            && !semantic.workspace.has_instruction_barrier()
+                    })
+            })
+            && let Some(context) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
+        {
+            let arguments = self
+                .process
+                .x_regs
+                .get(..arg_count)
+                .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+            let forwarded = context.with_term_read_loan(|loan| {
+                let backend = DirectProcessBifTermBackend {
+                    arguments,
+                    context: loan,
+                };
+                let brand = NativeCallBrand::new();
+                let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+                self.bif_table.probe_argument_forwarding(bif_ref, args)
+            });
+            if let Some((argument, cost)) = forwarded {
+                let result = arguments[argument];
+                let charge = cost
+                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                    .unwrap_or(0)
+                    .min(i32::MAX as u32) as i32;
+                self.process.fcalls = self.process.fcalls.saturating_sub(charge);
+                self.process.write_process_word(Register::X(0), result)?;
+                return self.advance_after_intercept(is_tail);
+            }
+        }
         if arg_count == 2 {
             let operands = [
                 Operand::Register(Register::X(0)),
