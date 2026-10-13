@@ -47,11 +47,11 @@ use thiserror::Error;
 
 mod integer_recursion_before_instruction;
 pub use integer_recursion_before_instruction::{
-    IntegerRecursionBeforeInstructionEmission, IntegerRecursionBeforeInstructionRejection,
-    IntegerRecursionBeforeInstructionSchema, IntegerRecursionBeforeInstructionSite,
-    IntegerRecursionInstructionDebit, IntegerRecursionStatepointOwnership,
-    OwnedIntegerRecursionParentRecords, OwnedIntegerRecursionStatepoints,
-    verify_integer_recursion_before_instruction_schema,
+    INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionEmission,
+    IntegerRecursionBeforeInstructionRejection, IntegerRecursionBeforeInstructionSchema,
+    IntegerRecursionBeforeInstructionSite, IntegerRecursionInstructionDebit,
+    IntegerRecursionStatepointOwnership, OwnedIntegerRecursionParentRecords,
+    OwnedIntegerRecursionStatepoints, verify_integer_recursion_before_instruction_schema,
 };
 mod integer_recursion_initialization;
 pub use integer_recursion_initialization::{

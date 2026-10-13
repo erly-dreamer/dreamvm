@@ -5,6 +5,7 @@
 
 use core::mem::{offset_of, size_of};
 use core::sync::atomic::AtomicU64;
+use dreamvm_native_statepoint::INTEGER_RUNNING_X_WORDS;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::condcodes::IntCC;
@@ -261,7 +262,7 @@ pub(crate) fn integer_provider_layout_fingerprint() -> dreamvm_native_code::Fing
         offset_of!(FramePrefix, resume),
         offset_of!(FramePrefix, parent_count),
         size_of::<[u64; 4]>(),
-        size_of::<[u64; 2]>(),
+        size_of::<[u64; INTEGER_RUNNING_X_WORDS]>(),
     ] {
         digest.update((value as u64).to_le_bytes());
     }
@@ -289,7 +290,7 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
     )]
     pub(crate) fn new(
         epoch: &'borrow AtomicU64,
-        x: &'borrow mut [u64; 2],
+        x: &'borrow mut [u64; INTEGER_RUNNING_X_WORDS],
         y: &'borrow mut [u64; 1],
         parents: &'borrow mut [u64],
         metadata: &'borrow mut [u64; 4],

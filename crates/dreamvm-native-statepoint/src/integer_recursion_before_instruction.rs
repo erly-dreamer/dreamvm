@@ -11,6 +11,9 @@ use dreamvm_ir::{
 };
 use thiserror::Error;
 
+/// Exact bounded current X bank shared by integer emission and reconstruction.
+pub const INTEGER_RUNNING_X_WORDS: usize = 4;
+
 /// Actual compiler publication and reload inventory of an unexecuted instruction.
 ///
 /// The owning emitter validates stores, reload branches and any paid subtraction
@@ -119,7 +122,7 @@ pub struct IntegerRecursionBeforeInstructionSchema<'execution> {
 
 /// Join actual cold-word publication to the shared sealed initialization proof.
 ///
-/// Every source must retain all initialized X0/X1 and active Y0 roles. Other
+/// Every source must retain all initialized current X and active Y0 roles. Other
 /// initialized registers, handlers and frames reject. The compiler's actual
 /// debit supplies policy; this producer never invents a cost from an opcode.
 ///
@@ -182,7 +185,8 @@ pub fn verify_integer_recursion_before_instruction_schema<'execution>(
             .at(emission.source)
             .ok_or(Error::Binding)?;
         for index in 0..128 {
-            if (index >= 2 && initialized.contains(Register::X(index)))
+            if (usize::from(index) >= INTEGER_RUNNING_X_WORDS
+                && initialized.contains(Register::X(index)))
                 || (index >= frame_words && initialized.contains(Register::Y(index)))
             {
                 return Err(Error::Semantic);
@@ -196,8 +200,13 @@ pub fn verify_integer_recursion_before_instruction_schema<'execution>(
             return Err(Error::Publication);
         }
         let mut roots = Vec::new();
-        roots.try_reserve_exact(3).map_err(|_| Error::Allocation)?;
-        for register in [Register::X(0), Register::X(1), Register::Y(0)] {
+        roots
+            .try_reserve_exact(INTEGER_RUNNING_X_WORDS + 1)
+            .map_err(|_| Error::Allocation)?;
+        for register in (0..INTEGER_RUNNING_X_WORDS)
+            .map(|index| Register::X(index as u16))
+            .chain([Register::Y(0)])
+        {
             if !initialized.contains(register) || (register == Register::Y(0) && frame_words == 0) {
                 continue;
             }
@@ -264,7 +273,7 @@ impl IntegerRecursionBeforeInstructionSchema<'_> {
     /// A later term-owner loan must qualify the resulting root locations.
     ///
     /// # Errors
-    /// Rejects banks other than two X words and one spill word, or a source
+    /// Rejects banks other than the selected X bank and one spill word, or a source
     /// absent from the certified current-frame sites.
     pub fn verify_current_frame(
         &self,
@@ -273,7 +282,7 @@ impl IntegerRecursionBeforeInstructionSchema<'_> {
         spill_words: usize,
     ) -> Result<&IntegerRecursionBeforeInstructionSite, IntegerRecursionBeforeInstructionRejection>
     {
-        if running_x_words != 2 || spill_words != 1 {
+        if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != 1 {
             return Err(IntegerRecursionBeforeInstructionRejection::Extent);
         }
         self.sites
@@ -490,7 +499,7 @@ impl OwnedIntegerRecursionStatepoints {
     /// Check the exact source and physical current-bank extents after codegen.
     ///
     /// # Errors
-    /// Rejects foreign sources or banks other than two X words and one Y word.
+    /// Rejects foreign sources or banks other than the selected X bank and one Y word.
     pub fn verify_current_frame(
         &self,
         source: InstructionSource,
@@ -498,7 +507,7 @@ impl OwnedIntegerRecursionStatepoints {
         spill_words: usize,
     ) -> Result<&IntegerRecursionBeforeInstructionSite, IntegerRecursionBeforeInstructionRejection>
     {
-        if running_x_words != 2 || spill_words != 1 {
+        if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != 1 {
             return Err(IntegerRecursionBeforeInstructionRejection::Extent);
         }
         self.sites
@@ -563,7 +572,16 @@ impl OwnedIntegerRecursionStatepoints {
             .0
             .update(b"DREAM.integer-recursion.before-instruction.v2\0");
         // Physical bank widths, word bytes, metadata width and parent roles.
-        for value in [2, 1, 8, 4, 2, 0, 1, u64::from(maximum_records)] {
+        for value in [
+            INTEGER_RUNNING_X_WORDS as u64,
+            1,
+            8,
+            4,
+            2,
+            0,
+            1,
+            u64::from(maximum_records),
+        ] {
             encoding.word(value);
         }
         encoding.length(execution.len())?;

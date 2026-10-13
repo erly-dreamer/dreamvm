@@ -5,6 +5,7 @@ use dreamvm_interp::{
     NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot, NativeLocalCallEntryProbe,
     NativeLocalCallEntryRequest, NativeLocalCallLoan,
 };
+use dreamvm_native_statepoint::INTEGER_RUNNING_X_WORDS;
 use dreamvm_sched::{
     PreparedNativeExternalCaller, SelectedNativeContinuation, SelectedNativeExecutor,
     SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeRunScope,
@@ -498,7 +499,7 @@ fn finish_invocation(
 }
 
 struct Scratch {
-    x: [u64; 2],
+    x: [u64; INTEGER_RUNNING_X_WORDS],
     y: [u64; 1],
     parents: Vec<u64>,
     typed_parents: Vec<NativeIntegerParent>,
@@ -531,7 +532,7 @@ impl Scratch {
         let mut typed_parents = Vec::new();
         typed_parents.try_reserve_exact(capacity).ok()?;
         Some(Self {
-            x: [0; 2],
+            x: [0; INTEGER_RUNNING_X_WORDS],
             y: [0; 1],
             parents,
             typed_parents,
@@ -594,7 +595,7 @@ fn execute(
     else {
         return Ok(NativeExit::Bytecode);
     };
-    let initial = match loan.frame() {
+    let initial = match loan.frame(packet) {
         Ok(frame) => frame,
         Err(_) => return Ok(NativeExit::Bytecode),
     };
@@ -613,7 +614,9 @@ fn execute(
     if initial.parent_count > capacity || loan.prepare_parent_capacity(capacity).is_err() {
         return Ok(NativeExit::Bytecode);
     }
-    scratch.x = [encode(initial.x[0])?, encode(initial.x[1])?];
+    for (word, slot) in scratch.x.iter_mut().zip(initial.x) {
+        *word = encode(slot)?;
+    }
     scratch.y = [encode(initial.y[0])?];
     scratch.typed_parents.clear();
     for index in 0..initial.parent_count {
@@ -631,7 +634,7 @@ fn execute(
         .map_err(|_| ())?;
     if initial.resume != 0 {
         let site = packet
-            .verify_current_frame(initial.source, 2, 1)
+            .verify_current_frame(initial.source, INTEGER_RUNNING_X_WORDS, 1)
             .map_err(|_| ())?;
         if initial.resume != initial.source.offset.index() as u64 + 1
             || initial.frame_words != site.frame_words()
@@ -732,7 +735,7 @@ fn execute(
         .find(|site| site.source().offset.index() as u64 + 1 == source_selector)
         .ok_or(())?;
     packet
-        .verify_current_frame(site.source(), 2, 1)
+        .verify_current_frame(site.source(), INTEGER_RUNNING_X_WORDS, 1)
         .map_err(|_| ())?;
     scratch.typed_parents.clear();
     for record in scratch.parents.chunks_exact(2).take(active as usize) {
@@ -741,8 +744,12 @@ fn execute(
             return_coordinate: record[1],
         });
     }
+    let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+    for (slot, word) in x.iter_mut().zip(scratch.x) {
+        *slot = decode(word)?;
+    }
     let frame = NativeIntegerFrame {
-        x: [decode(scratch.x[0])?, decode(scratch.x[1])?],
+        x,
         y: [decode(scratch.y[0])?],
         frame_words: site.frame_words(),
         parent_count: active as usize,

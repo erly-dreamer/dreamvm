@@ -4,7 +4,8 @@ use super::*;
 use dreamvm_ir::FrameState;
 use dreamvm_ir::{ExecutionAction, FunctionSourceIdentity, InstructionOffset, InstructionSource};
 use dreamvm_native_statepoint::{
-    IntegerRecursionBeforeInstructionSite, IntegerRecursionInstructionDebit, StatepointLocation,
+    INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionSite,
+    IntegerRecursionInstructionDebit, StatepointLocation,
 };
 use std::sync::atomic::AtomicU64;
 
@@ -72,8 +73,8 @@ pub struct NativeIntegerParent {
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct NativeIntegerFrame {
-    /// Complete selected X0 and X1 bank.
-    pub x: [NativeIntegerSlot; 2],
+    /// Complete bounded current X bank.
+    pub x: [NativeIntegerSlot; INTEGER_RUNNING_X_WORDS],
     /// Selected current Y0 slot.
     pub y: [NativeIntegerSlot; 1],
     /// Original current Y frame extent.
@@ -2489,11 +2490,16 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         }
     }
     /// Project canonical current integer slots without exporting words.
+    /// Fresh entry reads only arguments; resume reads the sealed site's X roots.
+    /// Unused bank slots normalize to nil without projecting stale values.
     ///
     /// # Errors
     /// Rejects a stale entry or a slot that cannot be projected as a canonical
     /// integer, nil or nonvalue under the original term scope.
-    pub fn frame(&mut self) -> Result<NativeIntegerFrame, NativeLocalCallEntryRefusal> {
+    pub fn frame(
+        &mut self,
+        packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
+    ) -> Result<NativeIntegerFrame, NativeLocalCallEntryRefusal> {
         let state = self
             .process
             .native_local_call
@@ -2508,22 +2514,39 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             state.observed,
             state.returned_x_clobber,
         );
-        let x0 = self
-            .process
-            .resident_process_word(Register::X(0))
-            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
-        let x1 = self
-            .process
-            .resident_process_word(Register::X(1))
-            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
-        let x = [
-            self.read(x0)?,
-            if returned_x_clobber || (resume == 0 && self.request.arity < 2) {
-                NativeIntegerSlot::Nil
+        let site = if resume == 0 {
+            None
+        } else {
+            Some(
+                packet
+                    .verify_current_frame(source, INTEGER_RUNNING_X_WORDS, 1)
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
+            )
+        };
+        let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+        for (index, slot) in x.iter_mut().enumerate() {
+            let required = if resume == 0 {
+                index < self.request.arity as usize
             } else {
-                self.read(x1)?
-            },
-        ];
+                site.expect("a resumed source has its sealed site")
+                    .roots()
+                    .iter()
+                    .any(|root| {
+                        root.location
+                            == StatepointLocation::RunningXBank {
+                                index: index as u16,
+                            }
+                    })
+            };
+            if !required || (returned_x_clobber && index != 0) {
+                continue;
+            }
+            let word = self
+                .process
+                .resident_process_word(Register::X(index as u16))
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+            *slot = self.read(word)?;
+        }
         let y = if frame_words == 0 {
             [NativeIntegerSlot::NonValue]
         } else {
@@ -2612,7 +2635,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
         self.process
             .x_regs
-            .try_reserve(2usize.saturating_sub(self.process.x_regs.len()))
+            .try_reserve(INTEGER_RUNNING_X_WORDS.saturating_sub(self.process.x_regs.len()))
             .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
         self.process
             .native_local_call
@@ -2673,11 +2696,18 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let x = [self.word(frame.x[0])?, self.word(frame.x[1])?];
+        let mut x = [self.process.nil_word; INTEGER_RUNNING_X_WORDS];
+        for (word, slot) in x.iter_mut().zip(frame.x) {
+            *word = self.word(slot)?;
+        }
         let y = self.word(frame.y[0])?;
         for root in site.roots() {
             let slot = match root.location {
-                StatepointLocation::RunningXBank { index } if index < 2 => frame.x[index as usize],
+                StatepointLocation::RunningXBank { index }
+                    if usize::from(index) < INTEGER_RUNNING_X_WORDS =>
+                {
+                    frame.x[index as usize]
+                }
                 StatepointLocation::ActivationWordSpill { word: 0, .. } => frame.y[0],
                 _ => return Err(NativeLocalCallEntryRefusal::Publication),
             };
@@ -2721,17 +2751,17 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         let top = base_y + parents.len() + usize::from(frame.frame_words);
         if self.process.y_stack.capacity() < top
             || self.process.call_stack.capacity() < base_calls + parents.len()
-            || self.process.x_regs.capacity() < 2
+            || self.process.x_regs.capacity() < INTEGER_RUNNING_X_WORDS
         {
             return Err(NativeLocalCallEntryRefusal::Allocation);
         }
         // All fallible checks and growth admission precede this publication.
-        self.process
-            .x_regs
-            .resize(self.process.x_regs.len().max(2), self.process.nil_word);
-        self.process.x_regs[0] = x[0];
-        self.process.x_regs[1] = x[1];
-        for word in self.process.x_regs.iter_mut().skip(2) {
+        self.process.x_regs.resize(
+            self.process.x_regs.len().max(INTEGER_RUNNING_X_WORDS),
+            self.process.nil_word,
+        );
+        self.process.x_regs[..INTEGER_RUNNING_X_WORDS].copy_from_slice(&x);
+        for word in self.process.x_regs.iter_mut().skip(INTEGER_RUNNING_X_WORDS) {
             *word = self.process.nil_word;
         }
         self.process

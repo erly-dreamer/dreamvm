@@ -5,6 +5,11 @@ existing charged member boundary. It retains the ordinary initialized-word,
 register, frame, debit, poll and publication checks; other local calls still
 require their original recursive group qualification.
 
+The bounded current integer bank includes X0 through X3 and one Y spill.
+Emitter checks, statepoint extents, typed entry storage and interpreter
+reconstruction share that contract. Bank widths remain part of the packet and
+provider fingerprints; larger banks and frames retain bytecode fallback.
+
 Integer source preparation shares the consumer's existing short scalar leaf
 nomination policy. A leaf that ordinary execution always declines cannot
 occupy the source's sole selected artifact and prevent a later eligible loop

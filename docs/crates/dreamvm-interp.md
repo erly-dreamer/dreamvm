@@ -3025,6 +3025,9 @@ Cold misses continue at the installed callee without replaying call effects or
 its already-paid instruction debit.
 
 The scoped integer loan borrows the original interpreter and ProcessTermScope.
+Its current X bank covers the bounded four-word reconstruction contract.
+Fresh entry imports only the argument prefix, while resume imports the exact
+sealed site's roots. Unused cells become nil without projecting stale values.
 It projects Small, Nil and NonValue scalars, never executable words or another
 process owner. Before-instruction publication joins exact packet source,
 initialized roles, frame extent, parent return actions and instruction debit.

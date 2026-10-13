@@ -23,11 +23,12 @@ use dreamvm_ir::{
     InstructionSource, Label, Operand, Register,
 };
 use dreamvm_native_statepoint::{
-    IntegerRecursionBeforeInstructionEmission, IntegerRecursionBeforeInstructionRejection,
-    IntegerRecursionBeforeInstructionSchema, IntegerRecursionInitialization,
-    IntegerRecursionParentRejection, IntegerRecursionParentSchema, StatepointInterruptRule,
-    StatepointLocation, StatepointLocationMutability, StatepointReductionRule, StatepointValue,
-    StatepointValueLocation, StatepointValueRepresentation, StaticResumePoint,
+    INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionEmission,
+    IntegerRecursionBeforeInstructionRejection, IntegerRecursionBeforeInstructionSchema,
+    IntegerRecursionInitialization, IntegerRecursionParentRejection, IntegerRecursionParentSchema,
+    StatepointInterruptRule, StatepointLocation, StatepointLocationMutability,
+    StatepointReductionRule, StatepointValue, StatepointValueLocation,
+    StatepointValueRepresentation, StaticResumePoint,
     verify_integer_recursion_before_instruction_schema, verify_integer_recursion_parent_schema,
 };
 use dreamvm_term::fixnum::{FIXNUM_MAX, FIXNUM_MIN, NIL_WORD, SMALL_TAG, TAG_MASK, TAG_SHIFT};
@@ -160,7 +161,7 @@ impl IntegerBodyDraft {
         ),
         IntegerRecursionBeforeInstructionRejection,
     > {
-        if self.running_x_words != 2
+        if self.running_x_words != INTEGER_RUNNING_X_WORDS as u32
             || self.current_y_words != 1
             || self.parent_record_bytes != CONTINUATION_RECORD_BYTES
             || self.max_parent_records != MAX_CONTINUATION_RECORDS
@@ -213,9 +214,11 @@ impl IntegerBodyDraft {
                         return Err(Error::Publication);
                     };
                     let (base, expected_offset) = match value.location {
-                        StatepointLocation::RunningXBank {
-                            index: index @ 0..=1,
-                        } => (parameters[0], i32::from(index) * 8),
+                        StatepointLocation::RunningXBank { index }
+                            if usize::from(index) < INTEGER_RUNNING_X_WORDS =>
+                        {
+                            (parameters[0], i32::from(index) * 8)
+                        }
                         StatepointLocation::ActivationWordSpill {
                             word: 0,
                             representation: StatepointValueRepresentation::TermWord,
@@ -287,7 +290,9 @@ impl IntegerBodyDraft {
                     return Err(Error::Publication);
                 };
                 let expected = match register {
-                    Register::X(index @ 0..=1) => i32::from(*index) * 8,
+                    Register::X(index) if usize::from(*index) < INTEGER_RUNNING_X_WORDS => {
+                        i32::from(*index) * 8
+                    }
                     Register::Y(0) => 0,
                     _ => return Err(Error::Publication),
                 };
@@ -402,9 +407,11 @@ impl IntegerBodyDraft {
                     return Err(Error::Publication);
                 };
                 let (base, position) = match value.location {
-                    StatepointLocation::RunningXBank {
-                        index: index @ 0..=1,
-                    } => (parameters[0], i32::from(index) * 8),
+                    StatepointLocation::RunningXBank { index }
+                        if usize::from(index) < INTEGER_RUNNING_X_WORDS =>
+                    {
+                        (parameters[0], i32::from(index) * 8)
+                    }
                     StatepointLocation::ActivationWordSpill { word: 0, .. } => (parameters[1], 0),
                     _ => return Err(Error::Publication),
                 };
@@ -580,7 +587,8 @@ struct Site {
 }
 
 struct Variables {
-    x: [Variable; 2],
+    x: [Variable; INTEGER_RUNNING_X_WORDS],
+    used_x: [bool; INTEGER_RUNNING_X_WORDS],
     y: Variable,
     reductions: Variable,
     parent_count: Variable,
@@ -800,7 +808,12 @@ pub(crate) fn lower_integer_body(
         .map(|&ip| (ip, builder.create_block()))
         .collect();
     let variables = Variables {
-        x: [builder.declare_var(I64), builder.declare_var(I64)],
+        x: std::array::from_fn(|_| builder.declare_var(I64)),
+        used_x: std::array::from_fn(|index| {
+            sites
+                .values()
+                .any(|site| site.initialized.contains(Register::X(index as u16)))
+        }),
         y: builder.declare_var(I64),
         reductions: builder.declare_var(I64),
         parent_count: builder.declare_var(I64),
@@ -1191,9 +1204,9 @@ pub(crate) fn lower_integer_body(
                 } else if site.y_words != 0 {
                     return Err(RecursiveCallPublicationError::TailFrame);
                 }
-                if *arity == 1 {
-                    let zero = builder.ins().iconst(I64, 0);
-                    builder.def_var(variables.x[1], zero);
+                let zero = builder.ins().iconst(I64, 0);
+                for variable in variables.x.iter().skip(*arity as usize) {
+                    builder.def_var(*variable, zero);
                 }
                 let destination = label_ips
                     .get(label)
@@ -1262,7 +1275,9 @@ pub(crate) fn lower_integer_body(
                     dispatch_block: return_dispatch,
                 });
                 let zero = builder.ins().iconst(I64, 0);
-                builder.def_var(variables.x[1], zero);
+                for variable in variables.x.iter().skip(1) {
+                    builder.def_var(*variable, zero);
+                }
                 builder.ins().jump(return_dispatch, &[coordinate.into()]);
             }
             Instruction::Jump { label } => {
@@ -1361,7 +1376,7 @@ pub(crate) fn lower_integer_body(
         },
         parent_record_bytes: CONTINUATION_RECORD_BYTES,
         max_parent_records: MAX_CONTINUATION_RECORDS,
-        running_x_words: 2,
+        running_x_words: INTEGER_RUNNING_X_WORDS as u32,
         current_y_words: 1,
     };
     draft
@@ -1510,7 +1525,8 @@ fn constant_arithmetic_checks(a: &Operand, b: &Operand, subtract: bool) -> (bool
 }
 
 fn valid_register(register: Register) -> bool {
-    matches!(register, Register::X(0 | 1) | Register::Y(0))
+    matches!(register, Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS)
+        || register == Register::Y(0)
 }
 fn valid_operand(operand: &Operand) -> bool {
     match operand {
@@ -1526,8 +1542,9 @@ fn register_variable(
     register: Register,
 ) -> Result<Variable, RecursiveCallPublicationError> {
     match register {
-        Register::X(0) => Ok(variables.x[0]),
-        Register::X(1) => Ok(variables.x[1]),
+        Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS => {
+            Ok(variables.x[index as usize])
+        }
         Register::Y(0) => Ok(variables.y),
         _ => Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
     }
@@ -1562,7 +1579,9 @@ fn load_small(
     refused: Block,
 ) -> Result<Inst, RecursiveCallPublicationError> {
     let (base, offset) = match register {
-        Register::X(index @ 0..=1) => (inputs.x, i32::from(index) * 8),
+        Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS => {
+            (inputs.x, i32::from(index) * 8)
+        }
         Register::Y(0) => (inputs.y, 0),
         _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
     };
@@ -1579,8 +1598,9 @@ fn load_small(
 }
 
 fn published_values(site: Site) -> Vec<StatepointValueLocation> {
-    [Register::X(0), Register::X(1), Register::Y(0)]
-        .into_iter()
+    (0..INTEGER_RUNNING_X_WORDS)
+        .map(|index| Register::X(index as u16))
+        .chain([Register::Y(0)])
         .filter(|register| {
             site.initialized.contains(*register)
                 && (!matches!(register, Register::Y(_)) || site.y_words != 0)
@@ -1612,7 +1632,7 @@ fn publish(
 {
     let mut term_stores = Vec::new();
     term_stores
-        .try_reserve_exact(3)
+        .try_reserve_exact(INTEGER_RUNNING_X_WORDS + 1)
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
     for value in published_values(site) {
         let StatepointValue::TermRegister(register) = value.value else {
@@ -1629,8 +1649,8 @@ fn publish(
     }
     // Dead X cells become canonical nil; an uninitialized active Y cell stays
     // explicitly NonValue and is absent from the emitted term inventory.
-    for index in 0..2 {
-        if !site.initialized.contains(Register::X(index)) {
+    for index in 0..INTEGER_RUNNING_X_WORDS as u16 {
+        if variables.used_x[index as usize] && !site.initialized.contains(Register::X(index)) {
             let nil = builder.ins().iconst(I64, NIL_WORD as i64);
             builder
                 .ins()
@@ -2034,7 +2054,7 @@ mod tests {
         assert!(opcodes.contains(&Opcode::Iadd));
         assert!(opcodes.contains(&Opcode::Isub));
         assert!(!opcodes.contains(&Opcode::Call));
-        assert_eq!(draft.running_x_words, 2);
+        assert_eq!(draft.running_x_words, INTEGER_RUNNING_X_WORDS as u32);
         assert_eq!(draft.current_y_words, 1);
     }
 
@@ -2224,7 +2244,7 @@ mod tests {
             .filter(|exit| exit.exit != IntegerBodyExit::Return)
         {
             let site = schema
-                .verify_current_frame(exit.source, 2, 1)
+                .verify_current_frame(exit.source, INTEGER_RUNNING_X_WORDS, 1)
                 .expect("actual source and bank extents");
             let publication = draft
                 .publications
