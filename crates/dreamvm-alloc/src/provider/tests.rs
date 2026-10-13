@@ -212,7 +212,11 @@ fn refused_resize_keeps_its_charge_even_when_the_index_cannot_grow() {
     crate::index::refuse_next_reservation();
     assert!(unsafe { allocator.realloc(pointer, layout, 97) }.is_null());
     allocator.inner.refuse.store(false, Ordering::Relaxed);
-    assert_eq!(account.live_bytes(), 37, "the unchanged block is still charged");
+    assert_eq!(
+        account.live_bytes(),
+        37,
+        "the unchanged block is still charged"
+    );
 
     unsafe { allocator.dealloc(pointer, layout) };
     assert_eq!(account.live_bytes(), 0);

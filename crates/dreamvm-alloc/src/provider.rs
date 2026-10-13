@@ -12,12 +12,7 @@
 //!   the backend refuses leaves the original block, its bytes, and its charge
 //!   untouched.
 
-use crate::{
-    account::Account,
-    accounting::GlobalObservation,
-    index::Index,
-    scope,
-};
+use crate::{account::Account, accounting::GlobalObservation, index::Index, scope};
 use allocator_api2::alloc::{AllocError, Allocator as ApiAllocator, Global};
 use std::{
     alloc::{GlobalAlloc, Layout, System},
