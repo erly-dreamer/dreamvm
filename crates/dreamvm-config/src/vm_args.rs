@@ -128,6 +128,8 @@ impl CliOverrides {
     ///   values are stored as `None` (the resolver will use the default); the
     ///   caller is responsible for surfacing the error if needed (the raw
     ///   string is available via [`vm_arg_value`] for diagnostic purposes).
+    ///   An empty first occurrence selects interactive mode, even when a later
+    ///   occurrence says embedded. Multiple values fail startup validation.
     ///
     /// Code-path flags (`-pa`/`-pz`) and the log level are NOT projected here:
     /// `-pa`/`-pz` feed the code-server resolver directly, while the CLI layer
@@ -151,7 +153,13 @@ impl CliOverrides {
         };
         // `-mode interactive | embedded` -- first occurrence wins (OTP takes the
         // first `-mode` flag, `erl` does not stack them).
-        let boot_mode = first_value("-mode").and_then(|v| BootMode::parse(&v));
+        let boot_mode =
+            args.flags_named("-mode")
+                .next()
+                .and_then(|flag| match flag.args.as_slice() {
+                    [value] => BootMode::parse(value),
+                    _ => Some(BootMode::Interactive),
+                });
         CliOverrides {
             node: node_raw
                 .map(|v| substitute_env_vars(&v))
@@ -361,6 +369,11 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
         }
 
         if let Some((name, value)) = glued_numeric_flag_arg(&flag.name) {
+            // OTP's legacy request selects a table implementation, not a
+            // capacity. DREAM retains its own representation and prior limit.
+            if matches!(name, "+P" | "+Q") && value == "legacy" {
+                continue;
+            }
             match name {
                 "+P" => {
                     flags.max_processes = parse_bounded_u64(
@@ -419,6 +432,9 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             "+D" => flags.debugger_enabled = true,
             "+P" => {
                 if let Some(value) = flag.args.first() {
+                    if value == "legacy" {
+                        continue;
+                    }
                     flags.max_processes = parse_bounded_u64(
                         value,
                         "+P",
@@ -436,6 +452,9 @@ fn parse_vm_flags_inner(args: &VmArgs) -> (VmFlags, Vec<String>, Vec<InvalidVmFl
             }
             "+Q" => {
                 if let Some(value) = flag.args.first() {
+                    if value == "legacy" {
+                        continue;
+                    }
                     flags.max_ports = parse_bounded_u64(
                         value,
                         "+Q",
@@ -604,7 +623,8 @@ fn glued_numeric_flag_arg(name: &str) -> Option<(&'static str, &str)> {
         if let Some(value) = name.strip_prefix(prefix)
             && !value.is_empty()
             && value.as_bytes().first().is_some_and(|byte| {
-                byte.is_ascii_digit()
+                matches!(prefix, "+P" | "+Q" | "+zdbbl")
+                    || byte.is_ascii_digit()
                     || matches!(byte, b'-' | b'+')
                     || (prefix == "+S" && *byte == b':')
             })
@@ -757,10 +777,12 @@ fn parse_dist_buffer_limit(value: &str, invalid: &mut Vec<InvalidVmFlag>) -> Opt
 /// Returns [`ConfigError::BadBootMode`] when the `-mode` flag is present with
 /// a value that is not `interactive`, `embedded`, or `minimal`.
 pub fn validate_mode_flag(args: &VmArgs) -> Result<(), ConfigError> {
-    if let Some(value) = vm_arg_value(args, "-mode")
-        && BootMode::parse(value).is_none()
-    {
-        return Err(ConfigError::BadBootMode(value.to_owned()));
+    if let Some(flag) = args.flags_named("-mode").next() {
+        match flag.args.as_slice() {
+            [] => {}
+            [value] if BootMode::parse(value).is_some() => {}
+            _ => return Err(ConfigError::BadBootMode(flag.args.join(" "))),
+        }
     }
     Ok(())
 }
@@ -844,6 +866,54 @@ mod tests {
 
     fn parse(src: &str) -> VmArgs {
         parse_vm_args(src.as_bytes()).expect("vm.args parses")
+    }
+
+    #[test]
+    fn checked_capacity_flags_reject_malformed_split_and_glued_values() {
+        for source in [
+            "+Pbad",
+            "+Qbad",
+            "+zdbblbad",
+            "+P bad",
+            "+Q bad",
+            "+zdbbl bad",
+        ] {
+            assert!(parse_vm_flags_checked(&parse(source)).is_err(), "{source}");
+        }
+        let (_, unknown) = parse_vm_flags_checked(&parse("+SDcpu 1")).unwrap();
+        assert_eq!(unknown, vec!["+SDcpu"]);
+    }
+
+    #[test]
+    fn legacy_table_requests_preserve_explicit_capacities() {
+        for source in [
+            "+P 4096\n+P legacy\n+Q 8192\n+Q legacy",
+            "+P4096\n+Plegacy\n+Q8192\n+Qlegacy",
+        ] {
+            let (flags, unknown) = parse_vm_flags_checked(&parse(source)).unwrap();
+            assert_eq!(flags.max_processes, Some(4096));
+            assert_eq!(flags.max_ports, Some(8192));
+            assert!(unknown.is_empty());
+        }
+        let (flags, _) = parse_vm_flags_checked(&parse("+P legacy\n+Q legacy")).unwrap();
+        assert_eq!(flags.max_processes, None);
+        assert_eq!(flags.max_ports, None);
+    }
+
+    #[test]
+    fn empty_first_mode_occurrence_remains_interactive() {
+        let args = parse("-mode\n-mode embedded\n");
+        assert_eq!(
+            CliOverrides::from_vm_args(&args).boot_mode,
+            Some(BootMode::Interactive)
+        );
+        assert!(validate_mode_flag(&args).is_ok());
+        let args = parse("-mode embedded extra\n");
+        assert_ne!(
+            CliOverrides::from_vm_args(&args).boot_mode,
+            Some(BootMode::Embedded)
+        );
+        assert!(validate_mode_flag(&args).is_err());
     }
 
     #[test]
@@ -1250,15 +1320,15 @@ mod tests {
 
     #[test]
     fn typo_flag_warns_in_normal_mode() {
-        // +Pp is a typo of +P; it is unknown and goes into the unknown list.
+        // +bogus is unsupported and goes into the unknown list.
         // In normal mode (strict = false) report returns Ok (warn-and-continue).
         // We cannot assert on the tracing WARN log without a subscriber, but we
         // verify the function does not return an error.
-        let args = parse("+Pp 1024\n");
+        let args = parse("+bogus 1024\n");
         let (_flags, unknown) = parse_vm_flags(&args);
         assert!(
-            unknown.contains(&"+Pp".to_string()),
-            "typo'd +Pp must appear in unknown"
+            unknown.contains(&"+bogus".to_string()),
+            "typo'd +bogus must appear in unknown"
         );
         assert!(
             report_unrecognized_vm_flags_inner(&unknown, false).is_ok(),
@@ -1270,11 +1340,11 @@ mod tests {
     fn typo_flag_errors_in_strict_mode() {
         // strict = true: the first unknown flag must produce
         // ConfigError::UnrecognizedVmFlag.
-        let args = parse("+Pp 1024\n");
+        let args = parse("+bogus 1024\n");
         let (_flags, unknown) = parse_vm_flags(&args);
         match report_unrecognized_vm_flags_inner(&unknown, true) {
             Err(ConfigError::UnrecognizedVmFlag(name)) => {
-                assert_eq!(name, "+Pp");
+                assert_eq!(name, "+bogus");
             }
             other => panic!("expected UnrecognizedVmFlag, got {other:?}"),
         }

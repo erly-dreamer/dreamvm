@@ -16,7 +16,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use serde::Deserialize;
@@ -2090,15 +2090,14 @@ impl EnvOverrides {
         let epmd_address = if epmd_host.is_some() || epmd_port.is_some() {
             let host = epmd_host.as_deref().unwrap_or("127.0.0.1");
             let port = epmd_port.unwrap_or(4369);
-            let address = format!("{host}:{port}");
-            if parse_epmd_address(&address).is_none() {
-                return Err(bad_env(
+            let ip = host.parse::<IpAddr>().map_err(|_| {
+                bad_env(
                     "ERL_EPMD_ADDRESS",
                     host,
-                    "an IPv4 address; use ERL_EPMD_PORT for the port",
-                ));
-            }
-            Some(address)
+                    "an IPv4 or IPv6 address; use ERL_EPMD_PORT for the port",
+                )
+            })?;
+            Some(SocketAddr::new(ip, port).to_string())
         } else {
             None
         };
@@ -4045,6 +4044,22 @@ mod tests {
             &VmFlags::default(),
         );
         assert_eq!(cfg.health, HealthConfig::default());
+    }
+
+    #[test]
+    fn environment_reader_accepts_raw_ipv6_epmd_address_and_port_override() {
+        for (host, port, expected) in [
+            ("::1", None, "[::1]:4369"),
+            ("::1", Some("4370"), "[::1]:4370"),
+            ("127.0.0.1", Some("4370"), "127.0.0.1:4370"),
+        ] {
+            let mut values = BTreeMap::from([("ERL_EPMD_ADDRESS", OsString::from(host))]);
+            if let Some(port) = port {
+                values.insert("ERL_EPMD_PORT", OsString::from(port));
+            }
+            let env = EnvOverrides::from_env_with(|name| values.get(name).cloned()).unwrap();
+            assert_eq!(env.epmd_address.as_deref(), Some(expected));
+        }
     }
 
     #[test]

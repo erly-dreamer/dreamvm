@@ -50,6 +50,11 @@ Cross-references:
 
 ## 1. Process limits
 
+The `+P legacy` and `+Q legacy` forms are accepted, including glued forms
+such as `+Plegacy`. They leave any numeric capacity unchanged; DREAM uses its
+own table implementation. Malformed split or glued capacity values, such as
+`+P bad` or `+Pbad`, fail startup.
+
 ### `+P N`: maximum process count
 
 **Support: HONORED**

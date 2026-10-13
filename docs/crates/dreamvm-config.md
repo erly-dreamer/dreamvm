@@ -70,6 +70,9 @@ script paths according to ADR 0010.
 listeners, EPMD lifecycle, TLS transport construction, seed dialing, and
 reconnect policy.
 
+The environment EPMD address accepts a single raw IPv4 or IPv6 address, with
+`ERL_EPMD_PORT` supplying the port independently.
+
 Distribution TLS requires `tls_cert`, `tls_key`, and `tls_ca` together.
 `tls_verify` accepts `mutual` or `server`; incomplete material is an error and
 never falls back to plaintext.
