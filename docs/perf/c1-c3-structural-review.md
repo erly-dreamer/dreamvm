@@ -766,7 +766,9 @@ each `CallExt`, while the generated scalar body runs the proven pure source
 steps? The original dispatcher still performs each dynamic `CallExt`, BIF
 cost and postlude. The original owner retains frame/root publication and
 retirement; generated source debits follow its sealed instruction order.
-No actual prepared invocation or CPU result is established yet. The law must
+The cold scheduler law observes native entry and a prepared effect, but
+completion and yield/resume qualification remain open. No CPU result is
+established yet. The law must
 prove generated activity, continuous canonical Ref custody through physical
 frame and tail transitions, and capability retirement before every root or
 owner handoff, with exact per-call effects and no replay across budget resume.
