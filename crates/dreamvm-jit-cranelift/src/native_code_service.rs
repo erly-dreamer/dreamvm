@@ -2724,33 +2724,11 @@ impl NativeCodeService {
             .iter()
             .find(|member| member.source.entry == head.entry)
         {
-            let range = member.instruction_range();
             // Diagnostic amortization policy over the complete sealed body.
             // Short scalar leaves cost less in ordinary dispatch than their
             // current native admission and binding boundary. Recursive bodies
             // and loops keep their existing nomination.
-            if member.instructions().len() <= 16
-                && module.instructions[range.start.index()..range.end.index()]
-                    .iter()
-                    .all(|instruction| {
-                        use dreamvm_ir::Instruction;
-                        matches!(
-                            instruction,
-                            Instruction::Label { .. }
-                                | Instruction::Line { .. }
-                                | Instruction::Move { .. }
-                                | Instruction::IsInteger { .. }
-                                | Instruction::IsEqExact { .. }
-                                | Instruction::IsGe { .. }
-                                | Instruction::IsLt { .. }
-                                | Instruction::GcBif1 { .. }
-                                | Instruction::GcBif2 { .. }
-                                | Instruction::Bif1 { .. }
-                                | Instruction::Bif2 { .. }
-                                | Instruction::Return
-                        )
-                    })
-            {
+            if integer_member_is_short_scalar_leaf(module, member) {
                 return false;
             }
         }
@@ -3074,6 +3052,36 @@ fn execute_build(mut command: BuildCommand, inner: &Weak<ServiceInner>) {
     let _ = guard.insert();
 }
 
+// Share the existing nomination policy with production selection so an entry
+// that this runtime always declines cannot occupy the source's sole artifact.
+fn integer_member_is_short_scalar_leaf(
+    module: &DreamModule,
+    member: &dreamvm_ir::CompilerExecutionIr,
+) -> bool {
+    let range = member.instruction_range();
+    member.instructions().len() <= 16
+        && module.instructions[range.start.index()..range.end.index()]
+            .iter()
+            .all(|instruction| {
+                use dreamvm_ir::Instruction;
+                matches!(
+                    instruction,
+                    Instruction::Label { .. }
+                        | Instruction::Line { .. }
+                        | Instruction::Move { .. }
+                        | Instruction::IsInteger { .. }
+                        | Instruction::IsEqExact { .. }
+                        | Instruction::IsGe { .. }
+                        | Instruction::IsLt { .. }
+                        | Instruction::GcBif1 { .. }
+                        | Instruction::GcBif2 { .. }
+                        | Instruction::Bif1 { .. }
+                        | Instruction::Bif2 { .. }
+                        | Instruction::Return
+                )
+            })
+}
+
 fn canonical_integer_build(
     module: &DreamModule,
     bif_table: &BifTable,
@@ -3091,7 +3099,18 @@ fn canonical_integer_build(
         };
         after = Some(head.entry.0);
         match PreparedIntegerTextArtifactBuild::prepare(module, head, bif_table, runtime.clone()) {
-            Ok(prepared) => return Ok(Some(prepared)),
+            Ok(prepared) => {
+                if prepared
+                    .statepoints()
+                    .execution()
+                    .iter()
+                    .find(|member| member.source.entry == head.entry)
+                    .is_some_and(|member| integer_member_is_short_scalar_leaf(module, member))
+                {
+                    continue;
+                }
+                return Ok(Some(prepared));
+            }
             Err(IntegerTextProviderError::Unsupported) => {}
             Err(error) => return Err(error),
         }

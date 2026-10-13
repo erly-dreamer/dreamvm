@@ -5,6 +5,12 @@ existing charged member boundary. It retains the ordinary initialized-word,
 register, frame, debit, poll and publication checks; other local calls still
 require their original recursive group qualification.
 
+Integer source preparation shares the consumer's existing short scalar leaf
+nomination policy. A leaf that ordinary execution always declines cannot
+occupy the source's sole selected artifact and prevent a later eligible loop
+from receiving native text. Selection still stops at the first eligible entry;
+complete multi-entry source coverage remains separate work.
+
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.
