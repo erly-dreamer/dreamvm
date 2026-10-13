@@ -517,7 +517,6 @@ enum SelectedEtfScalar {
 
 struct SelectedEtfChunkVisitor {
     chunks: Vec<EncodedEtfChunk>,
-    scalar_bytes: Vec<u8>,
     frames: Vec<SelectedEtfFrame>,
     scalar: Option<SelectedEtfScalar>,
     total_len: usize,
@@ -539,7 +538,6 @@ impl SelectedEtfChunkVisitor {
     ) -> Self {
         Self {
             chunks: Vec::new(),
-            scalar_bytes: Vec::new(),
             frames: Vec::new(),
             scalar: None,
             total_len: 0,
@@ -618,10 +616,7 @@ impl SelectedEtfChunkVisitor {
             })?;
         debug_assert!(total_len <= self.max_len);
         if let SelectedEtfSegment::Bytes(bytes) = segment {
-            self.chunks
-                .try_reserve(2)
-                .map_err(|_| storage("ETF segment table allocation rejected"))?;
-            self.flush_scalar_bytes()?;
+            debug_assert!(self.chunks.len() < self.chunks.capacity());
             self.chunks
                 .push(EncodedEtfChunk::from(bytes.into_boxed_slice()));
         }
@@ -636,32 +631,9 @@ impl SelectedEtfChunkVisitor {
     }
 
     fn scalar_leaf(&mut self, bytes: &[u8]) -> Result<(), EtfError> {
-        self.admit_segment(bytes.len())?;
-        if !self.size_only {
-            if self.scalar_bytes.len() + bytes.len() > 8192 {
-                self.flush_scalar_bytes()?;
-            }
-            if self.scalar_bytes.capacity() < self.scalar_bytes.len() + bytes.len() {
-                self.scalar_bytes
-                    .try_reserve(128.max(bytes.len()))
-                    .map_err(|_| storage("ETF scalar buffer allocation rejected"))?;
-            }
-            self.scalar_bytes.extend_from_slice(bytes);
-        }
-        self.total_len += bytes.len();
-        Ok(())
-    }
-
-    fn flush_scalar_bytes(&mut self) -> Result<(), EtfError> {
-        if !self.scalar_bytes.is_empty() {
-            self.chunks
-                .try_reserve(1)
-                .map_err(|_| storage("ETF segment table allocation rejected"))?;
-            let bytes = core::mem::take(&mut self.scalar_bytes);
-            self.chunks
-                .push(EncodedEtfChunk::from(bytes.into_boxed_slice()));
-        }
-        Ok(())
+        let mut out = self.admitted_vec(bytes.len(), "ETF scalar allocation rejected")?;
+        out.extend_from_slice(bytes);
+        self.append(out)
     }
 
     fn float(&mut self, value: f64) -> Result<(), EtfError> {
@@ -859,7 +831,6 @@ impl SelectedEtfChunkVisitor {
             .ok_or(EtfError::UnsupportedTermShape {
                 reason: "bignum magnitude exceeds the ETF u32 byte width",
             })?;
-        self.flush_scalar_bytes()?;
         let header_chunk = self.chunks.len();
         let small_header = limb_count.saturating_mul(8) <= u8::MAX as usize;
         if small_header {
@@ -878,7 +849,6 @@ impl SelectedEtfChunkVisitor {
                 u8::from(matches!(sign, FragmentBigIntSign::Negative)),
             ])?;
         }
-        self.flush_scalar_bytes()?;
         self.scalar = Some(SelectedEtfScalar::BigInt {
             header_chunk,
             small_header,
@@ -1193,7 +1163,6 @@ impl SelectedEtfChunkVisitor {
                 write_integer_field(header.old_index, &mut out);
                 write_integer_field(header.old_uniq as i32, &mut out);
                 self.write_term_pid(&creator, &mut out)?;
-                self.flush_scalar_bytes()?;
                 let header_chunk = self.chunks.len();
                 let size_base =
                     self.total_len
@@ -1273,9 +1242,8 @@ impl SelectedEtfChunkVisitor {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<EncodedEtfChunk>, EtfError> {
+    fn finish(self) -> Result<Vec<EncodedEtfChunk>, EtfError> {
         self.validate_complete()?;
-        self.flush_scalar_bytes()?;
         Ok(self.chunks)
     }
 }
@@ -1352,14 +1320,10 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
                 if let Ok(value) = u8::try_from(value) {
                     self.scalar_leaf(&[TAG_SMALL_INTEGER_EXT, value])
                 } else if let Ok(value) = i32::try_from(value) {
-                    let integer = value.to_be_bytes();
-                    self.scalar_leaf(&[
-                        TAG_INTEGER_EXT,
-                        integer[0],
-                        integer[1],
-                        integer[2],
-                        integer[3],
-                    ])
+                    let mut out = self.admitted_vec(5, "ETF integer allocation rejected")?;
+                    out.push(TAG_INTEGER_EXT);
+                    out.extend_from_slice(&value.to_be_bytes());
+                    self.append(out)
                 } else {
                     self.begin_bigint(
                         if value.is_negative() {
@@ -1424,14 +1388,10 @@ impl SelectedEtfChunkVisitor {
                 if let Ok(value) = u8::try_from(value) {
                     self.scalar_leaf(&[TAG_SMALL_INTEGER_EXT, value])
                 } else if let Ok(value) = i32::try_from(value) {
-                    let integer = value.to_be_bytes();
-                    self.scalar_leaf(&[
-                        TAG_INTEGER_EXT,
-                        integer[0],
-                        integer[1],
-                        integer[2],
-                        integer[3],
-                    ])
+                    let mut out = self.admitted_vec(5, "ETF integer allocation rejected")?;
+                    out.push(TAG_INTEGER_EXT);
+                    out.extend_from_slice(&value.to_be_bytes());
+                    self.append(out)
                 } else {
                     self.begin_bigint(
                         if value.is_negative() {
@@ -1663,9 +1623,6 @@ impl SelectedEtfEncodeStream {
         }
         if !self.visitor.size_only && self.visitor.chunks.try_reserve(chunks.len()).is_err() {
             return Err((SelectedEtfEncodeFailure::Capacity, chunks));
-        }
-        if let Err(error) = self.visitor.flush_scalar_bytes() {
-            return Err((error.into(), chunks));
         }
         if let Err(error) = self.ensure_local_iovec_prefix() {
             return Err((error, chunks));
