@@ -60221,6 +60221,10 @@ fn initialize_multi_fragment_starts(
         .checked_add(STARTS_PER_BYTE - 1)
         .ok_or(FragmentHeapCopyRejection::Capacity)?
         / STARTS_PER_BYTE;
+    let mut imported_starts = plans
+        .iter()
+        .flat_map(|plan| plan.direct_starts.iter())
+        .chain(additional_starts.iter());
     for byte_index in 0..draft.plan.young_start_bytes {
         let mut packed = 0_u8;
         for within_byte in 0..STARTS_PER_BYTE {
@@ -60233,19 +60237,9 @@ fn initialize_multi_fragment_starts(
                     .start(DirectSpace::Young, index)
                     .map_err(map_fragment_relocation_rejection)?
             } else if index < young_len {
-                let mut imported = index - source.descriptor.young_len;
-                let mut found = None;
-                for plan in plans {
-                    if imported < plan.direct_starts.len() {
-                        found = plan.direct_starts.get(imported).copied();
-                        break;
-                    }
-                    imported = imported
-                        .checked_sub(plan.direct_starts.len())
-                        .ok_or(FragmentHeapCopyRejection::Capacity)?;
-                }
-                found
-                    .or_else(|| additional_starts.get(imported).copied())
+                imported_starts
+                    .next()
+                    .copied()
                     .ok_or(FragmentHeapCopyRejection::Capacity)?
             } else {
                 DirectStartShape::Vacant
