@@ -32204,13 +32204,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// # Errors
     /// Rejects stale coordinates, invalid sources, or canonical preparation.
     #[doc(hidden)]
-    pub fn settle_running_bs_match(
+    fn try_running_bs_match(
         &mut self,
-        request: ResidentBinaryMatchRequest,
-        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        request: &ResidentBinaryMatchRequest,
+        owner: &ExecutionModuleDispatchBorrow,
+        heap: &dreamvm_process::ProcessTermContext<'_>,
         lease: &SchedulerTermLease,
-        _resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
-    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+    ) -> Result<Option<ResidentBinaryMatchAnswer>, InterpError> {
         if self.next_resident_stateless_bif_generation != request.generation
             || self.ip != request.resume_ip
             || self.resident_stateless_bif.is_some()
@@ -32220,11 +32220,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let opcode_debit = request
             .opcode_debit
             .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-        let owner = self
-            .dispatch_module
-            .as_ref()
-            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
-            .dispatch_borrow();
         let Some(Instruction::BsMatch {
             fail,
             ctx,
@@ -32336,7 +32331,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     let source = source.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
                     match answer.prepare_plan_from_source(
                         &arguments,
-                        &owner,
+                        owner,
                         request.resume_ip,
                         None,
                         source,
@@ -32380,6 +32375,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             }
             dreamvm_gc::ProcessRegionTermTailBuildAttempt::NeedsInventory(pending) => drop(pending),
         }
+        Ok(Some(answer))
+    }
+
+    /// Settle the same original transaction after a capacity miss or absent loan.
+    /// # Errors
+    /// Returns stale coordinates or the original preparation refusal.
+    #[doc(hidden)]
+    pub fn settle_running_bs_match(
+        &mut self,
+        request: ResidentBinaryMatchRequest,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+        lease: &SchedulerTermLease,
+        _resolve_atom: impl dreamvm_term::TermBuildAtomResolver,
+    ) -> Result<Option<ResidentStatelessBifRequest>, InterpError> {
+        let owner = self
+            .dispatch_module
+            .as_ref()
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?
+            .dispatch_borrow();
+        let terms = dreamvm_process::ProcessTermContext::new(heap);
+        let Some(answer) = self.try_running_bs_match(&request, &owner, &terms, lease)? else {
+            return Ok(None);
+        };
+        let Some(Instruction::BsMatch { fail, ctx, .. }) =
+            owner.module().instructions.get(request.resume_ip)
+        else {
+            return Err(ResidentStatelessBifFailure::StaleRequest.into());
+        };
+        let opcode_debit = request
+            .opcode_debit
+            .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
         // The exact original opcode remains borrowed. Canonical preparation
         // takes its ordinary snapshots again, before any destination publishes.
         match self.prepare_resident_binary_match(
@@ -83385,14 +83411,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             });
         }
         if self.process.resident_stateless_bif.is_none() {
-            let generation = self.process.next_resident_stateless_bif_generation;
-            return Err(InterpError::BinaryMatchConstructionRequested {
-                request: ResidentBinaryMatchRequest {
-                    generation,
-                    resume_ip: self.process.ip,
-                    opcode_debit: None,
-                },
-            });
+            let mut request = ResidentBinaryMatchRequest {
+                generation: self.process.next_resident_stateless_bif_generation,
+                resume_ip: self.process.ip,
+                // Running dispatch has already paid the original opcode charge.
+                opcode_debit: Some(0),
+            };
+            if let Some(context) = self.proc_ctx.as_deref_mut()
+                && let Some(terms) = context.term_context
+            {
+                let owner = self.cur_module.owner().dispatch_borrow();
+                let completed = context.resident_ops.with_term_domain_lease(|lease| {
+                    self.process
+                        .try_running_bs_match(&request, &owner, terms, lease)
+                })?;
+                if completed.is_none() {
+                    return Ok(DispatchStep::Continue);
+                }
+            }
+            request.opcode_debit = None;
+            return Err(InterpError::BinaryMatchConstructionRequested { request });
         }
 
         {

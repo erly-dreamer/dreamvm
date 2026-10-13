@@ -1392,6 +1392,23 @@ impl<'a> CurrentResident<'a> {
 }
 
 trait CurrentProcessHeapBackend {
+    #[allow(clippy::type_complexity)]
+    fn try_binary_match_source_tail_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        word: ExecutionWord,
+        prepare: &mut dyn FnMut(
+            Result<
+                Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+                dreamvm_term::RegionSetTermBuildRejection,
+            >,
+        )
+            -> Result<Option<dreamvm_term::PreparedTermBuildCohortPlan>, ()>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, ()>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    >;
+
     fn with_fitting_send_source(
         &mut self,
         visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
@@ -1908,6 +1925,24 @@ trait CurrentProcessHeapBackend {
 }
 
 impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
+    fn try_binary_match_source_tail_build(
+        &mut self,
+        lease: &SchedulerTermLease,
+        word: ExecutionWord,
+        prepare: &mut dyn FnMut(
+            Result<
+                Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+                dreamvm_term::RegionSetTermBuildRejection,
+            >,
+        )
+            -> Result<Option<dreamvm_term::PreparedTermBuildCohortPlan>, ()>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, ()>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    > {
+        dreamvm_gc::ProcessTermScope::try_binary_match_source_tail_build(self, lease, word, prepare)
+    }
+
     fn with_fitting_send_source(
         &mut self,
         visit: &mut dyn FnMut(&mut dreamvm_gc::ProcessTermScope<'_>),
@@ -2841,6 +2876,47 @@ fn resident_hibernate3_list_arity(
 }
 
 impl<'scope> ProcessTermContext<'scope> {
+    /// Attempt the original binary-match transaction inside this heap loan.
+    /// Capacity misses retain their plan and require the ordinary stopped path.
+    /// # Errors
+    /// Returns the original source, callback or tail-install refusal.
+    /// # Panics
+    /// Panics if the backend does not invoke preparation exactly once.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    pub fn try_binary_match_source_tail_build<E>(
+        &self,
+        lease: &SchedulerTermLease,
+        word: ExecutionWord,
+        prepare: impl FnOnce(
+            Result<
+                Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+                dreamvm_term::RegionSetTermBuildRejection,
+            >,
+        ) -> Result<Option<dreamvm_term::PreparedTermBuildCohortPlan>, E>,
+    ) -> Result<
+        Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, E>,
+        dreamvm_term::RegionSetTermBuildRejection,
+    > {
+        let mut prepare = Some(prepare);
+        let mut failure = None;
+        let result = self.heap.borrow_mut().try_binary_match_source_tail_build(
+            lease,
+            word,
+            &mut |source| match prepare.take().expect("one original match preparation")(source) {
+                Ok(plan) => Ok(plan),
+                Err(error) => {
+                    failure = Some(error);
+                    Err(())
+                }
+            },
+        )?;
+        Ok(match result {
+            Ok(built) => Ok(built),
+            Err(()) => Err(failure.expect("original match preparation refusal")),
+        })
+    }
+
     /// Prepare one original fitting cons through this exact current heap lender.
     /// A miss publishes nothing and retains the original opcode inputs.
     /// # Errors
