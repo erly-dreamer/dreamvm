@@ -223,7 +223,9 @@ is fatal (`system_limit` exception on `binary_to_atom/2` and friends).
 DREAM: parsed and wired into the atom table's hard cap at boot (pre-
 boot only; changing the cap after the table is initialised has no effect).
 Values outside `8 192..=16 777 216` are rejected. Without an explicit `+t`, a
-cgroup memory advisory may select a smaller default before construction.
+cgroup memory advisory may select a smaller default before construction. It
+uses the smallest finite `memory.max` among the process's cgroup and its
+visible ancestors, stopping at the cgroup mount boundary.
 Readable via `erlang:system_info(atom_limit)`.
 
 **vm.args**

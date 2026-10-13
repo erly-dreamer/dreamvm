@@ -76,7 +76,8 @@ never falls back to plaintext.
 
 ### Resource advisories
 
-`read_memory_limit` reads the process's cgroup v2 memory limit when available.
+`read_memory_limit` reads the smallest finite cgroup v2 memory limit in the
+process's visible ancestor hierarchy when available.
 `advisory_max_processes` and `advisory_atom_table_size` provide conservative
 defaults for small containers. Explicit operator limits win over these
 advisories.
@@ -171,7 +172,8 @@ mirror owns that value.
 `extract_kernel_sync_nodes` reads `sync_nodes_optional`,
 `sync_nodes_mandatory`, and `sync_nodes_timeout` from the parsed kernel
 environment for the daemon's boot wait loop. Positive integer timeouts wider
-than 32 bits retain their millisecond value in DREAM's `u64` wait budget.
+than 32 bits retain their millisecond value in DREAM's `u64` wait budget; larger values
+saturate at `u64::MAX`.
 `parse_hosts_erlang` and `read_hosts_erlang` support OTP's host-file format;
 `resolve` also caches that list in `VmConfig` for Rust-side boot tooling.
 

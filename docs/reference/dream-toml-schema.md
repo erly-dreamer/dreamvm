@@ -322,9 +322,8 @@ supplying `DREAM_HEALTH_BIND` / `--healthz-addr` implicitly enables it.
 ### `[health] bind`
 
 - **Type:** `"host:port"` string
-- **Default:** absent (no listener)
-- **Required:** no (but must be set when `enabled = true`, unless
-  overridden by `DREAM_HEALTH_BIND` or `--healthz-addr`)
+- **Default:** `"127.0.0.1:9090"` when enabled; otherwise no listener
+- **Required:** no
 - **CLI override:** `--healthz-addr`
 - **Env override:** `DREAM_HEALTH_BIND`
 

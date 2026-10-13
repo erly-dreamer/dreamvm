@@ -2577,7 +2577,7 @@ pub fn resolve(
     };
 
     // Health probe: cli rung (`--healthz-addr`) > env rung (`DREAM_HEALTH_BIND`)
-    // > file rung (`[health] enabled` + `[health] bind`).
+    // > file rung (`[health] enabled` or `[health] bind`).
     //
     // Bind-address precedence (highest first):
     //   cli (--healthz-addr) > env (DREAM_HEALTH_BIND) > file ([health] bind)
@@ -2594,9 +2594,11 @@ pub fn resolve(
         let file_bind: Option<SocketAddr> =
             file.health.bind.as_deref().and_then(|s| s.parse().ok());
         // Enabled when any of: --healthz-addr set, DREAM_HEALTH_BIND set,
-        // [health] enabled = true.
-        let enabled =
-            cli_bind.is_some() || env_bind.is_some() || file.health.enabled.unwrap_or(false);
+        // [health] bind set, or [health] enabled = true.
+        let enabled = cli_bind.is_some()
+            || env_bind.is_some()
+            || file_bind.is_some()
+            || file.health.enabled.unwrap_or(false);
         let bind = if enabled {
             Some(cli_bind.or(env_bind).or(file_bind).unwrap_or(default_bind))
         } else {
@@ -3729,6 +3731,25 @@ mod tests {
             cfg.health.bind,
             Some("0.0.0.0:8080".parse::<SocketAddr>().unwrap())
         );
+    }
+
+    #[test]
+    fn health_bind_file_implies_enabled() {
+        for enabled in ["", "enabled = false\n"] {
+            let file = DreamToml::parse(&format!("[health]\n{enabled}bind = \"127.0.0.1:9092\"\n"))
+                .unwrap();
+            let cfg = resolve(
+                &CliOverrides::default(),
+                &EnvOverrides::default(),
+                &file,
+                &VmFlags::default(),
+            );
+            assert!(cfg.health.enabled);
+            assert_eq!(
+                cfg.health.bind,
+                Some("127.0.0.1:9092".parse::<SocketAddr>().unwrap())
+            );
+        }
     }
 
     #[test]

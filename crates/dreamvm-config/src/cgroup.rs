@@ -40,7 +40,7 @@
 //! so an operator who does not supply any knobs gets a memory-aware default
 //! instead of the bare OTP default that would OOM-kill the pod.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// The discovered cgroup v2 memory limit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,44 +60,83 @@ const GIB: u64 = 1024 * MIB;
 /// controller, read-denied in a hardened container). Callers must treat `None`
 /// as "no limit discovered" and apply OTP defaults.
 pub fn read_memory_limit() -> Option<MemoryLimit> {
-    let path = memory_max_path()?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    parse_memory_max(text.trim())
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    let (directory, mount) = cgroup_location(&cgroup, &mountinfo)?;
+    read_memory_limit_at(&directory, &mount)
 }
 
-/// Construct the absolute path to `memory.max` for the current process.
-///
-/// The cgroup v2 path is found via `/proc/self/cgroup`:
-/// - Line format: `hierarchy-id:controller-list:cgroup-path`
-/// - For cgroup v2 the hierarchy-id is `0` and the controller-list is empty,
-///   so the format is `0::<relative-path>`.
-/// - The memory.max file is at `/sys/fs/cgroup/<relative-path>/memory.max`.
-///
-/// Returns `None` if the file is missing, unparseable, or no v2 entry is found.
-fn memory_max_path() -> Option<PathBuf> {
-    let cgroup_text = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    for line in cgroup_text.lines() {
-        // cgroup v2 entry: exactly `0::<path>` (hierarchy-id 0, empty
-        // controller list, cgroup-path after the second colon).
-        let mut parts = line.splitn(3, ':');
-        let hier = parts.next()?;
-        let controllers = parts.next()?;
-        let path = parts.next()?;
-        if hier != "0" || !controllers.is_empty() {
-            continue;
-        }
-        // path is the relative cgroup path, e.g. "/" or
-        // "/system.slice/myapp.service". Strip the leading `/` so we can
-        // join it onto the cgroup mount point cleanly.
-        let rel = path.trim_start_matches('/');
-        let abs = if rel.is_empty() {
-            PathBuf::from("/sys/fs/cgroup/memory.max")
-        } else {
-            PathBuf::from(format!("/sys/fs/cgroup/{rel}/memory.max"))
-        };
-        return Some(abs);
+/// Read every visible ancestor, stopping at the cgroup mount boundary.
+fn read_memory_limit_at(directory: &Path, mount: &Path) -> Option<MemoryLimit> {
+    if !directory.starts_with(mount) {
+        return None;
     }
-    None
+    let mut limit = None;
+    for ancestor in directory.ancestors() {
+        // The hierarchy root has no memory.max. Unavailable interfaces do
+        // not discard finite limits discovered elsewhere in the hierarchy.
+        if let Ok(text) = std::fs::read_to_string(ancestor.join("memory.max")) {
+            match parse_memory_max(text.trim()) {
+                Some(MemoryLimit::Bytes(bytes)) => {
+                    let bytes = match limit {
+                        Some(MemoryLimit::Bytes(previous)) => bytes.min(previous),
+                        _ => bytes,
+                    };
+                    limit = Some(MemoryLimit::Bytes(bytes));
+                }
+                Some(MemoryLimit::Unlimited) if limit.is_none() => {
+                    limit = Some(MemoryLimit::Unlimited);
+                }
+                _ => {}
+            }
+        }
+        if ancestor == mount {
+            break;
+        }
+    }
+    limit
+}
+
+/// Resolve membership against a visible cgroup2 mount, including bind mounts
+/// rooted below the hierarchy root. Prefer the widest visible ancestor tree.
+fn cgroup_location(cgroup: &str, mountinfo: &str) -> Option<(PathBuf, PathBuf)> {
+    let path = Path::new(cgroup.lines().find_map(|line| line.strip_prefix("0::"))?);
+    if !path.is_absolute()
+        || path
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (fields, filesystem) = line.split_once(" - ")?;
+            if filesystem.split_whitespace().next()? != "cgroup2" {
+                return None;
+            }
+            let mut fields = fields.split_whitespace();
+            let root = mountinfo_path(fields.nth(3)?);
+            let mount = mountinfo_path(fields.next()?);
+            if !root.is_absolute() || !mount.is_absolute() {
+                return None;
+            }
+            let relative = path.strip_prefix(&root).ok()?;
+            Some((root.components().count(), mount.join(relative), mount))
+        })
+        .min_by_key(|(depth, _, _)| *depth)
+        .map(|(_, directory, mount)| (directory, mount))
+}
+
+fn mountinfo_path(field: &str) -> PathBuf {
+    // proc mountinfo escapes whitespace and backslashes in path fields.
+    PathBuf::from(
+        field
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\"),
+    )
 }
 
 /// Parse the content of a `memory.max` file.
@@ -148,6 +187,24 @@ pub fn advisory_atom_table_size(limit: Option<MemoryLimit>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parent_limit_constrains_unlimited_or_larger_child() {
+        let tree = tempfile::tempdir().unwrap();
+        let mount = tree.path().join("cgroup");
+        let parent = mount.join("service");
+        let child = parent.join("worker");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(parent.join("memory.max"), "134217728\n").unwrap();
+        // The real cgroup hierarchy root has no memory.max.
+        for child_limit in ["max", "268435456"] {
+            std::fs::write(child.join("memory.max"), child_limit).unwrap();
+            let limit = read_memory_limit_at(&child, &mount);
+            assert_eq!(limit, Some(MemoryLimit::Bytes(128 * MIB)));
+            assert_eq!(advisory_max_processes(limit), 65_536);
+            assert_eq!(advisory_atom_table_size(limit), 262_144);
+        }
+    }
 
     // -- parse_memory_max tests -----------------------------------------------
 
@@ -243,78 +300,78 @@ mod tests {
         assert_eq!(advisory_atom_table_size(limit), 131_072);
     }
 
-    // -- memory_max_path unit tests (mock-free, file-independent) ------------
+    // Exercise the same membership/mount parser used by read_memory_limit.
+    const MOUNTINFO: &str = "47 45 0:29 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n";
 
-    // These tests exercise the path-construction logic by parsing known cgroup
-    // text strings inline, bypassing the actual `/proc/self/cgroup` read.
-    // The path-construction logic is extracted to a separate helper for testability.
-
-    fn path_from_cgroup_text(text: &str) -> Option<PathBuf> {
-        for line in text.lines() {
-            let mut parts = line.splitn(3, ':');
-            let hier = parts.next()?;
-            let controllers = parts.next()?;
-            let path = parts.next()?;
-            if hier != "0" || !controllers.is_empty() {
-                continue;
-            }
-            let rel = path.trim_start_matches('/');
-            let abs = if rel.is_empty() {
-                PathBuf::from("/sys/fs/cgroup/memory.max")
-            } else {
-                PathBuf::from(format!("/sys/fs/cgroup/{rel}/memory.max"))
-            };
-            return Some(abs);
+    #[test]
+    fn membership_resolves_root_nested_and_mixed_hierarchies() {
+        for (text, relative) in [
+            ("0::/\n", ""),
+            (
+                "0::/system.slice/myapp.service\n",
+                "system.slice/myapp.service",
+            ),
+            (
+                "0::/kubepods/burstable/pod123/containerabc\n",
+                "kubepods/burstable/pod123/containerabc",
+            ),
+            ("11:memory:/docker/abc\n0::/\n", ""),
+        ] {
+            assert_eq!(
+                cgroup_location(text, MOUNTINFO),
+                Some((
+                    Path::new("/sys/fs/cgroup").join(relative),
+                    PathBuf::from("/sys/fs/cgroup")
+                ))
+            );
         }
-        None
+        assert_eq!(cgroup_location("11:memory:/docker/abc\n", MOUNTINFO), None);
+        assert_eq!(cgroup_location("0::/../outside\n", MOUNTINFO), None);
+        assert_eq!(cgroup_location("0::/\n", ""), None);
     }
 
     #[test]
-    fn root_cgroup_gives_root_memory_max_path() {
-        let text = "0::/\n";
+    fn subtree_mount_maps_membership_and_decodes_path_escapes() {
+        let mounts = "47 45 0:29 /service /custom\\040mount rw - cgroup2 cgroup2 rw\n";
         assert_eq!(
-            path_from_cgroup_text(text),
-            Some(PathBuf::from("/sys/fs/cgroup/memory.max"))
+            cgroup_location("0::/service/worker\n", mounts),
+            Some((
+                PathBuf::from("/custom mount/worker"),
+                PathBuf::from("/custom mount")
+            ))
         );
-    }
-
-    #[test]
-    fn nested_cgroup_gives_correct_path() {
-        let text = "0::/system.slice/myapp.service\n";
+        assert_eq!(cgroup_location("0::/other/worker\n", mounts), None);
+        // A full mount exposes more ancestors than a subtree bind mount.
         assert_eq!(
-            path_from_cgroup_text(text),
-            Some(PathBuf::from(
-                "/sys/fs/cgroup/system.slice/myapp.service/memory.max"
+            cgroup_location("0::/service/worker\n", &format!("{mounts}{MOUNTINFO}")),
+            Some((
+                PathBuf::from("/sys/fs/cgroup/service/worker"),
+                PathBuf::from("/sys/fs/cgroup")
             ))
         );
     }
 
     #[test]
-    fn kubernetes_pod_cgroup_path() {
-        // Typical k8s cgroup v2 path for a container inside a pod.
-        let text = "0::/kubepods/burstable/pod12345678/containerabc\n";
+    fn ancestor_scan_stops_at_mount_and_keeps_smallest_limit() {
+        let tree = tempfile::tempdir().unwrap();
+        let mount = tree.path().join("mount");
+        let child = mount.join("worker");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(tree.path().join("memory.max"), "1").unwrap();
+        std::fs::write(mount.join("memory.max"), "268435456").unwrap();
+        std::fs::write(child.join("memory.max"), "67108864").unwrap();
         assert_eq!(
-            path_from_cgroup_text(text),
-            Some(PathBuf::from(
-                "/sys/fs/cgroup/kubepods/burstable/pod12345678/containerabc/memory.max"
-            ))
+            read_memory_limit_at(&child, &mount),
+            Some(MemoryLimit::Bytes(64 * MIB))
         );
-    }
-
-    #[test]
-    fn cgroup_v1_only_returns_none() {
-        // cgroup v1 lines have non-zero hierarchy-id and non-empty controllers.
-        let text = "11:memory:/docker/abc123\n10:cpuset:/docker/abc123\n";
-        assert_eq!(path_from_cgroup_text(text), None);
-    }
-
-    #[test]
-    fn mixed_v1_and_v2_finds_v2() {
-        // Some kernels expose both v1 and v2 lines; DREAM should pick the v2 one.
-        let text = "11:memory:/docker/abc123\n0::/\n";
+        std::fs::write(child.join("memory.max"), "max").unwrap();
+        std::fs::write(mount.join("memory.max"), "max").unwrap();
         assert_eq!(
-            path_from_cgroup_text(text),
-            Some(PathBuf::from("/sys/fs/cgroup/memory.max"))
+            read_memory_limit_at(&child, &mount),
+            Some(MemoryLimit::Unlimited)
         );
+        std::fs::remove_file(child.join("memory.max")).unwrap();
+        std::fs::write(mount.join("memory.max"), "invalid").unwrap();
+        assert_eq!(read_memory_limit_at(&child, &mount), None);
     }
 }

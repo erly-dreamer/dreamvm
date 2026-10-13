@@ -128,7 +128,8 @@ pub fn collect_env_tuples_from_sys_config(config: &SysConfig) -> Vec<EnvTuple> {
 ///
 /// - `sync_nodes_optional`, list of node-name atoms, failures tolerated.
 /// - `sync_nodes_mandatory`, list of node-name atoms, failures abort boot.
-/// - `sync_nodes_timeout`, integer milliseconds, or the atom `infinity`.
+/// - `sync_nodes_timeout`, positive integer milliseconds (saturating at
+///   `u64::MAX`), or the atom `infinity`.
 ///
 /// This function walks the `kernel` section of `sys.config` and extracts those
 /// three keys into a [`crate::SyncNodesConfig`]. It is called before seeding
@@ -247,11 +248,14 @@ fn extract_timeout(term: &erly_etf::Term) -> Result<Option<u64>, BadSyncOpt> {
             if bi.sign == Sign::Negative || bi.digits.iter().all(|&b| b == 0) {
                 Err(badopt())
             } else {
-                let mut val: u128 = 0;
-                for (i, &byte) in bi.digits.iter().enumerate().take(16) {
-                    val |= u128::from(byte) << (i * 8);
+                if bi.digits.iter().skip(8).any(|&byte| byte != 0) {
+                    return Ok(Some(u64::MAX));
                 }
-                Ok(Some(val.min(u128::from(u64::MAX)) as u64))
+                let mut val = 0_u64;
+                for (i, &byte) in bi.digits.iter().enumerate().take(8) {
+                    val |= u64::from(byte) << (i * 8);
+                }
+                Ok(Some(val))
             }
         }
         T::Atom(a) if a.as_str() == "infinity" => Ok(None),
@@ -343,6 +347,29 @@ mod tests {
         let cfg = parse_sys_config(b"[{kernel, [{sync_nodes_timeout, 5000000000}]}].").unwrap();
         let sync = extract_kernel_sync_nodes(&cfg).unwrap();
         assert_eq!(sync.timeout_ms, Some(5_000_000_000));
+    }
+
+    #[test]
+    fn extract_sync_nodes_timeout_saturates_full_magnitude() {
+        for value in [
+            "18446744073709551615",
+            "18446744073709551616",
+            "340282366920938463463374607431768211456",
+            "340282366920938463463374607431768211457",
+        ] {
+            let source = format!("[{{kernel, [{{sync_nodes_timeout, {value}}}]}}].");
+            let cfg = parse_sys_config(source.as_bytes()).unwrap();
+            assert_eq!(
+                extract_kernel_sync_nodes(&cfg).unwrap().timeout_ms,
+                Some(u64::MAX),
+                "{value}"
+            );
+        }
+        let cfg = parse_sys_config(
+            b"[{kernel, [{sync_nodes_timeout, -340282366920938463463374607431768211456}]}].",
+        )
+        .unwrap();
+        assert!(extract_kernel_sync_nodes(&cfg).is_err());
     }
 
     #[test]
