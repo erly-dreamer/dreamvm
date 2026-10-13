@@ -167,10 +167,6 @@ where
         )
     }
 
-    fn reserve_seen(&mut self, additional: usize) -> Result<(), PersistentMapRejection> {
-        self.budget
-            .reserve_table(&mut self.seen, additional, "semantic equality visits")
-    }
 }
 
 pub(in crate::execution_word) fn semantic_equal_with<Left, Right>(
@@ -228,19 +224,19 @@ where
     let mut equal = true;
 
     while let Some(task) = scratch.stack.pop() {
-        let EqualityTask::Values(left_value, right_value) = task else {
-            let EqualityTask::Finish(left_object, right_object) = task else {
-                unreachable!()
-            };
-            scratch
-                .seen
-                .insert((left_object, right_object), EqualityVisit::Done);
-            continue;
-        };
+        let EqualityTask::Values(left_value, right_value) = task;
         work.exact_comparisons = work
             .exact_comparisons
             .checked_add(1)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
+        // Audit spike: canonical immutable values admit an ordinary frontier
+        // traversal. Bound this diagnostic before returning to the original
+        // yielding path; cycle diagnostics and shared DAG costs are unqualified.
+        if work.exact_comparisons > 1_000_000 {
+            return Err(PersistentMapRejection::SemanticContract {
+                message: "audit borrowed equality exceeds its work bound",
+            });
+        }
         match (left_value, right_value) {
             (SemanticValue::Scalar(left_scalar), SemanticValue::Scalar(right_scalar)) => {
                 if !scalar_equal_with(&left_scalar, &right_scalar, relation) {
@@ -263,17 +259,6 @@ where
                     equal = false;
                     break;
                 }
-                let pair = (left_object, right_object);
-                match scratch.seen.get(&pair).copied() {
-                    Some(EqualityVisit::Visiting) => {
-                        return Err(PersistentMapRejection::CyclicFragmentGraph);
-                    }
-                    Some(EqualityVisit::Done) => continue,
-                    None => {
-                        scratch.reserve_seen(1)?;
-                        scratch.seen.insert(pair, EqualityVisit::Visiting);
-                    }
-                }
                 let arity = left_header.value_count();
                 if arity != right_header.value_count() {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -291,15 +276,7 @@ where
                             .ok_or(PersistentMapRejection::CounterOverflow)?,
                     )
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
-                scratch.reserve_stack(
-                    arity
-                        .checked_add(1)
-                        .ok_or(PersistentMapRejection::CounterOverflow)?,
-                    false,
-                )?;
-                scratch
-                    .stack
-                    .push(EqualityTask::Finish(left_object, right_object));
+                scratch.reserve_stack(arity, false)?;
                 for index in (0..arity).rev() {
                     scratch.stack.push(EqualityTask::Values(
                         left_source.object_field_value(left_object, index)?,
