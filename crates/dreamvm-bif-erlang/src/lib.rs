@@ -173,6 +173,7 @@ pub use term_printer::{
     MatchSpecDiagnosticBytes, MatchSpecDiagnosticError, format_match_spec_diagnostic_bytes,
     selected_match_spec_diagnostic_start,
 };
+mod borrowed_etf_spike;
 mod term_to_binary;
 mod termcap_ffi;
 pub(crate) mod time_calendar;

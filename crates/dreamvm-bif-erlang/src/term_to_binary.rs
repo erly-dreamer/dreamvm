@@ -2614,9 +2614,15 @@ pub fn bif_external_size_2_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_term_to_binary_1_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    if let Some(bytes) = crate::borrowed_etf_spike::try_encode(args) {
+        return call.return_binary(args, bytes).unwrap_or_else(|rejection| {
+            call.raise(crate::arith::selected_install_exception(rejection))
+                .expect("one borrowed ETF result installs one terminal")
+        });
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_selected_etf(
         SelectedEtfPurpose::Encode,
         false,

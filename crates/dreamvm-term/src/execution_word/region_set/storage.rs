@@ -17299,7 +17299,7 @@ impl RegionSetTermRef<'_> {
         let mut word = self.word;
         let mut elements = 0usize;
         let mut visited = HashSet::new();
-        let mut source = None;
+        let mut opened = None;
 
         loop {
             match word
@@ -17313,14 +17313,19 @@ impl RegionSetTermRef<'_> {
                     if elements == element_limit {
                         return Ok(RegionSetListVisit::Limit { elements });
                     }
-                    if source.is_none() {
-                        source = Some(LiveB5Source::open_region_set_detach(self.owner).map_err(
-                            |_| RegionSetTermProjectionRejection::OwnerStorageMalformed,
-                        )?);
-                    }
-                    let source = source
-                        .as_ref()
-                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let source = if let Some(source) = self.source {
+                        source
+                    } else {
+                        if opened.is_none() {
+                            opened =
+                                Some(LiveB5Source::open_region_set_detach(self.owner).map_err(
+                                    |_| RegionSetTermProjectionRejection::OwnerStorageMalformed,
+                                )?);
+                        }
+                        opened
+                            .as_ref()
+                            .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    };
                     let (space, start, kind) = source
                         .direct_coordinate(reference, RelocationWordLocation::Root(0))
                         .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
@@ -17358,7 +17363,7 @@ impl RegionSetTermRef<'_> {
                     let tail = RegionSetTermRef {
                         owner: self.owner,
                         word,
-                        source: source.as_ref(),
+                        source: self.source.or(opened.as_ref()),
                         _thread_bound: PhantomData,
                     };
                     if !visit(RegionSetListItem::ImproperTail(tail)) {
