@@ -708,10 +708,11 @@ pub struct SchedulerConfig {
 
     /// `+stbt` / `+sbt`, scheduler bind type.
     ///
-    /// No-op in DREAM (tokio owns thread placement); stored for
-    /// `erlang:system_info(scheduler_bind_type)` readback and stock `vm.args`
-    /// compatibility. `None` means the operator did not set it; the effective
-    /// value is `Unbound` (tokio does not pin threads to cores).
+    /// Applied to normal scheduler threads; safe affinity restoration currently
+    /// supports Linux. `None` leaves the VM unbound. Requested policy and actual
+    /// placement are reported through `scheduler_bind_type` and
+    /// `scheduler_bindings` in `erlang:system_info/1`. `+sbt` requires support
+    /// and topology; `+stbt` tolerates their absence. See [`SchedulerBindType`].
     pub scheduler_bind_type: Option<SchedulerBindType>,
 
     /// `[resilience] max_message_queue_len`, a DREAM-only hard cap on a
@@ -1116,11 +1117,11 @@ pub struct VmFlags {
 
     /// `+stbt BindType` / `+sbt BindType`, scheduler bind type.
     ///
-    /// No-op in DREAM (tokio owns thread placement); stored for
-    /// `erlang:system_info(scheduler_bind_type)` readback. `+stbt` is the
-    /// "try" variant that silently ignores unsupported values; `+sbt` is the
-    /// strict variant that errors on unsupported values. DREAM accepts both
-    /// and stores the resolved [`SchedulerBindType`].
+    /// Applied to normal scheduler threads with the policy and platform
+    /// contract described by [`SchedulerBindType`]. `+sbt` requires affinity
+    /// support and topology at startup; `+stbt` tolerates their absence.
+    /// `erlang:system_info/1` reports the requested policy through
+    /// `scheduler_bind_type` and actual placement through `scheduler_bindings`.
     pub scheduler_bind_type: Option<SchedulerBindType>,
 
     /// `+fnl` / `+fnu[wie]` / `+fna[wie]`, filename encoding at the OS

@@ -8367,8 +8367,8 @@ fn read_erlang_startup_file(
 /// precedence). When the cgroup limit is absent or cannot be read, this is a
 /// no-op (the scheduler keeps its built-in OTP defaults).
 ///
-/// OTP 26+ applies the same scaling in
-/// `erts/lib_src/common/erl_misc_utils.c` for `+P`.
+/// These thresholds are DREAM-specific advisories. OTP uses its fixed default
+/// process limit unless `+P` explicitly changes it.
 fn apply_cgroup_advisory_defaults(
     scheduler: &mut Scheduler,
     args: &DaemonArgs,

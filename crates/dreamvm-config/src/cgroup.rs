@@ -1,30 +1,22 @@
 //! cgroup v2 memory limit detection.
 //!
-//! At daemon boot, DREAM reads the container's cgroup v2 `memory.max` limit
-//! and uses it to scale advisory defaults for resource caps (max processes,
-//! atom-table size). Without this, a 256 MiB pod would inherit the full
-//! OTP defaults (1 048 576 processes, 1 048 576 atoms) and be OOM-killed
-//! silently under load.
+//! At daemon boot, DREAM uses visible cgroup v2 `memory.max` limits to scale
+//! advisory defaults for process and atom-table caps in small containers.
+//! These thresholds are DREAM policy; OTP keeps its fixed default process
+//! limit unless an explicit `+P` overrides it.
 //!
-//! OTP 26+ does the same: its `erl_misc_utils` reads `/proc/self/cgroup` and
-//! the corresponding `memory.max` interface to cap the default `+P` and
-//! related limits under container memory constraints.
+//! ## Detection
 //!
-//! ## Path resolution (cgroup v2)
+//! Membership comes from `/proc/self/cgroup`. `/proc/self/mountinfo` maps
+//! that membership onto a visible cgroup2 mount, including subtree mounts.
+//! DREAM reads `memory.max` at the process's cgroup and its visible ancestors,
+//! stopping at the mount boundary, and uses the smallest finite byte limit.
+//! The literal `max` is unlimited. Ancestors outside the visible mount cannot
+//! be inspected.
 //!
-//! 1. Read `/proc/self/cgroup`. The format for cgroup v2 is a single line:
-//!    `0::<relative-path>` (e.g. `0::/system.slice/myapp.service`).
-//! 2. The absolute memory controller path is
-//!    `/sys/fs/cgroup/<relative-path>/memory.max`.
-//!    For the root cgroup (`0::/`) this simplifies to `/sys/fs/cgroup/memory.max`.
-//! 3. Read the file; parse:
-//!    - `"max"` -> no limit.
-//!    - A decimal integer -> limit in bytes.
-//!
-//! The function never fails or panics: any I/O error or parse failure returns
-//! `None` (no limit), matching OTP's policy of degrading gracefully when the
-//! cgroup interface is unavailable (non-Linux host, bare-metal without
-//! a memory controller, read-denied in a hardened container, etc.).
+//! Unavailable or malformed interfaces are skipped. If no value is readable,
+//! detection returns `None` and callers use the built-in defaults. The root
+//! of the actual cgroup hierarchy normally has no `memory.max` file.
 //!
 //! ## Advisory scaling
 //!
@@ -38,7 +30,8 @@
 //! These are *advisory caps*: explicit `+P` / `+t` flags and `dream.toml`
 //! knobs always win. The cgroup detection only lowers the *built-in default*
 //! so an operator who does not supply any knobs gets a memory-aware default
-//! instead of the bare OTP default that would OOM-kill the pod.
+//! instead of the bare OTP default. These caps do not guarantee an OOM-free
+//! workload.
 
 use std::path::{Path, PathBuf};
 
@@ -56,9 +49,11 @@ const GIB: u64 = 1024 * MIB;
 
 /// Read the cgroup v2 memory limit for the current process.
 ///
-/// Returns `None` if detection fails for any reason (non-Linux, no cgroup v2
-/// controller, read-denied in a hardened container). Callers must treat `None`
-/// as "no limit discovered" and apply OTP defaults.
+/// Uses the smallest finite limit in the process's visible ancestor hierarchy.
+/// Unreadable or malformed interfaces are skipped. Returns `None` when
+/// membership or mount detection fails, or no readable value is found (for
+/// example on non-Linux hosts or without a memory controller). Callers treat
+/// `None` as "no limit discovered" and apply the built-in defaults.
 pub fn read_memory_limit() -> Option<MemoryLimit> {
     let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
     let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
@@ -159,7 +154,7 @@ fn parse_memory_max(text: &str) -> Option<MemoryLimit> {
 /// limit. Returns the OTP default (`1 048 576`) when no limit is detected or
 /// the limit is large enough that it does not constrain the default.
 ///
-/// This is the same scaling OTP 26+ applies in `erl_misc_utils.c` for `+P`.
+/// The thresholds are DREAM-specific resource advisories.
 /// The explicit `+P N` flag always overrides this value.
 pub fn advisory_max_processes(limit: Option<MemoryLimit>) -> u32 {
     match limit {

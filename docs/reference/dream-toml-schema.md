@@ -113,8 +113,8 @@ is a deployment tuning value set in the file.
 
 Output format for the Rust-side `tracing` subscriber. `json` selects
 one JSON object per event for log shippers. The env rung overrides
-this; an unrecognised value falls back to `text` (a typo never
-prevents startup).
+this. An unrecognised file value fails startup with `ConfigError::BadLogFormat`;
+an unrecognised `DREAM_LOG_FORMAT` fails with `ConfigError::BadEnvironmentValue`.
 
 ### `[logging] file`
 
@@ -139,10 +139,9 @@ Optional size-based rotation for the file target, using OTP
 `logger_std_h`'s wrap-log knob names. When the active file reaches
 `max_no_bytes`, it rolls (`vm.log` -> `vm.log.1` -> ...), keeping at
 most `max_no_files` files total (oldest deleted). **Both** must be
-present and `> 0` to arm rotation; a half-spec or a zero in either
-resolves to OFF (unbounded), so a partial config never silently bounds
-the log. Default OFF keeps trace sessions unchanged; rotation matters
-for long-lived daemon logging.
+present and `> 0` to enable rotation. A partial policy or zero in either field
+fails startup with `ConfigError::BadLogRotation`. Omitting both leaves a single
+unbounded file. Rotation matters for long-lived daemon logging.
 
 ## `[crashdump]` table
 
@@ -386,7 +385,7 @@ config error, not a silently-ignored setting.
 | `tls_verify` set without cert/key/CA | `ConfigError::IncompleteTls` |
 | `tls_verify` value other than `"mutual"` or `"server"` | `ConfigError::BadTlsVerify` |
 | `[dist] epmd` not a valid `host:port` address | `ConfigError::BadEpmdAddress` |
-| `[crashdump] format` not one of `text`/`cbor`/`both` | warning on stderr; falls back to `both` |
+| `[crashdump] format` not one of `text`/`cbor`/`both` | `ConfigError::BadCrashdumpFormat` |
 | `[security] cookie_mode` not one of the three legal values | `ConfigError::BadCookieMode` |
 
 ## Full example

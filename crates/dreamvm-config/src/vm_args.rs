@@ -63,8 +63,8 @@ pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
     "+Bc",     // break_mode = Cooperative
     "+W",      // warning_map (w/e/i)
     "+K",      // kernel_poll (no-op on tokio)
-    "+stbt",   // scheduler_bind_type (no-op)
-    "+sbt",    // scheduler_bind_type alias
+    "+stbt",   // scheduler_bind_type (tolerant)
+    "+sbt",    // scheduler_bind_type (strict)
     "+fnl",    // filename_encoding = Latin1
     "+fnu",    // filename_encoding = Utf8 (also +fnuw / +fnui / +fnue)
     "+fna",    // filename_encoding = Auto (also +fnaw / +fnai / +fnae)

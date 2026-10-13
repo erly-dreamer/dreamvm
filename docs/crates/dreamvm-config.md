@@ -137,12 +137,16 @@ The exact `+D` flag carries an enabled debugger mode to VM startup; absent
 
 Unknown or malformed `+` flags are returned to the caller. Normal startup logs
 a warning; `DREAM_STRICT_VM_FLAGS=1` turns the first one into a startup error.
+`+sbt` and `+stbt` bind normal scheduler threads according to the requested
+policy. Safe affinity application and restoration currently support Linux.
+`erlang:system_info(scheduler_bind_type)` reports the requested policy and
+`scheduler_bindings` reports actual placement. `+sbt` requires support and
+topology at startup; `+stbt` tolerates their absence and leaves the VM unbound.
+
 Some recognized compatibility flags are intentionally readback-only:
 
 - `+K` records kernel-poll intent while Tokio continues to use the host's
   readiness backend;
-- `+sbt` and `+stbt` preserve the scheduler bind type, but DREAM does not pin
-  scheduler threads;
 - `+fn` warning modes are parsed, but the warning side channel for undecodable
   filenames is not implemented yet.
 
