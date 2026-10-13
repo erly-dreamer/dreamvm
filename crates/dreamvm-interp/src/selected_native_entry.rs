@@ -498,8 +498,8 @@ struct PreparedEffectLoopMaterialization {
     ordinal: u32,
     from_frame: FrameState,
     to_frame: FrameState,
-    root_moves: smallvec::SmallVec<[PreparedEffectLoopRootMove; 64]>,
-    immediate_writes: smallvec::SmallVec<[PreparedEffectLoopImmediateWrite; 18]>,
+    root_moves: smallvec::SmallVec<[PreparedEffectLoopRootMove; 4]>,
+    immediate_writes: smallvec::SmallVec<[PreparedEffectLoopImmediateWrite; 4]>,
     scratch: Register,
     close_atomic_tail_frame: bool,
 }
@@ -635,14 +635,8 @@ fn prepare_prepared_effect_loop_materialization<P: SchedulingPolicy>(
         }
     }
 
-    let mut root_moves = smallvec::SmallVec::<[PreparedEffectLoopRootMove; 18]>::new();
-    let mut immediate_writes = smallvec::SmallVec::<[PreparedEffectLoopImmediateWrite; 18]>::new();
-    root_moves
-        .try_reserve_exact(18)
-        .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
-    immediate_writes
-        .try_reserve_exact(18)
-        .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+    let mut root_moves = smallvec::SmallVec::<[PreparedEffectLoopRootMove; 4]>::new();
+    let mut immediate_writes = smallvec::SmallVec::<[PreparedEffectLoopImmediateWrite; 4]>::new();
 
     for destination in prepared_effect_loop_registers() {
         if !target.initialized.contains(destination) {
@@ -662,6 +656,9 @@ fn prepare_prepared_effect_loop_materialization<P: SchedulingPolicy>(
                     value,
                     receipt.counter,
                 )?;
+                immediate_writes
+                    .try_reserve(1)
+                    .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
                 immediate_writes.push(PreparedEffectLoopImmediateWrite { destination, value });
             }
             Value::Argument(_) | Value::EffectResult => {
@@ -675,6 +672,9 @@ fn prepare_prepared_effect_loop_materialization<P: SchedulingPolicy>(
                     .resident_process_word(source)
                     .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
                 if source != destination {
+                    root_moves
+                        .try_reserve(1)
+                        .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
                     root_moves.push(PreparedEffectLoopRootMove {
                         source,
                         destination,
@@ -703,11 +703,11 @@ fn prepare_prepared_effect_loop_materialization<P: SchedulingPolicy>(
     // Turn the simultaneous root assignment into an owner-local copy schedule.
     // Cycles use one dead X register. No term word enters this schedule.
     let mut pending = root_moves;
-    let mut ordered = smallvec::SmallVec::<[PreparedEffectLoopRootMove; 64]>::new();
-    ordered
-        .try_reserve_exact(36)
-        .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
+    let mut ordered = smallvec::SmallVec::<[PreparedEffectLoopRootMove; 4]>::new();
     while !pending.is_empty() {
+        ordered
+            .try_reserve(1)
+            .map_err(|_| NativeLocalCallEntryRefusal::Allocation)?;
         let ready = pending.iter().position(|movement| {
             pending
                 .iter()
