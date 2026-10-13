@@ -2199,19 +2199,19 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             if !(1..=2).contains(&arity) {
                 return Ok(DispatchStep::Continue);
             }
-            if ctx.term_context.is_none() {
+            let Some(terms) = ctx.term_context else {
                 return Ok(DispatchStep::Continue);
-            }
+            };
             for index in 0..u16::try_from(arity).expect("the selected entry arity is bounded") {
                 let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
                     return Ok(DispatchStep::Continue);
                 };
-                // Applicability inspects only a canonical immediate tag. A
-                // non-integer refusal needs no compound root projection.
-                if !matches!(
-                    word.decode_public(),
-                    Ok(dreamvm_term::DecodedExecutionWord::Small(_))
-                ) {
+                let mut small = false;
+                if terms
+                    .with_term_ref(word, &mut |term| small = term.as_small().is_some())
+                    .is_err()
+                    || !small
+                {
                     return Ok(DispatchStep::Continue);
                 }
             }
@@ -2226,26 +2226,6 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
         let Some(function) = owner.function_at_ip(target_ip) else {
             return Ok(DispatchStep::Continue);
         };
-        if !context_ready {
-            // Diagnostic amortization policy: leave short arithmetic/guard
-            // return blocks in the existing interpreter. Loops, calls and
-            // longer bodies retain native nomination. The measured entry
-            // boundary costs more than these blocks' complete interpreted work.
-            for instruction in owner.instructions.iter().skip(target_ip).take(8) {
-                match instruction {
-                    Instruction::Return => return Ok(DispatchStep::Continue),
-                    Instruction::Label(_)
-                    | Instruction::Line(_)
-                    | Instruction::Move { .. }
-                    | Instruction::Test { .. }
-                    | Instruction::GcBif1 { .. }
-                    | Instruction::GcBif2 { .. }
-                    | Instruction::Bif1 { .. }
-                    | Instruction::Bif2 { .. } => {}
-                    _ => break,
-                }
-            }
-        }
         if function.arity != arity
             || (!context_ready
                 && !probe.should_nominate(callable, target_ip, arity, self.bif_table))
