@@ -75,7 +75,6 @@ thiserror = { workspace = true }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-gc = { path = "../dreamvm-gc" }
-dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-native-code = { path = "../dreamvm-native-code", optional = true }
 dreamvm-etf = { path = "../dreamvm-etf" }
 dreamvm-loader = { path = "../dreamvm-loader" }

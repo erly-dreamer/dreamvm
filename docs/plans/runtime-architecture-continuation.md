@@ -128,8 +128,8 @@ adjudication, cross-entry ordering, and bridge deletion.
   regression, mutable shared fragments, hidden whole-graph scans, or policy
   state added per process without a measured consumer. Reopen a rejected
   policy only when workload shape or allocator evidence changes.
-- **Owning code and evidence:** `dreamvm-gc`, `dreamvm-term`, `dreamvm-mailbox`,
-  process and scheduler integration, native root adapters; collector,
+- **Owning code and evidence:** `dreamvm-gc`, `dreamvm-term`, process and
+  scheduler integration, native root adapters; collector,
   fragment, density, and real protocol tests; ADRs 0009, 0013, and 0028; term
   migration, authority protocol, and performance documents.
 - **Evidence status and reprioritization:** Core convergence supplies the

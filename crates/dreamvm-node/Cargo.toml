@@ -16,7 +16,6 @@ dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-error = { path = "../dreamvm-error" }
 dreamvm-distribution = { path = "../dreamvm-distribution" }
 dreamvm-process = { path = "../dreamvm-process" }
-dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 dreamvm-resources = { path = "../dreamvm-resources" }
 # Scheduler-facing distribution drive state is parked by the Erlang BIF layer

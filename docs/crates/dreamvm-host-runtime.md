@@ -31,7 +31,7 @@ Layer: 8 (`crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-host-runtime` connects DREAM's scheduler-owned process state to Rust
 application code and native host services. It composes lower-level process,
-mailbox, codec, and erly behavior crates into:
+messaging, codec, and erly behavior crates into:
 
 - local VM ownership through `Vm`, `VmConfig`, and `Node`;
 - typed and raw gen_servers, Rust supervision trees, and three process homes;
@@ -1199,7 +1199,7 @@ chronological scope narrative.
 ## Dependency boundaries
 
 This layer composes `dreamvm-sched`, `dreamvm-node-substrate`,
-`dreamvm-rust-process`, the process, term, mailbox, atom, ETF, codec, messaging,
+`dreamvm-rust-process`, the process, term, atom, ETF, codec, messaging,
 fiber, and resource crates, and the substrate-generic erly behavior
 cores. Its optional `beam` edges add the VM, code server, ETS, distribution,
 and BEAM-facing host adapters.

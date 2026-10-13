@@ -229,10 +229,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-mailbox"
-version = "0.8.0-dev"
-
-[[package]]
 name = "dreamvm-messaging"
 version = "0.8.0-dev"
 dependencies = [
@@ -326,7 +322,6 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-gc",
- "dreamvm-mailbox",
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-timer",
@@ -380,7 +375,6 @@ dependencies = [
  "dreamvm-error",
  "dreamvm-fiber",
  "dreamvm-gc",
- "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-node-substrate",

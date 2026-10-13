@@ -2248,7 +2248,7 @@ subject.
 
 ## Dependency boundaries
 
-This crate depends on term, error, process, mailbox, resource, timer, GC, ETF,
+This crate depends on term, error, process, resource, timer, GC, ETF,
 trace, loader, and BIF-trait crates below it. `dreamvm-interp` depends on this
 crate and owns bytecode-level interception and scheduler composition; the edge
 must not point back upward.

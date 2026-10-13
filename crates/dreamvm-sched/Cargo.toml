@@ -96,7 +96,6 @@ dreamvm-messaging = { path = "../dreamvm-messaging", optional = true }
 dreamvm-fiber = { path = "../dreamvm-fiber" }
 # The Inbox take-first primitive (RecvResult) the fiber recv-any arm resolves
 # through (head-of-queue FIFO).
-dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 # dreamvm-trace (layer 5): the F_TRACE_* flag constants the scheduler-event
 # (running/exiting) + gc trace hooks test, and the SystemMonitorSnapshot type.
 # Downward edge (L7 -> L5).

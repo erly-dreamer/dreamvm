@@ -100,7 +100,6 @@ tokio-rustls = { workspace = true }
 # A dev-only edge (check-layers exempts dev-deps; the production graph is
 # unchanged -- only `dreamvm-cli` boots the host in production).
 dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
-dreamvm-mailbox = { path = "../dreamvm-mailbox" }
 erly-file-host-core = { workspace = true }
 
 [[bench]]

@@ -1160,7 +1160,6 @@ dependencies = [
  "dreamvm-jit-cranelift",
  "dreamvm-loader",
  "dreamvm-logging",
- "dreamvm-mailbox",
  "dreamvm-native-code",
  "dreamvm-node",
  "dreamvm-persistent-term",
@@ -1339,7 +1338,6 @@ dependencies = [
  "dreamvm-gc",
  "dreamvm-ir",
  "dreamvm-loader",
- "dreamvm-mailbox",
  "dreamvm-native-code",
  "dreamvm-process",
  "dreamvm-resources",
@@ -1758,7 +1756,6 @@ dependencies = [
  "dreamvm-atom-table",
  "dreamvm-error",
  "dreamvm-etf",
- "dreamvm-mailbox",
  "dreamvm-port",
  "dreamvm-process",
  "dreamvm-resources",
@@ -1877,7 +1874,6 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
- "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-node-substrate",
@@ -1936,7 +1932,6 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
- "dreamvm-mailbox",
  "dreamvm-native-code",
  "dreamvm-native-statepoint",
  "dreamvm-nif",
@@ -2073,10 +2068,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dreamvm-mailbox"
-version = "0.8.0-dev"
-
-[[package]]
 name = "dreamvm-messaging"
 version = "0.8.0-dev"
 dependencies = [
@@ -2190,7 +2181,6 @@ dependencies = [
  "dreamvm-host-runtime",
  "dreamvm-ir",
  "dreamvm-loader",
- "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-nif",
  "dreamvm-node-substrate",
@@ -2269,7 +2259,6 @@ dependencies = [
  "dreamvm-bif-inet",
  "dreamvm-error",
  "dreamvm-etf",
- "dreamvm-mailbox",
  "dreamvm-process",
  "dreamvm-resources",
  "dreamvm-term",
@@ -2294,7 +2283,6 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-gc",
- "dreamvm-mailbox",
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-timer",
@@ -2383,7 +2371,6 @@ dependencies = [
  "dreamvm-ir",
  "dreamvm-loader",
  "dreamvm-logging",
- "dreamvm-mailbox",
  "dreamvm-messaging",
  "dreamvm-native-code",
  "dreamvm-native-statepoint",

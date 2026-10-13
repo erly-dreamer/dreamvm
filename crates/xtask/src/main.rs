@@ -2510,7 +2510,6 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // land (the scope doc names the full planned set); host-runtime (L8)
         // wires the ProcessSpec::fiber spawn factory above it.
         ("dreamvm-fiber", 5),
-        ("dreamvm-mailbox", 5),
         ("dreamvm-resources", 5),
         // ETF conversion + term_to_binary/binary_to_term codec. Deps:
         // erly-etf (L2), dreamvm-term (L4), dreamvm-atom-table (L5, same-layer

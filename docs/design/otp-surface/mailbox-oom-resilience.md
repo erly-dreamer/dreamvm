@@ -47,8 +47,8 @@ Thus the mailbox itself supplies no `max_heap_size` backstop in off-heap mode
 in either VM. A breach follows the process flag's `kill` and `error_logger`
 settings and uses OTP's `killed` exit reason when it terminates the process.
 
-This accounting is intentionally above `dreamvm-mailbox`: the value crate and
-`dreamvm-process::Inbox` do not decide runtime policy.
+The scheduler owns this accounting and runtime policy;
+`dreamvm-process::Inbox` owns message storage and receive order.
 
 ## Optional hard cap
 

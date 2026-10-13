@@ -435,7 +435,7 @@ from `dreamvm-native`.
 
 The crate is asynchronous and expects the caller to provide a Tokio runtime.
 It does not create an executor or scheduler thread. Its DREAM dependencies are
-lower-layer term, mailbox, resource, error, and process-model crates; its wire
+lower-layer term, resource, error, and process-model crates; its wire
 and transport dependencies are the corresponding erly crates plus rustls.
 
 Do not move topology policy or a long-running drive loop into this crate. New

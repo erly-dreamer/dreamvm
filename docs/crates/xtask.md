@@ -197,7 +197,7 @@ Oracle generation + verification (ADR 0008):
     node names, and connection ids are intentionally opaque.
   - Receive queues and selective receive are owned by `dreamvm-process`; their
     maintained mailbox differential is therefore part of
-    `gen-process-oracle`. There is no separate mailbox-value-crate oracle.
+    `gen-process-oracle`.
   - `gen-maps-oracle` is the next conversion target but is blocked: its
     inputs are not in the TOML (`args = []`); the consuming test builds
     each map keyed by an `oracle_tag`, so a TOML-only regenerator cannot

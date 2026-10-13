@@ -42,8 +42,6 @@ own.
   term format (ETF).
 - [`dreamvm-fiber`](dreamvm-fiber.md) — `dreamvm-fiber` runs blocking-style
   Rust process bodies on VM-owned coroutine stacks.
-- [`dreamvm-mailbox`](dreamvm-mailbox.md) — the values shared by DREAM's
-  selective-receive and mailbox-sweep code.
 - [`dreamvm-messaging`](dreamvm-messaging.md) — the typed mailbox vocabulary
   shared by DREAM's native process homes.
 - [`dreamvm-native-code`](dreamvm-native-code.md) — the backend-neutral
