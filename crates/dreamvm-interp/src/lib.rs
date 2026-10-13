@@ -79029,15 +79029,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         self.selected_class_guard(fail, src, |class| matches!(class, LexicalTermClass::Atom))
     }
 
-    fn dispatch_resident_stateless_opcode(
+    fn try_dispatch_small_arithmetic(
         &mut self,
         bif: BifRef,
-        operands: &[Operand],
+        left: &Operand,
+        right: &Operand,
         destination: Register,
-        fail: Label,
-        gc_aware: bool,
-        live: u32,
-    ) -> Result<DispatchStep, InterpError> {
+    ) -> Result<Option<DispatchStep>, InterpError> {
         // A fitting Small arithmetic result needs no graph construction or
         // heap admission. Retained operations must finish through their
         // original holder; every unsupported scalar case keeps that path.
@@ -79057,7 +79055,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .belongs_to_vm(context.services.identity_domain())
             });
         if clear
-            && let [left, right] = operands
             && let Some(operator) = self.bif_table.selected_small_arithmetic_operator(bif)
             && let Some(terms) = self
                 .proc_ctx
@@ -79085,9 +79082,26 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 {
                     self.process.write_process_word(destination, word)?;
                     self.process.ip += 1;
-                    return Ok(DispatchStep::Continue);
+                    return Ok(Some(DispatchStep::Continue));
                 }
             }
+        }
+        Ok(None)
+    }
+
+    fn dispatch_resident_stateless_opcode(
+        &mut self,
+        bif: BifRef,
+        operands: &[Operand],
+        destination: Register,
+        fail: Label,
+        gc_aware: bool,
+        live: u32,
+    ) -> Result<DispatchStep, InterpError> {
+        if let [left, right] = operands
+            && let Some(step) = self.try_dispatch_small_arithmetic(bif, left, right, destination)?
+        {
+            return Ok(step);
         }
         if let Some(operation) = self.selected_pdict_target(bif)? {
             if gc_aware {
@@ -79164,6 +79178,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         _module: &DreamModule,
     ) -> Result<DispatchStep, InterpError> {
         self.process.record_gc_live(*live);
+        if let Some(step) = self.try_dispatch_small_arithmetic(*bif, a, b, *dst)? {
+            return Ok(step);
+        }
         self.dispatch_resident_stateless_opcode(
             *bif,
             &[a.clone(), b.clone()],
@@ -79281,6 +79298,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 2,
             )?;
             return self.dispatch_direct_process_bif(call);
+        }
+        if let Some(step) = self.try_dispatch_small_arithmetic(*bif, a, b, *dst)? {
+            return Ok(step);
         }
         self.dispatch_resident_stateless_opcode(
             *bif,
