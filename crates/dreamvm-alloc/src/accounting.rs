@@ -252,7 +252,10 @@ mod tests {
     #[test]
     fn snapshot_is_refused_until_certified() {
         let accounting = VmAccounting::new();
-        assert_eq!(accounting.snapshot(), Err(AccountingError::IncompleteContexts));
+        assert_eq!(
+            accounting.snapshot(),
+            Err(AccountingError::IncompleteContexts)
+        );
         accounting.certify_complete_contexts(GLOBAL.observe_global().unwrap());
         assert_eq!(accounting.snapshot().unwrap().total, 0);
     }
@@ -295,18 +298,33 @@ mod tests {
         let (process, binary) = first.context(AllocationCategory::Processes).with_scope(|| {
             let process = hold(16);
             let binary = with_current_category(AllocationCategory::Binary, || hold(32));
-            assert_eq!(capture_context().unwrap().category(), AllocationCategory::Processes);
+            assert_eq!(
+                capture_context().unwrap().category(),
+                AllocationCategory::Processes
+            );
             (process, binary)
         });
-        let code = second.context(AllocationCategory::Code).with_scope(|| hold(8));
+        let code = second
+            .context(AllocationCategory::Code)
+            .with_scope(|| hold(8));
         assert!(capture_context().is_none());
 
         let snapshot = first.snapshot().unwrap();
-        assert_eq!((snapshot.processes, snapshot.binary, snapshot.total), (16, 32, 48));
+        assert_eq!(
+            (snapshot.processes, snapshot.binary, snapshot.total),
+            (16, 32, 48)
+        );
         assert_eq!(second.snapshot().unwrap().total, 8);
 
-        assert_eq!(with_current_category(AllocationCategory::Atom, || hold(5)).len(), 5);
-        assert_eq!(first.snapshot().unwrap().atom, 0, "with no scope, nothing is charged");
+        assert_eq!(
+            with_current_category(AllocationCategory::Atom, || hold(5)).len(),
+            5
+        );
+        assert_eq!(
+            first.snapshot().unwrap().atom,
+            0,
+            "with no scope, nothing is charged"
+        );
 
         drop((process, binary, code));
         assert_eq!(first.snapshot().unwrap().total, 0);
@@ -332,7 +350,10 @@ mod tests {
         drop(value);
 
         let inner = second.context(AllocationCategory::Code).enter();
-        assert_eq!(capture_context().unwrap().category(), AllocationCategory::Code);
+        assert_eq!(
+            capture_context().unwrap().category(),
+            AllocationCategory::Code
+        );
         drop(inner);
         let value = hold(4);
         assert_eq!(

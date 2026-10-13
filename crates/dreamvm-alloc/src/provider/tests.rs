@@ -105,14 +105,22 @@ fn host_block_stays_host_when_resized_inside_a_scope() {
     let account = Account::new();
 
     allocator.inner.refuse.store(true, Ordering::Relaxed);
-    let refused = with_account(&account, || unsafe { allocator.realloc(pointer, layout, 97) });
+    let refused = with_account(&account, || unsafe {
+        allocator.realloc(pointer, layout, 97)
+    });
     assert!(refused.is_null());
     assert!(filled(pointer, layout.size(), 0x5a));
     allocator.inner.refuse.store(false, Ordering::Relaxed);
 
-    let resized = with_account(&account, || unsafe { allocator.realloc(pointer, layout, 97) });
+    let resized = with_account(&account, || unsafe {
+        allocator.realloc(pointer, layout, 97)
+    });
     assert!(!resized.is_null());
-    assert_eq!(allocator.inner.resized.load(Ordering::Relaxed), 2, "the backend resized it");
+    assert_eq!(
+        allocator.inner.resized.load(Ordering::Relaxed),
+        2,
+        "the backend resized it"
+    );
     assert_eq!(resized.addr() % layout.align(), 0);
     assert_eq!(account.live_bytes(), 0);
     assert!(filled(resized, layout.size(), 0x5a));
@@ -129,7 +137,9 @@ fn tracked_block_stays_charged_to_its_account_when_resized_elsewhere() {
     unsafe { pointer.write_bytes(0x5a, layout.size()) };
 
     let foreign = Account::new();
-    let grown = with_account(&foreign, || unsafe { allocator.realloc(pointer, layout, 97) });
+    let grown = with_account(&foreign, || unsafe {
+        allocator.realloc(pointer, layout, 97)
+    });
     assert!(!grown.is_null());
     assert_eq!(account.live_bytes(), 97);
     assert_eq!(foreign.live_bytes(), 0);
@@ -137,7 +147,9 @@ fn tracked_block_stays_charged_to_its_account_when_resized_elsewhere() {
 
     let grown_layout = Layout::from_size_align(97, 64).unwrap();
     unsafe { grown.write_bytes(0x6c, grown_layout.size()) };
-    let shrunk = with_account(&foreign, || unsafe { allocator.realloc(grown, grown_layout, 13) });
+    let shrunk = with_account(&foreign, || unsafe {
+        allocator.realloc(grown, grown_layout, 13)
+    });
     assert!(!shrunk.is_null());
     assert_eq!(account.live_bytes(), 13);
     assert_eq!(foreign.live_bytes(), 0);
@@ -192,7 +204,11 @@ fn index_refusal_frees_a_new_block_and_untracks_a_resized_one() {
     let resized = unsafe { allocator.realloc(pointer, layout, 97) };
     assert!(!resized.is_null(), "the backend resized it");
     assert!(filled(resized, layout.size(), 0x6b));
-    assert_eq!(account.live_bytes(), 0, "an untracked block carries no charge");
+    assert_eq!(
+        account.live_bytes(),
+        0,
+        "an untracked block carries no charge"
+    );
 
     unsafe { allocator.dealloc(resized, Layout::from_size_align(97, 64).unwrap()) };
     assert_eq!(account.live_bytes(), 0);
@@ -214,7 +230,10 @@ fn shared_value_stays_charged_to_its_creator_across_threads_and_owner_drop() {
 
     drop(backing);
     drop(account);
-    assert!(weak.upgrade().is_some(), "the index entry keeps the account");
+    assert!(
+        weak.upgrade().is_some(),
+        "the index entry keeps the account"
+    );
     std::thread::spawn(move || drop(imported)).join().unwrap();
     assert!(weak.upgrade().is_none());
 }
@@ -309,7 +328,11 @@ fn confirmed_handle_charges_directly_through_resizes_and_conversion() {
         "direct blocks have no index entry"
     );
     let boxed = values.into_boxed_slice();
-    assert_eq!(account.live_bytes(), 17 * size_of::<u64>(), "shrinking released the excess");
+    assert_eq!(
+        account.live_bytes(),
+        17 * size_of::<u64>(),
+        "shrinking released the excess"
+    );
 
     let other = Account::new();
     with_account(&other, || drop(boxed));
@@ -364,7 +387,8 @@ fn handle_layouts_zeroing_and_resizes_charge_exact_sizes() {
             unsafe { start.write_bytes(0x5a, size) };
 
             let grown_layout = Layout::from_size_align(size + 19, alignment * 2).unwrap();
-            let grown = unsafe { allocator.grow_zeroed(block.cast(), layout, grown_layout) }.unwrap();
+            let grown =
+                unsafe { allocator.grow_zeroed(block.cast(), layout, grown_layout) }.unwrap();
             assert_eq!(grown.len(), size + 19);
             assert_eq!(grown.cast::<u8>().as_ptr().addr() % (alignment * 2), 0);
             let grown_start = grown.cast::<u8>().as_ptr();
@@ -373,7 +397,8 @@ fn handle_layouts_zeroing_and_resizes_charge_exact_sizes() {
             assert_eq!(account.live_bytes(), size + 19);
 
             let shrunk_layout = Layout::from_size_align(size.min(3), alignment).unwrap();
-            let shrunk = unsafe { allocator.shrink(grown.cast(), grown_layout, shrunk_layout) }.unwrap();
+            let shrunk =
+                unsafe { allocator.shrink(grown.cast(), grown_layout, shrunk_layout) }.unwrap();
             assert_eq!(shrunk.len(), size.min(3));
             assert_eq!(account.live_bytes(), size.min(3));
             assert!(filled(shrunk.cast::<u8>().as_ptr(), shrunk.len(), 0x5a));
@@ -397,7 +422,11 @@ fn handle_resizes_in_place_keep_bytes_zero_the_tail_and_charge_the_difference() 
     let grown = unsafe { allocator.grow_zeroed(block.cast(), small, large) }.unwrap();
     let grown_start = grown.cast::<u8>().as_ptr();
     assert!(filled(grown_start, small.size(), 0x5a));
-    assert!(filled(unsafe { grown_start.add(small.size()) }, large.size() - small.size(), 0));
+    assert!(filled(
+        unsafe { grown_start.add(small.size()) },
+        large.size() - small.size(),
+        0
+    ));
     assert_eq!(account.live_bytes(), large.size());
 
     let shrunk = unsafe { allocator.shrink(grown.cast(), large, small) }.unwrap();
@@ -434,7 +463,11 @@ fn unconfirmed_handle_allocates_like_the_global_allocator() {
     };
     let mut values: AllocVec<u8, _> = AllocVec::new_in(allocator);
     values.try_reserve_exact(8).unwrap();
-    assert_eq!(account.live_bytes(), 0, "an unconfirmed handle does not charge its account");
+    assert_eq!(
+        account.live_bytes(),
+        0,
+        "an unconfirmed handle does not charge its account"
+    );
     drop(values);
 
     let ambient = Account::new();
@@ -447,7 +480,11 @@ fn unconfirmed_handle_allocates_like_the_global_allocator() {
         values.try_reserve_exact(8).unwrap();
         values
     });
-    assert_eq!(ambient.live_bytes(), 8, "it is charged like any global allocation");
+    assert_eq!(
+        ambient.live_bytes(),
+        8,
+        "it is charged like any global allocation"
+    );
     drop(values);
     assert_eq!(ambient.live_bytes(), 0);
 }

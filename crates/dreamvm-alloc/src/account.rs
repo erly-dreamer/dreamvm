@@ -52,7 +52,9 @@ impl Account {
     /// inside a scope charges nothing to that scope.
     pub(crate) fn new() -> Self {
         crate::scope::host_scope(|| {
-            Self(Arc::new(std::array::from_fn(|_| Stripe(AtomicUsize::new(0)))))
+            Self(Arc::new(std::array::from_fn(|_| {
+                Stripe(AtomicUsize::new(0))
+            })))
         })
     }
 
@@ -63,9 +65,9 @@ impl Account {
     /// counter cannot overflow: it sums the sizes of live allocations, which
     /// are disjoint regions of the address space.
     pub(crate) fn live_bytes(&self) -> usize {
-        self.0
-            .iter()
-            .fold(0_usize, |sum, stripe| sum.wrapping_add(stripe.0.load(Ordering::Relaxed)))
+        self.0.iter().fold(0_usize, |sum, stripe| {
+            sum.wrapping_add(stripe.0.load(Ordering::Relaxed))
+        })
     }
 
     /// Like [`live_bytes`](Self::live_bytes), but a read that races charges
@@ -73,7 +75,11 @@ impl Account {
     /// charge; report that as zero rather than a wrapped total.
     pub(crate) fn snapshot_bytes(&self) -> usize {
         let bytes = self.live_bytes();
-        if bytes > isize::MAX as usize { 0 } else { bytes }
+        if bytes > isize::MAX as usize {
+            0
+        } else {
+            bytes
+        }
     }
 
     #[inline]

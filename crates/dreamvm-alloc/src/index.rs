@@ -89,7 +89,12 @@ impl Index {
     /// shard cannot grow, and then hands the account back uncharged. The
     /// caller drops it outside the lock, because dropping the last handle
     /// frees memory.
-    pub(crate) fn admit(&self, address: usize, account: Account, bytes: usize) -> Result<(), Account> {
+    pub(crate) fn admit(
+        &self,
+        address: usize,
+        account: Account,
+        bytes: usize,
+    ) -> Result<(), Account> {
         // Charging first keeps the atomic update out of the lock. The block
         // is not yet visible to any other thread, so nothing can free it in
         // between.

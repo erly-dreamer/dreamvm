@@ -13,8 +13,8 @@
 //!   untouched.
 
 use crate::{
-    accounting::GlobalObservation,
     account::Account,
+    accounting::GlobalObservation,
     index::{Entry, Index},
     scope,
 };
@@ -141,7 +141,12 @@ trait DirectProvider: Sync {
         account: Option<&Account>,
         zeroed: bool,
     ) -> Result<NonNull<[u8]>, AllocError>;
-    unsafe fn deallocate_direct(&self, pointer: NonNull<u8>, layout: Layout, account: Option<&Account>);
+    unsafe fn deallocate_direct(
+        &self,
+        pointer: NonNull<u8>,
+        layout: Layout,
+        account: Option<&Account>,
+    );
     unsafe fn resize_direct(
         &self,
         pointer: NonNull<u8>,
@@ -182,7 +187,12 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
         Ok(NonNull::slice_from_raw_parts(pointer, layout.size()))
     }
 
-    unsafe fn deallocate_direct(&self, pointer: NonNull<u8>, layout: Layout, account: Option<&Account>) {
+    unsafe fn deallocate_direct(
+        &self,
+        pointer: NonNull<u8>,
+        layout: Layout,
+        account: Option<&Account>,
+    ) {
         if layout.size() == 0 {
             return;
         }
@@ -243,7 +253,8 @@ impl<A: GlobalAlloc + Sync + 'static> Allocator<A> {
         let observed = scope::with_account(&account, || {
             let probe = std::hint::black_box(Box::new(std::hint::black_box([0_u8; 257])));
             let address = std::hint::black_box(probe.as_ptr()).addr();
-            let recorded = self.index.observes(address, &account, 257) && account.live_bytes() == 257;
+            let recorded =
+                self.index.observes(address, &account, 257) && account.live_bytes() == 257;
             drop(probe);
             recorded && account.live_bytes() == 0
         });
@@ -321,7 +332,11 @@ impl OriginAllocator {
         new: Layout,
         zeroed: bool,
     ) -> Result<NonNull<[u8]>, AllocError> {
-        let block = if zeroed { self.allocate_zeroed(new)? } else { self.allocate(new)? };
+        let block = if zeroed {
+            self.allocate_zeroed(new)?
+        } else {
+            self.allocate(new)?
+        };
         // SAFETY: both blocks are live and distinct, and each holds at least
         // the smaller size. The old block came from this handle.
         unsafe {
@@ -360,24 +375,38 @@ unsafe impl ApiAllocator for OriginAllocator {
         // allocated, with the layout it was allocated with.
         unsafe {
             match self.provider() {
-                Some(provider) => provider.deallocate_direct(pointer, layout, self.account.as_ref()),
+                Some(provider) => {
+                    provider.deallocate_direct(pointer, layout, self.account.as_ref())
+                }
                 None => Global.deallocate(pointer, layout),
             }
         }
     }
 
-    unsafe fn grow(&self, pointer: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow(
+        &self,
+        pointer: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's block and layouts, forwarded unchanged.
         unsafe {
             match (self.in_place(old, new), self.provider()) {
-                (Some(provider), _) => provider.resize_direct(pointer, old, new, self.account.as_ref()),
+                (Some(provider), _) => {
+                    provider.resize_direct(pointer, old, new, self.account.as_ref())
+                }
                 (None, Some(_)) => self.move_to(pointer, old, new, false),
                 (None, None) => Global.grow(pointer, old, new),
             }
         }
     }
 
-    unsafe fn grow_zeroed(&self, pointer: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn grow_zeroed(
+        &self,
+        pointer: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's block and layouts, forwarded unchanged. The
         // zeroed tail lies inside the resized block.
         unsafe {
@@ -397,11 +426,18 @@ unsafe impl ApiAllocator for OriginAllocator {
         }
     }
 
-    unsafe fn shrink(&self, pointer: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+    unsafe fn shrink(
+        &self,
+        pointer: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+    ) -> Result<NonNull<[u8]>, AllocError> {
         // SAFETY: the caller's block and layouts, forwarded unchanged.
         unsafe {
             match (self.in_place(old, new), self.provider()) {
-                (Some(provider), _) => provider.resize_direct(pointer, old, new, self.account.as_ref()),
+                (Some(provider), _) => {
+                    provider.resize_direct(pointer, old, new, self.account.as_ref())
+                }
                 (None, Some(_)) => self.move_to(pointer, old, new, false),
                 (None, None) => Global.shrink(pointer, old, new),
             }

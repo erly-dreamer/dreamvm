@@ -2,7 +2,9 @@
 //! observing `Allocator`.
 
 use allocator_api2::vec::Vec;
-use dreamvm_alloc::{AccountingError, Allocator, AllocationCategory, VmAccounting, capture_allocator};
+use dreamvm_alloc::{
+    AccountingError, AllocationCategory, Allocator, VmAccounting, capture_allocator,
+};
 use std::alloc::System;
 
 static NOT_INSTALLED: Allocator<System> = Allocator::system();
@@ -14,7 +16,10 @@ fn an_allocator_that_is_not_installed_cannot_be_confirmed() {
         Some(AccountingError::GlobalObservationUnavailable)
     );
     let accounting = VmAccounting::new();
-    assert_eq!(accounting.snapshot(), Err(AccountingError::IncompleteContexts));
+    assert_eq!(
+        accounting.snapshot(),
+        Err(AccountingError::IncompleteContexts)
+    );
 }
 
 #[test]

@@ -67,8 +67,12 @@ fn handle_growth() {
 }
 
 fn main() {
-    let workload = std::env::args().nth(1).unwrap_or_else(|| "tracked".to_owned());
-    let observation = GLOBAL.observe_global().expect("the bench installs the observing allocator");
+    let workload = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "tracked".to_owned());
+    let observation = GLOBAL
+        .observe_global()
+        .expect("the bench installs the observing allocator");
     let accounting = VmAccounting::new();
     accounting.certify_complete_contexts(observation);
     let processes = accounting.context(AllocationCategory::Processes);
@@ -96,5 +100,9 @@ fn main() {
         }),
         other => panic!("unknown workload {other}"),
     }
-    assert_eq!(accounting.snapshot().unwrap().total, 0, "every charge was released");
+    assert_eq!(
+        accounting.snapshot().unwrap().total,
+        0,
+        "every charge was released"
+    );
 }

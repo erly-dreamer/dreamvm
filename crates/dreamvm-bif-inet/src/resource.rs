@@ -2170,9 +2170,8 @@ impl SocketState {
         };
         Self {
             inner: SocketInner {
-                allocation_context: dreamvm_alloc::capture_context().map(|context| {
-                    context.with_category(dreamvm_alloc::AllocationCategory::Other)
-                }),
+                allocation_context: dreamvm_alloc::capture_context()
+                    .map(|context| context.with_category(dreamvm_alloc::AllocationCategory::Other)),
                 port_activity: None,
                 read_half: Arc::new(TokioMutex::new(Some(read_half))),
                 read_handoff: Arc::new(tokio::sync::Notify::new()),
