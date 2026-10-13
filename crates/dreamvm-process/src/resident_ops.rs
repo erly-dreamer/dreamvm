@@ -3353,6 +3353,7 @@ impl<'scope> ProcessTermContext<'scope> {
     /// Project the existing scalar lexical class decision without exposing a
     /// general resident term view.
     #[doc(hidden)]
+    #[inline]
     pub fn owner_lexical_class(
         &self,
         word: ExecutionWord,
@@ -3360,20 +3361,44 @@ impl<'scope> ProcessTermContext<'scope> {
         Result<dreamvm_term::LexicalTermClass, dreamvm_term::RegionSetTermProjectionRejection>,
         RegionSetTermRefRejection,
     > {
+        // The joined context already owns the process scope. These canonical
+        // immediate bits need no backing loan; compound and atom qualification
+        // still belongs to the original heap consumer below.
+        match dreamvm_term::execution_word_proof().classify_public(word) {
+            Ok(dreamvm_term::DecodedExecutionWord::Small(_)) => {
+                return Ok(Ok(dreamvm_term::LexicalTermClass::Integer));
+            }
+            Ok(dreamvm_term::DecodedExecutionWord::Nil) => {
+                return Ok(Ok(dreamvm_term::LexicalTermClass::Nil));
+            }
+            _ => {}
+        }
         self.heap.borrow_mut().owner_lexical_class(word)
     }
 
     /// Project the existing Small ordering guard result for one resident word.
     #[doc(hidden)]
+    #[inline]
     pub fn owner_lexical_small(
         &self,
         word: ExecutionWord,
     ) -> Result<Option<i64>, RegionSetTermRefRejection> {
+        match dreamvm_term::execution_word_proof().classify_public(word) {
+            Ok(dreamvm_term::DecodedExecutionWord::Small(value)) => return Ok(Some(value)),
+            Ok(
+                dreamvm_term::DecodedExecutionWord::Atom(_)
+                | dreamvm_term::DecodedExecutionWord::Nil,
+            ) => {
+                return Ok(None);
+            }
+            _ => {}
+        }
         self.heap.borrow_mut().owner_lexical_small(word)
     }
 
     /// Complete the existing resident exact-equality scalar probe.
     #[doc(hidden)]
+    #[inline]
     pub fn owner_lexical_exact_probe(
         &self,
         word: ExecutionWord,
@@ -3381,6 +3406,18 @@ impl<'scope> ProcessTermContext<'scope> {
         Result<dreamvm_term::RegionSetExactProbe, dreamvm_term::RegionSetTermProjectionRejection>,
         RegionSetTermRefRejection,
     > {
+        let immediate = match dreamvm_term::execution_word_proof().classify_public(word) {
+            Ok(dreamvm_term::DecodedExecutionWord::Small(value)) => {
+                Some(dreamvm_term::RegionSetExactImmediate::Small(value))
+            }
+            Ok(dreamvm_term::DecodedExecutionWord::Nil) => {
+                Some(dreamvm_term::RegionSetExactImmediate::Nil)
+            }
+            _ => None,
+        };
+        if let Some(immediate) = immediate {
+            return Ok(Ok(dreamvm_term::RegionSetExactProbe::Immediate(immediate)));
+        }
         self.heap.borrow_mut().owner_lexical_exact_probe(word)
     }
 
