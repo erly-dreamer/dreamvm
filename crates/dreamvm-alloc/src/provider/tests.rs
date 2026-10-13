@@ -176,7 +176,7 @@ fn refused_allocations_and_resizes_leave_everything_as_it_was() {
 }
 
 #[test]
-fn index_refusal_frees_the_new_block_and_keeps_the_original() {
+fn index_refusal_frees_a_new_block_and_untracks_a_resized_one() {
     let allocator = Allocator::from_allocator(Observed::new());
     let account = Account::new();
     let layout = Layout::from_size_align(37, 64).unwrap();
@@ -189,13 +189,14 @@ fn index_refusal_frees_the_new_block_and_keeps_the_original() {
     let pointer = with_account(&account, || unsafe { allocator.alloc(layout) });
     unsafe { pointer.write_bytes(0x6b, layout.size()) };
     crate::index::refuse_next_reservation();
-    assert!(unsafe { allocator.realloc(pointer, layout, 97) }.is_null());
-    assert_eq!(account.live_bytes(), 37);
-    assert!(filled(pointer, layout.size(), 0x6b));
+    let resized = unsafe { allocator.realloc(pointer, layout, 97) };
+    assert!(!resized.is_null(), "the backend resized it");
+    assert!(filled(resized, layout.size(), 0x6b));
+    assert_eq!(account.live_bytes(), 0, "an untracked block carries no charge");
 
-    unsafe { allocator.dealloc(pointer, layout) };
+    unsafe { allocator.dealloc(resized, Layout::from_size_align(97, 64).unwrap()) };
     assert_eq!(account.live_bytes(), 0);
-    assert!(allocator.inner.balanced(), "the refused replacement was freed");
+    assert!(allocator.inner.balanced());
 }
 
 #[test]

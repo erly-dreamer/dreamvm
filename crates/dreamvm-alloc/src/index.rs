@@ -112,6 +112,25 @@ impl Index {
         Ok(())
     }
 
+    /// Records a block whose bytes are already charged, after a resize. If the
+    /// shard cannot grow, the charge is released and the block continues as
+    /// an untracked block: the count is low, but stays balanced.
+    pub(crate) fn reinsert(&self, address: usize, entry: Entry) {
+        let mut entries = self.shard(address);
+        #[cfg(test)]
+        let refused = FAIL_RESERVATION.with(|armed| armed.replace(false));
+        #[cfg(not(test))]
+        let refused = false;
+        if refused || entries.try_reserve(1).is_err() {
+            drop(entries);
+            entry.account.release(entry.bytes);
+            return;
+        }
+        if entries.insert(address, entry).is_some() {
+            std::process::abort();
+        }
+    }
+
     pub(crate) fn account(&self, address: usize) -> Option<Account> {
         self.shard(address)
             .get(&address)
@@ -132,7 +151,8 @@ impl Index {
 #[cfg(test)]
 thread_local! { static FAIL_RESERVATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 
-/// Makes the next `admit` on this thread fail as if the shard could not grow.
+/// Makes the next `admit` or `reinsert` on this thread fail as if the shard
+/// could not grow.
 #[cfg(test)]
 pub(crate) fn refuse_next_reservation() {
     FAIL_RESERVATION.with(|armed| armed.set(true));

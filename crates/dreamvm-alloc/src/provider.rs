@@ -8,13 +8,14 @@
 //! - Addresses are used only as index keys. No pointer is rebuilt from a key.
 //! - A block's index entry is removed before the block is freed. Otherwise
 //!   another thread could be handed the same address and find a stale entry.
-//! - A refused allocation frees only the new block it just obtained. A refused
-//!   resize leaves the original block, its bytes, and its charge untouched.
+//! - A refused allocation frees only the new block it just obtained. A resize
+//!   the backend refuses leaves the original block, its bytes, and its charge
+//!   untouched.
 
 use crate::{
     accounting::GlobalObservation,
     account::Account,
-    index::Index,
+    index::{Entry, Index},
     scope,
 };
 use allocator_api2::alloc::{AllocError, Allocator as ApiAllocator, Global};
@@ -77,9 +78,7 @@ impl<A: GlobalAlloc> Allocator<A> {
 }
 
 // SAFETY: every method forwards the caller's pointer and layout to the inner
-// allocator unchanged and returns the inner allocator's result, except that a
-// tracked resize obtains the new block through `alloc` and frees the old one
-// through `dealloc`, which `GlobalAlloc::realloc` permits.
+// allocator unchanged and returns the inner allocator's result.
 unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         unsafe { self.allocate(layout, scope::current_account(), false) }
@@ -103,23 +102,32 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Allocator<A> {
         let Ok(new) = Layout::from_size_align(new_size, old.align()) else {
             return std::ptr::null_mut();
         };
-        let Some(account) = self.index.account(pointer.addr()) else {
-            // A host block stays a host block, even if resized inside a scope.
-            // SAFETY: the caller passes a live block, its layout, and a
-            // nonzero size that keeps the alignment valid.
-            return unsafe { self.inner.realloc(pointer, old, new_size) };
-        };
-        // A tracked block stays charged to the account that allocated it,
+        // Take the entry out before the backend resizes: once it moves the
+        // block, the old address can be handed to another thread at once.
+        let entry = self.index.remove(pointer.addr());
+        // SAFETY: the caller passes a live block, its layout, and a nonzero
+        // size that keeps the alignment valid.
+        let resized = unsafe { self.inner.realloc(pointer, old, new.size()) };
+        // A host block stays a host block, even if resized inside a scope. A
+        // tracked block stays charged to the account that allocated it,
         // whatever scope is active now.
-        let replacement = unsafe { self.allocate(new, Some(account), false) };
-        if replacement.is_null() {
-            return replacement;
+        if let Some(entry) = entry {
+            if resized.is_null() {
+                self.index.reinsert(pointer.addr(), entry);
+            } else {
+                if new.size() > old.size() {
+                    entry.account.charge(new.size() - old.size());
+                } else {
+                    entry.account.release(old.size() - new.size());
+                }
+                let entry = Entry {
+                    account: entry.account,
+                    bytes: new.size(),
+                };
+                self.index.reinsert(resized.addr(), entry);
+            }
         }
-        // SAFETY: both blocks are live and distinct, and each holds at least
-        // the smaller of the two sizes.
-        unsafe { std::ptr::copy_nonoverlapping(pointer, replacement, old.size().min(new_size)) };
-        unsafe { self.dealloc(pointer, old) };
-        replacement
+        resized
     }
 }
 
