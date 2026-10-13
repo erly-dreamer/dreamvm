@@ -90,6 +90,13 @@ window and lease projection inside the unchanged source borrow. Binary-match
 preparation similarly uses its own direct or external source qualification
 instead of preceding it with an identical root check.
 
+The single-source match callback borrows its checked binary lease through
+command evaluation. Scalar-only completion returns values and a cursor offset
+without retaining backing ownership. Portable recipes and build results pin
+an immutable owned snapshot before leaving that callback; active writers keep
+their existing pinned-charge rule. Inline payloads keep their bounded copy.
+The owned host source and scoped evaluator share the same readers.
+
 The same scalar projection can qualify an existing match context without
 retaining or freezing its backing. Ordinary binaries are not contexts.
 

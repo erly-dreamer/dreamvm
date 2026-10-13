@@ -127,6 +127,12 @@ the canonical small integer range. It reads the source before writing an
 aliased destination. Larger positions and activated operands retain the
 canonical selected build path; no context cursor is mutated.
 
+Running scalar-only matches evaluate under the original borrowed source.
+Their completion retains only extracted small values and the checked cursor
+position. Results requiring a build acquire the ordinary immutable snapshot
+before staging their source-free recipe. Both routes use the same command
+evaluator, destination reservation, opcode debit and cursor publication.
+
 A successful binary-match result selects its admitted original context root
 and updates its shared cursor only after the complete result cohort is ready.
 Mismatch and preparation refusal leave the cursor unchanged. Plain binary

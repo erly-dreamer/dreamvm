@@ -178,7 +178,7 @@ pub use execution_word::{
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermReadLoan,
     RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, RegionSetTupleBuildLoan,
-    ResidentBinaryMatchFlags, RetainedBinaryRange, RootGroup, RootId,
+    ResidentBinaryMatchFlags, ResidentBinaryMatchSource, RetainedBinaryRange, RootGroup, RootId,
     RustPanicReasonBuildRejection, SchedulerTermLease, SchedulerTermLeaseRejection,
     SealedUniqueFragment, SegmentId, SelectedTermBuildProgress, SelectedTermBuildSession,
     SelectedTermBuildSessionTransfer, SelectedTermBuildStep, SelectedUniqueFragmentRoot,

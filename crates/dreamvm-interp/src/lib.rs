@@ -17248,8 +17248,8 @@ impl ResidentDataConstructionAnswer {
     }
 }
 
-struct EvaluatedResidentBinaryMatch {
-    source: PreparedResidentBinaryMatchSource,
+struct EvaluatedResidentBinaryMatch<'source> {
+    source: dreamvm_term::ResidentBinaryMatchSource<'source>,
     values: smallvec::SmallVec<[PreparedResidentBinaryMatchValue; 4]>,
     include_context: bool,
 }
@@ -17363,14 +17363,14 @@ impl ResidentBinaryMatchAnswer {
         }
     }
 
-    fn evaluate_from_source(
+    fn evaluate_from_source<'source>(
         &self,
         arguments: &[ProcessWord],
         owner: &ExecutionModuleDispatchBorrow,
         resume_ip: usize,
         mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
-        source: Option<PreparedResidentBinaryMatchSource>,
-    ) -> Result<Option<EvaluatedResidentBinaryMatch>, ResidentStatelessBifFailure> {
+        source: Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
+    ) -> Result<Option<EvaluatedResidentBinaryMatch<'source>>, ResidentStatelessBifFailure> {
         if arguments.len() < self.input_count
             || self.destinations.is_empty()
             || arguments.len() != self.input_count + self.destinations.len()
@@ -17629,13 +17629,16 @@ impl ResidentBinaryMatchAnswer {
 
     fn plan_from_evaluation(
         &self,
-        evaluated: EvaluatedResidentBinaryMatch,
+        evaluated: EvaluatedResidentBinaryMatch<'_>,
     ) -> Result<PreparedResidentBinaryMatchPlan, ResidentStatelessBifFailure> {
         let EvaluatedResidentBinaryMatch {
             source,
             values,
             include_context,
         } = evaluated;
+        let source = source
+            .into_owned()
+            .map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
         let reuse_context = include_context && source.has_original_context_cursor();
         let cursor_update = (reuse_context && !source.has_unchanged_context_cursor())
             .then_some(source.bit_position());
@@ -32434,7 +32437,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                             matches!(value, PreparedResidentBinaryMatchValue::Small(_))
                         })
                     {
-                        scalar_completion = Some(evaluated);
+                        let position = (!evaluated.source.has_unchanged_context_cursor())
+                            .then_some(evaluated.source.bit_position());
+                        scalar_completion = Some((evaluated.values, position));
                         return Ok(None);
                     }
                     match answer.plan_from_evaluation(evaluated)? {
@@ -32450,12 +32455,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 },
             )
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
-        if let Some(evaluated) = scalar_completion {
+        if let Some((values, position)) = scalar_completion {
             let mut words = smallvec::SmallVec::<[ProcessWord; 4]>::new();
             words
-                .try_reserve_exact(evaluated.values.len())
+                .try_reserve_exact(values.len())
                 .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
-            for value in &evaluated.values {
+            for value in &values {
                 let PreparedResidentBinaryMatchValue::Small(value) = value else {
                     unreachable!("the scalar completion admitted only small values");
                 };
@@ -32464,8 +32469,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
                 );
             }
-            if !evaluated.source.has_unchanged_context_cursor() {
-                publish_vm_match_cursor(heap, arguments[0], evaluated.source.bit_position())?;
+            if let Some(position) = position {
+                publish_vm_match_cursor(heap, arguments[0], position)?;
             }
             let mut destinations = prepared_destinations.into_iter();
             *self.prepared_operand_destination_slot(

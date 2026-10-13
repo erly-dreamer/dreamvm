@@ -94,10 +94,10 @@ pub use storage::{
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermReadLoan,
     RegionSetTermRef, RegionSetTermRefRejection, RegionSetTermWalkControl, RegionSetTermWalkEdge,
     RegionSetTermWalkEvent, RegionSetTermWalkVisit, RegionSetTupleBuildLoan,
-    ResidentBinaryMatchFlags, RetainedBinaryRange, SelectedTermBuildProgress,
-    SelectedTermBuildSession, SelectedTermBuildSessionTransfer, SelectedTermBuildStep,
-    TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot, TermBuildRootCohort,
-    TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
+    ResidentBinaryMatchFlags, ResidentBinaryMatchSource, RetainedBinaryRange,
+    SelectedTermBuildProgress, SelectedTermBuildSession, SelectedTermBuildSessionTransfer,
+    SelectedTermBuildStep, TermBuildAtomResolver, TermBuildPlanPreparationRejection, TermBuildRoot,
+    TermBuildRootCohort, TermBuildRootMap, TermBuildRootMapRejection, TermBuilder,
 };
 pub use storage::{
     RegionSetWritableAppendCommit, RegionSetWritableAppendFailure, RegionSetWritableAppendMode,

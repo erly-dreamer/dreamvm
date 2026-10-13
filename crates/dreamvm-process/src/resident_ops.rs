@@ -1397,13 +1397,15 @@ trait CurrentProcessHeapBackend {
         &mut self,
         lease: &SchedulerTermLease,
         word: ExecutionWord,
-        prepare: &mut dyn FnMut(
+        prepare: &mut dyn for<'source> FnMut(
             Result<
-                Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+                Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
-        )
-            -> Result<Option<dreamvm_term::PreparedTermBuildCohortPlan>, ()>,
+        ) -> Result<
+            Option<dreamvm_term::PreparedTermBuildCohortPlan>,
+            (),
+        >,
     ) -> Result<
         Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, ()>,
         dreamvm_term::RegionSetTermBuildRejection,
@@ -1929,13 +1931,15 @@ impl CurrentProcessHeapBackend for dreamvm_gc::ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         word: ExecutionWord,
-        prepare: &mut dyn FnMut(
+        prepare: &mut dyn for<'source> FnMut(
             Result<
-                Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+                Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
-        )
-            -> Result<Option<dreamvm_term::PreparedTermBuildCohortPlan>, ()>,
+        ) -> Result<
+            Option<dreamvm_term::PreparedTermBuildCohortPlan>,
+            (),
+        >,
     ) -> Result<
         Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, ()>,
         dreamvm_term::RegionSetTermBuildRejection,
@@ -2888,12 +2892,15 @@ impl<'scope> ProcessTermContext<'scope> {
         &self,
         lease: &SchedulerTermLease,
         word: ExecutionWord,
-        prepare: impl FnOnce(
+        prepare: impl for<'source> FnOnce(
             Result<
-                Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+                Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
-        ) -> Result<Option<dreamvm_term::PreparedTermBuildCohortPlan>, E>,
+        ) -> Result<
+            Option<dreamvm_term::PreparedTermBuildCohortPlan>,
+            E,
+        >,
     ) -> Result<
         Result<Option<dreamvm_gc::ProcessRegionTermTailBuildAttempt>, E>,
         dreamvm_term::RegionSetTermBuildRejection,

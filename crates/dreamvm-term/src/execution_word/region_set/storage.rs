@@ -2476,10 +2476,26 @@ impl PreparedResidentBinaryMatchValue {
     }
 }
 
-enum PreparedResidentBinaryMatchBacking {
+enum BinaryMatchLease<'source> {
+    Owned(ResidentBinaryLeaseDescriptor),
+    Borrowed(&'source ResidentBinaryLeaseDescriptor),
+}
+
+impl core::ops::Deref for BinaryMatchLease<'_> {
+    type Target = ResidentBinaryLeaseDescriptor;
+
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Owned(descriptor) => descriptor,
+            Self::Borrowed(descriptor) => descriptor,
+        }
+    }
+}
+
+enum PreparedResidentBinaryMatchBacking<'source> {
     Inline(OwnedBinaryBytes),
     Leased {
-        descriptor: ResidentBinaryLeaseDescriptor,
+        descriptor: BinaryMatchLease<'source>,
         bit_start: u64,
     },
 }
@@ -2487,19 +2503,24 @@ enum PreparedResidentBinaryMatchBacking {
 /// Move-only source authority for one selected binary-match instruction.
 ///
 /// Inline payloads copy at most the fixed 512-bit resident threshold. Larger
-/// payloads retain one typed immutable binary lease. The current cursor and
+/// payloads borrow one typed binary lease for the operation or retain an
+/// immutable lease for an owned snapshot. The current cursor and
 /// every extracted binary range are scalar offsets relative to this source;
 /// no execution word, owner coordinate, or legacy owning term is retained.
 #[doc(hidden)]
 #[must_use = "a prepared binary match source must be built or retired"]
-pub struct PreparedResidentBinaryMatchSource {
+pub struct ResidentBinaryMatchSource<'source> {
     root_alias_eligible: bool,
     original_context_cursor: Option<(u64, u64)>,
-    backing: PreparedResidentBinaryMatchBacking,
+    backing: PreparedResidentBinaryMatchBacking<'source>,
     bit_len: u64,
     bit_position: u64,
     bit_end: u64,
 }
+
+/// Owned snapshot retained by host recipes and stopped build preparation.
+#[doc(hidden)]
+pub type PreparedResidentBinaryMatchSource = ResidentBinaryMatchSource<'static>;
 
 /// Root qualification and scalar preparation inside one original cons loan.
 /// No source projection, movement or root publication is available here.
@@ -2850,9 +2871,11 @@ impl RetainedBinaryRange {
                 root_alias_eligible: false,
                 original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
-                    descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
-                        BinaryLeaseGeneration::Young,
-                        descriptor.owner.clone_exact(),
+                    descriptor: BinaryMatchLease::Owned(
+                        ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            descriptor.owner.clone_exact(),
+                        ),
                     ),
                     bit_start,
                 },
@@ -2947,9 +2970,11 @@ impl RetainedBinaryRange {
                     .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                 (
                     PreparedResidentBinaryMatchBacking::Leased {
-                        descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
-                            BinaryLeaseGeneration::Young,
-                            owner,
+                        descriptor: BinaryMatchLease::Owned(
+                            ResidentBinaryLeaseDescriptor::from_validated_owner(
+                                BinaryLeaseGeneration::Young,
+                                owner,
+                            ),
                         ),
                         bit_start,
                     },
@@ -2987,7 +3012,7 @@ impl RetainedBinaryRange {
                 root_alias_eligible: false,
                 original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
-                    descriptor,
+                    descriptor: BinaryMatchLease::Owned(descriptor),
                     bit_start: 0,
                 },
                 bit_len,
@@ -3048,9 +3073,11 @@ impl RetainedBinaryRange {
                             }
                         })?;
                     PreparedResidentBinaryMatchBacking::Leased {
-                        descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
-                            BinaryLeaseGeneration::Young,
-                            owner,
+                        descriptor: BinaryMatchLease::Owned(
+                            ResidentBinaryLeaseDescriptor::from_validated_owner(
+                                BinaryLeaseGeneration::Young,
+                                owner,
+                            ),
                         ),
                         bit_start: 0,
                     }
@@ -3111,7 +3138,49 @@ impl Hash for RetainedBinaryRange {
     }
 }
 
-impl PreparedResidentBinaryMatchSource {
+impl ResidentBinaryMatchSource<'_> {
+    /// Retain a portable immutable snapshot after a scoped evaluation.
+    /// # Errors
+    /// Returns a rejection if the borrowed backing cannot be pinned.
+    #[doc(hidden)]
+    pub fn into_owned(
+        self,
+    ) -> Result<PreparedResidentBinaryMatchSource, RegionSetTermProjectionRejection> {
+        let backing = match self.backing {
+            PreparedResidentBinaryMatchBacking::Inline(bytes) => {
+                PreparedResidentBinaryMatchBacking::Inline(bytes)
+            }
+            PreparedResidentBinaryMatchBacking::Leased {
+                descriptor,
+                bit_start,
+            } => {
+                let descriptor = match descriptor {
+                    BinaryMatchLease::Owned(descriptor) => descriptor,
+                    BinaryMatchLease::Borrowed(descriptor) => {
+                        ResidentBinaryLeaseDescriptor::from_validated_owner(
+                            BinaryLeaseGeneration::Young,
+                            descriptor.owner.clone_pinned_exact().map_err(|_| {
+                                RegionSetTermProjectionRejection::OwnerStorageMalformed
+                            })?,
+                        )
+                    }
+                };
+                PreparedResidentBinaryMatchBacking::Leased {
+                    descriptor: BinaryMatchLease::Owned(descriptor),
+                    bit_start,
+                }
+            }
+        };
+        Ok(ResidentBinaryMatchSource {
+            root_alias_eligible: self.root_alias_eligible,
+            original_context_cursor: self.original_context_cursor,
+            backing,
+            bit_len: self.bit_len,
+            bit_position: self.bit_position,
+            bit_end: self.bit_end,
+        })
+    }
+
     /// Whether this validated source still has its original match cursor.
     ///
     /// Ordinary binary sources have no original context and return false.
@@ -3157,9 +3226,11 @@ impl PreparedResidentBinaryMatchSource {
             root_alias_eligible: false,
             original_context_cursor: None,
             backing: PreparedResidentBinaryMatchBacking::Leased {
-                descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
-                    BinaryLeaseGeneration::Young,
-                    owner,
+                descriptor: BinaryMatchLease::Owned(
+                    ResidentBinaryLeaseDescriptor::from_validated_owner(
+                        BinaryLeaseGeneration::Young,
+                        owner,
+                    ),
                 ),
                 bit_start: 0,
             },
@@ -15500,14 +15571,16 @@ impl RegionSetTermRef<'_> {
         &self,
         source: &LiveB5Source<'_>,
     ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
-        self.prepare_binary_match_source_with_window(source, &mut None)
+        self.prepare_binary_match_source_with_window(source, &mut None)?
+            .map(ResidentBinaryMatchSource::into_owned)
+            .transpose()
     }
 
     fn prepare_binary_match_source_with_window(
         &self,
         source: &LiveB5Source<'_>,
         qualification: &mut Option<BinaryMatchSourceQualification>,
-    ) -> Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<ResidentBinaryMatchSource<'_>>, RegionSetTermProjectionRejection> {
         let source_word = self.word;
         let mut binary_word = source_word;
         let mut context_window = None;
@@ -15629,17 +15702,7 @@ impl RegionSetTermRef<'_> {
                 root_alias_eligible =
                     !descriptor.writable_active && window.active_writable_epoch.is_none();
                 PreparedResidentBinaryMatchBacking::Leased {
-                    descriptor: ResidentBinaryLeaseDescriptor::from_validated_owner(
-                        BinaryLeaseGeneration::Young,
-                        // The extracted value is immutable even when its source
-                        // still has an active writer. Retain the same backing
-                        // with its pinned charge, rather than the writer's
-                        // allocation-capacity charge.
-                        descriptor
-                            .owner
-                            .clone_pinned_exact()
-                            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
-                    ),
+                    descriptor: BinaryMatchLease::Borrowed(descriptor),
                     bit_start,
                 }
             }
@@ -15667,7 +15730,7 @@ impl RegionSetTermRef<'_> {
             _ => return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed),
         };
         *qualification = Some((binary_word, window, cursor));
-        Ok(Some(PreparedResidentBinaryMatchSource {
+        Ok(Some(ResidentBinaryMatchSource {
             root_alias_eligible,
             original_context_cursor: cursor,
             backing,
@@ -31565,8 +31628,8 @@ impl RegionSetOwner {
         lease: &SchedulerTermLease,
         word: ExecutionWord,
         base: RegionSetFragmentInstallVHeapBase,
-        prepare: impl FnOnce(
-            Result<Option<PreparedResidentBinaryMatchSource>, RegionSetTermBuildRejection>,
+        prepare: impl for<'source> FnOnce(
+            Result<Option<ResidentBinaryMatchSource<'source>>, RegionSetTermBuildRejection>,
         ) -> Result<Option<PreparedTermBuildCohortPlan>, E>,
     ) -> Result<
         Result<
@@ -66984,7 +67047,7 @@ mod tests {
                 root_alias_eligible: false,
                 original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
-                    descriptor,
+                    descriptor: BinaryMatchLease::Owned(descriptor),
                     bit_start: 16,
                 },
                 bit_len: 32,
@@ -67159,7 +67222,7 @@ mod tests {
                 root_alias_eligible: false,
                 original_context_cursor: None,
                 backing: PreparedResidentBinaryMatchBacking::Leased {
-                    descriptor,
+                    descriptor: BinaryMatchLease::Owned(descriptor),
                     bit_start: 3,
                 },
                 bit_len: 800,
@@ -100096,7 +100159,7 @@ mod tests {
         assert_eq!(owner_projection_state(&owner), before);
         let attempt =
             owner.try_binary_match_source_tail_build(&domain.lease, original, base, |source| {
-                let mut source = source.unwrap().unwrap();
+                let mut source = source.unwrap().unwrap().into_owned().unwrap();
                 assert!(source.skip(32));
                 PreparedTermBuildCohortPlan::build(1, |builder, local| {
                     let context =

@@ -12164,12 +12164,15 @@ impl ProcessTermScope<'_> {
         &mut self,
         lease: &SchedulerTermLease,
         word: dreamvm_term::ExecutionWord,
-        prepare: impl FnOnce(
+        prepare: impl for<'source> FnOnce(
             Result<
-                Option<dreamvm_term::PreparedResidentBinaryMatchSource>,
+                Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
                 dreamvm_term::RegionSetTermBuildRejection,
             >,
-        ) -> Result<Option<dreamvm_term::PreparedTermBuildCohortPlan>, E>,
+        ) -> Result<
+            Option<dreamvm_term::PreparedTermBuildCohortPlan>,
+            E,
+        >,
     ) -> Result<
         Result<Option<ProcessRegionTermTailBuildAttempt>, E>,
         dreamvm_term::RegionSetTermBuildRejection,
