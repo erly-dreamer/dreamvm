@@ -14601,6 +14601,59 @@ impl RegionSetTermRef<'_> {
             .map_err(map_live_semantic_rejection)
     }
 
+    /// Audit prototype: project an immediate-key flat-map field into a slot.
+    ///
+    /// `None` declines another map representation or a wide flat map. A
+    /// missing key returns `Some(false)` without changing the output.
+    ///
+    /// # Errors
+    /// Returns the ordinary resident projection rejection for malformed data.
+    #[doc(hidden)]
+    pub fn project_immediate_flat_map_field_into(
+        &self,
+        key: &RegionSetExactImmediate,
+        output: &mut ExecutionWord,
+    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
+        // The general descriptor projector intentionally rejects HAMT store
+        // descriptors. Decline those before entering the resident view route.
+        if self.owner.map_update_flat_descriptor(self.word).is_none() {
+            return Ok(None);
+        }
+        let Some(ResidentDescriptorView::FlatMap(map)) = self.external_descriptor()? else {
+            return Ok(None);
+        };
+        if map.pair_count > 32 {
+            return Ok(None);
+        }
+        self.with_published_source(|source| {
+            for pair in map.children.slots.chunks_exact(2) {
+                let entry = RegionSetTermRef {
+                    owner: self.owner,
+                    word: pair[0],
+                    source: Some(source),
+                    _thread_bound: PhantomData,
+                };
+                let matched = match key {
+                    RegionSetExactImmediate::Small(value) => entry.as_small() == Some(*value),
+                    RegionSetExactImmediate::Nil => entry.is_nil(),
+                    RegionSetExactImmediate::Atom(atom) => entry.as_atom()?.as_ref() == Some(atom),
+                };
+                if matched {
+                    let value = pair[1];
+                    let decoded = value
+                        .decode()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    self.owner
+                        .validate_decoded_owner_term_in_source(decoded, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    *output = value;
+                    return Ok(Some(true));
+                }
+            }
+            Ok(Some(false))
+        })
+    }
+
     /// Visit one atom-keyed map list through this exact owner. Each callback
     /// receives only a scalar or bounded small-tuple projection; no nested
     /// owner, execution word, or detached root escapes.

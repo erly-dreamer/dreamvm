@@ -62207,6 +62207,53 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if operands.len() != operation.arity() {
             return Err(ResidentStatelessBifFailure::Dispatch.into());
         }
+        // Use the same borrowed flat-map read for direct value-return BIFs.
+        // Missing keys keep their original error/default settlement path.
+        if matches!(
+            operation,
+            ResidentMapQueryBifOperation::ErlangMapGet
+                | ResidentMapQueryBifOperation::MapsGet
+                | ResidentMapQueryBifOperation::MapsGetDefault
+        ) && site != ResidentStatelessBifSite::NifStartBifIntercept
+            && self.process.resident_get_map_elements.is_none()
+            && self.process.resident_lexical_semantic.identity.is_none()
+            && self.proc_ctx.as_deref().is_some_and(|ctx| {
+                self.cur_module
+                    .activated_module()
+                    .belongs_to_vm(ctx.services.identity_domain())
+                    && ctx.lexical_semantics.as_ref().is_some_and(|semantic| {
+                        semantic.workspace.is_clear()
+                            && !semantic.workspace.has_instruction_barrier()
+                    })
+            })
+            && let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
+            && let Some(map) = resident_lexical_word(&operands[1], self.process)?
+            && let LexicalExactProbe::Immediate(key) = selected_exact_probe(
+                &operands[0],
+                self.process,
+                self.cur_module.activated_module(),
+                terms,
+            )?
+        {
+            let mut answer = self.process.nil_word;
+            let found = terms
+                .with_term_read_loan(|loan| {
+                    loan.with_term_ref(map, |map| {
+                        map.project_immediate_flat_map_field_into(&key, &mut answer)
+                    })
+                })
+                .map_err(|_| InterpError::MalformedLexicalOperand)?
+                .map_err(|_| InterpError::MalformedLexicalOperand)?;
+            if found == Some(true) {
+                self.process.write_process_word(destination, answer)?;
+                return if site == ResidentStatelessBifSite::CallExtOnly {
+                    self.tail_return_step().map(Some)
+                } else {
+                    self.process.ip += 1;
+                    Ok(Some(DispatchStep::Continue))
+                };
+            }
+        }
         let owner = self.cur_module.owner().dispatch_borrow();
         if operation == ResidentMapQueryBifOperation::MapsTake
             && let Some(holder) = self.process.resident_map_update.as_ref()
@@ -62577,6 +62624,73 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         source: &Operand,
         pairs: &[(Operand, Register)],
     ) -> Result<(), InterpError> {
+        // Audit counterfactual: a fitting read needs no retained operation
+        // holder or destination heap build. Stage every answer before writing
+        // aliased registers. Exact semantic work receipts remain unqualified.
+        if !pairs.is_empty()
+            && pairs.len() <= 32
+            && self.process.resident_get_map_elements.is_none()
+            && self.process.resident_lexical_semantic.identity.is_none()
+            && self.proc_ctx.as_deref().is_some_and(|ctx| {
+                self.cur_module
+                    .activated_module()
+                    .belongs_to_vm(ctx.services.identity_domain())
+                    && ctx.lexical_semantics.as_ref().is_some_and(|semantic| {
+                        semantic.workspace.is_clear()
+                            && !semantic.workspace.has_instruction_barrier()
+                    })
+            })
+            && let Some(terms) = self.proc_ctx.as_deref().and_then(|ctx| ctx.term_context)
+            && let Some(map) = resident_lexical_word(source, self.process)?
+        {
+            let mut answers = [self.process.nil_word; 32];
+            let mut complete = true;
+            let mut missing = false;
+            let mut matched = 0usize;
+            for (ordinal, (key, _)) in pairs.iter().enumerate() {
+                let LexicalExactProbe::Immediate(key) = selected_exact_probe(
+                    key,
+                    self.process,
+                    self.cur_module.activated_module(),
+                    terms,
+                )?
+                else {
+                    complete = false;
+                    break;
+                };
+                let found = terms
+                    .with_term_read_loan(|loan| {
+                        loan.with_term_ref(map, |map| {
+                            map.project_immediate_flat_map_field_into(&key, &mut answers[ordinal])
+                        })
+                    })
+                    .map_err(|_| InterpError::MalformedLexicalOperand)?
+                    .map_err(|_| InterpError::MalformedLexicalOperand)?;
+                match found {
+                    Some(true) => matched += 1,
+                    Some(false) => {
+                        missing = true;
+                        break;
+                    }
+                    None => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if complete && (!missing || fail != Label::NO_FAIL) {
+                for (ordinal, (_, destination)) in pairs.iter().take(matched).enumerate() {
+                    self.process
+                        .write_process_word(*destination, answers[ordinal])?;
+                }
+                if missing {
+                    self.process.ip = resolve_label(&self.cur_module, fail)?;
+                } else {
+                    self.process.ip += 1;
+                }
+                return Ok(());
+            }
+        }
         let owner = self.cur_module.owner().dispatch_borrow();
         self.process
             .selected_get_map_elements(fail, source, pairs, &owner)
