@@ -34,6 +34,11 @@ dispatch. Scalar scratch is reused across that dispatch and reloaded from
 the canonical stacks. This prototype does not qualify broader external
 effects, all reload races or scheduler fairness.
 
+A projected scalar leaf names its source and successor from the original
+sealed packet. It selects that captured source directly; complete site lookup
+is deferred until frame publication or external parking. Parent checks, epoch
+checks, scalar bounds and the original fallback stay in the same boundary.
+
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.

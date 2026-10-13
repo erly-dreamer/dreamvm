@@ -864,14 +864,6 @@ fn execute(
             return Err(());
         }
         let source_selector = scratch.metadata[2];
-        let site = packet
-            .sites()
-            .iter()
-            .find(|site| site.source().offset.index() as u64 + 1 == source_selector)
-            .ok_or(())?;
-        // This is the exact site just selected from the retained packet. The
-        // typed input banks already fix both physical extents; looking up the
-        // same immutable site again adds no current-state qualification.
         if status == 3
             && let Some(calls) = scalar_calls
             && calls.epoch == initial.observed_epoch
@@ -879,7 +871,7 @@ fn execute(
             && let Some(call) = calls
                 .calls
                 .iter()
-                .find(|call| call.source == site.source().offset.index())
+                .find(|call| call.source as u64 + 1 == source_selector)
             && reductions > call.cost
             && let NativeIntegerSlot::Small(a) = decode(scratch.x[call.a])?
             && let NativeIntegerSlot::Small(b) = decode(scratch.x[call.b])?
@@ -902,6 +894,13 @@ fn execute(
                 continue;
             }
         }
+        // A projected leaf already names its exact sealed source and successor.
+        // Full frame publication needs the site only when the operation parks.
+        let site = packet
+            .sites()
+            .iter()
+            .find(|site| site.source().offset.index() as u64 + 1 == source_selector)
+            .ok_or(())?;
         scratch.typed_parents.clear();
         for record in scratch.parents.chunks_exact(2).take(active as usize) {
             scratch.typed_parents.push(NativeIntegerParent {
