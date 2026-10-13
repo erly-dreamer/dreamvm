@@ -43037,34 +43037,26 @@ impl RegionSetOwner {
             && starting_clear
             && let Some(query) = root_atom_registry_index(right)
             && let PreparedLexicalSemanticOperandRef::Resident(word) = left
-            && self.map_update_flat_descriptor(word).is_some()
+            && let Some((_, map)) =
+                self.map_update_flat_descriptor_with_open_source(word, open_source)
+            && map.order == FlatMapPhysicalOrder::CanonicalAtBuild
+            && let Some(selected) = map
+                .children
+                .slots
+                .chunks_exact(2)
+                .take(work_budget)
+                .position(|pair| {
+                    matches!(pair[0].decode(),
+                    Ok(DecodedExecutionWord::Atom(index)) if index == query)
+                })
         {
-            let term = RegionSetTermRef {
-                owner: self,
-                word,
-                source: open_source.as_ref(),
-                _thread_bound: PhantomData,
-            };
-            if let Ok(Some(ResidentDescriptorView::FlatMap(map))) = term.external_descriptor()
-                && map.order == FlatMapPhysicalOrder::CanonicalAtBuild
-                && let Some(selected) = map
-                    .children
-                    .slots
-                    .chunks_exact(2)
-                    .take(work_budget)
-                    .position(|pair| {
-                        matches!(pair[0].decode(),
-                        Ok(DecodedExecutionWord::Atom(index)) if index == query)
-                    })
-            {
-                workspace.clear();
-                return Ok(
-                    PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
-                        work_charged: selected + 1,
-                        selected: Some(selected),
-                    },
-                );
-            }
+            workspace.clear();
+            return Ok(
+                PreparedMapUpdateCandidateSemanticProgress::ReadyMembership {
+                    work_charged: selected + 1,
+                    selected: Some(selected),
+                },
+            );
         }
 
         let mut work_charged = 0_usize;
