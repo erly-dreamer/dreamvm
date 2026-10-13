@@ -62992,12 +62992,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         module: &DreamModule,
         ip: &mut usize,
     ) -> Result<(), DispatchStop> {
-        if module.is_source_atomic_tail_call_deallocation(*ip) {
+        let source_atomic = module.is_source_atomic_tail_call_deallocation(*ip);
+        let complete_tail = source_atomic && self.process.y_stack.len() == self.process.y_top;
+        if source_atomic {
             self.process.retire_atomic_tail_y_slots(*n as usize);
         }
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
 
-        self.process.scrub_unrestorable_y_tail();
+        if !complete_tail {
+            self.process.scrub_unrestorable_y_tail();
+        }
         self.process
             .shrink_stack_words((*n as usize).saturating_add(1));
         *ip += 1;
@@ -79051,12 +79055,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // its removed frame is dead before the tail target runs. Retire only
         // that provenance-proven range. A standalone Deallocate keeps its
         // latent storage because an outer catch may restore the old watermark.
-        if module.is_source_atomic_tail_call_deallocation(self.process.ip) {
+        let source_atomic = module.is_source_atomic_tail_call_deallocation(self.process.ip);
+        let complete_tail = source_atomic && self.process.y_stack.len() == self.process.y_top;
+        if source_atomic {
             self.process.retire_atomic_tail_y_slots(*n as usize);
         }
         self.process.y_top = self.process.y_top.saturating_sub(*n as usize);
 
-        self.process.scrub_unrestorable_y_tail();
+        if !complete_tail {
+            self.process.scrub_unrestorable_y_tail();
+        }
         self.process
             .shrink_stack_words((*n as usize).saturating_add(1));
         self.process.ip += 1;

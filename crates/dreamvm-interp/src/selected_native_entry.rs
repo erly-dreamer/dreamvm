@@ -870,9 +870,12 @@ fn apply_prepared_effect_loop_materialization<P: SchedulingPolicy>(
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         let slots = usize::from(plan.shape().frame_slots);
+        let complete_tail = process.y_stack.len() == process.y_top;
         process.retire_atomic_tail_y_slots(slots);
         process.y_top = process.y_top.saturating_sub(slots);
-        process.scrub_unrestorable_y_tail();
+        if !complete_tail {
+            process.scrub_unrestorable_y_tail();
+        }
         process.shrink_stack_words(slots.saturating_add(1));
         process
             .native_local_call

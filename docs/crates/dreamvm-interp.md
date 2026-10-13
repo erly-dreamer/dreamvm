@@ -907,7 +907,9 @@ a tail call, exact lowering provenance proves that the removed frame cannot be
 restored between those instructions. Both interpreter dispatch paths replace
 only that physical Y range with nil before lowering `y_top`. A standalone
 `Deallocate` keeps any latent slots that an outer catch can restore at the
-prior watermark.
+prior watermark. When the physical extent equals the current watermark, an
+atomic tail clear already covers the entire abandoned range and skips the
+second general cleanup. Other extents retain the general restore-ceiling check.
 
 Each pushed return frame records the maximum Y extent restorable by that frame
 and the frames below it, including debugger X spills. Pop and truncation expose
