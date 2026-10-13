@@ -76,7 +76,7 @@ pub(crate) struct IntegerBodyParent {
     pub(crate) record_words: u32,
     pub(crate) push_block: Block,
     pub(crate) term_store: Inst,
-    pub(crate) saved_scalar: Value,
+    pub(crate) saved_word: Value,
     pub(crate) coordinate_store: Inst,
     pub(crate) continuation_block: Block,
 }
@@ -90,7 +90,7 @@ pub(crate) struct IntegerBodyEmittedExit {
     pub(crate) block: Block,
     pub(crate) exit: IntegerBodyExit,
     pub(crate) reload_block: Option<Block>,
-    pub(crate) term_stores: Vec<(StatepointValueLocation, Inst)>,
+    pub(crate) term_stores: Vec<(StatepointValueLocation, Inst, Value)>,
     pub(crate) scalar_stores: [(i32, Inst); 4],
 }
 
@@ -208,7 +208,9 @@ impl IntegerBodyDraft {
                 {
                     return Err(Error::Publication);
                 }
-                for ((value, store), expected) in exit.term_stores.iter().zip(&publication.values) {
+                for ((value, store, word), expected) in
+                    exit.term_stores.iter().zip(&publication.values)
+                {
                     let InstructionData::Store { args, offset, .. } = function.dfg.insts[*store]
                     else {
                         return Err(Error::Publication);
@@ -226,7 +228,8 @@ impl IntegerBodyDraft {
                         } => (parameters[1], 0),
                         _ => return Err(Error::Publication),
                     };
-                    if !is_any_selected_tagged_small(function, args[0]) {
+                    if function.dfg.resolve_aliases(args[0]) != function.dfg.resolve_aliases(*word)
+                    {
                         return Err(Error::Publication);
                     }
                     if value != expected
@@ -387,10 +390,9 @@ impl IntegerBodyDraft {
                 .iter()
                 .any(|action| action.kind == ControlFlowEdgeKind::Return)
                 || exit.reload_block.is_some()
-                || !exit
-                    .term_stores
-                    .iter()
-                    .any(|(value, _)| value.value == StatepointValue::TermRegister(Register::X(0)))
+                || !exit.term_stores.iter().any(|(value, _, _)| {
+                    value.value == StatepointValue::TermRegister(Register::X(0))
+                })
             {
                 return Err(Error::Publication);
             }
@@ -402,7 +404,8 @@ impl IntegerBodyDraft {
             if exit.term_stores.len() != publication.values.len() {
                 return Err(Error::Publication);
             }
-            for ((value, store), expected) in exit.term_stores.iter().zip(&publication.values) {
+            for ((value, store, word), expected) in exit.term_stores.iter().zip(&publication.values)
+            {
                 let InstructionData::Store { args, offset, .. } = function.dfg.insts[*store] else {
                     return Err(Error::Publication);
                 };
@@ -419,7 +422,7 @@ impl IntegerBodyDraft {
                     || function.layout.inst_block(*store) != Some(exit.block)
                     || args[1] != base
                     || i32::from(offset) != position
-                    || !is_any_selected_tagged_small(function, args[0])
+                    || function.dfg.resolve_aliases(args[0]) != function.dfg.resolve_aliases(*word)
                 {
                     return Err(Error::Publication);
                 }
@@ -511,7 +514,8 @@ impl IntegerBodyDraft {
                 || term_args[1] != coordinate_args[1]
                 || function.layout.inst_block(parent.term_store) != Some(parent.push_block)
                 || function.layout.inst_block(parent.coordinate_store) != Some(parent.push_block)
-                || !is_selected_tagged_small(function, term_args[0], parent.saved_scalar)
+                || function.dfg.resolve_aliases(term_args[0])
+                    != function.dfg.resolve_aliases(parent.saved_word)
                 || integer_constant(function, coordinate_args[0])
                     != Some(
                         selector_for(target.offset().index())
@@ -587,6 +591,7 @@ struct Site {
 }
 
 struct Variables {
+    tagged_words: bool,
     x: [Variable; INTEGER_RUNNING_X_WORDS],
     used_x: [bool; INTEGER_RUNNING_X_WORDS],
     y: Variable,
@@ -735,6 +740,7 @@ pub(crate) fn lower_integer_body(
                 | Instruction::Return
                 | Instruction::GcBif2 { .. }
                 | Instruction::Bif2 { .. }
+                | Instruction::IsInteger { .. }
                 | Instruction::IsEqExact { .. }
                 | Instruction::IsGe { .. }
                 | Instruction::IsLt { .. }
@@ -808,6 +814,15 @@ pub(crate) fn lower_integer_body(
         .map(|&ip| (ip, builder.create_block()))
         .collect();
     let variables = Variables {
+        // Nil and an unknown external return require tagged transport. Bodies
+        // whose admitted values need only Small keep the untagged scalar path.
+        tagged_words: instructions.iter().any(|instruction| {
+            matches!(
+                instruction,
+                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+            ) || matches!(instruction, Instruction::Move { src: Operand::Literal(value), .. }
+                    if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil))
+        }),
         x: std::array::from_fn(|_| builder.declare_var(I64)),
         used_x: std::array::from_fn(|index| {
             sites
@@ -844,7 +859,14 @@ pub(crate) fn lower_integer_body(
     };
     builder.def_var(variables.reductions, reductions);
     builder.def_var(variables.parent_count, parent_count);
-    let zero = builder.ins().iconst(I64, 0);
+    let zero = builder.ins().iconst(
+        I64,
+        if variables.tagged_words {
+            NIL_WORD as i64
+        } else {
+            0
+        },
+    );
     for variable in variables.x {
         builder.def_var(variable, zero);
     }
@@ -874,7 +896,7 @@ pub(crate) fn lower_integer_body(
         .brif(no_parents, fresh_load, &[], refused, &[]);
     builder.switch_to_block(fresh_load);
     for index in 0..head.arity {
-        load_small(
+        load_current_word(
             &mut builder,
             &variables,
             Register::X(index as u16),
@@ -919,7 +941,7 @@ pub(crate) fn lower_integer_body(
             let StatepointValue::TermRegister(register) = value.value else {
                 unreachable!()
             };
-            reload_loads.push(load_small(
+            reload_loads.push(load_current_word(
                 &mut builder,
                 &variables,
                 register,
@@ -976,12 +998,24 @@ pub(crate) fn lower_integer_body(
             Instruction::Label { .. }
             | Instruction::Line { .. }
             | Instruction::DebugLine { .. }
-            | Instruction::IsInteger { .. }
             | Instruction::TestHeap { .. } => {
                 jump_next(&mut builder, next)?;
             }
+            Instruction::IsInteger { src, .. } => {
+                if variables.tagged_words {
+                    small_operand(&mut builder, &variables, src, site, &mut pending_exits)?;
+                }
+                jump_next(&mut builder, next)?;
+            }
             Instruction::Allocate { .. } | Instruction::AllocateHeap { .. } => {
-                let zero = builder.ins().iconst(I64, 0);
+                let zero = builder.ins().iconst(
+                    I64,
+                    if variables.tagged_words {
+                        NIL_WORD as i64
+                    } else {
+                        0
+                    },
+                );
                 builder.def_var(variables.y, zero);
                 jump_next(&mut builder, next)?;
             }
@@ -1003,8 +1037,8 @@ pub(crate) fn lower_integer_body(
             Instruction::IsEqExact { fail, a, b }
             | Instruction::IsGe { fail, a, b }
             | Instruction::IsLt { fail, a, b } => {
-                let a = operand(&mut builder, &variables, a)?;
-                let b = operand(&mut builder, &variables, b)?;
+                let a = small_operand(&mut builder, &variables, a, site, &mut pending_exits)?;
+                let b = small_operand(&mut builder, &variables, b, site, &mut pending_exits)?;
                 let condition = match instruction {
                     Instruction::IsEqExact { .. } => IntCC::Equal,
                     Instruction::IsGe { .. } => IntCC::SignedGreaterThanOrEqual,
@@ -1028,7 +1062,7 @@ pub(crate) fn lower_integer_body(
                 );
             }
             Instruction::SelectVal { src, fail, cases } => {
-                let value = operand(&mut builder, &variables, src)?;
+                let value = small_operand(&mut builder, &variables, src, site, &mut pending_exits)?;
                 for (case, target) in cases {
                     let target = target_or_deopt(
                         &mut builder,
@@ -1066,8 +1100,8 @@ pub(crate) fn lower_integer_body(
                     _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
                 };
                 let (check_lower, check_upper) = constant_arithmetic_checks(a, b, subtract);
-                let a = operand(&mut builder, &variables, a)?;
-                let b = operand(&mut builder, &variables, b)?;
+                let a = small_operand(&mut builder, &variables, a, site, &mut pending_exits)?;
+                let b = small_operand(&mut builder, &variables, b, site, &mut pending_exits)?;
                 let value = if subtract {
                     builder.ins().isub(a, b)
                 } else {
@@ -1109,7 +1143,12 @@ pub(crate) fn lower_integer_body(
                 )?;
                 builder.ins().brif(fits, accepted, &[], deopt, &[]);
                 builder.switch_to_block(accepted);
-                builder.def_var(register_variable(&variables, *dst)?, value);
+                let word = if variables.tagged_words {
+                    tag_small(&mut builder, value)
+                } else {
+                    value
+                };
+                builder.def_var(register_variable(&variables, *dst)?, word);
                 jump_next(&mut builder, next)?;
             }
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
@@ -1176,8 +1215,12 @@ pub(crate) fn lower_integer_body(
                     builder.ins().brif(fits, accepted, &[], capacity_exit, &[]);
                     builder.switch_to_block(accepted);
                     let address = record_address(&mut builder, inputs.parents, count);
-                    let saved_scalar = builder.use_var(variables.y);
-                    let saved = tag_small(&mut builder, saved_scalar);
+                    let saved_word = builder.use_var(variables.y);
+                    let saved = if variables.tagged_words {
+                        saved_word
+                    } else {
+                        tag_small(&mut builder, saved_word)
+                    };
                     let term_store = builder.ins().store(MemFlagsData::new(), saved, address, 0);
                     let action = parent_actions
                         .get(&ip)
@@ -1204,7 +1247,7 @@ pub(crate) fn lower_integer_body(
                         record_words: 2,
                         push_block: builder.current_block().expect("parent push block"),
                         term_store,
-                        saved_scalar,
+                        saved_word: saved,
                         coordinate_store,
                         continuation_block: *blocks
                             .get(&next_ip)
@@ -1213,7 +1256,14 @@ pub(crate) fn lower_integer_body(
                 } else if site.y_words != 0 {
                     return Err(RecursiveCallPublicationError::TailFrame);
                 }
-                let zero = builder.ins().iconst(I64, 0);
+                let zero = builder.ins().iconst(
+                    I64,
+                    if variables.tagged_words {
+                        NIL_WORD as i64
+                    } else {
+                        0
+                    },
+                );
                 for variable in variables.x.iter().skip(*arity as usize) {
                     builder.def_var(*variable, zero);
                 }
@@ -1269,7 +1319,11 @@ pub(crate) fn lower_integer_body(
                 let address = record_address(&mut builder, inputs.parents, count);
                 let saved = builder.ins().load(I64, MemFlagsData::new(), address, 0);
                 let term_load = builder.func.dfg.value_def(saved).unwrap_inst();
-                let saved = builder.ins().sshr_imm(saved, i64::from(TAG_SHIFT));
+                let saved = if variables.tagged_words {
+                    saved
+                } else {
+                    builder.ins().sshr_imm(saved, i64::from(TAG_SHIFT))
+                };
                 builder.def_var(variables.y, saved);
                 let coordinate = builder.ins().load(I64, MemFlagsData::new(), address, 8);
                 let coordinate_load = builder.func.dfg.value_def(coordinate).unwrap_inst();
@@ -1283,7 +1337,14 @@ pub(crate) fn lower_integer_body(
                     coordinate_load,
                     dispatch_block: return_dispatch,
                 });
-                let zero = builder.ins().iconst(I64, 0);
+                let zero = builder.ins().iconst(
+                    I64,
+                    if variables.tagged_words {
+                        NIL_WORD as i64
+                    } else {
+                        0
+                    },
+                );
                 for variable in variables.x.iter().skip(1) {
                     builder.def_var(*variable, zero);
                 }
@@ -1407,48 +1468,6 @@ fn integer_constant(function: &cranelift_codegen::ir::Function, value: Value) ->
     }
 }
 
-fn is_any_selected_tagged_small(function: &cranelift_codegen::ir::Function, tagged: Value) -> bool {
-    let ValueDef::Result(tag_inst, _) = function.dfg.value_def(tagged) else {
-        return false;
-    };
-    let args = function.dfg.inst_args(tag_inst);
-    if args.len() != 2 {
-        return false;
-    }
-    let ValueDef::Result(shift_inst, _) = function.dfg.value_def(args[0]) else {
-        return false;
-    };
-    let shift_args = function.dfg.inst_args(shift_inst);
-    shift_args
-        .first()
-        .is_some_and(|scalar| is_selected_tagged_small(function, tagged, *scalar))
-}
-
-fn is_selected_tagged_small(
-    function: &cranelift_codegen::ir::Function,
-    tagged: Value,
-    scalar: Value,
-) -> bool {
-    let ValueDef::Result(tag_inst, _) = function.dfg.value_def(tagged) else {
-        return false;
-    };
-    let tag_args = function.dfg.inst_args(tag_inst);
-    if function.dfg.insts[tag_inst].opcode() != Opcode::Bor
-        || tag_args.len() != 2
-        || integer_constant(function, tag_args[1]) != Some(SMALL_TAG)
-    {
-        return false;
-    }
-    let ValueDef::Result(shift_inst, _) = function.dfg.value_def(tag_args[0]) else {
-        return false;
-    };
-    let shift_args = function.dfg.inst_args(shift_inst);
-    function.dfg.insts[shift_inst].opcode() == Opcode::Ishl
-        && shift_args.len() == 2
-        && function.dfg.resolve_aliases(shift_args[0]) == function.dfg.resolve_aliases(scalar)
-        && integer_constant(function, shift_args[1]) == Some(u64::from(TAG_SHIFT))
-}
-
 fn selector_for(ip: usize) -> Result<i64, RecursiveCallPublicationError> {
     ip.checked_add(1)
         .and_then(|selector| i64::try_from(selector).ok())
@@ -1466,7 +1485,7 @@ fn validate_instruction(
         | Instruction::Return
         | Instruction::Jump { .. }
         | Instruction::TestHeap { .. } => true,
-        Instruction::Move { src, dst } => valid_operand(src) && valid_register(*dst),
+        Instruction::Move { src, dst } => valid_word_operand(src) && valid_register(*dst),
         Instruction::Swap { a, b } => valid_register(*a) && valid_register(*b),
         Instruction::Allocate { stack_need, .. } | Instruction::AllocateHeap { stack_need, .. } => {
             *stack_need <= 1
@@ -1538,6 +1557,11 @@ fn valid_register(register: Register) -> bool {
     matches!(register, Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS)
         || register == Register::Y(0)
 }
+fn valid_word_operand(operand: &Operand) -> bool {
+    valid_operand(operand)
+        || matches!(operand, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil))
+}
+
 fn valid_operand(operand: &Operand) -> bool {
     match operand {
         Operand::Register(register) => valid_register(*register),
@@ -1567,13 +1591,59 @@ fn operand(
 ) -> Result<Value, RecursiveCallPublicationError> {
     Ok(match operand {
         Operand::Register(register) => builder.use_var(register_variable(variables, *register)?),
-        Operand::Literal(value) => builder.ins().iconst(
+        Operand::Literal(value) => {
+            if !variables.tagged_words {
+                return Ok(builder.ins().iconst(
+                    I64,
+                    value
+                        .as_small()
+                        .ok_or(RecursiveCallPublicationError::UnsupportedIntegerBody)?,
+                ));
+            }
+            let bits = match value.as_ref() {
+                dreamvm_ir::ModuleValue::Nil => NIL_WORD,
+                _ => {
+                    let value = value
+                        .as_small()
+                        .ok_or(RecursiveCallPublicationError::UnsupportedIntegerBody)?;
+                    dreamvm_term::execution_word_proof().execution_bits(
+                        dreamvm_term::execution_word_proof()
+                            .small(value)
+                            .map_err(|_| RecursiveCallPublicationError::UnsupportedIntegerBody)?,
+                    )
+                }
+            };
+            builder.ins().iconst(I64, bits as i64)
+        }
+    })
+}
+
+fn small_operand(
+    builder: &mut FunctionBuilder<'_>,
+    variables: &Variables,
+    source: &Operand,
+    site: Site,
+    pending: &mut Vec<(Block, Site, IntegerBodyExit)>,
+) -> Result<Value, RecursiveCallPublicationError> {
+    let word = operand(builder, variables, source)?;
+    if !variables.tagged_words {
+        return Ok(word);
+    }
+    if let Operand::Literal(value) = source {
+        return Ok(builder.ins().iconst(
             I64,
             value
                 .as_small()
                 .ok_or(RecursiveCallPublicationError::UnsupportedIntegerBody)?,
-        ),
-    })
+        ));
+    }
+    let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+    let small = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+    let accepted = builder.create_block();
+    let deopt = exit_block(builder, site, IntegerBodyExit::Deopt, pending)?;
+    builder.ins().brif(small, accepted, &[], deopt, &[]);
+    builder.switch_to_block(accepted);
+    Ok(builder.ins().sshr_imm(word, i64::from(TAG_SHIFT)))
 }
 
 fn tag_small(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
@@ -1581,7 +1651,7 @@ fn tag_small(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
     builder.ins().bor_imm(shifted, SMALL_TAG as i64)
 }
 
-fn load_small(
+fn load_current_word(
     builder: &mut FunctionBuilder<'_>,
     variables: &Variables,
     register: Register,
@@ -1597,12 +1667,16 @@ fn load_small(
     };
     let word = builder.ins().load(I64, MemFlagsData::new(), base, offset);
     let load = builder.func.dfg.value_def(word).unwrap_inst();
-    let tag = builder.ins().band_imm(word, TAG_MASK as i64);
-    let small = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
-    let accepted = builder.create_block();
-    builder.ins().brif(small, accepted, &[], refused, &[]);
-    builder.switch_to_block(accepted);
-    let value = builder.ins().sshr_imm(word, i64::from(TAG_SHIFT));
+    let value = if variables.tagged_words {
+        word
+    } else {
+        let tag = builder.ins().band_imm(word, TAG_MASK as i64);
+        let small = builder.ins().icmp_imm(IntCC::Equal, tag, SMALL_TAG as i64);
+        let accepted = builder.create_block();
+        builder.ins().brif(small, accepted, &[], refused, &[]);
+        builder.switch_to_block(accepted);
+        builder.ins().sshr_imm(word, i64::from(TAG_SHIFT))
+    };
     builder.def_var(register_variable(variables, register)?, value);
     Ok(load)
 }
@@ -1638,8 +1712,13 @@ fn publish(
     site: Site,
     variables: &Variables,
     inputs: Inputs,
-) -> Result<(Vec<(StatepointValueLocation, Inst)>, [(i32, Inst); 4]), RecursiveCallPublicationError>
-{
+) -> Result<
+    (
+        Vec<(StatepointValueLocation, Inst, Value)>,
+        [(i32, Inst); 4],
+    ),
+    RecursiveCallPublicationError,
+> {
     let mut term_stores = Vec::new();
     term_stores
         .try_reserve_exact(INTEGER_RUNNING_X_WORDS + 1)
@@ -1649,13 +1728,17 @@ fn publish(
             unreachable!()
         };
         let scalar = builder.use_var(register_variable(variables, register)?);
-        let word = tag_small(builder, scalar);
+        let word = if variables.tagged_words {
+            scalar
+        } else {
+            tag_small(builder, scalar)
+        };
         let (base, offset) = match register {
             Register::X(index) => (inputs.x, i32::from(index) * 8),
             Register::Y(_) => (inputs.y, 0),
         };
         let store = builder.ins().store(MemFlagsData::new(), word, base, offset);
-        term_stores.push((value, store));
+        term_stores.push((value, store, word));
     }
     // Dead X cells become canonical nil; an uninitialized active Y cell stays
     // explicitly NonValue and is absent from the emitted term inventory.
@@ -2083,7 +2166,11 @@ mod tests {
                 .iter()
                 .find(|site| site.source == node.source)
                 .expect("source has a generated reload inventory");
-            let stored: Vec<_> = exit.term_stores.iter().map(|(value, _)| *value).collect();
+            let stored: Vec<_> = exit
+                .term_stores
+                .iter()
+                .map(|(value, _, _)| *value)
+                .collect();
             assert_eq!(stored, publication.values);
             assert_eq!(
                 exit.scalar_stores.map(|(offset, _)| offset),
@@ -2097,7 +2184,7 @@ mod tests {
             for inst in exit
                 .term_stores
                 .iter()
-                .map(|(_, inst)| inst)
+                .map(|(_, inst, _)| inst)
                 .chain(exit.scalar_stores.iter().map(|(_, inst)| inst))
             {
                 assert_eq!(function.dfg.insts[*inst].opcode(), Opcode::Store);

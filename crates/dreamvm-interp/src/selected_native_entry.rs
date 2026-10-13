@@ -49,12 +49,14 @@ pub trait NativeLocalCallEntryProbe: Send + Sync {
     }
 }
 
-/// Canonical scalar value of one selected integer slot.
+/// Inert value carried by one selected bounded native slot.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeIntegerSlot {
     /// A canonical signed small integer.
     Small(i64),
+    /// Inert resident word, requalified by the original heap before publication.
+    Resident(ProcessWord),
     /// Canonical nil used in dead slots.
     Nil,
     /// Interpreter control sentinel for an uninitialized frame slot.
@@ -69,7 +71,7 @@ pub struct NativeIntegerParent {
     /// Source offset plus one, kept outside the term bank.
     pub return_coordinate: u64,
 }
-/// Typed current frame, with no heap word or owner capability.
+/// Typed current frame with inert values and no heap ownership capability.
 #[doc(hidden)]
 #[derive(Debug, Clone, Copy)]
 pub struct NativeIntegerFrame {
@@ -2205,12 +2207,9 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
                 let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
                     return Ok(DispatchStep::Continue);
                 };
-                // A tag-only eligibility refusal does not dereference the
-                // word. The normal interpreter still owns compound validation.
-                if !matches!(
-                    proof.classify_public(word),
-                    Ok(dreamvm_term::DecodedExecutionWord::Small(_))
-                ) {
+                // This is only inert-word eligibility. The original heap loan
+                // qualifies carried terms before generated execution or publication.
+                if proof.classify_public(word).is_err() {
                     return Ok(DispatchStep::Continue);
                 }
             }
@@ -2473,29 +2472,69 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 } else if value.is_nil() {
                     Some(NativeIntegerSlot::Nil)
                 } else {
-                    None
+                    Some(NativeIntegerSlot::Resident(word))
                 }
             })
             .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
             .ok_or(NativeLocalCallEntryRefusal::Slot)
     }
-    fn word(&self, slot: NativeIntegerSlot) -> Result<ProcessWord, NativeLocalCallEntryRefusal> {
+    fn word(
+        &mut self,
+        slot: NativeIntegerSlot,
+    ) -> Result<ProcessWord, NativeLocalCallEntryRefusal> {
         match slot {
             NativeIntegerSlot::Small(value) => self
                 .heap
                 .small(value)
                 .map_err(|_| NativeLocalCallEntryRefusal::Slot),
+            NativeIntegerSlot::Resident(word) => self
+                .heap
+                .with_term_ref(word, |_| word)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot),
             NativeIntegerSlot::Nil => Ok(self.heap.nil()),
             NativeIntegerSlot::NonValue => Ok(self.heap.non_value()),
         }
     }
-    /// Project canonical current integer slots without exporting words.
+    /// Probe a canonical pure argument return under this original heap loan.
+    /// # Errors
+    /// Rejects a word that cannot be qualified against this process heap.
+    #[doc(hidden)]
+    pub fn probe_argument_forwarding(
+        &mut self,
+        bif: BifRef,
+        arguments: [NativeIntegerSlot; 2],
+    ) -> Result<Option<(usize, i32)>, NativeLocalCallEntryRefusal> {
+        let words = [self.word(arguments[0])?, self.word(arguments[1])?];
+        let Some(table) = self.process.bif_table.as_deref() else {
+            return Ok(None);
+        };
+        Ok(self.heap.with_term_read_loan(|loan| {
+            let backend = DirectProcessBifTermBackend {
+                arguments: &words,
+                context: loan,
+            };
+            let brand = NativeCallBrand::new();
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+            table
+                .probe_argument_forwarding(bif, args)
+                .map(|(ordinal, cost)| {
+                    let cost = cost
+                        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                        .unwrap_or(0)
+                        .min(i32::MAX as u32) as i32;
+                    (ordinal, cost)
+                })
+        }))
+    }
+
+    /// Qualify current native slots against the original process heap.
     /// Fresh entry reads only arguments; resume reads the sealed site's X roots.
     /// Unused bank slots normalize to nil without projecting stale values.
     ///
     /// # Errors
-    /// Rejects a stale entry or a slot that cannot be projected as a canonical
-    /// integer, nil or nonvalue under the original term scope.
+    /// Rejects a stale entry or a slot that cannot be qualified against the
+    /// original heap. NonValue is permitted only in uninitialized slots.
     pub fn frame(
         &mut self,
         packet: &dreamvm_native_statepoint::OwnedIntegerRecursionStatepoints,
@@ -2668,6 +2707,13 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             .active
             .as_ref()
             .ok_or(NativeLocalCallEntryRefusal::Stale)?;
+        let (state_capacity, state_observed, base_y, base_words, base_calls) = (
+            state.capacity,
+            state.observed,
+            state.base_y,
+            state.base_words,
+            state.base_calls,
+        );
         let module = self.request.owner.module();
         if frame.source != site.source()
             || debit != site.debit()
@@ -2676,10 +2722,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             || frame.frame_words != site.frame_words()
             || frame.frame_words > 1
             || frame.parent_count != parents.len()
-            || parents.len() > state.capacity
+            || parents.len() > state_capacity
             || frame.resume != frame.source.offset.index() as u64 + 1
             || frame.reductions > self.process.fcalls
-            || frame.observed_epoch != state.observed
+            || frame.observed_epoch != state_observed
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
@@ -2737,7 +2783,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     Some(Instruction::Call { .. })
                 )
                 || target.offset().index() >= module.instructions.len()
-                || !matches!(parent.y0, NativeIntegerSlot::Small(_))
+                || parent.y0 == NativeIntegerSlot::NonValue
             {
                 return Err(NativeLocalCallEntryRefusal::Publication);
             }
@@ -2747,7 +2793,6 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         if count != parents.len() || actions.next().is_some() {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
-        let (base_y, base_words, base_calls) = (state.base_y, state.base_words, state.base_calls);
         let top = base_y + parents.len() + usize::from(frame.frame_words);
         if self.process.y_stack.capacity() < top
             || self.process.call_stack.capacity() < base_calls + parents.len()
@@ -2815,14 +2860,14 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     /// Publish a completed native return into the ordinary return consumer.
     ///
     /// # Errors
-    /// Rejects a noninteger result, increased reduction budget, invalid scalar,
+    /// Rejects NonValue, an increased reduction budget, an invalid word,
     /// stale entry or missing preadmitted result storage.
     pub fn publish_return(
         &mut self,
         result: NativeIntegerSlot,
         reductions: i32,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
-        if !matches!(result, NativeIntegerSlot::Small(_)) || reductions > self.process.fcalls {
+        if result == NativeIntegerSlot::NonValue || reductions > self.process.fcalls {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
         let word = self.word(result)?;

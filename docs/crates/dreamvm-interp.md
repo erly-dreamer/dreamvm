@@ -3049,8 +3049,10 @@ The scoped integer loan borrows the original interpreter and ProcessTermScope.
 Its current X bank covers the bounded four-word reconstruction contract.
 Fresh entry imports only the argument prefix, while resume imports the exact
 sealed site's roots. Unused cells become nil without projecting stale values.
-It projects Small, Nil and NonValue scalars, never executable words or another
-process owner. Before-instruction publication joins exact packet source,
+It projects Small, Nil and NonValue scalars, plus qualified inert resident
+words for bounded native transport. These words carry no heap ownership and
+are requalified by the original heap before publication. Before-instruction
+publication joins exact packet source,
 initialized roles, frame extent, parent return actions and instruction debit.
 All validation and stack admission precede publication. Parent terms normalize
 into original Y slots and ordinary call frames before suspension, so the
@@ -3339,16 +3341,18 @@ or extend the map lookup's backing loan into tuple mutation.
 
 Fresh native term nomination observes only an exact ready sealed body for
 the original callable generation, entry and arity. A cold observation can
-submit that original source but cannot bypass the integer argument gate
-until readiness exists. Integer-only cold calls keep their original early
-small-argument refusal. The existing request, trace exclusion, epoch and
-opcode debit still govern entry after either readiness observation.
+submit that original source but cannot enter the optional term product until
+readiness exists. The bounded recovery bridge admits public inert words for
+the original direct loan; the generated body's scalar loads or operation
+guards still decline unsupported values. The existing request, trace
+exclusion, epoch and opcode debit still govern entry.
 
 The private `scoped-term-control-jit` component is default-off. Without it,
-integer small-argument refusal stays before callable lookup and readiness
-service work. The owning backend forwards this consumer wiring only when that
-component is enabled; the default product does not select this term execution
-route. The optional route has no default-product performance qualification.
+bounded arity and public inert-word refusal stay before callable lookup and
+readiness service work. The owning backend forwards the optional term consumer
+only when that component is enabled; its distinct term execution route has no
+default-product performance qualification. The recovery spike's bounded word
+transport uses the existing direct loan and is a separate prototype.
 
 The original invocation escape retains normal control and an optional exact
 framework panic together. Catching a helper panic never replaces, retires

@@ -405,10 +405,18 @@ struct ScalarCalls {
 struct ScalarCall {
     source: usize,
     successor: usize,
-    op: crate::compiler::InspectionIntegerOpcode,
-    a: usize,
-    b: usize,
+    operation: ProjectedCallOperation,
     cost: i32,
+}
+enum ProjectedCallOperation {
+    Arithmetic {
+        op: crate::compiler::InspectionIntegerOpcode,
+        a: usize,
+        b: usize,
+    },
+    Forward {
+        bif: dreamvm_term::BifRef,
+    },
 }
 fn scalar_leaf(
     module: &DreamModule,
@@ -479,6 +487,21 @@ fn prepare_scalar_calls(
             else {
                 continue;
             };
+            if let Some(bif) = bifs.lookup(
+                target.module.as_str(),
+                target.function.as_str(),
+                target.arity,
+            ) && bifs.is_selected_argument_forwarding(bif)
+            {
+                calls.try_reserve(1).ok()?;
+                calls.push(ScalarCall {
+                    source: site.source().offset.index(),
+                    successor: action.target?.offset().index(),
+                    operation: ProjectedCallOperation::Forward { bif },
+                    cost: 0,
+                });
+                continue;
+            }
             let Some(callee) = server.current_module(&target.module) else {
                 continue;
             };
@@ -494,9 +517,7 @@ fn prepare_scalar_calls(
             calls.push(ScalarCall {
                 source: site.source().offset.index(),
                 successor: action.target?.offset().index(),
-                op,
-                a,
-                b,
+                operation: ProjectedCallOperation::Arithmetic { op, a, b },
                 cost,
             });
         }
@@ -673,6 +694,7 @@ fn encode(slot: NativeIntegerSlot) -> Result<u64, ()> {
     let proof = execution_word_proof();
     let word = match slot {
         NativeIntegerSlot::Small(value) => proof.small(value).map_err(|_| ())?,
+        NativeIntegerSlot::Resident(word) => word,
         NativeIntegerSlot::Nil => proof.nil(),
         NativeIntegerSlot::NonValue => proof.non_value(),
     };
@@ -685,7 +707,11 @@ fn decode(bits: u64) -> Result<NativeIntegerSlot, ()> {
         DecodedExecutionWord::NonValue => Ok(NativeIntegerSlot::NonValue),
         DecodedExecutionWord::Atom(_)
         | DecodedExecutionWord::Direct(_)
-        | DecodedExecutionWord::External(_) => Err(()),
+        | DecodedExecutionWord::External(_) => Ok(NativeIntegerSlot::Resident(
+            execution_word_proof()
+                .classify_execution_storage(execution_word_proof().object_word(bits))
+                .map_err(|_| ())?,
+        )),
     }
 }
 #[derive(Clone, Copy)]
@@ -731,12 +757,7 @@ fn execute(
     };
     if initial.resume == 0
         && (initial.source.offset.index() != request.entry_ip()
-            || initial.source.function.entry != head.entry
-            || initial
-                .x
-                .iter()
-                .take(request.arity() as usize)
-                .any(|slot| !matches!(slot, NativeIntegerSlot::Small(_))))
+            || initial.source.function.entry != head.entry)
     {
         return Ok(NativeExit::Bytecode);
     }
@@ -872,24 +893,42 @@ fn execute(
                 .calls
                 .iter()
                 .find(|call| call.source as u64 + 1 == source_selector)
-            && reductions > call.cost
-            && let NativeIntegerSlot::Small(a) = decode(scratch.x[call.a])?
-            && let NativeIntegerSlot::Small(b) = decode(scratch.x[call.b])?
         {
-            use crate::compiler::InspectionIntegerOpcode as Op;
-            let result = match call.op {
-                Op::Add => a.checked_add(b),
-                Op::Sub => a.checked_sub(b),
-                Op::Mul => a.checked_mul(b),
+            let result = match &call.operation {
+                ProjectedCallOperation::Arithmetic { op, a, b } if reductions > call.cost => {
+                    if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =
+                        (decode(scratch.x[*a])?, decode(scratch.x[*b])?)
+                    {
+                        use crate::compiler::InspectionIntegerOpcode as Op;
+                        let value = match op {
+                            Op::Add => a.checked_add(b),
+                            Op::Sub => a.checked_sub(b),
+                            Op::Mul => a.checked_mul(b),
+                            _ => None,
+                        };
+                        value
+                            .filter(|value| {
+                                (dreamvm_term::fixnum::FIXNUM_MIN
+                                    ..=dreamvm_term::fixnum::FIXNUM_MAX)
+                                    .contains(value)
+                            })
+                            .map(|value| (encode(NativeIntegerSlot::Small(value)), call.cost))
+                    } else {
+                        None
+                    }
+                }
+                ProjectedCallOperation::Forward { bif } => loan
+                    .probe_argument_forwarding(*bif, [decode(scratch.x[0])?, decode(scratch.x[1])?])
+                    .map_err(|_| ())?
+                    .filter(|(_, cost)| reductions > *cost)
+                    .map(|(ordinal, cost)| (Ok(scratch.x[ordinal]), cost)),
                 _ => None,
             };
-            if let Some(value) = result.filter(|value| {
-                (dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX)
-                    .contains(value)
-            }) {
+            if let Some((value, cost)) = result {
+                let value = value?;
                 scratch.x.fill(encode(NativeIntegerSlot::Nil)?);
-                scratch.x[0] = encode(NativeIntegerSlot::Small(value))?;
-                scratch.metadata[0] = i64::from(reductions.saturating_sub(call.cost)) as u64;
+                scratch.x[0] = value;
+                scratch.metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
                 scratch.metadata[2] = call.successor as u64 + 1;
                 continue;
             }

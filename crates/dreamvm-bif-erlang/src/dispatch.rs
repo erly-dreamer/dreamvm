@@ -1097,6 +1097,20 @@ impl BifTable {
             && std::ptr::fn_addr_eq(entry.func, callback)
     }
 
+    /// Identify the canonical bounded argument-forwarding provider.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_selected_argument_forwarding(&self, bif: BifRef) -> bool {
+        let Some(entry) = self.entry_view(bif) else {
+            return false;
+        };
+        let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
+        entry.module == "erlang"
+            && entry.function == "++"
+            && entry.arity == 2
+            && std::ptr::fn_addr_eq(entry.func, callback)
+    }
+
     /// Audit a source-selected pure return of one original argument.
     /// The ordinary BIF and this caller share the same bounded shape probe.
     #[doc(hidden)]
@@ -1105,13 +1119,7 @@ impl BifTable {
         bif: BifRef,
         args: BifArgs<'_>,
     ) -> Option<(usize, u32)> {
-        let entry = self.entry_view(bif)?;
-        let callback: dreamvm_bif_traits::BifFn = crate::stdlib::bif_append_op_selected_shim;
-        if entry.module != "erlang"
-            || entry.function != "++"
-            || entry.arity != 2
-            || !std::ptr::fn_addr_eq(entry.func, callback)
-        {
+        if !self.is_selected_argument_forwarding(bif) {
             return None;
         }
         let argument = crate::stdlib::append_identity_argument(args)?;

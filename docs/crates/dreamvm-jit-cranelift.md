@@ -39,6 +39,23 @@ sealed packet. It selects that captured source directly; complete site lookup
 is deferred until frame publication or external parking. Parent checks, epoch
 checks, scalar bounds and the original fallback stay in the same boundary.
 
+The recovery prototype also transports qualified inert resident words through
+the bounded bank's moves, swaps, parent spills and returns. Bodies containing
+external calls or a nil literal use tagged words; pure scalar bodies retain
+their payload representation. Small-only operations guard tagged inputs and
+deoptimize at their original instruction. Dead physical cells always hold
+canonical nil, independently of the body's internal representation.
+
+The existing external-call bridge can ask the original interpreter heap loan
+to probe the selected BIF's canonical argument-forwarding provider. It retains
+only the BIF reference and source coordinates, returns the original argument,
+and charges the provider's cost. It does not clone the BIF table or introduce
+another append implementation. A declined probe retains ordinary dispatch.
+Physical publication checks join each store to its recorded emitted word;
+the interpreter requalifies resident words before publication. This spike's
+focused yield, deoptimization and word/error checks do not establish complete
+compound-root GC, tracing, reload or fairness qualification.
+
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.

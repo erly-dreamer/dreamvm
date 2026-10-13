@@ -114,6 +114,12 @@ returns the exact right root, and other appends preserve the right tail.
 Ordinary `call_ext` uses the canonical resident BIF request and settlement path.
 The old owning-list helpers and direct interpreter append shortcut are absent.
 
+The native recovery bridge identifies this exact selected provider by BIF
+reference and callback identity. Its scoped argument-return probe shares the
+ordinary append body's bounded proper-list test and cost. It yields an
+argument ordinal under the original process heap loan, without retaining
+argument roots or constructing a separate BIF result.
+
 The selected `nodes/{0,1,2}` providers parse type lists through retained lexical
 roots and read one scalar snapshot from the calling VM's canonical node-entry
 directory. `known` includes retained idle and pending names; connected entries
