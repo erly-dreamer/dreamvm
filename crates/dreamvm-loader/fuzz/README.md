@@ -34,9 +34,7 @@ workspace (`[workspace] exclude` in the root `Cargo.toml`) to prevent
 
 ```bash
 # From the repo root:
-cargo +nightly fuzz run load_bytes \
-    -- \
-    crates/dreamvm-loader/fuzz/corpus/load_bytes
+cargo +nightly fuzz run --fuzz-dir crates/dreamvm-loader/fuzz load_bytes
 ```
 
 Or from `crates/dreamvm-loader/fuzz/`:
@@ -45,16 +43,16 @@ Or from `crates/dreamvm-loader/fuzz/`:
 cargo +nightly fuzz run load_bytes
 ```
 
-To list all fuzz targets:
+To list all fuzz targets from the repo root:
 
 ```bash
-cargo +nightly fuzz list
+cargo +nightly fuzz list --fuzz-dir crates/dreamvm-loader/fuzz
 ```
 
-To minimise a crashing input found by the fuzzer:
+To minimise a crashing input found by the fuzzer, from the repo root:
 
 ```bash
-cargo +nightly fuzz tmin load_bytes <path-to-artifact>
+cargo +nightly fuzz tmin --fuzz-dir crates/dreamvm-loader/fuzz load_bytes <path-to-artifact>
 ```
 
 ## Adding corpus entries
