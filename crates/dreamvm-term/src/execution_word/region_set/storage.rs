@@ -43013,8 +43013,11 @@ impl RegionSetOwner {
                     source.loader_root_atom_registry_index()
                 }
             };
-        if purpose == PreparedLexicalSemanticPurpose::FlatMapKeyOrder
-            && starting_clear
+        if matches!(
+            purpose,
+            PreparedLexicalSemanticPurpose::FlatMapKeyOrder
+                | PreparedLexicalSemanticPurpose::LoaderMapKeyOrder
+        ) && starting_clear
             && let (Some(left), Some(right)) = (
                 root_atom_registry_index(left),
                 root_atom_registry_index(right),
