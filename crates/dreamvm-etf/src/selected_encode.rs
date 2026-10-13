@@ -1424,10 +1424,14 @@ impl SelectedEtfChunkVisitor {
                 if let Ok(value) = u8::try_from(value) {
                     self.scalar_leaf(&[TAG_SMALL_INTEGER_EXT, value])
                 } else if let Ok(value) = i32::try_from(value) {
-                    let mut out = self.admitted_vec(5, "ETF integer allocation rejected")?;
-                    out.push(TAG_INTEGER_EXT);
-                    out.extend_from_slice(&value.to_be_bytes());
-                    self.append(out)
+                    let integer = value.to_be_bytes();
+                    self.scalar_leaf(&[
+                        TAG_INTEGER_EXT,
+                        integer[0],
+                        integer[1],
+                        integer[2],
+                        integer[3],
+                    ])
                 } else {
                     self.begin_bigint(
                         if value.is_negative() {
