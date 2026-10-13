@@ -3751,16 +3751,40 @@ impl<P: SchedulingPolicy> Drop for NativeLocalCallContextLoan<'_, '_, '_, P> {
         if self.published {
             return;
         }
-        let _ = self.with_process(|process| {
-            if process
-                .native_local_call
-                .active
+        let dispatcher = &mut *self.dispatcher;
+        let request = self.request;
+        let holder_is_original = {
+            let process = &*dispatcher.process;
+            let current_owner = dispatcher
+                .cur_module
+                .0
                 .as_ref()
-                .is_some_and(|state| state.resume == 0)
-            {
-                process.native_local_call.active = None;
-            }
-        });
+                .or(process.dispatch_module.as_ref());
+            current_owner.is_some_and(|owner| {
+                process
+                    .validate_native_local_call_holder_for_owner(request, owner)
+                    .is_ok()
+            })
+        };
+        if !holder_is_original {
+            return;
+        }
+
+        let process = &mut *dispatcher.process;
+        let is_unresumed_request = process
+            .native_local_call
+            .active
+            .as_ref()
+            .is_some_and(|state| {
+                state.resume == 0
+                    && state.entry_ip == request.entry_ip
+                    && state.arity == request.arity
+                    && state.kind == request.kind
+                    && state.entry_mode == request.entry_mode
+            });
+        if is_unresumed_request {
+            process.native_local_call.active = None;
+        }
     }
 }
 
