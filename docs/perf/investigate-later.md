@@ -100,6 +100,82 @@ predate later loader work and are not a current optimization basis. Add the
 missing row described in [subsystem-measurements.md](subsystem-measurements.md)
 before selecting a loader change.
 
+## Earlier rejections to re-verify
+
+These changes were rejected before 2026-10-13, mostly for missing a fixed
+improvement threshold that no longer applies. Their numbers below are the
+original measurements, not re-verified against current code. Re-measure each
+against the current code before deciding it; record the result in
+[`rejected/`](rejected/README.md) only after that.
+
+### Complete borrowed native loop regions
+
+Generated native code ran a whole admitted counter loop (checked small-integer
+arithmetic, frame transitions, and the same-function backedge) inside one
+borrowed Dispatcher invocation, crossing back to the Dispatcher only for each
+effect-capable `CallExt` and for exceptions or exit, behind the default-off
+`dreamvm-jit-cranelift/borrowed-loop-jit` feature. Unverified 2026-10-12
+measurement: the `perf-subsystems.sh` `counters_add` row (four workers,
+3,000,000 additions each), three interleaved pairs against the default
+release, cut median whole-command CPU from 17,494 ms to 14,898 ms (-14.84%)
+at one scheduler on CPU 2 and by 23.28% at four schedulers on CPUs 0-3. The
+append and regression-control rows were not run. It was rejected for missing
+20% at one scheduler, and its source was deleted.
+
+### Direct tail staging for message graph copy
+
+When copying a message's term graph, the candidate fed the lexical graph
+trace straight into the canonical destination tail writer, removing the
+intermediate `PreparedTermBuild` node, value, and placement plan for tuple,
+cons, pid, and reference graphs (`dreamvm-term`
+`region_set/storage/direct_copy.rs`). Unverified 2026-10-11 measurement: three
+interleaved release pairs on CPU 2: `ring:run(1000, 750000)` total CPU -2.69%,
+instructions -2.06%, cycles -2.78%; `ping_pong_bench:run(300000)` total CPU
++0.22%, instructions +0.49%, cycles +0.51%. It was rejected for missing a 5%
+ring improvement, and its source was deleted.
+
+### Exact 32-bit big-endian bit-match command
+
+The shared bit-match command engine recognized the command pair
+`EnsureAtLeast(size 32, unit 8)` followed by an unsigned big-endian 32-bit
+`Integer` on a byte-aligned cursor, and read one `u32` directly; anything else
+took the generic engine. It added no native ABI, so the interpreter, AOT, and
+JIT all used it. Unverified 2026-08-02 measurement on the
+`jit_bitmatch:sum32/2` fixture (a 1 MiB binary walked 64 times, 16,777,216
+fields), nine alternating rounds with a zero-iteration run subtracted:
+interpreter instructions -0.05%, JIT instructions -0.15%, JIT cycles -12.79%.
+It was rejected because instructions barely moved.
+
+### Packed-atomic wake word for arrival ingress
+
+The candidate kept the arrival-ingress lifecycle but packed the wake tag and
+generation into one atomic word instead of keeping wake state under the
+ingress mutex. Unverified 2026-08-11 measurement on isolated stage-and-drain
+loops: instructions +2% to +3% on every remote and burst row, loop time from
+-1.76% to +1.12%, and no requested-byte or memory gain. It adds a second
+synchronization path beside the mutex. Re-measure only if ingress wake
+handling shows up in a messaging profile.
+
+### Allocation index layouts in dreamvm-alloc
+
+Three address-index layouts were measured on 2026-10-09 as the CPU overhead
+of the installed observer against an uninstalled build on the ring workload,
+each in its own run, so the comparisons between them are directional only.
+The index layout in place then cost 13.22% CPU and 11.71% instructions.
+
+- Grouped account retention: one account handle per active origin and shard,
+  with entries holding an equality key and size instead of their own handle.
+  12.27% CPU, 12.92% instructions.
+- Dense reusable accounting slots: per-shard vector slots in place of a second
+  map from origins to accounts. 11.06% CPU, 11.87% instructions. The current
+  index has no such second map; confirm whether the idea still applies.
+- Flat address table: a `System`-allocated flat table in place of the hashbrown
+  map, entries keeping their account handles. 13.39% CPU, 10.70% instructions.
+
+The index has since gained per-thread counter stripes and backend resizes, so
+re-measure against the current code with the crate's fixed-work bench and an
+integrated workload before deciding.
+
 ## Work owned elsewhere
 
 - Boxed-term allocation and build arenas are owned by

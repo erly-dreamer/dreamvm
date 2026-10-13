@@ -11,6 +11,19 @@ carries the verdict and links to it.
 A change that spans crates goes in the file of the crate that owns the
 mechanism it changes.
 
+## Rules
+
+- **Self-contained.** An entry must make sense if every other document in the
+  repository is gone. Put the change, the workload and how it was run, and
+  the numbers in the entry itself. A link to a run record or ADR is optional
+  extra reading, never the evidence.
+- **Verified before recording.** Record only a result measured against the
+  current code at the time of recording, by whoever is deciding the change.
+  A rejection found in older documents is a lead, not a ledger entry:
+  re-measure it against the current code first, or queue it in
+  [investigate later](../investigate-later.md) with its description and
+  prior numbers marked unverified.
+
 ## Entry format
 
 Each entry is a `##` heading naming the idea, then:
@@ -21,13 +34,11 @@ Each entry is a `##` heading naming the idea, then:
   - `not worth its complexity`: a real but small gain that does not pay for
     the code it adds;
   - `inconclusive`: the difference was inside the measurement noise;
-  - `superseded`: the code it targeted has changed so it no longer applies;
-  - `reopen`: rejected under a rule that no longer holds, or with new
-    evidence that changes the answer. Re-judge it before relying on the
-    rejection.
-- **Evidence:** the workload or bench and command, the medians as deltas
-  against the code it would have replaced, the number of interleaved runs,
-  the date, and the host class. Link a run record if one exists.
+  - `superseded`: the code it targeted has changed so it no longer applies,
+    confirmed by reading the current code.
+- **Evidence:** the date, what the baseline was, the workload or bench and
+  how it was run (pinning, repetitions, interleaving), the host class, and the
+  medians as deltas against the baseline.
 - **Source:** the change itself. Inline a diff or sketch when it fits on a
   screen; past that, push the candidate to a tag named
   `perf-rejected/<crate>/<idea>` and name the tag. Do not cite commit hashes;
