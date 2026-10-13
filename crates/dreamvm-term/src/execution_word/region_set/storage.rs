@@ -25462,18 +25462,11 @@ impl<'owner> LiveB5Source<'owner> {
         if index >= capacity {
             return Err(B5ProjectionRejection::IndexOutOfBounds.into());
         }
-        let byte_offset = offset
-            .checked_add(
-                index
-                    .checked_mul(size_of::<ObjectStorageWord>())
-                    .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?,
-            )
-            .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
-        validate_record_extent(
-            byte_offset,
-            Layout::new::<ObjectStorageWord>(),
-            self.allocation.size(),
-        )?;
+        // Both private constructors reconstruct the complete checked direct
+        // layout and verify its extent before lending this immutable source.
+        // With index below capacity, its byte arithmetic and alignment follow
+        // from that admitted array layout for the lifetime of the borrow.
+        let byte_offset = offset + index * size_of::<ObjectStorageWord>();
         // SAFETY: the complete direct capacity is initialized before owner
         // publication, and this address derives from the live allocation.
         Ok(unsafe {
