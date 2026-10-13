@@ -52820,31 +52820,32 @@ impl SemanticBinarySource for LiveRegionSemanticSource<'_> {
             return None;
         }
         let width = u8::try_from((window.bit_len - start).min(64)).ok()?;
+        let leased = if let Some(bit_start) = window.bit_start {
+            let lease = window.lease?;
+            let one_based = NonZeroU32::new(u32::try_from(lease.slot_index).ok()?.checked_add(1)?)?;
+            let reference = self
+                .owner
+                .descriptor_reference_in_source(one_based, Some(&self.source))
+                .ok()?;
+            if reference.generation != lease.slot_generation {
+                return None;
+            }
+            let ResidentDescriptorView::BinaryLease(descriptor) = self
+                .owner
+                .project_descriptor_in_source(reference, Some(&self.source))
+                .ok()?
+            else {
+                return None;
+            };
+            Some((bit_start, descriptor.owner.accessible_bytes()))
+        } else {
+            None
+        };
         let mut chunk = 0_u64;
         for offset in 0..u64::from(width) {
-            let bit = if let Some(bit_start) = window.bit_start {
-                let lease = window.lease?;
-                let one_based =
-                    NonZeroU32::new(u32::try_from(lease.slot_index).ok()?.checked_add(1)?)?;
-                let reference = self
-                    .owner
-                    .descriptor_reference_in_source(one_based, Some(&self.source))
-                    .ok()?;
-                if reference.generation != lease.slot_generation {
-                    return None;
-                }
-                let ResidentDescriptorView::BinaryLease(descriptor) = self
-                    .owner
-                    .project_descriptor_in_source(reference, Some(&self.source))
-                    .ok()?
-                else {
-                    return None;
-                };
+            let bit = if let Some((bit_start, bytes)) = leased {
                 let absolute = bit_start.checked_add(start)?.checked_add(offset)?;
-                let byte = *descriptor
-                    .owner
-                    .accessible_bytes()
-                    .get(usize::try_from(absolute / 8).ok()?)?;
+                let byte = *bytes.get(usize::try_from(absolute / 8).ok()?)?;
                 u64::from((byte >> (7 - (absolute % 8))) & 1)
             } else {
                 let absolute = start.checked_add(offset)?;
