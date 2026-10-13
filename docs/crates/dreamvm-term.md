@@ -461,6 +461,14 @@ qualification before HAMT Store preparation; detached backings instead carry
 explicit per-object coordinate translations. Neither path introduces a second
 physical reader.
 
+Owner-local graph-copy admission scans a bounded small graph directly for
+literal-origin membership. Larger graphs probe the traversal's existing
+coordinate index once per retained origin and confirm exact word equality.
+Unrelated non-normalizing metadata remains irrelevant to the copied graph;
+the complete source trace still validates every copied object. This gate
+adds no retained index or new allocation. Detached Fragment origin selection
+retains its separate construction path.
+
 Ordinary owned inbox batches borrow their original grouped Fragment backings
 for canonical graph discovery before attempting the existing nonmoving
 direct and typed-record tail writer. Detached sources retain ordinary VM and

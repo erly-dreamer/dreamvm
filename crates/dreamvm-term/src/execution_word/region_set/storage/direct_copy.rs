@@ -152,11 +152,50 @@ impl RegionSetOwner {
                     | FragmentObjectShape::Tuple
                     | FragmentObjectShape::Pid
                     | FragmentObjectShape::Ref
-            ) || source
-                .literal_origins
-                .iter()
-                .any(|origin| origin.word == node.word)
+            )
         }) {
+            return Ok(callback(None));
+        }
+        // Coordinate qualification and hashing cost more than a short word
+        // scan. Keep that bounded scan for small graphs; above it, probe the
+        // existing trace index once per origin rather than once per node.
+        let has_literal = if traversal.nodes.len() < 128 {
+            traversal.nodes.iter().any(|node| {
+                source
+                    .literal_origins
+                    .iter()
+                    .any(|origin| origin.word == node.word)
+            })
+        } else {
+            source.literal_origins.iter().any(|origin| {
+                (|| {
+                    let coordinate = match origin.word.decode().ok()? {
+                        DecodedExecutionWord::Direct(reference) => {
+                            let (space, index, _) = source
+                                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                                .ok()?;
+                            RegionSetDetachCoordinate::Direct { space, index }
+                        }
+                        DecodedExecutionWord::External(reference) => {
+                            source
+                                .validate_external(reference, RelocationWordLocation::Root(0))
+                                .ok()?;
+                            let slot_index = usize::try_from(reference.owner_slot() - 1).ok()?;
+                            let (slot, _, _) = source.record_pointer(slot_index).ok()?;
+                            RegionSetDetachCoordinate::Descriptor {
+                                slot_index,
+                                slot_generation: slot.generation,
+                            }
+                        }
+                        _ => return None,
+                    };
+                    let index = traversal.index.get(&coordinate)?;
+                    Some(traversal.nodes[*index].word == origin.word)
+                })()
+                .unwrap_or(false)
+            })
+        };
+        if has_literal {
             return Ok(callback(None));
         }
         let allocator = capture_allocator();
