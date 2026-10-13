@@ -62239,7 +62239,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let found = terms
                 .with_term_read_loan(|loan| {
                     loan.with_term_ref(map, |map| {
-                        map.project_immediate_flat_map_field_into(&key, &mut answer)
+                        map.project_immediate_map_field_into(&key, &mut answer)
                     })
                 })
                 .map_err(|_| InterpError::MalformedLexicalOperand)?
@@ -62661,7 +62661,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let found = terms
                     .with_term_read_loan(|loan| {
                         loan.with_term_ref(map, |map| {
-                            map.project_immediate_flat_map_field_into(&key, &mut answers[ordinal])
+                            map.project_immediate_map_field_into(&key, &mut answers[ordinal])
                         })
                     })
                     .map_err(|_| InterpError::MalformedLexicalOperand)?
