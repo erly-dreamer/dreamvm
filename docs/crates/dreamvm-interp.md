@@ -127,6 +127,15 @@ the canonical small integer range. It reads the source before writing an
 aliased destination. Larger positions and activated operands retain the
 canonical selected build path; no context cursor is mutated.
 
+A source-selected non-tail counters add can invoke its original stateless
+body against a pre-admitted fixed atom and X0 destination. The body retains
+canonical argument/resource validation, cost evaluation and atomic update.
+Its prepared `ok` terminal publishes directly after the lexical source closes,
+without a rooted result holder. Wide scalar inputs, retained trace/semantic
+state and unsupported contexts use ordinary admission. Pure argument rejection
+keeps canonical exception-frame publication; this prototype may validate a
+rejected resource again and does not qualify broader refusal or GC behavior.
+
 Ordinary call admission reuses a VM-scoped empty-pattern observation only
 while the original trace-pattern generation remains current. The initial
 observation checks every call, meta and profiling pattern table under the

@@ -78279,6 +78279,84 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
     }
 
+    // Run the original fixed-result body without creating a rooted holder.
+    // The result slot and canonical atom are admitted before any atomic effect.
+    fn try_inline_fixed_counter_add(&mut self, bif: BifRef) -> Result<bool, InterpError> {
+        let destination = self.process.reserve_operand_destination(Register::X(0))?;
+        let Some(ctx) = self.proc_ctx.as_deref() else {
+            return Ok(false);
+        };
+        let Some(context) = ctx.term_context else {
+            return Ok(false);
+        };
+        let Some(atom) = self.bif_table.selected_nonreplayable_fixed_return_atom(bif) else {
+            return Ok(false);
+        };
+        let Ok(index) = ctx.atom_table.intern(atom.as_str()) else {
+            return Ok(false);
+        };
+        let Ok(result) = context.atom_word(&index) else {
+            return Ok(false);
+        };
+        let arguments = self
+            .process
+            .x_regs
+            .get(..3)
+            .ok_or(ResidentStatelessBifFailure::ForeignOperand)?;
+        // Wider and invalid scalar inputs keep the complete original path.
+        if arguments[1..]
+            .iter()
+            .any(|word| !matches!(context.owner_lexical_small(*word), Ok(Some(_))))
+        {
+            return Ok(false);
+        }
+        let mut fcalls = self.process.fcalls;
+        let mut retirement_incident = None;
+        let mut trace_retirement = Vec::new();
+        let invocation = context.with_term_read_loan(|loan| {
+            let backend = DirectProcessBifTermBackend {
+                arguments,
+                context: loan,
+            };
+            ProcessImpl::<P>::invoke_resident_stateless_body(
+                ResidentBifTarget::Stateless(bif),
+                ResidentStatelessBifSite::CallExt,
+                &mut retirement_incident,
+                &mut trace_retirement,
+                &mut fcalls,
+                &backend,
+                self.bif_table,
+                Some(atom.clone()),
+                None,
+            )
+        })?;
+        if let Some(incident) = retirement_incident {
+            std::panic::resume_unwind(incident);
+        }
+        if !trace_retirement.is_empty() {
+            return Err(ResidentStatelessBifFailure::Dispatch.into());
+        }
+        match invocation {
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(returned),
+                retained_pins,
+            } if returned == atom && retained_pins.is_empty() => {
+                *self.process.prepared_operand_destination_slot(destination) = result;
+                self.process.fcalls = fcalls;
+                Ok(true)
+            }
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::Exception { value: None, .. },
+                retained_pins,
+            } if retained_pins.is_empty() => {
+                // Canonical argument rejection applies no update. Let its
+                // ordinary request publish the complete exception frame.
+                Ok(false)
+            }
+            _ => Err(ResidentStatelessBifFailure::Dispatch.into()),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_static_bif_call(
         &mut self,
@@ -78306,6 +78384,28 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         } else {
             ResidentStatelessBifSite::CallExt
         };
+        if arg_count == 3
+            && module_name == "counters"
+            && func_name == "add"
+            && !is_tail
+            && self.bif_table.is_selected_counters_add(bif_ref)
+            && self.process.resident_stateless_bif.is_none()
+            && self.process.selected_call_trace.is_none()
+            && self.process.selected_completed_call_trace_entry.is_none()
+            && self.process.resident_lexical_semantic.identity.is_none()
+            && self.proc_ctx.as_deref().is_some_and(|ctx| {
+                self.cur_module
+                    .activated_module()
+                    .belongs_to_vm(ctx.services.identity_domain())
+                    && ctx.lexical_semantics.as_ref().is_some_and(|semantic| {
+                        semantic.workspace.is_clear()
+                            && !semantic.workspace.has_instruction_barrier()
+                    })
+            })
+            && self.try_inline_fixed_counter_add(bif_ref)?
+        {
+            return self.advance_after_intercept(false);
+        }
         if module_name == "erlang"
             && func_name == "++"
             && arg_count == 2
