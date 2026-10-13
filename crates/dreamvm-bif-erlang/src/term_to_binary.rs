@@ -2457,9 +2457,17 @@ impl SelectedEtfContinuation {
                 recipe,
                 mut session,
             } => {
-                let (plan, work) = match recipe
-                    .resume_plan_session(&mut session, SELECTED_ETF_WORK_PER_SLICE as usize)
+                // Diagnostic: compile a bounded recipe through the existing
+                // whole-plan builder. Slice fairness and exact debit need
+                // separate qualification; effects and installation stay original.
+                let prepared = if let Ok(work) = recipe.compilation_work()
+                    && work <= 64 * 1024
                 {
+                    recipe.prepare_plan().map(|plan| (Some(plan), work))
+                } else {
+                    recipe.resume_plan_session(&mut session, SELECTED_ETF_WORK_PER_SLICE as usize)
+                };
+                let (plan, work) = match prepared {
                     Ok(progress) => progress,
                     Err(dreamvm_term::RegionSetTermBuildRejection::Allocation) => {
                         let session = recipe.start_plan_session();
