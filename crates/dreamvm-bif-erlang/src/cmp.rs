@@ -211,9 +211,19 @@ pub(crate) fn start_exact_order() -> YieldingBifStart {
     charge_owner = "continuation"
 )]
 pub fn bif_eq_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // Audit spike: use the existing nonmoving semantic reader to measure the
+    // cost of per-descendant roots and scheduler resumptions. This does not
+    // qualify long-operation fairness or continuation reduction accounting.
+    if let Ok(Ok(equal)) = args.with_term_ref_pair(0, 1, |left, right| {
+        left.equivalent_equal(right)
+    }) {
+        return call
+            .return_bool(args, equal)
+            .expect("the audit comparison installs one canonical boolean");
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
         ComparisonOperator::EquivalentEq,
     ))
@@ -227,9 +237,18 @@ pub fn bif_eq_selected<'call>(
     charge_owner = "continuation"
 )]
 pub fn bif_exact_eq_selected<'call>(
-    _call: &mut NativeCall<'call>,
-    _args: BifArgs<'call>,
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    // See the equivalent-equality spike above. Both inputs remain rooted in
+    // the original process throughout this immutable loan.
+    if let Ok(Ok(equal)) = args.with_term_ref_pair(0, 1, |left, right| {
+        left.exact_equal(right)
+    }) {
+        return call
+            .return_bool(args, equal)
+            .expect("the audit comparison installs one canonical boolean");
+    }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
         ComparisonOperator::ExactEq,
     ))
