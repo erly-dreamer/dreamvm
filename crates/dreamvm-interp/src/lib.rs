@@ -32362,23 +32362,28 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             if destinations.spilled() && destinations.capacity() != destinations.len() {
                 return Err(ResidentStatelessBifFailure::HolderAllocation.into());
             }
-            // Preserve the canonical reservation pass before snapshot allocation.
-            for destination in &destinations {
-                self.reserve_operand_destination(*destination)
-                    .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
-            }
             let mut prepared_destinations =
                 smallvec::SmallVec::<[ResidentOperandDestination; 4]>::new();
-            prepared_destinations
-                .try_reserve_exact(destinations.len())
-                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            // Fitting receipts stay inline. Preserve destination reservation
+            // before fallible spill admission and all operand snapshots.
             for destination in &destinations {
-                // The previous pass admitted every slot. No capacity or register
-                // value changes between these passes.
-                prepared_destinations.push(
-                    self.reserve_operand_destination(*destination)
-                        .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
-                );
+                let prepared = self
+                    .reserve_operand_destination(*destination)
+                    .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?;
+                if destinations.len() <= 4 {
+                    prepared_destinations.push(prepared);
+                }
+            }
+            if destinations.len() > 4 {
+                prepared_destinations
+                    .try_reserve_exact(destinations.len())
+                    .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+                for destination in &destinations {
+                    prepared_destinations.push(
+                        self.reserve_operand_destination(*destination)
+                            .map_err(|_| ResidentStatelessBifFailure::DestinationReservation)?,
+                    );
+                }
             }
             let total = 1usize
                 .checked_add(destinations.len())

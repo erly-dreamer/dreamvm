@@ -20,6 +20,9 @@ with the same nonce and exact deferred opcode debit, including a zero native
 continuation debit. Its ordinary replay retains the original owner and snapshots.
 Bounded ephemeral value and result scratch uses inline storage; wider command
 groups retain fallible spill admission before extraction or construction.
+Fitting destination receipts are retained from the original reservation pass,
+before operand snapshots. Wider command groups preserve destination
+reservation before fallible receipt-storage admission.
 
 Writable settlement and initialization requests keep their ordinary lexical
 markers. Their inert transfer custody retains only the original scalar
