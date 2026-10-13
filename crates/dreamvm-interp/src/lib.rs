@@ -79082,6 +79082,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // A fitting Small arithmetic result needs no graph construction or
         // heap admission. Retained operations must finish through their
         // original holder; every unsupported scalar case keeps that path.
+        let Some(operator) = self.bif_table.selected_small_arithmetic_operator(bif) else {
+            return Ok(None);
+        };
         let semantic = &self.process.resident_lexical_semantic;
         let clear = self.process.resident_stateless_bif.is_none()
             && self.process.selected_call_trace.is_none()
@@ -79098,21 +79101,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     .belongs_to_vm(context.services.identity_domain())
             });
         if clear
-            && let Some(operator) = self.bif_table.selected_small_arithmetic_operator(bif)
             && let Some(terms) = self
                 .proc_ctx
                 .as_deref()
                 .and_then(|context| context.term_context)
         {
             let module = self.cur_module.activated_module();
-            let left = with_lexical_operand(left, self.process, module, terms, |term| {
-                term.as_small()
-                    .map_err(|_| InterpError::MalformedLexicalOperand)
-            })?;
-            let right = with_lexical_operand(right, self.process, module, terms, |term| {
-                term.as_small()
-                    .map_err(|_| InterpError::MalformedLexicalOperand)
-            })?;
+            let left = selected_operand_small(left, self.process, module, terms)?;
+            let right = selected_operand_small(right, self.process, module, terms)?;
             if let (Some(left), Some(right)) = (left, right) {
                 let value = match operator {
                     "+" => left.checked_add(right),
@@ -79141,11 +79137,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         gc_aware: bool,
         live: u32,
     ) -> Result<DispatchStep, InterpError> {
-        if let [left, right] = operands
-            && let Some(step) = self.try_dispatch_small_arithmetic(bif, left, right, destination)?
-        {
-            return Ok(step);
-        }
         if let Some(operation) = self.selected_pdict_target(bif)? {
             if gc_aware {
                 return Err(ResidentStatelessBifFailure::InvalidProcessDictionaryRoute.into());
