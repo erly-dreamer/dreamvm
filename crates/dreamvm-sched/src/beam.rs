@@ -2484,6 +2484,9 @@ impl Scheduler {
             vec![Arc::clone(&io.sched_inbox_notify)],
         );
         let pending_profile_events = PendingSelectedSystemProfiles::new(&env.vm_registries);
+        kernel
+            .residents
+            .retain_identity_runtime_owner(&identity_runtime_owner);
         kernel.activate_embedded_shutdown_authority();
         let mut sched = Self {
             kernel,
@@ -2712,6 +2715,9 @@ impl Scheduler {
         let process_capacity_notified_epoch = Arc::clone(&self.process_capacity_notified_epoch);
 
         let pending_profile_events = PendingSelectedSystemProfiles::new(&env.vm_registries);
+        kernel
+            .residents
+            .retain_identity_runtime_owner(&identity_runtime_owner);
         kernel.activate_embedded_shutdown_authority();
         let sched = Self {
             kernel,
