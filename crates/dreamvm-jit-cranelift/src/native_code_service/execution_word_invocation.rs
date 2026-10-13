@@ -173,12 +173,24 @@ impl NativeLocalCallEntryProbe for Executor {
             let Some(range) = module.function_instruction_range(head) else {
                 return false;
             };
-            if module.instructions[range].iter().any(|instruction| {
-                crate::execution_word_lowering::validate_integer_instruction(instruction, bifs)
-                    .is_err()
-            }) {
-                // This exact immutable source cannot use the current product,
-                // for scalar or compound inputs. Reuse its existing skip bitmap.
+            let instructions = &module.instructions[range];
+            let passthrough = instructions.iter().all(|instruction| {
+                matches!(
+                    instruction,
+                    Instruction::Label { .. }
+                        | Instruction::Line { .. }
+                        | Instruction::DebugLine { .. }
+                        | Instruction::CallExtOnly { .. }
+                )
+            });
+            if passthrough
+                || instructions.iter().any(|instruction| {
+                    crate::execution_word_lowering::validate_integer_instruction(instruction, bifs)
+                        .is_err()
+                })
+            {
+                // A pure external trampoline adds native entry and immediate
+                // parking without doing work. Reuse its existing skip bitmap.
                 module.jit_skip_mark(entry_ip);
                 return false;
             }

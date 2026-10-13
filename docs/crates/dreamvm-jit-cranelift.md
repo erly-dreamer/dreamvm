@@ -64,6 +64,12 @@ distinct readiness route. The bit grants no execution authority and affects
 only eligibility. This prototype still needs review of shared module/BIF
 table compositions before production qualification.
 
+A compound-input head containing only source markers and an external tail
+call also declines through that existing bitmap. Such a trampoline immediately
+parks in ordinary external dispatch without performing native computation;
+entering the bounded product adds admission and publication work. Bodies with
+actual loop or arithmetic work retain their existing nomination.
+
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.
