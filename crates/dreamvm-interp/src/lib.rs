@@ -64756,11 +64756,35 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         let Some(vm) = self.proc_ctx.as_deref().and_then(|ctx| ctx.vm_registries) else {
             return false;
         };
+        let generation = dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm);
+        if vm
+            .selected_empty_call_patterns_generation
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == generation
+        {
+            return true;
+        }
         // Meta breakpoints need no tracee flags, so inspect the canonical rows.
         let sessions = vm
             .trace
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if sessions.0.values().all(|registry| {
+            registry.patterns.is_empty()
+                && registry.local_patterns.is_empty()
+                && registry.meta_patterns.is_empty()
+                && registry.call_count_patterns.is_empty()
+                && registry.call_time_patterns.is_empty()
+                && registry.call_memory_patterns.is_empty()
+        }) {
+            // Tracee flags alone emit no call events without a matching pattern.
+            // Read the stamp under the same lock that qualifies table absence.
+            vm.selected_empty_call_patterns_generation.store(
+                dreamvm_bif_erlang::trace::selected_trace_pattern_generation(vm),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return true;
+        }
         let has_routes = sessions.0.values().any(|registry| {
             !registry.meta_patterns.is_empty()
                 || registry

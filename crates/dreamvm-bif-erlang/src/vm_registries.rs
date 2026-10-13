@@ -747,6 +747,15 @@ pub struct VmRegistries {
     /// compiler therefore cannot overwrite a newer pattern.
     pub selected_trace_pattern_generation: AtomicU64,
 
+    /// Generation whose call-pattern tables were checked empty under `trace`.
+    ///
+    /// This negative observation is reusable only when it equals the current
+    /// selected trace-pattern generation. Pattern and module publishers already
+    /// advance that authority; routing flags alone cannot emit a call event.
+    /// Zero means no qualified observation. This retains no route or program.
+    #[doc(hidden)]
+    pub selected_empty_call_patterns_generation: AtomicU64,
+
     /// The node-global sequential-trace system tracer.
     ///
     /// Set by `seq_trace:set_system_tracer/1` (which routes through
@@ -1512,6 +1521,7 @@ impl VmRegistries {
                     sessions_with_call_memory: AtomicU64::new(0),
                     sessions_with_on_load: AtomicU64::new(0),
                     selected_trace_pattern_generation: AtomicU64::new(1),
+                    selected_empty_call_patterns_generation: AtomicU64::new(0),
                     system_seq_tracer: RwLock::new(None),
                     system_monitor_features: AtomicUsize::new(0),
 

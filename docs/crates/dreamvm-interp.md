@@ -127,6 +127,12 @@ the canonical small integer range. It reads the source before writing an
 aliased destination. Larger positions and activated operands retain the
 canonical selected build path; no context cursor is mutated.
 
+Ordinary call admission reuses a VM-scoped empty-pattern observation only
+while the original trace-pattern generation remains current. The initial
+observation checks every call, meta and profiling pattern table under the
+canonical registry lock. Retained trace evaluation and completed entry state
+still use their original path; flags alone cannot create a matching pattern.
+
 Running scalar-only matches evaluate under the original borrowed source.
 Their completion retains only extracted small values and the checked cursor
 position. Results requiring a build acquire the ordinary immutable snapshot

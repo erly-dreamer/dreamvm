@@ -67,6 +67,13 @@ through retry; unrelated call-pattern or module publication does not make
 the send fail. Trace-pattern publication and call or receive validation
 retain their separate generation contracts.
 
+The VM trace registry can reuse a checked absence of all call-pattern tables.
+The negative observation names the original selected pattern publication
+generation and retains no route, process flags or match program. Pattern and
+module publication advance that generation under the original write lock.
+Call consumers qualify the observation against the current generation before
+skipping the registry read lock. Any configured table keeps ordinary admission.
+
 Selected call-memory profiling shares allocation-complete call admission with
 call count and call time. The current session's call association gates memory
 entry. The existing return mark retains its profile class and invocation nonce,
