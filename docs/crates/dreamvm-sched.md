@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+Resident address observation consumes one fresh canonical route lookup and
+checks its PID, directory generation, phase, home and resident epoch against
+the current seat. Later withdrawal and mutation still perform their own fresh
+qualification. Retained route receipts keep their existing comparison with a
+new observation; no route or lifecycle cache is introduced.
+
 The physical migration home has one canonical owning Box installed in the
 original VM System allocation context before execution. Topology construction
 already uses infallible Vec, Arc and channel admission; this allocation follows

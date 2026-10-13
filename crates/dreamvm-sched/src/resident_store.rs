@@ -5010,21 +5010,34 @@ impl ResidentStore {
                 {
                     return Err(ResidentSeatError::Route(PidMigrationError::StaleEpoch));
                 }
-                match route.state() {
-                    ResolvedPidRouteState::PendingSpawn { home }
-                    | ResolvedPidRouteState::Active { home }
-                        if home == self.home => {}
-                    ResolvedPidRouteState::PendingSpawn { .. }
-                    | ResolvedPidRouteState::Active { .. } => {
-                        return Err(ResidentSeatError::Route(PidMigrationError::StaleSource));
-                    }
-                    ResolvedPidRouteState::Moving { .. } => {
-                        return Err(ResidentSeatError::Route(PidMigrationError::NotActive));
-                    }
-                }
-                Ok(Some(route.key().route_epoch()))
+                self.validate_fresh_route(pid, directory, route).map(Some)
             }
         }
+    }
+
+    // This observation is obtained in the current call. It is not a retained
+    // address or evidence for a later withdrawal, mutation or restoration.
+    fn validate_fresh_route(
+        &self,
+        pid: &Pid,
+        directory: DirectoryGeneration,
+        route: &ResolvedPidRoute,
+    ) -> Result<RouteEpoch, ResidentSeatError> {
+        if route.key().pid() != pid || route.key().directory_generation() != directory {
+            return Err(ResidentSeatError::Route(PidMigrationError::StaleGeneration));
+        }
+        match route.state() {
+            ResolvedPidRouteState::PendingSpawn { home }
+            | ResolvedPidRouteState::Active { home }
+                if home == self.home => {}
+            ResolvedPidRouteState::PendingSpawn { .. } | ResolvedPidRouteState::Active { .. } => {
+                return Err(ResidentSeatError::Route(PidMigrationError::StaleSource));
+            }
+            ResolvedPidRouteState::Moving { .. } => {
+                return Err(ResidentSeatError::Route(PidMigrationError::StaleEpoch));
+            }
+        }
+        Ok(route.key().route_epoch())
     }
 
     fn current_address(&self, slot_id: SlotId) -> Result<ResidentAddress, ResidentSeatError> {
@@ -5055,13 +5068,11 @@ impl ResidentStore {
         let directory = slot
             .directory_generation
             .ok_or(ResidentSeatError::StaleDirectory)?;
-        let route = match self.resolve_route_with_runtime(pid, runtime_owner) {
-            Ok(route) => Some(route),
+        let epoch = match self.resolve_route_with_runtime(pid, runtime_owner) {
+            Ok(route) => Some(self.validate_fresh_route(pid, directory, &route)?),
             Err(PidMigrationError::RoutesDisabled) => None,
             Err(error) => return Err(ResidentSeatError::Route(error)),
         };
-        let epoch =
-            self.validate_route_with_runtime(pid, directory, route.as_ref(), runtime_owner)?;
         if epoch != slot.route_epoch
             || ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner)
                 != Some(slot.key)
