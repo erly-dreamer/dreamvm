@@ -196,7 +196,6 @@ impl<'a, T> IntoIterator for &'a FragmentBox<T> {
 const ROOT_SHAPE_BITS: u32 = 1;
 const ROOT_SEGMENT_SHIFT: u32 = ROOT_SHAPE_BITS;
 const ROOT_OFFSET_SHIFT: u32 = ROOT_SEGMENT_SHIFT + 28;
-const SEGMENT_ID_BITS: u32 = 28;
 const EMPTY_INDEX: usize = usize::MAX;
 const TWO_COLOR_BITS: u64 = 2;
 const START_KIND_BITS: u64 = 2;
