@@ -1337,11 +1337,13 @@ impl FragmentCopyPlan {
         }
         // Discovery above validates complete source ownership. Prepared owners
         // for reused objects are not transferred into a duplicate descriptor.
-        resource_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
-        magic_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
-        binary_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
-        binary_lease_by_carrier.retain(|carrier, _| binary_by_locus.values().any(|binary|
-            matches!(binary, UnplacedFragmentBinary::Leased { carrier: used, .. } if used == carrier)));
+        if !reused_by_locus.is_empty() {
+            resource_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
+            magic_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
+            binary_by_locus.retain(|locus, _| !reused_by_locus.contains_key(locus));
+            binary_lease_by_carrier.retain(|carrier, _| binary_by_locus.values().any(|binary|
+                matches!(binary, UnplacedFragmentBinary::Leased { carrier: used, .. } if used == carrier)));
+        }
 
         if let Some(charge) = charge.as_mut() {
             charge(discovered.len().saturating_mul(128));
