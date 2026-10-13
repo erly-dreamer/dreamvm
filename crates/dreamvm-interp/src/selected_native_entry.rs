@@ -577,8 +577,8 @@ fn prepare_prepared_effect_loop_materialization<P: SchedulingPolicy>(
     terms: &dreamvm_process::ProcessTermContext<'_>,
     request: &NativeLocalCallEntryRequest,
     plan: &dreamvm_native_statepoint::PreparedEffectLoopPlan,
-    current: dreamvm_native_statepoint::PreparedEffectLoopSite,
-    target: dreamvm_native_statepoint::PreparedEffectLoopSite,
+    current: &dreamvm_native_statepoint::PreparedEffectLoopSite,
+    target: &dreamvm_native_statepoint::PreparedEffectLoopSite,
     receipt: NativePreparedEffectLoopSourceReceipt,
     dispatcher_steps: u32,
 ) -> Result<PreparedEffectLoopMaterialization, NativeLocalCallEntryRefusal> {
@@ -609,7 +609,6 @@ fn prepare_prepared_effect_loop_materialization<P: SchedulingPolicy>(
                 usize::try_from(plan.shape().deallocate)
                     .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
             )
-            .copied()
             .filter(|site| site.ordinal == plan.shape().deallocate)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         let instruction = request
@@ -861,7 +860,6 @@ fn apply_prepared_effect_loop_materialization<P: SchedulingPolicy>(
                 usize::try_from(plan.shape().deallocate)
                     .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
             )
-            .copied()
             .filter(|site| site.ordinal == plan.shape().deallocate)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         if !request
@@ -1072,20 +1070,19 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     fn site(
         &self,
         ordinal: u32,
-    ) -> Result<dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
+    ) -> Result<&'plan dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
     {
         self.plan
             .sites()
             .get(usize::try_from(ordinal).map_err(|_| NativeLocalCallEntryRefusal::Publication)?)
-            .copied()
             .filter(|site| site.ordinal == ordinal)
             .ok_or(NativeLocalCallEntryRefusal::Publication)
     }
 
     fn successor(
         &self,
-        site: dreamvm_native_statepoint::PreparedEffectLoopSite,
-    ) -> Result<dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
+        site: &dreamvm_native_statepoint::PreparedEffectLoopSite,
+    ) -> Result<&'plan dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
     {
         let Some(dreamvm_native_statepoint::PreparedEffectLoopTarget::Site(ordinal)) = site.success
         else {
@@ -1097,7 +1094,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     fn validate_receipt_live(
         &mut self,
         kind: NativePreparedEffectLoopCalloutKind,
-        site: dreamvm_native_statepoint::PreparedEffectLoopSite,
+        site: &dreamvm_native_statepoint::PreparedEffectLoopSite,
         receipt: NativePreparedEffectLoopSourceReceipt,
     ) -> Result<(), NativeLocalCallEntryRefusal> {
         if !self.gc_live_initialized {
@@ -1144,7 +1141,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     fn prepare_materialization(
         &mut self,
         receipt: NativePreparedEffectLoopSourceReceipt,
-        site: dreamvm_native_statepoint::PreparedEffectLoopSite,
+        site: &dreamvm_native_statepoint::PreparedEffectLoopSite,
     ) -> Result<PreparedEffectLoopMaterialization, NativeLocalCallEntryRefusal> {
         let plan = self.plan;
         let from_ordinal = self.materialized_ordinal;
@@ -1154,7 +1151,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 usize::try_from(from_ordinal)
                     .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
             )
-            .copied()
             .filter(|current| current.ordinal == from_ordinal)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         let published_steps = self.last_published_steps;
@@ -1202,7 +1198,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
 
     fn refreshed_receipt(
         &mut self,
-        site: dreamvm_native_statepoint::PreparedEffectLoopSite,
+        site: &dreamvm_native_statepoint::PreparedEffectLoopSite,
         counter: i64,
     ) -> Result<NativePreparedEffectLoopEntryReceipt, NativeLocalCallEntryRefusal> {
         if !(dreamvm_term::fixnum::FIXNUM_MIN..=dreamvm_term::fixnum::FIXNUM_MAX).contains(&counter)
@@ -1537,7 +1533,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                     .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
             )
             .filter(|site| site.ordinal == self.plan.entry())
-            .copied()
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         if entry_site.pre_frame != FrameState::NoFrame
             || entry_site
@@ -1662,7 +1657,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     pub fn publish_source(
         &mut self,
         receipt: NativePreparedEffectLoopSourceReceipt,
-    ) -> Result<dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
+    ) -> Result<&'plan dreamvm_native_statepoint::PreparedEffectLoopSite, NativeLocalCallEntryRefusal>
     {
         let site = self
             .plan
@@ -1671,7 +1666,6 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
                 usize::try_from(receipt.ordinal)
                     .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
             )
-            .copied()
             .filter(|site| site.ordinal == receipt.ordinal)
             .ok_or(NativeLocalCallEntryRefusal::Publication)?;
         // The canonical Dispatcher increments source steps with saturation.

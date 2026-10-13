@@ -37,10 +37,10 @@ pub struct InitializedIntegerWords {
 
 impl InitializedIntegerWords {
     /// Whether this register is proven to contain a valid term on every incoming outcome.
-    pub fn contains(self, register: Register) -> bool {
+    pub fn contains(&self, register: Register) -> bool {
         let (bank, index) = match register {
-            Register::X(index) => (self.x, usize::from(index)),
-            Register::Y(index) => (self.y, usize::from(index)),
+            Register::X(index) => (&self.x, usize::from(index)),
+            Register::Y(index) => (&self.y, usize::from(index)),
         };
         index < REGISTER_LIMIT && bank[index / 64] & (1 << (index % 64)) != 0
     }
