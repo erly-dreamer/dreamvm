@@ -59071,9 +59071,34 @@ fn shared_selected_equality<P: SchedulingPolicy>(
             && !context.workspace.has_instruction_barrier();
         let same_vm = module.belongs_to_vm(identity_domain);
         if clear && same_vm {
-            let left = selected_exact_probe(left, process, module, terms)?;
-            let right = selected_exact_probe(right, process, module, terms)?;
-            let equal = match (&left, &right) {
+            let left_probe = selected_exact_probe(left, process, module, terms)?;
+            let right_probe = selected_exact_probe(right, process, module, terms)?;
+            // Audit spike: isolate the retained child-root protocol from the
+            // same canonical comparison performed in one immutable loan.
+            // This does not qualify long-operation scheduling or work debits.
+            if let (
+                Ok(LexicalSemanticOperand::Resident(left_word)),
+                Ok(LexicalSemanticOperand::Resident(right_word)),
+            ) = (
+                resolve_lexical_semantic_operand(left, process, module),
+                resolve_lexical_semantic_operand(right, process, module),
+            ) {
+                if left_word != right_word
+                    && matches!(
+                        (&left_probe, &right_probe),
+                        (LexicalExactProbe::OtherClass(_), LexicalExactProbe::OtherClass(_))
+                    )
+                {
+                    if let Ok(Ok(equal)) = terms.with_term_read_loan(|loan| {
+                        loan.with_term_ref_pair(left_word, right_word, |left, right| {
+                            left.exact_equal(&right)
+                        })
+                    }) {
+                        return Ok(equal);
+                    }
+                }
+            }
+            let equal = match (&left_probe, &right_probe) {
                 (LexicalExactProbe::Immediate(left), LexicalExactProbe::Immediate(right)) => {
                     Some(left == right)
                 }
