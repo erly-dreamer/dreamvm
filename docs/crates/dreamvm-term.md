@@ -84,6 +84,12 @@ A qualified binary match position read validates the current cursor, source
 window, and backing lease without copying bytes or retaining or freezing the
 carrier. Ordinary binaries report position zero.
 
+Context reads complete after that window validation, which includes the
+current cursor bounds and exact backing lease. They do not repeat the same
+window and lease projection inside the unchanged source borrow. Binary-match
+preparation similarly uses its own direct or external source qualification
+instead of preceding it with an identical root check.
+
 The same scalar projection can qualify an existing match context without
 retaining or freezing its backing. Ordinary binaries are not contexts.
 

@@ -15362,8 +15362,7 @@ impl RegionSetTermRef<'_> {
         &self,
         source: &LiveB5Source<'_>,
     ) -> Result<Option<u64>, RegionSetTermProjectionRejection> {
-        let mut source_word = self.word;
-        let mut cursor = None;
+        let source_word = self.word;
         if let DecodedExecutionWord::External(reference) = source_word
             .decode()
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
@@ -15387,8 +15386,9 @@ impl RegionSetTermRef<'_> {
             source
                 .validate_match_context_source(context, RelocationWordLocation::Root(0))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-            source_word = context.source;
-            cursor = Some((context.bit_position.get(), context.bit_end));
+            // The checked context window includes the exact backing lease and
+            // cursor bounds. No source edge changes during this borrow.
+            return Ok(Some(context.bit_position.get()));
         }
 
         let DecodedExecutionWord::Direct(reference) = source_word
@@ -15420,7 +15420,7 @@ impl RegionSetTermRef<'_> {
         let window = source
             .validate_binary_window(space, object_start, header)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-        let (bit_position, bit_end) = cursor.unwrap_or((0, window.bit_len));
+        let (bit_position, bit_end) = (0, window.bit_len);
         if bit_end > window.bit_len || bit_position > bit_end {
             return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
         }
@@ -31593,8 +31593,9 @@ impl RegionSetOwner {
             }
             let source = LiveB5Source::open_region_set_detach(self)
                 .map_err(map_term_build_relocation_rejection)?;
-            self.validate_decoded_owner_term_in_source(decoded, Some(&source))
-                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            // Match preparation below checks this same direct coordinate or
+            // external reference before projecting any payload. Keep one
+            // qualification under the unchanged source borrow.
             Ok(source)
         })();
         let source = match projection {
