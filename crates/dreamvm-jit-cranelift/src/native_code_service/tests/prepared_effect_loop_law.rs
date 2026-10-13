@@ -137,10 +137,21 @@ fn cold_counter_run_yields_after_effects_and_resumes_after_scope_retirement() {
                 "counter process exited abnormally: owner={owner:?}, reason={reason:?}, value={value:?}, prepared={:?}",
                 crate::native_code_service::execution_word_invocation::observation::snapshot()
             ),
-            RunResult::Exception(owner, error) => panic!(
-                "counter process raised: owner={owner:?}, error={error:?}, prepared={:?}",
-                crate::native_code_service::execution_word_invocation::observation::snapshot()
-            ),
+            RunResult::Exception(owner, error) => {
+                let exception = match &error {
+                    dreamvm_interp::InterpError::OwnedUncaughtException(exception) => format!(
+                        "class={:?}, reason={:?}, stack={:?}",
+                        exception.class(),
+                        dreamvm_etf::owned_to_etf(exception.reason().clone()),
+                        dreamvm_etf::owned_to_etf(exception.stacktrace().clone()),
+                    ),
+                    _ => format!("{error:?}"),
+                };
+                panic!(
+                    "counter process raised: owner={owner:?}, exception={exception}, prepared={:?}",
+                    crate::native_code_service::execution_word_invocation::observation::snapshot()
+                )
+            }
             RunResult::Drained => {
                 drained_slots += 1;
                 if drive.park_for_pending_trap(10) {
