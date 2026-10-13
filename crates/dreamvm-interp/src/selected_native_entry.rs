@@ -2199,19 +2199,20 @@ impl<P: SchedulingPolicy> Dispatcher<'_, '_, P> {
             if !(1..=2).contains(&arity) {
                 return Ok(DispatchStep::Continue);
             }
-            let Some(terms) = ctx.term_context else {
+            if ctx.term_context.is_none() {
                 return Ok(DispatchStep::Continue);
-            };
+            }
+            let proof = dreamvm_term::execution_word_proof();
             for index in 0..u16::try_from(arity).expect("the selected entry arity is bounded") {
                 let Ok(word) = self.process.resident_process_word(Register::X(index)) else {
                     return Ok(DispatchStep::Continue);
                 };
-                let mut small = false;
-                if terms
-                    .with_term_ref(word, &mut |term| small = term.as_small().is_some())
-                    .is_err()
-                    || !small
-                {
+                // A tag-only eligibility refusal does not dereference the
+                // word. The normal interpreter still owns compound validation.
+                if !matches!(
+                    proof.classify_public(word),
+                    Ok(dreamvm_term::DecodedExecutionWord::Small(_))
+                ) {
                     return Ok(DispatchStep::Continue);
                 }
             }

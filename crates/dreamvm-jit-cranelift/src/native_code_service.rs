@@ -2707,9 +2707,9 @@ impl NativeCodeService {
         let Some(StoredArtifact::Production(artifact)) = &product.artifact else {
             return false;
         };
-        if artifact.integer_packet().is_none() {
+        let Some(packet) = artifact.integer_packet() else {
             return false;
-        }
+        };
         let Some(text) = artifact.text.as_ref() else {
             return false;
         };
@@ -2718,6 +2718,41 @@ impl NativeCodeService {
         };
         if head.arity != arity || module.label_offsets.get(&head.entry) != Some(&entry_ip) {
             return false;
+        }
+        if let Some(member) = packet
+            .execution()
+            .iter()
+            .find(|member| member.source.entry == head.entry)
+        {
+            let range = member.instruction_range();
+            // Diagnostic amortization policy over the complete sealed body.
+            // Short scalar leaves cost less in ordinary dispatch than their
+            // current native admission and binding boundary. Recursive bodies
+            // and loops keep their existing nomination.
+            if member.instructions().len() <= 16
+                && module.instructions[range.start.index()..range.end.index()]
+                    .iter()
+                    .all(|instruction| {
+                        use dreamvm_ir::Instruction;
+                        matches!(
+                            instruction,
+                            Instruction::Label { .. }
+                                | Instruction::Line { .. }
+                                | Instruction::Move { .. }
+                                | Instruction::IsInteger { .. }
+                                | Instruction::IsEqExact { .. }
+                                | Instruction::IsGe { .. }
+                                | Instruction::IsLt { .. }
+                                | Instruction::GcBif1 { .. }
+                                | Instruction::GcBif2 { .. }
+                                | Instruction::Bif1 { .. }
+                                | Instruction::Bif2 { .. }
+                                | Instruction::Return
+                        )
+                    })
+            {
+                return false;
+            }
         }
         let identity = dreamvm_native_code::NativeFunctionIdentity::new(
             head.entry.0,
