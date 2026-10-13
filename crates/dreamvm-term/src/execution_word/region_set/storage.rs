@@ -14603,7 +14603,8 @@ impl RegionSetTermRef<'_> {
 
     /// Audit prototype: project an immediate-key flat-map field into a slot.
     ///
-    /// `None` declines another map representation or a wide flat map. A
+    /// `None` declines another representation, lifecycle order, or a compound
+    /// key encountered during search. A
     /// missing key returns `Some(false)` without changing the output.
     ///
     /// # Errors
@@ -14622,23 +14623,49 @@ impl RegionSetTermRef<'_> {
         let Some(ResidentDescriptorView::FlatMap(map)) = self.external_descriptor()? else {
             return Ok(None);
         };
-        if map.pair_count > 32 {
+        if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
             return Ok(None);
         }
         self.with_published_source(|source| {
-            for pair in map.children.slots.chunks_exact(2) {
+            let semantic =
+                LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
+                    .map_err(map_live_semantic_rejection)?;
+            let requested = match key {
+                RegionSetExactImmediate::Small(value) => SemanticScalar::Small(
+                    CanonicalSmall::new(*value).map_err(map_live_semantic_rejection)?,
+                ),
+                RegionSetExactImmediate::Atom(atom) => SemanticScalar::Atom(atom.as_str()),
+                RegionSetExactImmediate::Nil => SemanticScalar::Nil,
+            };
+            let mut left = 0usize;
+            let mut right = map.pair_count;
+            while left < right {
+                let middle = left + (right - left) / 2;
+                let pair = &map.children.slots[middle * 2..middle * 2 + 2];
                 let entry = RegionSetTermRef {
                     owner: self.owner,
                     word: pair[0],
                     source: Some(source),
                     _thread_bound: PhantomData,
                 };
-                let matched = match key {
-                    RegionSetExactImmediate::Small(value) => entry.as_small() == Some(*value),
-                    RegionSetExactImmediate::Nil => entry.is_nil(),
-                    RegionSetExactImmediate::Atom(atom) => entry.as_atom()?.as_ref() == Some(atom),
+                let order = if let (Some(value), RegionSetExactImmediate::Small(requested)) =
+                    (entry.as_small(), key)
+                {
+                    value.cmp(requested)
+                } else {
+                    let SemanticValue::Scalar(stored) = semantic
+                        .word_value(pair[0])
+                        .map_err(map_live_semantic_rejection)?
+                    else {
+                        return Ok(None);
+                    };
+                    compare_scalars(&stored, &requested)
                 };
-                if matched {
+                if order == Ordering::Less {
+                    left = middle + 1;
+                } else if order == Ordering::Greater {
+                    right = middle;
+                } else {
                     let value = pair[1];
                     let decoded = value
                         .decode()
