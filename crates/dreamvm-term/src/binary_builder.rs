@@ -281,8 +281,12 @@ impl BinaryBuilder {
             if width == 0 {
                 return Err(BuildError::Badarg(ValueFail::Short));
             }
-            for offset in 0..width {
-                self.push_bit(((bits >> (63 - offset)) & 1) as u8);
+            if self.bit_len.is_multiple_of(8) && width.is_multiple_of(8) {
+                self.push_selected_bytes(&bits.to_be_bytes()[..width / 8])?;
+            } else {
+                for offset in 0..width {
+                    self.push_bit(((bits >> (63 - offset)) & 1) as u8);
+                }
             }
             copied += width;
         }
