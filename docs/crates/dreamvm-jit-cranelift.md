@@ -1,5 +1,10 @@
 # dreamvm-jit-cranelift
 
+The selected integer body admits a singleton self-tail call through its
+existing charged member boundary. It retains the ordinary initialized-word,
+register, frame, debit, poll and publication checks; other local calls still
+require their original recursive group qualification.
+
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
 from the native-statepoint owner's exact tuple/map and bounded loop plans.
