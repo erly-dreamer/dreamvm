@@ -144,7 +144,7 @@ impl VmAccounting {
             return Err(AccountingError::IncompleteContexts);
         }
         let [processes, atom, binary, code, ets, other] =
-            self.0.accounts.each_ref().map(Account::live_bytes);
+            self.0.accounts.each_ref().map(Account::snapshot_bytes);
         // The counts are live requested bytes of disjoint allocations, so
         // their sum fits in the address space.
         let system = atom + binary + code + ets + other;

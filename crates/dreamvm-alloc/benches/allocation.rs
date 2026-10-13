@@ -20,6 +20,8 @@
 //!   resize).
 //! - `threads`: eight threads doing `tracked` work in one category at once
 //!   (contention on shard locks and the category counter).
+//! - `threads_host`: the same threads with no scope (the backend allocator
+//!   and the untracked free path, without the category counter).
 
 #![allow(missing_docs)]
 
@@ -77,6 +79,11 @@ fn main() {
             for _ in 0..THREADS {
                 let context = processes.clone();
                 scope.spawn(move || context.with_scope(|| pairs(PAIRS / THREADS)));
+            }
+        }),
+        "threads_host" => std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| pairs(PAIRS / THREADS));
             }
         }),
         other => panic!("unknown workload {other}"),
