@@ -29,49 +29,6 @@ const MIN_PROCESS_OR_PORT_LIMIT: u64 = 1_024;
 const MAX_PROCESS_OR_PORT_LIMIT: u64 = 134_217_727;
 const MAX_DIST_BUFFER_KB: u64 = (i32::MAX as u64) / 1_024;
 
-// ---------------------------------------------------------------------------
-// Recognised `+`-flag names -- the single source of truth
-// ---------------------------------------------------------------------------
-
-/// All `+`-prefixed vm.args / erl flag names that DREAM recognises.
-///
-/// The list mirrors the `match` arms in [`parse_vm_flags`]. It is exposed as a
-/// constant so that:
-///
-/// - [`report_unrecognized_vm_flags`] can distinguish "unknown to DREAM" flags
-///   from "known but not yet wired" ones (both end up in `parse_vm_flags`'s
-///   `unknown` return, but the set here is the ground truth for recognition).
-/// - Callers can consult one canonical list without duplicating knowledge.
-///
-/// OTP also accepts a large number of emulator flags that are silently passed
-/// through (`+R`, `+T`, `+M*`, `+B`, `+Di`, `+J`, `+SP`, `+SDcpu`,
-/// `+SDio`, `+IOt`, `+IOp`, etc.). Those are deliberately NOT in this set:
-/// DREAM does not implement them, and an unrecognised-flag warning for a stock
-/// OTP `vm.args` entry is the correct signal.
-pub const RECOGNIZED_VM_FLAGS: &[&str] = &[
-    "+D",      // debugger support
-    "+P",      // max_processes
-    "+Q",      // max_ports
-    "+S",      // schedulers (N or N:M)
-    "+t",      // atom_table_size
-    "+A",      // async_threads
-    "+e",      // max_tables
-    "+zdbbl",  // dist_buf_busy_limit (KB)
-    "+zdntgc", // delayed node-table garbage collection
-    "+Bd",     // break_mode = Default
-    "+Bi",     // break_mode = Ignore
-    "+Bc",     // break_mode = Cooperative
-    "+W",      // warning_map (w/e/i)
-    "+K",      // kernel_poll (no-op on tokio)
-    "+stbt",   // scheduler_bind_type (tolerant)
-    "+sbt",    // scheduler_bind_type (strict)
-    "+fnl",    // filename_encoding = Latin1
-    "+fnu",    // filename_encoding = Utf8 (also +fnuw / +fnui / +fnue)
-    "+fna",    // filename_encoding = Auto (also +fnaw / +fnai / +fnae)
-    "+pc",     // printable_range (latin1 | unicode)
-    "+C",      // time_warp_mode (no_time_warp | single_time_warp | multi_time_warp)
-];
-
 /// This node's own cookie from `-setcookie`, under OTP's multiplicity rule.
 ///
 /// `auth:init_setcookie/3` collects every arity-0 and arity-1 `-setcookie`
@@ -668,9 +625,7 @@ fn scheduler_bind_type_arg<'a>(name: &'a str, first_arg: Option<&'a String>) -> 
 /// first unknown flag short-circuits with [`ConfigError::UnrecognizedVmFlag`].
 /// Use this in CI or pre-flight checks where a typo must be a hard failure.
 ///
-/// Centralising the logic keeps every call site consistent and lets
-/// [`RECOGNIZED_VM_FLAGS`] serve as the single source of truth for both
-/// parsing and reporting.
+/// The parser returns the names to report; reporting does not classify them.
 ///
 /// OTP's `erlexec.c` emits its own `fprintf(stderr, ...)` warnings on some
 /// unknown flags; this is the DREAM equivalent.
@@ -762,9 +717,10 @@ fn parse_dist_buffer_limit(value: &str, invalid: &mut Vec<InvalidVmFlag>) -> Opt
 
 /// Validate the `-mode` flag value in a parsed [`VmArgs`].
 ///
-/// Returns `Ok(())` when the flag is absent or carries a recognised value
-/// (`interactive`, `embedded`). Returns [`ConfigError::BadBootMode`] when the
-/// flag is present with an unrecognised value.
+/// Inspects only the first occurrence. Returns `Ok(())` when it is absent,
+/// empty, or carries one recognised value (`interactive`, `embedded`,
+/// `minimal`). Returns [`ConfigError::BadBootMode`] for an unrecognised value
+/// or multiple values.
 ///
 /// Call this after [`CliOverrides::from_vm_args`] on the startup path whenever
 /// an unrecognised `-mode` should be a hard error rather than a silent default.
@@ -775,7 +731,8 @@ fn parse_dist_buffer_limit(value: &str, invalid: &mut Vec<InvalidVmFlag>) -> Opt
 /// # Errors
 ///
 /// Returns [`ConfigError::BadBootMode`] when the `-mode` flag is present with
-/// a value that is not `interactive`, `embedded`, or `minimal`.
+/// a value that is not `interactive`, `embedded`, or `minimal`, or with
+/// multiple values.
 pub fn validate_mode_flag(args: &VmArgs) -> Result<(), ConfigError> {
     if let Some(flag) = args.flags_named("-mode").next() {
         match flag.args.as_slice() {
@@ -803,8 +760,12 @@ pub fn vm_arg_value<'a>(args: &'a VmArgs, name: &str) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-/// Resolve the distribution `epmd_module` from a parsed [`VmArgs`], mirroring
-/// `net_kernel:epmd_module/0`.
+/// Resolve distribution `epmd_module` from the two launcher argument forms.
+///
+/// This helper inspects only `args`; it does not consume `sys.config` or the
+/// effective kernel application environment. OTP's `net_kernel:epmd_module/0`
+/// also considers that environment, so argument-only resolution is incomplete
+/// when a file supplies `kernel.epmd_module`.
 ///
 /// OTP reads exactly two sources: `application:get_env(kernel, epmd_module)`
 /// and `init:get_argument(epmd_module)`.
@@ -1459,41 +1420,6 @@ mod tests {
             );
             assert!(unknown.is_empty(), "+stbt {input} should not be unknown");
         }
-    }
-
-    #[test]
-    fn recognized_vm_flags_constant_covers_all_match_arms() {
-        // Smoke test: every flag that parse_vm_flags handles must appear in
-        // RECOGNIZED_VM_FLAGS. Parse a vm.args containing each known flag and
-        // confirm the unknown list is empty for all of them.
-        let sample = "\
-            +D\n\
-            +P 1024\n\
-            +Q 1024\n\
-            +S 4\n\
-            +t 1048576\n\
-            +A 10\n\
-            +e 2048\n\
-            +zdbbl 8192\n\
-            +Bd\n\
-            +Bi\n\
-            +Bc\n\
-            +W w\n\
-            +K true\n\
-            +stbt s\n\
-            +sbt s\n\
-            +fnl\n\
-            +fnu\n\
-            +fna\n\
-            +pc unicode\n\
-            +C multi_time_warp\n\
-        ";
-        let args = parse(sample);
-        let (_flags, unknown) = parse_vm_flags(&args);
-        assert!(
-            unknown.is_empty(),
-            "all RECOGNIZED_VM_FLAGS must parse without entering unknown: {unknown:?}"
-        );
     }
 
     #[test]

@@ -928,9 +928,11 @@ pub struct BootConfig {
 ///   continues.
 /// - `sync_nodes_mandatory`: a list of node names DREAM must connect to.
 ///   If any fails to connect within the timeout, DREAM aborts boot.
-/// - `sync_nodes_timeout`: the wait budget in milliseconds (default:
-///   `infinity`, i.e. wait forever, the OTP default, which is rarely
-///   useful in practice). `None` means infinity.
+/// - `sync_nodes_timeout`: a positive millisecond budget or `infinity`.
+///   `None` represents an unbounded wait. Current extraction also uses `None`
+///   for an absent timeout, so configured nodes can make native startup wait
+///   indefinitely. Specify a positive timeout to bound that wait. OTP instead
+///   disables synchronization when the timeout is absent.
 ///
 /// These are the BEAM analogue of Elixir's `libcluster` gossip/topology
 /// callbacks but are OTP-native and synchronous. DREAM reads them from
@@ -1962,9 +1964,10 @@ pub struct EnvOverrides {
     /// `ERL_EPMD_ADDRESS` / `ERL_EPMD_PORT` -> EPMD daemon address override.
     ///
     /// OTP reads these to locate the EPMD daemon. `ERL_EPMD_ADDRESS` sets the
-    /// host (default `127.0.0.1`); `ERL_EPMD_PORT` sets the port (default
-    /// 4369). When present, the resolved `host:port` overrides `dream.toml
-    /// [dist] epmd` at the environment rung.
+    /// single raw IPv4 or IPv6 address (default `127.0.0.1`);
+    /// `ERL_EPMD_PORT` sets the port independently (default 4369). When present,
+    /// the resolved `host:port` overrides `dream.toml [dist] epmd` at the
+    /// environment rung.
     pub epmd_address: Option<String>,
     /// `ERL_DIST_PORT` -> bypass EPMD and use this port for distribution.
     ///

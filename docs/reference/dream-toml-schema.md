@@ -226,11 +226,16 @@ parse error.
 - **Default:** absent (resolves to `127.0.0.1:4369`, OTP default)
 - **Required:** no
 - **CLI override:** `--epmd-address`
+- **Env override:** `ERL_EPMD_ADDRESS` and `ERL_EPMD_PORT`
 
 The EPMD daemon address. A non-default value lets a node register
 with a private EPMD on an ephemeral port, avoiding contention for the
 well-known port 4369 when running alongside other dist clusters. The
 CLI flag wins over this key.
+
+`ERL_EPMD_ADDRESS` accepts a single raw IPv4 or IPv6 address (for example
+`::1`); `ERL_EPMD_PORT` supplies the port independently and defaults to 4369.
+The environment endpoint overrides this file setting.
 
 ### `[dist] tls_cert`
 

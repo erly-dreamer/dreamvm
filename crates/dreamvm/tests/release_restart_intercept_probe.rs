@@ -57,7 +57,6 @@ use std::sync::Arc;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_config::{ReleaseEntry, ReleaseStatus, Releases};
 use dreamvm_ir::DreamModule;
 use dreamvm_sched::{BEAM_INTERP_STACK_SIZE, RunResult, Scheduler, SchedulerExitReason, SpawnOpts};
 use dreamvm_test_toolchain::OtpInstallation;
@@ -219,17 +218,10 @@ fn install_release_ancient_or_future_erts_fails_loud() {
     let work = unique_tmpdir("relup-restart-bad-erts");
     std::fs::create_dir_all(work.join("releases")).expect("mkdir releases/");
     let mismatched_erts = format!("{}-does-not-exist", dreamvm_interp::pinned_erts_version());
-    Releases::write(
-        &work,
-        &[ReleaseEntry {
-            name: "myapp".into(),
-            vsn: "2".into(),
-            erts_vsn: mismatched_erts,
-            apps: vec![],
-            status: ReleaseStatus::Unpacked,
-        }],
-    )
-    .expect("write staged RELEASES");
+    let releases = format!(
+        "%% coding: utf-8\n[{{release,\"myapp\",\"2\",\"{mismatched_erts}\",[],unpacked}}].\n"
+    );
+    std::fs::write(work.join("releases/RELEASES"), releases).expect("write staged RELEASES");
 
     let result = run_fixture_scoped(&work, "install_release_bad_erts")
         .expect("install_release must return a value, not raise");

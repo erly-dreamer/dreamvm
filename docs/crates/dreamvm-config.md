@@ -13,9 +13,10 @@ owns two related inputs:
   applications running on that VM.
 
 The crate is synchronous and mostly sans-I/O. Callers read `dream.toml` and
-pass its text to `DreamToml::parse`. File-oriented helpers are provided where
-the format itself includes other files, such as `load_sys_config` and
-`load_vm_args`.
+pass its text to `DreamToml::parse`. The CLI owns `vm.args` and `sys.config`
+file loading, descriptor handling, and include expansion using `erly-config`.
+This crate reads the installed `RELEASES` registry, the host file, and cgroup
+resource limits.
 
 ## VM configuration
 
@@ -87,9 +88,9 @@ advisories.
 
 ## OTP launcher compatibility
 
-`load_vm_args` expands nested `-args_file` entries with cycle and depth checks.
-`CliOverrides::from_vm_args` projects node name, cookie, and boot mode onto the
-CLI precedence rung. When a file contains both `-sname` and `-name`, the first
+The CLI expands nested `-args_file` entries with cycle checks before passing
+parsed flags to this crate. `CliOverrides::from_vm_args` projects node name,
+cookie, and boot mode onto the CLI precedence rung. When a file contains both `-sname` and `-name`, the first
 `-sname` value wins regardless of source order, matching OTP's distribution
 mode selection. The selected `NodeNameMode` stays paired with the node through
 configuration resolution so the launcher qualifies a bare short name with the
@@ -154,15 +155,12 @@ The filename warning gap has a durable owner in the repository backlog.
 
 ## OTP application environment
 
-`load_sys_config` parses a real `sys.config` term and expands recursive
-`{config, Path}` and string includes with cycle and depth checks.
-Include paths may omit the `.config` suffix; the loader appends it with the
-same basename normalization as OTP's `application_controller`.
-OTP-style string includes expand one level. A string include within the loaded
-child is rejected with `NestedStringInclude`, which reports both file paths.
-The top-level empty configuration `[].` is valid. An empty list inside the
-configuration, `[[]].`, is instead an empty filename include and fails startup,
-matching `application_controller:check_conf_sys/4`.
+The CLI parses `sys.config` through `erly-config` and supplies the resolver for
+OTP-style string includes, including embedded archives and inherited
+descriptors. Include paths may omit the `.config` suffix. String includes
+expand one level; nested string includes are rejected. The top-level empty
+configuration `[].` is valid; `[[]].` instead names an empty filename include
+and fails startup, matching `application_controller:check_conf_sys/4`.
 `collect_env_tuples_from_sys_config` and `collect_env_tuples_from_app` convert
 configuration values into the `{{env, App, Key}, Value}` tuples inserted into
 `ac_tab` during boot. The CLI adds `-Application Key Value` entries after
@@ -220,7 +218,8 @@ startup.
 ## Tests
 
 Tests use real `dream.toml`, `vm.args`, `sys.config`, `.app`, `RELEASES`, and
-`.hosts.erlang` text. Include tests create actual file trees. OTP-observable
+`.hosts.erlang` text. Cgroup tests create actual file trees; configuration
+include tests belong to the CLI that owns loading. OTP-observable
 flag ranges and shapes are checked against the `mise.toml`-pinned OTP source;
 application-environment behavior is covered with the real OTP controller in
 the higher-level runtime and acceptance suites.

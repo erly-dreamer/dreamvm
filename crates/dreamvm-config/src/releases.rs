@@ -1,12 +1,12 @@
-//! `$ROOT/releases/RELEASES` file reader and writer.
+//! Read the installed-release registry at `$ROOT/releases/RELEASES`.
 //!
 //! ## What this module does
 //!
 //! `release_handler` reads and writes the `RELEASES` file via `file:consult`
 //! and `file:write_file`. The file is the authoritative on-disk registry of
 //! installed release versions and their status. This module provides the
-//! Rust-side primitives that the boot path and any host-runtime tooling that
-//! inspects releases can use without going through the interpreter.
+//! Rust-side reader used by the code service to inspect installed releases
+//! without going through the interpreter.
 //!
 //! ## File format
 //!
@@ -25,9 +25,7 @@
 //!           permanent}].
 //! ```
 //!
-//! We write the same form: a single-line comment `%% coding: utf-8` followed
-//! by `<term>.\n` via `erly_erl_term::print_term`. On read, the comment is
-//! consumed by `erly_erl_term::parse_terms` (which strips `%` comments).
+//! The encoding comment is consumed by `erly_erl_term::parse_terms`.
 //!
 //! ## OTP source references
 //!
@@ -36,12 +34,10 @@
 //! - `#release{}` is the record definition (`name`, `vsn`, `erts_vsn`,
 //!   `libs`, `status`).
 //! - `write_releases/3` notes that `current` is remapped to `unpacked` before
-//!   write, as a restart would not know which was `permanent`; callers must
-//!   honour this invariant.
+//!   write, as a restart would not know which was `permanent`.
 //!
 //! All four live in `release_handler.erl`.
 
-use std::fmt;
 use std::io;
 use std::path::Path;
 
@@ -63,30 +59,6 @@ pub enum ReleaseStatus {
     Permanent,
     /// Previously installed, now superseded.
     Old,
-}
-
-impl ReleaseStatus {
-    fn as_str(&self) -> &'static str {
-        match self {
-            ReleaseStatus::Unpacked => "unpacked",
-            ReleaseStatus::Current => "current",
-            ReleaseStatus::Permanent => "permanent",
-            ReleaseStatus::Old => "old",
-        }
-    }
-
-    fn persisted_str(&self) -> &'static str {
-        match self {
-            ReleaseStatus::Current => ReleaseStatus::Unpacked.as_str(),
-            status => status.as_str(),
-        }
-    }
-}
-
-impl fmt::Display for ReleaseStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
 }
 
 /// A single `{AppName, AppVsn, LibDir}` entry from the `libs` list.
@@ -127,7 +99,7 @@ pub struct ReleaseEntry {
 // Error type
 // ---------------------------------------------------------------------------
 
-/// Error from [`Releases::read`] or [`Releases::write`].
+/// Error from [`Releases::read`].
 #[derive(Debug, thiserror::Error)]
 pub enum ReleasesError {
     /// The RELEASES file could not be read (missing, permission denied, etc.).
@@ -167,22 +139,13 @@ pub enum ReleasesError {
         /// Human-readable description of the structural mismatch.
         detail: String,
     },
-    /// An application name cannot be represented as an Erlang atom.
-    #[error("invalid application name {name:?} in RELEASES entry: {source}")]
-    InvalidApplicationName {
-        /// The invalid application name.
-        name: String,
-        /// The atom construction error.
-        #[source]
-        source: erly_symbols::AtomError,
-    },
 }
 
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Reader/writer for `$ROOT/releases/RELEASES`.
+/// Reader for `$ROOT/releases/RELEASES`.
 pub struct Releases;
 
 impl Releases {
@@ -209,33 +172,6 @@ impl Releases {
             Err(source) => return Err(ReleasesError::Io { path, source }),
         };
         parse_releases(&bytes, &path)
-    }
-
-    /// Serialise `entries` and write them to `$root/releases/RELEASES`,
-    /// creating or truncating the file.
-    ///
-    /// The format matches OTP exactly:
-    /// ```text
-    /// %% coding: utf-8
-    /// [{release,...},...].
-    /// ```
-    ///
-    /// [`ReleaseStatus::Current`] is runtime-only state and is persisted as
-    /// [`ReleaseStatus::Unpacked`], matching OTP's `write_releases/3`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`ReleasesError::InvalidApplicationName`] if an application
-    /// name cannot be represented as an Erlang atom, or [`ReleasesError::Io`]
-    /// if the file cannot be written (permission denied, disk full, etc.).
-    ///
-    /// OTP's `do_write_release/3` writes via
-    /// `io:format(Fd, "%% ~s~n~tp.~n", [utf8, Releases])`.
-    pub fn write(root: &Path, entries: &[ReleaseEntry]) -> Result<(), ReleasesError> {
-        let path = releases_path(root);
-        let term = build_term(entries)?;
-        let body = format!("%% coding: utf-8\n{}.\n", erly_erl_term::print_term(&term));
-        std::fs::write(&path, body.as_bytes()).map_err(|source| ReleasesError::Io { path, source })
     }
 }
 
@@ -419,108 +355,6 @@ fn charlist_to_string(elements: &[Term]) -> Option<String> {
     Some(s)
 }
 
-/// Build the Erlang term for the list of release entries.
-///
-/// Produces `[{release, Name, Vsn, ErtsVsn, Libs, Status} | ...]` as a
-/// `Term::List` that `erly_erl_term::print_term` can serialise.
-fn build_term(entries: &[ReleaseEntry]) -> Result<Term, ReleasesError> {
-    if entries.is_empty() {
-        return Ok(Term::Nil);
-    }
-
-    let elems = entries
-        .iter()
-        .map(entry_to_term)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Term::List {
-        elements: elems,
-        tail: Box::new(Term::Nil),
-    })
-}
-
-fn entry_to_term(entry: &ReleaseEntry) -> Result<Term, ReleasesError> {
-    let release_atom = atom("release");
-    let name = string_to_charlist(&entry.name);
-    let vsn = string_to_charlist(&entry.vsn);
-    let erts_vsn = string_to_charlist(&entry.erts_vsn);
-    let libs = apps_to_term(&entry.apps)?;
-    let status = atom(entry.status.persisted_str());
-
-    Ok(Term::Tuple(vec![
-        release_atom,
-        name,
-        vsn,
-        erts_vsn,
-        libs,
-        status,
-    ]))
-}
-
-fn apps_to_term(apps: &[AppEntry]) -> Result<Term, ReleasesError> {
-    if apps.is_empty() {
-        return Ok(Term::Nil);
-    }
-    let elems = apps
-        .iter()
-        .map(app_to_term)
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Term::List {
-        elements: elems,
-        tail: Box::new(Term::Nil),
-    })
-}
-
-fn app_to_term(app: &AppEntry) -> Result<Term, ReleasesError> {
-    let name = erly_symbols::Atom::from_utf8(app.name.as_bytes()).map_err(|source| {
-        ReleasesError::InvalidApplicationName {
-            name: app.name.clone(),
-            source,
-        }
-    })?;
-    Ok(Term::Tuple(vec![
-        Term::Atom(name),
-        string_to_charlist(&app.vsn),
-        string_to_charlist(&app.lib_dir),
-    ]))
-}
-
-/// Construct an `Atom` term from a known-valid ASCII string.
-///
-/// Panics if `name` is not a valid Erlang atom; only call with compile-time
-/// constants or values already validated as valid atoms.
-fn atom(name: &str) -> Term {
-    Term::Atom(
-        erly_symbols::Atom::from_utf8(name.as_bytes())
-            .unwrap_or_else(|_| panic!("invalid atom: {name}")),
-    )
-}
-
-/// Encode a Rust `String` as an Erlang charlist (`[Integer]`).
-///
-/// OTP uses charlists for string fields in the RELEASES file (not binaries).
-/// This matches what `io:format("~tp", [String])` would emit for an OTP
-/// string value.
-fn string_to_charlist(s: &str) -> Term {
-    if s.is_empty() {
-        return Term::Nil;
-    }
-    let elems = s
-        .chars()
-        .map(|character| {
-            let codepoint = character as u32;
-            if codepoint <= u8::MAX.into() {
-                Term::SmallInteger(codepoint as u8)
-            } else {
-                Term::Integer(codepoint as i32)
-            }
-        })
-        .collect();
-    Term::List {
-        elements: elems,
-        tail: Box::new(Term::Nil),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -559,76 +393,6 @@ permanent}].\n";
     }
 
     // -----------------------------------------------------------------------
-    // Round-trip: write then read returns identical data
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn round_trip_write_then_read_is_identical() {
-        let dir = tempfile::tempdir().unwrap();
-        // Create the releases/ subdirectory that the path helper expects.
-        let releases_dir = dir.path().join("releases");
-        std::fs::create_dir_all(&releases_dir).unwrap();
-
-        let entries = vec![
-            ReleaseEntry {
-                name: "myapp".to_owned(),
-                vsn: "1.2.3".to_owned(),
-                erts_vsn: "15.0".to_owned(),
-                apps: vec![
-                    AppEntry {
-                        name: "kernel".to_owned(),
-                        vsn: "10.0".to_owned(),
-                        lib_dir: "lib/kernel-10.0".to_owned(),
-                    },
-                    AppEntry {
-                        name: "stdlib".to_owned(),
-                        vsn: "6.0".to_owned(),
-                        lib_dir: "lib/stdlib-6.0".to_owned(),
-                    },
-                ],
-                status: ReleaseStatus::Permanent,
-            },
-            ReleaseEntry {
-                name: "myapp".to_owned(),
-                vsn: "1.2.2".to_owned(),
-                erts_vsn: "15.0".to_owned(),
-                apps: vec![],
-                status: ReleaseStatus::Old,
-            },
-        ];
-
-        Releases::write(dir.path(), &entries).expect("write should succeed");
-        let got = Releases::read(dir.path()).expect("read should succeed");
-        assert_eq!(got, entries, "round-trip must preserve all fields exactly");
-    }
-
-    #[test]
-    fn round_trip_preserves_non_latin1_release_metadata() {
-        let dir = tempfile::tempdir().unwrap();
-        let releases_dir = dir.path().join("releases");
-        std::fs::create_dir_all(&releases_dir).unwrap();
-
-        let entries = vec![ReleaseEntry {
-            name: "acme €".to_owned(),
-            vsn: "版本 1".to_owned(),
-            erts_vsn: "17.0".to_owned(),
-            apps: vec![AppEntry {
-                name: "kernel".to_owned(),
-                vsn: "版本 1".to_owned(),
-                lib_dir: "lib/应用-1".to_owned(),
-            }],
-            status: ReleaseStatus::Permanent,
-        }];
-
-        Releases::write(dir.path(), &entries).expect("write should succeed");
-        let got = Releases::read(dir.path()).expect("read should succeed");
-        assert_eq!(
-            got, entries,
-            "Unicode metadata must preserve its codepoints"
-        );
-    }
-
-    // -----------------------------------------------------------------------
     // Missing file -> empty list (graceful, not an error)
     // -----------------------------------------------------------------------
 
@@ -637,151 +401,6 @@ permanent}].\n";
         let dir = tempfile::tempdir().unwrap();
         let got = Releases::read(dir.path()).expect("missing RELEASES should be Ok");
         assert!(got.is_empty(), "missing RELEASES must return empty list");
-    }
-
-    // -----------------------------------------------------------------------
-    // Write output matches OTP format
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn write_output_starts_with_utf8_comment_and_ends_with_dot() {
-        let dir = tempfile::tempdir().unwrap();
-        let releases_dir = dir.path().join("releases");
-        std::fs::create_dir_all(&releases_dir).unwrap();
-
-        let entries = vec![ReleaseEntry {
-            name: "acme".to_owned(),
-            vsn: "0.1.0".to_owned(),
-            erts_vsn: "13.0".to_owned(),
-            apps: vec![],
-            status: ReleaseStatus::Unpacked,
-        }];
-
-        Releases::write(dir.path(), &entries).unwrap();
-        let raw = std::fs::read_to_string(releases_dir.join("RELEASES")).unwrap();
-        assert!(
-            raw.starts_with("%% coding: utf-8\n"),
-            "file must start with OTP-standard encoding comment"
-        );
-        let trimmed = raw.trim_end();
-        assert!(trimmed.ends_with('.'), "file must end with a full stop");
-    }
-
-    #[test]
-    fn write_encodes_application_names_as_atoms() {
-        let dir = tempfile::tempdir().unwrap();
-        let releases_dir = dir.path().join("releases");
-        std::fs::create_dir_all(&releases_dir).unwrap();
-
-        let entries = vec![ReleaseEntry {
-            name: "acme".to_owned(),
-            vsn: "0.1.0".to_owned(),
-            erts_vsn: "13.0".to_owned(),
-            apps: vec![AppEntry {
-                name: "kernel".to_owned(),
-                vsn: "9.0".to_owned(),
-                lib_dir: "lib/kernel-9.0".to_owned(),
-            }],
-            status: ReleaseStatus::Unpacked,
-        }];
-
-        Releases::write(dir.path(), &entries).unwrap();
-        let raw = std::fs::read_to_string(releases_dir.join("RELEASES")).unwrap();
-        assert!(
-            raw.contains("{kernel,\"9.0\",\"lib/kernel-9.0\"}"),
-            "application name must retain OTP's atom representation: {raw}"
-        );
-    }
-
-    #[test]
-    fn write_rejects_application_names_that_exceed_the_atom_limit() {
-        let dir = tempfile::tempdir().unwrap();
-        let releases_dir = dir.path().join("releases");
-        std::fs::create_dir_all(&releases_dir).unwrap();
-
-        let name = "a".repeat(256);
-        let entries = vec![ReleaseEntry {
-            name: "acme".to_owned(),
-            vsn: "0.1.0".to_owned(),
-            erts_vsn: "13.0".to_owned(),
-            apps: vec![AppEntry {
-                name: name.clone(),
-                vsn: "1".to_owned(),
-                lib_dir: "lib/invalid-1".to_owned(),
-            }],
-            status: ReleaseStatus::Unpacked,
-        }];
-
-        let error = Releases::write(dir.path(), &entries).unwrap_err();
-        assert!(matches!(
-            error,
-            ReleasesError::InvalidApplicationName {
-                name: invalid_name,
-                source: erly_symbols::AtomError::TooLong,
-            } if invalid_name == name
-        ));
-        assert!(
-            !releases_dir.join("RELEASES").exists(),
-            "invalid entries must be rejected before writing"
-        );
-    }
-
-    #[test]
-    fn write_persists_current_status_as_unpacked() {
-        let dir = tempfile::tempdir().unwrap();
-        let releases_dir = dir.path().join("releases");
-        std::fs::create_dir_all(&releases_dir).unwrap();
-
-        let entries = vec![ReleaseEntry {
-            name: "acme".to_owned(),
-            vsn: "0.1.0".to_owned(),
-            erts_vsn: "13.0".to_owned(),
-            apps: vec![],
-            status: ReleaseStatus::Current,
-        }];
-
-        Releases::write(dir.path(), &entries).unwrap();
-        let raw = std::fs::read_to_string(releases_dir.join("RELEASES")).unwrap();
-        assert!(
-            raw.contains(",unpacked}"),
-            "runtime-only current status must not reach disk: {raw}"
-        );
-        assert!(
-            !raw.contains(",current}"),
-            "runtime-only current status must not reach disk: {raw}"
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Status variants round-trip
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn status_variants_round_trip_with_current_persisted_as_unpacked() {
-        let dir = tempfile::tempdir().unwrap();
-        let releases_dir = dir.path().join("releases");
-        std::fs::create_dir_all(&releases_dir).unwrap();
-
-        for (status, expected) in [
-            (ReleaseStatus::Unpacked, ReleaseStatus::Unpacked),
-            (ReleaseStatus::Current, ReleaseStatus::Unpacked),
-            (ReleaseStatus::Permanent, ReleaseStatus::Permanent),
-            (ReleaseStatus::Old, ReleaseStatus::Old),
-        ] {
-            let entries = vec![ReleaseEntry {
-                name: "test".to_owned(),
-                vsn: "0.0.1".to_owned(),
-                erts_vsn: "14.0".to_owned(),
-                apps: vec![],
-                status: status.clone(),
-            }];
-            Releases::write(dir.path(), &entries).unwrap();
-            let got = Releases::read(dir.path()).unwrap();
-            assert_eq!(
-                got[0].status, expected,
-                "status {status} must persist as {expected}"
-            );
-        }
     }
 
     // -----------------------------------------------------------------------

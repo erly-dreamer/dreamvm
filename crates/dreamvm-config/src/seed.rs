@@ -195,10 +195,9 @@ pub fn extract_kernel_sync_nodes(config: &SysConfig) -> Result<crate::SyncNodesC
 ///
 /// The OTP `sync_nodes_optional`/`sync_nodes_mandatory` values are lists of
 /// node-name atoms: `['n1@host', 'n2@host']`. OTP validates only `is_list/1`
-/// (`get_sync_mandatory_nodes/0`); a non-list value is a `badopt`. It does
-/// *not* validate element atom-ness, so neither do we: non-atom elements are
-/// skipped (an improper list or stray non-atom would be a user error OTP
-/// tolerates here, since the list is only consumed later by `net_adm:ping`).
+/// (`get_sync_mandatory_nodes/0`); a non-list value is a `badopt`. Current native
+/// extraction skips non-atoms and ignores improper tails. OTP's later barrier
+/// instead consumes every element and can fail on either malformed shape.
 fn extract_node_list(term: &erly_etf::Term, key: &'static str) -> Result<Vec<String>, BadSyncOpt> {
     use erly_etf::Term as T;
     match term {
@@ -241,9 +240,8 @@ fn extract_timeout(term: &erly_etf::Term) -> Result<Option<u64>, BadSyncOpt> {
         T::Integer(n) if *n > 0 => Ok(Some(u64::from(n.unsigned_abs()))),
         T::BigInt(bi) => {
             // A positive BigInt is a very large but valid timeout; OTP allows
-            // arbitrary-precision integers. Cap at u64::MAX (a timeout beyond
-            // ~5e11 years is effectively infinity). A non-positive BigInt is a
-            // badopt (OTP requires T > 0).
+            // arbitrary-precision integers. Cap at u64::MAX. A non-positive
+            // BigInt is a badopt (OTP requires T > 0).
             use erly_etf::Sign;
             if bi.sign == Sign::Negative || bi.digits.iter().all(|&b| b == 0) {
                 Err(badopt())

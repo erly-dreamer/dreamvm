@@ -51,10 +51,9 @@
 //!
 //! # OTP compatibility formats
 //!
-//! For releases already shaped around OTP's launcher, this crate also parses
-//! the formats `erl` consumes: [`load_vm_args`] reads `vm.args` (expanding
-//! nested `-args_file`), [`load_sys_config`] reads `sys.config` (expanding
-//! `{config, Path}` and string includes), and the `collect_*` helpers turn
+//! For releases already shaped around OTP's launcher, this crate consumes
+//! parsed `vm.args`, `sys.config` and `.app` resources. The CLI owns file
+//! loading and include expansion using `erly-config`'s parsers. The `collect_*` helpers turn
 //! `sys.config` and `.app` environment entries into the tuples the boot path
 //! inserts into `ac_tab`. OTP's `application_controller` owns that table and
 //! the application environment API; this crate only prepares the initial
@@ -67,8 +66,9 @@
 //! - [`EnvOverrides::from_env`] reads and validates recognized environment
 //!   variables.
 //! - [`CliOverrides`] / [`VmFlags`] carry CLI and `vm.args` values.
-//! - [`load_vm_args`] / [`load_sys_config`] load OTP-format files with include
-//!   expansion.
+//! - [`collect_env_tuples_from_sys_config`] / [`collect_env_tuples_from_app`]
+//!   prepare the initial OTP application environment.
+//! - [`Releases::read`] reads the installed-release registry.
 //!
 //! # Related crates
 //!
@@ -77,16 +77,16 @@
 //! - `dreamvm-cli` is the composition root that calls `resolve` and threads
 //!   the result into the VM boot path.
 //! - `erly-config`, `erly-app-resource`, and `erly-erl-term` provide the
-//!   sans-io parsers for the OTP formats this crate loads.
+//!   sans-io parsers for the OTP formats this crate consumes.
 //!
 //! # Runtime stance
 //!
 //! Synchronous and almost entirely sans-I/O. [`DreamToml::parse`] and the
 //! `collect_*` helpers perform no file I/O; callers read the bytes and pass
-//! them in. The I/O-aware loaders ([`load_vm_args`], [`load_sys_config`],
-//! [`Releases::read`]) are confined to where the OTP format itself includes
-//! other files. No async runtime is used: parsing and resolution happen once
-//! during VM startup.
+//! them in. [`Releases::read`], [`read_hosts_erlang`] and [`read_memory_limit`]
+//! provide synchronous filesystem discovery. The CLI owns configuration file
+//! and descriptor loading. No async runtime is used: parsing and resolution
+//! happen once during VM startup.
 
 #![forbid(unsafe_code)]
 
@@ -94,9 +94,7 @@ mod cgroup;
 mod hosts_erlang;
 mod releases;
 mod seed;
-mod sys_config_include;
 mod vm_args;
-mod vm_args_include;
 mod vm_config;
 
 pub use cgroup::{
@@ -108,12 +106,10 @@ pub use seed::{
     BadSyncOpt, EnvTuple, collect_env_tuples_from_app, collect_env_tuples_from_sys_config,
     extract_kernel_sync_nodes,
 };
-pub use sys_config_include::{SysConfigIncludeError, load_sys_config};
 pub use vm_args::{
-    RECOGNIZED_VM_FLAGS, parse_scheduler_arg, parse_vm_flags, parse_vm_flags_checked,
-    report_unrecognized_vm_flags, resolve_epmd_module, validate_mode_flag, vm_arg_value,
+    parse_scheduler_arg, parse_vm_flags, parse_vm_flags_checked, report_unrecognized_vm_flags,
+    resolve_epmd_module, validate_mode_flag, vm_arg_value,
 };
-pub use vm_args_include::{VmArgsIncludeError, load_vm_args};
 pub use vm_config::{
     BareNameHostError, BootConfig, BootMode, BootTable, BreakMode, CliOverrides, CodeTable,
     ConfigError, CookieMode, CrashdumpConfig, CrashdumpFormat, CrashdumpTable, DistConfig,

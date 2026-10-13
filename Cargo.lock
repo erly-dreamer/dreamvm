@@ -1150,7 +1150,6 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-bif-zstd",
  "dreamvm-code-server",
- "dreamvm-config",
  "dreamvm-error",
  "dreamvm-etf",
  "dreamvm-ets",
