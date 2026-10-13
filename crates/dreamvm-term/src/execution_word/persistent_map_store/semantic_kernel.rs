@@ -167,6 +167,10 @@ where
         )
     }
 
+    fn reserve_seen(&mut self, additional: usize) -> Result<(), PersistentMapRejection> {
+        self.budget
+            .reserve_table(&mut self.seen, additional, "semantic equality visits")
+    }
 }
 
 pub(in crate::execution_word) fn semantic_equal_with<Left, Right>(
@@ -224,14 +228,21 @@ where
     let mut equal = true;
 
     while let Some(task) = scratch.stack.pop() {
-        let EqualityTask::Values(left_value, right_value) = task;
+        let EqualityTask::Values(left_value, right_value) = task else {
+            let EqualityTask::Finish(left_object, right_object) = task else {
+                unreachable!()
+            };
+            scratch
+                .seen
+                .insert((left_object, right_object), EqualityVisit::Done);
+            continue;
+        };
         work.exact_comparisons = work
             .exact_comparisons
             .checked_add(1)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
-        // Audit spike: canonical immutable values admit an ordinary frontier
-        // traversal. Bound this diagnostic before returning to the original
-        // yielding path; cycle diagnostics and shared DAG costs are unqualified.
+        // Bound the audit's scalar spine counterfactual. Canonical production
+        // integration still needs its original resumable work and cycle laws.
         if work.exact_comparisons > 1_000_000 {
             return Err(PersistentMapRejection::SemanticContract {
                 message: "audit borrowed equality exceeds its work bound",
@@ -259,6 +270,43 @@ where
                     equal = false;
                     break;
                 }
+                // Follow scalar-headed cons tails without a completion frame
+                // and memo entry for each cell. Branching and compound-headed
+                // values keep the ordinary shared-DAG memo below.
+                if matches!(left_header, SemanticObjectHeader::Cons)
+                    && matches!(right_header, SemanticObjectHeader::Cons)
+                {
+                    let left_head = left_source.object_field_value(left_object, 0)?;
+                    let right_head = right_source.object_field_value(right_object, 0)?;
+                    if let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) =
+                        (left_head, right_head)
+                    {
+                        if !scalar_equal_with(&left, &right, relation) {
+                            equal = false;
+                            break;
+                        }
+                        work.object_visits += 2;
+                        work.field_visits += 4;
+                        work.exact_comparisons += 1;
+                        scratch.reserve_stack(1, false)?;
+                        scratch.stack.push(EqualityTask::Values(
+                            left_source.object_field_value(left_object, 1)?,
+                            right_source.object_field_value(right_object, 1)?,
+                        ));
+                        continue;
+                    }
+                }
+                let pair = (left_object, right_object);
+                match scratch.seen.get(&pair).copied() {
+                    Some(EqualityVisit::Visiting) => {
+                        return Err(PersistentMapRejection::CyclicFragmentGraph);
+                    }
+                    Some(EqualityVisit::Done) => continue,
+                    None => {
+                        scratch.reserve_seen(1)?;
+                        scratch.seen.insert(pair, EqualityVisit::Visiting);
+                    }
+                }
                 let arity = left_header.value_count();
                 if arity != right_header.value_count() {
                     return Err(PersistentMapRejection::InvalidFragmentProjection);
@@ -276,7 +324,15 @@ where
                             .ok_or(PersistentMapRejection::CounterOverflow)?,
                     )
                     .ok_or(PersistentMapRejection::CounterOverflow)?;
-                scratch.reserve_stack(arity, false)?;
+                scratch.reserve_stack(
+                    arity
+                        .checked_add(1)
+                        .ok_or(PersistentMapRejection::CounterOverflow)?,
+                    false,
+                )?;
+                scratch
+                    .stack
+                    .push(EqualityTask::Finish(left_object, right_object));
                 for index in (0..arity).rev() {
                     scratch.stack.push(EqualityTask::Values(
                         left_source.object_field_value(left_object, index)?,

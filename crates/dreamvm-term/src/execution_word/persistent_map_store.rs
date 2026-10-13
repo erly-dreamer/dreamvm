@@ -6591,6 +6591,7 @@ enum EqualityTask<'left, 'right, LeftObject, RightObject> {
         SemanticValue<'left, LeftObject>,
         SemanticValue<'right, RightObject>,
     ),
+    Finish(LeftObject, RightObject),
 }
 
 #[derive(Clone, Copy)]
