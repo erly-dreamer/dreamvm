@@ -305,7 +305,7 @@ fn confirmed_handle_charges_directly_through_resizes_and_conversion() {
     values.extend(0_u64..17);
     assert_eq!(account.live_bytes(), 32 * size_of::<u64>());
     assert!(
-        GLOBAL.index.account(values.as_ptr().addr()).is_none(),
+        !GLOBAL.index.tracks(values.as_ptr().addr()),
         "direct blocks have no index entry"
     );
     let boxed = values.into_boxed_slice();

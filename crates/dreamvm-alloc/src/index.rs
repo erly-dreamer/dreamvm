@@ -131,10 +131,9 @@ impl Index {
         }
     }
 
-    pub(crate) fn account(&self, address: usize) -> Option<Account> {
-        self.shard(address)
-            .get(&address)
-            .map(|entry| entry.account.clone())
+    #[cfg(test)]
+    pub(crate) fn tracks(&self, address: usize) -> bool {
+        self.shard(address).contains_key(&address)
     }
 
     pub(crate) fn observes(&self, address: usize, account: &Account, bytes: usize) -> bool {

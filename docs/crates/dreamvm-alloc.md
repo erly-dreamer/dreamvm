@@ -56,10 +56,20 @@ shut down still release correctly.
   duplicate key on insert aborts, because it means that rule was broken.
 - The index map allocates from `System` directly, so it never re-enters the
   observing allocator while holding a shard lock.
-- A refused allocation frees only the block it just obtained. A refused resize
-  leaves the original block, its bytes, and its charge untouched.
+- Resizes stay in the backend's own `realloc`; the charge moves by the size
+  difference. A tracked block's entry leaves the index before the backend
+  resizes it, because a moved block's old address can be reused at once. If
+  the index cannot take the entry back, the block continues untracked with its
+  charge released: the count is low but balanced.
+- A refused allocation frees only the block it just obtained. A resize the
+  backend refuses leaves the original block, its bytes, and its charge
+  untouched.
+- Each thread charges its own cache-padded stripe of an account, so threads
+  allocating in one category do not contend on one cache line. A block may be
+  released on a different stripe than it was charged to, so only the sum of
+  stripes is meaningful; a snapshot that races a charge and its release can
+  read a negative sum and reports it as zero.
 - Counters cannot overflow: they sum the sizes of live, disjoint allocations.
-  A release larger than its counter means bookkeeping is broken and aborts.
 - Entering a scope never allocates. Freeing never reads the thread-local
   scope, so it works during thread teardown. Entering a scope after the
   thread-local has been destroyed is treated as "no scope".
