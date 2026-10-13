@@ -72,10 +72,6 @@ authority. `dreamvm-ir` may share the source image and extend its own complete
 portable image, but runtime qualification, storage, and generation lifetime
 belong above this crate.
 
-Atom operands use one-based wire indices while the public atom vector is
-zero-based. `ModuleRepr::atom_at` is the safe bridge between those conventions:
-index zero and out-of-range indices return `None`.
-
 The public representation owns its data. Callers may drop the source bytes as
 soon as parsing returns.
 

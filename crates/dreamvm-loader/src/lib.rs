@@ -273,18 +273,6 @@ pub struct ModuleRepr {
 }
 
 impl ModuleRepr {
-    /// Returns the atom at the given 1-based wire index (the index used in
-    /// `.beam` bytecode operands), or `None` if out of range.
-    ///
-    /// Wire index 0 is reserved by BEAM and never points to an atom;
-    /// `atom_at(0)` returns `None`.
-    pub fn atom_at(&self, wire_idx: u32) -> Option<&Atom> {
-        if wire_idx == 0 {
-            return None;
-        }
-        self.atoms.get((wire_idx - 1) as usize)
-    }
-
     /// Project the metadata that remains necessary after IR lowering.
     ///
     /// OTP's compiler removes the source `on_load` attribute and inserts an
@@ -895,43 +883,6 @@ mod tests {
         let bytes = b"NOTB12345678";
         let fmt_err = parse_beam(bytes).unwrap_err();
         assert!(!fmt_err.to_string().is_empty());
-    }
-
-    // -----------------------------------------------------------------------
-    // ModuleRepr::atom_at tests
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn atom_at_zero_returns_none() {
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let module = parse_beam(bytes).expect("factorial.beam must parse cleanly");
-        assert!(
-            module.atom_at(0).is_none(),
-            "wire index 0 is reserved and must return None"
-        );
-    }
-
-    #[test]
-    fn atom_at_one_returns_module_name() {
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let module = parse_beam(bytes).expect("factorial.beam must parse cleanly");
-        let atom = module.atom_at(1).expect("wire index 1 must be present");
-        assert_eq!(
-            atom.as_str(),
-            "factorial",
-            "atom at wire index 1 must be the module name"
-        );
-    }
-
-    #[test]
-    fn atom_at_out_of_range_returns_none() {
-        let bytes = dreamvm_test_fixtures::fixture_bytes("factorial");
-        let module = parse_beam(bytes).expect("factorial.beam must parse cleanly");
-        let out_of_range = module.atoms.len() as u32 + 1;
-        assert!(
-            module.atom_at(out_of_range).is_none(),
-            "out-of-range wire index must return None"
-        );
     }
 
     // -----------------------------------------------------------------------
