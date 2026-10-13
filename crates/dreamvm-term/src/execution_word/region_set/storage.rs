@@ -14601,22 +14601,19 @@ impl RegionSetTermRef<'_> {
             .map_err(map_live_semantic_rejection)
     }
 
-    /// Audit prototype: project an immediate-key map field into a slot.
+    /// Audit prototype: project an immediate-key flat-map field into a slot.
     ///
-    /// `None` declines an unsupported value or a wide collision/flat map. A
+    /// `None` declines another map representation or a wide flat map. A
     /// missing key returns `Some(false)` without changing the output.
     ///
     /// # Errors
     /// Returns the ordinary resident projection rejection for malformed data.
     #[doc(hidden)]
-    pub fn project_immediate_map_field_into(
+    pub fn project_immediate_flat_map_field_into(
         &self,
         key: &RegionSetExactImmediate,
         output: &mut ExecutionWord,
     ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
-        if let Some(map) = self.owner.map_update_hamt_descriptor(self.word) {
-            return self.project_immediate_hamt_field_into(map, key, output);
-        }
         // The general descriptor projector intentionally rejects HAMT store
         // descriptors. Decline those before entering the resident view route.
         if self.owner.map_update_flat_descriptor(self.word).is_none() {
@@ -14652,122 +14649,6 @@ impl RegionSetTermRef<'_> {
                     *output = value;
                     return Ok(Some(true));
                 }
-            }
-            Ok(Some(false))
-        })
-    }
-
-    fn project_immediate_hamt_field_into(
-        &self,
-        map: &HamtDescriptor,
-        key: &RegionSetExactImmediate,
-        output: &mut ExecutionWord,
-    ) -> Result<Option<bool>, RegionSetTermProjectionRejection> {
-        let scalar = match key {
-            RegionSetExactImmediate::Small(value) => SemanticScalar::Small(
-                CanonicalSmall::new(*value).map_err(map_live_semantic_rejection)?,
-            ),
-            RegionSetExactImmediate::Atom(atom) => SemanticScalar::Atom(atom.as_str()),
-            RegionSetExactImmediate::Nil => SemanticScalar::Nil,
-        };
-        let hash = MapKeyHash64::from_raw(
-            hash_scalar(&FixedMapKeyState, &scalar, &mut SemanticWork::default())
-                .map_err(map_live_semantic_rejection)?,
-        );
-        let malformed = || RegionSetTermProjectionRejection::OwnerStorageMalformed;
-        let inline_matches = |stored: &PortableImmediate| match key {
-            RegionSetExactImmediate::Small(value) => stored.as_small() == Some(*value),
-            RegionSetExactImmediate::Atom(atom) => stored.as_atom() == Some(atom),
-            RegionSetExactImmediate::Nil => stored.is_nil(),
-        };
-        self.with_published_source(|source| {
-            let route = map
-                .origins
-                .map
-                .prepare_query_route(hash)
-                .map_err(|_| malformed())?;
-            if route.candidate_count() > 32 {
-                return Ok(None);
-            }
-            for index in 0..route.candidate_count() {
-                let candidate = route
-                    .candidate(index)
-                    .map_err(|_| malformed())?
-                    .ok_or_else(malformed)?;
-                let key_origin = source
-                    .qualify_resident_map_origin(
-                        map,
-                        *candidate.key(),
-                        ResidentMapOriginRole::Key,
-                        RelocationWordLocation::Root(0),
-                    )
-                    .map_err(|_| malformed())?;
-                let stored_key = key_origin
-                    .descriptor
-                    .child(key_origin.offset)
-                    .ok_or_else(malformed)?;
-                let view = RegionSetTermRef {
-                    owner: self.owner,
-                    word: stored_key,
-                    source: Some(source),
-                    _thread_bound: PhantomData,
-                };
-                let matched = match key {
-                    RegionSetExactImmediate::Small(value) => view.as_small() == Some(*value),
-                    RegionSetExactImmediate::Atom(atom) => view.as_atom()?.as_ref() == Some(atom),
-                    RegionSetExactImmediate::Nil => view.is_nil(),
-                };
-                if matched {
-                    let value_origin = source
-                        .qualify_resident_map_origin(
-                            map,
-                            *candidate.value(),
-                            ResidentMapOriginRole::Value,
-                            RelocationWordLocation::Root(0),
-                        )
-                        .map_err(|_| malformed())?;
-                    let value = value_origin
-                        .descriptor
-                        .child(value_origin.offset)
-                        .ok_or_else(malformed)?;
-                    let decoded = value.decode().map_err(|_| malformed())?;
-                    self.owner
-                        .validate_decoded_owner_term_in_source(decoded, Some(source))
-                        .map_err(|_| malformed())?;
-                    *output = value;
-                    return Ok(Some(true));
-                }
-            }
-            let route = map
-                .store
-                .prepare_map_update_query_route(hash)
-                .map_err(map_live_semantic_rejection)?;
-            if route.candidate_count() > 32 {
-                return Ok(None);
-            }
-            for index in 0..route.candidate_count() {
-                let stored_key = route
-                    .candidate_key(index)
-                    .map_err(map_live_semantic_rejection)?;
-                if !stored_key.as_inline().is_some_and(inline_matches) {
-                    continue;
-                }
-                let value = route
-                    .candidate_value(index)
-                    .map_err(map_live_semantic_rejection)?;
-                let Some(value) = value.as_inline() else {
-                    return Ok(None);
-                };
-                *output = if let Some(value) = value.as_small() {
-                    ExecutionWord::small(value).map_err(|_| malformed())?
-                } else if let Some(atom) = value.as_atom() {
-                    let index =
-                        crate::atom_registry::try_intern_atom(atom).map_err(|_| malformed())?;
-                    ExecutionWord::atom(index.index()).map_err(|_| malformed())?
-                } else {
-                    ExecutionWord::nil()
-                };
-                return Ok(Some(true));
             }
             Ok(Some(false))
         })
