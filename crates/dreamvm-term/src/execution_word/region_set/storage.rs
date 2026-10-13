@@ -14626,6 +14626,15 @@ impl RegionSetTermRef<'_> {
         if map.order != FlatMapPhysicalOrder::CanonicalAtBuild {
             return Ok(None);
         }
+        let requested_atom_index = match key {
+            RegionSetExactImmediate::Atom(atom) => {
+                let Ok(atom) = crate::atom_registry::try_intern_atom(atom) else {
+                    return Ok(None);
+                };
+                Some(atom.index())
+            }
+            _ => None,
+        };
         self.with_published_source(|source| {
             let semantic =
                 LiveRegionSemanticSource::from_open_source(self.owner, source, self.word)
@@ -14648,7 +14657,13 @@ impl RegionSetTermRef<'_> {
                     source: Some(source),
                     _thread_bound: PhantomData,
                 };
-                let order = if let (Some(value), RegionSetExactImmediate::Small(requested)) =
+                // FlatMapKeyOrder uses registry indices for atoms, as does the
+                // canonical producer. Semantic name order is a different order.
+                let order = if let (Ok(DecodedExecutionWord::Atom(stored)), Some(requested)) =
+                    (pair[0].decode(), requested_atom_index)
+                {
+                    stored.cmp(&requested)
+                } else if let (Some(value), RegionSetExactImmediate::Small(requested)) =
                     (entry.as_small(), key)
                 {
                     value.cmp(requested)
