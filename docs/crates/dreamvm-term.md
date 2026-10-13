@@ -1,5 +1,12 @@
 # `dreamvm-term`
 
+Opaque resident match contexts share one checked cursor position across their
+aliases, matching OTP's internal bit-syntax state. Position updates change only
+that scalar inside the original record; source edges, checked ends, descriptor
+extent and backing custody stay the same. VM consumers update it after their
+complete result is ready. Public context builders still create independent
+snapshots and preserve the source cursor.
+
 Activated literal selections expose signed small integers without constructing
 a general term view for inline storage. The original activation owns the
 selection, canonical Small validation remains in the projection, and compound

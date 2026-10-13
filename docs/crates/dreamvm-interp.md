@@ -127,10 +127,14 @@ the canonical small integer range. It reads the source before writing an
 aliased destination. Larger positions and activated operands retain the
 canonical selected build path; no context cursor is mutated.
 
-A successful binary-match result with an unchanged validated context cursor
-selects its admitted original context root in the same atomic result cohort.
-Plain binary sources and changed cursors still construct a context through the
-qualified source-rooted builder. Source preparation and retirement are unchanged.
+A successful binary-match result selects its admitted original context root
+and updates its shared cursor only after the complete result cohort is ready.
+Mismatch and preparation refusal leave the cursor unchanged. Plain binary
+sources still construct a context through the qualified source-rooted builder.
+The Rust snapshot builder keeps its independent, immutable source contract.
+Running `BsMatch` with an existing context and small-integer outputs uses the
+same evaluator and publishes checked scalar words into its preadmitted slots
+without a heap build. Other outputs retain the canonical build transaction.
 
 Starting a match from a qualified resident context copies that original word
 to the destination without resetting its cursor, as OTP does. Plain binary and

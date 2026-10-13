@@ -38732,7 +38732,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         let terminal =
                             if request.target() == dreamvm_interp::ResidentBifTarget::BinaryMatch {
                                 task.interp
-                                    .finish_resident_binary_match_build(target, built)
+                                    .finish_resident_binary_match_build(target, built, heap_scope)
                             } else {
                                 task.interp
                                     .finish_resident_stateless_bif_return_build(target, built)

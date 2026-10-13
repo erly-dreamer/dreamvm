@@ -16733,6 +16733,7 @@ struct ResidentBinaryMatchAnswer {
     operation: ResidentBinaryMatchOperation,
     input_count: usize,
     destinations: Box<[Register]>,
+    cursor_update: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -17247,13 +17248,40 @@ impl ResidentDataConstructionAnswer {
     }
 }
 
+struct EvaluatedResidentBinaryMatch {
+    source: PreparedResidentBinaryMatchSource,
+    values: smallvec::SmallVec<[PreparedResidentBinaryMatchValue; 4]>,
+    include_context: bool,
+}
+
 #[allow(
     clippy::large_enum_variant,
     reason = "binary match preparation transfers its retained plan without another allocation"
 )]
 enum PreparedResidentBinaryMatchPlan {
-    Matched(dreamvm_term::PreparedTermBuildCohortPlan),
+    Matched {
+        plan: dreamvm_term::PreparedTermBuildCohortPlan,
+        cursor_update: Option<u64>,
+    },
     Mismatch,
+}
+
+fn publish_vm_match_cursor(
+    heap: &dreamvm_process::ProcessTermContext<'_>,
+    context: ProcessWord,
+    position: u64,
+) -> Result<(), ResidentStatelessBifFailure> {
+    let updated = heap
+        .with_term_read_loan(|loan| {
+            loan.with_term_ref(context, |term| term.set_binary_match_position(position))
+        })
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    if updated {
+        Ok(())
+    } else {
+        Err(ResidentStatelessBifFailure::TerminalInstall)
+    }
 }
 
 impl ResidentBinaryMatchAnswer {
@@ -17326,9 +17354,23 @@ impl ResidentBinaryMatchAnswer {
         arguments: &[ProcessWord],
         owner: &ExecutionModuleDispatchBorrow,
         resume_ip: usize,
-        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+        scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
         source: Option<PreparedResidentBinaryMatchSource>,
     ) -> Result<PreparedResidentBinaryMatchPlan, ResidentStatelessBifFailure> {
+        match self.evaluate_from_source(arguments, owner, resume_ip, scope, source)? {
+            Some(evaluated) => self.plan_from_evaluation(evaluated),
+            None => Ok(PreparedResidentBinaryMatchPlan::Mismatch),
+        }
+    }
+
+    fn evaluate_from_source(
+        &self,
+        arguments: &[ProcessWord],
+        owner: &ExecutionModuleDispatchBorrow,
+        resume_ip: usize,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+        source: Option<PreparedResidentBinaryMatchSource>,
+    ) -> Result<Option<EvaluatedResidentBinaryMatch>, ResidentStatelessBifFailure> {
         if arguments.len() < self.input_count
             || self.destinations.is_empty()
             || arguments.len() != self.input_count + self.destinations.len()
@@ -17337,7 +17379,7 @@ impl ResidentBinaryMatchAnswer {
         }
         let Some(mut source) = source else {
             return if matches!(self.operation, ResidentBinaryMatchOperation::Start) {
-                Ok(PreparedResidentBinaryMatchPlan::Mismatch)
+                Ok(None)
             } else {
                 Err(ResidentStatelessBifFailure::Dispatch)
             };
@@ -17390,22 +17432,22 @@ impl ResidentBinaryMatchAnswer {
                     *unit,
                 )?
                 else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 if !source.skip(bits) {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 }
                 true
             }
             ResidentBinaryMatchOperation::TestTail { bits } => {
                 if source.bits_remaining() != *bits {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 }
                 true
             }
             ResidentBinaryMatchOperation::MatchString { bits, bytes } => {
                 if !source.match_bytes(u64::from(*bits), bytes) {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 }
                 true
             }
@@ -17421,12 +17463,12 @@ impl ResidentBinaryMatchAnswer {
                         *unit,
                     )?
                     else {
-                        return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                        return Ok(None);
                     };
                     bits
                 };
                 let Some(value) = source.get_binary(bits, true) else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 values.push(value);
                 true
@@ -17440,10 +17482,10 @@ impl ResidentBinaryMatchAnswer {
                     *unit,
                 )?
                 else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 let Some(value) = source.get_integer(bits, Self::flags(*flags)) else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 values.push(value);
                 true
@@ -17455,50 +17497,50 @@ impl ResidentBinaryMatchAnswer {
                     *unit,
                 )?
                 else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 let Some(value) = source.get_float(bits, Self::flags(*flags)) else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 values.push(value);
                 true
             }
             ResidentBinaryMatchOperation::GetUtf8 => {
                 let Some(value) = source.get_utf8() else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 values.push(value);
                 true
             }
             ResidentBinaryMatchOperation::SkipUtf8 => {
                 if source.get_utf8().is_none() {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 }
                 true
             }
             ResidentBinaryMatchOperation::GetUtf16 { flags } => {
                 let Some(value) = source.get_utf16(Self::flags(*flags)) else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 values.push(value);
                 true
             }
             ResidentBinaryMatchOperation::SkipUtf16 { flags } => {
                 if source.get_utf16(Self::flags(*flags)).is_none() {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 }
                 true
             }
             ResidentBinaryMatchOperation::GetUtf32 { flags } => {
                 let Some(value) = source.get_utf32(Self::flags(*flags)) else {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 };
                 values.push(value);
                 true
             }
             ResidentBinaryMatchOperation::SkipUtf32 { flags } => {
                 if source.get_utf32(Self::flags(*flags)).is_none() {
-                    return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                    return Ok(None);
                 }
                 true
             }
@@ -17568,7 +17610,7 @@ impl ResidentBinaryMatchAnswer {
                             .is_some(),
                     };
                     if !matched {
-                        return Ok(PreparedResidentBinaryMatchPlan::Mismatch);
+                        return Ok(None);
                     }
                 }
                 true
@@ -17578,8 +17620,27 @@ impl ResidentBinaryMatchAnswer {
         if values.len() != expected {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
-        // The original argument qualifies immutable match views after any
-        // moving build. Prepared cursor/range scalars do not grant alias rights.
+        Ok(Some(EvaluatedResidentBinaryMatch {
+            source,
+            values,
+            include_context,
+        }))
+    }
+
+    fn plan_from_evaluation(
+        &self,
+        evaluated: EvaluatedResidentBinaryMatch,
+    ) -> Result<PreparedResidentBinaryMatchPlan, ResidentStatelessBifFailure> {
+        let EvaluatedResidentBinaryMatch {
+            source,
+            values,
+            include_context,
+        } = evaluated;
+        let reuse_context = include_context && source.has_original_context_cursor();
+        let cursor_update = (reuse_context && !source.has_unchanged_context_cursor())
+            .then_some(source.bit_position());
+        // Context aliases keep their original root. Mutation waits until the
+        // complete result cohort is installed; snapshot builders stay immutable.
         let plan = dreamvm_term::PreparedTermBuildCohortPlan::build(1, move |builder, roots| {
             if roots.len() != 1 {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -17592,7 +17653,7 @@ impl ResidentBinaryMatchAnswer {
                 let root = roots
                     .get(0)
                     .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                fields.push(if source.has_unchanged_context_cursor() {
+                fields.push(if reuse_context {
                     builder.existing(root)?
                 } else {
                     builder.binary_match_context_from_root(root, &source)?
@@ -17612,7 +17673,10 @@ impl ResidentBinaryMatchAnswer {
             builder.select_cohort_results(&fields)
         })
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        Ok(PreparedResidentBinaryMatchPlan::Matched(plan))
+        Ok(PreparedResidentBinaryMatchPlan::Matched {
+            plan,
+            cursor_update,
+        })
     }
 }
 
@@ -32334,6 +32398,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 },
                 input_count: 1,
                 destinations: destinations.into_boxed_slice(),
+                cursor_update: None,
             };
             Ok::<_, InterpError>((generation, answer, arguments, prepared_destinations))
         })() {
@@ -32345,25 +32410,80 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 return Err(error);
             }
         };
+        let mut cursor_update = None;
+        let mut scalar_completion = None;
         let attempt = heap
             .try_binary_match_source_tail_build(
                 lease,
                 arguments[0],
                 |source| -> Result<_, ResidentStatelessBifFailure> {
                     let source = source.map_err(|_| ResidentStatelessBifFailure::Dispatch)?;
-                    match answer.prepare_plan_from_source(
+                    let Some(evaluated) = answer.evaluate_from_source(
                         &arguments,
                         owner,
                         request.resume_ip,
                         None,
                         source,
-                    )? {
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    if evaluated.include_context
+                        && evaluated.source.has_original_context_cursor()
+                        && evaluated.values.iter().all(|value| {
+                            matches!(value, PreparedResidentBinaryMatchValue::Small(_))
+                        })
+                    {
+                        scalar_completion = Some(evaluated);
+                        return Ok(None);
+                    }
+                    match answer.plan_from_evaluation(evaluated)? {
                         PreparedResidentBinaryMatchPlan::Mismatch => Ok(None),
-                        PreparedResidentBinaryMatchPlan::Matched(plan) => Ok(Some(plan)),
+                        PreparedResidentBinaryMatchPlan::Matched {
+                            plan,
+                            cursor_update: update,
+                        } => {
+                            cursor_update = update;
+                            Ok(Some(plan))
+                        }
                     }
                 },
             )
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)??;
+        if let Some(evaluated) = scalar_completion {
+            let mut words = smallvec::SmallVec::<[ProcessWord; 4]>::new();
+            words
+                .try_reserve_exact(evaluated.values.len())
+                .map_err(|_| ResidentStatelessBifFailure::HolderAllocation)?;
+            for value in &evaluated.values {
+                let PreparedResidentBinaryMatchValue::Small(value) = value else {
+                    unreachable!("the scalar completion admitted only small values");
+                };
+                words.push(
+                    heap.small_word(*value)
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
+                );
+            }
+            if !evaluated.source.has_unchanged_context_cursor() {
+                publish_vm_match_cursor(heap, arguments[0], evaluated.source.bit_position())?;
+            }
+            let mut destinations = prepared_destinations.into_iter();
+            *self.prepared_operand_destination_slot(
+                destinations
+                    .next()
+                    .expect("the context destination is admitted"),
+            ) = arguments[0];
+            for (word, destination) in words.into_iter().zip(destinations) {
+                *self.prepared_operand_destination_slot(destination) = word;
+            }
+            self.next_resident_stateless_bif_generation = generation
+                .get()
+                .checked_add(1)
+                .and_then(core::num::NonZeroU64::new);
+            self.fcalls = self.fcalls.saturating_sub(opcode_debit as i32);
+            self.ip += 1;
+            return Ok(None);
+        }
         let Some(attempt) = attempt else {
             self.next_resident_stateless_bif_generation = generation
                 .get()
@@ -32384,6 +32504,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 let outputs = built
                     .into_cohort()
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                if let Some(position) = cursor_update {
+                    publish_vm_match_cursor(heap, arguments[0], position)?;
+                }
                 for (output, destination) in outputs.into_values().zip(prepared_destinations) {
                     output.publish_into(self.prepared_operand_destination_slot(destination));
                 }
@@ -32510,6 +32633,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             operation,
             input_count: inputs.len(),
             destinations: destinations.into_boxed_slice(),
+            cursor_update: None,
         };
         let operands = (0..total).map(|ordinal| {
             if ordinal < inputs.len() {
@@ -45177,7 +45301,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                         holder.resume_ip,
                         scope,
                     )? {
-                        PreparedResidentBinaryMatchPlan::Matched(plan) => {
+                        PreparedResidentBinaryMatchPlan::Matched {
+                            plan,
+                            cursor_update,
+                        } => {
+                            holder
+                                .binary_match
+                                .as_mut()
+                                .expect("validated binary-match answer remains installed")
+                                .cursor_update = cursor_update;
                             let mut arguments = Vec::new();
                             arguments
                                 .try_reserve_exact(1)
@@ -47737,6 +47869,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         target: PreparedResidentStatelessBifTarget,
         result: dreamvm_gc::ProcessBuiltTerm,
+        heap: &mut dreamvm_gc::ProcessTermScope<'_>,
     ) -> Result<(), ResidentStatelessBifFailure> {
         let current_ip = self.ip;
         let holder = self
@@ -47765,8 +47898,15 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let result = result
             .into_cohort()
             .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        for (result, output) in result.into_values().zip(outputs) {
+        for (result, output) in result.into_values().zip(outputs.iter_mut()) {
             result.publish_into(output);
+        }
+        if let Some(position) = answer.cursor_update {
+            publish_vm_match_cursor(
+                &dreamvm_process::ProcessTermContext::new(heap),
+                outputs[0],
+                position,
+            )?;
         }
         holder.terminal = Some(ResidentStatelessBifTerminal::Return);
         Ok(())

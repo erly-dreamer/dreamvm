@@ -6278,6 +6278,10 @@ mismatch completes within that slot; capacity misses enter the same canonical
 stateless service before any moving installation. The source-free request
 carries the dispatcher's actual deferred opcode debit through fit or fallback.
 No new queue, root visitor, saved descriptor or execution owner participates.
+Opaque cursor completion retains only its pending scalar position across a
+moving build. After result installation it updates the original context through
+the returned, current-owner root, preserving all context aliases. Existing
+context and small-integer results can complete without a heap build.
 
 Ordinary process-event Port traces resolve the canonical original Port home.
 Sibling events move their complete original encoded frame through the existing

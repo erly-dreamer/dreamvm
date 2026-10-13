@@ -44,7 +44,6 @@ use core::num::NonZeroU64;
 use core::ptr::NonNull;
 use dreamvm_alloc::{OriginAllocator, capture_allocator};
 use std::alloc::{Layout, alloc, dealloc};
-#[cfg(test)]
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::num::NonZeroU32;
@@ -755,7 +754,7 @@ struct ResidentBinaryLeaseInputFailure {
 #[repr(C)]
 struct ResidentMatchContextDescriptor {
     source: ExecutionWord,
-    bit_position: u64,
+    bit_position: Cell<u64>,
     bit_end: u64,
 }
 
@@ -767,7 +766,7 @@ impl ResidentMatchContextDescriptor {
     ) -> Result<Self, DescriptorInputRejection> {
         let descriptor = Self {
             source,
-            bit_position,
+            bit_position: Cell::new(bit_position),
             bit_end,
         };
         descriptor
@@ -777,7 +776,7 @@ impl ResidentMatchContextDescriptor {
     }
 
     fn validate_cursor(&self) -> Result<(), MatchContextPayloadRejection> {
-        if self.bit_position > self.bit_end {
+        if self.bit_position.get() > self.bit_end {
             return Err(MatchContextPayloadRejection::CursorPastEnd);
         }
         Ok(())
@@ -3122,6 +3121,13 @@ impl PreparedResidentBinaryMatchSource {
     #[must_use]
     pub fn has_unchanged_context_cursor(&self) -> bool {
         self.original_context_cursor == Some((self.bit_position, self.bit_end))
+    }
+
+    /// Whether the independently admitted original root is a match context.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn has_original_context_cursor(&self) -> bool {
+        self.original_context_cursor.is_some()
     }
 
     /// Retain OTP's common `term_to_iovec` copied buffer without another copy.
@@ -15304,6 +15310,54 @@ impl RegionSetTermRef<'_> {
         self.with_published_source(|source| self.binary_match_position_in_source(source))
     }
 
+    /// Update an opaque VM match cursor after successful operation preparation.
+    ///
+    /// Ordinary values and positions beyond the checked context end return
+    /// false. The source edge and backing remain unchanged; all aliases to
+    /// this context observe the same position. Snapshot builders stay immutable.
+    ///
+    /// # Errors
+    /// Returns a projection rejection if the context or source cannot be read.
+    #[doc(hidden)]
+    pub fn set_binary_match_position(
+        &self,
+        position: u64,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let DecodedExecutionWord::External(reference) = self
+                .word
+                .decode()
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(false);
+            };
+            source
+                .validate_external(reference, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let slot = NonZeroU32::new(reference.owner_slot())
+                .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let qualified = self
+                .owner
+                .descriptor_reference_in_source(slot, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            let ResidentDescriptorView::MatchContext(context) = self
+                .owner
+                .project_descriptor_in_source(qualified, Some(source))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+            else {
+                return Ok(false);
+            };
+            source
+                .validate_match_context_source(context, RelocationWordLocation::Root(0))
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            if position > context.bit_end {
+                return Ok(false);
+            }
+            context.bit_position.set(position);
+            Ok(true)
+        })
+    }
+
     fn binary_match_position_in_source(
         &self,
         source: &LiveB5Source<'_>,
@@ -15334,7 +15388,7 @@ impl RegionSetTermRef<'_> {
                 .validate_match_context_source(context, RelocationWordLocation::Root(0))
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             source_word = context.source;
-            cursor = Some((context.bit_position, context.bit_end));
+            cursor = Some((context.bit_position.get(), context.bit_end));
         }
 
         let DecodedExecutionWord::Direct(reference) = source_word
@@ -15501,7 +15555,7 @@ impl RegionSetTermRef<'_> {
                     .validated_match_context_window(context, RelocationWordLocation::Root(0))
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
             );
-            cursor = Some((context.bit_position, context.bit_end));
+            cursor = Some((context.bit_position.get(), context.bit_end));
             binary_word = context.source;
         }
 
@@ -16558,7 +16612,7 @@ impl RegionSetTermRef<'_> {
                     .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 return context
                     .bit_end
-                    .checked_sub(context.bit_position)
+                    .checked_sub(context.bit_position.get())
                     .map(Some)
                     .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed);
             }
@@ -57239,7 +57293,7 @@ fn initialize_relocated_descriptors(
                 })?;
                 ResidentDescriptorInput::MatchContext(ResidentMatchContextDescriptor {
                     source: rewritten,
-                    bit_position: source_descriptor.bit_position,
+                    bit_position: Cell::new(source_descriptor.bit_position.get()),
                     bit_end: source_descriptor.bit_end,
                 })
             }
@@ -58133,7 +58187,7 @@ fn qualify_term_build_binary_view_source(
         source
             .validate_match_context_source(context, location)
             .map_err(map_term_build_relocation_rejection)?;
-        context_cursor = Some((context.bit_position, context.bit_end));
+        context_cursor = Some((context.bit_position.get(), context.bit_end));
         word = context.source;
     }
     let DecodedExecutionWord::Direct(reference) = word
@@ -84355,7 +84409,7 @@ mod tests {
                     DescriptorProjectionState::MatchContext {
                         reference,
                         source: descriptor.source,
-                        bit_position: descriptor.bit_position,
+                        bit_position: descriptor.bit_position.get(),
                         bit_end: descriptor.bit_end,
                     }
                 }
@@ -99159,7 +99213,7 @@ mod tests {
         match owner.project_descriptor(references[12]).unwrap() {
             ResidentDescriptorView::MatchContext(descriptor) => {
                 assert_eq!(descriptor.source, binary);
-                assert_eq!(descriptor.bit_position, 0);
+                assert_eq!(descriptor.bit_position.get(), 0);
                 assert_eq!(descriptor.bit_end, 0);
             }
             ResidentDescriptorView::BigInt(_)
@@ -99986,8 +100040,8 @@ mod tests {
                 .project_match_context(context_index(commit.exported_root))
                 .unwrap();
             assert_ne!(old, commit.exported_root);
-            assert_eq!(prior.bit_position, old_cursor);
-            assert_eq!(next.bit_position, old_cursor + 32);
+            assert_eq!(prior.bit_position.get(), old_cursor);
+            assert_eq!(next.bit_position.get(), old_cursor + 32);
             assert_eq!(prior.bit_end, next.bit_end);
             assert_eq!(prior.source, next.source);
             assert_eq!(commit.replacement_young_binary_words, base.young_words);
