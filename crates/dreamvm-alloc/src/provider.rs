@@ -134,6 +134,13 @@ trait DirectProvider: Sync {
         zeroed: bool,
     ) -> Result<NonNull<[u8]>, AllocError>;
     unsafe fn deallocate_direct(&self, pointer: NonNull<u8>, layout: Layout, account: Option<&Account>);
+    unsafe fn resize_direct(
+        &self,
+        pointer: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+        account: Option<&Account>,
+    ) -> Result<NonNull<[u8]>, AllocError>;
 }
 
 impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
@@ -177,6 +184,29 @@ impl<A: GlobalAlloc + Sync + 'static> DirectProvider for Allocator<A> {
         if let Some(account) = account {
             account.release(layout.size());
         }
+    }
+
+    // The caller guarantees both sizes are nonzero and the alignment is
+    // unchanged, which is what `GlobalAlloc::realloc` requires.
+    unsafe fn resize_direct(
+        &self,
+        pointer: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+        account: Option<&Account>,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: a live block from this backend, its layout, and a nonzero
+        // new size with the same alignment. On null the original is intact.
+        let raw = unsafe { self.inner.realloc(pointer.as_ptr(), old, new.size()) };
+        let resized = NonNull::new(raw).ok_or(AllocError)?;
+        if let Some(account) = account {
+            if new.size() > old.size() {
+                account.charge(new.size() - old.size());
+            } else {
+                account.release(old.size() - new.size());
+            }
+        }
+        Ok(NonNull::slice_from_raw_parts(resized, new.size()))
     }
 }
 
@@ -266,11 +296,42 @@ pub fn capture_allocator() -> OriginAllocator {
     }
 }
 
+impl OriginAllocator {
+    /// The provider, when this resize can stay in the backend: both sizes
+    /// nonzero and the alignment unchanged.
+    fn in_place(&self, old: Layout, new: Layout) -> Option<&'static dyn DirectProvider> {
+        self.provider()
+            .filter(|_| old.size() != 0 && new.size() != 0 && old.align() == new.align())
+    }
+
+    /// Resizes by allocating a new block, copying, and freeing the old one.
+    /// A refused allocation leaves the old block intact.
+    unsafe fn move_to(
+        &self,
+        pointer: NonNull<u8>,
+        old: Layout,
+        new: Layout,
+        zeroed: bool,
+    ) -> Result<NonNull<[u8]>, AllocError> {
+        let block = if zeroed { self.allocate_zeroed(new)? } else { self.allocate(new)? };
+        // SAFETY: both blocks are live and distinct, and each holds at least
+        // the smaller size. The old block came from this handle.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                pointer.as_ptr(),
+                block.cast::<u8>().as_ptr(),
+                old.size().min(new.size()),
+            );
+            self.deallocate(pointer, old);
+        }
+        Ok(block)
+    }
+}
+
 // SAFETY: clones share the same provider choice and account, so any clone may
 // free a block another clone allocated. Each block is exactly the requested
-// size. `grow` and `shrink` use the trait's default: allocate the new block,
-// copy, then free the old one, which leaves the old block intact when
-// allocation is refused.
+// size. A resize either keeps the block in the backend through `realloc` or
+// moves it through `move_to`; both leave the old block intact when refused.
 unsafe impl ApiAllocator for OriginAllocator {
     fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
         match self.provider() {
@@ -293,6 +354,48 @@ unsafe impl ApiAllocator for OriginAllocator {
             match self.provider() {
                 Some(provider) => provider.deallocate_direct(pointer, layout, self.account.as_ref()),
                 None => Global.deallocate(pointer, layout),
+            }
+        }
+    }
+
+    unsafe fn grow(&self, pointer: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: the caller's block and layouts, forwarded unchanged.
+        unsafe {
+            match (self.in_place(old, new), self.provider()) {
+                (Some(provider), _) => provider.resize_direct(pointer, old, new, self.account.as_ref()),
+                (None, Some(_)) => self.move_to(pointer, old, new, false),
+                (None, None) => Global.grow(pointer, old, new),
+            }
+        }
+    }
+
+    unsafe fn grow_zeroed(&self, pointer: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: the caller's block and layouts, forwarded unchanged. The
+        // zeroed tail lies inside the resized block.
+        unsafe {
+            match (self.in_place(old, new), self.provider()) {
+                (Some(provider), _) => {
+                    let block = provider.resize_direct(pointer, old, new, self.account.as_ref())?;
+                    block
+                        .cast::<u8>()
+                        .as_ptr()
+                        .add(old.size())
+                        .write_bytes(0, new.size() - old.size());
+                    Ok(block)
+                }
+                (None, Some(_)) => self.move_to(pointer, old, new, true),
+                (None, None) => Global.grow_zeroed(pointer, old, new),
+            }
+        }
+    }
+
+    unsafe fn shrink(&self, pointer: NonNull<u8>, old: Layout, new: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        // SAFETY: the caller's block and layouts, forwarded unchanged.
+        unsafe {
+            match (self.in_place(old, new), self.provider()) {
+                (Some(provider), _) => provider.resize_direct(pointer, old, new, self.account.as_ref()),
+                (None, Some(_)) => self.move_to(pointer, old, new, false),
+                (None, None) => Global.shrink(pointer, old, new),
             }
         }
     }

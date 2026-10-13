@@ -383,6 +383,34 @@ fn handle_layouts_zeroing_and_resizes_charge_exact_sizes() {
 }
 
 #[test]
+fn handle_resizes_in_place_keep_bytes_zero_the_tail_and_charge_the_difference() {
+    GLOBAL.observe_global().unwrap();
+    let account = Account::new();
+    let allocator = with_account(&account, capture_allocator);
+    let small = Layout::from_size_align(24, 8).unwrap();
+    let large = Layout::from_size_align(4096, 8).unwrap();
+
+    let block = allocator.allocate(small).unwrap();
+    let start = block.cast::<u8>().as_ptr();
+    unsafe { start.write_bytes(0x5a, small.size()) };
+    let grown = unsafe { allocator.grow_zeroed(block.cast(), small, large) }.unwrap();
+    let grown_start = grown.cast::<u8>().as_ptr();
+    assert!(filled(grown_start, small.size(), 0x5a));
+    assert!(filled(unsafe { grown_start.add(small.size()) }, large.size() - small.size(), 0));
+    assert_eq!(account.live_bytes(), large.size());
+
+    let shrunk = unsafe { allocator.shrink(grown.cast(), large, small) }.unwrap();
+    assert!(filled(shrunk.cast::<u8>().as_ptr(), small.size(), 0x5a));
+    assert_eq!(account.live_bytes(), small.size());
+
+    let regrown = unsafe { allocator.grow(shrunk.cast(), small, large) }.unwrap();
+    assert!(filled(regrown.cast::<u8>().as_ptr(), small.size(), 0x5a));
+    assert_eq!(account.live_bytes(), large.size());
+    unsafe { allocator.deallocate(regrown.cast(), large) };
+    assert_eq!(account.live_bytes(), 0);
+}
+
+#[test]
 fn handle_keeps_its_account_alive_until_its_last_block_is_freed() {
     GLOBAL.observe_global().unwrap();
     let account = Account::new();

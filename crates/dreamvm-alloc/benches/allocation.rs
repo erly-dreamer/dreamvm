@@ -13,7 +13,9 @@
 //! - `tracked`: small allocate/free pairs inside a scope (index admit and
 //!   remove on every pair).
 //! - `host`: the same pairs with no scope (the free path for untracked
-//!   blocks).
+//!   blocks), with nothing tracked.
+//! - `host_busy`: `host` while thousands of tracked blocks stay live, as in a
+//!   running VM, so every index shard holds entries.
 //! - `tracked_growth`: growing a `Vec` by pushes inside a scope (tracked
 //!   resize through the global allocator).
 //! - `handle_growth`: growing a `Vec` in an `OriginAllocator` handle (direct
@@ -73,6 +75,12 @@ fn main() {
     match workload.as_str() {
         "tracked" => processes.with_scope(|| pairs(PAIRS)),
         "host" => pairs(PAIRS),
+        "host_busy" => {
+            let live: Vec<Box<[u8; 64]>> =
+                processes.with_scope(|| (0..4096).map(|_| Box::new([0_u8; 64])).collect());
+            pairs(PAIRS);
+            processes.with_scope(|| drop(live));
+        }
         "tracked_growth" => processes.with_scope(growth),
         "handle_growth" => processes.with_scope(handle_growth),
         "threads" => std::thread::scope(|scope| {
