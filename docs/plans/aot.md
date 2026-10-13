@@ -454,8 +454,9 @@ code analysis a precise answer to whether machine code actually ran.
   must be routed to its owning subsystem rather than forced into generated-code
   work. The first
   [binary-parse experiment](../perf/runs/aot-jit-binparse-attribution-2026-08-01.md)
-  records that negative result: the exact generated body is below the
-  opportunity gate, while helper and term-ownership costs dominate.
+  records that negative result: the exact generated body is too small a
+  share of samples to be worth new compiler code, while helper and
+  term-ownership costs dominate.
 - [x] Keep diagnostic stability honest. Exact CLIF, VCode, and bytes are
   reproducibility evidence only under the same Cranelift version and complete
   flag set, both already represented by artifact identity. Across compiler

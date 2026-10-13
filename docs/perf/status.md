@@ -1191,9 +1191,9 @@ match-context handling, and term copying, cloning, and dropping.
 
 Five alternating pairs put AOT at 0.997620 times JIT instructions and 0.992743
 times JIT wall time. This is neutral for product and backend decisions. It
-rejects a new guard or type-fact consumer for this subject because even the
-complete generated-body ceiling does not clear the two-percent opportunity
-gate. Future binary-parse work belongs at the bit-match context and term
+rejects a new guard or type-fact consumer for this subject: the whole
+generated body is only 0.65% of AOT and 1.22% of JIT samples, so no guard
+could gain more than that, which does not pay for the added compiler code. Future binary-parse work belongs at the bit-match context and term
 ownership boundary, not in speculative native specialization.
 
 The ownership repair validates that routing. A repeated generated campaign
