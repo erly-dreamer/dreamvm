@@ -2191,6 +2191,7 @@ impl ResidentStore {
     fn assert_detached_gc_field_contract(&self) {
         let ResidentStore {
             accounting,
+            runtime_owner,
             identity_domain,
             directory,
             home,
@@ -2227,6 +2228,7 @@ impl ResidentStore {
             fail_next_beam_child_publication,
         } = self;
         let _: &Option<dreamvm_alloc::VmAccounting> = accounting;
+        let _: &Option<dreamvm_term::VmIdentityRuntimeOwner> = runtime_owner;
         let _: &VmIdentityDomain = identity_domain;
         let _: &Arc<PidDirectory> = directory;
         let _: &usize = home;
@@ -3401,6 +3403,9 @@ pub(crate) struct ResidentStore {
     fail_next_exit_ingress_prepare: bool,
     #[cfg(all(test, feature = "test-observability"))]
     fail_next_beam_child_publication: bool,
+    // Keep the original VM runtime group alive until this store drops its
+    // resident backing. This is ownership, not a cached liveness decision.
+    runtime_owner: Option<dreamvm_term::VmIdentityRuntimeOwner>,
 }
 
 impl ResidentStore {
@@ -4164,6 +4169,7 @@ impl ResidentStore {
         assert!(directory.belongs_to_vm(&identity_domain));
         Self {
             accounting: None,
+            runtime_owner: None,
             identity_domain,
             directory,
             home,
@@ -4205,6 +4211,19 @@ impl ResidentStore {
     #[cfg(feature = "beam")]
     pub(crate) fn set_accounting(&mut self, accounting: dreamvm_alloc::VmAccounting) {
         self.accounting = Some(accounting);
+    }
+
+    pub(crate) fn retain_identity_runtime_owner(
+        &mut self,
+        owner: &dreamvm_term::VmIdentityRuntimeOwner,
+    ) {
+        assert!(owner.belongs_to_vm(&self.identity_domain));
+        assert!(self.runtime_owner.is_none());
+        self.runtime_owner = Some(owner.clone());
+    }
+
+    fn pid_key(&self, pid: &Pid) -> Option<ResidentKey> {
+        ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, self.runtime_owner.as_ref())
     }
 
     fn accounting_scope(
@@ -4845,8 +4864,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let key = ResidentKey::from_pid(&self.identity_domain, pid)
-            .ok_or(ResidentSeatError::ForeignPid)?;
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         if process_pid != pid {
             return Err(ResidentSeatError::ProcessIdentity);
         }
@@ -4938,6 +4956,7 @@ impl ResidentStore {
         pid: &Pid,
         owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<ResolvedPidRoute, PidMigrationError> {
+        let owner = owner.or(self.runtime_owner.as_ref());
         match owner {
             Some(owner) => self.directory.resolve_route_in_runtime(pid, owner),
             None => self.directory.resolve_route(pid),
@@ -4949,6 +4968,7 @@ impl ResidentStore {
         pid: &Pid,
         owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Option<DirectoryGeneration> {
+        let owner = owner.or(self.runtime_owner.as_ref());
         match owner {
             Some(owner) => self.directory.directory_generation_in_runtime(pid, owner),
             None => self.directory.directory_generation(pid),
@@ -5016,6 +5036,7 @@ impl ResidentStore {
         slot_id: SlotId,
         runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<ResidentAddress, ResidentSeatError> {
+        let runtime_owner = runtime_owner.or(self.runtime_owner.as_ref());
         #[cfg(test)]
         self.dequeue_validation_visits
             .set(self.dequeue_validation_visits.get().saturating_add(1));
@@ -5064,7 +5085,7 @@ impl ResidentStore {
     }
 
     pub(crate) fn observe(&self, pid: &Pid) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        let Some(key) = ResidentKey::from_pid(&self.identity_domain, pid) else {
+        let Some(key) = self.pid_key(pid) else {
             return Err(ResidentSeatError::ForeignPid);
         };
         let Some(slot) = self.index.get(&key).copied() else {
@@ -5095,6 +5116,7 @@ impl ResidentStore {
         pid: &Pid,
         runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
+        let runtime_owner = runtime_owner.or(self.runtime_owner.as_ref());
         let Some(key) =
             ResidentKey::from_pid_with_runtime(&self.identity_domain, pid, runtime_owner)
         else {
@@ -5214,7 +5236,7 @@ impl ResidentStore {
             .as_ref()
             .ok_or(ResidentSeatError::StaleDirectory)?;
         Ok(address.directory == generation
-            && ResidentKey::from_pid(&self.identity_domain, &body.process.pid) == Some(exact_key)
+            && self.pid_key(&body.process.pid) == Some(exact_key)
             && body.process.pid == *pid)
     }
 
@@ -5243,8 +5265,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let key = ResidentKey::from_pid(&self.identity_domain, pid)
-            .ok_or(ResidentSeatError::ForeignPid)?;
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
         };
@@ -5307,10 +5328,7 @@ impl ResidentStore {
                         .body
                         .as_ref()
                         .ok_or(ResidentSeatError::StaleDirectory)?;
-                    if slot.key != *key
-                        || ResidentKey::from_pid(&self.identity_domain, &body.process.pid)
-                            != Some(*key)
-                    {
+                    if slot.key != *key || self.pid_key(&body.process.pid) != Some(*key) {
                         return Err(ResidentSeatError::StaleDirectory);
                     }
                     let Some(address) = self.live_observation_address(&body.process.pid)? else {
@@ -5336,7 +5354,7 @@ impl ResidentStore {
         &self,
         pid: &Pid,
     ) -> Result<Option<ResidentAddress>, ResidentSeatError> {
-        ResidentKey::from_pid(&self.identity_domain, pid).ok_or(ResidentSeatError::ForeignPid)?;
+        self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         self.writable_address(pid)
     }
 
@@ -5568,8 +5586,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let key = ResidentKey::from_pid(&self.identity_domain, pid)
-            .ok_or(ResidentSeatError::ForeignPid)?;
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
         };
@@ -5657,8 +5674,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let key = ResidentKey::from_pid(&self.identity_domain, pid)
-            .ok_or(ResidentSeatError::ForeignPid)?;
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
         };
@@ -5723,8 +5739,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let key = ResidentKey::from_pid(&self.identity_domain, pid)
-            .ok_or(ResidentSeatError::ForeignPid)?;
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(None);
         };
@@ -5937,9 +5952,7 @@ impl ResidentStore {
                 .body
                 .as_ref()
                 .ok_or(ResidentSeatError::StaleDirectory)?;
-            if slot.key != key
-                || ResidentKey::from_pid(&self.identity_domain, &body.process.pid) != Some(key)
-            {
+            if slot.key != key || self.pid_key(&body.process.pid) != Some(key) {
                 return Err(ResidentSeatError::StaleDirectory);
             }
             self.live_observation_address(&body.process.pid)
@@ -6216,7 +6229,7 @@ impl ResidentStore {
             .ok_or(ResidentSeatError::StaleDirectory)?
             .process
             .pid;
-        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(slot.key) {
+        if self.pid_key(pid) != Some(slot.key) {
             return Err(ResidentSeatError::ProcessIdentity);
         }
         // The existing writable observation validates a retained prepared close
@@ -6412,8 +6425,7 @@ impl ResidentStore {
         if home != self.home || self.recovery.is_some() {
             return Err(ResidentSeatError::WrongHome);
         }
-        let key = ResidentKey::from_pid(&self.identity_domain, pid)
-            .ok_or(ResidentSeatError::ForeignPid)?;
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         let slot_id = *self
             .index
             .get(&key)
@@ -6967,8 +6979,7 @@ impl ResidentStore {
         &self,
         pid: &Pid,
     ) -> Result<bool, ResidentSeatError> {
-        let key = ResidentKey::from_pid(&self.identity_domain, pid)
-            .ok_or(ResidentSeatError::ForeignPid)?;
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::ForeignPid)?;
         let Some(slot_id) = self.index.get(&key).copied() else {
             return Ok(false);
         };
@@ -7416,7 +7427,7 @@ impl ResidentStore {
         if self.recovery.is_some() {
             return Err(ResidentSeatError::RecoveryPending);
         }
-        let Some(key) = ResidentKey::from_pid(&self.identity_domain, pid) else {
+        let Some(key) = self.pid_key(pid) else {
             return Ok(None);
         };
         if !self.index.contains_key(&key) {
@@ -7443,7 +7454,7 @@ impl ResidentStore {
     /// This observation mints no lease or close authority. Admission still
     /// validates the complete retained claim before withdrawing its body.
     pub(crate) fn has_deferred_selected_close(&self, pid: &Pid) -> bool {
-        let Some(key) = ResidentKey::from_pid(&self.identity_domain, pid) else {
+        let Some(key) = self.pid_key(pid) else {
             return false;
         };
         self.index
@@ -7456,8 +7467,7 @@ impl ResidentStore {
         &self,
         pid: &Pid,
     ) -> Result<ResidentAddress, ResidentSeatError> {
-        let key = ResidentKey::from_pid(&self.identity_domain, pid)
-            .ok_or(ResidentSeatError::StaleDirectory)?;
+        let key = self.pid_key(pid).ok_or(ResidentSeatError::StaleDirectory)?;
         let slot = self
             .index
             .get(&key)
@@ -7742,6 +7752,7 @@ impl ResidentStore {
         body: &ResidentBody,
         runtime_owner: Option<&dreamvm_term::VmIdentityRuntimeOwner>,
     ) -> Result<(), ResidentSeatError> {
+        let runtime_owner = runtime_owner.or(self.runtime_owner.as_ref());
         if self.index.get(&address.key) != Some(&address.slot) {
             return Err(ResidentSeatError::StaleDirectory);
         }
@@ -7835,7 +7846,7 @@ impl ResidentStore {
             .as_ref()
             .ok_or(ResidentSeatError::StaleDirectory)?;
         let pid = &body.process.pid;
-        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(address.key)
+        if self.pid_key(pid) != Some(address.key)
             || !owner_exit.matches_resident_close(&self.directory, pid, address.directory)
             || !body
                 .execution
@@ -7870,7 +7881,7 @@ impl ResidentStore {
             return Err(ResidentSeatError::StaleDirectory);
         }
         let pid = &body.process.pid;
-        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(address.key)
+        if self.pid_key(pid) != Some(address.key)
             || !owner_exit.matches_resident_close(&self.directory, pid, address.directory)
             || !body
                 .execution
@@ -7905,7 +7916,7 @@ impl ResidentStore {
             return Err(ResidentSeatError::StaleDirectory);
         }
         let pid = &body.process.pid;
-        if ResidentKey::from_pid(&self.identity_domain, pid) != Some(address.key)
+        if self.pid_key(pid) != Some(address.key)
             || !claim.matches(&self.directory, pid, address.directory)
             || !body
                 .execution
