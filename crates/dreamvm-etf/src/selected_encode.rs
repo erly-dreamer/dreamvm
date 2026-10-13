@@ -664,6 +664,28 @@ impl SelectedEtfChunkVisitor {
         Ok(())
     }
 
+    // A Small's complete wire width is known before emission. It needs no
+    // streamed bignum state or patchable header, even above INTEGER_EXT's range.
+    fn small_integer(&mut self, value: i64) -> Result<(), EtfError> {
+        if let Ok(value) = u8::try_from(value) {
+            return self.scalar_leaf(&[TAG_SMALL_INTEGER_EXT, value]);
+        }
+        if let Ok(value) = i32::try_from(value) {
+            let mut bytes = [0; 5];
+            bytes[0] = TAG_INTEGER_EXT;
+            bytes[1..].copy_from_slice(&value.to_be_bytes());
+            return self.scalar_leaf(&bytes);
+        }
+        let magnitude = value.unsigned_abs();
+        let digits = (64 - magnitude.leading_zeros()).div_ceil(8) as usize;
+        let mut bytes = [0; 11];
+        bytes[0] = TAG_SMALL_BIG_EXT;
+        bytes[1] = digits as u8;
+        bytes[2] = u8::from(value.is_negative());
+        bytes[3..3 + digits].copy_from_slice(&magnitude.to_le_bytes()[..digits]);
+        self.scalar_leaf(&bytes[..3 + digits])
+    }
+
     fn float(&mut self, value: f64) -> Result<(), EtfError> {
         if !value.is_finite() {
             return Err(EtfError::UnsupportedTermShape {
@@ -966,16 +988,16 @@ impl SelectedEtfChunkVisitor {
         })?;
         let tail_bits = u8::try_from(bit_len % 8).expect("a byte remainder fits u8");
         let header_len = if tail_bits == 0 { 5 } else { 6 };
-        let mut out = self.admitted_vec(header_len, "ETF binary header allocation rejected")?;
-        if tail_bits == 0 {
-            out.push(TAG_BINARY_EXT);
-            out.extend_from_slice(&byte_len.to_be_bytes());
+        let mut bytes = [0; 6];
+        bytes[0] = if tail_bits == 0 {
+            TAG_BINARY_EXT
         } else {
-            out.push(TAG_BIT_BINARY_EXT);
-            out.extend_from_slice(&byte_len.to_be_bytes());
-            out.push(tail_bits);
-        }
-        self.append(out)?;
+            TAG_BIT_BINARY_EXT
+        };
+        bytes[1..5].copy_from_slice(&byte_len.to_be_bytes());
+        bytes[5] = tail_bits;
+        self.scalar_leaf(&bytes[..header_len])?;
+        self.flush_scalar_bytes()?;
         // Keep one payload buffer while the producer advances in bounded
         // chunks. Reserve only the bytes still permitted by the wire budget;
         // each chunk must pass admission before changing its cursor or count.
@@ -996,10 +1018,9 @@ impl SelectedEtfChunkVisitor {
         let byte_len = u16::try_from(byte_len).map_err(|_| EtfError::UnsupportedTermShape {
             reason: "STRING_EXT exceeds the ETF u16 byte width",
         })?;
-        let mut out = self.admitted_vec(3, "ETF string header allocation rejected")?;
-        out.push(TAG_STRING_EXT);
-        out.extend_from_slice(&byte_len.to_be_bytes());
-        self.append(out)?;
+        let mut bytes = [TAG_STRING_EXT, 0, 0];
+        bytes[1..].copy_from_slice(&byte_len.to_be_bytes());
+        self.scalar_leaf(&bytes)?;
         self.scalar = Some(SelectedEtfScalar::String {
             byte_len: usize::from(byte_len),
             next_byte: 0,
@@ -1098,17 +1119,18 @@ impl SelectedEtfChunkVisitor {
     fn begin_tuple(&mut self, arity: usize) -> Result<(), EtfError> {
         let header_len = if u8::try_from(arity).is_ok() { 2 } else { 5 };
         self.admit_container(header_len)?;
-        let mut out = self.allocate_segment(header_len, "ETF tuple header allocation rejected")?;
+        let mut bytes = [0; 5];
         if let Ok(arity) = u8::try_from(arity) {
-            out.extend_from_slice(&[TAG_SMALL_TUPLE_EXT, arity]);
+            bytes[0] = TAG_SMALL_TUPLE_EXT;
+            bytes[1] = arity;
         } else {
             let arity = u32::try_from(arity).map_err(|_| EtfError::UnsupportedTermShape {
                 reason: "tuple arity exceeds the ETF u32 width",
             })?;
-            out.push(TAG_LARGE_TUPLE_EXT);
-            out.extend_from_slice(&arity.to_be_bytes());
+            bytes[0] = TAG_LARGE_TUPLE_EXT;
+            bytes[1..].copy_from_slice(&arity.to_be_bytes());
         }
-        self.append(out)?;
+        self.scalar_leaf(&bytes[..header_len])?;
         self.push_frame(SelectedEtfFrame::Plain)
     }
 
@@ -1117,10 +1139,9 @@ impl SelectedEtfChunkVisitor {
             reason: "list length exceeds the ETF u32 width",
         })?;
         self.admit_container(5)?;
-        let mut out = self.allocate_segment(5, "ETF list header allocation rejected")?;
-        out.push(TAG_LIST_EXT);
-        out.extend_from_slice(&length.to_be_bytes());
-        self.append(out)?;
+        let mut bytes = [TAG_LIST_EXT, 0, 0, 0, 0];
+        bytes[1..].copy_from_slice(&length.to_be_bytes());
+        self.scalar_leaf(&bytes)?;
         self.push_frame(SelectedEtfFrame::Plain)
     }
 
@@ -1348,31 +1369,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
-            OwnedTermBoundedVisitEvent::Small(value) => {
-                if let Ok(value) = u8::try_from(value) {
-                    self.scalar_leaf(&[TAG_SMALL_INTEGER_EXT, value])
-                } else if let Ok(value) = i32::try_from(value) {
-                    let integer = value.to_be_bytes();
-                    self.scalar_leaf(&[
-                        TAG_INTEGER_EXT,
-                        integer[0],
-                        integer[1],
-                        integer[2],
-                        integer[3],
-                    ])
-                } else {
-                    self.begin_bigint(
-                        if value.is_negative() {
-                            FragmentBigIntSign::Negative
-                        } else {
-                            FragmentBigIntSign::Positive
-                        },
-                        1,
-                    )?;
-                    self.bigint_limb(value.unsigned_abs())?;
-                    self.end_bigint()
-                }
-            }
+            OwnedTermBoundedVisitEvent::Small(value) => self.small_integer(value),
             OwnedTermBoundedVisitEvent::Atom(atom) => self.atom(atom),
             OwnedTermBoundedVisitEvent::Nil => self.scalar_leaf(&[TAG_NIL_EXT]),
             OwnedTermBoundedVisitEvent::Float(value) => self.float(value),
@@ -1420,31 +1417,7 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
 impl SelectedEtfChunkVisitor {
     fn visit_selected(&mut self, event: SelectedEtfEncodeEvent) -> Result<(), EtfError> {
         match event {
-            SelectedEtfEncodeEvent::Small(value) => {
-                if let Ok(value) = u8::try_from(value) {
-                    self.scalar_leaf(&[TAG_SMALL_INTEGER_EXT, value])
-                } else if let Ok(value) = i32::try_from(value) {
-                    let integer = value.to_be_bytes();
-                    self.scalar_leaf(&[
-                        TAG_INTEGER_EXT,
-                        integer[0],
-                        integer[1],
-                        integer[2],
-                        integer[3],
-                    ])
-                } else {
-                    self.begin_bigint(
-                        if value.is_negative() {
-                            FragmentBigIntSign::Negative
-                        } else {
-                            FragmentBigIntSign::Positive
-                        },
-                        1,
-                    )?;
-                    self.bigint_limb(value.unsigned_abs())?;
-                    self.end_bigint()
-                }
-            }
+            SelectedEtfEncodeEvent::Small(value) => self.small_integer(value),
             SelectedEtfEncodeEvent::Atom(atom) => self.atom(atom),
             SelectedEtfEncodeEvent::Nil => self.scalar_leaf(&[TAG_NIL_EXT]),
             SelectedEtfEncodeEvent::Float(value) => self.float(value),
