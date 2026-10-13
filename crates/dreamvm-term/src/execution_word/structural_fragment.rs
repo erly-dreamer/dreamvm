@@ -791,7 +791,7 @@ pub struct StructuralFragmentSealReport {
     pub adjacency_element_bytes: u64,
     /// Requested bytes in the resolved local edge allocation.
     pub adjacency_requested_bytes: u64,
-    /// Requested bytes in object metadata, the segment directory, and roots.
+    /// Requested bytes in object metadata, segment extents, and roots.
     pub auxiliary_temporary_requested_bytes: u64,
     /// Maximum aggregate requested bytes in temporary heap allocations.
     pub temporary_requested_bytes_peak: u64,
@@ -2762,19 +2762,6 @@ struct IndexedSegment {
     published_words: usize,
 }
 
-#[derive(Clone, Copy)]
-struct SegmentDirectoryNode {
-    children: [usize; 2],
-    segment_index: usize,
-}
-
-impl SegmentDirectoryNode {
-    const EMPTY: Self = Self {
-        children: [EMPTY_INDEX; 2],
-        segment_index: EMPTY_INDEX,
-    };
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 enum ObjectColor {
@@ -2794,7 +2781,6 @@ struct TemporaryUsage {
     ledger: u64,
     start_lookup: u64,
     object_metadata: u64,
-    segment_directory: u64,
     segment_extents: u64,
     adjacency: u64,
     root_targets: u64,
@@ -2827,7 +2813,6 @@ impl TemporaryUsage {
             self.ledger,
             self.start_lookup,
             self.object_metadata,
-            self.segment_directory,
             self.segment_extents,
             self.adjacency,
             self.root_targets,
@@ -2850,7 +2835,6 @@ impl TemporaryUsage {
         report.auxiliary_temporary_requested_bytes = [
             self.start_lookup,
             self.object_metadata,
-            self.segment_directory,
             self.segment_extents,
             self.root_targets,
         ]
@@ -2896,45 +2880,6 @@ fn reserve_one<T>(values: &mut Vec<T>) -> Result<(), StructuralFragmentSealRejec
             .map_err(|_| StructuralFragmentSealRejection::TemporaryAllocation)?;
     }
     Ok(())
-}
-
-fn insert_segment(
-    directory: &mut Vec<SegmentDirectoryNode>,
-    segment: SegmentId,
-    segment_index: usize,
-) -> Result<(), StructuralFragmentSealRejection> {
-    let mut node_index = 0_usize;
-    for shift in (0..SEGMENT_ID_BITS).rev() {
-        let branch = ((segment.get() >> shift) & 1) as usize;
-        let child = directory[node_index].children[branch];
-        if child == EMPTY_INDEX {
-            reserve_one(directory)?;
-            let new_child = directory.len();
-            directory.push(SegmentDirectoryNode::EMPTY);
-            directory[node_index].children[branch] = new_child;
-            node_index = new_child;
-        } else {
-            node_index = child;
-        }
-    }
-    if directory[node_index].segment_index != EMPTY_INDEX {
-        return Err(StructuralFragmentSealRejection::SegmentOrExtent);
-    }
-    directory[node_index].segment_index = segment_index;
-    Ok(())
-}
-
-fn find_segment(directory: &[SegmentDirectoryNode], segment: u32) -> Option<usize> {
-    let mut node_index = 0_usize;
-    for shift in (0..SEGMENT_ID_BITS).rev() {
-        let branch = ((segment >> shift) & 1) as usize;
-        node_index = *directory.get(node_index)?.children.get(branch)?;
-        if node_index == EMPTY_INDEX {
-            return None;
-        }
-    }
-    let segment_index = directory.get(node_index)?.segment_index;
-    (segment_index != EMPTY_INDEX).then_some(segment_index)
 }
 
 fn normalize_dense_segments(
@@ -3244,23 +3189,13 @@ fn validate_candidate(
     reserve_exact(&mut objects, object_count)?;
     temporary.object_metadata = requested_bytes::<ObjectMetadata>(objects.capacity())?;
 
-    let mut directory = Vec::new();
-    let maximum_directory_nodes = segments
-        .len()
-        .checked_mul(SEGMENT_ID_BITS as usize)
-        .and_then(|nodes| nodes.checked_add(1))
-        .ok_or(StructuralFragmentSealRejection::CounterOverflow)?;
-    reserve_exact(&mut directory, maximum_directory_nodes)?;
-    directory.push(SegmentDirectoryNode::EMPTY);
     let mut indexed_segments = Vec::new();
     reserve_exact(&mut indexed_segments, segments.len())?;
-    temporary.segment_directory = requested_bytes::<SegmentDirectoryNode>(directory.capacity())?;
     temporary.segment_extents = requested_bytes::<IndexedSegment>(indexed_segments.capacity())?;
     temporary.observe(report)?;
 
     index_segments(
         segments,
-        &mut directory,
         &mut indexed_segments,
         &mut start_lookup,
         &mut objects,
@@ -3271,7 +3206,6 @@ fn validate_candidate(
     scan_all_fields(
         segments,
         &mut objects,
-        &directory,
         &indexed_segments,
         &start_lookup,
         &mut adjacency,
@@ -3288,7 +3222,6 @@ fn validate_candidate(
     temporary.observe(report)?;
     for root in roots.iter().copied() {
         let target = resolve_target(
-            &directory,
             &indexed_segments,
             &start_lookup,
             &objects,
@@ -3392,7 +3325,6 @@ fn initialize_storage_report(
 
 fn index_segments(
     segments: &[StructuralFragmentSegment],
-    directory: &mut Vec<SegmentDirectoryNode>,
     indexed_segments: &mut Vec<IndexedSegment>,
     start_lookup: &mut [usize],
     objects: &mut Vec<ObjectMetadata>,
@@ -3406,7 +3338,6 @@ fn index_segments(
         if published == 0 || segment.words.len() != published || segment.object_starts.is_empty() {
             return Err(StructuralFragmentSealRejection::SegmentOrExtent);
         }
-        insert_segment(directory, segment.id, segment_index)?;
         indexed_segments.push(IndexedSegment {
             start_lookup_base,
             published_words: published,
@@ -3744,7 +3675,6 @@ fn scan_object_layout(
 fn scan_all_fields(
     segments: &[StructuralFragmentSegment],
     objects: &mut [ObjectMetadata],
-    directory: &[SegmentDirectoryNode],
     indexed_segments: &[IndexedSegment],
     start_lookup: &[usize],
     adjacency: &mut Vec<usize>,
@@ -3778,7 +3708,6 @@ fn scan_all_fields(
                         FragmentReferenceKind::Cons => FragmentRootShape::Cons,
                     };
                     let target = resolve_target(
-                        directory,
                         indexed_segments,
                         start_lookup,
                         objects,
@@ -3856,7 +3785,6 @@ fn scan_all_fields(
 }
 
 fn resolve_target(
-    directory: &[SegmentDirectoryNode],
     indexed_segments: &[IndexedSegment],
     start_lookup: &[usize],
     objects: &[ObjectMetadata],
@@ -3864,7 +3792,7 @@ fn resolve_target(
     offset: u64,
     expected_shape: FragmentRootShape,
 ) -> Option<usize> {
-    let segment_index = find_segment(directory, segment)?;
+    let segment_index = usize::try_from(segment.checked_sub(1)?).ok()?;
     let indexed_segment = indexed_segments.get(segment_index)?;
     let offset = usize::try_from(offset).ok()?;
     if offset >= indexed_segment.published_words {
