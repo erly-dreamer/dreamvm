@@ -174,7 +174,7 @@ actual emitted code, not only compiler declarations.
 
 Use the existing same-host compiler and maintained performance harnesses for
 the paired candidate versus same-source interpreter comparison. ADR 0009's
-realistic improvement requirement remains at least 20 percent. Raw evidence
+realistic measured-gain requirement applies. Raw evidence
 stays outside Git. Integrated gate and workspace nextest qualify promotion;
 the final recovery acceptance uses the existing preflight. No machine execution
 claim is derived from Miri, which cannot execute these generated mappings.
@@ -193,8 +193,8 @@ A separate ABI 3.1 counter-loop region was implemented behind the existing
 row. The same-source +S1 candidate increased retired instructions by 7.8
 percent and reduced cycles by 2.1 percent versus ordinary execution. Paired
 task-clock was 20.129 seconds for the candidate and 20.575 seconds for
-ordinary execution, about a 2.2 percent improvement. It did not establish the
-required 20 percent CPU improvement. The focused real-fixture law proves the
+ordinary execution, about a 2.2 percent improvement, while retired
+instructions rose. That gain does not pay for a separate native product. The focused real-fixture law proves the
 normal Executor can enter the generated region for a short warm call; ABI 3.1
 activity was not separately established for the full measured row.
 

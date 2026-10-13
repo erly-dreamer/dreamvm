@@ -181,8 +181,9 @@ definitions reached through:
 - same-binding fused recursion that preserves the exact binding lease and
   scheduled process authority.
 
-The ABI 3.1 counter-loop amendment is rejected under ADR 0054 after its
-full-workload CPU gate fails. Its generated static `counters:add/3` operation
+The ABI 3.1 counter-loop amendment is rejected under ADR 0054: it improved the
+maintained counter row by about 2.2 percent without establishing generated
+activity on the full row. Its generated static `counters:add/3` operation
 helper is deleted and grants no remaining admission. External and dynamic
 call routes retain their existing product-specific boundaries.
 

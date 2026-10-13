@@ -43,7 +43,8 @@ we can get it in safe Rust, with unsafe wins behind feature-gated variants.**
 
 2. **Safe is the default; unsafe is opt-in behind a feature gate.** Per ADR 0009,
    a perf-unsafe path lives behind a per-crate Cargo feature (default OFF) with
-   criterion evidence of >=20% on a realistic workload before it enters CI; per
+   measured evidence on a realistic workload that the gain pays for the unsafe
+   code, before it enters CI; per
    ADR 0021, a necessary-FFI path (no safe wrapper exists) is module-isolated with
    the safety argument written at the call site. The shipped default build is
    always the safe path; the perf-max build opts into the unsafe variant. A lever

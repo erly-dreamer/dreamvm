@@ -26,7 +26,7 @@ tournament.
 
 The first outcome is that no representative supported workload remains 10x or
 more behind the pinned OTP runtime on its authoritative metric. Work then
-continues through the 4x class and toward the 1.5x performance bar. A row does
+continues through the 4x class and toward C BEAM parity (ADR 0023). A row does
 not disappear merely because one suspected implementation branch was rejected.
 It remains a maintained acceptance row until the measured gap moves.
 
@@ -365,9 +365,9 @@ integration checkpoint, not after every experiment.
 An optimization is retained only when it preserves OTP behavior, moves the
 predicted physical counter, materially improves the representative workload's
 authoritative metric, avoids unexplained fairness, tail, memory, or sibling-row
-regressions, and leaves a durable evidence record. The default opportunity
-filter is at least a 5% full-row improvement or a 20% owner-local improvement
-with a credible path to at least 2% integrated impact.
+regressions, and leaves a durable evidence record. Small gains count: judge
+each change against the current code per `docs/stewardship/performance.md`,
+not against a fixed percentage.
 
 Bank counter-supported improvements before stopping the pool for a quiet-host
 baseline. Rebaseline when accumulated impact is meaningful, the owner changes,

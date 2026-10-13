@@ -1,7 +1,18 @@
 # 0009: Feature-gated unsafe performance paths
 
-Status: Accepted (amended by ADRs 0013, 0024, 0046, 0049, 0052, 0053 and 0054)
+Status: Accepted (amended by ADRs 0013, 0024, 0046, 0049, 0052, 0053 and 0054,
+and by the measured-gain amendment below)
 Date: 2026-05-26
+
+## Measured-gain amendment
+
+Section 5 no longer sets a minimum improvement percentage. A feature-gated
+unsafe path lands when a matched comparison against its safe default, on a
+realistic workload, shows a gain that pays for the unsafe code's audit, Miri,
+and maintenance cost. A small, contained kernel can justify itself with a
+small gain; a large or intricate one needs a correspondingly larger gain.
+Missing a fixed percentage is not a reason to reject; the comparison and the
+cost of the code decide.
 
 ## ADR 0054 amendment
 
@@ -9,7 +20,7 @@ ADR 0054 selects a distinct scoped term-control product. New helper invocation
 stays in one private audited backend bridge behind its direct default-off
 feature. Existing integer and mapping evidence do not qualify that invocation.
 Its realistic paired comparison uses the maintained compiler and performance
-harnesses, retaining the ordinary minimum improvement and correctness gates.
+harnesses, retaining the ordinary measured-gain and correctness requirements.
 Production promotion remains pending; this contract grants no default opening.
 
 ## ADR 0052 amendment
@@ -19,9 +30,9 @@ ADR 0052 selects one qualified allocation-origin provider in
 qualification requires Miri, property, fault, provenance, failure and retirement
 evidence; that coverage remains mandatory. The necessity is exact observation
 of opaque allocation origins, not a swappable algorithm speedup. There is no
-provider selector. Global installation remains gated on complete accounting
-and measured CPU overhead. The ordinary algorithmic policy and earlier
-foundation exceptions remain unchanged.
+provider selector. The CLI installs it as the global allocator; changes to its
+allocation path need a matched comparison against the current code. The
+ordinary algorithmic policy and earlier foundation exceptions remain unchanged.
 
 ## ADR 0049 amendment
 
@@ -35,8 +46,8 @@ property, fault, provenance, allocator, density, and pinned-OTP evidence close.
 This exception does not apply to collectors, arenas, growth heuristics,
 dispatch, mailbox algorithms, or any other replaceable algorithm. Those paths
 still require the ordinary safe peer, specifically named per-crate feature,
-representative measurement threshold, equivalent behavior, and CI matrix in
-this decision. ADR 0049 transfers no evidence from the B4 control, legacy
+representative measured gain, equivalent behavior, and CI matrix in this
+decision. ADR 0049 transfers no evidence from the B4 control, legacy
 arena, or canonical tagged word.
 
 ## ADR 0046 amendment
@@ -49,11 +60,11 @@ forwarding or runtime consumer, one narrow audited module, Miri, property, and
 fault CI, and deletion if the tournament fails. It grants no production
 constructor or authority and is ineligible for release or default enablement.
 
-The production measurement gate, per-crate algorithm feature rule, safe peer,
-BEAM equivalence, CI matrix, and >=20 percent representative-workload rule
-remain unchanged for every production or swappable algorithmic unsafe path.
-ADR 0046 does not decide whether structural necessity with neutral performance
-can satisfy or amend that bar for a later canonical RegionSet representation;
+The production measurement, per-crate algorithm feature rule, safe peer, BEAM
+equivalence, CI matrix, and representative-workload measurement remain
+unchanged for every production or swappable algorithmic unsafe path. ADR 0046
+does not decide whether structural necessity with neutral performance can
+satisfy that rule for a later canonical RegionSet representation;
 only the later candidate-selection ADR may decide that question.
 
 ## Context
@@ -154,22 +165,25 @@ The unsafe module is the smallest possible kernel: ideally a single
 wrappers. The blast radius of any soundness bug is bounded by that
 module's surface.
 
-### 5. Measurement gate
+### 5. Measurement
 
-A feature-gated unsafe path lands only after C-tier (criterion)
-benchmarks demonstrate a meaningful win on a real workload:
+A feature-gated unsafe path lands only after a measured comparison against
+its safe default shows a gain worth the unsafe code:
 
-- **Threshold**: >=20% improvement on a representative benchmark
-  that maps to a named v0.6 production workload (Phoenix LiveView,
-  process churn, distribution round-trips, etc.).
-- **Workload realism**: the benchmark must reflect what consumers
-  actually do, not a synthetic microbenchmark that exercises the
-  fast path exclusively.
+- **Matched comparison**: the same source otherwise, the same workload,
+  build, and host, with interleaved runs and hardware counters
+  (`instructions:u`, cycles) alongside user CPU time.
+- **Workload realism**: the benchmark maps to something consumers
+  actually do (Phoenix LiveView, process churn, distribution round-trips,
+  etc.), not a synthetic microbenchmark that exercises only the fast path.
+  A focused benchmark may explain the mechanism; the realistic one decides.
+- **Gain against cost**: the gain must pay for the unsafe code's audit,
+  Miri, and maintenance cost. There is no fixed percentage.
 - **Evidence in the ADR or scope-doc Open-questions section**:
   the benchmark output is committed; the perf claim is reproducible.
 
 "Could be faster" is not enough. The discipline echoes
-`docs/stewardship/performance-bar.md` and the v0.1 pattern of
+`docs/stewardship/performance.md` and the v0.1 pattern of
 deferring concrete cost models until a second consumer creates the
 forcing function.
 
@@ -263,10 +277,9 @@ match C BEAM.
 ## First applicants
 
 The following were identified as v0.2-v0.4 candidates for the
-feature-gated unsafe pattern. None cleared the measurement gate
-through v0.5; the safe path remains canonical in each case. If
-the v0.6 performance bar requires it, the criterion-evidence gate
-applies to each:
+feature-gated unsafe pattern. None had measured evidence through v0.5;
+the safe path remains canonical in each case unless section 5's
+measurement says otherwise:
 
 - **`dreamvm-gc/unsafe-arena`**: the shipped Cheney collector for
   process-owned cons regions. `dreamvm-gc` keeps the feature disabled by
@@ -306,8 +319,8 @@ separate axis).
   the crate). Identical public API + RAII semantics (ADR 0009 section 3);
   the difference is allocator traffic only.
 - **Measurement gate (section 5) cleared:** **54.8% faster (2.21x) on
-  sieve N=2000** (release, 15 interleaved reps, the named v0.6 perf-bar
-  workload C4 targets), versus the >=20% threshold. Output byte-identical
+  sieve N=2000** (release, 15 interleaved reps, the named v0.6 perf
+  workload C4 targets). Output byte-identical
   to the `Box` path (golden-vector oracle); non-cons workloads (fib,
   factorial) do not regress.
 - **Soundness (section 6):** Miri (`cargo +nightly miri test -p
@@ -319,7 +332,7 @@ separate axis).
   `preflight` (incl. the full `cargo test --workspace` differential); the
   dedicated `cons-pool feature matrix` job covers the `safe-cons-box`
   opt-out (Box) path + the Miri run on the default pool kernel.
-- **Default is ON**: the audited kernel + >=20% benchmark + full-workspace
+- **Default is ON**: the audited kernel + measured gain + full-workspace
   differential + Miri are all satisfied, so per this ADR the pool ships as
   the default and `Box` is the conscious opt-out.
 

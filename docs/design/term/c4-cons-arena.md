@@ -158,7 +158,7 @@ default-OFF feature:
 default = []
 # ADR 0009 perf gate: pool cons cells in a thread-local slab + free-list
 # instead of one global-allocator Box per cell. Default OFF; the safe
-# Box path is canonical until the >=20% benchmark evidence justifies the
+# Box path is canonical until measured benchmark evidence justifies the
 # flip. Identical observable behaviour on both paths (RAII Drop semantics
 # preserved); the difference is allocator traffic only.
 unsafe-cons-arena = []
@@ -274,18 +274,18 @@ This is why the first slice is landable in isolation.
 
 ## 4. The measurement gate (ADR 0009 section 5)
 
-ADR 0009 requires >=20% on a realistic workload before the unsafe
+ADR 0009 requires a measured gain on a realistic workload before the unsafe
 default flips on. The workload is **sieve** (the named v0.6 perf-bar
 workload whose residual C4 targets). The evidence is captured in the
 commit body and section 6 of this doc: `scripts/perf-throughput.sh`
 (or the focused sieve timing) before vs after, on the SAME release
 build harness, same host, same fixture.
 
-If the slice clears >=20% on sieve, the feature stays default-OFF (per
-ADR 0009 the operator opts in) but the ADR-0009 evidence is banked and
-the flip-the-default decision is a follow-on once CI runs both matrix
-legs green. If it does not clear 20%, the feature stays gated-off and
-this doc records the measured delta + the projected full-arena gain.
+If the slice shows a gain worth the unsafe code on sieve, the feature stays
+default-OFF (per ADR 0009 the operator opts in) but the ADR-0009 evidence is
+banked and the flip-the-default decision is a follow-on once CI runs both
+matrix legs green. Otherwise the feature stays gated-off and this doc records
+the measured delta + the projected full-arena gain.
 
 ---
 
@@ -312,7 +312,7 @@ perf-bar workload C4 targets; 15 interleaved reps each, median wall):
 | BASELINE (safe `Box` per cons) | ~530 ms | baseline |
 | POOL (`--features unsafe-cons-arena`) | ~256 ms | **51.7% faster (2.07x)** |
 
-This clears the ADR-0009 >=20% gate by a wide margin. The DREAM-side
+This is the ADR 0009 evidence. The DREAM-side
 sieve COMPUTE (subtracting the ~4 ms boot floor) drops ~520 ms -> ~250 ms,
 moving sieve's ratio vs C BEAM from ~1043x toward ~510x, the single
 biggest sieve move since N3 step 4.
@@ -523,7 +523,7 @@ ends.
   slab boundary on a worker, let the worker + its pool die, THEN free every cell
   from another thread). No UAF, no double-free, no aliasing violation.
 - **Sieve N=2000 (release, 15 interleaved reps, median wall): Box 516 ms ->
-  pool 233 ms = 2.21x (54.8% faster)**, clearing the ADR-0009 >=20% gate; the
+  pool 233 ms = 2.21x (54.8% faster)**, the ADR 0009 evidence; the
   pool is now active in default builds.
 
 Default is therefore **ON**: the pool is the default cons path; the `Box` path is

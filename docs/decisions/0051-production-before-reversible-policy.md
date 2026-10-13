@@ -80,7 +80,7 @@ still forbidden.
 A tournament opens only when at least two conforming choices remain and its
 result changes a named representation, default, unsafe admission, or
 production-policy decision. Its governing ADR names the question,
-reachability, threshold, bounded budget, stop condition, evidence, and deletion
+reachability, measurement, bounded budget, stop condition, evidence, and deletion
 result. A tournament does not reconfirm a selected architecture, collect
 interesting numbers, or postpone a production cut.
 
@@ -113,7 +113,8 @@ its source was archived after measurement. It grants no production proof
 beyond the limitations already recorded, and it is not precedent for another
 external internal-authority experiment.
 
-Every new decision-bearing run follows this decision and the performance bar.
+Every new decision-bearing run follows this decision and
+`docs/stewardship/performance.md`.
 Its controlling source is frozen in Git before measurement, while results land
 afterward. A source change starts a new measurement boundary.
 

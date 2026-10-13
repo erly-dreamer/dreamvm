@@ -16,7 +16,7 @@ and accurate. Landed behavior must also satisfy the standing project rules:
 - user input and resource failures follow the resilience contract;
 - the layer graph and identity ownership rules remain clean; and
 - performance claims meet the measured bar in
-  [performance-bar.md](performance-bar.md).
+  [performance.md](performance.md).
 
 The [roadmap](../design/roadmap.md) owns milestone outcomes. The
 [plan](../process/plan.md) owns current direction, and the

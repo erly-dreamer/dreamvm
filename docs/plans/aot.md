@@ -13,7 +13,7 @@ AOT also provides the deterministic inspection surface for DREAM's shared
 native compiler. Maintainers must be able to select one exact native
 definition, relate its generated code to the originating BEAM instructions and
 lowering decisions, and use that evidence to improve shared lowering. C BEAM
-remains the semantic oracle and external performance bar; matching its machine
+remains the semantic oracle and external performance reference; matching its machine
 code is not an AOT goal.
 
 ADR 0038 owns the native ABI, artifact identity, target, and static-link

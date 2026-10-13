@@ -6,14 +6,14 @@
 #   The Class-3 distribution-throughput rig specified in
 #   `docs/design/testing/remaining-perf-rigs.md` Section 1, and the 2-node companion to
 #   the in-process codec floor (`crates/dreamvm-etf/benches/dist_codec.rs`). It
-#   answers the `performance-bar.md` "Workload class 3" question -- "is DREAM's
+#   answers the v0.6 "Workload class 3" question (ADR 0019) -- "is DREAM's
 #   inter-node hot path within 1.5x of C BEAM?" -- over the REAL dist wire:
 #   EPMD register + dist handshake + the DistTransport encode/decode + REG_SEND
 #   routing + the rex `rpc:call` round-trip.
 #
 #   It is a MEASUREMENT rig, the sibling of `perf-throughput.sh` /
-#   `perf-process-density.py`. It asserts NO bar number (the 1.5x bar lives in
-#   `performance-bar.md`; this rig feeds it) -- a >1.5x ratio is a finding for
+#   `perf-process-density.py`. It asserts NO bar number (the v0.6 1.5x ratio came
+#   from ADR 0019; ADR 0023 now sets the parity goal) -- a >1.5x ratio is a finding for
 #   the operator, not a harness error. It self-skips green when its
 #   prerequisites are absent, and it is DELIBERATELY NOT part of `just
 #   preflight` / CI: it spawns real daemons + an external OTP toolchain under a
@@ -488,7 +488,7 @@ echo "  responder  : $ERL_NODE (C-BEAM, runs rex) -- identical for both drivers"
 echo "  guard      : $GUARD_KIND (MemoryMax=$MEM_CAP, RuntimeMaxSec=${TIME_CAP}s, deadline=${DEADLINE}s)"
 echo "  epmd       : private 127.0.0.1:$EPMD_PORT"
 echo "  counts     : small=$COUNT_SMALL($PAYLOAD_SMALL B)  large=$COUNT_LARGE($PAYLOAD_LARGE B)  erpc=$COUNT_ERPC"
-echo "  bar        : ${BAR}x (reported, NOT enforced -- lives in performance-bar.md)"
+echo "  bar        : ${BAR}x (reported, NOT enforced; v0.6 reference ratio)"
 echo
 
 if [ "$C_RESP_UP" -eq 1 ]; then
@@ -501,7 +501,7 @@ if [ "$C_RESP_UP" -eq 1 ]; then
   # The large leg crosses the ~64 KiB dist fragmentation boundary. If DREAM
   # completed zero large round-trips while C-BEAM's baseline succeeded, the
   # DREAM outbound FRAGMENTATION path is the finding (fragmentation correctness
-  # is a v0.6-IN hard prerequisite per performance-bar.md class 3).
+  # is a v0.6-IN hard prerequisite per the v0.6 class 3, ADR 0019).
   d_lg_done="$(echo "$DREAM_LARGE" | field completed)"
   if [ "${d_lg_done:-0}" = "0" ] && [ -n "$c_lg" ]; then
     printf '  %-12s DREAM=FAILED (0 of %s) C-BEAM=%-12s  FINDING: DREAM outbound\n' \

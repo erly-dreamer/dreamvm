@@ -92,9 +92,9 @@ Cargo feature.
 ## Relationship to ADR 0009 and ADR 0021
 
 ADR 0009 governs `unsafe` reached for a PERFORMANCE win: default-off feature
-gate PLUS >=20% criterion evidence. This is not that: there is nothing to
+gate plus measured gain. This is not that: there is nothing to
 benchmark; the C backend is the ONLY implementation of these algorithms, not a
-faster one. So the ADR-0009 benchmark bar does not apply, exactly as ADR 0021
+faster one. So ADR 0009's measurement requirement does not apply, exactly as ADR 0021
 carved out for necessary FFI.
 
 ADR 0021 named **necessary-FFI unsafe** as a category distinct from perf-unsafe:

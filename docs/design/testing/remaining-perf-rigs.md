@@ -1,14 +1,18 @@
-# Remaining perf-bar rigs: design
+# Performance rigs: design
 
-The perf-bar measurement infrastructure is mostly landed. The exact
+Status: Closed. Every rig below has landed. They were designed around the
+v0.6 workload classes and 1.5x ratio from ADRs 0019 and 0020; ADR 0023
+replaced that with a C BEAM parity goal, and the rigs still report DREAM/OTP
+ratios against it.
+
+The performance measurement infrastructure is mostly landed. The exact
 C-BEAM-relative compute/memory harnesses
 (`scripts/perf-throughput.sh`, `scripts/perf-process-density.py`) exist; the
 contention-class criterion rigs
 (`crates/dreamvm-ets/benches/ets_ops.rs`,
 `crates/dreamvm/benches/sched_contention.rs`) and the Class-4 cold-start
 rig (`crates/dreamvm/benches/cold_start.rs`) have shipped. The
-remaining bar-class harness status from
-`docs/stewardship/performance-bar.md`:
+remaining workload-class harness status from the v0.6 classes:
 
 - **Class-3 distribution throughput**: LANDED.
   `scripts/perf-dist-throughput.sh` (the 2-node network rig) +
@@ -35,7 +39,7 @@ specified before either rig so the impl cannot run away.
 
 The shipped rigs are the pattern to copy. Every one of them: is a
 MEASUREMENT rig not a pass/fail test, hard-codes NO numbers and asserts
-NO bar (the bar lives in `performance-bar.md`; the rig feeds it),
+NO pass/fail number (the rig reports; ADR 0023 owns the goal),
 self-skips green when its prerequisites are absent, drives REAL pieces
 (no mock VM), tears its processes down on drop, and documents in its
 header how to read the numbers and which trigger/bar each case informs.
@@ -47,7 +51,7 @@ Both new rigs inherit that discipline verbatim.
 
 ### 1.1 Bar + triggers
 
-`performance-bar.md`, workload class 3 (distribution throughput):
+the v0.6 bar (ADR 0019), workload class 3 (distribution throughput):
 
 > - Raw dist message throughput (small messages; large messages with
 >   fragmentation; bursts).
@@ -62,7 +66,7 @@ pinned OTP (29.0.1). The compute-ratio honesty rule from
 figure, not the cold raw wall-clock, as the bar verdict (raw is shown
 too as the honest operator number but is NOT the bar).
 
-**CONTINGENT triggers it unblocks** (`performance-bar.md` "The
+**CONTINGENT triggers it unblocks** (the v0.6 bar, ADR 0019, "The
 CONTINGENT items"):
 
 - **JIT Tier 2** (DEFER per ADR 0017/0018). Tier 2 arms only if a
@@ -282,7 +286,7 @@ small=500 / large=30 / erpc=150):**
    unexpectedly") at exactly 65536 bytes and up; the dist
    fragmentation threshold. The C-BEAM baseline sends the same 256 KiB
    payload fine. Fragmentation correctness is a v0.6-IN hard
-   prerequisite (`performance-bar.md` class 3); this is the bisected
+   prerequisite (the v0.6 bar, ADR 0019, class 3); this is the bisected
    evidence. Routed to the backlog as a v0.6-IN dist defect.
 2. **A bare daemon runs no `rex`.** A rex `rpc:call` to a `dreamvm-cli
    daemon` (no `--boot`) times out: the handshake + dist LISTENER work
@@ -310,7 +314,7 @@ numbers.
 
 ### 2.1 Bar + triggers
 
-`performance-bar.md`, workload class 1 (Phoenix LiveView under load):
+the v0.6 bar (ADR 0019), workload class 1 (Phoenix LiveView under load):
 
 > - Concurrent HTTP/WS sessions (target: matches C BEAM's session count
 >   per node within 1.5x at saturation).
@@ -531,8 +535,8 @@ other work as well as the rig itself.
 | Dist throughput (Class-3): **LANDED** | `scripts/perf-dist-throughput.sh` + `dreamvm-cli` `dist_storm` example driver + `dreamvm-etf/benches/dist_codec.rs` criterion | acceptance EPMD/daemon shapes (private epmd, plaintext-dist daemon); `erly-erldist-tokio` + `erly-rpc-tokio` connect/RPC (the `cluster status` path); `mise` `erl` responder + baseline | `systemd-run MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback; bounded counts + timeouts + kill-on-drop EXIT trap |
 | Phoenix under load (Class-1): **LANDED** | `scripts/perf-phoenix-liveview-load.sh` (per-class) + `scripts/perf-app-latency.sh` (mixed basket) + `perf_app_latency_verdict.py` + the `ws_load.rs` / `ws-load-client` driver | `start_cluster_with_acceptance_app`; `tls_client.rs` WS client; `phoenix_app/`; `mise` `erl` + acceptance ebins oracle | systemd-run `MemoryMax`/`RuntimeMaxSec` preferred; `ulimit -v VSZ_CAP` + `timeout` fallback + bounded counts + kill-on-drop |
 
-Both: MEASUREMENT rigs (no asserted numbers; the bar lives in
-`performance-bar.md`), C-BEAM-relative within 1.5x, startup-subtracted
+Both: MEASUREMENT rigs (no asserted numbers; the goal lives in
+ADR 0023), C-BEAM-relative ratio, startup-subtracted
 compute-ratio verdict, self-skip green, real pieces (no mock VM),
 release-readiness-walk only.
 

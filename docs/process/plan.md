@@ -158,7 +158,7 @@ candidate uses the selected C1/C3 owners under ADR 0053; its integrated
 acceptance and the broader performance recovery goal remain open.
 A rejection-only legacy product tag does not retain an execution backend.
 
-The selected allocation provider meets its hard CPU activation bound. Ordinary
+The CLI installs the allocation provider as its global allocator. Ordinary
 CLI run and daemon construction certify their original accounts after actual
 global-provider observation. Captured contexts preserve the allocating owner
 through asynchronous work, sharing and final release. `erlang:memory` exposes

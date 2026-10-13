@@ -1475,8 +1475,8 @@ selected runtime. The ingress owns admission, staged work, accepted and
 observed frontiers, wake state, admitted reservations, and begun owner batches.
 A move-only wake claim becomes one queued notice and then one resident owner
 claim; notices are prompts, not delivery authority. Candidate B's packed wake
-word was rejected below the two-percent threshold and did not reduce requested
-representation bytes. The N=1 path retains the batch in the process's same
+word was rejected: its measured CPU change was under two percent and it did
+not reduce requested representation bytes, so its added complexity did not pay. The N=1 path retains the batch in the process's same
 arrival-owner slot, so routes stay disabled and no shared ingress or notice is
 installed. Close and scheduler shutdown seal both forms, drain or
 purpose-retire every accepted entry, and reject later admission. Movement

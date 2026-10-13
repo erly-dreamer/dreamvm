@@ -1,4 +1,4 @@
-//! v0.5 Z4 performance-bar measurements (#57).
+//! v0.5 Z4 performance target measurements (#57).
 //!
 //! Gated by `#![cfg(acceptance)]` -- compiled only under the `just acceptance`
 //! recipe, which builds the release `dreamvm-cli` first. The default `cargo
@@ -6,7 +6,7 @@
 //!
 //! ## What is measured
 //!
-//! Per `docs/stewardship/performance-bar.md`, the v0.5 bar is:
+//! The v0.5 targets were:
 //!
 //! 1. **Cold start <100ms.** Time from `Command::spawn` of a release-build
 //!    `dreamvm-cli daemon` to the first successful TCP connect on the Phoenix
@@ -39,7 +39,7 @@
 //!    soft `DEADLINE_MS` so a regression below the bar does not break
 //!    `just acceptance` (the strict gate is opt-in).
 //!
-//! The bar is the *eventual* v0.5 commitment per the stewardship doc;
+//! The target was the *eventual* v0.5 commitment;
 //! current numbers are higher because the boot path interprets real OTP
 //! `application:ensure_all_started/1` against a fresh DREAM (~9000 BEAM
 //! instructions per slot before the endpoint binds). The number is
@@ -75,7 +75,7 @@ use std::time::{Duration, Instant};
 use harness::{SINGLE_NODE_NAME, start_single_daemon_no_dist_with_acceptance_app};
 
 /// The v0.5 cold-start bar: 100ms from daemon spawn to endpoint accepting
-/// a TCP connection.  Per `docs/stewardship/performance-bar.md`.
+/// a TCP connection.
 const BAR_MS: u128 = 100;
 
 /// The soft deadline: how long the test waits before declaring the cold

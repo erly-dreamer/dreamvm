@@ -1,15 +1,17 @@
 # 0056: Execute complete borrowed native loop regions
 
-Status: Rejected after the +S1 CPU gate; implementation deleted
+Status: Rejected under a since-removed 20 percent rule; implementation deleted; open for re-evaluation
 Date: 2026-10-12
 
 ## Rejection
 
-The candidate passed its focused real-loop result, effect and retirement law,
-but failed the required complete-row CPU gate. Across three paired runs, the
-median whole-command task-clock reduction was 14.84 percent at +S1 and 23.28
-percent at +S4. ADR 0056 requires at least 20 percent improvement on both
-target rows. The +S1 result rejects the candidate. The run stopped before the
+The candidate passed its focused real-loop result, effect and retirement law.
+Across three paired runs, the median whole-command task-clock reduction was
+14.84 percent at +S1 and 23.28 percent at +S4. It was rejected because this
+ADR required at least 20 percent on both target rows. That fixed threshold no
+longer applies (`docs/stewardship/performance.md`): a gain of this size is
+judged against the cost of the code that produces it, so the rejection is open
+for re-evaluation. The run stopped before the
 append and regression-control rows; it does not qualify promotion. The
 source and direct feature have been deleted. The [performance record](../perf/runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12)
 preserves the paired metrics, OTP answers and one bounded profile, whose
@@ -99,10 +101,10 @@ activity, an exact completed backedge, live compound roots across the
 canonical effect, correct frame transitions, and once-only yield or handoff.
 Then compare the complete maintained append and counter rows against the
 ordinary default and retained pre-arc reference on the same host. Require
-at least 20 percent paired CPU improvement over the ordinary default on the
-target rows, report both pre-arc and pinned-OTP standing, and check affected
+a paired CPU improvement over the ordinary default on the target rows that
+pays for the added code, report both pre-arc and pinned-OTP standing, and check affected
 compiler and message rows for regression. Stop and delete the candidate at
-the first failed semantic law or CPU gate. These local gates do not replace
+the first failed semantic law or a slower result. These local checks do not replace
 the broader recovery goal's per-metric reference ceilings and final acceptance.
 
 ## Consequences

@@ -126,7 +126,7 @@ silently satisfies an equation.
 
 - A counter cannot select an authority change on its own. It shows that work
   was or was not performed; whether that is better is a separate judgment
-  against the performance bar.
+  against the current code, per `docs/stewardship/performance.md`.
 - A counter cannot substitute for a semantic fixture. "Zero helper admissions"
   is necessary for process-owned apply and not sufficient: the pinned-OTP
   fixtures decide whether the semantics are right.

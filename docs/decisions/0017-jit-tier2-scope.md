@@ -16,13 +16,13 @@ Date: 2026-06-12
 
 ## Context
 
-The v0.6 perf gate (`docs/stewardship/performance-bar.md`,
+The v0.6 perf gate (`docs/stewardship/performance.md`,
 `docs/design/roadmap.md`) requires "comparable-or-better performance
 vs C BEAM on the named workloads": no workload more than 1.5x slower.
 DREAM ships a Tier 1 Cranelift JIT (`dreamvm-jit-cranelift`,
 non-specialised, leaf-function, shim-dispatch) plus a `dreamvm-types`
 type lattice built to feed a future Tier 2. Both crate scope docs, the
-roadmap table, `performance-bar.md`, and the backlog have carried "JIT
+roadmap table, `performance.md`, and the backlog have carried "JIT
 Tier 2" as a v0.6-CONTINGENT item with an *open* trigger: does v0.6 need
 type-specialised JIT to hit the bar, or does the interpreter path reach
 it with JIT deferred?
@@ -155,7 +155,7 @@ dispatch + multi-scheduler) attacks the measured cause directly; it
 must land and the bar must be RE-MEASURED before any JIT-tier decision
 is even adjudicable.
 
-This is consistent with `performance-bar.md`, which already names Tier
+This is consistent with `performance.md`, which already names Tier
 2 as "the lever **if** Tier 1 + LatencyPolicy + multi-scheduler does
 not meet it", i.e. explicitly downstream of the substrate baseline.
 Deferring Tier 2 honors the bar; it does not deviate from it.
@@ -253,7 +253,7 @@ The reasoning:
   interpreter, not a substitute for fixing the representation.
 
 **The honesty note the roadmap needs** (added to `02-roadmap.md` and
-`performance-bar.md`): "comparable-or-better than C BEAM" means **vs
+`performance.md`): "comparable-or-better than C BEAM" means **vs
 BeamAsm-enabled C BEAM** (the harness oracle is the default JIT build).
 The path to the bar is the **interpreter** (narrow `Term` + dispatch +
 multi-scheduler); JIT Tier 2 is a contingent amplifier, not the
@@ -335,7 +335,7 @@ any in-scope lever, which the current evidence does not show.
   on; re-measurement runs under it.
 - ADR 0009 (feature-gated unsafe): governs C4 arena cons cells (the
   sieve lever), still behind `dreamvm-gc/unsafe-arena`.
-- `docs/stewardship/performance-bar.md`: the bar; gets the honesty
+- `docs/stewardship/performance.md`: the bar; gets the honesty
   note.
 - `docs/crates/dreamvm-jit-cranelift.md`, `dreamvm-types.md`: the Tier
   2 design hooks (`JitFrame::fcalls`, Y->X pre-materialisation, the

@@ -195,10 +195,12 @@ invocation with it. Require an end-to-end producer-to-consumer law, since
 ordinary dispatch tests and successful compilation do not exercise this join.
 
 After the behavior law passes, measure the maintained workload on frozen
-ordinary and candidate products against pinned OTP. Put the CPU threshold and
+ordinary and candidate products against pinned OTP. Put the comparison and
 deletion stop condition in the outcome brief. A green narrow law does not
-establish full-workload activation or performance; reject and delete the
-candidate when paired complete-operation evidence does not meet that threshold.
+establish full-workload activation or performance; judge the paired
+complete-operation evidence against the current code per
+`docs/stewardship/performance.md`, and delete the candidate when it is slower
+or its gain does not pay for its complexity.
 
 For a complete native loop brief, require the worker to identify which selected
 scalar sources actually remain in generated code. A passing entry and backedge

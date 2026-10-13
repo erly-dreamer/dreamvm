@@ -5,7 +5,7 @@
 # This is a manual release measurement, not a CI gate. It builds DREAM in
 # release mode, runs the same committed `.beam` fixtures on DREAM and OTP, and
 # reports the median DREAM/OTP compute ratio. See
-# `docs/stewardship/performance-bar.md` for how to interpret the result and
+# `docs/stewardship/performance.md` for how to interpret the result and
 # `docs/perf/status.md` for the maintained baseline.
 #
 # The two sides exclude startup differently. OTP measures the workload inside
@@ -50,7 +50,8 @@
 #   WARMUP    warm-up runs discarded before timing (default 1).
 #   DREAM_BIN path to the release `dreamvm-cli` binary (default: build it).
 #   FIXTURES  dir holding the committed `.beam` fixtures.
-#   BAR       the pass/fail ratio threshold (default 1.5 per performance-bar.md).
+#   BAR       the pass/fail ratio (default 1.5, the v0.6 reference from ADR 0019;
+#             ADR 0023 sets the current parity goal).
 #
 # EXIT STATUS
 #   0  every covered workload was measured AND DREAM produced the same

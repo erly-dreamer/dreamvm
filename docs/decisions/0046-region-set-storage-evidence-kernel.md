@@ -177,7 +177,7 @@ Landing the default-off evidence feature does not admit an unsafe production
 path. It creates the mechanism needed to collect the measurements that ADR
 0009 requires before such a decision.
 
-This ADR neither waives nor silently redefines ADR 0009's 20 percent threshold
+This ADR neither waives nor silently redefines ADR 0009's measurement rule
 for a production performance claim. There is no conforming safe physical
 backend against which to fabricate that comparison. The later
 candidate-selection ADR must state the exact measured basis for selection and

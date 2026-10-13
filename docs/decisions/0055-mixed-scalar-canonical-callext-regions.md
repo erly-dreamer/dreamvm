@@ -1,6 +1,6 @@
 # 0055: Select mixed scalar and canonical CallExt regions
 
-Status: Rejected after the complete counter CPU gate; implementation deleted
+Status: Rejected (slower on the complete counter row); implementation deleted
 Date: 2026-10-12
 
 The rejected experiment amends ADR 0054 with a distinct default-off product
@@ -163,9 +163,10 @@ epoch and moving-collection laws where they cover unchanged behavior. Do not
 add a fixture-specific executor or a new test framework.
 
 Compare the complete maintained counter and append rows on the same host
-against the current interpreter and retained pre-arc reference. Require at
-least 20 percent paired CPU improvement on the target rows with no affected
-regression. Stop on the first failed semantic law or performance gate. No
+against the current interpreter and retained pre-arc reference. Require a
+paired CPU improvement on the target rows that pays for the added code, with
+no affected regression. Stop on the first failed semantic law or a slower
+result. No
 performance result is inferred from ABI 3.1, ABI 3.2, the short-loop law, or
 the ABI design.
 

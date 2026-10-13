@@ -32,7 +32,7 @@ below is met.
 Revisit this design when measurement demonstrates at least one of these cases:
 
 - After allocator pooling, boxed allocation remains a large enough part of a
-  real workload to clear ADR 0009's performance bar.
+  real workload to pay for the unsafe code under ADR 0009.
 - A supported deployment cannot accept a pooling allocator's resident-memory
   behavior, and bump allocation provides a measured improvement.
 - A new boxed-build-heavy workload changes the cost and risk calculation.

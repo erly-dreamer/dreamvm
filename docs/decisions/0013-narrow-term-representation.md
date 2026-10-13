@@ -652,8 +652,8 @@ ordering, equality, hash, `~p`/`~w`, ETF). No flag day.
 - **(follow-on, separate ADR-0009 gate) C4: Arena cons cells.** With
   the `001`-tagged cons pointer established, bump-allocate cons cells on
   a per-process arena + reference-based GC roots + pointer-identity
-  liveness, behind `dreamvm-gc/unsafe-arena` per ADR 0009 (criterion
-  >=20% evidence). Not part of this ADR; this ADR is its enabling
+  liveness, behind `dreamvm-gc/unsafe-arena` per ADR 0009 (measured
+  evidence). Not part of this ADR; this ADR is its enabling
   representation. *Oracle: GC reduction-count + sieve fixtures.*
   **Shipped in two slices.** The slab pool
   (`docs/design/term/c4-cons-arena.md`) eliminated per-cons malloc/free while

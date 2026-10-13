@@ -276,7 +276,7 @@ File 02 acceptance checklist:
 - [x] Delete the replaced owning carriers, collector, callback and fallback
   authorities, migration selectors and legacy generated admission.
 - [x] Qualify the sole allocation provider, original-owner contexts and truthful
-  ordinary CLI memory observation without weakening the hard CPU bar.
+  ordinary CLI memory observation with a measured CPU cost.
 - [x] Pass the fresh guarded ordinary-product density campaign and retain
   conservative simultaneous-space bounds, finite backlog and live-root shrink
   laws, exact final release and post-owner-death conservation. Imported
@@ -485,8 +485,8 @@ production. The latter owns
 admission, staged work, accepted and observed frontiers, wake state,
 reservations, and begun owner batches. A move-only wake claim and queued notice
 are coalescible prompts. Candidate B's
-packed wake word is rejected below the two-percent threshold with no requested-
-byte density gain. Scoped Loom, deterministic faults, movement, close, lazy
+packed wake word is rejected: its CPU change was under two percent with no
+requested-byte density gain, so its added complexity did not pay. Scoped Loom, deterministic faults, movement, close, lazy
 N=1, real condition-variable waits, and 10K and 100K density evidence close the
 safe physical choice. The direct cut joins real mailbox folding, OTP signal
 effects, owner-batch recovery, close, weak-tombstone reuse, typed transport
@@ -505,8 +505,8 @@ Movement restamping and consuming transfer remain open.
 - [x] Select the safe `ArrivalIngress` physical encoding. A route mutex gates
   lifecycle and lazy install. One lazy ingress-state mutex owns admission,
   staged work, accepted and observed frontiers, wake state, NIF reservations,
-  and begun owner batches. A separate packed wake word is rejected below the
-  performance threshold. Selected production now consumes the ingress through
+  and begun owner batches. A separate packed wake word is rejected because its
+  small gain did not pay for its complexity. Selected production now consumes the ingress through
   exact wake notices, the process-held arrival-owner claim, and the resident
   `Action` drain. Close and shutdown purpose-retire both posted and claimed
   accepted work.

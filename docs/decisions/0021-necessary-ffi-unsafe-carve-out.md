@@ -9,8 +9,8 @@ benchmark). Does NOT supersede or weaken it.
 
 The workspace defaults to `unsafe_code = "forbid"`. ADR 0009 governs `unsafe`:
 safe Rust is the default, and `unsafe` reached for a PERFORMANCE win is allowed
-only behind a per-crate Cargo feature gate (default off) with criterion evidence
-showing >=20% on a realistic workload.
+only behind a per-crate Cargo feature gate (default off) with measured evidence
+on a realistic workload that the gain pays for the unsafe code.
 
 That rule is framed entirely around *perf* unsafe. It does not fit a second,
 genuinely different case that BEAM parity forces: **necessary FFI**, a syscall
@@ -19,7 +19,7 @@ ONLY way to implement an observable OTP behaviour. Two reasons the ADR-0009 test
 mis-applies here:
 
 1. It is not a speed optimization. It is the only implementation. There is
-   nothing to benchmark; a >=20%-gain gate is meaningless.
+   nothing to benchmark; a measured-gain requirement is meaningless.
 2. A feature-gate-default-off would mean the feature does not work unless an
    operator flips a build flag, which defeats the drop-in BEAM-parity goal (OTP
    supports it out of the box).
@@ -47,7 +47,7 @@ permitted under a tight discipline. It is allowed when ALL of:
    the option payload, so a wrong optname/length is a clean `{error, einval}`,
    not memory-unsafe.)
 4. **Not a perf optimization.** If the motivation is speed, ADR 0009 applies
-   instead (feature gate + >=20% criterion evidence). This carve-out is ONLY for
+   instead (feature gate + measured gain). This carve-out is ONLY for
    "no safe way to express the syscall/C-ABI call at all."
 
 ADR 0009 is unchanged: perf-unsafe still requires the feature gate + benchmark.
@@ -61,7 +61,7 @@ This adds a second, narrower lane beside it; it does not widen the perf lane.
   `{raw, P, O, ValBin}` setopts/getopts path now matches OTP (`ok` /
   `{raw,P,O,<<Bytes>>}` read-back) instead of `badarg`.
 - Future necessary-FFI requests are judged against the four conditions above,
-  not against ADR 0009's benchmark bar. Each still gets a one-line note in the
+  not against ADR 0009's measurement requirement. Each still gets a one-line note in the
   crate scope doc (the module + why no safe wrapper exists).
 - The pattern to copy: `unsafe_code = "deny"` at the crate, a single audited
   module with `#![allow(unsafe_code)]` and the safety argument, no `unsafe`

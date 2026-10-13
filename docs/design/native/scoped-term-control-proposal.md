@@ -28,7 +28,8 @@ acquire a heap, collect, resolve a generation or execute a BIF independently.
 ## Rejected mixed scalar and CallExt region
 
 [ADR 0055](../../decisions/0055-mixed-scalar-canonical-callext-regions.md)
-rejects the separate ABI 3.3 experiment after its complete counter CPU gate.
+rejects the separate ABI 3.3 experiment because it is slower on the complete
+counter row.
 The real wrapper qualifies cold generated entry, canonical frames, exact
 results and budget retirement. The combined feature nevertheless regresses
 whole-command counter CPU. Its implementation is deleted; the rejected
@@ -44,7 +45,8 @@ existing default-off contract; rejection of ABI 3.3 grants it no promotion.
 The complete-loop candidate was evaluated separately under
 [ADR 0056](../../decisions/0056-complete-borrowed-native-loops.md), behind the
 direct default-off `borrowed-loop-jit` feature. It did not activate this ABI
-3.0 experiment. The candidate failed its +S1 CPU gate. Its source and feature have been
+3.0 experiment. It cut whole-command CPU by 14.84% at +S1 and 23.28% at +S4 but was
+rejected under a since-removed 20 percent rule. Its source and feature have been
 deleted; the [screen record](../../perf/runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12)
 preserves the result. This does not qualify the ABI 3.0 experiment for
 promotion.

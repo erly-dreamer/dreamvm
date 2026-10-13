@@ -56,7 +56,7 @@ common operation by construction, with broader custody established when the
 operation actually needs growth, effects or suspension.
 
 This review makes no runtime changes. ADR 0055's mixed scalar and canonical
-CallExt candidate fails the complete counter CPU gate and is rejected. Its
+CallExt candidate is slower on the complete counter row and is rejected. Its
 runtime laws pass, but the repeated canonical operation boundary remains the
 leading structural issue for the next execution cut. The
 [performance status](status.md) remains the measured standing, and the
@@ -289,7 +289,7 @@ percentage of the entire recovery goal.
 
 | Priority | Finding | Evidence strength | Next decision |
 | --- | --- | --- | --- |
-| P0 | Complete synchronous operation and native CallExt/BIF boundaries | ADR 0056 missed the +S1 retention gate; its profile has runtime self costs without usable callers, and its source was deleted. ADR 0057 records a distinct prepared-BIF loop hypothesis for bounded evaluation | Qualify ADR 0057 actual invocation and retirement, then run its paired CPU gate |
+| P0 | Complete synchronous operation and native CallExt/BIF boundaries | ADR 0056 cut CPU by 14.84% at +S1 and 23.28% at +S4 but was rejected under a since-removed 20% rule; its profile has runtime self costs without usable callers, and its source was deleted. ADR 0057 records a distinct prepared-BIF loop hypothesis for bounded evaluation | Qualify ADR 0057 actual invocation and retirement, then run its paired CPU comparison |
 | P0 | Compound comparison has material inclusive cost with unclear traversal and continuation shares | Current ETF and Mix callers plus source | Separate required comparison work from root qualification and service frequency |
 | P1 | Ordinary C1 construction/import can do work proportional to existing owner state | Current rewriting samples, source and historical intervention | Identify the current compiler operations that select replacement or broad import preparation |
 | Addressed P1 | Historical code publication copied existing collections into each successor snapshot; current snapshots share unchanged buckets | Historical no-op/boot attribution and current changed-bucket source | Do not carry the full-copy mechanism forward as a current Mix cause; the residual Mix gap remains unresolved |
@@ -636,12 +636,11 @@ inside a span. Static source-order and per-member resume checks did not
 establish runtime interior yield/resume, collection, or suspension behavior.
 No grouped operation spans are implemented in the current source.
 
-The same-source five-million counter row failed the CPU gate. In the first
+The same-source five-million counter row is much slower. In the first
 screen, the candidate took 3.25 times the ordinary task-clock. After the
 binding-polarity repair, the rejected candidate regressed median paired
 whole-command task-clock by +211.45%, or 3.11 times ordinary. Net task-clock,
-instructions, and cycles also regressed. The fixed gate requires a 20%
-improvement. The exact pair results are in the
+instructions, and cycles also regressed. The exact pair results are in the
 [performance record](runs/c1-c3-broader-runtime-2026-10-11.md#grouped-operation-and-source-binding-screen-2026-10-11).
 The maintained 200-million row was not run. No profile attributes a fraction
 of the measured whole-row regression to any individual helper, and neither
@@ -702,13 +701,13 @@ scoped ABI 3.0 five-million counter row regressed paired task-clock by
 211.45% ([first screen](runs/c1-c3-broader-runtime-2026-10-11.md#scoped-term-control-loop-screen-2026-10-11),
 [grouped screen](runs/c1-c3-broader-runtime-2026-10-11.md#grouped-operation-and-source-binding-screen-2026-10-11)).
 The separate ABI 3.1 maintained counter row improved task-clock by about
-2.2%, below the 20% gate, and did not establish generated activity on the
-full row. ABI 3.2 failed at the X1-to-Y0 move before observing a selected
+2.2% and did not establish generated activity on the full row. ABI 3.2 failed at the X1-to-Y0 move before observing a selected
 `counters:add/3` call and has no CPU result. None qualifies or estimates this
 distinct proposal. Reuse the existing real fixtures, pinned-OTP oracles and
 complete-row harness. Require actual activity, physical frame/root,
-exact-successor and once-only handoff proof, then at least 20% paired CPU
-improvement on the target rows with no affected regression.
+exact-successor and once-only handoff proof, then a paired CPU comparison on
+the target rows with no affected regression, judged per
+`docs/stewardship/performance.md`.
 
 The ABI 3.3 short and cold long-loop laws now pass, including physical frame
 use, exact counter results and retirement before budget reentry. The release
@@ -748,9 +747,9 @@ the exact dynamic owner, generation, successor and once-only effect gates.
 The complete borrowed-loop contract in
 [ADR 0056](../decisions/0056-complete-borrowed-native-loops.md) was evaluated
 behind the direct `borrowed-loop-jit` feature, without activating the older
-ABI 3.0 experiment. Its real counter row improved at both scheduler counts,
-but +S1 missed the required 20 percent paired CPU threshold, so the candidate
-was rejected. The bounded profile found runtime self samples but no usable
+ABI 3.0 experiment. Its real counter row improved at both scheduler counts
+(14.84% at +S1, 23.28% at +S4), but the candidate was rejected under a
+since-removed 20 percent threshold; it is open for re-evaluation. The bounded profile found runtime self samples but no usable
 caller chains. Source and direct feature deletion is complete. The exact paired results and profile limits are in the
 [run record](runs/c1-c3-broader-runtime-2026-10-11.md#complete-borrowed-loop-candidate-screen-2026-10-12).
 Do not treat the design contract, focused law or partial CPU improvement as
@@ -772,9 +771,8 @@ established yet. The law must
 prove generated activity, continuous canonical Ref custody through physical
 frame and tail transitions, and capability retirement before every root or
 owner handoff, with exact per-call effects and no replay across budget resume.
-A paired counter S1 improvement of at least 20% against the
-ordinary parent, with no material S4 or append regression, is only this local
-candidate gate; it does not close the broader pre-arc or pinned-OTP ceiling.
+A paired counter S1 comparison against the ordinary parent, with no material
+S4 or append regression, is only this local candidate check; it does not close the broader pre-arc or pinned-OTP ceiling.
 The rejected ADR 0056 implementation and feature remain deleted.
 
 ### P1: construction and import lack a uniform inexpensive success path
@@ -1192,12 +1190,14 @@ The direct-trace candidate removed intermediate generic term-plan staging
 before the existing canonical tail writer. Its focused graph-copy and tail
 laws passed. In three interleaved CPU 2 ring/gen_server pairs against the
 ordinary release baseline, the median paired whole-command ring task-clock
-improved by 2.69%, below the predeclared 5% gate. Median paired gen_server
-task-clock regressed by 0.22%, within the 2% bound. Boot-subtracted task-clock,
+improved by 2.69%, and median paired gen_server task-clock moved by +0.22%.
+Boot-subtracted task-clock,
 instructions and cycles moved by -2.72%, -2.06% and -2.78% for ring, and by
 +0.22%, +0.49% and +0.51% for gen_server. Positive values denote candidate
-regressions. The candidate failed its primary gate and is deleted; no
-additional repeat or profile of it was performed. The [complete screen record](runs/c1-c3-broader-runtime-2026-10-11.md#message-graph-copy-direct-tail-staging-screen)
+regressions. The candidate removed staging work and was deleted only because
+it missed a fixed 5% retain rule that no longer applies; re-judge it against
+the current code (`docs/stewardship/performance.md`). No additional repeat or
+profile of it was performed. The [complete screen record](runs/c1-c3-broader-runtime-2026-10-11.md#message-graph-copy-direct-tail-staging-screen)
 records the exact source and binary identities, pair values, OTP results and
 external evidence path.
 
@@ -1213,10 +1213,8 @@ do not provide a useful CPU gain on the same inputs above:
 | Second | 6.339580 s to 6.348230 s (+0.14%) | 33.038160 s to 33.896890 s (+2.60%) |
 
 These completed runs exit successfully with pinned OTP answer checks. The
-pre-recorded retain rule requires at least 5% median paired CPU improvement
-on both rows and no paired regression above 2%. The second gen_server pair
-violates the latter condition, so another pair cannot rescue the candidate.
-The screen stops early without further candidate runs or profiling. This
+candidate is slower on ring in both pairs and on gen_server in the second, so
+the screen stops early without further candidate runs or profiling. This
 rejects the cut; it does not establish a precise regression estimate, qualify
 the full maintained basket or restore the overall performance ceiling.
 
@@ -1307,8 +1305,10 @@ Deferring scaling measurements does not defer those ownership obligations.
 
 1. Keep the rejected [ADR 0056](../decisions/0056-complete-borrowed-native-loops.md)
    implementation deleted and its performance evidence in the run record. The
-   +S1 complete-row CPU gate failed, and the bounded profile did not identify
-   usable callers. Do not recreate that implementation.
+   It was rejected under a since-removed 20% rule despite cutting CPU by 14.84%
+   at +S1 and 23.28% at +S4, and the bounded profile did not identify usable
+   callers. Re-evaluate it under `docs/stewardship/performance.md` before
+   deciding whether to recreate it.
 2. Evaluate the distinct bounded hypothesis in
    [ADR 0057](../decisions/0057-prepared-bif-effects-in-native-loops.md) only
    after its real invocation and retirement law proves generated activity,

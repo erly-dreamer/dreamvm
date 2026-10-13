@@ -61,8 +61,8 @@ supersede older ones.
 
 - [0053: Select the execution-word integer native product](0053-execution-word-integer-native-product.md) (accepted contract; selects exact ABI 2.0, product and artifact commitments; bounded integer invocation is an ordinary default candidate, with integrated performance acceptance pending)
 - [0054: Select the scoped term-control native product](0054-scoped-term-control-native-product.md) (accepted contract; selects distinct ABI 3.0, source plan, original helper lender and closed entry/body/thunk graph; invocation and performance acceptance remain pending)
-- [0055: Select mixed scalar and canonical CallExt regions](0055-mixed-scalar-canonical-callext-regions.md) (rejected after the complete counter CPU gate; implementation deleted)
-- [0056: Execute complete borrowed native loop regions](0056-complete-borrowed-native-loops.md) (rejected after the +S1 CPU gate; implementation deleted)
+- [0055: Select mixed scalar and canonical CallExt regions](0055-mixed-scalar-canonical-callext-regions.md) (rejected: slower on the complete counter row; implementation deleted)
+- [0056: Execute complete borrowed native loop regions](0056-complete-borrowed-native-loops.md) (rejected under a since-removed 20 percent rule; open for re-evaluation)
 - [0057: Use prepared BIF effects in source-derived native loops](0057-prepared-bif-effects-in-native-loops.md) (accepted bounded default-off evaluation; implementation and promotion pending)
 
 ## How to add an ADR

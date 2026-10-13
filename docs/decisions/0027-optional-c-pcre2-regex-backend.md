@@ -118,9 +118,9 @@ ADR is the direct application: default-off, pure-Rust-first, additive-only,
 honest advertising. The framing is reused verbatim where it applies.
 
 ADR 0009 governs `unsafe` reached for a PERFORMANCE win: default-off feature
-gate plus >=20% criterion evidence. This is not that. There is nothing to
+gate plus measured gain. This is not that. There is nothing to
 benchmark; the C backend is the only faithful implementation of these
-constructs, not a faster one. The ADR-0009 benchmark bar does not apply,
+constructs, not a faster one. ADR 0009's measurement requirement does not apply,
 exactly as ADR 0021 carved out for necessary FFI and ADR 0026 reaffirmed for
 its crypto tail.
 

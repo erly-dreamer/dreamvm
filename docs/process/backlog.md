@@ -436,7 +436,7 @@ alone.
   path is interpreted `erl_scan`/`erl_parse`, not separate subsystem bugs.
 - Move file I/O off scheduler threads if profiling shows scheduler blocking.
   Long-running host-task I/O already uses the Tokio blocking pool.
-- Replace the dual `file_server_2` path only if the performance bar shows a
+- Replace the dual `file_server_2` path only if a measurement shows a
   meaningful cost. Retire the OTP boot child and whole-file intercept together;
   see `ka3-ka4-native-file-front-door.md`.
 - Finish trace-tool compatibility:
@@ -1142,7 +1142,7 @@ trigger.
   operator need after 1.0. Until then, keep opcode support additive, declare
   version-sensitive trust gates, stamp sidecar metadata, and keep the pin
   injectable. Do not imply that swapping archives alone provides compatibility.
-- **Narrow `Term`.** Re-read ADR 0013 and require the performance-bar trigger
+- **Narrow `Term`.** Re-read ADR 0013 and require a measured need
   before changing bignum/float boxing.
 - **Debug heap estimates.** Revisit large atom-keyed-map
   `erts_debug:flat_size/1` only for a real consumer. OTP's internal atom-index
@@ -1158,7 +1158,7 @@ trigger.
   DREAM's term order differs from OTP's non-portable atom-table order. Binary
   and integer keys already match.
 - **Native maps fast paths.** Restore native higher-order map iterators only if
-  the performance bar measures a need; `maps.beam` works today.
+  a measurement shows a need; `maps.beam` works today.
 - **Native coverage counters.** Add per-line `code:get_coverage` counters if
   real tooling observes the native path. The form-patch fallback currently
   serves Mix and rebar3 cover.
@@ -1239,8 +1239,8 @@ trigger.
   characterization and per-scheduler GC after scheduler policies genuinely
   differ.
 - **Unsafe performance features.** ADR 0009 requires each unsafe path to be
-  default-off, feature-gated, and backed by a realistic Criterion benchmark
-  showing at least 20% improvement.
+  default-off, feature-gated, and backed by a realistic matched benchmark
+  showing a gain that pays for the unsafe code.
 - **Load representation.** Add streaming/mmap BEAM loading only when load time
   appears in benchmarks; change `SelectVal` storage only with Criterion data.
 - **Executable wrappers.** Add a tiny wrapper fallback to `dreamvm link` when a

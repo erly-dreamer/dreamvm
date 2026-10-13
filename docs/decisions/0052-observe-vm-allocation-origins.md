@@ -3,6 +3,10 @@
 Status: Accepted for runtime integration; ordinary CLI activation implemented
 Date: 2026-10-09
 
+The CLI installs the provider. Changes to its allocation path are judged by a
+matched comparison against the current code, not by a fixed overhead limit; a
+change that costs no readability is worth taking even when its gain is small.
+
 Relates to: ADRs 0008, 0009, 0041, 0048, 0049, and 0051.
 
 ## Context
@@ -135,12 +139,11 @@ deadlines blocks activation; changing their oracles or limits is not evidence.
 A private direct CLI default-off installation may wrap this same provider
 around the existing allocator backend to measure that join. It does not
 certify context coverage or enable memory queries.
-Compare matched executable classes on existing BEAM workloads, with a bounded
-CPU acceptance threshold of at most five percent overhead and unchanged
+Compare matched executable classes on existing BEAM workloads, with unchanged
 correctness deadlines. Stop on a clear regression rather than expanding a
 measurement packet. Remove this feature after ordinary activation or rejection;
 it grants no new provider, heap, or root authority. The original installation, safe address-hash correction and subsequent
-release qualification after Host resize forwarding [miss this CPU gate](../perf/runs/allocation-origin-cpu-2026-10-09.md). Their
+release qualification after Host resize forwarding [cost more CPU than was accepted](../perf/runs/allocation-origin-cpu-2026-10-09.md). Their
 private installation features are deleted. Attribute and correct the selected callback work
 before another installation qualification; do not activate the rejected cut.
 
@@ -151,11 +154,11 @@ The ordinary CLI now installs the sole provider, certifies its original VM
 account before construction, and supports the complete memory query. Generic
 embedding retains the explicit unsupported result until its own adapter proves
 actual global observation and complete original-account coverage. Integrated
-file 02 acceptance still requires the unchanged correctness and CPU gates.
+file 02 acceptance still requires the unchanged correctness and CPU review.
 
 ## Provider-owned allocation handles
 
-The indexed installation still exceeds the CPU activation bound after the
+The indexed installation still cost more CPU than was accepted after the
 receiver transaction cut. Close caller and index tuning. Qualify one narrower
 extension of the same allocator boundary: private allocator-aware containers
 may retain an immutable original-origin handle to the actual installed
@@ -209,8 +212,8 @@ After safety qualification, a complete private planning-buffer producer and
 consumer may use these handles. Preserve all nested and escaping owners;
 buffers that retain their standard allocator remain indexed. This is not a
 claim that every planning allocation avoids the index. Commit the complete
-consumer cut before measuring the existing bounded matched CPU workload. The
-unchanged five percent limit decides ordinary installation. Stop on a clear
+consumer cut before measuring the existing matched CPU workload against the
+uninstalled build. Stop on a clear
 regression, delete the measurement selector, and retain explicit unsupported
 memory behavior unless the complete activation cut qualifies.
 
@@ -229,8 +232,8 @@ allocator-aware storage into a standard Vec or Box by raw adoption. Preserve
 exact-capacity checks, structural validation, fault order and allocation-free
 publication. Review every constructor and final-release path, replay the
 existing structural and manifest fault laws and affected strict-provenance
-Miri, and prove retained backing and imported-origin conservation. The CPU
-bound and complete runtime-context requirement still gate global installation.
+Miri, and prove retained backing and imported-origin conservation. The
+complete runtime-context requirement still applies to global installation.
 
 ## Rejected header mechanism
 

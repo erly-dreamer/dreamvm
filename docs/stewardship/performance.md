@@ -1,4 +1,4 @@
-# Performance bar
+# Performance
 
 DREAM aims for C BEAM parity or better on representative workloads. Where the
 best safe-Rust implementation remains slower, record the gap and its measured
@@ -71,6 +71,21 @@ allocation, cloning, locking, or repeated conversion when the simpler code is
 also clearer. Require evidence before accepting clever encodings, forced
 inlining, manual unrolling, a new concurrency structure, or a readability cost.
 
+## Judge a change against the current code
+
+Compare a candidate with the code it would replace, not with a fixed
+percentage. Small gains add up:
+
+- A change that costs no readability is worth taking even when its gain is
+  too small to measure on its own.
+- A change that adds complexity needs a measured gain that pays for it.
+- A measured slowdown, or a readability cost the gain does not pay for, is a
+  reason to decline. Missing a target percentage is not.
+
+When you reject a candidate, record which reason applied, so a later reader
+can tell "slower" from "not worth its complexity" and does not mistake an
+untested idea for a rejected one.
+
 A negative result is useful when it prevents the same idea from being repeated.
 Keep a concise dated note under `docs/perf/runs/` or the relevant design page
 with the baseline, experiment, result, and decision. Do not turn the repository
@@ -83,7 +98,8 @@ Algorithmic unsafe optimizations follow ADR 0009:
 - the safe implementation remains the default;
 - the unsafe path is a specifically named per-crate feature;
 - both paths expose the same public API and BEAM behaviour;
-- a realistic benchmark demonstrates at least a 20% improvement; and
+- a matched comparison on a realistic workload shows a gain that pays for the
+  unsafe code's audit, Miri, and maintenance cost; and
 - tests exercise both configurations, including equivalence where practical.
 
 These rules remain unchanged for production and swappable algorithmic unsafe

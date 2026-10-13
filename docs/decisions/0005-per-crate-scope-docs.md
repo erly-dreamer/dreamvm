@@ -169,7 +169,7 @@ What this ADR requires now:
 - **A `## Performance budget` section only where a budget exists**:
   a workload, a bound, and the benchmark that measured it. Crates
   with no measured bound omit the section rather than carrying an
-  empty template stanza. `docs/stewardship/performance-bar.md`
+  empty template stanza. `docs/stewardship/performance.md`
   governs when a budget is required at all.
 
 The substance requirements are unchanged and still binding: the

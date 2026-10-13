@@ -65,8 +65,7 @@ and swappable algorithmic `unsafe` is allowed only behind a per-crate Cargo
 feature gate with benchmark evidence (ADR 0009). The canonical tagged word and
 coallocated B5 RegionSet use only the narrow audited foundation exceptions
 selected by ADRs 0013 and 0049. ADR 0052 separately selects one
-qualified allocation-origin provider for safe runtime integration. Global
-installation remains gated on complete accounting and CPU evidence. No raw
+allocation-origin provider, which the CLI installs as its global allocator. No raw
 representation tournament is currently open;
 a future one needs a fresh coordinated ADR, a default-off direct-crate feature
 with no facade forwarding or runtime consumer, one narrow audited module,
@@ -80,13 +79,15 @@ cutover and deletion over another inactive precursor or policy experiment.
 Defer reversible layout, packing, growth, placement, batching, attachment, and
 engine policy to the continuation plan unless a hard correctness or resource
 gate makes the choice part of the current cut. A tournament must change one
-named unresolved decision and carry a bounded threshold and stop condition.
+named unresolved decision and carry a stop condition. Its result is judged
+against the current code, not against a fixed percentage: a change that costs
+no readability is worth taking even when its gain is small.
 Its source is committed on a coherent experiment branch before measurement,
 lives privately in the owning crate behind a direct default-off feature or
 test configuration, and is deleted after rejection while Git retains the
 evidence. Use an external harness only when the question is inherently
 external to the owning crate.
-See ADR 0051 and `docs/stewardship/performance-bar.md`.
+See ADR 0051 and `docs/stewardship/performance.md`.
 
 ### Trust model
 
@@ -187,8 +188,8 @@ No silent OTP-version drift: the supported OTP is named in
   against accidental malformed input remains required; hostile workloads need
   a separately designed process and OS sandbox boundary.
 - "Add `unsafe` to a swappable production algorithm" -> decline unless behind
-  a per-crate Cargo feature gate (default off) with criterion benchmark
-  evidence showing >=20% on a realistic workload (ADR 0009).
+  a per-crate Cargo feature gate (default off) with a matched benchmark on a
+  realistic workload showing a gain that pays for the unsafe code (ADR 0009).
 - "Add `unsafe` to a canonical foundation representation" -> decline unless a
   governing ADR proves that no conforming safe physical peer exists and
   selects one private audited representation with Miri, property, fault,

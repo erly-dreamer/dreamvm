@@ -1190,8 +1190,9 @@ selected the route mutex plus one lazy ingress-state mutex now used by the
 selected runtime. The ingress owns admission, staged work, accepted and
 observed frontiers, wake state, admitted reservations, and begun owner batches.
 Move-only wake claims and notices are coalescible prompts, and a queued-count
-atomic is only an optimistic hint. The packed-atomic challenger was rejected
-below the two-percent threshold with no requested-byte density benefit. A
+atomic is only an optimistic hint. The packed-atomic challenger was rejected:
+its CPU change was under two percent with no requested-byte density benefit,
+so its added complexity did not pay. A
 notice is revalidated into the process's arrival-owner claim, which the
 resident `Action` consumer drains under `RunLease`. The N=1 path retains its
 batch in the same process-owned claim without installing a shared route,

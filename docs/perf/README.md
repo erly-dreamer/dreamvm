@@ -6,7 +6,7 @@ fairness.
 
 Start with [status.md](status.md) for the current measured comparison with the
 pinned OTP release. The performance target and unsafe-code rules live in the
-[performance stewardship guide](../stewardship/performance-bar.md), ADR 0023,
+[performance stewardship guide](../stewardship/performance.md), ADR 0023,
 ADR 0009, and ADR 0021.
 
 The [C1/C3 structural review](c1-c3-structural-review.md) explains why the

@@ -1204,7 +1204,8 @@ profiles remove `copy_into` and `clone_leaf` from the reported hot set and put
 the shared command engine at 57.58% of AOT and 45.62% of JIT samples. The next
 exact shared-Rust specialization saved only 0.05% of interpreter instructions
 and 0.15% of JIT instructions, so it is rejected. Its 12.79% JIT cycle
-improvement does not satisfy the retain rule's independent instruction gate.
+improvement was not kept under an earlier retain rule that also required an
+instruction gain; that rule no longer applies, so it is open for re-evaluation.
 Backend-specific fixed-field lowering and an SSA cursor remain closed for this
 subject.
 

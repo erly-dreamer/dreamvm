@@ -78,7 +78,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
    app rather than a microbench, and *that* evidence re-arms the
    substrate-vs-JIT decision. The reframe in decision 1 is legitimate only
    because it is paired with this harder-to-game aggregate measurement;
-   reframing without it would be bar-loosening, which `performance-bar.md`
+   reframing without it would be bar-loosening, which `performance.md`
    forbids.
 
 3. **The Cranelift JIT is the named 1.x ceiling-raiser, NOT a v0.6
@@ -108,7 +108,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
   WS-serving defect) were both subsequently root-caused and fixed; Phase 0
   is therefore substantially met. The owed step is to *verify* those hold
   and stand up the realistic mixed-load rig, not to re-fix them.
-- `performance-bar.md` workload-class-1 (the aggregate app gate) and
+- `performance.md` workload-class-1 (the aggregate app gate) and
   class-2 (the dispatch-dominated floor) get the per-class reframe.
 - ADR 0017 and ADR 0018 are unchanged in substance; this ADR supplies the
   bar-level adjudication they deferred.
@@ -116,7 +116,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 ## Alternatives considered
 
 - **(a) Reframe and move on, no gate.** Rejected: loosening the bar to
-  flatter DREAM is the exact anti-pattern `performance-bar.md` forbids.
+  flatter DREAM is the exact anti-pattern `performance.md` forbids.
   The reframe is only sound when paired with the Phase-0.5 aggregate gate.
 - **(b) Commit the JIT for v0.6.** Rejected: the arithmetic forecloses it
   (ADR 0018 Ground 2) and it optimizes the wrong layer at the wrong time
@@ -131,7 +131,7 @@ nominally intact, and the larger reframe-vs-rearchitect choice was
 ADR 0013 (narrow Term), ADR 0017 (JIT Tier 2 scope), ADR 0018 (trigger
 re-evaluation); `docs/design/jit/threaded-dispatch-feasibility.md`;
 `docs/perf/status.md`;
-`docs/stewardship/performance-bar.md`;
+`docs/stewardship/performance.md`;
 `docs/crates/dreamvm-interp.md` "Gate-2 dispatch performance";
 `~/github/erlang/otp/erts/emulator/beam/beam_emu.c`;
 `~/github/erlang/otp/erts/emulator/internal_doc/BeamAsm.md`;

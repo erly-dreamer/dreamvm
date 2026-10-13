@@ -10,8 +10,9 @@ Relates to: ADRs 0009, 0050, 0053, 0054, and 0056.
 The ABI 3.3 mixed region was deleted after its complete counter row regressed.
 It called the interpreter for scalar decrement, frame changes, moves, and the
 tail edge. The ABI 3.4 complete loop passed its focused result and retirement
-law, but missed the required +S1 CPU gate; its product and feature were also
-deleted. Neither experiment selects a current loop authority.
+law and cut whole-command CPU by 14.84 percent at +S1 and 23.28 percent at
++S4, but was rejected under a since-removed 20 percent rule; its product and
+feature were also deleted. Neither experiment selects a current loop authority.
 
 The existing integer body already emits scalar arithmetic, branches, source
 debits, and polls, but sends every `CallExt` back to bytecode. The scoped
@@ -151,10 +152,11 @@ completed effect to prove that resumption does not replay it. Reuse existing
 trace, epoch, allocation, GC, and exception laws where they exercise the same
 boundary.
 
-Run one paired whole-row screen against the ordinary C1 path. Require at least
-20 percent CPU improvement on counter S1. S4 and append must show no material
-regression under the existing paired-run rules. Stop and delete the candidate
-on failed semantic qualification or the first failed CPU gate; do not add
+Run one paired whole-row screen against the ordinary C1 path on counter S1.
+S4 and append must show no material regression under the existing paired-run
+rules. Keep the candidate when its measured gain pays for its added code, per
+`docs/stewardship/performance.md`. Stop and delete it on failed semantic
+qualification, or when it is slower or not worth its complexity; do not add
 rescue rounds.
 The broader recovery goal and its pre-arc/reference ceilings remain unchanged.
 

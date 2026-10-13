@@ -4,8 +4,8 @@
 // operator-facing question with numbers: how long does it take a fresh DREAM
 // process to go from nothing to a *ready node* -- kernel_sup up, code_server +
 // file_server_2 + kernel_safe_sup registered, the OTP application_controller
-// running with kernel marked `running`. That is the Class-4 cold-start bar in
-// `docs/stewardship/performance-bar.md`:
+// running with kernel marked `running`. That is the v0.6 Class-4 cold-start
+// target (ADR 0019):
 //
 //   "Bar: <100ms cold-start for the daemon without an app; under 1.5x of
 //    equivalent `erl -boot` cold start for the Phoenix app."
@@ -15,7 +15,7 @@
 // BENEATH that -- the bare kernel/OTP boot with no application started -- so
 // the readiness audit can see where the daemon's no-app boot time goes and
 // whether the contingent JIT-Tier-2 / AOT-prebake work (gated on this number,
-// per performance-bar.md class 4) is warranted.
+// per the v0.6 class 4) is warranted.
 //
 // # The two phases measured (so the rig shows where boot time goes)
 //
@@ -50,8 +50,8 @@
 // few-boots-per-run measurement rig, NOT a hot microbench. Do NOT raise the
 // sample size into the hundreds; a multi-minute cold-start bench informs
 // nothing because nobody runs it. criterion stores its own baselines across
-// runs; this rig hard-codes NO numbers and asserts NO bar (the bar lives in
-// performance-bar.md; this rig feeds it).
+// runs; this rig hard-codes NO numbers and asserts NO target (ADR 0023 owns
+// the goal; this rig reports).
 //
 // HOW TO RUN IT:
 //   cargo bench -p dreamvm --bench cold_start
@@ -59,8 +59,8 @@
 //
 // Read `cold_start/kernel_boot_to_ready` as the headline number and
 // `cold_start/scheduler_init` as the floor; the difference is the OTP-boot
-// cost. Compare against the Class-4 <100ms daemon-no-app bar in
-// `docs/stewardship/performance-bar.md`.
+// cost. Compare against the v0.6 Class-4 <100ms daemon-no-app target
+// (ADR 0019).
 //
 // REQUIRES a selected OTP installation -- the kernel boot loads real OTP
 // `.beam` files from the installation's ebin dirs. Without it the bench

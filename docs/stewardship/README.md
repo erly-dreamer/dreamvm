@@ -21,7 +21,7 @@ in the [focused maintainer plans](../plans/) and
   in-process VM is not a hostile-tenant boundary.
 - [Resilience](resilience.md) covers errors, malformed input, runtime
   invariants, and graceful degradation.
-- [Performance bar](performance-bar.md) defines how performance claims and
+- [Performance](performance.md) defines how performance claims and
   optimization decisions are measured.
 - [Simplicity](simplicity.md) sets the readability and abstraction bar.
 - [Documentation](documentation.md) defines the public documentation ladder,

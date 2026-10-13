@@ -187,7 +187,7 @@ Measure the existing maintained scheduled CLI Fibonacci workload on the same
 host with the feature enabled and disabled. Preserve exact results and the
 existing workload protocol. This realistic end-to-end benchmark qualifies the
 ADR 0009 measurement requirement instead of introducing a separate Criterion
-process; the required improvement remains at least 20 percent. Historical
+process; the comparison must show a gain that pays for the native product. Historical
 interpreter timings and integrated speedups alone do not qualify the paired
 comparison. The qualified comparison records 0.245 seconds selected versus 15.059
 seconds for the same-source interpreter, a 98.37 percent reduction with exact

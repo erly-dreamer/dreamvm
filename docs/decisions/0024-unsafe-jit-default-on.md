@@ -41,10 +41,10 @@ evidence for the unsafe execution seam it uses.
 Amends ADR 0009's default-off posture for ONE feature: the `dreamvm-cli`
 `unsafe-jit` feature (the type-specializing Cranelift leaf/loop/recursion JIT)
 joins the binary's default feature set. Builds on ADR 0009 section 5 (the
-feature entered CI on >=20% evidence), ADR 0017/0018 (the JIT is the dispatch
-closer), and ADR 0023 (the v0.7 parity-or-best bar). The `unsafe-arena`
+feature entered CI on measured evidence), ADR 0017/0018 (the JIT is the dispatch
+closer), and ADR 0023 (the v0.7 parity-or-better goal). The `unsafe-arena`
 default-on flip (C15) is the direct precedent: a feature-gated unsafe
-subsystem graduates to the shipped default once its evidence gate is met, and
+subsystem graduates to the shipped default once its evidence is in, and
 the flag's remaining role is OPT-OUT.
 
 ## Context

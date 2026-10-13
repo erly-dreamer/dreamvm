@@ -305,7 +305,7 @@ The reframing, decided here:
   non-fib residuals). They are candidates for a follow-on design doc, not
   decided-to-build here.
 - **The perf bar gets a microbenchmark-floor note**, not a number change:
-  `performance-bar.md` and `02-roadmap.md` acknowledge that fib-class
+  `performance.md` and `02-roadmap.md` acknowledge that fib-class
   pure-dispatch microbenches are gated at best-achievable-by-interpreter,
   with the ~1.5x-unreachable residual documented as the safe-Rust-switch-
   interpreter structural cost. The aggregate 1.5x commitment across the
@@ -353,7 +353,7 @@ handler-table probe beats the switch on a realistic stream.
 
 ### D. Declare fib out-of-scope for the perf bar entirely
 
-Rejected. fib is a named workload (`performance-bar.md` class 2) and a
+Rejected. fib is a named workload (`performance.md` class 2) and a
 real call-hot-path signal; dropping it would hide the dispatch-floor
 finding rather than document it. The microbench-floor note keeps fib
 measured and the deviation flagged loud, per the beam-compatibility
@@ -371,10 +371,10 @@ discipline applied to perf: the opposite of a silent scope cut.
   gen_server residuals.
 - ADR 0009 (feature-gated unsafe): governs a `become`/handler-table
   threaded-dispatch experiment if it ever needs `unsafe` or a feature
-  gate (the `unsafe-threaded-dispatch` gate named in `performance-bar.md`).
+  gate (the `unsafe-threaded-dispatch` gate named in `performance.md`).
 - `docs/perf/status.md`: the re-measurement this
   ADR re-adjudicates; gets the trigger-refinement + microbench-floor note.
-- `docs/stewardship/performance-bar.md`, `docs/design/roadmap.md`:
+- `docs/stewardship/performance.md`, `docs/design/roadmap.md`:
   get the fib microbench-floor note.
 - `crates/dreamvm-interp/src/lib.rs` (`dispatch_loop`, `dispatch_instr`):
   the switch-over-enum dispatch this ADR identifies as the un-pulled

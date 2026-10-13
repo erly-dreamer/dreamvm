@@ -637,8 +637,8 @@ queue, admission state, accepted and observed frontiers, admitted NIF
 reservations, begun owner batches, and wake state. A queued-count atomic may be
 an optimistic hint only. Move-only wake claims and notices carry prompt
 authority and cannot recover admission or resident access. The packed-atomic
-wake challenger does not clear the two-percent performance threshold and is
-rejected.
+wake challenger changes CPU by under two percent and is rejected because that
+gain does not pay for its complexity.
 
 Each queued notice owns the exact old-cell lifetime pin plus its route and wake
 stamp. Movement holds the episode. Finish installs the destination route and
