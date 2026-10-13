@@ -3363,7 +3363,8 @@ impl ResidentBinaryMatchSource<'_> {
                 .checked_add(position)
                 .expect("validated resident binary offsets remain representable");
             if absolute.is_multiple_of(8) {
-                return self.bytes()[usize::try_from(absolute / 8).expect("binary limit fits usize")];
+                return self.bytes()
+                    [usize::try_from(absolute / 8).expect("binary limit fits usize")];
             }
         }
         let mut byte = 0_u8;
