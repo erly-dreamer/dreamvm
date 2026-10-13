@@ -14657,7 +14657,7 @@ impl RegionSetTermRef<'_> {
                         .word_value(pair[0])
                         .map_err(map_live_semantic_rejection)?
                     else {
-                        return Ok(None);
+                        break;
                     };
                     compare_scalars(&stored, &requested)
                 };
@@ -14677,8 +14677,34 @@ impl RegionSetTermRef<'_> {
                     return Ok(Some(true));
                 }
             }
-            // Imported fragments can retain a different physical key order.
-            // A failed search cannot certify absence; retain the original query.
+            // Atom order differs between loader literals and runtime builds.
+            // A successful exact scan needs no ordering claim or rooted pair
+            // continuation. Missing keys still use the original query.
+            if let RegionSetExactImmediate::Atom(requested) = key {
+                for pair in map.children.slots.chunks_exact(2) {
+                    let DecodedExecutionWord::Atom(index) = pair[0]
+                        .decode()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                    else {
+                        continue;
+                    };
+                    let stored = crate::atom_registry::resolve(index)
+                        .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    if stored.name() != requested.as_str() {
+                        continue;
+                    }
+                    let value = pair[1];
+                    let decoded = value
+                        .decode()
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    self.owner
+                        .validate_decoded_owner_term_in_source(decoded, Some(source))
+                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    *output = value;
+                    return Ok(Some(true));
+                }
+            }
+            // A failed ordered probe cannot certify absence in imported maps.
             Ok(None)
         })
     }
