@@ -3357,6 +3357,15 @@ impl ResidentBinaryMatchSource<'_> {
     }
 
     fn stream_byte(&self, position: u64, width: u64) -> u8 {
+        if width == 8 {
+            let absolute = self
+                .backing_bit_start()
+                .checked_add(position)
+                .expect("validated resident binary offsets remain representable");
+            if absolute.is_multiple_of(8) {
+                return self.bytes()[usize::try_from(absolute / 8).expect("binary limit fits usize")];
+            }
+        }
         let mut byte = 0_u8;
         for offset in 0..width {
             byte = (byte << 1) | self.bit_at(position + offset);

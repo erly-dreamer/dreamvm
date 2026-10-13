@@ -236,6 +236,10 @@ context's descriptor and cursor without reopening its binary window. Matching,
 position reads and updates, and collection retain the complete source/window
 validation. Fun and HAMT non-match answers use their existing typed projectors.
 
+The resident match source reads complete aligned bytes directly from its
+qualified backing slice. Partial and unaligned fields retain bit assembly;
+signed and endian conversion remain in the same integer extractor.
+
 Binary matching and active-writer tail completion open the existing local
 source reader. Safely published owner geometry remains authoritative; each
 operation checks its actual direct window and referenced record extent, kind,
