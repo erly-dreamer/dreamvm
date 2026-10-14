@@ -195,3 +195,39 @@
   with baseline-equivalent queue/returned custody and bounded spare storage.
   Vec::extract_if is excluded by the current MSRV 1.85; a deliberately changed
   MSRV may make it a fresh candidate, still requiring the same controls.
+
+## Shared global native-recipe protocol atoms
+
+- **Idea:** Replace the two per-attempt `Atom::from_utf8` source-name allocations
+  in `cross_sched::OwnedMessageBuildRecipe` with clones from nine shared
+  `LazyLock<erly_symbols::Atom>` owners. Keep destination admission unchanged.
+- **Verdict:** slower.
+- **Evidence:** On 2026-10-15, ordinary default-release owning-crate test binaries
+  with the System allocator prepared actual populated socket-select and classic
+  accept recipes, retained their source resources, and dropped the real plans.
+  Against the current allocating implementation, every row used A/A then seven
+  alternating A/B pairs, 250,000 total operations, CPU 2 for one owner or CPUs
+  2–5 for four independent owners on the same x86-64 core PMU. The medians below
+  are percentage deltas; CPU is actual wait4 user plus system time. No builds
+  overlapped timing. Shared Arc clone/drop traffic plausibly explains the
+  threaded cost; no coherence counter was isolated.
+
+  | Recipe | Owners | Instructions | Cycles | CPU | A/A CPU |
+  | --- | ---: | ---: | ---: | ---: | ---: |
+  | Select | 1 | -10.242 | -4.726 | -5.273 | -0.385 |
+  | Select | 4 | -10.239 | +36.191 | +40.329 | +0.204 |
+  | Accepted | 1 | -10.081 | -4.077 | -4.024 | -0.232 |
+  | Accepted | 4 | -10.075 | +57.150 | +64.226 | +0.085 |
+
+- **Source:** Each protocol getter declared a static
+  `LazyLock<Atom> = LazyLock::new(|| OwnedMessageBuildRecipe::atom(literal))`
+  and returned `VALUE.clone()`. The nine literals were `$socket`, `add`, `del`,
+  `select`, `abort`, `inet_async`, `ok`, `error` and `ready_input`; call sites
+  selected the same literal as the baseline. The private prototype was removed;
+  measured source remains in ancestry. Selected per-thread reuse avoids this
+  shared preparation counter. The owning run record contains its actual
+  canonical resolution/heap-publication controls and explicit accept-path trade.
+- **Reopen when:** A different ownership design removes the shared clone/drop
+  traffic and beats the current per-thread implementation in real populated,
+  threaded preparation and materialization controls. Do not reopen merely on
+  fewer instructions or single-thread allocation savings.
