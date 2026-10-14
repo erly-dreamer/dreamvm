@@ -872,8 +872,7 @@ pub use node::{
     SupervisorChildCounts, SupervisorChildStatus, SupervisorHandle, WaitError,
 };
 // Async and bounded-thread process homes.
-#[cfg(feature = "beam")]
-pub use dreamvm_node_substrate::ProcessApplyError;
+pub use dreamvm_messaging::ProcessApplyError;
 pub use process_tier::{
     AsyncCtx, DEFAULT_THREAD_CEILING, ProcessSpec, RecvTimeout, ThreadCtx, ThreadTierPool,
     TryRecvError,

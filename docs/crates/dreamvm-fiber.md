@@ -111,12 +111,13 @@ returns the common detached result after the scheduler restores the actual
 original boot task and coroutine. This producer grants no heap borrow, callable
 resolver or alternate acknowledgement authority. Isolated `eval` is unchanged.
 
-The scheduler consumer remains a coordinated checkpoint dependency. Activation
-requires complete roots for the parked boot bank, original-thread poll and drop,
-explicit migration exclusion while applied BEAM uses ordinary trap routing,
-and native-only refusal without placeholder BEAM execution. This producer
-does not remove the permanently retained boot bank for a Rust-only fiber
-workload or establish density completion.
+The scheduler retains complete roots for the actual parked boot bank and
+restores it before resuming the original coroutine. Applied BEAM uses ordinary
+trap routing, while migration remains excluded and poll and drop stay on the
+original thread. Native-only application returns Unavailable without creating
+placeholder BEAM execution. This operation does not remove the permanently
+retained boot bank for a Rust-only fiber workload or establish density
+completion.
 
 ## Body API
 

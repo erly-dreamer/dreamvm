@@ -4279,6 +4279,10 @@ impl OnLoadCoordinatorTerminalEffect {
 
 /// Original execution home retained while an ordinary BEAM child runs.
 /// A fiber retains its actual boot task and original-thread trap future.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the parent is already boxed and its original host entry uses preadmitted inline custody"
+)]
 pub(crate) enum ProcessApplyHome {
     Rust {
         home: crate::host_attachment::ParkedRustHome,
@@ -4518,7 +4522,7 @@ impl<P: SchedulingPolicy> Task<P> {
             Some(ProcessApplyHome::Fiber { boot, future }) => {
                 // The trap owns detached native values. The actual original
                 // bank is separately exposed to the complete root schema.
-                let _: &dreamvm_error::TrapFuture = future;
+                let _original_future: &dreamvm_error::TrapFuture = future;
                 let parts = boot.split_gc_roots();
                 assert!(parts.parked_interp.is_none(), "a boot continuation has no applied child");
                 parts.detached.retain();

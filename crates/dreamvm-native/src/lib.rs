@@ -635,7 +635,6 @@ pub mod process {
     pub use crate::fixed_atom::atom;
     pub use dreamvm_host_runtime::AtomTableError;
     pub use dreamvm_host_runtime::HibernateAfter;
-    #[cfg(feature = "beam")]
     pub use dreamvm_host_runtime::ProcessApplyError;
     pub use dreamvm_host_runtime::SelectedNativeExitSource;
     pub use dreamvm_host_runtime::{

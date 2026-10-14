@@ -83,6 +83,8 @@ fn fiber_apply_restores_original_thread_dictionary_mail_and_owned_fun() {
         let fun = fiber.apply(atom("convergence_apply_identity"), atom("captured_fun"), vec![capture]).unwrap();
         let gc_pid = etf(fiber.apply(atom("convergence_mixed_target"), atom("gc_then_self"), vec![]).unwrap());
         assert_eq!(gc_pid, erly_etf::Term::Pid(pid.to_erly()));
+        let yielded = etf(fiber.apply(atom("convergence_mixed_target"), atom("yield_then_self"), vec![]).unwrap());
+        assert_eq!(yielded, erly_etf::Term::Pid(pid.to_erly()));
         let result = etf(fiber.apply_fun(fun, vec![small(37)]).unwrap());
         assert_eq!(result, erly_etf::Term::Tuple(vec![
             erly_etf::Term::Pid(pid.to_erly()),
@@ -107,4 +109,98 @@ fn fiber_apply_restores_original_thread_dictionary_mail_and_owned_fun() {
     received
         .recv_timeout(Duration::from_secs(5))
         .expect("original fiber resumes after real interpreted calls");
+}
+
+struct OriginalThreadDrop {
+    original: std::thread::ThreadId,
+    retired: mpsc::Sender<(std::thread::ThreadId, std::thread::ThreadId)>,
+}
+
+impl Drop for OriginalThreadDrop {
+    fn drop(&mut self) {
+        self.retired
+            .send((self.original, std::thread::current().id()))
+            .unwrap();
+    }
+}
+
+#[test]
+fn shutdown_drops_parked_applied_fiber_on_its_original_thread() {
+    let runtime = runtime();
+    let (retired, received) = mpsc::channel();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let _original = OriginalThreadDrop {
+                original: std::thread::current().id(),
+                retired,
+            };
+            // Acknowledge startup through the ordinary public receive path.
+            let _ = fiber.try_recv::<u64>();
+            let fun = fiber
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("receiving_fun"),
+                    vec![],
+                )
+                .unwrap();
+            let _ = fiber.apply_fun(fun, vec![]);
+            panic!("closed applied Fiber cannot resume its original body");
+        }))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let summary = process.summary_blocking().unwrap().unwrap();
+        // Only the actual closure publishes fun_started before receiving.
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "applied fun did not start: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        runtime.shutdown(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
+    let (original, destroyed) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(original, destroyed);
+    assert!(matches!(
+        received.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}
+
+#[test]
+fn panic_after_preack_apply_retires_original_fiber_on_its_thread() {
+    let runtime = runtime();
+    let (retired, received) = mpsc::channel();
+    let result = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let _original = OriginalThreadDrop {
+                original: std::thread::current().id(),
+                retired,
+            };
+            let _ = fiber
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
+                .unwrap();
+            panic!("panic after original Fiber restoration");
+        }));
+    assert!(matches!(
+        result,
+        Err(dreamvm_host_runtime::SpawnError::InitFailed { .. })
+    ));
+    let (original, destroyed) = received.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(original, destroyed);
+    assert_eq!(
+        runtime.shutdown(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
 }

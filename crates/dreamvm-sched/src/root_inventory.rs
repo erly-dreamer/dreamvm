@@ -608,7 +608,9 @@ impl RetainedZeroRoots<'_> {
                 let _: &&TaskDetachedRootAuthority = task;
                 let _: &TaskNativeOwnerAuthority<'_> = native_owner;
                 public_call.retain();
-                if let Some(parked) = parked_public_call { parked.retain(); }
+                if let Some(parked) = parked_public_call {
+                    parked.retain();
+                }
                 task.retain();
                 native_owner.retain();
                 categories.insert(RootCategory::PublicCall);
@@ -693,7 +695,9 @@ impl<'roots> RootScope<'roots> {
             &task.detached,
             native_owner,
         );
-        zero.parked_public_call = task.parked_interp.as_ref()
+        zero.parked_public_call = task
+            .parked_interp
+            .as_ref()
             .map(|bank| bank.gc_root_authorities().into_public_call());
         let parked = task.parked_interp.take();
         let interp = &mut *task.interp;
@@ -701,7 +705,7 @@ impl<'roots> RootScope<'roots> {
             process: split_process(process),
             execution: ExecutionRoots::Running {
                 interp,
-            parked,
+                parked,
                 x_extent,
                 y_extent,
                 zero,
@@ -722,20 +726,22 @@ impl<'roots> RootScope<'roots> {
             &task.detached,
             native_owner,
         );
-        zero.parked_public_call = task.parked_interp.as_ref()
+        zero.parked_public_call = task
+            .parked_interp
+            .as_ref()
             .map(|bank| bank.gc_root_authorities().into_public_call());
         let parked = task.parked_interp.take();
         let interp = &mut *task.interp;
         let execution = match continuation {
             HibernateContinuation::ResumeCaller { .. } => ExecutionRoots::Hibernate0 {
                 interp,
-            parked,
+                parked,
                 continuation,
                 zero,
             },
             HibernateContinuation::ResumeMfa { arity, .. } => ExecutionRoots::Hibernate3 {
                 interp,
-            parked,
+                parked,
                 continuation,
                 arity,
                 zero,
@@ -1010,8 +1016,10 @@ impl RootCountPlan {
         );
         if let Some(parked) = parked {
             let (x_extent, y_extent) = parked.suspended_execution_root_extents();
-            plan.count_execution::<HEAP_BEARING_ONLY>(parked,
-                ExecutionLifecycle::Running {x_extent, y_extent});
+            plan.count_execution::<HEAP_BEARING_ONLY>(
+                parked,
+                ExecutionLifecycle::Running { x_extent, y_extent },
+            );
         }
         plan.count_process(process);
         plan
@@ -1050,8 +1058,10 @@ impl RootCountPlan {
         plan.count_execution::<HEAP_BEARING_ONLY>(interp, execution);
         if let Some(parked) = parked {
             let (x_extent, y_extent) = parked.suspended_execution_root_extents();
-            plan.count_execution::<HEAP_BEARING_ONLY>(parked,
-                ExecutionLifecycle::Running {x_extent, y_extent});
+            plan.count_execution::<HEAP_BEARING_ONLY>(
+                parked,
+                ExecutionLifecycle::Running { x_extent, y_extent },
+            );
         }
         plan.count_process(process);
         plan
@@ -1888,8 +1898,14 @@ impl RootCountPlan {
                 .checked_add(counts.get(ProcessExecutionRootKind::InboxSeqTraceLabel))
                 .expect("selected inbox root count overflowed");
             for (kind, category) in [
-                (ProcessExecutionRootKind::ProcessDictionaryKey, RootCategory::ProcessDictionaryKey),
-                (ProcessExecutionRootKind::ProcessDictionaryValue, RootCategory::ProcessDictionaryValue),
+                (
+                    ProcessExecutionRootKind::ProcessDictionaryKey,
+                    RootCategory::ProcessDictionaryKey,
+                ),
+                (
+                    ProcessExecutionRootKind::ProcessDictionaryValue,
+                    RootCategory::ProcessDictionaryValue,
+                ),
                 (
                     ProcessExecutionRootKind::ActiveSeqTraceLabel,
                     RootCategory::ActiveSeqTraceLabel,
@@ -3751,7 +3767,13 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process.process, interp, x_extent, y_extent, parked.as_deref()),
+            RootCountPlan::running(
+                process.process,
+                interp,
+                x_extent,
+                y_extent,
+                parked.as_deref()
+            ),
             "an inet mailbox transfer retains its complete running root plan"
         );
 
@@ -5982,11 +6004,19 @@ fn visit_parked_fiber_interpreter<'roots, const HEAP_BEARING_ONLY: bool>(
 ) {
     if let Some(parked) = parked {
         let (x_extent, y_extent) = parked.suspended_execution_root_extents();
-        let retained = visit_execution::<HEAP_BEARING_ONLY>(parked,
-            ExecutionLifecycle::Running {x_extent, y_extent}, sink);
-        assert!(retained.0.is_none() && retained.1.is_none() && retained.2.is_none()
-            && retained.3.is_empty() && retained.4.is_none(),
-            "a parked fiber boot bank has no pending semantic operation");
+        let retained = visit_execution::<HEAP_BEARING_ONLY>(
+            parked,
+            ExecutionLifecycle::Running { x_extent, y_extent },
+            sink,
+        );
+        assert!(
+            retained.0.is_none()
+                && retained.1.is_none()
+                && retained.2.is_none()
+                && retained.3.is_empty()
+                && retained.4.is_none(),
+            "a parked fiber boot bank has no pending semantic operation"
+        );
     }
 }
 
@@ -6188,7 +6218,9 @@ fn visit_process<'roots>(
     let complete = process.process.visit_execution_roots_mut(|kind, slot| {
         let category = match kind {
             ProcessExecutionRootKind::ProcessDictionaryKey => RootCategory::ProcessDictionaryKey,
-            ProcessExecutionRootKind::ProcessDictionaryValue => RootCategory::ProcessDictionaryValue,
+            ProcessExecutionRootKind::ProcessDictionaryValue => {
+                RootCategory::ProcessDictionaryValue
+            }
             ProcessExecutionRootKind::ActiveSeqTraceLabel => RootCategory::ActiveSeqTraceLabel,
             ProcessExecutionRootKind::InboxMessage => RootCategory::InboxMessage,
             ProcessExecutionRootKind::InboxSeqTraceLabel => RootCategory::InboxSeqTraceLabel,
@@ -6293,6 +6325,152 @@ mod selected_tests {
         Ok(CollectorRootsetAdapter::from_verified(verified)
             .0
             .into_rootset())
+    }
+
+    #[test]
+    fn parked_fiber_bank_is_counted_before_sealing_and_relocated() {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let pid = dreamvm_term::Pid::external(erly_symbols::Pid::new(
+            erly_symbols::Atom::known("fiber-roots@host"),
+            1,
+            0,
+            0,
+        ));
+        let mut child =
+            heap.with_term_scope(|scope| InterpreterProcess::new_in_term_scope(pid.clone(), scope));
+        let mut parked =
+            heap.with_term_scope(|scope| InterpreterProcess::new_in_term_scope(pid, scope));
+        heap.with_term_scope(|mut scope| {
+            let recipe = PreparedTermBuildPlan::build(0, |builder, _| {
+                let value = builder.small(73)?;
+                let tuple = builder.tuple(&[value])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            // Both fresh banks contain only nil immediates at this point.
+            let built = scope
+                .prepare_term_build(
+                    &lease,
+                    recipe,
+                    dreamvm_term::TermBuildRootMap::from_complete_inventory_ordinals(
+                        0,
+                        Box::new([]),
+                    )
+                    .unwrap(),
+                    |_| -> Result<AtomIndex, core::convert::Infallible> { unreachable!() },
+                    |_| Ok::<_, core::convert::Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap();
+            parked
+                .with_selected_spawn_argument_slots(1, |slots| {
+                    built.into_parts().0.publish_into(&mut slots[0])
+                })
+                .unwrap();
+        });
+        let (x_extent, y_extent) = child.suspended_execution_root_extents();
+        let (parked_x, parked_y) = parked.suspended_execution_root_extents();
+        let lifecycle = ExecutionLifecycle::Running { x_extent, y_extent };
+        let mut plan = RootCountPlan::new(RootLifecycle::Running, x_extent, y_extent);
+        plan.count_execution::<false>(&child, lifecycle);
+        let child_slots = plan.counts.get(RootCategory::XRegister);
+        plan.count_execution::<false>(
+            &parked,
+            ExecutionLifecycle::Running {
+                x_extent: parked_x,
+                y_extent: parked_y,
+            },
+        );
+        assert!(plan.counts.get(RootCategory::XRegister) > child_slots);
+        let mut truncated = plan;
+        truncated
+            .counts
+            .set_slot_count(RootCategory::XRegister, child_slots);
+
+        // Refusal precedes collection and preserves the original parked word.
+        let failure = heap
+            .collect_with_region_root_inventory(
+                &lease,
+                RegionSetCollectionKind::Full,
+                |admission| {
+                    let mut seal = RootCategorySeal::new(truncated)?;
+                    let mut sink = ExecutionWordAdmissionSink {
+                        seal: &mut seal,
+                        admission,
+                        ordinals: [0; RootCategory::COUNT],
+                        error: None,
+                    };
+                    let _ = visit_execution::<false>(&mut child, lifecycle, &mut sink);
+                    visit_parked_fiber_interpreter::<false>(Some(&mut parked), &mut sink);
+                    if let Some(error) = sink.error {
+                        return Err(error);
+                    }
+                    let verified = seal.finish(
+                        RootLifecycle::Running,
+                        x_extent,
+                        y_extent,
+                        RootZeroCategorySet::current_contract(),
+                    )?;
+                    Ok::<_, RootInventoryAdmissionError>((
+                        CollectorRootsetAdapter::from_verified(verified)
+                            .0
+                            .into_rootset(),
+                        ProcessRegionPostCollection::none(),
+                    ))
+                },
+            )
+            .unwrap_err();
+        assert!(matches!(
+            failure,
+            ProcessRegionCollectionFailure::Inventory(RootInventoryAdmissionError::Inventory(_))
+        ));
+        heap.collect_with_region_root_inventory(
+            &lease,
+            RegionSetCollectionKind::Full,
+            |admission| {
+                let mut seal = RootCategorySeal::new(plan)?;
+                let mut sink = ExecutionWordAdmissionSink {
+                    seal: &mut seal,
+                    admission,
+                    ordinals: [0; RootCategory::COUNT],
+                    error: None,
+                };
+                let _ = visit_execution::<false>(&mut child, lifecycle, &mut sink);
+                visit_parked_fiber_interpreter::<false>(Some(&mut parked), &mut sink);
+                if let Some(error) = sink.error {
+                    return Err(error);
+                }
+                let verified = seal.finish(
+                    RootLifecycle::Running,
+                    x_extent,
+                    y_extent,
+                    RootZeroCategorySet::current_contract(),
+                )?;
+                Ok::<_, RootInventoryAdmissionError>((
+                    CollectorRootsetAdapter::from_verified(verified)
+                        .0
+                        .into_rootset(),
+                    ProcessRegionPostCollection::none(),
+                ))
+            },
+        )
+        .unwrap();
+        heap.with_term_scope(|mut scope| {
+            parked
+                .with_selected_spawn_argument_slots(1, |slots| {
+                    let mut value = scope.nil();
+                    assert!(
+                        scope
+                            .project_tuple_element_into(slots[0], 0, &mut value)
+                            .unwrap()
+                    );
+                    assert_eq!(value, scope.small(73).unwrap());
+                })
+                .unwrap();
+        });
     }
 
     #[test]

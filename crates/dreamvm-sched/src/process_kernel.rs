@@ -77200,7 +77200,7 @@ impl ProcessKernel {
             let atoms = Arc::clone(&self.atom_table);
             self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
             let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
-                pid.clone(), &scope, 2).ok_or(ProcessApplyAdmissionFailure::Resources)?;
+                pid.clone(), scope, 2).ok_or(ProcessApplyAdmissionFailure::Resources)?;
             let mut zero_roots = None;
             let installer = scope.prepare_guarded_owned_term_term_build(
                 term_lease, &mut owned, &mut recipe,
