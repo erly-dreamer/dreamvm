@@ -460,7 +460,7 @@ fn borrowed_expiry_entry_hashes_once_without_removing_stale_membership() {
         state: RandomState::new(),
         hashes: Arc::clone(&hashes),
     });
-    let mut wheel = TimerWheel::new_in_domain(VmIdentityDomain::new());
+    let wheel = TimerWheel::new_in_domain(VmIdentityDomain::new());
     let reference = wheel.reserve_selected_ref();
     entries.insert(reference.clone(), 7u64);
     hashes.store(0, Ordering::SeqCst);
