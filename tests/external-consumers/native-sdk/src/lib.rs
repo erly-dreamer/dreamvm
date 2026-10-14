@@ -1323,7 +1323,7 @@ impl TypedGenServer for Counter {
 }
 
 impl HandleCall<Ping> for Counter {
-    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
+    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong, Self> {
         self.calls += 1;
         TypedCallReply::Reply(Pong {
             sequence: request.sequence,
@@ -1347,7 +1347,7 @@ impl TypedGenServer for PanickingTerminate {
 
 #[cfg(test)]
 impl HandleCall<Ping> for PanickingTerminate {
-    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
+    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong, Self> {
         TypedCallReply::stop(
             Pong {
                 sequence: request.sequence,
@@ -1359,12 +1359,12 @@ impl HandleCall<Ping> for PanickingTerminate {
 
 /// A typed callback can hand asynchronous work to the VM runtime without
 /// exposing a raw gen_call call.
-pub fn deferred_pong(sequence: u64) -> TypedCallReply<Pong> {
+pub fn deferred_pong<S>(sequence: u64) -> TypedCallReply<Pong, S> {
     TypedCallReply::defer(async move { Pong { sequence } })
 }
 
 /// Timeout-bearing typed actions use Rust's standard duration type.
-pub fn timed_pong(sequence: u64, after: std::time::Duration) -> TypedCallReply<Pong> {
+pub fn timed_pong<S>(sequence: u64, after: std::time::Duration) -> TypedCallReply<Pong, S> {
     TypedCallReply::ReplyTimeout {
         reply: Pong { sequence },
         after,

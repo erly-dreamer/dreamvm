@@ -41,7 +41,7 @@ impl HandleCall<Increment> for Counter {
         &mut self,
         request: Increment,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Count> {
+    ) -> TypedCallReply<Count, Self> {
         self.value += request.by;
         TypedCallReply::Reply(Count { value: self.value })
     }
@@ -70,6 +70,26 @@ updates bounded. When preparing only the reply requires async work, return
 while DREAM routes the eventual result through the original call alias. The
 future remains part of the service: a panic exits the service, and service or
 VM shutdown cancels unfinished work.
+
+A call handler can return `TypedCallReply<Reply, Self>::apply(...)` to run a
+loaded BEAM function as the service. The action owns its arguments and a
+one-shot continuation that receives `&mut Self`, an owned result, and a fresh
+`ServiceContext`. BEAM uses the same pid, mailbox, dictionary and group leader.
+Other service callbacks wait until the continuation returns its next action;
+the continuation can return another apply action. `apply_caught` includes exact
+BEAM exceptions in the result. An uncaught exception stops the service without
+invoking the continuation. `apply_fun` and `apply_fun_caught` accept an owned
+local or external fun; initial BEAM targets require loaded code, while builtin
+funs need no loaded OTP wrapper. A native-only build reports `Unavailable` to
+the continuation.
+
+Raw `CallReply<State>` provides the same actions with a consuming state
+continuation. Capture the original `Call` or `ReplyTo` to answer it after BEAM
+returns. These actions keep one callback active; ordinary deferred replies
+continue to let other callbacks run. A caller timeout expires its reply alias
+and leaves the service's operation running. Stopping the service cancels the
+active operation. See the [embedded rules](../../../examples/embedded-rules/)
+service and [calling guide](../../guides/calling-beam-from-rust.md).
 
 Messages outside the declared protocol have safe channel-specific defaults:
 an unknown call stops with `{bad_call, Request}`, while unknown casts and info

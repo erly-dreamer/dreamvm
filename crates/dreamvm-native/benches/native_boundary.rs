@@ -247,7 +247,7 @@ impl HandleCall<BoundaryCall> for EchoService {
         &mut self,
         request: BoundaryCall,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<BoundaryReply> {
+    ) -> TypedCallReply<BoundaryReply, Self> {
         TypedCallReply::Reply(reply_for(request))
     }
 }

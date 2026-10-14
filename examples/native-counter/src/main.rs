@@ -71,7 +71,7 @@ impl HandleCall<Increment> for Counter {
         &mut self,
         request: Increment,
         _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Count> {
+    ) -> TypedCallReply<Count, Self> {
         self.value += request.by;
         TypedCallReply::Reply(Count { value: self.value })
     }
@@ -82,7 +82,7 @@ impl HandleCall<Get> for Counter {
         &mut self,
         _request: Get,
         _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<CurrentCount> {
+    ) -> TypedCallReply<CurrentCount, Self> {
         TypedCallReply::Reply(CurrentCount { value: self.value })
     }
 }

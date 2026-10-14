@@ -280,7 +280,7 @@ impl HandleCall<BumpAndHibernate> for TypedCached {
         &mut self,
         request: BumpAndHibernate,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<i64> {
+    ) -> TypedCallReply<i64, Self> {
         self.count += request.amount;
         TypedCallReply::ReplyHibernate(self.count)
     }
@@ -315,7 +315,7 @@ impl HandleCall<BumpAndHibernate> for FailingResume {
         &mut self,
         request: BumpAndHibernate,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<i64> {
+    ) -> TypedCallReply<i64, Self> {
         TypedCallReply::ReplyHibernate(request.amount)
     }
 }

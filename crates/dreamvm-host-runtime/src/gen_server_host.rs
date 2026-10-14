@@ -629,6 +629,8 @@ pub(crate) trait HostedDriver: Send + 'static {
 
     fn bind_pid(_state: &mut Self::State, _pid: &DreamPid) {}
 
+    fn bind_mailbox(state: &mut Self::State, mailbox: Arc<NativeMailbox>);
+
     fn bind_cancellation(
         _state: &mut Self::State,
         _cancellation: tokio::sync::watch::Receiver<bool>,
@@ -936,6 +938,10 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
 
     fn bind_pid(state: &mut Self::State, pid: &DreamPid) {
         state.reply_router.bind_pid(&pid.to_erly());
+    }
+
+    fn bind_mailbox(state: &mut Self::State, mailbox: Arc<NativeMailbox>) {
+        state.reply_router.bind_mailbox(mailbox);
     }
 
     fn bind_cancellation(
@@ -1857,6 +1863,7 @@ async fn drive<D: HostedDriver>(
     init_continue: Option<EtfTerm>,
 ) {
     D::bind_cancellation(&mut state, cancel_rx.clone());
+    D::bind_mailbox(&mut state, Arc::clone(&inbound.mailbox));
     until_untrappable_kill(
         cancel_rx,
         drive_inner::<D>(inbound, wiring, pid, state, init_timeout, init_continue),
@@ -1876,6 +1883,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
     hibernate_after: HibernateAfter,
 ) {
     D::bind_cancellation(&mut state, cancel_rx.clone());
+    D::bind_mailbox(&mut state, Arc::clone(&inbound.mailbox));
     until_untrappable_kill(
         cancel_rx,
         drive_hibernating_inner::<D>(
@@ -2350,120 +2358,148 @@ async fn apply_selected_facade_call_reply<G: RawGenServer>(
     reply_router: raw::ReplyRouter,
     reply: raw::CallReply<G::State>,
 ) -> Served<FacadeState<G>> {
-    match reply {
-        raw::CallReply::Reply(reply) => {
-            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
-            {
-                return stop_for_term_conversion::<G>(
-                    tx,
-                    pid,
-                    "raw_reply_conversion_error",
-                    error,
-                    reply.state,
-                    reply_router,
-                )
+    let mut reply = reply;
+    loop {
+        if let raw::CallReply::Apply(apply) = reply {
+            let result = reply_router
+                .apply(apply.target, apply.arguments, apply.caught)
                 .await;
-            }
-            Served::Continue(FacadeState {
-                inner: reply.state,
-                reply_router,
-            })
-        }
-        raw::CallReply::ReplyTimeout(reply) => {
-            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+            if matches!(result, Err(dreamvm_messaging::ProcessApplyError::Closed))
+                || !reply_router.native_home_is_live()
             {
-                return stop_for_term_conversion::<G>(
-                    tx,
-                    pid,
-                    "raw_reply_conversion_error",
-                    error,
-                    reply.state,
+                return Served::Continue(FacadeState {
+                    inner: apply.state,
                     reply_router,
-                )
-                .await;
+                });
             }
-            let state = FacadeState {
-                inner: reply.state,
-                reply_router,
+            reply = {
+                let mut context = raw::Context::new(&reply_router);
+                (apply.resume)(apply.state, result, &mut context)
             };
-            match timer.arm(tx, pid, Duration::from_millis(reply.after_ms)) {
-                ReceiveTimeoutArm::Armed => Served::Continue(state),
-                ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
-            }
+            continue;
         }
-        raw::CallReply::ReplyHibernate(reply) => {
-            if let Err(error) = queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
-            {
-                return stop_for_term_conversion::<G>(
-                    tx,
-                    pid,
-                    "raw_reply_conversion_error",
-                    error,
-                    reply.state,
+        return match reply {
+            raw::CallReply::Apply(_) => {
+                unreachable!("apply action is settled before reply disposition")
+            }
+
+            raw::CallReply::Reply(reply) => {
+                if let Err(error) =
+                    queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+                {
+                    return stop_for_term_conversion::<G>(
+                        tx,
+                        pid,
+                        "raw_reply_conversion_error",
+                        error,
+                        reply.state,
+                        reply_router,
+                    )
+                    .await;
+                }
+                Served::Continue(FacadeState {
+                    inner: reply.state,
                     reply_router,
-                )
-                .await;
+                })
             }
-            Served::Hibernate(FacadeState {
-                inner: reply.state,
-                reply_router,
-            })
-        }
-        raw::CallReply::Defer { state } => Served::Continue(FacadeState {
-            inner: state,
-            reply_router,
-        }),
-        raw::CallReply::DeferTimeout { state, after_ms } => {
-            let state = FacadeState {
+            raw::CallReply::ReplyTimeout(reply) => {
+                if let Err(error) =
+                    queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+                {
+                    return stop_for_term_conversion::<G>(
+                        tx,
+                        pid,
+                        "raw_reply_conversion_error",
+                        error,
+                        reply.state,
+                        reply_router,
+                    )
+                    .await;
+                }
+                let state = FacadeState {
+                    inner: reply.state,
+                    reply_router,
+                };
+                match timer.arm(tx, pid, Duration::from_millis(reply.after_ms)) {
+                    ReceiveTimeoutArm::Armed => Served::Continue(state),
+                    ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
+                }
+            }
+            raw::CallReply::ReplyHibernate(reply) => {
+                if let Err(error) =
+                    queue_facade_reply(tx, reply.reply_to, reply.reply_term, atom_table)
+                {
+                    return stop_for_term_conversion::<G>(
+                        tx,
+                        pid,
+                        "raw_reply_conversion_error",
+                        error,
+                        reply.state,
+                        reply_router,
+                    )
+                    .await;
+                }
+                Served::Hibernate(FacadeState {
+                    inner: reply.state,
+                    reply_router,
+                })
+            }
+            raw::CallReply::Defer { state } => Served::Continue(FacadeState {
                 inner: state,
                 reply_router,
-            };
-            match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
-                ReceiveTimeoutArm::Armed => Served::Continue(state),
-                ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
+            }),
+            raw::CallReply::DeferTimeout { state, after_ms } => {
+                let state = FacadeState {
+                    inner: state,
+                    reply_router,
+                };
+                match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
+                    ReceiveTimeoutArm::Armed => Served::Continue(state),
+                    ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(state),
+                }
             }
-        }
-        raw::CallReply::DeferHibernate { state } => Served::Hibernate(FacadeState {
-            inner: state,
-            reply_router,
-        }),
-        raw::CallReply::Stop(reply) => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reply.reason.clone()).await;
-            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = raw::Context::new_terminal(&reply_router);
-                G::terminate(reply.reason.clone(), reply.state, &mut context);
-            }));
-            if let Err(error) =
-                tx.reply_hosted_callback_etf(reply.reply_to.into_inner(), reply.reply_term)
-            {
-                tracing::error!(
-                    service_pid = ?pid,
-                    error = %error,
-                    "raw gen_server stop reply could not be converted; callback stop reason wins"
-                );
+            raw::CallReply::DeferHibernate { state } => Served::Hibernate(FacadeState {
+                inner: state,
+                reply_router,
+            }),
+            raw::CallReply::Stop(reply) => {
+                let fenced = begin_hosted_exit_etf(tx, pid, reply.reason.clone()).await;
+                let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut context = raw::Context::new_terminal(&reply_router);
+                    G::terminate(reply.reason.clone(), reply.state, &mut context);
+                }));
+                if let Err(error) =
+                    tx.reply_hosted_callback_etf(reply.reply_to.into_inner(), reply.reply_term)
+                {
+                    tracing::error!(
+                        service_pid = ?pid,
+                        error = %error,
+                        "raw gen_server stop reply could not be converted; callback stop reason wins"
+                    );
+                }
+                if let Err(payload) = termination {
+                    std::panic::resume_unwind(payload);
+                }
+                if fenced {
+                    complete_hosted_exit_etf(tx, pid, reply.reason);
+                }
+                Served::Stopped
             }
-            if let Err(payload) = termination {
-                std::panic::resume_unwind(payload);
+            raw::CallReply::StopNoReply { reason, state } => {
+                let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
+                let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut context = raw::Context::new_terminal(&reply_router);
+                    G::terminate(reason.clone(), state, &mut context);
+                }));
+                if let Err(payload) = termination {
+                    std::panic::resume_unwind(payload);
+                }
+                if fenced {
+                    complete_hosted_exit_etf(tx, pid, reason);
+                }
+                Served::Stopped
             }
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reply.reason);
-            }
-            Served::Stopped
-        }
-        raw::CallReply::StopNoReply { reason, state } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
-            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = raw::Context::new_terminal(&reply_router);
-                G::terminate(reason.clone(), state, &mut context);
-            }));
-            if let Err(payload) = termination {
-                std::panic::resume_unwind(payload);
-            }
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
-            }
-            Served::Stopped
-        }
+        };
     }
 }
 

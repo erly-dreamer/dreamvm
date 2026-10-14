@@ -373,7 +373,7 @@ impl HandleCall<CalculatorCall> for Calculator {
         &mut self,
         request: CalculatorCall,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<CalculatorReply> {
+    ) -> TypedCallReply<CalculatorReply, Self> {
         let CalculatorCall::Add(left, right) = request;
         TypedCallReply::Reply(CalculatorReply::Sum(left + right))
     }
@@ -599,7 +599,7 @@ impl HandleCall<CounterCall> for Counter {
         &mut self,
         request: CounterCall,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<CounterReply> {
+    ) -> TypedCallReply<CounterReply, Self> {
         let CounterCall::Increment(by) = request;
         self.0 += by;
         TypedCallReply::Reply(CounterReply::Count(self.0))

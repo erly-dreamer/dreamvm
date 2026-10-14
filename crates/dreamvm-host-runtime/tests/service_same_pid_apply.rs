@@ -1,0 +1,385 @@
+//! Real loaded BEAM calls from serialized typed and raw service callbacks.
+#![cfg(feature = "beam")]
+mod common;
+
+use std::{sync::Arc, time::Duration};
+
+use dreamvm_atom_table::AtomTable;
+use dreamvm_bif_erlang::BifTable;
+use dreamvm_host_runtime::{
+    HandleCall, NoMessage, SchedulerRuntime, ServiceContext, ServiceSpec, TypedCallReply,
+    TypedGenServer,
+};
+use dreamvm_messaging::Request;
+use dreamvm_nif::{
+    Decode, Encode, OwnedDecodeCapacityRequest, OwnedDecodeProgress, OwnedDecodeSession, OwnedTerm,
+};
+use dreamvm_term::Pid;
+use erly_etf::Term;
+use erly_symbols::Atom;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn atom(name: &str) -> Atom {
+    Atom::from_utf8(name.as_bytes()).unwrap()
+}
+
+fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
+    let mut session = OwnedDecodeSession::<T>::new(source);
+    loop {
+        session = match session.resume(128) {
+            OwnedDecodeProgress::Pending { session, .. } => session,
+            OwnedDecodeProgress::NeedCapacity {
+                session,
+                request: OwnedDecodeCapacityRequest::CursorWork(required),
+                ..
+            } => session
+                .reserve_cursor_capacity(required)
+                .unwrap_or_else(|_| panic!("reserve result cursor")),
+            OwnedDecodeProgress::Ready { value, .. } => return value,
+            _ => panic!("decode actual owned result"),
+        };
+    }
+}
+
+fn runtime() -> SchedulerRuntime {
+    let mut scheduler = common::scheduler_on_node(AtomTable::default(), BifTable::new(), None);
+    for name in ["convergence_apply_identity", "convergence_apply_exception"] {
+        let bytes = dreamvm_test_fixtures::fixture_bytes(name);
+        let repr = dreamvm_loader::parse_beam(bytes).unwrap();
+        let module = dreamvm_ir::lower(&repr, &BifTable::new()).unwrap();
+        scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+    }
+    SchedulerRuntime::spawn(scheduler).unwrap()
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct ApplySelf;
+impl Request for ApplySelf {
+    type Reply = Pid;
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Calls;
+impl Request for Calls {
+    type Reply = u64;
+}
+
+struct TypedService {
+    calls: u64,
+}
+
+impl HandleCall<ApplySelf> for TypedService {
+    fn handle_call(
+        &mut self,
+        _: ApplySelf,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Pid, Self> {
+        TypedCallReply::<_, Self>::apply(
+            atom("convergence_apply_identity"),
+            atom("target_self"),
+            vec![],
+            |state, result, _| {
+                state.calls += 1;
+                TypedCallReply::Reply(decode_owned(result.unwrap()))
+            },
+        )
+    }
+}
+
+impl HandleCall<Calls> for TypedService {
+    fn handle_call(&mut self, _: Calls, _: &mut ServiceContext<'_>) -> TypedCallReply<u64, Self> {
+        TypedCallReply::Reply(self.calls)
+    }
+}
+
+impl TypedGenServer for TypedService {
+    type Calls = dreamvm_host_runtime::calls![ApplySelf, Calls];
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+#[test]
+fn typed_call_applies_as_its_service_and_resumes_original_state() {
+    let runtime = runtime();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| TypedService { calls: 0 }))
+        .unwrap();
+    for calls in 1..=2 {
+        let returned = service.call_blocking(ApplySelf, TIMEOUT).unwrap();
+        assert_eq!(returned, *service.pid());
+        assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), calls);
+    }
+}
+
+struct RawService;
+impl dreamvm_host_runtime::raw_gen_server::GenServer for RawService {
+    type State = u64;
+
+    fn init(_: Term) -> Result<Self::State, Term> {
+        Ok(0)
+    }
+
+    fn handle_call(
+        state: Self::State,
+        call: dreamvm_host_runtime::raw_gen_server::Call,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::CallReply<Self::State> {
+        use dreamvm_host_runtime::raw_gen_server::CallReply;
+        if matches!(&call.request, Term::Tuple(fields) if fields.first() == Some(&Term::Atom(atom("calls"))))
+        {
+            return call.reply(Term::SmallInteger(state as u8), state);
+        }
+        CallReply::apply(
+            state,
+            atom("convergence_apply_identity"),
+            atom("target_self"),
+            vec![],
+            move |state, result, _| {
+                call.reply(
+                    dreamvm_etf::owned_to_etf(result.unwrap()).unwrap(),
+                    state + 1,
+                )
+            },
+        )
+    }
+
+    fn handle_cast(
+        state: Self::State,
+        _: Term,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::CastReply<Self::State> {
+        dreamvm_host_runtime::raw_gen_server::CastReply::Continue { state }
+    }
+
+    fn handle_info(
+        state: Self::State,
+        _: Term,
+        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::InfoReply<Self::State> {
+        dreamvm_host_runtime::raw_gen_server::InfoReply::Continue { state }
+    }
+}
+
+#[test]
+fn raw_call_retains_its_reply_capability_across_same_pid_apply() {
+    let runtime = runtime();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<RawService>(Term::Nil))
+        .unwrap();
+    for calls in 1..=2 {
+        let returned = service.call_blocking(ApplySelf, TIMEOUT).unwrap();
+        assert_eq!(returned, *service.pid());
+        assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), calls);
+    }
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Wait;
+impl Request for Wait {
+    type Reply = Pid;
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Caught;
+impl Request for Caught {
+    type Reply = Pid;
+}
+
+struct SerializedService {
+    resumed: u64,
+    seen: Vec<Atom>,
+}
+impl HandleCall<Wait> for SerializedService {
+    fn handle_call(
+        &mut self,
+        _: Wait,
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Pid, Self> {
+        context.send_self(atom("left_first")).unwrap();
+        context.send_self(atom("left_second")).unwrap();
+        TypedCallReply::<_, Self>::apply(
+            atom("convergence_apply_identity"),
+            atom("receiving_fun"),
+            vec![],
+            |_, result, _| {
+                TypedCallReply::<_, Self>::apply_fun(result.unwrap(), vec![], |state, result, _| {
+                    state.resumed += 1;
+                    TypedCallReply::Reply(decode_owned(result.unwrap()))
+                })
+            },
+        )
+    }
+}
+impl HandleCall<Caught> for SerializedService {
+    fn handle_call(&mut self, _: Caught, _: &mut ServiceContext<'_>) -> TypedCallReply<Pid, Self> {
+        TypedCallReply::<_, Self>::apply_caught(
+            atom("convergence_apply_exception"),
+            atom("raise_error"),
+            vec![],
+            |state, result, context| {
+                match result {
+                    Err(dreamvm_host_runtime::ProcessApplyError::Exception {
+                        class,
+                        reason,
+                        stacktrace,
+                    }) => {
+                        assert_eq!(class, atom("error"));
+                        assert_eq!(decode_owned::<Atom>(reason), atom("boom"));
+                        assert!(
+                            matches!(dreamvm_etf::owned_to_etf(stacktrace).unwrap(),Term::List { ref elements, .. } if !elements.is_empty())
+                        );
+                    }
+                    other => panic!("expected actual BEAM exception: {other:?}"),
+                }
+                state.resumed += 1;
+                TypedCallReply::Reply(context.self_pid().clone())
+            },
+        )
+    }
+}
+impl HandleCall<Calls> for SerializedService {
+    fn handle_call(&mut self, _: Calls, _: &mut ServiceContext<'_>) -> TypedCallReply<u64, Self> {
+        assert_eq!(
+            self.seen,
+            [atom("left_first"), atom("left_second"), atom("fun_started")]
+        );
+        TypedCallReply::Reply(self.resumed)
+    }
+}
+impl TypedGenServer for SerializedService {
+    type Calls = dreamvm_host_runtime::calls![Wait, Caught, Calls];
+    type Cast = NoMessage;
+    type Info = Atom;
+    fn handle_info(
+        &mut self,
+        value: Atom,
+        _: &mut ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedAction {
+        self.seen.push(value);
+        dreamvm_host_runtime::TypedAction::Continue
+    }
+}
+
+#[test]
+fn service_serializes_queued_call_and_mail_while_applied_fun_receives() {
+    let runtime = runtime();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| SerializedService {
+            resumed: 0,
+            seen: vec![],
+        }))
+        .unwrap();
+    let calling = service.clone();
+    let first = std::thread::spawn(move || calling.call_blocking(Wait, TIMEOUT).unwrap());
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let summary = service.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 3 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "applied receive did not start: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+    let queued = service.clone();
+    let second = std::thread::spawn(move || queued.call_blocking(Calls, TIMEOUT).unwrap());
+    runtime
+        .node()
+        .send_blocking(&service, atom("fun_release"))
+        .unwrap();
+    assert_eq!(first.join().unwrap(), *service.pid());
+    assert_eq!(second.join().unwrap(), 1);
+    assert_eq!(
+        service.call_blocking(Caught, TIMEOUT).unwrap(),
+        *service.pid()
+    );
+    assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), 2);
+}
+
+struct DropWitness(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for DropWitness {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+struct UncaughtService {
+    continuation_drops: Arc<std::sync::atomic::AtomicUsize>,
+    resumes: Arc<std::sync::atomic::AtomicUsize>,
+    state_drop: DropWitness,
+    terminated: std::sync::mpsc::Sender<Term>,
+}
+impl HandleCall<Calls> for UncaughtService {
+    fn handle_call(&mut self, _: Calls, _: &mut ServiceContext<'_>) -> TypedCallReply<u64, Self> {
+        let witness = DropWitness(self.continuation_drops.clone());
+        let resumes = self.resumes.clone();
+        TypedCallReply::apply(
+            atom("convergence_apply_exception"),
+            atom("raise_error"),
+            vec![],
+            move |_, _, _| {
+                drop(witness);
+                resumes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                TypedCallReply::Reply(0)
+            },
+        )
+    }
+}
+impl TypedGenServer for UncaughtService {
+    type Calls = Calls;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+    fn terminate(self, reason: OwnedTerm, _: &mut ServiceContext<'_>) {
+        self.terminated
+            .send(dreamvm_etf::owned_to_etf(reason).unwrap())
+            .unwrap();
+        // The witness belongs to this original service state throughout the child.
+        let _ = &self.state_drop;
+    }
+}
+#[test]
+fn uncaught_service_apply_retires_continuation_without_reply_or_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = runtime();
+    let continuation_drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let state_drops = Arc::new(AtomicUsize::new(0));
+    let (terminated, termination) = std::sync::mpsc::channel();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed({
+            let continuation_drops = continuation_drops.clone();
+            let resumes = resumes.clone();
+            let state_drops = state_drops.clone();
+            move || UncaughtService {
+                continuation_drops: continuation_drops.clone(),
+                resumes: resumes.clone(),
+                state_drop: DropWitness(state_drops.clone()),
+                terminated: terminated.clone(),
+            }
+        }))
+        .unwrap();
+    assert!(service.call_blocking(Calls, TIMEOUT).is_err());
+    let reason = termination
+        .recv_timeout(TIMEOUT)
+        .expect("uncaught child terminates original service");
+    assert!(
+        matches!(reason,Term::Tuple(ref fields) if fields.first() == Some(&Term::Atom(atom("boom")))),
+        "original service received {reason:?}"
+    );
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(state_drops.load(Ordering::SeqCst), 1);
+    assert!(termination.try_recv().is_err());
+}

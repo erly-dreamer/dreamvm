@@ -42,7 +42,7 @@ impl HandleCall<Multiply> for Multiplier {
         &mut self,
         request: Multiply,
         _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Product> {
+    ) -> TypedCallReply<Product, Self> {
         TypedCallReply::Reply(Product {
             value: request.value * request.by,
         })

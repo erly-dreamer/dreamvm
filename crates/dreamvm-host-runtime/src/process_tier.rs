@@ -424,7 +424,7 @@ impl Drop for NativeReceiveGuard {
 }
 
 impl NativeMailbox {
-    fn ensure_live(&self) -> Result<(), ProcessEffectError> {
+    pub(crate) fn ensure_live(&self) -> Result<(), ProcessEffectError> {
         if self.state.lock().expect("native context poisoned").closed {
             return Err(ProcessEffectError::ProcessGone);
         }
@@ -466,6 +466,34 @@ impl NativeMailbox {
             std::task::Poll::Pending
         })
         .await
+    }
+
+    pub(crate) async fn apply(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        pid: &DreamPid,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+    ) -> dreamvm_messaging::ProcessApplyResult {
+        #[cfg(feature = "beam")]
+        {
+            let (receive, mut cancellation) =
+                self.dispatch_apply(effects, pid, target, arguments, caught)?;
+            let result = receive
+                .await
+                .map_err(|_| dreamvm_messaging::ProcessApplyError::Closed)?;
+            cancellation.armed = false;
+            result
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = (effects, pid, caught);
+            retire_native_home_value((target, arguments));
+            self.ensure_live()
+                .map_err(|_| dreamvm_messaging::ProcessApplyError::Closed)?;
+            Err(dreamvm_messaging::ProcessApplyError::Unavailable)
+        }
     }
 
     fn begin_receive(
@@ -1895,14 +1923,9 @@ impl AsyncCtx {
         self.ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
-        let (receive, mut cancellation) =
-            self.mailbox
-                .dispatch_apply(&self.host_op_tx, &self.pid, target, arguments, caught)?;
-        let result = receive
+        self.mailbox
+            .apply(&self.host_op_tx, &self.pid, target, arguments, caught)
             .await
-            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
-        cancellation.armed = false;
-        result
     }
 
     /// This process's pid.

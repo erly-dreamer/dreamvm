@@ -47,14 +47,14 @@ impl TypedGenServer for Counter {
 }
 
 impl HandleCall<Add> for Counter {
-    fn handle_call(&mut self, request: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, request: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<i64, Self> {
         self.0 += request.0;
         TypedCallReply::Reply(self.0)
     }
 }
 
 impl HandleCall<Get> for Counter {
-    fn handle_call(&mut self, _request: Get, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: Get, _: &mut SvcCtx<'_>) -> TypedCallReply<i64, Self> {
         TypedCallReply::Reply(self.0)
     }
 }

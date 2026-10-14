@@ -86,7 +86,7 @@ impl TypedGenServer for Target {
         &mut self,
         request: OwnedTerm,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<OwnedTerm> {
+    ) -> TypedCallReply<OwnedTerm, Self> {
         assert_tuple(&request, 2).expect("stop request is a two-tuple");
         assert_eq!(
             decode_owned::<Atom>(child(&request, 0).expect("stop tag")).as_str(),
@@ -192,7 +192,7 @@ impl HandleCall<GetMonitorSnapshot> for TypedMonitorService {
         &mut self,
         _request: GetMonitorSnapshot,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<MonitorSnapshotReceipt> {
+    ) -> TypedCallReply<MonitorSnapshotReceipt, Self> {
         TypedCallReply::Reply(MonitorSnapshotReceipt(MonitorSnapshot {
             ready: self.ready,
             monitor: self

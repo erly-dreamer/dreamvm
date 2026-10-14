@@ -363,7 +363,11 @@ impl<'a> ServiceContext<'a> {
 /// reasons remain open terms through [`OwnedTerm`]: they flow to
 /// [`TypedGenServer::terminate`] and linked peers without an ETF round trip.
 ///
-pub enum TypedCallReply<R> {
+pub enum TypedCallReply<R, S> {
+    /// Suspend this callback while BEAM runs as the service, then resume the
+    /// same state. Construct with [`Self::apply`] or [`Self::apply_caught`].
+    /// Other service callbacks wait; this differs from [`Self::defer`].
+    Apply(TypedCallApply<R, S>),
     /// Reply now and continue serving messages.
     Reply(R),
     /// Reply now, continue, and arm a receive-timeout (OTP
@@ -436,6 +440,141 @@ pub enum TypedCallReply<R> {
     },
 }
 
+/// Owned inputs and a one-shot state continuation for a suspended typed call.
+///
+/// Construct this action through [`TypedCallReply::apply`],
+/// [`TypedCallReply::apply_caught`], or their owned-fun forms. The continuation
+/// receives a fresh borrowed context after BEAM returns to the original home.
+pub struct TypedCallApply<R, S> {
+    target: dreamvm_messaging::ProcessApplyTarget,
+    arguments: Vec<OwnedTerm>,
+    caught: bool,
+    resume: Box<TypedCallContinuation<R, S>>,
+}
+
+type TypedCallContinuation<R, S> = dyn FnOnce(
+        &mut S,
+        dreamvm_messaging::ProcessApplyResult,
+        &mut ServiceContext<'_>,
+    ) -> TypedCallReply<R, S>
+    + Send;
+
+impl<R: 'static, S: 'static> TypedCallReply<R, S> {
+    /// Call a loaded exported BEAM function as this service, then resume its
+    /// state with the independently owned result or an admission error.
+    ///
+    /// BEAM shares this service's pid, mailbox and dictionary. No second
+    /// callback runs until the continuation returns its next action. An
+    /// uncaught exception terminates the service without resuming this call;
+    /// use [`Self::apply_caught`] to inspect a BEAM exception and continue.
+    /// Without the `beam` feature, the continuation receives `Unavailable`.
+    pub fn apply(
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            false,
+            resume,
+        )
+    }
+
+    /// Call a loaded BEAM function and resume even when it raises, retaining
+    /// the exact exception class, reason and stacktrace in the result.
+    pub fn apply_caught(
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            true,
+            resume,
+        )
+    }
+
+    /// Call an owned local or external fun as this service and resume its
+    /// state. The initial BEAM target must be loaded; VM-provided builtin
+    /// funs need no loaded OTP wrapper. Exceptions terminate the service.
+    pub fn apply_fun(
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            false,
+            resume,
+        )
+    }
+
+    /// Call an owned BEAM fun and resume with its result or exact caught
+    /// exception. Invalid fun and arity errors include the runtime's real
+    /// `dreamvm_native_apply:apply/2` entry frame; accepted tails discard it.
+    pub fn apply_fun_caught(
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            true,
+            resume,
+        )
+    }
+
+    fn apply_target(
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::Apply(TypedCallApply {
+            target,
+            arguments,
+            caught,
+            resume: Box::new(resume),
+        })
+    }
+}
+
 /// A type-erased future used by a deferred typed gen_server reply.
 ///
 /// Service code normally creates this through [`TypedCallReply::defer`],
@@ -445,7 +584,7 @@ pub struct TypedDeferredReply<R> {
     future: Pin<Box<dyn Future<Output = R> + Send + 'static>>,
 }
 
-impl<R> TypedCallReply<R> {
+impl<R, S> TypedCallReply<R, S> {
     /// Continue serving messages and reply with `future`'s value when ready.
     ///
     /// The future is spawned after the callback returns and remains part of the
@@ -527,6 +666,7 @@ struct TypedReplyRouter {
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: Option<dreamvm_term::Pid>,
+    native_mailbox: Option<Arc<crate::process_tier::NativeMailbox>>,
     terminal_effects: Option<dreamvm_node_substrate::ResidentHostEffects>,
     /// Kept by the service state and its short-lived reply contexts. Deferred
     /// tasks hold only receivers, so dropping the service closes the channel
@@ -543,6 +683,7 @@ impl TypedReplyRouter {
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
             service_pid: None,
+            native_mailbox: None,
             terminal_effects: None,
             lifetime,
         }
@@ -556,6 +697,7 @@ impl TypedReplyRouter {
             pid_gen: resident.pid_generator(),
             atom_table: resident.atom_table(),
             service_pid: None,
+            native_mailbox: None,
             terminal_effects: None,
             lifetime,
         }
@@ -666,13 +808,13 @@ impl Decode for NoMessage {
     label = "missing request handler",
     note = "implement `HandleCall<{R}>` or remove `{R}` from the service's `calls![...]` list"
 )]
-pub trait HandleCall<R: Request> {
+pub trait HandleCall<R: Request>: Sized {
     /// Handle `request` and choose the reply action.
     fn handle_call(
         &mut self,
         request: R,
         context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<R::Reply>;
+    ) -> TypedCallReply<R::Reply, Self>;
 }
 
 #[doc(hidden)]
@@ -693,6 +835,14 @@ pub enum TypedCallDispatch<S> {
         reason: OwnedTerm,
 
         reply: Option<SelectedTypedReply>,
+    },
+
+    Apply {
+        state: S,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+        resume: Box<dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult) -> Self + Send>,
     },
 
     Unmatched {
@@ -917,7 +1067,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
         &mut self,
         request: OwnedTerm,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<OwnedTerm> {
+    ) -> TypedCallReply<OwnedTerm, Self> {
         TypedCallReply::DefaultBadCall { request }
     }
 
@@ -1066,6 +1216,10 @@ struct TypedDriver<T>(PhantomData<T>);
 
 impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
     type State = TypedState<T>;
+
+    fn bind_mailbox(state: &mut Self::State, mailbox: Arc<crate::process_tier::NativeMailbox>) {
+        state.reply_router.native_mailbox = Some(mailbox);
+    }
 
     fn bind_pid(state: &mut Self::State, pid: &DreamPid) {
         state.reply_router.terminal_effects = state
@@ -1353,14 +1507,25 @@ where
 /// [`register_native_typed_gen_server!`](crate::register_native_typed_gen_server).
 /// Rust callers should construct `T` normally and use
 /// [`spawn_typed_gen_server`] instead.
-#[doc(hidden)]
-#[doc(hidden)]
-fn dispatch_call_reply<R: Encode + Send + 'static, S>(
-    reply: TypedCallReply<R>,
+fn dispatch_call_reply<R: Encode + Send + 'static, S: Send + 'static>(
+    reply: TypedCallReply<R, S>,
     state: S,
     reply_context: TypedReplyContext,
 ) -> TypedCallDispatch<S> {
     match reply {
+        TypedCallReply::Apply(apply) => TypedCallDispatch::Apply {
+            state,
+            target: apply.target,
+            arguments: apply.arguments,
+            caught: apply.caught,
+            resume: Box::new(move |mut state, result| {
+                let next = {
+                    let mut context = ServiceContext::new(&reply_context.router);
+                    (apply.resume)(&mut state, result, &mut context)
+                };
+                dispatch_call_reply(next, state, reply_context)
+            }),
+        },
         TypedCallReply::Reply(reply) => TypedCallDispatch::Continue {
             state,
             reply: Some(SelectedTypedReply::new(reply_context, reply)),
@@ -1595,92 +1760,129 @@ async fn apply_call_dispatch<T: TypedGenServer>(
     reply_router: TypedReplyRouter,
     dispatch: TypedCallDispatch<T>,
 ) -> Served<TypedState<T>> {
-    match dispatch {
-        TypedCallDispatch::Continue {
+    let mut dispatch = dispatch;
+    loop {
+        if let TypedCallDispatch::Apply {
             state,
-            reply,
-            timeout,
-            hibernate,
-        } => {
-            if let Some(reply) = reply {
-                reply.publish(tx);
-            }
-            if let Some(after) = timeout
-                && timer.arm(tx, pid, after) == ReceiveTimeoutArm::SubstrateClosed
+            target,
+            arguments,
+            caught,
+            resume,
+        } = dispatch
+        {
+            let result = reply_router
+                .native_mailbox
+                .as_ref()
+                .expect("service driver binds its resident endpoint before callbacks")
+                .apply(&reply_router.host_op_tx, pid, target, arguments, caught)
+                .await;
+            if matches!(result, Err(dreamvm_messaging::ProcessApplyError::Closed))
+                || reply_router
+                    .native_mailbox
+                    .as_ref()
+                    .unwrap()
+                    .ensure_live()
+                    .is_err()
             {
-                return Served::SubstrateClosed(TypedState {
+                return Served::Continue(TypedState {
                     service: state,
                     reply_router,
                 });
             }
-            let state = TypedState {
-                service: state,
-                reply_router,
-            };
-            if hibernate {
-                Served::Hibernate(state)
-            } else {
-                Served::Continue(state)
-            }
+            dispatch = resume(state, result);
+            continue;
         }
-        TypedCallDispatch::Stop {
-            state,
-            reason,
-            reply,
-        } => {
-            // The reply precedes source admission on this same ordered lane.
-            // Closing the resident first would reject its ordinary reply.
-            if let Some(reply) = reply {
-                reply.publish(tx);
+        return match dispatch {
+            TypedCallDispatch::Apply { .. } => {
+                unreachable!("apply action is settled before reply disposition")
             }
-            let fenced = tx
-                .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
-                .await
-                .is_ok();
-            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = ServiceContext::terminal(&reply_router);
-                state.terminate(reason, &mut context)
-            }));
-            if let Err(payload) = termination {
-                std::panic::resume_unwind(payload);
-            }
-            if fenced {
-                let _ = tx.complete_hosted_exit_owned(pid.to_erly());
-            }
-            Served::Stopped
-        }
-        TypedCallDispatch::Unmatched { .. } => {
-            unreachable!("typed call fallback is resolved before applying its action")
-        }
-        TypedCallDispatch::DefaultBadCall { state, request } => {
-            let mut ready = match tx
-                .begin_hosted_exit_typed(pid.to_erly(), (Atom::known("bad_call"), request))
-                .await
-            {
-                Ok(ready) => ready,
-                Err(_) => {
-                    let source = SelectedNativeExitSource::system_limit();
-                    if let Err(source) = reply_router
-                        .host_op_tx
-                        .send_selected_native_exit_source(pid.clone(), source)
-                    {
-                        crate::retire_selected_native_exit_source(source);
-                    }
-                    drop(state);
-                    return Served::Stopped;
+
+            TypedCallDispatch::Continue {
+                state,
+                reply,
+                timeout,
+                hibernate,
+            } => {
+                if let Some(reply) = reply {
+                    reply.publish(tx);
                 }
-            };
-            let reason = ready.take_reason();
-            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let mut context = ServiceContext::new(&reply_router);
-                state.terminate(reason, &mut context)
-            }));
-            let _ = ready.complete();
-            if let Err(payload) = termination {
-                std::panic::resume_unwind(payload);
+                if let Some(after) = timeout
+                    && timer.arm(tx, pid, after) == ReceiveTimeoutArm::SubstrateClosed
+                {
+                    return Served::SubstrateClosed(TypedState {
+                        service: state,
+                        reply_router,
+                    });
+                }
+                let state = TypedState {
+                    service: state,
+                    reply_router,
+                };
+                if hibernate {
+                    Served::Hibernate(state)
+                } else {
+                    Served::Continue(state)
+                }
             }
-            Served::Stopped
-        }
+            TypedCallDispatch::Stop {
+                state,
+                reason,
+                reply,
+            } => {
+                // The reply precedes source admission on this same ordered lane.
+                // Closing the resident first would reject its ordinary reply.
+                if let Some(reply) = reply {
+                    reply.publish(tx);
+                }
+                let fenced = tx
+                    .prepare_hosted_exit_owned(pid.to_erly(), reason.clone())
+                    .await
+                    .is_ok();
+                let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut context = ServiceContext::terminal(&reply_router);
+                    state.terminate(reason, &mut context)
+                }));
+                if let Err(payload) = termination {
+                    std::panic::resume_unwind(payload);
+                }
+                if fenced {
+                    let _ = tx.complete_hosted_exit_owned(pid.to_erly());
+                }
+                Served::Stopped
+            }
+            TypedCallDispatch::Unmatched { .. } => {
+                unreachable!("typed call fallback is resolved before applying its action")
+            }
+            TypedCallDispatch::DefaultBadCall { state, request } => {
+                let mut ready = match tx
+                    .begin_hosted_exit_typed(pid.to_erly(), (Atom::known("bad_call"), request))
+                    .await
+                {
+                    Ok(ready) => ready,
+                    Err(_) => {
+                        let source = SelectedNativeExitSource::system_limit();
+                        if let Err(source) = reply_router
+                            .host_op_tx
+                            .send_selected_native_exit_source(pid.clone(), source)
+                        {
+                            crate::retire_selected_native_exit_source(source);
+                        }
+                        drop(state);
+                        return Served::Stopped;
+                    }
+                };
+                let reason = ready.take_reason();
+                let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut context = ServiceContext::new(&reply_router);
+                    state.terminate(reason, &mut context)
+                }));
+                let _ = ready.complete();
+                if let Err(payload) = termination {
+                    std::panic::resume_unwind(payload);
+                }
+                Served::Stopped
+            }
+        };
     }
 }
 
@@ -1843,6 +2045,7 @@ mod context_tests {
                 pid_gen: Arc::new(PidGenerator::new()),
                 atom_table: Arc::new(AtomTable::new(1_024)),
                 service_pid: Some(pid),
+                native_mailbox: None,
                 lifetime,
             },
             rx,

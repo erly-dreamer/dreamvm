@@ -23,7 +23,7 @@ use dreamvm_process::PidGenerator;
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
 
 use erly_etf::Term as EtfTerm;
-use erly_symbols::{Pid, Pid as ErlPid};
+use erly_symbols::{Atom, Pid, Pid as ErlPid};
 use tokio::runtime::Handle;
 
 use crate::RuntimeHostEffects;
@@ -929,6 +929,9 @@ impl From<dreamvm_etf::SelectedEtfTermBuildRecipeFailure> for TermConversionErro
 
 /// The result of handling a raw call.
 pub enum CallReply<S> {
+    /// Suspend this call while BEAM runs as the service, then resume the
+    /// original state and reply capability. Other callbacks wait.
+    Apply(CallApply<S>),
     /// Reply immediately and continue with `state`.
     Reply(ImmediateReply<S>),
     /// Reply immediately, continue, and arm a receive timeout.
@@ -962,6 +965,127 @@ pub enum CallReply<S> {
         /// Final state passed to [`GenServer::terminate`].
         state: S,
     },
+}
+
+/// Owned inputs and state for a suspended raw service call.
+///
+/// Construct this through [`CallReply::apply`], [`CallReply::apply_caught`],
+/// or their owned-fun forms. Capture the original [`Call`] in the continuation
+/// to reply exactly once after BEAM returns.
+pub struct CallApply<S> {
+    pub(crate) state: S,
+    pub(crate) target: dreamvm_messaging::ProcessApplyTarget,
+    pub(crate) arguments: Vec<dreamvm_nif::OwnedTerm>,
+    pub(crate) caught: bool,
+    pub(crate) resume: Box<RawCallContinuation<S>>,
+}
+
+type RawCallContinuation<S> =
+    dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> CallReply<S> + Send;
+
+impl<S: 'static> CallReply<S> {
+    /// Call a loaded exported BEAM function as this service, then resume with
+    /// the original state and an independently owned result or admission error.
+    ///
+    /// Capture the original [`Call`] or [`ReplyTo`] in `resume` to answer it.
+    /// No other service callback runs while BEAM is active. An uncaught
+    /// exception terminates the service without invoking this continuation.
+    /// Without `beam`, the continuation receives `Unavailable`.
+    pub fn apply(
+        state: S,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            state,
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            false,
+            resume,
+        )
+    }
+
+    /// Call a loaded BEAM function and resume with exact caught exceptions
+    /// as well as normal results, preserving the original call capability.
+    pub fn apply_caught(
+        state: S,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            state,
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            true,
+            resume,
+        )
+    }
+
+    /// Call an owned local or external fun as this service. The initial BEAM
+    /// target must be loaded; builtin funs need no loaded OTP wrapper. An
+    /// uncaught exception terminates the service without invoking `resume`.
+    pub fn apply_fun(
+        state: S,
+        fun: dreamvm_nif::OwnedTerm,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            state,
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            false,
+            resume,
+        )
+    }
+
+    /// Call an owned BEAM fun and resume with normal results or exact caught
+    /// exceptions. Invalid fun and arity errors include the runtime's real
+    /// `dreamvm_native_apply:apply/2` entry frame; accepted tails discard it.
+    pub fn apply_fun_caught(
+        state: S,
+        fun: dreamvm_nif::OwnedTerm,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            state,
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            true,
+            resume,
+        )
+    }
+
+    fn apply_target(
+        state: S,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        caught: bool,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::Apply(CallApply {
+            state,
+            target,
+            arguments,
+            caught,
+            resume: Box::new(resume),
+        })
+    }
 }
 
 /// Internal payload for an immediate reply action.
@@ -1106,6 +1230,7 @@ pub(crate) struct ReplyRouter {
     pid_gen: Arc<PidGenerator>,
     atom_table: Arc<AtomTable>,
     service_pid: Option<DreamPid>,
+    native_mailbox: Option<Arc<crate::process_tier::NativeMailbox>>,
     #[cfg(feature = "beam")]
     runtime: RawServiceRuntime,
 }
@@ -1118,6 +1243,7 @@ impl ReplyRouter {
             pid_gen: sched.arc_pid_gen(),
             atom_table: sched.arc_atom_table(),
             service_pid: None,
+            native_mailbox: None,
             #[cfg(feature = "beam")]
             runtime: RawServiceRuntime {
                 accounting: Some(
@@ -1147,6 +1273,7 @@ impl ReplyRouter {
             pid_gen: resident.pid_generator(),
             atom_table: resident.atom_table(),
             service_pid: None,
+            native_mailbox: None,
             #[cfg(feature = "beam")]
             runtime: RawServiceRuntime {
                 accounting: resident.allocation_context(),
@@ -1162,6 +1289,39 @@ impl ReplyRouter {
     #[cfg(feature = "beam")]
     pub(crate) fn bind_cancellation(&mut self, cancellation: tokio::sync::watch::Receiver<bool>) {
         self.runtime.cancellation = Some(cancellation);
+    }
+
+    pub(crate) fn bind_mailbox(&mut self, mailbox: Arc<crate::process_tier::NativeMailbox>) {
+        self.native_mailbox = Some(mailbox);
+    }
+
+    pub(crate) fn native_home_is_live(&self) -> bool {
+        self.native_mailbox
+            .as_ref()
+            .expect("service driver binds its resident endpoint before callbacks")
+            .ensure_live()
+            .is_ok()
+    }
+
+    pub(crate) async fn apply(
+        &self,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        caught: bool,
+    ) -> dreamvm_messaging::ProcessApplyResult {
+        self.native_mailbox
+            .as_ref()
+            .expect("service driver binds its resident endpoint before callbacks")
+            .apply(
+                &self.host_op_tx,
+                self.service_pid
+                    .as_ref()
+                    .expect("service pid is bound before callbacks"),
+                target,
+                arguments,
+                caught,
+            )
+            .await
     }
 
     pub(crate) fn bind_pid(&mut self, pid: &ErlPid) {
@@ -1227,6 +1387,7 @@ mod context_tests {
             pid_gen: Arc::new(PidGenerator::new()),
             atom_table: Arc::new(AtomTable::new(1_024)),
             service_pid: None,
+            native_mailbox: None,
             #[cfg(feature = "beam")]
             runtime: RawServiceRuntime {
                 accounting: None,

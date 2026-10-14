@@ -131,7 +131,7 @@ impl TypedGenServer for Echo {
 }
 
 impl HandleCall<Ping> for Echo {
-    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
+    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong, Self> {
         TypedCallReply::Reply(Pong {
             sequence: request.sequence,
         })
@@ -349,13 +349,13 @@ mod tests {
     }
 
     impl HandleCall<Generation> for RestartingEcho {
-        fn handle_call(&mut self, _call: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64> {
+        fn handle_call(&mut self, _call: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64, Self> {
             TypedCallReply::Reply(self.generation)
         }
     }
 
     impl HandleCall<Restart> for RestartingEcho {
-        fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool> {
+        fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool, Self> {
             TypedCallReply::stop(true, OwnedTerm::portable_atom(atom("restart_requested")))
         }
     }
@@ -377,7 +377,7 @@ mod tests {
     }
 
     impl HandleCall<Ping> for HibernatingEcho {
-        fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
+        fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong, Self> {
             TypedCallReply::Reply(Pong {
                 sequence: request.sequence,
             })

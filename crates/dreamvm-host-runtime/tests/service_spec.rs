@@ -431,13 +431,13 @@ impl TypedGenServer for RestartingService {
 }
 
 impl HandleCall<Generation> for RestartingService {
-    fn handle_call(&mut self, _call: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64> {
+    fn handle_call(&mut self, _call: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64, Self> {
         TypedCallReply::Reply(self.generation)
     }
 }
 
 impl HandleCall<Restart> for RestartingService {
-    fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool> {
+    fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool, Self> {
         TypedCallReply::stop(true, OwnedTerm::portable_atom(atom("restart_requested")))
     }
 }
@@ -553,7 +553,7 @@ impl TypedGenServer for TerminationPanicService {
 }
 
 impl HandleCall<Generation> for TerminationPanicService {
-    fn handle_call(&mut self, _: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64> {
+    fn handle_call(&mut self, _: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64, Self> {
         // Reaching this callback proves the request's DOWN route is installed.
         self.0.store(true, Ordering::SeqCst);
         TypedCallReply::defer(std::future::pending())

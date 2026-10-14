@@ -119,7 +119,11 @@ mod end_to_end {
     }
 
     impl HandleCall<AddPair> for TypedCounter {
-        fn handle_call(&mut self, req: AddPair, _: &mut ServiceContext<'_>) -> TypedCallReply<i64> {
+        fn handle_call(
+            &mut self,
+            req: AddPair,
+            _: &mut ServiceContext<'_>,
+        ) -> TypedCallReply<i64, Self> {
             let sum = req.a + req.b;
             self.total += sum;
             TypedCallReply::Reply(sum)
@@ -131,7 +135,7 @@ mod end_to_end {
             &mut self,
             _req: ReadTotal,
             _: &mut ServiceContext<'_>,
-        ) -> TypedCallReply<Total> {
+        ) -> TypedCallReply<Total, Self> {
             TypedCallReply::Reply(Total { value: self.total })
         }
     }

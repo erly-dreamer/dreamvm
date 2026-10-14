@@ -60,7 +60,7 @@ impl HandleCall<Increment> for Counter {
         &mut self,
         request: Increment,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Count> {
+    ) -> TypedCallReply<Count, Self> {
         self.value += request.by;
         TypedCallReply::Reply(Count { value: self.value })
     }

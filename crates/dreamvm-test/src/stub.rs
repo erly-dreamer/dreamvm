@@ -118,7 +118,7 @@ where
     R: Request,
     F: FnMut(R) -> R::Reply,
 {
-    fn handle_call(&mut self, request: R, _: &mut SvcCtx<'_>) -> TypedCallReply<R::Reply> {
+    fn handle_call(&mut self, request: R, _: &mut SvcCtx<'_>) -> TypedCallReply<R::Reply, Self> {
         TypedCallReply::Reply((self.handler)(request))
     }
 }

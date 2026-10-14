@@ -365,6 +365,19 @@ effects. An explicit query channel covers the small set of authoritative reads
 that cannot be answered from host-owned state. An idle scheduler is notified
 when new effects arrive.
 
+Typed and raw call handlers can suspend through one owned apply action. The
+existing shared native endpoint submits the same target/arguments/caught
+packet, and the driver retains original state and reply capability while the
+resident executes BEAM. After parent restoration, a one-shot continuation
+runs with a fresh callback-scoped context. Typed reply state is explicit in
+`TypedCallReply<Reply, State>`; existing CallSet dispatch erases only the reply
+type. Both drivers settle action chains iteratively, suppress continuation
+entry after endpoint closure, and dispatch no second stateful callback during
+the child operation. Cast/info/start/continue suspension remains separate from
+this first complete call consumer. Native-only apply settles `Unavailable`
+without seating BEAM. Ordinary deferred replies retain their existing
+independent callback-loop behavior.
+
 Raw and typed gen-server callbacks receive a borrowed effect context after the
 service pid is live, including during orderly termination. It exposes that pid,
 sends, process monitoring, and explicit one-shot timers without lending the

@@ -30,7 +30,7 @@ impl HandleCall<RiskCall> for RiskEngine {
         &mut self,
         request: RiskCall,
         _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<RiskReply> {
+    ) -> TypedCallReply<RiskReply, Self> {
         let RiskCall::Score(amount, failed_attempts) = request;
         let score = (amount / 10 + failed_attempts * 25).min(100);
         TypedCallReply::Reply(RiskReply::Risk(score))

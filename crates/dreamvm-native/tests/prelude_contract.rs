@@ -43,7 +43,7 @@ impl TypedGenServer for Echo {
 }
 
 impl HandleCall<Ping> for Echo {
-    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong> {
+    fn handle_call(&mut self, request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<Pong, Self> {
         TypedCallReply::Reply(Pong {
             sequence: request.sequence,
         })

@@ -2,7 +2,9 @@
 //! service in one executable. Rust calls `order_rules:quote/2` through a
 //! typed `beam_module` import, and that Erlang function calls back into the
 //! registered `DiscountRules` service and linked fee helper. Async and Thread
-//! callers then enter that module as their original processes, retaining pid,
+//! callers then enter that module as their original processes. The service
+//! suspends its call callback for its own BEAM receive and fee computation,
+//! retaining its identity and dictionary across collection. Callers retain pid,
 //! mailbox and dictionary through a caught exception and return.
 //!
 //! `build.rs` runs `erlc` and packages the `.beam` files with `dreamvm-build`
@@ -37,6 +39,7 @@ struct ApplyDiscount {
 #[term(tuple)]
 struct Discounted {
     net: u64,
+    service_fee: u64,
 }
 
 #[derive(Clone, Debug, Decode, Encode, PartialEq, Eq)]
@@ -248,6 +251,14 @@ mod order_rules {
     pub fn quote(subtotal: u64, credits: u64) -> Quote;
 }
 
+#[derive(Decode)]
+#[term(tuple)]
+struct ServiceDiscount {
+    caller: Pid,
+    net: u64,
+    service_fee: u64,
+}
+
 struct DiscountRules;
 
 impl TypedGenServer for DiscountRules {
@@ -260,11 +271,27 @@ impl HandleCall<ApplyDiscount> for DiscountRules {
     fn handle_call(
         &mut self,
         request: ApplyDiscount,
-        _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<Discounted> {
-        TypedCallReply::Reply(Discounted {
-            net: request.subtotal.saturating_sub(request.credits),
-        })
+        context: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Discounted, Self> {
+        let service_pid = context.self_pid().clone();
+        context
+            .send_self((atom("discount_request"), request.subtotal, request.credits))
+            .expect("live service queues its owned request");
+        TypedCallReply::<_, Self>::apply(
+            atom("order_rules"),
+            atom("discount_in_process"),
+            vec![],
+            move |_, result, _| {
+                let discount: ServiceDiscount =
+                    decode_owned(result.expect("loaded discount function returns"))
+                        .expect("BEAM returns the declared service discount");
+                assert_eq!(discount.caller, service_pid);
+                TypedCallReply::Reply(Discounted {
+                    net: discount.net,
+                    service_fee: discount.service_fee,
+                })
+            },
+        )
     }
 }
 
@@ -291,7 +318,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     // build.rs compiled and packed the Erlang application. The generated
     // import turns the module, function, and arity into an ordinary Rust
     // function signature.
-    let quote = order_rules::quote_blocking(node, 120, 20, Duration::from_secs(2))?;
+    let quote = order_rules::quote_blocking(node, 120, 20, Duration::from_secs(2))
+        .map_err(|error| io::Error::other(error.to_string()))?;
 
     println!(
         "quote: net={} service_fee={} total={}",

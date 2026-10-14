@@ -53,7 +53,7 @@
 //!         &mut self,
 //!         request: Add,
 //!         _context: &mut ServiceContext<'_>,
-//!     ) -> TypedCallReply<i64> {
+//!     ) -> TypedCallReply<i64, Self> {
 //!         TypedCallReply::Reply(request.left + request.right)
 //!     }
 //! }
@@ -647,7 +647,8 @@ pub mod process {
         SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
         SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
         SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
-        TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
+        TypedCallApply, TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate,
+        WaitError, calls,
     };
 
     /// A reusable specification for a process hosted on a Tokio task.

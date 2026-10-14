@@ -11,8 +11,12 @@ compiles the Erlang module, packages its `ebin` directory with the same
 deterministic packer used by `dreamvm build`, and includes the archive in the
 Rust executable. At runtime, Rust calls `order_rules:quote/2` through a typed
 import. The Erlang function calls a registered typed Rust service and returns a
-`Quote` value. Its service fee is a linked application Rust `#[bif]` function,
-called from the loaded Erlang module.
+`Quote` value. The service queues its discount request to its own mailbox,
+then returns `TypedCallReply::apply` to suspend that callback. BEAM receives
+that request as the same service pid, calls the linked application Rust
+`#[bif]` fee helper, and retains the discount in the process dictionary.
+The one-shot Rust continuation checks the pid and replies to the original
+caller. Other service callbacks wait until that continuation finishes.
 
 The executable uses DREAM's `minimal` runtime profile because this application
 needs only modules and BIFs implemented by the VM. It does not carry OTP's
@@ -72,7 +76,8 @@ loads the bundled module before the following process-owned calls.
 `async_quote` and `thread_quote` send two messages to their own pid: an unrelated
 `left` message and a `quote_request`. Each then calls `quote_in_process/0`
 through its context's `apply`. Erlang selectively receives the request, calls
-the Rust service and linked fee helper, stores the quote in the process
+the Rust service, which runs its own BEAM discount and linked fee helper,
+stores the quote in the process
 dictionary, and sends `quote_ready` to itself.
 
 The result carries the Erlang caller's pid and quote. Rust decodes that owned

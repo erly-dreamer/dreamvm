@@ -108,6 +108,48 @@ when a result was published concurrently. This also applies to racing the call
 in `select!`. Admission errors preserve the caller. See
 [Process homes](../reference/rust-sdk/process-homes.md) for the full contract.
 
+## Call BEAM while keeping service state exclusive
+
+A typed call handler returns an apply action to suspend its callback and run
+BEAM under the service's pid. The embedded rules service queues its request
+through the borrowed context, then enters the loaded rules module:
+
+```rust
+let service_pid = context.self_pid().clone();
+context.send_self((atom("discount_request"), request.subtotal, request.credits))
+    .expect("live service queues its owned request");
+TypedCallReply::<_, Self>::apply(
+    atom("order_rules"), atom("discount_in_process"), vec![],
+    move |_, result, _| {
+        let discount: ServiceDiscount = decode_owned(result.expect("loaded rules return"))
+            .expect("rules return the declared discount");
+        assert_eq!(discount.caller, service_pid);
+        TypedCallReply::Reply(Discounted {
+            net: discount.net, service_fee: discount.service_fee,
+        })
+    },
+)
+```
+
+The runnable [embedded rules](../../examples/embedded-rules/) consumer contains
+the result decoder and complete handler. Erlang receives that request from the
+service's original mailbox, calls the linked Rust fee helper, retains its
+dictionary across collection, and returns the service pid with the discount.
+The Rust continuation checks that pid before replying.
+
+The callback's return type is `TypedCallReply<Reply, Self>`; the second type
+names the state resumed by its one-shot continuation. That continuation gets a
+fresh borrowed `ServiceContext`, so it never holds a context across an await.
+Other service callbacks remain queued while BEAM runs. Use `apply_caught` when
+the continuation should inspect a BEAM exception. Raw `CallReply<State>` has
+the same actions; capture the original `Call` to retain its reply capability.
+
+A service apply uses the loaded-target and owned-result rules above. Caller
+timeout or cancellation closes the caller's reply alias without interrupting
+the service operation. Service exit or VM shutdown cancels it. Deferred reply
+work remains a separate choice that allows the service to handle more messages
+while the deferred future runs.
+
 ## Declare the calls you make often
 
 Passing module and function names as strings is fine for a one-off. For a

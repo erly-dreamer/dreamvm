@@ -31,7 +31,7 @@ impl HandleCall<Ping> for Echo {
         &mut self,
         request: Ping,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<u64> {
+    ) -> TypedCallReply<u64, Self> {
         TypedCallReply::Reply(request.value)
     }
 }

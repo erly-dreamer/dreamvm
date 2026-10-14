@@ -75,7 +75,7 @@ impl HandleCall<ChannelCounts> for ChannelCounter {
         &mut self,
         _request: ChannelCounts,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<(i64, i64, i64)> {
+    ) -> TypedCallReply<(i64, i64, i64), Self> {
         TypedCallReply::Reply((self.casts, self.infos, self.foreign_casts))
     }
 }
@@ -85,7 +85,7 @@ impl HandleCall<StopChannelCounter> for ChannelCounter {
         &mut self,
         _request: StopChannelCounter,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<i64> {
+    ) -> TypedCallReply<i64, Self> {
         TypedCallReply::stop(0, OwnedTerm::portable_atom(Atom::known("normal")))
     }
 }

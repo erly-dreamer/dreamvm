@@ -158,7 +158,7 @@ impl TypedGenServer for EchoOwnedService {
         &mut self,
         request: OwnedTerm,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<OwnedTerm> {
+    ) -> TypedCallReply<OwnedTerm, Self> {
         TypedCallReply::Reply(request)
     }
 }
@@ -204,7 +204,7 @@ impl TypedGenServer for Calc {
         &mut self,
         _term: OwnedTerm,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<OwnedTerm> {
+    ) -> TypedCallReply<OwnedTerm, Self> {
         self.foreign_count += 1;
         TypedCallReply::Reply(self.unsupported_reply.clone())
     }
@@ -221,7 +221,7 @@ impl TypedGenServer for Calc {
 }
 
 impl HandleCall<Add> for Calc {
-    fn handle_call(&mut self, req: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<(i64, i64)> {
+    fn handle_call(&mut self, req: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<(i64, i64), Self> {
         TypedCallReply::Reply((req.a + req.b, self.foreign_count))
     }
 }
@@ -231,7 +231,7 @@ impl HandleCall<GetForeignCount> for Calc {
         &mut self,
         _request: GetForeignCount,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<i64> {
+    ) -> TypedCallReply<i64, Self> {
         TypedCallReply::Reply(self.foreign_count)
     }
 }
@@ -248,7 +248,11 @@ impl TypedGenServer for DeferredCalc {
 }
 
 impl HandleCall<DeferredAdd> for DeferredCalc {
-    fn handle_call(&mut self, request: DeferredAdd, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        request: DeferredAdd,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64, Self> {
         let release = self.release.take().expect("one deferred request");
         if let Some(started) = self.started.take() {
             let _ = started.send(());
@@ -311,7 +315,11 @@ impl TypedGenServer for DeferredLifecycle {
 }
 
 impl HandleCall<PanicDeferred> for DeferredLifecycle {
-    fn handle_call(&mut self, _request: PanicDeferred, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        _request: PanicDeferred,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64, Self> {
         TypedCallReply::defer(async move {
             tokio::task::yield_now().await;
             panic!("deferred reply failed")
@@ -324,7 +332,7 @@ impl HandleCall<PendingDeferred> for DeferredLifecycle {
         &mut self,
         _request: PendingDeferred,
         _: &mut SvcCtx<'_>,
-    ) -> TypedCallReply<i64> {
+    ) -> TypedCallReply<i64, Self> {
         let probe = self.pending.take().expect("one pending deferred request");
         TypedCallReply::defer(async move {
             let _drop_notice = DropNotice(Some(probe.dropped));
@@ -335,19 +343,23 @@ impl HandleCall<PendingDeferred> for DeferredLifecycle {
 }
 
 impl HandleCall<StopDeferred> for DeferredLifecycle {
-    fn handle_call(&mut self, _request: StopDeferred, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        _request: StopDeferred,
+        _: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64, Self> {
         TypedCallReply::stop_no_reply(self.stop_reason.clone())
     }
 }
 
 impl HandleCall<Ping> for DeferredLifecycle {
-    fn handle_call(&mut self, _request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<i64, Self> {
         TypedCallReply::Reply(7)
     }
 }
 
 impl HandleCall<Ping> for DeferredCalc {
-    fn handle_call(&mut self, _request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+    fn handle_call(&mut self, _request: Ping, _: &mut SvcCtx<'_>) -> TypedCallReply<i64, Self> {
         TypedCallReply::Reply(7)
     }
 }
@@ -398,7 +410,11 @@ impl TypedGenServer for StartedEffects {
 }
 
 impl HandleCall<Ping> for StartedEffects {
-    fn handle_call(&mut self, _request: Ping, _context: &mut SvcCtx<'_>) -> TypedCallReply<i64> {
+    fn handle_call(
+        &mut self,
+        _request: Ping,
+        _context: &mut SvcCtx<'_>,
+    ) -> TypedCallReply<i64, Self> {
         TypedCallReply::Reply(self.deliveries)
     }
 }
@@ -535,7 +551,7 @@ impl TypedGenServer for Session {
 }
 
 impl HandleCall<Add> for Session {
-    fn handle_call(&mut self, _req: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<(i64, i64)> {
+    fn handle_call(&mut self, _req: Add, _: &mut SvcCtx<'_>) -> TypedCallReply<(i64, i64), Self> {
         TypedCallReply::Reply((self.state.hits, 0))
     }
 }

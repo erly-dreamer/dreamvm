@@ -726,7 +726,7 @@ impl dreamvm_host_runtime::TypedGenServer for NativeGraphService {
         &mut self,
         _: OwnedTerm,
         _: &mut dreamvm_host_runtime::ServiceContext<'_>,
-    ) -> dreamvm_host_runtime::TypedCallReply<OwnedTerm> {
+    ) -> dreamvm_host_runtime::TypedCallReply<OwnedTerm, Self> {
         dreamvm_host_runtime::TypedCallReply::Reply(self.graph.clone())
     }
 }

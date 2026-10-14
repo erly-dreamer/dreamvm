@@ -99,7 +99,7 @@ impl HandleCall<PricingCall> for PriceEngine {
         &mut self,
         request: PricingCall,
         _: &mut ServiceContext<'_>,
-    ) -> TypedCallReply<PricingReply> {
+    ) -> TypedCallReply<PricingReply, Self> {
         let PricingCall::Scale(value) = request;
         TypedCallReply::Reply(PricingReply::Scaled(value * self.factor))
     }
