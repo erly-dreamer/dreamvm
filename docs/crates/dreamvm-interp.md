@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+Exact-equality instructions complete only bounded Small/Atom/Nil probes and
+class mismatches lexically, charging the existing one-pair semantic receipt.
+Compound values use the selected resumable operation with original root
+custody, work budget and per-slice receipts. No whole-graph immutable reader
+bypasses that operation, including equal packed words from distinct sources.
+
 Selected dictionary introspection shares one preparation helper between BEAM
 and native execution homes. It pins original dictionary words under the same
 heap scope and returns ordinals into the original transient pin vector. The

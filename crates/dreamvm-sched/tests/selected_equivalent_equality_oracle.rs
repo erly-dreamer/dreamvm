@@ -615,7 +615,8 @@ fn selected_exact_guard_yields_and_charges_compound_comparison() {
     let prepared = scheduler
         .prepare_selected_direct_entry(function, &[operand.clone(), operand])
         .expect("prepare two independent compound operands");
-    let entry = scheduler.spawn_activated_module(owner, prepared, SpawnOpts::default());
+    let entry =
+        scheduler.spawn_activated_module(Arc::clone(&owner), prepared, SpawnOpts::default());
     let mut reductions = 0;
     let mut yielded = 0;
     let mut observed = None;
@@ -644,4 +645,24 @@ fn selected_exact_guard_yields_and_charges_compound_comparison() {
         reductions >= WIDTH as u64,
         "compound guard accounts its logical pairs: {reductions}"
     );
+    for (left, right, expected) in [
+        (EtfTerm::Nil, EtfTerm::Nil, true),
+        (EtfTerm::Integer(1), etf_float(1.0), false),
+        (
+            EtfTerm::Tuple(vec![EtfTerm::Integer(1)]),
+            EtfTerm::Tuple(vec![etf_float(1.0)]),
+            false,
+        ),
+        (
+            EtfTerm::Atom(Atom::known("a")),
+            EtfTerm::Tuple(vec![]),
+            false,
+        ),
+    ] {
+        assert_eq!(
+            run_selected_bool(&mut scheduler, &owner, "exact_guard", vec![left, right]),
+            expected,
+            "the exact guard preserves both successor branches"
+        );
+    }
 }
