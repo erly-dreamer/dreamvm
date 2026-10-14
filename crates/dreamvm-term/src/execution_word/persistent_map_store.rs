@@ -7219,6 +7219,20 @@ where
     Left: ExactMapKeySemanticSource,
     Right: ExactMapKeySemanticSource,
 {
+    #[cfg(feature = "perf-scalar-root-preparation")]
+    let roots = (left_source.root_value()?, right_source.root_value()?);
+    #[cfg(feature = "perf-scalar-root-preparation")]
+    if let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) = &roots {
+        return Ok((
+            compare_scalars(left, right),
+            SemanticWork {
+                exact_comparisons: 1,
+                hash_table_bucket_layout_unavailable: true,
+                allocator_header_bytes_unavailable: true,
+                ..SemanticWork::default()
+            },
+        ));
+    }
     let mut operation_scratch = budget.map(SemanticWorkspaceBudget::scratch);
     enum CompareTask<'left, 'right, LeftObject, RightObject> {
         Values(
@@ -7235,6 +7249,9 @@ where
         }
         None => reserve_semantic_vec(&mut stack, 1, true, "exact semantic compare tasks")?,
     }
+    #[cfg(feature = "perf-scalar-root-preparation")]
+    stack.push(CompareTask::Values(roots.0, roots.1));
+    #[cfg(not(feature = "perf-scalar-root-preparation"))]
     stack.push(CompareTask::Values(
         left_source.root_value()?,
         right_source.root_value()?,
@@ -27413,6 +27430,79 @@ mod tests {
         assert!(query_probe.upgrade().is_none());
         assert!(key_probe.upgrade().is_none());
         assert!(value_probe.upgrade().is_none());
+    }
+
+    #[cfg(feature = "perf-scalar-root-preparation")]
+    #[test]
+    fn scalar_root_preparation_uses_no_traversal_scratch_or_extra_work() {
+        let source = |node| IndependentSemanticSource {
+            nodes: vec![node],
+            root: 0,
+        };
+        let integer = source(IndependentNode::Small(1));
+        let float = source(IndependentNode::Float(1.0));
+        let rounded_integer = source(IndependentNode::Small((1_i64 << 53) + 1));
+        let rounded_float = source(IndependentNode::Float((1_u64 << 53) as f64));
+        for (left, right, relation, expected) in [
+            (&integer, &integer, SemanticEquality::Exact, true),
+            (&integer, &float, SemanticEquality::Exact, false),
+            (&integer, &float, SemanticEquality::Equivalent, true),
+            (&float, &integer, SemanticEquality::Equivalent, true),
+            (
+                &rounded_integer,
+                &rounded_float,
+                SemanticEquality::Equivalent,
+                false,
+            ),
+        ] {
+            let (equal, work) =
+                semantic_kernel::semantic_equal_with_limit(left, right, relation, 0).unwrap();
+            assert_eq!(equal, expected);
+            assert_eq!(work.exact_comparisons, 1);
+            assert_eq!(work.scratch_peak_known_payload_bytes, 0);
+            assert_eq!(work.equality_stack_capacity, 0);
+            assert_eq!(work.equality_seen_capacity, 0);
+        }
+        let nil = source(IndependentNode::Nil);
+        let atom = source(IndependentNode::Atom(Atom::known("ok")));
+        let budget = SemanticWorkspaceBudget::new(0);
+        for (left, right, expected) in [
+            (&integer, &integer, Ordering::Equal),
+            (&integer, &float, Ordering::Less),
+            (&nil, &atom, Ordering::Greater),
+            (&atom, &nil, Ordering::Less),
+        ] {
+            let (ordering, work) =
+                exact_semantic_compare_using_budget(left, right, Some(&budget)).unwrap();
+            assert_eq!(ordering, expected);
+            assert_eq!(work.exact_comparisons, 1);
+            assert_eq!(work.scratch_peak_known_payload_bytes, 0);
+        }
+        assert_eq!(budget.peak_known_payload_bytes.get(), 0);
+
+        let dag = IndependentSemanticSource::dag_tuple(true);
+        for (left, right) in [(&integer, &dag), (&dag, &integer), (&dag, &dag)] {
+            assert!(matches!(
+                semantic_kernel::semantic_equal_with_limit(left, right, SemanticEquality::Exact, 0),
+                Err(PersistentMapRejection::SemanticWorkspaceLimit { .. })
+            ));
+            assert!(matches!(
+                exact_semantic_compare_using_budget(left, right, Some(&budget)),
+                Err(PersistentMapRejection::SemanticWorkspaceLimit { .. })
+            ));
+        }
+        // Projection errors precede scratch admission, even at a zero cap.
+        let malformed = IndependentSemanticSource {
+            nodes: vec![],
+            root: 0,
+        };
+        for (left, right) in [(&malformed, &integer), (&integer, &malformed)] {
+            assert_eq!(
+                semantic_kernel::semantic_equal_with_limit(left, right, SemanticEquality::Exact, 0)
+                    .unwrap_err(),
+                PersistentMapRejection::InvalidFragmentProjection
+            );
+        }
     }
 
     #[test]

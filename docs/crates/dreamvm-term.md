@@ -14,6 +14,14 @@ boundaries, so shared sibling suffixes remain valid. Other compound graphs
 keep relation-qualified visit memoization. Valid list length has no arbitrary
 comparison cap; counters and configured scratch bounds remain checked.
 
+The direct default-off `perf-scalar-root-preparation` experiment projects
+left and right roots before traversal scratch admission. Scalar pairs use the
+existing exact/equivalent equality or total-order law and one comparison
+charge, with no task allocation; mixed and compound pairs retain the original
+fallible traversal. No facade forwards this feature. Zero-scratch scalar
+admission and projection-before-capacity refusal are private candidate laws,
+not a newly selected public error contract or a measured performance claim.
+
 Normalized complete binary bytes copy through the existing checked source
 and reserved builder boundaries. Joined inline words and aligned leased
 windows read full chunks directly. Partial or unaligned chunks retain their

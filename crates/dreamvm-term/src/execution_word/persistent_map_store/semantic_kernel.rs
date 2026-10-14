@@ -254,9 +254,28 @@ where
     Left: ExactMapKeySemanticSource,
     Right: ExactMapKeySemanticSource,
 {
+    #[cfg(feature = "perf-scalar-root-preparation")]
+    let roots = (left_source.root_value()?, right_source.root_value()?);
+    #[cfg(feature = "perf-scalar-root-preparation")]
+    if let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) = &roots {
+        return Ok((
+            scalar_equal_with(left, right, relation),
+            SemanticWork {
+                exact_comparisons: 1,
+                hash_table_bucket_layout_unavailable: true,
+                allocator_header_bytes_unavailable: true,
+                ..SemanticWork::default()
+            },
+        ));
+    }
     let mut work = SemanticWork::default();
     let mut scratch = SemanticEqualityScratch::<Left::Object, Right::Object>::new(budget.scratch());
     scratch.reserve_stack(1, true)?;
+    #[cfg(feature = "perf-scalar-root-preparation")]
+    scratch
+        .stack
+        .push(EqualityTask::Values(roots.0, roots.1, relation));
+    #[cfg(not(feature = "perf-scalar-root-preparation"))]
     scratch.stack.push(EqualityTask::Values(
         left_source.root_value()?,
         right_source.root_value()?,
