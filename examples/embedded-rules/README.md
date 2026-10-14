@@ -18,6 +18,16 @@ that request as the same service pid, calls the linked application Rust
 The one-shot Rust continuation checks the pid and replies to the original
 caller. Other service callbacks wait until that continuation finishes.
 
+A typed `last_quote` query first loads the bundled target. Same-pid calls require a
+loaded target and do not perform initial autoload. The service then initializes
+through `ServiceSpec::typed_async`. Its factory
+borrows `ServiceInitContext` and calls `initialize_discount/0` under the
+reserved service pid. BEAM seeds that process's dictionary and invokes the
+same linked Rust fee helper before Rust returns its service state. The factory
+uses a caught call so a BEAM exception becomes an initialization error. No
+callback starts until state is returned, and the context cannot be retained
+in that state.
+
 The executable uses DREAM's `minimal` runtime profile because this application
 needs only modules and BIFs implemented by the VM. It does not carry OTP's
 library applications. An application that calls `gen_server`, `application`, or

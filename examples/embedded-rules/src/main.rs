@@ -249,6 +249,10 @@ mod order_rules {
     /// Calculate an order quote through the bundled Erlang rules module.
     #[import]
     pub fn quote(subtotal: u64, credits: u64) -> Quote;
+
+    /// Read a process's last quote, or `undefined` before it has made one.
+    #[import]
+    pub fn last_quote() -> Atom;
 }
 
 #[derive(Decode)]
@@ -311,9 +315,30 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     // BEAM code sees this as an ordinary registered gen_server. The derive
     // attributes keep its request and reply tuples typed on the Rust side.
+    // An ordinary typed import loads the bundled module. Same-pid init calls
+    // require the target to be loaded and do not perform initial autoload.
+    assert_eq!(
+        order_rules::last_quote_blocking(node, Duration::from_secs(2))?,
+        atom("undefined")
+    );
     let name = atom("discount_rules");
-    let _rules =
-        node.spawn_service_blocking(ServiceSpec::typed(|| DiscountRules).registered(name))?;
+    let _rules = node.spawn_service_blocking(
+        ServiceSpec::typed_async(|context| {
+            Box::pin(async move {
+                let initialized = context
+                    .apply_caught(atom("order_rules"), atom("initialize_discount"), vec![])
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let discount: ServiceDiscount =
+                    decode_owned(initialized).map_err(|error| error.to_string())?;
+                if discount.caller != *context.self_pid() || discount.net != 0 {
+                    return Err("discount initialization returned a different process".to_owned());
+                }
+                Ok(DiscountRules)
+            })
+        })
+        .registered(name),
+    )?;
 
     // build.rs compiled and packed the Erlang application. The generated
     // import turns the module, function, and arity into an ordinary Rust
@@ -325,8 +350,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "quote: net={} service_fee={} total={}",
         quote.net, quote.service_fee, quote.total
     );
-    // The typed import above loads the bundled module. Process-owned apply
-    // requires that target to be loaded before entering it.
+    // The quote query loaded the bundled module before service initialization.
+    // Process-owned apply requires that target to be loaded before entering it.
     for (home, report) in [
         ("async", async_quote(node)?),
         ("thread", thread_quote(node)?),

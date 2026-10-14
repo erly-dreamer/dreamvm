@@ -1,6 +1,6 @@
 -module(order_rules).
 -export([quote/2, quote_in_process/0, last_quote/0, service_fee/1,
-         discount_in_process/0]).
+         discount_in_process/0, initialize_discount/0]).
 
 quote(Subtotal, Credits) when Subtotal >= 0, Credits >= 0 ->
     Ref = make_ref(),
@@ -40,3 +40,9 @@ discount_in_process() ->
             {Net, Fee} = get(last_discount),
             {service_discount, self(), Net, Fee}
     end.
+
+%% Initialize this service's dictionary through the linked Rust fee provider.
+initialize_discount() ->
+    Fee = ?MODULE:service_fee(0),
+    put(last_discount, {0, Fee}),
+    {service_discount, self(), 0, Fee}.
