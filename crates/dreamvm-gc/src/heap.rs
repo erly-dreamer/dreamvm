@@ -3834,30 +3834,31 @@ impl ProcessTermScope<'_> {
         if built.cohort_outputs.is_some() {
             return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
         }
-        let arity = self
-            .heap
-            .region_set
-            .with_owner_term_ref(built.word, |term| term.tuple_arity())
-            .map_err(ProcessBuiltTupleProjectionRejection::Source)?
-            .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
-            .ok_or(ProcessBuiltTupleProjectionRejection::NotTuple)?;
-        if arity != N {
-            return Err(ProcessBuiltTupleProjectionRejection::Arity {
-                expected: N,
-                observed: arity,
-            });
-        }
         let mut scratch = [self.nil(); N];
-        for (index, slot) in scratch.iter_mut().enumerate() {
-            if !self
-                .heap
-                .region_set
-                .project_owner_tuple_element_into(built.word, index, slot)
-                .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
-            {
-                return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
-            }
-        }
+        self.heap
+            .region_set
+            .with_owner_term_ref(built.word, |term| {
+                let arity = term
+                    .tuple_arity()
+                    .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
+                    .ok_or(ProcessBuiltTupleProjectionRejection::NotTuple)?;
+                if arity != N {
+                    return Err(ProcessBuiltTupleProjectionRejection::Arity {
+                        expected: N,
+                        observed: arity,
+                    });
+                }
+                for (index, slot) in scratch.iter_mut().enumerate() {
+                    if !term
+                        .project_tuple_element_into(index, slot)
+                        .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
+                    {
+                        return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
+                    }
+                }
+                Ok(())
+            })
+            .map_err(ProcessBuiltTupleProjectionRejection::Source)??;
         *output_slots = scratch;
         Ok(())
     }
@@ -3902,30 +3903,30 @@ impl ProcessTermScope<'_> {
         if built.cohort_outputs.is_some() {
             return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
         }
-        let arity = self
-            .heap
+        self.heap
             .region_set
-            .with_owner_term_ref(built.word, |term| term.tuple_arity())
+            .with_owner_term_ref(built.word, |term| {
+                let arity = term
+                    .tuple_arity()
+                    .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
+                    .ok_or(ProcessBuiltTupleProjectionRejection::NotTuple)?;
+                if arity != output_slots.len() {
+                    return Err(ProcessBuiltTupleProjectionRejection::Arity {
+                        expected: output_slots.len(),
+                        observed: arity,
+                    });
+                }
+                for (index, slot) in output_slots.iter_mut().enumerate() {
+                    if !term
+                        .project_tuple_element_into(index, slot)
+                        .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
+                    {
+                        return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
+                    }
+                }
+                Ok(())
+            })
             .map_err(ProcessBuiltTupleProjectionRejection::Source)?
-            .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
-            .ok_or(ProcessBuiltTupleProjectionRejection::NotTuple)?;
-        if arity != output_slots.len() {
-            return Err(ProcessBuiltTupleProjectionRejection::Arity {
-                expected: output_slots.len(),
-                observed: arity,
-            });
-        }
-        for (index, slot) in output_slots.iter_mut().enumerate() {
-            if !self
-                .heap
-                .region_set
-                .project_owner_tuple_element_into(built.word, index, slot)
-                .map_err(ProcessBuiltTupleProjectionRejection::Projection)?
-            {
-                return Err(ProcessBuiltTupleProjectionRejection::NotTuple);
-            }
-        }
-        Ok(())
     }
 
     /// Read the sole heap's cumulative committed construction quantity.
@@ -10582,8 +10583,7 @@ impl ProcessHeap {
             dreamvm_term::collection_allocation_observation::CollectionAllocationPhase::Begin,
         );
         let started = Instant::now();
-        let young_before = self.region_set.young_word_len();
-        let old_before = self.region_set.old_word_len();
+        let (young_before, old_before) = self.region_set.generation_word_lens();
         let binary_young_before = self.binary_vheap_policy.bin_vheap;
         let mut words = Vec::<ExecutionWord>::new();
         words
@@ -10607,19 +10607,15 @@ impl ProcessHeap {
         let semantic_old_before = old_before
             .checked_sub(report.excluded.old_direct_words_before)
             .expect("exclusive old roots cannot exceed physical old occupancy");
-        let semantic_young_after = self
-            .region_set
-            .young_word_len()
+        let (young_after, old_after) = self.region_set.generation_word_lens();
+        let semantic_young_after = young_after
             .checked_sub(report.excluded.young_direct_words_after)
             .expect("exclusive young roots cannot exceed post-GC young occupancy");
-        let semantic_old_after = self
-            .region_set
-            .old_word_len()
+        let semantic_old_after = old_after
             .checked_sub(report.excluded.old_direct_words_after)
             .expect("exclusive old roots cannot exceed post-GC old occupancy");
         match kind {
             RegionSetCollectionKind::Minor => {
-                let old_after = self.region_set.old_word_len();
                 size_limits_after_minor(
                     young_before,
                     &mut self.young_limit,
@@ -10637,13 +10633,9 @@ impl ProcessHeap {
             RegionSetCollectionKind::Full | RegionSetCollectionKind::Hibernate => {
                 self.old_limit = 0;
                 self.young_limit = if kind == RegionSetCollectionKind::Hibernate {
-                    hibernate_region_set_young_limit(self.region_set.young_word_len())
+                    hibernate_region_set_young_limit(young_after)
                 } else {
-                    adjust_after_fullsweep(
-                        self.young_limit,
-                        self.region_set.young_word_len(),
-                        min_heap_size,
-                    )
+                    adjust_after_fullsweep(self.young_limit, young_after, min_heap_size)
                 };
                 self.binary_vheap_policy = self
                     .binary_vheap_policy
@@ -10668,10 +10660,7 @@ impl ProcessHeap {
                 reserved_young_words,
             },
         );
-        let physical_required = self
-            .region_set
-            .young_word_len()
-            .saturating_add(reserved_young_words);
+        let physical_required = young_after.saturating_add(reserved_young_words);
         if physical_required > self.young_limit {
             self.young_limit = grow_to_fit(self.young_limit, physical_required);
         }

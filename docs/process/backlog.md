@@ -1131,6 +1131,28 @@ must identify the actual build profile and workload.
   skips` per runner closes the last hole, an entry that ships with no
   `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
+### GC pin staging and exit fanout follow-ups
+
+- **Writable append pin staging (high).** `ProcessTermScope::try_active_writable_append`
+  in `dreamvm-gc/src/heap.rs` allocates a one-element pin Vec; the term owner's
+  `combine_complete_roots_and_pins` immediately validates it, copies its word
+  into separately required root scratch and discards the Vec. Generalize the
+  canonical combiner to accept an array or exact consuming pin input without
+  allocating temporary storage. Preserve validation before root allocation,
+  exact capacity and root-count refusal, ownership retirement and retained
+  combiner callers. This needs a coordinated term/GC API change and compile
+  checks for BIF consumers. Confirm one fewer allocation for fitting and
+  fallback appends on populated owners, including stale/pinned refusals.
+- **Final exit fanout ownership (low).** `detach_owned_term_fanout` clones
+  every source prefix, including the last destination, then drops originals.
+  Clone earlier destinations and move the selected prefix into the final
+  preallocated storage, dropping unused suffix roles at operation end.
+  Preserve pre-detach admission, destination order and cohort validation;
+  qualify mixed one/two-role prefixes, shared reasons and resource final drop.
+  The extra final-destination branch requires release A/A and at least seven
+  pinned interleaved A/B comparisons against current code, reporting median
+  instructions, cycles, CPU and retain/release counts for one/many destinations.
+
 ### ETF allocation and copying follow-ups
 
 The current codec has these verified costs. These are measurement and integration
