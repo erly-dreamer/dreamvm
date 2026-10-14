@@ -156,6 +156,9 @@ Three modules, all pure (no per-VM container, no I/O):
     share the same preparation core but apply disable then enable masks and may
     replace the tracer. Their boolean result compares exact flags and tracer
     identity before one publication.
+    Link-source clearing preparation validates memberships and revision space
+    without calculating aggregate flags. Consumers publish the actual aggregate
+    returned by clearing under the same retained registry guard.
     Link inheritance snapshots reserve their complete owned vector before
     cloning existing session handles. Source one-shot flags clear only after
     the ordered Link carrier publishes under the same registry write guard.

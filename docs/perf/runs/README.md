@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Validation-only link trace preparation, 2026-10-14](trace-link-clear-2026-10-14.md)
+
 - [Lazy trace call-pattern fallback keys, 2026-10-14](trace-call-pattern-2026-10-14.md)
 
 - [Final exit fanout source ownership, 2026-10-14](gc-final-fanout-2026-10-14.md)

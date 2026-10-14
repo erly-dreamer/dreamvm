@@ -5208,8 +5208,9 @@ lifecycle admission.
 An unfinished local Link call in RootlessTrace retains the actor MAIN boundary
 for selected trace-change visits. The original request stays at its arrival
 seat until sender completion, matching OTP-29.0.5 PID trace/3's target MAIN
-lock. Source clearing qualifies current membership, aggregate flags and
-nonwrapping revisions before enqueue. Explicitly destroyed sessions are
+lock. Source clearing qualifies current membership and nonwrapping revisions
+before enqueue. Its accepted sender closure publishes the actual aggregate
+returned by one-shot clearing under the same guard. Explicitly destroyed sessions are
 ignored without changing already queued target inheritance. The accepted
 sender closure releases its SessionMap guard before arrival wake handling.
 
