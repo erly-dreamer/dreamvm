@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+Fragment append preparation borrows the caller's complete existing-root
+inventory. A nonmoving commit returns that original allocation unchanged;
+replacement returns the candidate's relocated inventory. Neither path copies
+an unchanged inventory merely to retain it through preparation. Refusal still
+returns the original owner and roots before publication.
+
 One scalar native read can borrow an original match context and checked binary
 window for the reader's lifetime. The view retains no heap, root or descriptor
 owner. It refreshes position from the original cursor before each operation

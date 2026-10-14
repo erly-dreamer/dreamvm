@@ -24605,7 +24605,6 @@ struct PreparedEmptyMapAppend {
     literal_origins: Option<Vec<ResidentLiteralOrigin>>,
     tail: PreparedTermBuildTail<'static>,
     map: PreparedFragmentFlatMap,
-    existing_roots: Box<[ExecutionWord]>,
     exported_roots: Box<[ExecutionWord]>,
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
 }
@@ -24614,7 +24613,6 @@ struct PreparedDirectFragmentAppend {
     literal_origins: Option<Vec<ResidentLiteralOrigin>>,
     tail: PreparedTermBuildTail<'static>,
     starts: Box<[DirectStartShape]>,
-    existing_roots: Box<[ExecutionWord]>,
     exported_roots: Box<[ExecutionWord]>,
     binary_vheap_base: RegionSetFragmentInstallVHeapBase,
     imported_allocation_words: usize,
@@ -37726,7 +37724,7 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident,
-        ) = self.commit_prepared_fragment_copy(prepared);
+        ) = self.commit_prepared_fragment_copy(prepared, existing_roots);
         #[cfg(test)]
         update_test_lifecycle(|snapshot| {
             snapshot.fragment_copy_commits += 1;
@@ -37930,7 +37928,7 @@ impl RegionSetOwner {
             replacement_young_binary_words,
             replacement_old_binary_words,
             retirement_incident,
-        ) = self.commit_prepared_fragment_copy(prepared);
+        ) = self.commit_prepared_fragment_copy(prepared, existing_roots);
         #[cfg(test)]
         update_test_lifecycle(|snapshot| snapshot.fragment_copy_commits += 1);
         let source_incident =
@@ -37955,6 +37953,7 @@ impl RegionSetOwner {
     fn commit_prepared_fragment_copy(
         &mut self,
         prepared: PreparedFragmentCopy,
+        original_roots: Box<[ExecutionWord]>,
     ) -> (
         Box<[ExecutionWord]>,
         Box<[ExecutionWord]>,
@@ -37989,7 +37988,7 @@ impl RegionSetOwner {
                 };
                 self.commit_prepared_term_tail_with_literal_origins(tail, prepared.literal_origins);
                 (
-                    prepared.existing_roots,
+                    original_roots,
                     prepared.exported_roots,
                     B5BinaryVHeapScan::default(),
                     prepared.imported_allocation_words,
@@ -38016,7 +38015,7 @@ impl RegionSetOwner {
                     prepared.literal_origins,
                 );
                 (
-                    prepared.existing_roots,
+                    original_roots,
                     prepared.exported_roots,
                     B5BinaryVHeapScan::default(),
                     0,
@@ -48478,13 +48477,6 @@ impl RegionSetOwner {
                 plan.exported().len(),
                 copy_faults,
             )?;
-            let mut retained_roots = Vec::new();
-            retained_roots
-                .try_reserve_exact(existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            retained_roots.extend_from_slice(existing_roots);
-            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok(PreparedFragmentCopy::DirectGraphAppend(
                 PreparedDirectFragmentAppend {
                     imported_allocation_words: plan.imported_allocation_words,
@@ -48492,7 +48484,6 @@ impl RegionSetOwner {
                         .prepare_nonmoving_literal_origins(lease, fragments, plans)?,
                     tail,
                     starts,
-                    existing_roots: retained_roots,
                     exported_roots,
                     binary_vheap_base,
                 },
@@ -48530,20 +48521,12 @@ impl RegionSetOwner {
             )?;
             tail.records = records;
             tail.cold_end = cold_len;
-            let mut retained_roots = Vec::new();
-            retained_roots
-                .try_reserve_exact(existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            retained_roots.extend_from_slice(existing_roots);
-            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok(PreparedFragmentCopy::DirectGraphAppend(
                 PreparedDirectFragmentAppend {
                     imported_allocation_words: plan.imported_allocation_words,
                     literal_origins,
                     tail,
                     starts,
-                    existing_roots: retained_roots,
                     exported_roots,
                     binary_vheap_base,
                 },
@@ -49392,13 +49375,6 @@ impl RegionSetOwner {
                 tail.young_end = next_direct;
                 tail.cold_end = next_descriptor;
                 tail.records = records;
-                let mut retained = Vec::new();
-                retained
-                    .try_reserve_exact(existing_roots.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                retained.extend_from_slice(existing_roots);
-                let retained = finish_exact_box(retained, existing_roots.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 let mut outputs = Vec::new();
                 outputs
                     .try_reserve_exact(1)
@@ -49413,7 +49389,6 @@ impl RegionSetOwner {
                         literal_origins,
                         tail,
                         starts,
-                        existing_roots: retained,
                         exported_roots: outputs,
                         binary_vheap_base,
                         imported_allocation_words,
@@ -49440,13 +49415,6 @@ impl RegionSetOwner {
                 exported_root_count,
                 copy_faults,
             )?;
-            let mut retained_roots = Vec::new();
-            retained_roots
-                .try_reserve_exact(existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            retained_roots.extend_from_slice(existing_roots);
-            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok((
@@ -49456,7 +49424,6 @@ impl RegionSetOwner {
                         .prepare_nonmoving_literal_origins(lease, fragments, &plans)?,
                     tail,
                     starts,
-                    existing_roots: retained_roots,
                     exported_roots,
                     binary_vheap_base,
                 }),
@@ -49496,13 +49463,6 @@ impl RegionSetOwner {
             )?;
             tail.records = records;
             tail.cold_end = next_descriptor;
-            let mut retained_roots = Vec::new();
-            retained_roots
-                .try_reserve_exact(existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-            retained_roots.extend_from_slice(existing_roots);
-            let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
-                .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             let source_root_counts = finish_exact_box(root_counts, source_count)
                 .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
             return Ok((
@@ -49511,7 +49471,6 @@ impl RegionSetOwner {
                     literal_origins,
                     tail,
                     starts,
-                    existing_roots: retained_roots,
                     exported_roots,
                     binary_vheap_base,
                 }),
@@ -49719,13 +49678,6 @@ impl RegionSetOwner {
                 };
                 // Retained root loci were qualified above. The published prefix
                 // is unchanged; the added object has no children or leases.
-                let mut retained_roots = Vec::new();
-                retained_roots
-                    .try_reserve_exact(existing_roots.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
-                retained_roots.extend_from_slice(existing_roots);
-                let retained_roots = finish_exact_box(retained_roots, existing_roots.len())
-                    .map_err(|_| FragmentHeapCopyRejection::Allocation)?;
                 for index in plans[0].exported() {
                     let object = &plans[0].objects()[*index];
                     exported_roots.push(fragment_root_word(
@@ -49783,7 +49735,6 @@ impl RegionSetOwner {
                         )?,
                         tail,
                         map,
-                        existing_roots: retained_roots,
                         exported_roots,
                         binary_vheap_base,
                     }),
