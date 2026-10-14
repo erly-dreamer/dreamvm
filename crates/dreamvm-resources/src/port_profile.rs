@@ -286,8 +286,9 @@ impl PortProfileJournal {
     /// Inspect the next original edge at the sole table drain.
     #[must_use]
     pub fn front(&self) -> Option<PortProfileEdge> {
-        // A false snapshot may race publication. The owner arms Notify before
-        // checking; a true snapshot still rechecks the authoritative queue.
+        // A false snapshot may race publication. record() uses notify_one(),
+        // retaining a permit for a later owner wait. A true snapshot still
+        // rechecks the authoritative queue.
         if !self.pending_edges.load(Ordering::Acquire) {
             return None;
         }

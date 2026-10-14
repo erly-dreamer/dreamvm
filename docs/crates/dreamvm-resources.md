@@ -79,8 +79,8 @@ timestamped edge was captured; disabled profiling does not refuse admitted
 work. An atomic hint tracks actual queued profile edges under the journal
 mutex, excluding reserved credits. Empty front checks avoid that mutex; a
 nonempty hint still rechecks the queue. Publication sets the hint before
-notification, and the owner enables its notification before checking the
-queue. Pop and cancellation update it before callbacks. The existing global
+notify_one, whose stored permit covers a later owner wait after a racing
+empty observation. Pop and cancellation update it before callbacks. The existing global
 profile sequence gate remains responsible for delivery order.
 
 ## Shared byte buffers
