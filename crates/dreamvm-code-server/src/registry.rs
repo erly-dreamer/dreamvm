@@ -5397,11 +5397,10 @@ impl CodeServer {
     /// Whether a linked module-keyed NIF interception has completed for its
     /// exact current code generation.
     ///
-    /// `Some(false)` deliberately distinguishes a wrapper that is merely
-    /// present in a scheduler dispatch table from one whose `load_nif`
-    /// transaction committed. `None` means the module has no linked
-    /// interception and therefore does not need this additional readiness
-    /// authority.
+    /// `Some(false)` distinguishes a loaded bytecode wrapper from one whose
+    /// native callback initialization committed. It does not make the wrapper's
+    /// ordinary bytecode unavailable. `None` means the module has no linked
+    /// interception and needs no module-keyed callback binding.
     ///
     /// Rustler compatibility seam. DREAM-native extensions use basename-keyed
     /// interception and ordinary module readiness.

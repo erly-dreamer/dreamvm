@@ -119,7 +119,7 @@ impl Scheduler {
         module: &AtomIndex,
         caller: &DreamPid,
     ) -> AutoloadRequest {
-        if self.module_is_ready_for_dispatch(module) {
+        if self.env.modules.contains(module) {
             return AutoloadRequest::Ready;
         }
 
@@ -158,7 +158,7 @@ impl Scheduler {
         module: &AtomIndex,
         intent: ModuleLoadIntentId,
     ) -> AutoloadRequest {
-        if self.module_is_ready_for_dispatch(module) {
+        if self.env.modules.contains(module) {
             return AutoloadRequest::Ready;
         }
 
@@ -180,27 +180,6 @@ impl Scheduler {
                 AutoloadRequest::Parked
             }
         }
-    }
-
-    /// A dispatch owner is ready unless its exact linked wrapper still lacks
-    /// a committed native binding.
-    ///
-    /// The ModuleRegistry remains the sole execution lookup authority. This
-    /// additional CodeServer observation applies only to module-keyed Rustler
-    /// interception, whose wrapper can be present before its native resource
-    /// transaction commits.
-    fn module_is_ready_for_dispatch(&self, module: &AtomIndex) -> bool {
-        if !self.env.modules.contains(module) {
-            return false;
-        }
-        !matches!(
-            self.env
-                .code_server
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .module_nif_interception_ready(module.atom()),
-            Some(false)
-        )
     }
 
     /// Retain one host apply until its defining module reaches a load terminal.
@@ -546,7 +525,7 @@ impl Scheduler {
         // while this worker was lowering the same source. Execution readiness
         // is decided only by the postcommit ModuleRegistry snapshot, never by
         // CodeServer's source-generation state.
-        if self.module_is_ready_for_dispatch(&module) {
+        if self.env.modules.contains(&module) {
             self.finish_autoload_flight(&module, flight, AutoloadCompletion::Loaded);
             return;
         }
