@@ -44338,65 +44338,10 @@ impl RegionSetOwner {
                     });
                 continue;
             }
-            // Scalar roots cannot request descendant admission. Let the
-            // existing engine spend this invocation's remaining quantum while
-            // keeping every compound or uncertain probe on its one-step path.
-            let scalar_relation = match purpose {
-                PreparedLexicalSemanticPurpose::ExactEquality => {
-                    Some(PreparedLexicalSemanticRelation::ExactEquality)
-                }
-                PreparedLexicalSemanticPurpose::EquivalentEquality => {
-                    Some(PreparedLexicalSemanticRelation::EquivalentEquality)
-                }
-                PreparedLexicalSemanticPurpose::TotalOrder => {
-                    Some(PreparedLexicalSemanticRelation::TotalOrder)
-                }
-                PreparedLexicalSemanticPurpose::ArithmeticOrder => {
-                    Some(PreparedLexicalSemanticRelation::ArithmeticOrder)
-                }
-                _ => None,
-            };
-            let sole_root_values = matches!(workspace.semantic.pair_tasks.as_slice(),
-                [PreparedLexicalSemanticPairTask::Values {
-                    left: PreparedLexicalSemanticValueLocus::Root,
-                    right: PreparedLexicalSemanticValueLocus::Root,
-                    relation,
-                }] if Some(*relation) == scalar_relation);
-            let root_cursor = match workspace.semantic.scalar_cursor {
-                None => true,
-                Some(PreparedLexicalSemanticScalarCursor::Pair {
-                    left: PreparedLexicalSemanticValueLocus::Root,
-                    right: PreparedLexicalSemanticValueLocus::Root,
-                    relation,
-                    ..
-                }) => Some(relation) == scalar_relation,
-                _ => false,
-            };
-            let scalar_quantum = scalar_relation.is_some()
-                && workspace.semantic.pending_pair_capacity.is_none()
-                && workspace.semantic.pending_hash_capacity.is_none()
-                && workspace
-                    .semantic
-                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft)
-                    .is_none()
-                && workspace
-                    .semantic
-                    .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairRight)
-                    .is_none()
-                && (workspace.semantic.is_clear() || sole_root_values && root_cursor)
-                && matches!(
-                    left_source.value(PreparedLexicalSemanticValueLocus::Root),
-                    Ok(SemanticValue::Scalar(_))
-                )
-                && matches!(
-                    right_source.value(PreparedLexicalSemanticValueLocus::Root),
-                    Ok(SemanticValue::Scalar(_))
-                );
-            let slice_budget = if scalar_quantum || cfg!(feature = "perf-rooted-semantic-slices") {
-                work_budget - work_charged
-            } else {
-                1
-            };
+            // Reuse this qualified pair through charged bookkeeping and
+            // scalar work. The engine returns before the next distinct child
+            // so its owner and capacity are admitted by the loop above.
+            let slice_budget = work_budget - work_charged;
             let mut slice_failure_work = 0_usize;
             let progress = self
                 .start_or_resume_lexical_semantic_sources_inner(
@@ -55998,9 +55943,7 @@ impl RegionSetOwner {
                     relation,
                 });
         }
-        #[cfg(feature = "perf-rooted-semantic-slices")]
         let preflighted_children = workspace.pending_rooted_resident_children();
-        #[cfg(feature = "perf-rooted-semantic-slices")]
         let preflighted_hybrid_children = [
             workspace
                 .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft),
@@ -56010,7 +55953,6 @@ impl RegionSetOwner {
         let mut work_charged = 0usize;
 
         while work_charged < work_budget {
-            #[cfg(feature = "perf-rooted-semantic-slices")]
             if work_charged != 0 {
                 let children = workspace.pending_rooted_resident_children();
                 let hybrid_children = [
