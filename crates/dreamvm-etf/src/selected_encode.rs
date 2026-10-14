@@ -656,12 +656,11 @@ impl SelectedEtfChunkVisitor {
     }
 
     fn atom(&mut self, atom: Atom) -> Result<(), EtfError> {
-        let mut out = self.allocate_segment(
+        let mut out = self.admitted_vec(
             atom_wire_len_for_minor(&atom, self.minor_version)?,
             "ETF atom allocation rejected",
         )?;
         write_atom_for_minor(&atom, self.minor_version, &mut out)?;
-        self.admit_segment(out.len())?;
         self.append(out)
     }
 
@@ -681,13 +680,12 @@ impl SelectedEtfChunkVisitor {
         }
         let pid = pid.to_erly();
         let capacity = self.identity_pid_wire_len(&pid)?;
-        let mut out = self.allocate_segment(capacity, "ETF pid allocation rejected")?;
+        let mut out = self.admitted_vec(capacity, "ETF pid allocation rejected")?;
         out.push(TAG_NEW_PID_EXT);
         write_atom_for_minor(pid.node(), self.minor_version, &mut out)?;
         out.extend_from_slice(&pid.id().to_be_bytes());
         out.extend_from_slice(&pid.serial().to_be_bytes());
         out.extend_from_slice(&pid.creation().to_be_bytes());
-        self.admit_segment(out.len())?;
         self.append(out)
     }
 
@@ -706,12 +704,11 @@ impl SelectedEtfChunkVisitor {
         }
         let port = port.to_erly();
         let capacity = self.identity_port_wire_len(&port)?;
-        let mut out = self.allocate_segment(capacity, "ETF port allocation rejected")?;
+        let mut out = self.admitted_vec(capacity, "ETF port allocation rejected")?;
         out.push(TAG_V4_PORT_EXT);
         write_atom_for_minor(port.node(), self.minor_version, &mut out)?;
         out.extend_from_slice(&port.id().to_be_bytes());
         out.extend_from_slice(&port.creation().to_be_bytes());
-        self.admit_segment(out.len())?;
         self.append(out)
     }
 
@@ -748,7 +745,7 @@ impl SelectedEtfChunkVisitor {
                 reason: "reference id count exceeds the ETF u16 width",
             })?;
         let capacity = self.identity_ref_wire_len(&reference)?;
-        let mut out = self.allocate_segment(capacity, "ETF reference allocation rejected")?;
+        let mut out = self.admitted_vec(capacity, "ETF reference allocation rejected")?;
         out.push(TAG_NEWER_REFERENCE_EXT);
         out.extend_from_slice(&count.to_be_bytes());
         write_atom_for_minor(reference.node(), self.minor_version, &mut out)?;
@@ -756,7 +753,6 @@ impl SelectedEtfChunkVisitor {
         for word in reference.ids() {
             out.extend_from_slice(&word.to_be_bytes());
         }
-        self.admit_segment(out.len())?;
         self.append(out)
     }
 

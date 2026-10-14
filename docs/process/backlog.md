@@ -1131,6 +1131,62 @@ must identify the actual build profile and workload.
   skips` per runner closes the last hole, an entry that ships with no
   `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
+### ETF allocation and copying follow-ups
+
+The current codec has these verified costs. These are measurement and integration
+work, not measured speedup claims. Compare the current release build with each
+candidate using pinned interleaved A/A then at least seven A/B repetitions;
+report median instructions, cycles, CPU, allocations and peak live bytes.
+
+- **NIF first-term parsing (medium).** `selected_nif_first_term_prefix_len`
+  in `dreamvm-etf/src/selected_decode.rs` constructs and discards an
+  `erly_etf::Term`; `decode_nif_external_term_selected` in
+  `dreamvm-bif-erlang/src/term_to_binary.rs` admits the prefix, then decodes
+  that same tree again. Return the first tree with its exact width and reuse
+  it after admission, or add a non-materializing mode to the canonical erly
+  parser. Qualify the increased overlap in live memory for the retained-tree
+  candidate, suffixes, safe/trusted admission, compression refusal and the
+  32 MiB envelope; preserve wire-order effects.
+- **Double flattening (medium).** `SelectedEtfEncodeStream` finalization
+  flattens all chunks even for default uncompressed, nonlocal encoding; the
+  BIF's `EncodeFlatten` then allocates and copies the complete output again.
+  Coordinate a version-prefixed contiguous terminal with the BIF, or keep
+  original segments until its sole flatten. Preserve bounded copying,
+  reductions, wire caps, retry custody and deferred MagicRef publication.
+  Measure small terms, large binaries, scalar containers and local,
+  compressed and iovec controls.
+- **Resident binary segment granularity (medium).**
+  `SelectedEtfEncodeVisitor::binary_chunk` in `selected_encode.rs` allocates
+  one retained wire buffer per at-most-eight-byte event: a 1 MiB resident
+  binary produces 131,072 payload buffers. Admit a payload buffer once per
+  scalar or use bounded copied runs; measure small/large aligned binaries,
+  partial and unaligned fallback, and retained owned-binary controls.
+  Preserve admission before cursor advancement and exact work charges.
+- **Generic cons frames (high).** `OwnedEtfVisitor` in `conv.rs` reserves a
+  two-child Vec per cons on outgoing distribution control reasons and labels.
+  Replace it with inline head/tail seats and validate excess children.
+  Qualify the larger enum/frame footprint on deep tuples and broad non-list
+  containers, proper/improper lists, iterative traversal and refusal.
+- **Generic bignum conversion (medium).** `OwnedEtfVisitor::leaf` builds
+  u32 digits and an arithmetic `num_bigint::BigInt` only to extract ETF
+  magnitude bytes. Emit little-endian bytes directly from u64 limbs with
+  checked fallible capacity, trim high zeros, and preserve positive zero
+  with one zero digit. Compare positive/negative limb boundaries, partial
+  high limbs, large magnitudes and small-integer controls; establish that the
+  replacement byte conversion improves the current implementation.
+- **Legacy atom fallback (low).** `atom_wire_len_for_minor` and
+  `write_atom_for_minor` count characters even when the minor-0/1 name is
+  not Latin-1. Move counts into the representable branch. The changed scan
+  ordering needs qualification on short/maximal Latin-1 names and UTF-8
+  names with the first/last non-Latin-1 character, including default V2.
+- **Legacy float size queries (low).** The minor-0 counting sink invokes
+  `format_c_double_e20`, allocating two strings that are discarded when the
+  segment is resized to the fixed 32-byte width. Admit and append that width
+  directly in size mode after finite validation. Qualify the added mode
+  branch against ordinary/V2 encoding and size queries; prove the existing
+  formatted-width guard cannot reject finite f64 (at most 28 characters),
+  and retain signed-zero, subnormal, maximal finite and nonfinite controls.
+
 ## v0.9 and pre-1.0 work
 
 - **Path-qualified compiler terminals.** The IR analyzer intentionally rejects

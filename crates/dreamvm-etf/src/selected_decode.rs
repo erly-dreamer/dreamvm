@@ -1532,10 +1532,7 @@ impl DirectRecipeDecoder {
         Ok(None)
     }
 
-    fn resume(
-        mut self,
-        budget: usize,
-    ) -> Result<(Self, DirectRecipeProgress), SelectedEtfDecodeFailure> {
+    fn resume(&mut self, budget: usize) -> Result<DirectRecipeProgress, SelectedEtfDecodeFailure> {
         let mut work_charged = 0usize;
         while work_charged < budget {
             let phase = std::mem::replace(&mut self.phase, DirectDecodePhase::Complete);
@@ -1611,7 +1608,7 @@ impl DirectRecipeDecoder {
                 }
                 DirectDecodePhase::Complete => {
                     self.phase = DirectDecodePhase::Complete;
-                    return Ok((self, DirectRecipeProgress::Complete { work_charged }));
+                    return Ok(DirectRecipeProgress::Complete { work_charged });
                 }
             }
         }
@@ -1620,7 +1617,7 @@ impl DirectRecipeDecoder {
         } else {
             DirectRecipeProgress::Pending { work_charged }
         };
-        Ok((self, progress))
+        Ok(progress)
     }
 
     fn into_parts(
@@ -2322,20 +2319,25 @@ impl SelectedEtfTermBuildRecipe {
                 BuildOp::MagicReference(reference, payload) => {
                     builder.magic_reference(reference.clone(), payload.clone())?
                 }
-                BuildOp::Tuple(count) => builder.tuple(&take_last(&mut values, *count)?)?,
+                BuildOp::Tuple(count) => {
+                    let start = child_start(&values, *count)?;
+                    let tuple = builder.tuple(&values[start..])?;
+                    values.truncate(start);
+                    tuple
+                }
                 BuildOp::List(count) => {
                     let mut tail = values
                         .pop()
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    let heads = take_last(&mut values, *count)?;
-                    for head in heads.into_iter().rev() {
+                    let start = child_start(&values, *count)?;
+                    for head in values.drain(start..).rev() {
                         tail = builder.cons(head, tail)?;
                     }
                     tail
                 }
                 BuildOp::Map(count) => {
-                    let children = take_last(
-                        &mut values,
+                    let start = child_start(
+                        &values,
                         count
                             .checked_mul(2)
                             .ok_or(RegionSetTermBuildRejection::Capacity)?,
@@ -2344,10 +2346,12 @@ impl SelectedEtfTermBuildRecipe {
                     pairs
                         .try_reserve_exact(*count)
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    for pair in children.chunks_exact(2) {
+                    for pair in values[start..].chunks_exact(2) {
                         pairs.push((pair[0], pair[1]));
                     }
-                    builder.canonical_map(&pairs, self.map_budget(*count)?)?
+                    let map = builder.canonical_map(&pairs, self.map_budget(*count)?)?;
+                    values.truncate(start);
+                    map
                 }
                 BuildOp::NativeRecord {
                     module,
@@ -2355,17 +2359,21 @@ impl SelectedEtfTermBuildRecipe {
                     is_exported,
                     field_names,
                 } => {
-                    let field_values = take_last(&mut values, field_names.len())?;
+                    let start = child_start(&values, field_names.len())?;
                     let module = builder.atom(module.clone())?;
                     let name = builder.atom(name.clone())?;
                     let mut fields = Vec::new();
                     fields
                         .try_reserve_exact(field_names.len())
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                    for (field_name, field_value) in field_names.iter().zip(field_values) {
+                    for (field_name, field_value) in
+                        field_names.iter().zip(values[start..].iter().copied())
+                    {
                         fields.push((builder.atom(field_name.clone())?, field_value));
                     }
-                    builder.native_record(module, name, *is_exported, &fields)?
+                    let record = builder.native_record(module, name, *is_exported, &fields)?;
+                    values.truncate(start);
+                    record
                 }
                 BuildOp::ExternalFun {
                     module,
@@ -2381,16 +2389,21 @@ impl SelectedEtfTermBuildRecipe {
                     old_uniq,
                     new_uniq,
                     environment_count,
-                } => builder.local_fun(
-                    module.clone(),
-                    creator.clone(),
-                    *arity,
-                    *index,
-                    *old_index,
-                    *old_uniq,
-                    *new_uniq,
-                    &take_last(&mut values, *environment_count)?,
-                )?,
+                } => {
+                    let start = child_start(&values, *environment_count)?;
+                    let fun = builder.local_fun(
+                        module.clone(),
+                        creator.clone(),
+                        *arity,
+                        *index,
+                        *old_index,
+                        *old_uniq,
+                        *new_uniq,
+                        &values[start..],
+                    )?;
+                    values.truncate(start);
+                    fun
+                }
             };
             values
                 .try_reserve(1)
@@ -2404,20 +2417,14 @@ impl SelectedEtfTermBuildRecipe {
     }
 }
 
-fn take_last<'build>(
-    values: &mut Vec<BuiltTerm<'build>>,
+fn child_start(
+    values: &[BuiltTerm<'_>],
     count: usize,
-) -> Result<Vec<BuiltTerm<'build>>, RegionSetTermBuildRejection> {
-    let start = values
+) -> Result<usize, RegionSetTermBuildRejection> {
+    values
         .len()
         .checked_sub(count)
-        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-    let mut taken = Vec::new();
-    taken
-        .try_reserve_exact(count)
-        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-    taken.extend(values.drain(start..));
-    Ok(taken)
+        .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)
 }
 
 fn clone_build_bytes(bytes: &[u8]) -> Result<Vec<u8>, RegionSetTermBuildRejection> {
@@ -2568,10 +2575,9 @@ impl SelectedEtfDecodeEffectRequest {
                     .ops
                     .get_mut(index)
                     .ok_or(SelectedEtfDecodeProtocolFailure::ResolutionKind)?;
-                *slot = match payload {
-                    Some(payload) => BuildOp::MagicReference(reference.clone(), payload),
-                    None => BuildOp::Reference(reference.clone()),
-                };
+                if let Some(payload) = payload {
+                    *slot = BuildOp::MagicReference(reference.clone(), payload);
+                }
             }
             _ => return Err(SelectedEtfDecodeProtocolFailure::ResolutionKind),
         }
@@ -2658,12 +2664,9 @@ impl SelectedEtfDecodeSession {
                 decoder,
                 compressed_used,
                 require_full_width,
-            } => self.resume_direct_decode(
-                *decoder,
-                compressed_used,
-                require_full_width,
-                byte_budget,
-            ),
+            } => {
+                self.resume_direct_decode(decoder, compressed_used, require_full_width, byte_budget)
+            }
             state @ SelectedEtfDecodeState::Effects { .. } => {
                 self.state = state;
                 self.resume_effect_or_ready(0)
@@ -2767,17 +2770,21 @@ impl SelectedEtfDecodeSession {
         let input_end = input_at.saturating_add(byte_budget).min(self.raw.len());
         let input = &self.raw[input_at..input_end];
         let output_capacity = byte_budget.min(declared.saturating_add(1) - inflated.len());
-        let mut output = Vec::new();
-        if output.try_reserve_exact(output_capacity).is_err() {
+        let old_len = inflated.len();
+        if inflated.try_reserve_exact(output_capacity).is_err() {
             return SelectedEtfDecodeProgress::Failed {
                 error: SelectedEtfDecodeFailure::Capacity,
                 work_charged: 0,
             };
         }
-        output.resize(output_capacity, 0);
+        inflated.resize(old_len + output_capacity, 0);
         let before_in = inflater.total_in();
         let before_out = inflater.total_out();
-        let status = match inflater.decompress(input, &mut output, flate2::FlushDecompress::None) {
+        let status = match inflater.decompress(
+            input,
+            &mut inflated[old_len..],
+            flate2::FlushDecompress::None,
+        ) {
             Ok(status) => status,
             Err(error) => {
                 return SelectedEtfDecodeProgress::Failed {
@@ -2790,8 +2797,7 @@ impl SelectedEtfDecodeSession {
         };
         let consumed = usize::try_from(inflater.total_in() - before_in).unwrap_or(usize::MAX);
         let produced = usize::try_from(inflater.total_out() - before_out).unwrap_or(usize::MAX);
-        output.truncate(produced.min(output.len()));
-        inflated.extend_from_slice(&output);
+        inflated.truncate(old_len + produced.min(output_capacity));
         let work_charged = consumed.max(produced).min(byte_budget);
         if inflated.len() > declared {
             return SelectedEtfDecodeProgress::Failed {
@@ -2880,12 +2886,12 @@ impl SelectedEtfDecodeSession {
 
     fn resume_direct_decode(
         mut self,
-        decoder: DirectRecipeDecoder,
+        mut decoder: Box<DirectRecipeDecoder>,
         compressed_used: Option<usize>,
         require_full_width: Option<usize>,
         byte_budget: usize,
     ) -> SelectedEtfDecodeProgress {
-        let (decoder, progress) = match decoder.resume(byte_budget) {
+        let progress = match decoder.resume(byte_budget) {
             Ok(progress) => progress,
             Err(error) => {
                 return SelectedEtfDecodeProgress::Failed {
@@ -2897,7 +2903,7 @@ impl SelectedEtfDecodeSession {
         match progress {
             DirectRecipeProgress::Pending { work_charged } => {
                 self.state = SelectedEtfDecodeState::Decode {
-                    decoder: Box::new(decoder),
+                    decoder,
                     compressed_used,
                     require_full_width,
                 };
