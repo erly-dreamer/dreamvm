@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Counted trace message-route reservation, rejected, 2026-10-14](trace-message-counted-2026-10-14.md)
+
 - [Validation-only link trace preparation, 2026-10-14](trace-link-clear-2026-10-14.md)
 
 - [Lazy trace call-pattern fallback keys, 2026-10-14](trace-call-pattern-2026-10-14.md)
