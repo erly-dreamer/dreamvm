@@ -308,7 +308,6 @@ pub(crate) enum RetainedBinaryStorage {
     /// with the other retained shapes so [`BinaryStorage`] keeps two variants
     /// and its sixteen-byte layout.
     Writable(WritableBinaryAlloc),
-
 }
 
 impl RetainedBinaryStorage {
@@ -1369,8 +1368,13 @@ mod tests {
         let writable = writable_with_bits(256, 512);
         let root_id = writable.refc_info().id;
         assert_eq!(writable.retained_byte_size(), 256);
-        let source = BinaryOwnerLease::try_from_storage(writable.clone()).ok().unwrap();
-        let lease = source.try_repacked_retaining_root(vec![0x5a; 65]).ok().unwrap();
+        let source = BinaryOwnerLease::try_from_storage(writable.clone())
+            .ok()
+            .unwrap();
+        let lease = source
+            .try_repacked_retaining_root(vec![0x5a; 65])
+            .ok()
+            .unwrap();
         assert_eq!(
             writable.retained_byte_size(),
             64,
@@ -1447,8 +1451,14 @@ mod tests {
         let source = BinaryOwnerLease::try_from_storage(BinaryStorage::ordinary(root))
             .ok()
             .unwrap();
-        let first = source.try_repacked_retaining_root(vec![0xa5; 65]).ok().unwrap();
-        let last = first.try_repacked_retaining_root(vec![0x5a; 67]).ok().unwrap();
+        let first = source
+            .try_repacked_retaining_root(vec![0xa5; 65])
+            .ok()
+            .unwrap();
+        let last = first
+            .try_repacked_retaining_root(vec![0x5a; 67])
+            .ok()
+            .unwrap();
         drop(first);
         drop(source);
         assert!(weak.upgrade().is_some());

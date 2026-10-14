@@ -9585,19 +9585,6 @@ mod tests {
         );
         assert_eq!(failure.storage.refc_info().id, root_id);
 
-        let failure = domain
-            .begin_binary_source(
-                BinaryStorage::ordinary(Arc::from(vec![3; 65])).repacked(vec![3; 64]),
-            )
-            .err()
-            .expect("small repacked owner must reject");
-        assert_eq!(
-            failure.rejection,
-            FragmentBinarySourceRejection::Owner(
-                BinaryOwnerLeaseRejection::UnforcedInlineSizedOwner
-            )
-        );
-
         let after_invalid = domain
             .begin_binary_source(BinaryStorage::ordinary(Arc::from(vec![4; 65])))
             .unwrap_or_else(|_| panic!("large ordinary owner must capture"));

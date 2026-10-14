@@ -68595,6 +68595,18 @@ mod tests {
             bit_start: u64,
             root_aliases: usize,
         ) -> SealedUniqueFragment {
+            let owner = BinaryOwnerLease::try_from_storage(storage).ok().unwrap();
+            self.sealed_binary_owner(owner, kind, bit_len, bit_start, root_aliases)
+        }
+
+        fn sealed_binary_owner(
+            &self,
+            owner: BinaryOwnerLease,
+            kind: ObjectKind,
+            bit_len: u64,
+            bit_start: u64,
+            root_aliases: usize,
+        ) -> SealedUniqueFragment {
             assert!(root_aliases > 0);
             let proof = execution_word_proof();
             let segment = SegmentId::new(1).unwrap();
@@ -68603,21 +68615,20 @@ mod tests {
                 ObjectKind::BitBinary => FragmentObjectShape::BitBinary,
                 _ => panic!("a leased binary fixture needs a binary family"),
             };
-            let source = self
+            let manifest = self
                 .fragment_domain
-                .begin_binary_source(storage)
-                .unwrap_or_else(|_| panic!("fixture owner must capture"));
-            let mut manifest = self.fragment_domain.begin_manifest().unwrap();
-            let id = manifest
-                .acquire(&source, segment, WordOffset::new(4).unwrap())
+                .region_set_detach_manifest(vec![RegionSetDetachBinaryManifestEntry::new(
+                    owner,
+                    segment,
+                    WordOffset::new(4).unwrap(),
+                )].into_boxed_slice())
                 .unwrap();
-            drop(source);
             let words = vec![
                 proof.fragment_header(kind, 4).unwrap(),
                 proof.fragment_bigint_limb(BINARY_WINDOW_LEASED),
                 proof.fragment_bigint_limb(bit_len),
                 proof.fragment_bigint_limb(bit_start),
-                proof.fragment_bigint_limb(u64::from(id.get().get())),
+                proof.fragment_bigint_limb(1),
             ];
             let structural = proof.structural_fragment_segment(
                 segment,
@@ -71744,19 +71755,19 @@ mod tests {
     fn fragment_heap_copy_writable_and_repacked_charges_survive_grow_and_collect() {
         let domain = Domain::new();
         for (storage, bit_len, expected_charge) in [
-            (BinaryStorage::writable(256), 0_u64, 256_usize),
-            (writable_binary_storage(256, 512), 512, 64),
+            (BinaryOwnerLease::try_from_storage(BinaryStorage::writable(256)).ok().unwrap(), 0_u64, 256_usize),
+            (BinaryOwnerLease::try_from_storage(writable_binary_storage(256, 512)).ok().unwrap(), 512, 64),
             (
-                writable_binary_storage(256, 512).repacked(vec![0x4c; 65]),
+                BinaryOwnerLease::try_from_storage(writable_binary_storage(256, 512)).ok().unwrap().try_repacked_retaining_root(vec![0x4c; 65]).ok().unwrap(),
                 520,
                 64,
             ),
         ] {
             let fragments = HamtFragmentDomain::new(&domain.vm);
             let owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
-            let root_identity = storage.refc_info().id;
+            let root_identity = storage.root_identity();
             let fragment =
-                fragments.sealed_leased_binary(storage, ObjectKind::Binary, bit_len, 0, 1);
+                fragments.sealed_binary_owner(storage, ObjectKind::Binary, bit_len, 0, 1);
             let transit = owner
                 .prepare_fragment_heap_copy_transit(&domain.lease, fragment)
                 .unwrap();
@@ -99830,7 +99841,7 @@ mod tests {
 
         let repacked_root: Arc<[u8]> = Arc::from(vec![0x33; 1_024]);
         let repacked_root_id = repacked_root.as_ptr() as usize;
-        let repacked = BinaryStorage::ordinary(Arc::clone(&repacked_root)).repacked(vec![0x44; 65]);
+        let repacked = BinaryOwnerLease::try_from_storage(BinaryStorage::ordinary(Arc::clone(&repacked_root))).ok().unwrap().try_repacked_retaining_root(vec![0x44; 65]).ok().unwrap();
 
         let mut young = FreshDirectInput::empty();
         let ordinary_index = append_direct_object(
@@ -99903,7 +99914,7 @@ mod tests {
                         BinaryLeaseGeneration::Young,
                         sole_writable,
                     )),
-                    Some(binary_storage_lease(BinaryLeaseGeneration::Young, repacked)),
+                    Some(ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor::from_validated_owner(BinaryLeaseGeneration::Young, repacked))),
                 ]
                 .into_boxed_slice(),
                 hamt_descriptors: Box::new([]),
@@ -99974,7 +99985,7 @@ mod tests {
                     assert_eq!(descriptor.owner.retained_byte_charge(), 64);
                 }
                 5 => {
-                    assert_eq!(descriptor.owner.storage().refc_info().id, repacked_root_id);
+                    assert_eq!(descriptor.owner.root_identity(), repacked_root_id);
                     assert_eq!(descriptor.owner.accessible_bytes(), &[0x44; 65]);
                     assert_eq!(descriptor.owner.retained_byte_charge(), 1_024);
                 }
@@ -100078,7 +100089,7 @@ mod tests {
         let writable = writable_binary_storage(256, 520);
         let root_id = writable.refc_info().id;
         let alias = writable.clone();
-        let repacked = writable.repacked(vec![0x61; 65]);
+        let repacked = BinaryOwnerLease::try_from_storage(writable.clone()).ok().unwrap().try_repacked_retaining_root(vec![0x61; 65]).ok().unwrap();
         let mut young = FreshDirectInput::empty();
         let index = append_direct_object(
             &mut young,
@@ -100095,10 +100106,10 @@ mod tests {
             FreshB5Input {
                 young,
                 old: FreshDirectInput::empty(),
-                resident_descriptors: vec![Some(binary_storage_lease(
+                resident_descriptors: vec![Some(ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor::from_validated_owner(
                     BinaryLeaseGeneration::Young,
                     repacked,
-                ))]
+                )))]
                 .into_boxed_slice(),
                 hamt_descriptors: Box::new([]),
                 descriptor_capacity: 2,
@@ -100152,25 +100163,25 @@ mod tests {
         let drops = Arc::new(AtomicUsize::new(0));
         let native = native_binary_lease(vec![0x52; 1_024], Arc::clone(&drops));
         let repacked_native =
-            BinaryStorage::native_resource(native.clone()).repacked(vec![0x53; 65]);
+            BinaryOwnerLease::try_from_storage(BinaryStorage::native_resource(native.clone())).ok().unwrap().try_repacked_retaining_root(vec![0x53; 65]).ok().unwrap();
 
         let writable = writable_binary_storage(256, 512);
         let writable_root = writable.refc_info().id;
-        let nested_repacked = writable.repacked(vec![0x54; 65]).repacked(vec![0x55; 66]);
+        let nested_repacked = BinaryOwnerLease::try_from_storage(writable.clone()).ok().unwrap().try_repacked_retaining_root(vec![0x54; 65]).ok().unwrap().try_repacked_retaining_root(vec![0x55; 66]).ok().unwrap();
         let owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young: FreshDirectInput::empty(),
                 old: FreshDirectInput::empty(),
                 resident_descriptors: vec![
-                    Some(binary_storage_lease(
+                    Some(ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor::from_validated_owner(
                         BinaryLeaseGeneration::Young,
                         repacked_native,
-                    )),
-                    Some(binary_storage_lease(
+                    ))),
+                    Some(ResidentDescriptorInput::BinaryLease(ResidentBinaryLeaseDescriptor::from_validated_owner(
                         BinaryLeaseGeneration::Young,
                         nested_repacked,
-                    )),
+                    ))),
                 ]
                 .into_boxed_slice(),
                 hamt_descriptors: Box::new([]),
@@ -100196,7 +100207,6 @@ mod tests {
                 assert!(
                     descriptor
                         .owner
-                        .storage()
                         .native_resource_lease()
                         .unwrap()
                         .same_binary_lease(&native)
