@@ -170,6 +170,35 @@ fn owned_conversion() {
                 expected = erly_etf::Term::Tuple(expected_fields);
                 builder.tuple(&fields)?
             }
+            "maplists" => {
+                assert!(width <= 64);
+                let mut pairs = Vec::new();
+                let mut expected_pairs = Vec::new();
+                for index in 0..width {
+                    let key = builder.small(index as i64)?;
+                    let mut tail = builder.nil()?;
+                    for n in (0..2).rev() {
+                        let head = builder.small(n)?;
+                        tail = builder.cons(head, tail)?;
+                    }
+                    pairs.push((key, tail));
+                    expected_pairs.push((
+                        erly_etf::Term::SmallInteger(index as u8),
+                        erly_etf::Term::List {
+                            elements: vec![
+                                erly_etf::Term::SmallInteger(0),
+                                erly_etf::Term::SmallInteger(1),
+                            ],
+                            tail: Box::new(erly_etf::Term::Nil),
+                        },
+                    ));
+                }
+                expected = erly_etf::Term::Map(expected_pairs);
+                builder.canonical_map(
+                    &pairs,
+                    dreamvm_term::CanonicalMapBuildBudget::new(64, 65536, 1048576, 1048576),
+                )?
+            }
             "tuple" => {
                 let fields = (0..width)
                     .map(|index| builder.small((index % 31) as i64))
