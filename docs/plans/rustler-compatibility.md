@@ -85,18 +85,36 @@ source comparison, unchanged-source oracle, resource/VM/generation assessment,
 and public support update. Runtime recovery is not a reason to silently widen
 that contract.
 
-## Upstream-version decision still open
+## Retain the Rustler 0.37.4 profile
 
-Evaluate the previously identified Rustler 0.38.0 surface against the certified
-0.37.4 profile: OTP 29's NIF 2.18 and Term::size, changed UTF-8 atom-creation
-signatures, and removed deprecated codegen features. Recheck the exact upstream
-sources when taking this work; a version number alone does not define support.
-The [ecosystem corpus](conformance-corpus-breadth.md) records the symmetric
-NIF-version build mismatch rather than a DREAM-only runtime failure.
+Keep the supported source profile at 0.37.4 during this runtime delivery arc.
+The unchanged linked Rustler consumer also compiles against the exact published
+`rustler` and `rustler_codegen` 0.38.0 packages. Its normal/dirty callback,
+resource, and retained-generation stock-OTP controls pass with that version.
+Those shared APIs do not exercise the new source surface, so this evidence
+supports retaining the restored workflow without selecting a package upgrade.
 
-A selected upgrade updates the shim, generated ABI, supported rows, public
-guidance, external consumers, and corpus anchor together. Existing runtime
-recovery does not silently abandon this decision or certify the new version.
+The [upstream changelog](https://rustler.hexdocs.pm/changelog.html#0-38-0-2026-05-25)
+and [exact 0.38.0 source](https://docs.rs/crate/rustler/0.38.0/source/src/)
+identify the additional qualification needed for a concrete 0.38 consumer:
+
+- `Term::size` adds the NIF 2.18 feature chain and OTP 29 term-size semantics.
+- New UTF-8 and existing-atom constructors depend on NIF-version selection.
+  The retained deprecated `try_from_bytes` and `try_from_str` also change a
+  missing atom from `Ok(None)` to `Err(BadArg)`; this is a behavior change,
+  not merely a spelling change.
+- `NewBinary::from_iter` and binary serde sequence decoding add construction
+  and conversion laws absent from the current qualified profile.
+- Codegen removes the deprecated explicit function array in `init!`. New raw
+  resource-pointer exposure remains outside DREAM's high-level C-ABI boundary.
+
+A future upgrade needs a consumer of these differences and unchanged-source
+stock/DREAM oracles before changing the package identity, feature graph,
+generated entry, supported ledger rows, public guidance, and corpus anchor
+together. The [ecosystem corpus](conformance-corpus-breadth.md) still records
+NIF-version build mismatches separately from DREAM runtime failures. General
+callback reentry and broader current-executor certification continue against
+0.37.4; they do not require this source-profile change.
 
 ## Integration
 
