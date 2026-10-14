@@ -94,12 +94,12 @@ mod tests {
         sender.send(0);
         sender
             .commit_prepared(PreparedOwnedBatch::try_from_vec(vec![1, 2]).unwrap())
-            .unwrap();
+            .unwrap_or_else(|_| panic!("open receiver"));
         sender.send(3);
         assert_eq!(receiver.take_front(), Some(0));
         sender
             .commit_prepared(PreparedOwnedBatch::try_from_vec(vec![4, 5]).unwrap())
-            .unwrap();
+            .unwrap_or_else(|_| panic!("open receiver"));
         sender.send(6);
         for _ in 0..3 {
             let refused = receiver.take_front().unwrap();
