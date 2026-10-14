@@ -429,3 +429,27 @@ fn owner_unwind_releases_capacity_waiting_reader() {
     assert!(journal.front().is_none());
     assert!(journal.state.lock().unwrap().closed);
 }
+
+#[test]
+fn publication_before_owner_wait_retains_a_permit() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+    let (journal, port, active) = journal();
+    for iteration in 0..2000 {
+        assert!(journal.front().is_none());
+        // The actual scheduler may create its wait only after the slot check.
+        let token = journal.reserve(port.clone(), Arc::clone(&active)).unwrap();
+        assert!(token.activate());
+        drop(token);
+        let mut waiter = std::pin::pin!(journal.notify.notified());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            waiter.as_mut().poll(&mut context),
+            Poll::Ready(())
+        ));
+        for expected in [2 * iteration, 2 * iteration + 1] {
+            assert_eq!(journal.front().unwrap().sequence, expected);
+            journal.pop();
+        }
+    }
+}
