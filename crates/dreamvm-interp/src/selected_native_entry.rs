@@ -2977,7 +2977,12 @@ impl<P: SchedulingPolicy> NativeLocalCallReader<'_, '_, P> {
                 let Some(input) = slot(*src) else {
                     return Ok(None);
                 };
-                let word = self.word(input)?;
+                let word = match input {
+                    // The following canonical reader qualifies this exact word.
+                    // Avoid an independent projection whose view is discarded.
+                    NativeIntegerSlot::Resident(word) => word,
+                    _ => self.word(input)?,
+                };
                 let reuse = self
                     .terms
                     .with_term_ref(word, |term| term.is_binary_match_context())
@@ -2999,7 +3004,12 @@ impl<P: SchedulingPolicy> NativeLocalCallReader<'_, '_, P> {
                 let Some(input) = slot(*ctx) else {
                     return Ok(None);
                 };
-                let word = self.word(input)?;
+                let word = match input {
+                    // The following canonical reader qualifies this exact word.
+                    // Avoid an independent projection whose view is discarded.
+                    NativeIntegerSlot::Resident(word) => word,
+                    _ => self.word(input)?,
+                };
                 let mut destinations = smallvec::smallvec![*ctx];
                 for command in commands {
                     match command {
