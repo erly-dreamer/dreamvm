@@ -160,40 +160,72 @@ fn binary_stream(
     tail_bits: u8,
     size: bool,
 ) -> (usize, Vec<erly_etf::EncodedEtfChunk>) {
+    binary_stream_mode(
+        bytes,
+        tail_bits,
+        size,
+        super::SelectedEtfEncodeOptions::otp_default(),
+        false,
+        None,
+    )
+}
+
+fn binary_stream_mode(
+    bytes: &[u8],
+    tail_bits: u8,
+    size: bool,
+    options: super::SelectedEtfEncodeOptions,
+    iovec: bool,
+    retained: Option<&dreamvm_term::RetainedBinaryRange>,
+) -> (usize, Vec<erly_etf::EncodedEtfChunk>) {
     use super::{
         SelectedEtfEncodeEvent as Event, SelectedEtfEncodeFinishProgress as Progress,
-        SelectedEtfEncodeOptions, SelectedEtfEncodeStream,
+        SelectedEtfEncodeStream,
     };
     let bit_len =
         (bytes.len() as u64) * 8 - u64::from(if tail_bits == 0 { 0 } else { 8 - tail_bits });
-    let options = SelectedEtfEncodeOptions::otp_default();
     let mut stream = if size {
         SelectedEtfEncodeStream::new_external_size(options)
+    } else if iovec {
+        SelectedEtfEncodeStream::new_iovec(options, usize::MAX)
     } else {
         SelectedEtfEncodeStream::new(options, usize::MAX)
     };
-    stream
-        .push(Event::BeginBinary {
-            bit_len,
-            iovec_scatter: false,
-        })
-        .unwrap();
-    for (index, chunk) in bytes.chunks(8).enumerate() {
-        let mut word = [0; 8];
-        word[..chunk.len()].copy_from_slice(chunk);
-        let width = if (index + 1) * 8 >= bytes.len() && tail_bits != 0 {
-            (chunk.len() * 8) as u8 - (8 - tail_bits)
-        } else {
-            (chunk.len() * 8) as u8
-        };
+    if let Some(range) = retained {
+        use dreamvm_term::OwnedTermBoundedVisitor;
+        let mut visitor = SelectedEtfChunkVisitor::new(usize::MAX);
+        assert!(
+            visitor
+                .retain_binary_with_source_alignment(range.clone(), true)
+                .unwrap()
+        );
         stream
-            .push(Event::BinaryChunk {
-                bits: u64::from_be_bytes(word),
-                width,
+            .push_preencoded_owned_body(visitor.finish().unwrap())
+            .unwrap();
+    } else {
+        stream
+            .push(Event::BeginBinary {
+                bit_len,
+                iovec_scatter: iovec,
             })
             .unwrap();
+        for (index, chunk) in bytes.chunks(8).enumerate() {
+            let mut word = [0; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            let width = if (index + 1) * 8 >= bytes.len() && tail_bits != 0 {
+                (chunk.len() * 8) as u8 - (8 - tail_bits)
+            } else {
+                (chunk.len() * 8) as u8
+            };
+            stream
+                .push(Event::BinaryChunk {
+                    bits: u64::from_be_bytes(word),
+                    width,
+                })
+                .unwrap();
+        }
+        stream.push(Event::EndBinary).unwrap();
     }
-    stream.push(Event::EndBinary).unwrap();
     if size {
         return (stream.finish_external_size().unwrap(), Vec::new());
     }
@@ -222,8 +254,11 @@ fn binary_stream(
 
 #[test]
 fn binary_stream_matches_generic_codec_and_counted_width() {
-    for len in [1, 7, 8, 9, 127, 1024] {
+    for len in [0, 1, 7, 8, 9, 127, 1024] {
         for tail_bits in [0, 1, 7] {
+            if len == 0 && tail_bits != 0 {
+                continue;
+            }
             let mut bytes: Vec<u8> = (0..len).map(|n| (n * 17) as u8).collect();
             if tail_bits != 0 {
                 *bytes.last_mut().unwrap() &= 0xff << (8 - tail_bits);
@@ -322,4 +357,72 @@ fn binary_chunk_refusal_preserves_cursor_and_admitted_width() {
     let mut expected = vec![109, 0, 0, 0, 12];
     expected.extend(1..=12);
     assert_eq!(actual, expected);
+}
+
+#[test]
+#[ignore = "fixed-work binary mode controls; run explicitly under pinned perf stat"]
+fn binary_modes() {
+    let case = std::env::var("DREAM_ETF_BINARY_CASE").unwrap();
+    let iterations: usize = std::env::var("DREAM_ETF_PERF_ITERS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(iterations > 0);
+    let mut parts = case.split('-');
+    let mode = parts.next().unwrap();
+    let len: usize = parts.next().unwrap().parse().unwrap();
+    assert!(len <= 1048576);
+    let bytes: Vec<u8> = (0..len).map(|n| (n * 17) as u8).collect();
+    let domain = (mode == "local").then(dreamvm_term::VmIdentityDomain::new);
+    let range = (mode == "retained").then(|| {
+        dreamvm_term::RetainedBinaryRange::try_from_shared_bytes(std::sync::Arc::from(
+            bytes.clone(),
+        ))
+        .unwrap()
+    });
+    let run = || {
+        let options = super::SelectedEtfEncodeOptions::new(
+            SelectedEtfMinorVersion::V2,
+            false,
+            domain.clone(),
+            if mode == "compressed" {
+                super::SelectedEtfCompression::Level(6)
+            } else {
+                super::SelectedEtfCompression::Disabled
+            },
+        )
+        .unwrap();
+        binary_stream_mode(&bytes, 0, false, options, mode == "iovec", range.as_ref())
+    };
+    assert!(matches!(
+        mode,
+        "local" | "compressed" | "retained" | "iovec" | "empty"
+    ));
+    let expected = run();
+    let actual: Vec<u8> = expected
+        .1
+        .iter()
+        .flat_map(|chunk| chunk.as_ref().iter().copied())
+        .collect();
+    let reference = erly_etf::Term::Binary(bytes.clone());
+    if mode == "local" {
+        assert_eq!(&actual[..2], &[131, 121]);
+        let mut ordinary = vec![131];
+        ordinary.extend_from_slice(&actual[6..]);
+        assert_eq!(erly_etf::decode_with_prefix(&ordinary).unwrap(), reference);
+    } else {
+        assert_eq!(erly_etf::decode_with_prefix(&actual).unwrap(), reference);
+    }
+    assert_eq!(actual.len(), expected.0);
+    let mut digest = 0usize;
+    for _ in 0..iterations {
+        let encoded = black_box(run());
+        digest = digest.wrapping_add(encoded.0);
+        black_box(encoded);
+    }
+    println!(
+        "case={case} iterations={iterations} visitor_bytes={} scalar_bytes={} work_digest={digest}",
+        std::mem::size_of::<SelectedEtfChunkVisitor>(),
+        std::mem::size_of::<super::SelectedEtfScalar>()
+    );
 }

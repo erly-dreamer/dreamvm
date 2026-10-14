@@ -10,10 +10,31 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 from pathlib import Path
 import re
 import statistics
 import subprocess
+import time
+
+
+def environment_snapshot():
+    """Record host evidence without inferring quietness from a load average."""
+    proc = Path("/proc")
+    return {
+        "time_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "platform": platform.platform(),
+        "cpu_affinity": sorted(os.sched_getaffinity(0)),
+        "loadavg": (proc / "loadavg").read_text(),
+        "cpu_stat": (proc / "stat").read_text(),
+        "cpu_model": next(line.split(":", 1)[1].strip() for line in
+                          (proc / "cpuinfo").read_text().splitlines()
+                          if line.startswith("model name")),
+        "processes": subprocess.check_output(
+            ["ps", "-eo", "comm,stat,pcpu", "--sort=-pcpu"], text=True
+        ).splitlines()[:25],
+        "perf_version": subprocess.check_output(["perf", "--version"], text=True).strip(),
+    }
 
 
 def main():
@@ -75,6 +96,7 @@ def main():
         records.append(dict(phase=phase, leg=leg, repetition=repetition,
                             metrics=metrics, stdout=result.stdout, stderr=result.stderr))
 
+    environment_before = environment_snapshot()
     # Warm page/cache and initialization paths symmetrically; keep these raw too.
     run(args.baseline, "warm", "A", 0)
     run(args.candidate, "warm", "B", 0)
@@ -96,7 +118,8 @@ def main():
             medians = {leg: statistics.median(values) for leg, values in samples.items()}
             summary[phase][metric] = dict(medians, delta_pct=100 * (medians["B"] / medians["A"] - 1),
                                           ranges={leg: [min(v), max(v)] for leg, v in samples.items()})
-    artifact = dict(cpu=args.cpu, env=args.env, arguments=arguments, work_digest=digest,
+    artifact = dict(environment_before=environment_before,
+                    environment_after=environment_snapshot(), cpu=args.cpu, env=args.env, arguments=arguments, work_digest=digest,
                     binaries={leg: dict(path=str(path.resolve()),
                                         sha256=hashlib.sha256(path.read_bytes()).hexdigest())
                               for leg, path in (("A", args.baseline), ("B", args.candidate))},
