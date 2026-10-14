@@ -46,3 +46,21 @@ The remaining performance question needs matched whole-command and warm
 execution evidence on the current source, including native preparation and
 handoff costs. These logical counts do not close the original benchmark row
 or qualify broader native value and lifetime boundaries.
+
+## Ordinary CLI follow-up
+
+A separate frozen ordinary release CLI from the integrated source also
+returns 24,157,817 on the retained input. One quiet-host, CPU-2 screen records
+414.95 ms of scheduled task-clock, 6,157,509,604 user-mode instructions, and
+1,571,296,573 user-mode cycles. Task-clock is not user-only CPU time. The
+complete command includes startup, loading, native preparation, execution,
+shutdown, and the default logging behavior. Its identity, exact command, and
+counter lines are in the sidecar.
+
+This does not reproduce the earlier seven-second screen from source before
+the upstream performance rebase. It neither isolates a particular change
+nor closes the original row: no matched historical control or repeated
+campaign accompanies this sample. A separate 199 Hz profile records only
+84 samples with none lost, too sparse for detailed attribution. Its raw data
+and report are preserved, without treating symbol percentages as a reliable
+breakdown of workload costs.
