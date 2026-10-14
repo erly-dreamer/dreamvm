@@ -71,14 +71,20 @@ pub(crate) fn callback_can_route_pid(
 pub struct SupervisedGenServer {
     bridge: TaskBridge,
     mailbox: Arc<NativeMailbox>,
-    exit: Weak<Mutex<Option<dreamvm_term::OwnedTerm>>>,
+    exit: Weak<Mutex<ServiceTerminal>>,
     cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
 struct GenServerInbound {
     mailbox: Arc<NativeMailbox>,
-    exit: Arc<Mutex<Option<dreamvm_term::OwnedTerm>>>,
+    exit: Arc<Mutex<ServiceTerminal>>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
+}
+
+enum ServiceTerminal {
+    Open,
+    Exit(dreamvm_term::OwnedTerm),
+    Closed,
 }
 
 enum GenServerInboundEvent {
@@ -88,10 +94,17 @@ enum GenServerInboundEvent {
 
 impl GenServerInbound {
     fn take_exit(&self) -> Option<dreamvm_term::OwnedTerm> {
-        self.exit
-            .lock()
-            .expect("service terminal slot poisoned")
-            .take()
+        let mut terminal = self.exit.lock().expect("service terminal slot poisoned");
+        if matches!(*terminal, ServiceTerminal::Exit(_)) {
+            let ServiceTerminal::Exit(reason) =
+                std::mem::replace(&mut *terminal, ServiceTerminal::Closed)
+            else {
+                unreachable!("the exact terminal slot contains its exit reason");
+            };
+            Some(reason)
+        } else {
+            None
+        }
     }
 
     async fn receive(
@@ -112,10 +125,21 @@ impl GenServerInbound {
     }
 }
 
+impl Drop for GenServerInbound {
+    fn drop(&mut self) {
+        let retired = {
+            let mut terminal = self.exit.lock().expect("service terminal slot poisoned");
+            std::mem::replace(&mut *terminal, ServiceTerminal::Closed)
+        };
+        self.mailbox.close();
+        crate::process_tier::retire_native_home_value(retired);
+    }
+}
+
 impl SupervisedGenServer {
     fn new() -> (Self, GenServerInbound) {
         let mailbox = Arc::new(NativeMailbox::default());
-        let exit = Arc::new(Mutex::new(None));
+        let exit = Arc::new(Mutex::new(ServiceTerminal::Open));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         (
             Self {
@@ -161,19 +185,23 @@ impl RustProcess for SupervisedGenServer {
 
     fn handle_exit_owned(&mut self, reason: dreamvm_term::OwnedTerm) -> ExitDisposition {
         let Some(exit) = self.exit.upgrade() else {
+            crate::process_tier::retire_native_home_value(reason);
             return ExitDisposition::Immediate;
         };
-        let mut slot = exit.lock().expect("service terminal slot poisoned");
-        let retired = if slot.is_none() {
-            *slot = Some(reason);
-            None
-        } else {
-            Some(reason)
+        let mut terminal = exit.lock().expect("service terminal slot poisoned");
+        let mut reason = Some(reason);
+        let disposition = match &*terminal {
+            ServiceTerminal::Open => {
+                *terminal = ServiceTerminal::Exit(reason.take().unwrap());
+                ExitDisposition::Deferred
+            }
+            ServiceTerminal::Exit(_) => ExitDisposition::Deferred,
+            ServiceTerminal::Closed => ExitDisposition::Immediate,
         };
-        drop(slot);
-        crate::process_tier::retire_native_home_value(retired);
+        drop(terminal);
+        crate::process_tier::retire_native_home_value(reason);
         self.mailbox.close();
-        ExitDisposition::Deferred
+        disposition
     }
 }
 
@@ -1815,11 +1843,9 @@ fn run_continue_chain<G: GenServer>(
 /// state + receive-timeout tracker, and threads each inbound mailbox term
 /// through the substrate-neutral [`dispatch_event`] + [`apply_outcome`] from
 /// `erly-genserver-core` (the same surface `run_drive_loop` drives over a
-/// concrete `Node`; only the *waiting* differs -- here it is `recv().await` on
-/// the inbound channel the scheduler feeds).
+/// concrete `Node`; waiting uses the shared resident receive endpoint).
 ///
-/// Runs until a `Stop` callback fires or the inbound channel closes (the
-/// supervisor dropped its sender on process exit).
+/// Runs until a `Stop` callback fires or the original resident closes.
 #[allow(clippy::too_many_arguments)]
 async fn drive<D: HostedDriver>(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
