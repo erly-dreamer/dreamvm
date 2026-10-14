@@ -18,7 +18,7 @@
 %%   list_dict/0     -> true        (list-form dict == single-key dict)
 %%   list_has_dict/0 -> [{a,1},{b,2}] (sorted; order-independent compare)
 -module(process_info_self_list_dict).
--export([list_dict/0, list_dict_sorted/0]).
+-export([run/0, list_dict/0, list_dict_sorted/0]).
 
 list_dict() ->
     put(a, 1),
@@ -36,3 +36,17 @@ list_dict_sorted() ->
     put(b, 2),
     [{dictionary, ListVal}] = erlang:process_info(self(), [dictionary]),
     lists:sort(ListVal).
+
+%% Dictionary lookup keys use exact equality, including nested numeric keys.
+run() ->
+    put(1, integer_key),
+    put(1.0, float_key),
+    put({nested, 1}, integer_tuple_key),
+    put({nested, 1.0}, float_tuple_key),
+    {{dictionary, 1}, Integer} = process_info(self(), {dictionary, 1}),
+    {{dictionary, 1.0}, Float} = process_info(self(), {dictionary, 1.0}),
+    [{{dictionary, {nested, 1}}, IntegerTuple},
+     {{dictionary, {nested, 1.0}}, FloatTuple}] =
+        process_info(self(), [{dictionary, {nested, 1}},
+                              {dictionary, {nested, 1.0}}]),
+    {Integer, Float, IntegerTuple, FloatTuple}.

@@ -806,3 +806,16 @@ fn process_info_taskless_target_does_not_hang() {
          process_info(P, [current_function, ...]) -- the shape etop/procs_info use"
     );
 }
+
+#[test]
+fn process_info_dictionary_lookup_uses_exact_numeric_keys() {
+    assert_eq!(
+        run_fixture("process_info_self_list_dict"),
+        Term::Tuple(vec![
+            mk_atom("integer_key"),
+            mk_atom("float_key"),
+            mk_atom("integer_tuple_key"),
+            mk_atom("float_tuple_key"),
+        ])
+    );
+}
