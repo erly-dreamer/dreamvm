@@ -501,7 +501,11 @@ order before publishing a canonical resident descriptor. Direct atom keys use
 VM registry order, as in OTP `erts_cmp_flatmap_keys`; other keys use the
 existing exact fallback. Semantic comparison and hashing retain their
 separate prepared order. Import does not claim runtime order over pairs copied
-in lexical atom order.
+in lexical atom order. Native `ordered_atom_map` results likewise resolve
+unique lexical key inputs, then reorder their existing pair storage by the
+resolved VM atom indices before publication. This preserves exact equality
+between a native result and its detached or table-retained copy; the portable
+semantic reader keeps its independent name order.
 
 Resident and Hybrid binding preflight borrow pending left, right and hash
 task loci in that order. Resident child probes copy only role and field

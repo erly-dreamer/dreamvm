@@ -20894,9 +20894,10 @@ impl<'build> TermBuilder<'build> {
     /// This bounded constructor admits the atom-keyed map family needed by
     /// resident native results. Keys must be unique and already follow the
     /// BEAM total-term order. Validating their canonical identities before
-    /// destination resolution keeps the descriptor's
-    /// [`FlatMapPhysicalOrder::CanonicalAtBuild`] claim exact without exposing
-    /// execution words or a generic detached-term bridge.
+    /// destination resolution preserves unique lexical input. Preparation
+    /// reorders the resolved pairs into VM atom-registry order before claiming
+    /// [`FlatMapPhysicalOrder::CanonicalAtBuild`], matching loaded and detached
+    /// runtime maps without exposing execution words to the caller.
     ///
     /// # Errors
     ///
@@ -23895,9 +23896,9 @@ impl PreparedTermBuildPlan {
             };
         }
         let Self {
-            values: _,
+            values: staged_values,
             cohort_outputs,
-            nodes,
+            mut nodes,
             root,
             local_root_count: _,
             node_placements,
@@ -23908,6 +23909,25 @@ impl PreparedTermBuildPlan {
             young_binary_words,
             _thread_bound: _,
         } = self;
+        // Neutral atom maps stage lexical names. Publication uses the same
+        // resolved registry order as loaded and detached runtime flat maps.
+        // All fallible admission has finished, so refusal still returns the
+        // unchanged plan; sort pairs in their existing storage without a copy.
+        for node in &mut nodes {
+            if let TermBuildNode::FlatMap { children, .. } = node {
+                let (pairs, remainder) = children.as_chunks_mut::<2>();
+                debug_assert!(remainder.is_empty());
+                if pairs
+                    .iter()
+                    .all(|pair| matches!(staged_values[pair[0]], TermBuildValue::Atom(_)))
+                {
+                    pairs.sort_unstable_by_key(|pair| match values[pair[0]] {
+                        PreparedTermBuildValue::Inline(word) => word.raw(),
+                        _ => unreachable!("a staged atom resolves to one inline atom word"),
+                    });
+                }
+            }
+        }
         Ok(PreparedTermBuild {
             cohort_outputs: cohort_outputs.map(|outputs| PreparedTermBuildCohortOutputScratch {
                 values: outputs.values,
@@ -75545,6 +75565,96 @@ mod tests {
                     .unwrap();
             })
             .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn native_ordered_atom_map_equals_its_detached_import_in_registry_order() {
+        let domain = Domain::new();
+        let low_name = Atom::known("native_ordered_map_regression_a");
+        let high_name = Atom::known("native_ordered_map_regression_z");
+        let high = atom_registry::intern_atom(&high_name);
+        let low = atom_registry::intern_atom(&low_name);
+        assert!(
+            high.index() < low.index(),
+            "registry order deliberately opposes lexical order"
+        );
+        let plan = PreparedTermBuildPlan::build(0, |builder, roots| {
+            assert!(roots.is_empty());
+            let low_value = builder.small(11)?;
+            let high_value = builder.small(29)?;
+            let map = builder.ordered_atom_map(&[
+                (low_name.clone(), low_value),
+                (high_name.clone(), high_value),
+            ])?;
+            builder.select_result(map)
+        })
+        .unwrap()
+        .prepare_same_vm_process_term_build(
+            |atom| Ok::<_, core::convert::Infallible>(atom_registry::intern_atom(&atom)),
+            TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+        )
+        .unwrap();
+        let mut owner = RegionSetOwner::build_empty(&domain.lease).unwrap();
+        let commit = owner
+            .install_prepared_term_build(
+                &domain.lease,
+                Box::new([]),
+                RegionSetFragmentInstallVHeapBase::default(),
+                plan,
+            )
+            .unwrap();
+        let detached = owner
+            .detach_term(&domain.lease, commit.exported_root)
+            .unwrap();
+        let imported = owner
+            .install_detached_term(
+                &domain.lease,
+                Box::new([commit.exported_root]),
+                detached,
+                RegionSetFragmentInstallVHeapBase::default(),
+            )
+            .unwrap();
+        let original = imported.rewritten_existing_roots.as_ref().unwrap()[0];
+        owner
+            .with_owner_term_ref(original, |left| {
+                owner
+                    .with_owner_term_ref(imported.exported_root, |right| {
+                        assert!(left.exact_equal(&right).unwrap());
+                        assert!(left.equivalent_equal(&right).unwrap());
+                    })
+                    .unwrap();
+            })
+            .unwrap();
+        for root in [original, imported.exported_root] {
+            let DecodedExecutionWord::External(reference) = root.decode().unwrap() else {
+                panic!("native maps remain resident descriptors");
+            };
+            let descriptor = owner
+                .descriptor_reference(NonZeroU32::new(reference.owner_slot()).unwrap())
+                .unwrap();
+            let ResidentDescriptorView::FlatMap(map) =
+                owner.project_descriptor(descriptor).unwrap()
+            else {
+                panic!("small native maps use the selected flat descriptor");
+            };
+            assert_eq!(
+                map.children.slots[0].decode().unwrap(),
+                DecodedExecutionWord::Atom(high.index())
+            );
+            assert_eq!(
+                map.children.slots[1].decode().unwrap(),
+                DecodedExecutionWord::Small(29)
+            );
+            assert_eq!(
+                map.children.slots[2].decode().unwrap(),
+                DecodedExecutionWord::Atom(low.index())
+            );
+            assert_eq!(
+                map.children.slots[3].decode().unwrap(),
+                DecodedExecutionWord::Small(11)
+            );
+        }
         owner.close();
     }
 
