@@ -390,7 +390,61 @@ fn fanout_fixed_work() {
     assert!(matches!(final_arity, 1 | 2));
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
-    let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let digest = fanout_workload(&lease, width, destinations, final_arity, iterations, None);
+    println!(
+        "width={width} destinations={destinations} final_arity={final_arity} iterations={iterations} work_digest={digest}"
+    );
+}
+
+#[test]
+#[ignore = "shared-domain threaded fanout comparison"]
+fn fanout_threaded_fixed_work() {
+    let destinations =
+        std::env::var("DREAM_GC_FANOUT_DESTINATIONS").map_or(16, |v| v.parse::<usize>().unwrap());
+    let final_arity =
+        std::env::var("DREAM_GC_FANOUT_FINAL_ARITY").map_or(1, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_GC_FANOUT_ITERS").map_or(1000, |v| v.parse::<usize>().unwrap());
+    assert!(destinations > 0 && iterations > 0 && matches!(final_arity, 1 | 2));
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (owner, _lease) = runtime.claim_term_domain_owner().unwrap();
+    let ready = std::sync::Barrier::new(2);
+    let digest = std::thread::scope(|threads| {
+        let workers = (0..2)
+            .map(|_| {
+                let lease = owner.acquire_scheduler_lease().unwrap();
+                let ready = &ready;
+                threads.spawn(move || {
+                    fanout_workload(
+                        &lease,
+                        128,
+                        destinations,
+                        final_arity,
+                        iterations,
+                        Some(ready),
+                    )
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum::<usize>()
+    });
+    println!(
+        "workers=2 width=128 destinations={destinations} final_arity={final_arity} iterations={iterations} work_digest={digest}"
+    );
+}
+
+fn fanout_workload(
+    lease: &SchedulerTermLease,
+    width: usize,
+    destinations: usize,
+    final_arity: usize,
+    iterations: usize,
+    ready: Option<&std::sync::Barrier>,
+) -> usize {
+    let mut source = ProcessHeap::new_in_term_domain(lease).unwrap();
     let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
         let value = builder.small(73)?;
         let tuple = builder.tuple(&vec![value; width])?;
@@ -400,7 +454,7 @@ fn fanout_fixed_work() {
     let commit = source.with_term_scope(|mut scope| {
         scope
             .prepare_term_build(
-                &lease,
+                lease,
                 plan,
                 TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
                 |_| -> Result<AtomIndex, Infallible> { unreachable!() },
@@ -421,7 +475,7 @@ fn fanout_fixed_work() {
     *arities.last_mut().unwrap() = NonZeroUsize::new(final_arity).unwrap();
     // Verify role order and source contents outside the measured loop.
     let check = source
-        .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
+        .with_term_scope(|mut scope| scope.detach_owned_term_fanout(lease, &roots, &arities))
         .unwrap();
     for (cohort, arity) in check.into_cohorts().zip(&arities) {
         assert_eq!(cohort.len(), arity.get());
@@ -448,17 +502,18 @@ fn fanout_fixed_work() {
             })
             .unwrap();
     });
+    if let Some(ready) = ready {
+        ready.wait();
+    }
     let mut digest = 0;
     for _ in 0..iterations {
         let fanout = source
-            .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
+            .with_term_scope(|mut scope| scope.detach_owned_term_fanout(lease, &roots, &arities))
             .unwrap();
         digest += fanout.len();
         drop(std::hint::black_box(fanout));
     }
-    println!(
-        "width={width} destinations={destinations} final_arity={final_arity} iterations={iterations} work_digest={digest}"
-    );
+    digest
 }
 
 #[test]
