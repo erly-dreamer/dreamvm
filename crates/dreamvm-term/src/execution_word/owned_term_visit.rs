@@ -143,11 +143,15 @@ pub enum OwnedTermVisitFailure<VisitorError> {
 ///
 /// Unlike [`OwnedTermVisitEvent`], large scalar payloads are split into
 /// bounded chunks. Compound children and map associations are also advanced
-/// one edge at a time by [`OwnedTermVisitCursor`]. The event family remains
-/// serialization-complete while exposing no execution word, Fragment locus,
-/// manifest, RegionSet owner, or retained storage capability.
+/// one edge at a time by [`OwnedTermVisitCursor`]. Ordinary purposes are
+/// serialization-complete; diagnostic purposes also observe opaque Resource
+/// leaves and may omit binary content. Events expose no execution word,
+/// Fragment locus, manifest, RegionSet owner, or retained storage capability.
 #[doc(hidden)]
 pub enum OwnedTermBoundedVisitEvent {
+    /// Opaque retained Resource leaf, emitted only by diagnostic purposes.
+    /// Carries no identity, payload, close operation or storage capability.
+    Resource,
     /// Canonical signed i61 integer.
     Small(i64),
     /// Canonical atom identity.
@@ -720,6 +724,13 @@ enum BoundedVisitWork {
     End,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OwnedTermVisitPurpose {
+    Serialization,
+    Diagnostic,
+    MemoryMeasurement,
+}
+
 /// Opaque source-retaining cursor for one bounded semantic projection.
 ///
 /// The cursor owns the sole caller-supplied [`OwnedTerm`] throughout every
@@ -731,7 +742,7 @@ pub struct OwnedTermVisitCursor {
     source: OwnedTerm,
     work: Vec<BoundedVisitWork>,
     deferred_magic: Option<Vec<DeferredMagicReferenceSave>>,
-    observe_only: bool,
+    purpose: OwnedTermVisitPurpose,
     native_record_atom_index_order: bool,
     started: bool,
     terminal: bool,
@@ -990,7 +1001,7 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: None,
-            observe_only: false,
+            purpose: OwnedTermVisitPurpose::Serialization,
             native_record_atom_index_order: false,
             started: false,
             terminal: false,
@@ -1004,7 +1015,7 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: Some(Vec::new()),
-            observe_only: false,
+            purpose: OwnedTermVisitPurpose::Serialization,
             native_record_atom_index_order: false,
             started: false,
             terminal: false,
@@ -1017,17 +1028,30 @@ impl OwnedTermVisitCursor {
     /// recovery hooks are neither published nor retained because observation
     /// does not export the identity into another owner. Binary nodes emit
     /// their owner descriptor and balanced boundary without scanning content
-    /// chunks.
+    /// chunks. Resource leaves validate their manifest owner and emit an
+    /// opaque event without cloning or closing the retained handle.
     #[must_use]
     pub fn new_for_diagnostic_observation(source: OwnedTerm) -> Self {
         Self {
             source,
             work: Vec::new(),
             deferred_magic: None,
-            observe_only: true,
+            purpose: OwnedTermVisitPurpose::Diagnostic,
             native_record_atom_index_order: false,
             started: false,
             terminal: false,
+        }
+    }
+
+    /// Observe retained leaves without publishing MagicRef recovery hooks.
+    ///
+    /// Unlike ownership-only diagnostics, measurement still advances binary
+    /// content chunks with the ordinary bounded work charges.
+    #[must_use]
+    pub fn new_for_memory_measurement(source: OwnedTerm) -> Self {
+        Self {
+            purpose: OwnedTermVisitPurpose::MemoryMeasurement,
+            ..Self::new(source)
         }
     }
 
@@ -1043,7 +1067,7 @@ impl OwnedTermVisitCursor {
             source,
             work: Vec::new(),
             deferred_magic: None,
-            observe_only: false,
+            purpose: OwnedTermVisitPurpose::Serialization,
             native_record_atom_index_order: true,
             started: false,
             terminal: false,
@@ -1419,7 +1443,7 @@ impl OwnedTermVisitCursor {
                                     fail!(OwnedTermVisitCursorRejection::Projection, work_charged)
                                 }
                             };
-                            if self.observe_only {
+                            if self.purpose != OwnedTermVisitPurpose::Serialization {
                                 // An observation does not publish this identity
                                 // into another owner, so no recovery edge is due.
                             } else if let Some(deferred) = self.deferred_magic.as_mut() {
@@ -1458,7 +1482,8 @@ impl OwnedTermVisitCursor {
                             // not contents. Preserve the balanced binary event
                             // boundary but do not walk every byte chunk merely
                             // to report one lease descriptor.
-                            let visit_chunks = bit_len != 0 && !self.observe_only;
+                            let visit_chunks =
+                                bit_len != 0 && self.purpose != OwnedTermVisitPurpose::Diagnostic;
                             let additional = 1 + usize::from(visit_chunks);
                             require_slots!(
                                 self.work.len() + additional,
@@ -1702,7 +1727,13 @@ impl OwnedTermVisitCursor {
                             }
                         }
                         FragmentObjectShape::Resource => {
-                            fail!(OwnedTermVisitCursorRejection::Resource, work_charged);
+                            if self.purpose == OwnedTermVisitPurpose::Serialization {
+                                fail!(OwnedTermVisitCursorRejection::Resource, work_charged);
+                            }
+                            if owner.joined_resource_identity(resolved).is_err() {
+                                fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
+                            }
+                            emit!(OwnedTermBoundedVisitEvent::Resource, work_charged);
                         }
                     }
                 }
@@ -2585,6 +2616,402 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    fn diagnostic_resource_leaf_retains_exact_owner_across_refusal_and_terminal() {
+        use crate::external_manifest::ExternalManifestVmOwner;
+        use crate::{
+            ErasedResource, FragmentRootShape, FragmentVmOwner, ObjectKind, ResourceRef, SegmentId,
+            VmIdentityDomain, WordCount, WordOffset, execution_word_proof,
+        };
+        use std::any::Any;
+        use std::num::NonZeroU32;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Resource {
+            drops: Arc<AtomicUsize>,
+            closes: Arc<AtomicUsize>,
+        }
+        impl ErasedResource for Resource {
+            fn is_closed(&self) -> bool {
+                self.closes.load(Ordering::SeqCst) != 0
+            }
+            fn force_close(&self) {
+                self.closes.fetch_add(1, Ordering::SeqCst);
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+        impl Drop for Resource {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct Observe {
+            leaves: usize,
+            reject: bool,
+        }
+        impl OwnedTermBoundedVisitor for Observe {
+            type Error = u8;
+            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), u8> {
+                assert!(matches!(event, OwnedTermBoundedVisitEvent::Resource));
+                if self.reject {
+                    return Err(7);
+                }
+                self.leaves += 1;
+                Ok(())
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let closes = Arc::new(AtomicUsize::new(0));
+        let inner = Arc::new(Resource {
+            drops: drops.clone(),
+            closes: closes.clone(),
+        });
+        let weak = Arc::downgrade(&inner);
+        let resource = ResourceRef::from_erased(inner, "diagnostic-test");
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_fragment_owner, domain) =
+            FragmentVmOwner::new(vm.clone(), manifest_domain.clone()).unwrap();
+        let captured = domain
+            .begin_resource_source(resource)
+            .unwrap_or_else(|_| panic!("resource capture"));
+        let segment = SegmentId::new(1).unwrap();
+        let mut manifest = domain.begin_manifest().unwrap();
+        manifest
+            .acquire_resource(&captured, segment, WordOffset::new(1).unwrap())
+            .unwrap();
+        drop(captured);
+        let proof = execution_word_proof();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+            proof
+                .fragment_resource_lease_id(NonZeroU32::new(1).unwrap())
+                .unwrap(),
+        ];
+        let structural =
+            proof.structural_fragment_segment(
+                segment,
+                WordCount::new(2).unwrap(),
+                words,
+                vec![proof.fragment_object_start(
+                    WordOffset::new(0).unwrap(),
+                    FragmentObjectShape::Resource,
+                )],
+            );
+        let root = proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        );
+        let (storage, _) = proof
+            .fragment_storage_seal_candidate(vec![structural], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts();
+        let source = domain
+            .begin_local(storage, manifest.seal())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        assert_eq!(weak.strong_count(), 1);
+        assert!(matches!(
+            source
+                .clone()
+                .visit_consuming(&mut ImmediateVisitor::default()),
+            Err(OwnedTermVisitFailure::Resource)
+        ));
+        let mut visitor = Observe {
+            leaves: 0,
+            reject: false,
+        };
+        let mut ordinary = OwnedTermVisitCursor::new(source.clone());
+        ordinary.reserve_work_capacity(1).unwrap();
+        assert!(matches!(
+            ordinary.resume(&mut visitor, 1),
+            Err(OwnedTermVisitCursorFailure {
+                rejection: OwnedTermVisitCursorRejection::Resource,
+                work_charged: 0
+            })
+        ));
+        assert!(ordinary.into_source().has_same_retained_root(&source));
+        for measure in [false, true] {
+            let mut cursor = if measure {
+                OwnedTermVisitCursor::new_for_memory_measurement(source.clone())
+            } else {
+                OwnedTermVisitCursor::new_for_diagnostic_observation(source.clone())
+            };
+            assert_eq!(
+                cursor.resume(&mut visitor, 1).unwrap(),
+                OwnedTermVisitCursorProgress::NeedCapacity {
+                    work_charged: 0,
+                    required: 1
+                }
+            );
+            cursor.reserve_work_capacity(1).unwrap();
+            assert_eq!(
+                cursor.resume(&mut visitor, 1).unwrap(),
+                OwnedTermVisitCursorProgress::Ready { work_charged: 1 }
+            );
+            assert!(matches!(
+                cursor.resume(&mut visitor, 1),
+                Err(OwnedTermVisitCursorFailure {
+                    rejection: OwnedTermVisitCursorRejection::Terminal,
+                    work_charged: 0
+                })
+            ));
+            assert!(cursor.into_source().has_same_retained_root(&source));
+        }
+        visitor.reject = true;
+        let mut refused = OwnedTermVisitCursor::new_for_diagnostic_observation(source.clone());
+        refused.reserve_work_capacity(1).unwrap();
+        assert!(matches!(
+            refused.resume(&mut visitor, 1),
+            Err(OwnedTermVisitCursorFailure {
+                rejection: OwnedTermVisitCursorRejection::Visitor(7),
+                work_charged: 0
+            })
+        ));
+        assert!(refused.into_source().has_same_retained_root(&source));
+        assert_eq!(visitor.leaves, 2);
+        assert_eq!(
+            weak.strong_count(),
+            1,
+            "projection does not clone the resource handle"
+        );
+        assert_eq!(closes.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        let empty =
+            super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(vm);
+        let version = empty
+            .put(OwnedTerm::portable_small(1).unwrap(), source.clone())
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let mut info = version.begin_info();
+        loop {
+            match info.resume(1).unwrap() {
+                super::super::persistent_term_store::ResidentPersistentTermInfoProgress::NeedCapacity { work_charged, required } => {
+                    assert!(work_charged <= 1);
+                    info.reserve_work_capacity(required).unwrap();
+                }
+                super::super::persistent_term_store::ResidentPersistentTermInfoProgress::Pending { work_charged } => assert!(work_charged <= 1),
+                super::super::persistent_term_store::ResidentPersistentTermInfoProgress::Ready { count, memory_bytes, work_charged } => {
+                    assert_eq!(count, 1);
+                    let expected = (4 + 2) * core::mem::size_of::<usize>() + core::mem::size_of::<ResourceRef>();
+                    assert_eq!(memory_bytes, expected as u64);
+                    assert!(work_charged <= 1);
+                    break;
+                }
+            }
+        }
+        drop(source);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "info retains its exact table snapshot"
+        );
+        drop(info);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(weak.upgrade().is_none());
+        assert_eq!(manifest_domain.conservation().acquired.resource, 1);
+        assert_eq!(manifest_domain.conservation().released.resource, 1);
+    }
+
+    #[test]
+    fn memory_measurement_keeps_binary_work_without_magic_reference_export() {
+        use crate::external_manifest::ExternalManifestVmOwner;
+        use crate::{
+            FragmentReferenceKind, FragmentRootShape, FragmentVmOwner, ObjectKind, SegmentId,
+            VmIdentityDomain, WordCount, WordOffset, execution_word_proof,
+        };
+        use std::num::NonZeroU32;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct Observe {
+            chunks: usize,
+        }
+        impl OwnedTermBoundedVisitor for Observe {
+            type Error = ();
+            fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), ()> {
+                if matches!(event, OwnedTermBoundedVisitEvent::BinaryChunk { .. }) {
+                    self.chunks += 1;
+                }
+                Ok(())
+            }
+        }
+        let vm = VmIdentityDomain::new();
+        let (_manifest_owner, manifest_domain) = ExternalManifestVmOwner::new(vm.clone()).unwrap();
+        let (_fragment_owner, domain) = FragmentVmOwner::new(vm.clone(), manifest_domain).unwrap();
+        let saves = Arc::new(AtomicUsize::new(0));
+        let payload = MagicPayload::with_save_hook(saves.clone(), |payload, _| {
+            payload
+                .downcast_ref::<AtomicUsize>()
+                .unwrap()
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let magic = domain
+            .begin_magic_source(vm.mint_ref_words(&[7, 8, 9]).unwrap(), payload)
+            .unwrap_or_else(|_| panic!("magic source capture"));
+        let segment = SegmentId::new(1).unwrap();
+        let mut manifest = domain.begin_manifest().unwrap();
+        manifest
+            .acquire_magic(&magic, segment, WordOffset::new(4).unwrap())
+            .unwrap();
+        drop(magic);
+        let proof = execution_word_proof();
+        let words = vec![
+            proof.fragment_header(ObjectKind::Tuple, 2).unwrap(),
+            proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(3).unwrap(),
+            ),
+            proof.fragment_local(
+                FragmentReferenceKind::Boxed,
+                segment,
+                WordOffset::new(5).unwrap(),
+            ),
+            proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+            proof
+                .fragment_magic_lease_id(NonZeroU32::new(1).unwrap())
+                .unwrap(),
+            proof.fragment_header(ObjectKind::Binary, 4).unwrap(),
+            proof.fragment_bigint_limb(super::super::BINARY_WINDOW_INLINE),
+            proof.fragment_bigint_limb(128),
+            proof.fragment_bigint_limb(0xa5a5_a5a5_a5a5_a5a5),
+            proof.fragment_bigint_limb(0x5a5a_5a5a_5a5a_5a5a),
+        ];
+        let structural = proof.structural_fragment_segment(
+            segment,
+            WordCount::new(10).unwrap(),
+            words,
+            vec![
+                proof
+                    .fragment_object_start(WordOffset::new(0).unwrap(), FragmentObjectShape::Tuple),
+                proof.fragment_object_start(
+                    WordOffset::new(3).unwrap(),
+                    FragmentObjectShape::MagicRef,
+                ),
+                proof.fragment_object_start(
+                    WordOffset::new(5).unwrap(),
+                    FragmentObjectShape::Binary,
+                ),
+            ],
+        );
+        let root = proof.fragment_root_location(
+            FragmentRootShape::Boxed,
+            segment,
+            WordOffset::new(0).unwrap(),
+        );
+        let (storage, _) = proof
+            .fragment_storage_seal_candidate(vec![structural], vec![root])
+            .seal()
+            .unwrap()
+            .into_parts();
+        let source = domain
+            .begin_local(storage, manifest.seal())
+            .unwrap()
+            .seal()
+            .unwrap()
+            .into_owned_roots()
+            .unwrap()
+            .into_terms()
+            .next()
+            .unwrap();
+        let mut work = Vec::new();
+        for purpose in [
+            OwnedTermVisitPurpose::Diagnostic,
+            OwnedTermVisitPurpose::MemoryMeasurement,
+            OwnedTermVisitPurpose::Serialization,
+        ] {
+            let mut cursor = match purpose {
+                OwnedTermVisitPurpose::Diagnostic => {
+                    OwnedTermVisitCursor::new_for_diagnostic_observation(source.clone())
+                }
+                OwnedTermVisitPurpose::MemoryMeasurement => {
+                    OwnedTermVisitCursor::new_for_memory_measurement(source.clone())
+                }
+                OwnedTermVisitPurpose::Serialization => OwnedTermVisitCursor::new(source.clone()),
+            };
+            let mut visitor = Observe { chunks: 0 };
+            let mut charged = 0;
+            loop {
+                let progress = cursor.resume(&mut visitor, 1).unwrap();
+                let (debit, ready) = match progress {
+                    OwnedTermVisitCursorProgress::NeedCapacity {
+                        work_charged,
+                        required,
+                    } => {
+                        cursor.reserve_work_capacity(required).unwrap();
+                        (work_charged, false)
+                    }
+                    OwnedTermVisitCursorProgress::Pending { work_charged } => (work_charged, false),
+                    OwnedTermVisitCursorProgress::Ready { work_charged } => (work_charged, true),
+                };
+                assert!(debit <= 1);
+                charged += debit;
+                if ready {
+                    break;
+                }
+            }
+            assert_eq!(
+                visitor.chunks,
+                if purpose == OwnedTermVisitPurpose::Diagnostic {
+                    0
+                } else {
+                    2
+                }
+            );
+            assert_eq!(
+                saves.load(Ordering::SeqCst),
+                usize::from(purpose == OwnedTermVisitPurpose::Serialization)
+            );
+            work.push(charged);
+        }
+        assert_eq!(
+            work[1], work[2],
+            "memory measurement retains serialization binary work"
+        );
+        assert_eq!(work[1] - work[0], 2);
+
+        let store =
+            super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(vm);
+        let version = store
+            .put(OwnedTerm::portable_small(1).unwrap(), source)
+            .unwrap()
+            .into_version()
+            .unwrap();
+        let mut info = version.begin_info();
+        loop {
+            match info.resume(1).unwrap() {
+                super::super::persistent_term_store::ResidentPersistentTermInfoProgress::NeedCapacity { work_charged, required } => {
+                    assert!(work_charged <= 1);
+                    info.reserve_work_capacity(required).unwrap();
+                }
+                super::super::persistent_term_store::ResidentPersistentTermInfoProgress::Pending { work_charged } => assert!(work_charged <= 1),
+                super::super::persistent_term_store::ResidentPersistentTermInfoProgress::Ready { count, memory_bytes, work_charged } => {
+                    assert_eq!(count, 1);
+                    assert!(memory_bytes > 0);
+                    assert!(work_charged <= 1);
+                    break;
+                }
+            }
+        }
+        assert_eq!(
+            saves.load(Ordering::SeqCst),
+            1,
+            "info does not export a MagicRef"
+        );
     }
 
     #[test]

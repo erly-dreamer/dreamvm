@@ -567,6 +567,9 @@ static ETS_MAGIC_REF_TEST_BEAM: &[u8] = include_bytes!("../fixtures/ets_magic_re
 static RESOURCE_REFERENCE_TEST_BEAM: &[u8] =
     include_bytes!("../fixtures/resource_reference_test.beam");
 
+static RESOURCE_TABLE_DIAGNOSTICS_BEAM: &[u8] =
+    include_bytes!("../fixtures/resource_table_diagnostics.beam");
+
 // ---------------------------------------------------------------------------
 // Receive parking inside ets:foldl.
 // The closure does `receive after 0` on every element, exercising the
@@ -2411,6 +2414,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Magic-reference conformance (ADR 0013, section 3).
         "ets_magic_ref_test" => ETS_MAGIC_REF_TEST_BEAM,
         "resource_reference_test" => RESOURCE_REFERENCE_TEST_BEAM,
+        "resource_table_diagnostics" => RESOURCE_TABLE_DIAGNOSTICS_BEAM,
         // Receive parking inside ets:foldl.
         "ets_foldl_receive_park_test" => ETS_FOLDL_RECEIVE_PARK_TEST_BEAM,
         // ets:foldl deep-callback record-accumulator threading.
@@ -3244,6 +3248,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "remote_monitor_unnamed",
         "removed_get_stacktrace_probe",
         "resource_reference_test",
+        "resource_table_diagnostics",
         "ring",
         "run_queue_probe",
         "runtime_authority_routes",

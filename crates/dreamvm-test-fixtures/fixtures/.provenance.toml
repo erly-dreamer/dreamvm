@@ -7,8 +7,8 @@
 
 otp_version      = "29.0.5"
 compile_pipeline = "erlc-opts=[+deterministic];scrub-env=[ERL_AFLAGS,ERL_FLAGS,ERLC_EMULATOR]"
-generated_at     = "2026-10-14T18:58:38Z"
-git_commit       = "36be71ce936076f6389e5dfbc8d7f27704f0d147"
+generated_at     = "2026-10-14T19:53:44Z"
+git_commit       = "d5384a6cae0c487f9b76eb8c67a418638a0e009d"
 
 [sources]
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
@@ -352,6 +352,7 @@ remote_call_probe_helper = "68b69d1d4f176d909ebcd6d9d704d4752a7cdfac119184405626
 remote_monitor_unnamed = "0c9ce4642470fa6dabfb1d64a31818428d65767f1149c7240e011e16774d3f5f"
 removed_get_stacktrace_probe = "2ba4e5a2412a9af05b7aab2c853b08684a03e3b7c4ef79d8331480ae8afca772"
 resource_reference_test = "005956cb54c17b781eb87cdbb4894d91b3d8b46021396b7448299d43e08413f0"
+resource_table_diagnostics = "9be5b737d369203ba9c949cab9eb6bbb901f2145638103568366c2a2f60ff9c9"
 ring = "5e0ba30c66838d53e5d9bfe7537c075a84c5e90221cae7ffc6887aac3ec05f8e"
 run_queue_probe = "e800b659f198eb317370768f2cbfe5e5ba7b218efa648f49ea4c921c58d97e38"
 runtime_authority_routes = "d608bf9ba44a67a91b19ea9127d70f30927d6fd339e993f7d44f421f3585b1eb"

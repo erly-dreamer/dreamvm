@@ -53,7 +53,11 @@ point operations have no additional observed work beyond normal BIF dispatch.
   a different existing value.
 - `get/0` returns a proper list with unspecified pair order.
 - `info/0` reports `count` and an estimated `memory` footprint. Exact bytes
-  differ because DREAM and C BEAM have different term layouts.
+  differ because DREAM and C BEAM have different term layouts. Resources
+  contribute their retained term shell and erased handle, not the unknown
+  native payload allocation. Measurement observes the joined resource owner
+  without closing it, scans binary contents with the existing bounded work
+  charges, and does not publish MagicRef recovery edges.
 
 ## Evidence
 
@@ -62,7 +66,9 @@ The Store unit tests cover per-VM isolation and concurrent `put_new` and
 `selected_persistent_term_hybrid_detach` fixture covers shared Hybrid
 key-value detachment, collection before publication, point operations,
 snapshots, measurement, and exact results. The pinned OTP oracle data remains
-under `tests/oracles/` for provenance. The retired owning-term allocation
+under `tests/oracles/` for provenance. The `resource_table_diagnostics` real
+BEAM fixture compares raw-file table diagnostics with pinned OTP and checks
+that the descriptor remains usable before and after table removal. The retired owning-term allocation
 benchmarks and direct-dispatch tests have been removed with their runtime
 path.
 

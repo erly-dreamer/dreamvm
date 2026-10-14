@@ -289,6 +289,11 @@ impl OwnedTermBoundedVisitor for PersistentTermWordMeter {
             | OwnedTermBoundedVisitEvent::NativeRecordField { .. }
             | OwnedTermBoundedVisitEvent::NativeRecordValue { .. }
             | OwnedTermBoundedVisitEvent::End => {}
+            // Count the Fragment shell and retained erased handle, not the
+            // arbitrary Rust payload behind that handle.
+            OwnedTermBoundedVisitEvent::Resource => {
+                self.add(2 + size_of::<crate::ResourceRef>().div_ceil(size_of::<usize>()))?
+            }
             OwnedTermBoundedVisitEvent::Float(_) => self.add(3)?,
             OwnedTermBoundedVisitEvent::BeginBigInt { limb_count, .. } => {
                 self.add(2usize.checked_add(limb_count).ok_or(())?)?
@@ -372,7 +377,7 @@ impl ResidentPersistentTermInfoCursor {
         while charged < work_budget {
             if self.current.is_none() {
                 if let Some(value) = self.pending_value.take() {
-                    self.current = Some(OwnedTermVisitCursor::new(value));
+                    self.current = Some(OwnedTermVisitCursor::new_for_memory_measurement(value));
                 } else {
                     match self.snapshot.next()? {
                         ResidentPersistentTermSnapshotStep::End => {
@@ -394,7 +399,8 @@ impl ResidentPersistentTermInfoCursor {
                                 .memory_words
                                 .checked_add(4)
                                 .ok_or(ResidentPersistentTermRejection::SystemLimit)?;
-                            self.current = Some(OwnedTermVisitCursor::new(key));
+                            self.current =
+                                Some(OwnedTermVisitCursor::new_for_memory_measurement(key));
                             self.pending_value = Some(value);
                             charged += 1;
                             if charged == work_budget {

@@ -60,6 +60,8 @@ struct NativeRecordAtomIndices {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum NifLoadTermDocumentRejection {
+    /// An opaque native resource has no portable load-document representation.
+    Resource,
     /// More than one top-level value was emitted.
     MultipleRoots,
     /// A closing event did not match the current open scalar or container.
@@ -193,6 +195,9 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
+            OwnedTermBoundedVisitEvent::Resource => {
+                return Err(NifLoadTermDocumentRejection::Resource);
+            }
             OwnedTermBoundedVisitEvent::Small(value) => {
                 self.push_node(NifLoadTermNodeKind::Small(value))?;
             }

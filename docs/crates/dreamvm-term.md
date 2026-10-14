@@ -1556,5 +1556,13 @@ lease custody and the canonical tail writer retain their existing contracts.
 
 [Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
 own the remaining private scaling changes and unused proof machinery; the
-cross-crate diagnostic crash and repeated-field hash gap live in the backlog
-and parity register.
+repeated-field hash gap lives in the parity register.
+
+Bounded owned-term diagnostics validate Resource leaves through their joined
+manifest and VM-domain owner, then emit an opaque Resource event without
+cloning, closing or exposing the handle. Ordinary serialization still refuses
+Resources. The visitor purpose separates binary-ownership observation, which
+skips binary contents, from persistent-term memory measurement, which retains
+its existing chunk charges. Both diagnostic purposes avoid MagicRef recovery
+publication; the source manifest remains retained through capacity requests,
+visitor refusal and completion.

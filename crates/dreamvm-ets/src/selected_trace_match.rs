@@ -1742,6 +1742,9 @@ impl SourceIndexBuilder {
         event: &OwnedTermBoundedVisitEvent,
     ) -> Result<(), SelectedTraceMatchCompileRejection> {
         match event {
+            OwnedTermBoundedVisitEvent::Resource => {
+                Err(SelectedTraceMatchCompileRejection::SourceProjection)
+            }
             OwnedTermBoundedVisitEvent::Small(value) => {
                 let node = self.push_node(SourceNodeKind::Small(*value))?;
                 self.attach_complete(node)

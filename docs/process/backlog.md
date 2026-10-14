@@ -87,35 +87,6 @@ only a faster or equal and clearer result; retain measured rejection evidence
 in the owning performance ledger otherwise. These are untested candidates,
 not rejected optimizations or measured throughput claims.
 
-### Resource-bearing table diagnostics can panic the scheduler
-
-Critical correctness bug: raw `file:open/2` descriptors contain native
-Resource leaves (`dreamvm-bif-file/src/trap.rs::FileTrapTerminal::OpenDescriptor`).
-Persistent-term and ETS successfully retain these values, but
-`OwnedTermVisitCursor::resume` in `dreamvm-term/src/execution_word/owned_term_visit.rs`
-unconditionally rejects `FragmentObjectShape::Resource`, including diagnostic
-observation. `ResidentPersistentTermInfoCursor::resume` constructs ordinary
-serialization cursors and maps that refusal to Invariant. ETS binary-info
-already uses diagnostic cursors but maps the same refusal to Projection.
-These reach the scheduler's uncaught interpreter-fault panic in
-`dreamvm-sched/src/run_loop/mod.rs`. Pinned OTP 29.0.5 accepts both diagnostics:
-opening `/dev/null` with `[raw,read,binary]`, storing the descriptor in
-persistent_term and `{key,F}` in an ETS set, then querying them yields a map
-from `persistent_term:info/0`, `[]` from `ets:info(T,binary)`, and `{ok,0}`
-from `file:position(F,cur)` afterwards.
-
-Coordinate the term visitor, persistent-term meter and ETS consumer: validate
-the Resource manifest owner and observe it as an opaque retained leaf in
-diagnostic mode, with a memory-meter event; ETS ignores that event. Preserve
-ordinary serialization's Resource refusal, source custody, bounded work,
-MagicRef handling and close/drop behavior. Decide persistent-term's observation
-mode together with its binary-content work contract; simply changing the cursor
-constructor changes charged progress and MagicRef publication. Add real BEAM
-raw-file store/info regressions for both tables, checking later descriptor use,
-owner retention and final retirement, plus direct-crate visitor refusal and
-small-budget tests. This requires a coordinated producer/consumer change and
-runtime differential coverage; it is not a scheduler error-masking change.
-
 ### Term preparation scaling and ownership cleanup
 
 The [term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)

@@ -1305,6 +1305,9 @@ fn map_semantic_document_rejection(
         Lower::EmptyWorkBudget => SelectedSemanticTermDocumentRejection::EmptyWorkBudget,
         Lower::Document(rejection) => {
             SelectedSemanticTermDocumentRejection::Document(match rejection {
+                dreamvm_bif_traits::NifLoadTermDocumentRejection::Resource => {
+                    return SelectedSemanticTermDocumentRejection::Resource;
+                }
                 dreamvm_bif_traits::NifLoadTermDocumentRejection::MultipleRoots => {
                     SelectedSemanticTermDocumentStructureRejection::MultipleRoots
                 }
@@ -3073,6 +3076,8 @@ struct SelectedDocumentBuilder {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)]
 pub enum SelectedDocumentRejection {
+    /// An opaque native resource has no portable document representation.
+    Resource,
     /// More than one top-level value was emitted.
     MultipleRoots,
     /// A closing event did not match the current open scalar or container.
@@ -3205,6 +3210,9 @@ impl OwnedTermBoundedVisitor for SelectedDocumentBuilder {
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
+            OwnedTermBoundedVisitEvent::Resource => {
+                return Err(SelectedDocumentRejection::Resource);
+            }
             OwnedTermBoundedVisitEvent::Small(value) => {
                 self.push_node(SelectedNodeKind::Small(value))?;
             }

@@ -15,6 +15,9 @@ impl OwnedTermBoundedVisitor for PortableHashVisitor<'_> {
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
+            OwnedTermBoundedVisitEvent::Resource => Err(PortableHashEventRejection::Hash(
+                erly_term_hash::HashError::UnsupportedTerm { kind: "resource" },
+            )),
             OwnedTermBoundedVisitEvent::Small(value) => {
                 self.hash.accept(PortableHashEvent::Integer(value))
             }

@@ -1,0 +1,57 @@
+//! Raw file handles remain usable after persistent-term and ETS diagnostics.
+#![cfg(unix)]
+mod support;
+
+use std::process::Command;
+use support::{assert_result_lines_match, dream_bin, otp_root, result_lines, tempdir, tool_bin};
+
+#[test]
+fn raw_file_table_diagnostics_match_pinned_otp() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let dir = tempdir("resource-table-diagnostics");
+    let script = dir.join("driver.escript");
+    let mut bytes = b"#!/usr/bin/env escript\n%%\n%%! -noshell +S 1\n".to_vec();
+    bytes.extend_from_slice(dreamvm_test_fixtures::fixture_bytes(
+        "resource_table_diagnostics",
+    ));
+    std::fs::write(&script, bytes).expect("write committed BEAM driver");
+    let run = |dream: bool| {
+        let mut command = Command::new("timeout");
+        command.arg("15s");
+        if dream {
+            command.arg(dream_bin()).arg("escript");
+        } else {
+            command.arg(tool_bin(&otp_root, "escript"));
+        }
+        let output = command
+            .arg(&script)
+            .current_dir(&dir)
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .output()
+            .expect("run bounded table diagnostics");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "table diagnostics failed: {text}");
+        text
+    };
+    let otp = run(false);
+    let dream = run(true);
+    let expected = result_lines(&otp);
+    assert_eq!(
+        expected.len(),
+        2,
+        "both OTP table scenarios complete: {otp}"
+    );
+    assert_result_lines_match(
+        &result_lines(&dream),
+        &expected,
+        &dream,
+        "resource table diagnostics",
+    );
+}

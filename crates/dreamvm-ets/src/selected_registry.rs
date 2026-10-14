@@ -1162,13 +1162,18 @@ impl OwnedTermBoundedVisitor for ResidentEtsBinaryInfoObserver {
     type Error = core::convert::Infallible;
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
-        if let OwnedTermBoundedVisitEvent::BeginBinary {
-            refc_info: Some(info),
-            ..
-        } = event
-        {
-            debug_assert!(self.info.is_none(), "one work unit emits at most one event");
-            self.info = Some(info);
+        match event {
+            OwnedTermBoundedVisitEvent::BeginBinary {
+                refc_info: Some(info),
+                ..
+            } => {
+                debug_assert!(self.info.is_none(), "one work unit emits at most one event");
+                self.info = Some(info);
+            }
+            // Resource custody is validated by the diagnostic cursor, but
+            // native handles are not off-heap binary allocations.
+            OwnedTermBoundedVisitEvent::Resource => {}
+            _ => {}
         }
         Ok(())
     }

@@ -296,6 +296,12 @@ have been removed from this crate. Selected higher-level consumers must use
 resident operations; no legacy registry is a fallback. Existing real-BEAM ETS
 differentials remain the compatibility authority.
 
+Binary-info traversal validates opaque Resource leaves through the retained
+manifest and ignores them as non-binary allocations. It neither clones nor
+closes their handles. The real `resource_table_diagnostics` fixture checks
+raw-file descriptor use after the diagnostic and after table deletion against
+pinned OTP.
+
 ## Dependencies and verification
 
 The crate depends on canonical identities in `erly-symbols` and selected term

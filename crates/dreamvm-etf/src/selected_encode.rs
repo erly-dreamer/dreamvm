@@ -1377,6 +1377,9 @@ impl OwnedTermBoundedVisitor for SelectedEtfChunkVisitor {
 
     fn visit(&mut self, event: OwnedTermBoundedVisitEvent) -> Result<(), Self::Error> {
         match event {
+            OwnedTermBoundedVisitEvent::Resource => Err(EtfError::UnsupportedTermShape {
+                reason: "native resources are not ETF-serialisable",
+            }),
             OwnedTermBoundedVisitEvent::Small(value) => self.small_integer(value),
             OwnedTermBoundedVisitEvent::Atom(atom) => self.atom(atom),
             OwnedTermBoundedVisitEvent::Nil => self.scalar_leaf(&[TAG_NIL_EXT]),
