@@ -480,7 +480,49 @@ pub enum OwnedMessageBuildRecipe {
     },
 }
 
+// Private default-release experiment: normal builds retain literal construction.
+macro_rules! define_native_recipe_atoms {
+    ($($name:ident => $bytes:literal),* $(,)?) => {
+        mod native_recipe_atoms {
+            $(
+                #[cfg(not(test))]
+                pub(super) const $name: &[u8] = $bytes;
+                #[cfg(test)]
+                pub(super) static $name: std::sync::LazyLock<erly_symbols::Atom> =
+                    std::sync::LazyLock::new(|| {
+                        erly_symbols::Atom::from_utf8($bytes)
+                            .expect("native message recipe atom is valid UTF-8")
+                    });
+            )*
+        }
+    };
+}
+define_native_recipe_atoms! {
+    SOCKET => b"$socket",
+    ADD => b"add",
+    DELETE => b"del",
+    SELECT => b"select",
+    ABORT => b"abort",
+    INET_ASYNC => b"inet_async",
+    OK => b"ok",
+    ERROR => b"error",
+    READY_INPUT => b"ready_input",
+}
+macro_rules! native_recipe_atom {
+    ($name:ident) => {{
+        #[cfg(test)]
+        {
+            native_recipe_atoms::$name.clone()
+        }
+        #[cfg(not(test))]
+        {
+            OwnedMessageBuildRecipe::atom(native_recipe_atoms::$name)
+        }
+    }};
+}
+
 impl OwnedMessageBuildRecipe {
+    #[cfg(not(test))]
     fn atom(name: &[u8]) -> Atom {
         Atom::from_utf8(name).expect("native message recipe atom is valid UTF-8")
     }
@@ -502,14 +544,14 @@ impl OwnedMessageBuildRecipe {
         match self {
             Self::PrimTtySelect { tty, reader_token } => {
                 let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
-                    let tag = builder.atom(Self::atom(b"select"))?;
+                    let tag = builder.atom(native_recipe_atom!(SELECT))?;
                     let tty = builder.resource(tty)?;
                     let reader_token = builder.existing(
                         roots
                             .get(0)
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?;
-                    let ready_input = builder.atom(Self::atom(b"ready_input"))?;
+                    let ready_input = builder.atom(native_recipe_atom!(READY_INPUT))?;
                     let result = builder.tuple(&[tag, tty, reader_token, ready_input])?;
                     builder.select_result(result)
                 })?;
@@ -533,27 +575,27 @@ impl OwnedMessageBuildRecipe {
             }
             let result = match self {
                 Self::SocketRegistry { action, socket } => {
-                    let marker = builder.atom(Self::atom(b"$socket"))?;
-                    let action = builder.atom(Self::atom(match action {
-                        SocketRegistryAction::Add => b"add",
-                        SocketRegistryAction::Delete => b"del",
-                    }))?;
+                    let marker = builder.atom(native_recipe_atom!(SOCKET))?;
+                    let action = builder.atom(match action {
+                        SocketRegistryAction::Add => native_recipe_atom!(ADD),
+                        SocketRegistryAction::Delete => native_recipe_atom!(DELETE),
+                    })?;
                     let socket = builder.reference(socket)?;
                     let handle = builder.tuple(&[marker, socket])?;
                     builder.tuple(&[marker, action, handle])?
                 }
                 Self::SocketSelect { socket, event } => {
-                    let marker = builder.atom(Self::atom(b"$socket"))?;
+                    let marker = builder.atom(native_recipe_atom!(SOCKET))?;
                     let socket = builder.reference(socket)?;
                     let socket = builder.tuple(&[marker, socket])?;
                     let (tag, info) = match event {
                         SocketSelectEvent::Select { handle } => {
-                            let tag = builder.atom(Self::atom(b"select"))?;
+                            let tag = builder.atom(native_recipe_atom!(SELECT))?;
                             let handle = builder.reference(handle)?;
                             (tag, handle)
                         }
                         SocketSelectEvent::Abort { handle, reason } => {
-                            let tag = builder.atom(Self::atom(b"abort"))?;
+                            let tag = builder.atom(native_recipe_atom!(ABORT))?;
                             let handle = builder.reference(handle)?;
                             let reason = builder.atom(reason)?;
                             let info = builder.tuple(&[handle, reason])?;
@@ -567,17 +609,17 @@ impl OwnedMessageBuildRecipe {
                     reference,
                     result,
                 } => {
-                    let tag = builder.atom(Self::atom(b"inet_async"))?;
+                    let tag = builder.atom(native_recipe_atom!(INET_ASYNC))?;
                     let listener = builder.resource(listener)?;
                     let reference = builder.small(reference)?;
                     let (status, value) = match result {
                         InetAsyncResult::Accepted(socket) => {
-                            let status = builder.atom(Self::atom(b"ok"))?;
+                            let status = builder.atom(native_recipe_atom!(OK))?;
                             let socket = builder.resource(socket)?;
                             (status, socket)
                         }
                         InetAsyncResult::Error(reason) => {
-                            let status = builder.atom(Self::atom(b"error"))?;
+                            let status = builder.atom(native_recipe_atom!(ERROR))?;
                             let reason = builder.atom(reason)?;
                             (status, reason)
                         }
