@@ -320,7 +320,6 @@ pub fn prepare_selected_http_bin_message_plan(
     socket: &SocketIdentity,
     kind: SocketKind,
 ) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
-    let parsed = parsed.clone();
     let socket = socket.clone();
     PreparedTermBuildPlan::build(0, move |builder, roots| {
         if !roots.is_empty() {
@@ -331,13 +330,13 @@ pub fn prepare_selected_http_bin_message_plan(
             .try_reserve_exact(3)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         let mut field = 0usize;
-        while let Some(bytes) = string_field(&parsed, field) {
+        while let Some(bytes) = string_field(parsed, field) {
             fields.push(builder.binary(OwnedBinaryBytes::from_vec(bytes.to_vec()))?);
             field = field
                 .checked_add(1)
                 .ok_or(RegionSetTermBuildRejection::Capacity)?;
         }
-        let payload = selected_http_payload(builder, &parsed, &fields)?;
+        let payload = selected_http_payload(builder, parsed, &fields)?;
         let tag = selected_http_atom(
             builder,
             if matches!(kind, SocketKind::Ssl) {
@@ -492,7 +491,7 @@ impl SelectedDeferredHttpMessageBuilder {
         reductions: u32,
         final_chunk: Option<(&[u8], usize)>,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
-        let parsed = self.parsed.clone();
+        let parsed = &self.parsed;
         let socket = self.socket.clone();
         let kind = self.kind;
         let emit_passive = self.emit_passive;
@@ -524,7 +523,7 @@ impl SelectedDeferredHttpMessageBuilder {
                 }
                 fields.push(tail);
             }
-            let payload = selected_http_payload(builder, &parsed, &fields)?;
+            let payload = selected_http_payload(builder, parsed, &fields)?;
             let data_tag = selected_http_atom(
                 builder,
                 if matches!(kind, SocketKind::Ssl) {
