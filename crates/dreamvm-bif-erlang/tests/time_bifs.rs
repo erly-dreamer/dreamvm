@@ -215,8 +215,46 @@ fn universaltime_to_posixtime_rejects_year_below_1600() {
 
 #[test]
 fn published_time_offset_getters_preserve_units_in_one_vm() {
-    let harness = new_harness();
-    let offset = as_int(&call(&harness, "time_offset", &[]).unwrap());
+    let mut bifs = dreamvm_bif_erlang::BifTable::new();
+    bifs.extend_process_bif_resolver();
+    let mut scheduler =
+        dreamvm_sched::Scheduler::new(dreamvm_atom_table::AtomTable::default(), bifs)
+            .expect("qualified test VM clock");
+    let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes("fun_call_test"))
+        .expect("parse real apply wrapper");
+    let module = dreamvm_ir::lower(&repr, scheduler.arc_environment().bifs.bif_table.as_ref())
+        .expect("lower real apply wrapper");
+    let module = scheduler
+        .activate_portable_module(std::sync::Arc::new(module))
+        .expect("activate original wrapper");
+    let function = scheduler
+        .atom_table()
+        .intern("apply_local")
+        .expect("wrapper entry");
+    let mut invoke = |params: &[Term]| {
+        let args = [
+            Term::Export(erly_etf::Export {
+                module: "erlang".parse().unwrap(),
+                function: "time_offset".parse().unwrap(),
+                arity: u8::try_from(params.len()).unwrap(),
+            }),
+            Term::List {
+                elements: params.to_vec(),
+                tail: Box::new(Term::Nil),
+            },
+        ];
+        let entry = scheduler
+            .prepare_selected_direct_entry(function.clone(), &args)
+            .expect("prepare original offset call");
+        let pid = scheduler.spawn_activated_module(
+            module.clone(),
+            entry,
+            dreamvm_process::SpawnOpts::default(),
+        );
+        dreamvm_etf::owned_to_etf(scheduler.run_entry(&pid).expect("offset getter succeeds"))
+            .expect("project actual offset result")
+    };
+    let offset = as_int(&invoke(&[]));
     for (unit, divisor) in [
         ("native", 1),
         ("nanosecond", 1),
@@ -224,14 +262,13 @@ fn published_time_offset_getters_preserve_units_in_one_vm() {
         ("millisecond", 1_000_000),
         ("second", 1_000_000_000),
     ] {
-        let value = call(
-            &harness,
-            "time_offset",
-            &[Term::Atom(unit.parse().unwrap())],
-        )
-        .unwrap();
-        assert_eq!(as_int(&value), offset.div_euclid(divisor));
+        assert_eq!(
+            as_int(&invoke(&[Term::Atom(unit.parse().unwrap())])),
+            offset.div_euclid(divisor)
+        );
     }
+    assert_eq!(as_int(&invoke(&[])), offset);
+    let harness = new_harness();
     assert!(
         call(
             &harness,
@@ -240,5 +277,4 @@ fn published_time_offset_getters_preserve_units_in_one_vm() {
         )
         .is_err()
     );
-    assert_eq!(as_int(&call(&harness, "time_offset", &[]).unwrap()), offset);
 }
