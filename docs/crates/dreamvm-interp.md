@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+The native-home dictionary seam moves the original dictionary Vec directly.
+The detached owner keeps its key/value words in the complete root inventory of
+the same original heap, including collection relocation. Installation requires
+an empty interpreter dictionary and that heap's exclusive lease; the seam
+creates no copied values or independent owning terms.
+
 A local Rustler NIF marker requires its exact module generation to own loaded
 resources. Before activation it advances into the original BEAM stub, preserving
 that wrapper's exception instead of admitting a callback or faulting dispatch.

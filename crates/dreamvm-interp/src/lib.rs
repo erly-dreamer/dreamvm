@@ -20750,6 +20750,37 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     // Process-dictionary operations
     // -----------------------------------------------------------------------
 
+    /// Move this process's dictionary into its original native home.
+    ///
+    /// The caller keeps every key and value in the complete root inventory of
+    /// this same heap while the dictionary is detached. The vector transfers
+    /// custody directly; it creates no copied values or independent term owner.
+    #[doc(hidden)]
+    pub fn take_process_dictionary_for_home(&mut self) -> Vec<(ExecutionWord, ExecutionWord)> {
+        core::mem::take(&mut self.pdict)
+    }
+
+    /// Install the dictionary retained by this process's original native home.
+    ///
+    /// Every word must still belong to this same original heap, including any
+    /// relocation applied by collection while the native home holds its roots.
+    /// The caller moves the complete vector under that heap's exclusive lease.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this interpreter already owns a dictionary.
+    #[doc(hidden)]
+    pub fn install_process_dictionary_for_home(
+        &mut self,
+        dictionary: Vec<(ExecutionWord, ExecutionWord)>,
+    ) {
+        assert!(
+            self.pdict.is_empty(),
+            "a home handoff installs into an empty dictionary"
+        );
+        self.pdict = dictionary;
+    }
+
     fn process_dictionary_exact_equal(
         terms: &dreamvm_process::ProcessTermContext<'_>,
         left: ProcessWord,
