@@ -41,6 +41,8 @@ in [`../experiments/`](../experiments/README.md).
 - [Cold-slot headroom in a compiler rebuild, 2026-10-14](cold-slot-headroom-compiler-2026-10-14.md)
 
 - [Compiler construction refusals, 2026-10-14](compiler-construction-census-2026-10-14.md)
+- [Port profile journal hint rejections, 2026-10-14](resources-port-profile-hints-2026-10-14.md)
+
 - [Lifecycle wake epilogue qualification, 2026-10-14](resources-lifecycle-wake-2026-10-14.md)
 
 - [Linux clock owner and proposal layout, 2026-10-14](timer-linux-drift-layout-2026-10-14.md)
