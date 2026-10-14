@@ -2116,6 +2116,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
+ "hashbrown 0.17.1",
  "rustix",
  "windows-sys 0.61.2",
 ]
