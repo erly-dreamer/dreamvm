@@ -343,6 +343,9 @@ holder. A missing module uses the ordinary scheduler autoload and instruction
 retry, before any monitor effect can publish. Failed autoload consumes the
 existing refusal hint instead of retrying indefinitely. Flush settlement keeps
 OTP's receive body as its single selective-message authority.
+Preflight identifies the already selected process-BIF declaration by its slot.
+Flush availability uses canonical protocol atoms and borrowed activated-module
+metadata, without constructing temporary dispatch ownership for the probe.
 
 Configuration-FD calls retain their existing call owner in lazily allocated
 storage. Its allocation is admitted fallibly before publishing the request or

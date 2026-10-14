@@ -77593,11 +77593,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // OTP demonitor traps to this preloaded receive body. Resolve it before
         // reserving the call holder, so an autoload retry cannot repeat an effect.
         let demonitor = self.proc_ctx.as_ref().is_some_and(|ctx| {
-            let table = ctx.process_bif_table;
-            table
-                .lookup("erlang", "demonitor", 2)
-                .and_then(|index| table.selected_index(index))
-                == Some(bif)
+            ctx.process_bif_table.entry_view(bif.slot()).is_some_and(|entry| {
+                entry.module == "erlang"
+                    && entry.function == "demonitor"
+                    && entry.arity == 2
+                    && entry.visibility == dreamvm_bif_traits::BifVisibility::Public
+            })
         });
         let needs_flush = demonitor
             && (|| {
@@ -77656,7 +77657,8 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             })()
             .unwrap_or(false);
         if needs_flush {
-            let module = AtomIndex::pack(Atom::known("erts_internal"), 0, 0);
+            let module = dreamvm_term::atom_registry::intern("erts_internal");
+            let function = dreamvm_term::atom_registry::intern("flush_monitor_messages");
             let target = self
                 .proc_ctx
                 .as_ref()
@@ -77664,9 +77666,9 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .or(self.process.module_table.as_ref())
                 .and_then(|modules| modules.get(&module));
             let ready = target.is_some_and(|target| {
-                ExecutionModuleOwner::activated(Arc::clone(target))
-                    .dispatch_borrow()
-                    .resolve_exported_function(&Atom::known("flush_monitor_messages"), 3)
+                target
+                    .module()
+                    .resolve_exported_function(function.atom(), 3)
                     .is_some()
             });
             if !ready {
