@@ -47,6 +47,13 @@ seconds versus 0.71 historically; its sampled semantic-source preparation
 motivates a compound-comparison investigation. The earlier spike table above
 remains evidence for its own frozen source.
 
+The subsequent [paired comparison](runs/rooted-semantic-slices-2026-10-14.md)
+selects bounded source-pair lending. On the unchanged ETF roundtrip, task CPU
+falls 14.55 percent and instructions 10.66 percent beyond the A/A noise;
+peak RSS ranges overlap. The selected production path removes the private
+feature and obsolete probing. This is an attributed local improvement, not
+historical recovery or a refresh of the other rows.
+
 The same record measures Async and Thread same-pid apply inside the original
 Rust process: warm MFA means are about 23 to 26 microseconds, and queued send
 plus selective receive about 70 microseconds. These timings exclude VM startup

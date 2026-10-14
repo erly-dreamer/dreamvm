@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Rooted semantic pairs: complete ETF comparison, 2026-10-14](rooted-semantic-slices-2026-10-14.md)
+
 - [Runtime delivery: same-pid costs and historical screen, 2026-10-14](runtime-delivery-screen-2026-10-14.md)
 
 - [Scalar comparison preparation in persistent-term operations, 2026-10-14](scalar-root-preparation-2026-10-14.md)
