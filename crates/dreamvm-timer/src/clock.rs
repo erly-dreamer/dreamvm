@@ -14,7 +14,7 @@ type StateWriteGuard<'a> = std::sync::MutexGuard<'a, State>;
 #[cfg(test)]
 type StateWriteGuard<'a> = std::sync::RwLockWriteGuard<'a, State>;
 #[cfg(all(test, unix))]
-const SPLIT_HOST_SAMPLING: bool = false;
+const SPLIT_HOST_SAMPLING: bool = true;
 
 const SECOND: i64 = 1_000_000_000;
 const SHORT: i64 = 15 * SECOND;
@@ -938,6 +938,10 @@ fn host_resolution() -> Result<i64, ClockError> {
 #[cfg(test)]
 #[path = "clock_perf.rs"]
 mod perf;
+
+#[cfg(test)]
+#[path = "clock_writer_perf.rs"]
+mod writer_perf;
 
 #[cfg(test)]
 mod tests {
