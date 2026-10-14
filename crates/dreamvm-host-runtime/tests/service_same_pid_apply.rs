@@ -337,7 +337,7 @@ impl HandleCall<Calls> for UncaughtService {
     }
 }
 impl TypedGenServer for UncaughtService {
-    type Calls = Calls;
+    type Calls = dreamvm_host_runtime::calls![Calls, Wait];
     type Cast = NoMessage;
     type Info = NoMessage;
     fn terminate(self, reason: OwnedTerm, _: &mut ServiceContext<'_>) {
@@ -382,4 +382,93 @@ fn uncaught_service_apply_retires_continuation_without_reply_or_resume() {
     assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
     assert_eq!(state_drops.load(Ordering::SeqCst), 1);
     assert!(termination.try_recv().is_err());
+}
+
+impl HandleCall<Wait> for UncaughtService {
+    fn handle_call(&mut self, _: Wait, _: &mut ServiceContext<'_>) -> TypedCallReply<Pid, Self> {
+        let witness = DropWitness(self.continuation_drops.clone());
+        let resumes = self.resumes.clone();
+        TypedCallReply::<_, Self>::apply(
+            atom("convergence_apply_identity"),
+            atom("receiving_fun"),
+            vec![],
+            move |_, result, _| {
+                TypedCallReply::<_, Self>::apply_fun(
+                    result.unwrap(),
+                    vec![],
+                    move |_, result, _| {
+                        drop(witness);
+                        resumes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        TypedCallReply::Reply(decode_owned(result.unwrap()))
+                    },
+                )
+            },
+        )
+    }
+}
+
+#[test]
+fn untrappable_kill_retires_suspended_service_without_terminate_or_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = runtime();
+    let continuation_drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let state_drops = Arc::new(AtomicUsize::new(0));
+    let (terminated, termination) = std::sync::mpsc::channel();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed({
+            let continuation_drops = continuation_drops.clone();
+            let resumes = resumes.clone();
+            let state_drops = state_drops.clone();
+            move || UncaughtService {
+                continuation_drops: continuation_drops.clone(),
+                resumes: resumes.clone(),
+                state_drop: DropWitness(state_drops.clone()),
+                terminated: terminated.clone(),
+            }
+        }))
+        .unwrap();
+    let calling = service.clone();
+    let waiting = std::thread::spawn(move || calling.call_blocking(Wait, TIMEOUT));
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let summary = service.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "applied receive did not start: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+    let target = service.pid().clone();
+    runtime
+        .node()
+        .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::async_task(
+            move |mut context| async move {
+                context
+                    .exit(target, OwnedTerm::portable_atom(atom("kill")))
+                    .await
+                    .unwrap();
+                Ok(())
+            },
+        ))
+        .unwrap();
+    assert!(waiting.join().unwrap().is_err());
+    while state_drops.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original service state was not retired"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(state_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
+    assert!(
+        termination.try_recv().is_err(),
+        "untrappable kill invoked terminate"
+    );
 }
