@@ -110,6 +110,42 @@ when a result was published concurrently. This also applies to racing the call
 in `select!`. Admission errors preserve the caller. See
 [Process homes](../reference/rust-sdk/process-homes.md) for the full contract.
 
+## Call a service as your Rust process
+
+Use `ctx.call(destination, request, timeout).await` from an Async body when
+registry lookup and the service request must use your process's pid and
+dictionary. The request implements `Request` and `Encode`; its associated
+`Reply` is decoded for you. A Thread body uses the same call without `.await`.
+
+```rust
+let count = ctx.call(service_pid, GetCount, Duration::from_secs(1)).await?;
+```
+
+Destinations are encoded as ordinary BEAM values: a pid, a registered-name
+atom, or a `{via, Module, Name}` tuple. DREAM runs `gen_server:call/3` under the
+original caller. A `via` resolver therefore reads that caller's dictionary
+and can send to its mailbox. Unrelated queued messages remain unread.
+Configure an ordinary OTP code path or bundle that includes `gen_server` and
+its helpers.
+
+The [calling-beam example](../../examples/calling-beam/) includes the complete
+`GetCount` request and service.
+
+The timeout bounds the BEAM reply wait after registry resolution. It does not
+bound arbitrary registry code. Expired reply aliases reject late replies;
+the target service keeps running. Calling yourself follows BEAM's
+`calling_self` exception. Caught BEAM failures return `CallError::Apply` with
+their exact class, reason and stacktrace; reply conversion failures retain the
+usual decode error. Dropping a dispatched call future terminates the caller,
+just as dropping a dispatched apply does. A runtime without BEAM execution
+returns `CallError::Apply(ProcessApplyError::Unavailable)`.
+
+Service callbacks use `TypedCallReply::call` or `TypedAction::call` with a
+state-aware one-shot continuation. Raw `CallReply::call` and `Action::call`
+consume and return their state. These forms preserve callback serialization
+and the original reply capability. `ServiceInitContext::call` performs the
+same operation before initialization returns its state.
+
 ## Call BEAM while keeping service state exclusive
 
 A typed call handler returns an apply action to suspend its callback and run
@@ -157,7 +193,7 @@ ordering even when the current callback suspends for BEAM. State factories do
 not receive a process context. Use the typed `started` callback or a raw init
 continue instruction for work that requires the admitted service pid.
 
-A service apply uses the loaded-target and owned-result rules above. Caller
+A service apply uses the ordinary target-loading and owned-result rules above. Caller
 timeout or cancellation closes the caller's reply alias without interrupting
 the service operation. Service exit or VM shutdown cancels it. Deferred reply
 work remains a separate choice that allows the service to handle more messages

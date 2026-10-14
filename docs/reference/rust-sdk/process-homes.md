@@ -84,6 +84,13 @@ error-handler rules; embedded runtimes require explicit code admission.
 Builtin funs need no loaded OTP wrapper. A native-only build reports
 `Unavailable` to the continuation.
 
+The action's `call` constructor runs ordinary `gen_server:call/3` under the
+service's pid and passes its typed reply or `CallError` to the same one-shot
+continuation. Registry resolution observes this service's dictionary. The
+reply timeout starts after resolution; an expired alias discards late replies
+without stopping the target. Raw actions and `ServiceInitContext::call` use
+the same process-owned request.
+
 Startup, cast, info and foreign-message callbacks return
 `TypedAction<Self>`. Its apply constructors use the same state and fresh-context
 contract without promising a call reply. A continuation can return
@@ -138,7 +145,8 @@ let worker = node.spawn_process_blocking(spec)?;
 ```
 
 Mailbox receive is an ordinary await and does not occupy the VM scheduler.
-Use the async `Node` methods from this home. `AsyncCtx::recv_timeout` adds a
+Use `AsyncCtx::call` for a typed service request under the original process;
+use `Node::call` for an externally initiated request. `AsyncCtx::recv_timeout` adds a
 deadline selected by the resident mailbox owner. `probe().await` inspects
 eligible queued work without waiting for another arrival. Both can take several
 bounded owner turns to detach a large message.

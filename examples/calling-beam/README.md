@@ -6,7 +6,8 @@ It walks through four things in order:
 1. calling library functions that already exist in the runtime;
 2. calling a module of your own through a typed import, so the call site has an
    ordinary Rust signature;
-3. making that same call from each of the three Rust process homes;
+3. making that same call from each of the three Rust process homes, then
+   using `AsyncCtx::call` for a typed service request under the original pid;
 4. seeing what each kind of failure looks like as a typed Rust value.
 
 The `Enum.join/2` call combines a Rust list and a string separator using
@@ -18,6 +19,12 @@ in bounded slices without borrowing a process heap.
 Rust function while Async and Thread callers keep their original pid, mailbox
 and dictionary. Most real applications do both; it and
 [embedded Elixir](../embedded-elixir/) show the round trip.
+
+The process-owned service call runs ordinary OTP `gen_server:call/3` using
+this example's OTP code path. Its timeout bounds reply waiting after registry
+resolution. Late replies to an expired alias are discarded, and the target
+service keeps running. Dropping a dispatched call future terminates its
+caller. Thread bodies use the same context method without `.await`.
 
 ## Run it
 

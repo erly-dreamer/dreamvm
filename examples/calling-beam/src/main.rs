@@ -267,6 +267,48 @@ fn call_from_every_process_home(node: &Node, expected: Total) -> Result<(), Erro
     Ok(())
 }
 
+#[derive(Decode, Encode, Request)]
+#[term(tuple)]
+#[reply(u64)]
+struct GetCount;
+
+struct Counter;
+impl HandleCall<GetCount> for Counter {
+    fn handle_call(
+        &mut self,
+        _: GetCount,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        TypedCallReply::Reply(42)
+    }
+}
+impl TypedGenServer for Counter {
+    type Calls = GetCount;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+
+/// Registry resolution and the request run under the original Rust process.
+fn call_service_as_process(node: &Node) -> Result<(), Error> {
+    let service = node.spawn_service_blocking(ServiceSpec::typed(|| Counter))?;
+    let target = service.pid().clone();
+    let (done, completed) = mpsc::channel();
+    let process =
+        node.spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+            let reply = ctx
+                .call(target, GetCount, scaled(CALL_TIMEOUT))
+                .await
+                .map_err(|error| SelectedNativeExitSource::shutdown(error.to_string()))?;
+            done.send((ctx.self_pid(), reply)).ok();
+            Ok(())
+        }))?;
+    let (caller, count) = completed.recv_timeout(scaled(REPLY_TIMEOUT))?;
+    assert_eq!(&caller, process.pid());
+    assert_eq!(count, 42);
+    println!("   process service call = {count}, same pid = true");
+    Ok(())
+}
+
 /// Section 4: every way the call itself can fail, as a typed Rust value.
 ///
 /// Each BEAM call runs in its own throwaway process, so none of these take
@@ -330,6 +372,7 @@ fn run() -> Result<ShutdownOutcome, Error> {
     call_library_functions(node)?;
     let total = call_your_own_module(node)?;
     call_from_every_process_home(node, total)?;
+    call_service_as_process(node)?;
     see_what_failure_looks_like(node)?;
 
     Ok(vm.stop_blocking())
@@ -344,4 +387,17 @@ fn main() -> Result<(), Error> {
     }
     println!("shutdown: {shutdown:?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn process_owned_typed_call_uses_the_public_runtime_and_otp_path() {
+        let otp_root = required_root("DREAM_OTP_ROOT").unwrap();
+        let vm = Vm::start_blocking(VmConfig::new().library_dir(otp_root.join("lib"))).unwrap();
+        call_service_as_process(vm.node()).unwrap();
+        let _ = vm.stop_blocking();
+    }
 }
