@@ -1,5 +1,12 @@
 # dreamvm-bif-erlang
 
+Equality BIFs finish synchronously only for a validated Small/Float/Atom/Nil
+pair. That terminal records one semantic pair reduction through the original
+NativeCall receipt. Compound, bignum, binary, resource and fun values use the
+existing rooted comparison continuation with bounded semantic slices, including
+shared-word inputs. Whole-graph lexical equality does not establish scheduler
+fairness; map-key equivalence still requires the exact key relation.
+
 Selected loader preparation allocates its copied BEAM image, parsed metadata,
 and prepared-code registry metadata in the current VM's Code accounting
 category. Canonical atom interning retains its nested Atom category. Imported

@@ -366,6 +366,39 @@ fn stop_gc_requester(scheduler: &mut Scheduler, requester: &dreamvm_term::Pid) {
     panic!("comparison GC requester exceeded its cleanup budget")
 }
 
+#[test]
+fn selected_numeric_equality_preserves_small_float_precision() {
+    // OTP 29.0.5 returns {false,false}, {true,false}, {false,false},
+    // {true,false} for the equivalent/exact comparisons below.
+    let (mut scheduler, owner) = scenario();
+    for (integer, float, equivalent) in [
+        (9_007_199_254_740_993_i64, 9_007_199_254_740_992.0, false),
+        (9_007_199_254_740_992, 9_007_199_254_740_992.0, true),
+        (-9_007_199_254_740_993, -9_007_199_254_740_992.0, false),
+        (-9_007_199_254_740_992, -9_007_199_254_740_992.0, true),
+    ] {
+        let integer = EtfTerm::BigInt(erly_etf::BigInt {
+            sign: if integer < 0 {
+                erly_etf::Sign::Negative
+            } else {
+                erly_etf::Sign::Positive
+            },
+            digits: integer.unsigned_abs().to_le_bytes().to_vec(),
+        });
+        let arguments = vec![integer, etf_float(float)];
+        assert_eq!(
+            run_selected_bool(&mut scheduler, &owner, "eq", arguments.clone()),
+            equivalent,
+        );
+        assert!(!run_selected_bool(
+            &mut scheduler,
+            &owner,
+            "exact_eq",
+            arguments
+        ));
+    }
+}
+
 #[cfg(feature = "test-observability")]
 #[test]
 fn selected_nested_hybrid_comparison_accounts_semantic_slice_receipts() {

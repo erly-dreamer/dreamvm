@@ -11,7 +11,8 @@
 
 use std::cmp::Ordering;
 
-use dreamvm_bif_traits::{BifArgs, NativeCall};
+use dreamvm_bif_traits::{BifArgs, NativeCall, TermRef};
+use dreamvm_term::LexicalTermClass;
 
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep,
@@ -203,6 +204,30 @@ pub(crate) fn start_exact_order() -> YieldingBifStart {
     start_comparison(ComparisonOperator::ExactOrder)
 }
 
+// A validated scalar pair completes one semantic step. Compound values use
+// the rooted, reduction-bounded continuation, including shared-word inputs.
+fn bounded_equality(args: BifArgs<'_>, operator: ComparisonOperator) -> Option<bool> {
+    args.with_term_ref_pair(0, 1, |left, right| {
+        let scalar = |value: TermRef<'_>| {
+            value.as_small().is_some()
+                || matches!(
+                    value.class(),
+                    Ok(LexicalTermClass::Float | LexicalTermClass::Atom | LexicalTermClass::Nil)
+                )
+        };
+        if !scalar(left) || !scalar(right) {
+            return Ok(None);
+        }
+        match operator {
+            ComparisonOperator::EquivalentEq => left.equivalent_equal(right).map(Some),
+            ComparisonOperator::ExactEq => left.exact_equal(right).map(Some),
+            _ => Ok(None),
+        }
+    })
+    .ok()?
+    .ok()?
+}
+
 #[dreamvm_bif_macro::bif(
     module = "erlang",
     name = "==",
@@ -214,14 +239,11 @@ pub fn bif_eq_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    // Audit spike: use the existing nonmoving semantic reader to measure the
-    // cost of per-descendant roots and scheduler resumptions. This does not
-    // qualify long-operation fairness or continuation reduction accounting.
-    if let Ok(Ok(equal)) = args.with_term_ref_pair(0, 1, |left, right| left.equivalent_equal(right))
-    {
+    if let Some(equal) = bounded_equality(args, ComparisonOperator::EquivalentEq) {
+        call.charge_extra_reductions(1);
         return call
             .return_bool(args, equal)
-            .expect("the audit comparison installs one canonical boolean");
+            .expect("one bounded semantic pair installs its boolean");
     }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
         ComparisonOperator::EquivalentEq,
@@ -239,12 +261,11 @@ pub fn bif_exact_eq_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    // See the equivalent-equality spike above. Both inputs remain rooted in
-    // the original process throughout this immutable loan.
-    if let Ok(Ok(equal)) = args.with_term_ref_pair(0, 1, |left, right| left.exact_equal(right)) {
+    if let Some(equal) = bounded_equality(args, ComparisonOperator::ExactEq) {
+        call.charge_extra_reductions(1);
         return call
             .return_bool(args, equal)
-            .expect("the audit comparison installs one canonical boolean");
+            .expect("one bounded semantic pair installs its boolean");
     }
     dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_comparison(
         ComparisonOperator::ExactEq,
