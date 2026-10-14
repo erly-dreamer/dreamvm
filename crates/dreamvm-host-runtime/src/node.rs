@@ -1299,6 +1299,13 @@ impl Encode for ProcessHandle {
 pub struct NodeDest(NodeDestRepr);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(
+    not(feature = "beam"),
+    expect(
+        clippy::large_enum_variant,
+        reason = "keep scoped process destinations inline without allocating each address"
+    )
+)]
 enum NodeDestRepr {
     Process(ProcessHandle),
     LocalName(Atom),
