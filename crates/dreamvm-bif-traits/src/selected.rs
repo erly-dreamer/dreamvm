@@ -1994,6 +1994,13 @@ pub trait NativeCallBackend {
     fn install_prepared_return_atom(&mut self, _value: Atom) -> bool {
         false
     }
+    /// Stage the same fixed atom by consuming its already prepared owner.
+    ///
+    /// Backends may reuse that owner after checking the borrowed identity. The
+    /// default retains the owned installer and never stores the borrowed view.
+    fn install_prepared_return_atom_ref(&mut self, value: &Atom) -> bool {
+        self.install_prepared_return_atom(value.clone())
+    }
     /// Stage one destination-scoped semantic build plan.
     ///
     /// An error leaves the terminal slot and both root cohorts unchanged.
@@ -2320,6 +2327,32 @@ impl<'call> NativeCall<'call> {
             return Err(NativeCallInstallRejection::ForeignCall);
         }
         if !self.backend.install_prepared_return_atom(value) {
+            return Err(NativeCallInstallRejection::BackendInvariant);
+        }
+        self.terminal_installed = true;
+        Ok(NativeOutcome::Return(InstalledReturn {
+            _brand: PhantomData,
+        }))
+    }
+
+    /// Return a fixed atom through an owner prepared before body entry.
+    ///
+    /// The backend checks the borrowed identity and may consume its existing
+    /// owner. It never retains this reference. Ordinary backends clone the atom
+    /// through their existing owned installer.
+    ///
+    /// # Errors
+    /// Rejects a foreign call, an installed terminal or absent atom preparation.
+    pub fn return_prepared_atom_ref(
+        &mut self,
+        args: BifArgs<'call>,
+        value: &Atom,
+    ) -> Result<NativeOutcome<'call>, NativeCallInstallRejection> {
+        self.begin_terminal()?;
+        if !core::ptr::eq(self.brand, args.scope.brand) {
+            return Err(NativeCallInstallRejection::ForeignCall);
+        }
+        if !self.backend.install_prepared_return_atom_ref(value) {
             return Err(NativeCallInstallRejection::BackendInvariant);
         }
         self.terminal_installed = true;

@@ -10,6 +10,12 @@ body receives `NativeCall<'call>` and `BifArgs<'call>`, and returns
 result from outliving the call. The crate contains no process heap, scheduler,
 or BIF implementation.
 
+`NativeCall::return_prepared_atom_ref` checks the same call brand and terminal
+preflight as the owned fixed-atom return. Its backend may consume an already
+prepared owner after validating the borrowed identity. The default clones into
+the original owned installer. The borrowed reference never becomes a result
+or retained call owner.
+
 The ordinary BIF inventory contains only this selected callback form. The
 old owning `Term` and `Exception` callback, `Env` and `BifProcess` callback
 registries, and native-spawn environment forwarder are retired. Process

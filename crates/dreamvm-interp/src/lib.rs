@@ -8687,6 +8687,18 @@ impl NativeCallBackend for ResidentStatelessBifCallBackend<'_> {
         true
     }
 
+    fn install_prepared_return_atom_ref(&mut self, value: &erly_symbols::Atom) -> bool {
+        if self.prepared_fixed_atom.as_ref() != Some(value) || self.terminal.is_some() {
+            return false;
+        }
+        let atom = self
+            .prepared_fixed_atom
+            .take()
+            .expect("the exact fixed atom is prepared");
+        self.terminal = Some(ResidentStatelessBifStagedTerminal::ReturnAtom(atom));
+        true
+    }
+
     fn install_return_build(
         &mut self,
         arguments: &[usize],

@@ -64,8 +64,12 @@ use erly_symbols::Atom;
 // Reuse the immutable fixed return identity instead of allocating its name
 // for every mutation. This contains no VM or counter resource state.
 fn ok_atom() -> Atom {
+    ok_atom_ref().clone()
+}
+
+fn ok_atom_ref() -> &'static Atom {
     static OK: OnceLock<Atom> = OnceLock::new();
-    OK.get_or_init(|| Atom::known("ok")).clone()
+    OK.get_or_init(|| Atom::known("ok"))
 }
 
 #[cfg(feature = "test-observability")]
@@ -742,7 +746,7 @@ pub fn try_dispatch_prepared_counters_add_effect<'call, 'scope>(
         None
     };
 
-    let outcome = match call.return_prepared_atom(args, ok_atom()) {
+    let outcome = match call.return_prepared_atom_ref(args, ok_atom_ref()) {
         Ok(outcome) => outcome,
         Err(_) => {
             return PreparedCountersAddAttempt::StagedFailure(selected_exception(

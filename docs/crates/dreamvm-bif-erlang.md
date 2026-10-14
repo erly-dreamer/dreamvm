@@ -63,6 +63,12 @@ construction, rather than allocating an atom name for every update. That
 identity contains no VM, counter allocation or term ownership. Fixed-result
 admission, canonical argument validation and the update remain unchanged.
 
+The prepared counters effect borrows that immutable `ok` identity when asking
+the original NativeCall backend to stage its prepared atom. The backend may
+consume its existing exact owner instead of cloning a globally shared atom for
+each effect. Ordinary counter bodies keep the owned return route; all mutations
+still stage their result before updating a cell.
+
 Selected trace-info readback admits session-pin storage before upgrading any
 custom handle. Every successful upgrade remains in the original stateless
 retirement cohort through the registry snapshot, then retires after its

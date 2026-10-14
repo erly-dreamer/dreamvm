@@ -6,6 +6,12 @@ the original early word check and later atom validation. The observation ends
 with the reader before publication, suspension or collection. Provider,
 visibility, cost, budget, result staging and the atomic effect stay fresh.
 
+The same reader can carry its original fixed-atom owner through call preparation
+and the existing `ReturnAtom` terminal, then reuse that owner after exact return
+validation. The backend consumes its prepared owner only after checking the
+borrowed identity. Failures retain ordinary retirement; no borrowed terminal
+or new root shape is introduced. The owner retires with the reader.
+
 The uninterrupted native reader may reuse one successful canonical argument-
 forwarding shape for the same exact original word pair. Its immutable heap
 loan excludes movement and graph-edge mutation. Provider identity and reduction

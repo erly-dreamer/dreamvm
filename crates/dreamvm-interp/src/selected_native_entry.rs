@@ -2534,6 +2534,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     binary: std::cell::RefCell::new(None),
                     forwarding_shape: std::cell::Cell::new(None),
                     fixed_counter_result: std::cell::Cell::new(None),
+                    fixed_counter_atom: std::cell::RefCell::new(None),
                     counter: std::cell::RefCell::new((
                         None,
                         NativePreparedCountersAddScope {
@@ -2943,6 +2944,7 @@ pub struct NativeLocalCallReader<'reader, 'owner, 'effect, P: SchedulingPolicy> 
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
     forwarding_shape: std::cell::Cell<Option<([ProcessWord; 2], usize)>>,
     fixed_counter_result: std::cell::Cell<Option<(ProcessWord, &'static erly_symbols::Atom)>>,
+    fixed_counter_atom: std::cell::RefCell<Option<erly_symbols::Atom>>,
     counter: std::cell::RefCell<(
         Option<[ProcessWord; 3]>,
         NativePreparedCountersAddScope<'effect>,
@@ -3289,6 +3291,8 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
         let mut remaining = reductions;
         let mut incident = None;
         let mut retirement = Vec::new();
+        let mut atom_owner = self.fixed_counter_atom.borrow_mut();
+        let prepared_atom = atom_owner.take().unwrap_or_else(|| atom.clone());
         let invocation = {
             let backend = DirectProcessBifTermBackend {
                 arguments: &words,
@@ -3302,7 +3306,7 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
                 &mut remaining,
                 &backend,
                 table,
-                Some(atom.clone()),
+                Some(prepared_atom),
                 Some(prepared_scope),
             )
         }
@@ -3317,7 +3321,10 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
             ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(returned),
                 retained_pins,
-            } if &returned == atom && retained_pins.is_empty() => Ok(Some(remaining)),
+            } if &returned == atom && retained_pins.is_empty() => {
+                *atom_owner = Some(returned);
+                Ok(Some(remaining))
+            }
             ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::Exception { value: None, .. },
                 retained_pins,
