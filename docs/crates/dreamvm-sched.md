@@ -2345,7 +2345,9 @@ route. A capacity refusal keeps the exact HostOp at the FIFO head and ends that
 drain pass so it cannot spin or overtake later ingress.
 
 Selected native signal drains retain each converting exit, DOWN, or alias
-signal at its arrival marker while its owner builds the mailbox term. The
+signal at its arrival marker. An alias transfers its existing resident payload
+and token roots directly into the original Inbox reservation after ordered
+receiver validation. Converting exits and DOWN signals build the mailbox term. The
 ProcessHeap commit admits the complete process word inventory beside exact
 ProcessState, Store, and native host or fiber proofs. A refused build keeps
 the original signal for retry; a committed message retires that source before

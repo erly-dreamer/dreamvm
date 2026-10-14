@@ -6523,26 +6523,9 @@ impl Process {
                 .map_err(|_| ())?;
                 (root_count, plan)
             }
-            ResidentSignalFoldSnapshot::AliasMessage { .. } => {
-                let root_count =
-                    self.with_resident_signal_fold(request, |signal| match signal {
-                        Signal::AliasMsg { token, .. } => {
-                            1 + usize::from(matches!(token, ResidentInboxMsgToken::Token(_)))
-                        }
-                        _ => unreachable!(),
-                    })?;
-                let plan = PreparedTermBuildPlan::build(root_count, |builder, roots| {
-                    let message = builder.existing(
-                        roots
-                            .get(0)
-                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-                    )?;
-                    let output = builder.tuple(&[message])?;
-                    builder.select_result(output)
-                })
-                .map_err(|_| ())?;
-                (root_count, plan)
-            }
+            // Alias payloads already belong to this resident. Their ordered
+            // receiver terminal transfers the original roots without a build.
+            ResidentSignalFoldSnapshot::AliasMessage { .. } => return Err(()),
         };
         Ok(ResidentSignalFoldMessagePlan { plan, root_count })
     }
@@ -6606,6 +6589,30 @@ impl Process {
             root_count,
             monitor_ref,
         )
+    }
+
+    /// Convert an already resident alias payload after receiver validation.
+    ///
+    /// The caller checks alias liveness and reply policy in signal order. This
+    /// operation retains the exact fold placeholder and publication credit,
+    /// and moves its existing payload and token roots without building a term.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "the existing resident capability contract exposes admission or state refusal without allocating an error owner"
+    )]
+    pub fn publish_resident_alias_signal_fold(
+        &mut self,
+        request: ResidentSignalFoldRequest,
+        priority: bool,
+    ) -> Result<(), ()> {
+        let message = self.with_resident_signal_fold(request, |signal| match signal {
+            Signal::AliasMsg { msg, .. } => Ok(msg.word()),
+            _ => Err(()),
+        })??;
+        let publication = self.reserve_resident_signal_fold_publication(request, priority, None)?;
+        self.publish_resident_signal_fold(request, publication, message);
+        Ok(())
     }
 
     /// Cancel one unchanged message terminal reservation.

@@ -7,6 +7,12 @@ custody. The receiver still checks alias liveness and priority in signal order.
 The borrowed Inbox retains its empty arrival frontier and exact publication
 snapshot until copy and publication finish; refusal leaves no signal visible.
 
+An alias fold transfers its already resident payload and token roots into the
+original Inbox message reservation. The caller retains the ordered alias
+liveness, reply-demonitor and priority checks. No temporary tuple or heap build
+is needed for this holder change; refusal keeps the exact signal placeholder
+and roots available for retry.
+
 Successful interpreter instructions select one pending owner-local action
 through the original resident backend. The selection consumes self-GC before
 system-task yield before self-signal drain, leaving later requests pending.

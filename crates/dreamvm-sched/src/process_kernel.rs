@@ -87610,7 +87610,16 @@ impl ProcessKernel {
                     Err(()) => return SelectedSignalFoldService::Retry,
                 };
                 let priority = priority && self.state().is_priority_alias(&alias);
-                match self.drive_selected_signal_fold_message(pid, request, priority, None) {
+                let outcome = match self.with_resident_mut(pid, |process| {
+                    process.publish_resident_alias_signal_fold(request, priority)
+                }) {
+                    Some(Ok(())) => ResidentSignalFoldSliceOutcome::Installed {
+                        retirement_incident: false,
+                    },
+                    Some(Err(())) => ResidentSignalFoldSliceOutcome::Retry,
+                    None => ResidentSignalFoldSliceOutcome::Absent,
+                };
+                match outcome {
                     ResidentSignalFoldSliceOutcome::Absent
                     | ResidentSignalFoldSliceOutcome::Retry => SelectedSignalFoldService::Retry,
                     ResidentSignalFoldSliceOutcome::Installed {
