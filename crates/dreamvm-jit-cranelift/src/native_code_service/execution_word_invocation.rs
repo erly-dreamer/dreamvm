@@ -919,26 +919,27 @@ fn execute(
         initial.parent_count as u64,
     ];
     let (status, original_x, original_y, original_metadata) = loan.with_read_scope(|reader| {
+        let mut inputs = IntegerEntryInputs::new(
+            reader.code_epoch(),
+            &mut scratch.x,
+            &mut scratch.y,
+            &mut scratch.parents,
+            &mut scratch.metadata,
+            initial.reductions,
+            initial.observed_epoch,
+            initial.resume,
+            initial.parent_count,
+        )
+        .ok_or(())?;
         loop {
-            let original_x = scratch.x;
-            let original_y = scratch.y;
-            let original_metadata = scratch.metadata;
+            let (original_x, original_y, original_metadata) = {
+                let (x, y, _, metadata) = inputs.banks_mut();
+                (*x, *y, *metadata)
+            };
             let status = {
-                let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
-                let selector = scratch.metadata[2];
-                let parents = usize::try_from(scratch.metadata[3]).map_err(|_| ())?;
-                let mut inputs = IntegerEntryInputs::new(
-                    reader.code_epoch(),
-                    &mut scratch.x,
-                    &mut scratch.y,
-                    &mut scratch.parents,
-                    &mut scratch.metadata,
-                    reductions,
-                    initial.observed_epoch,
-                    selector,
-                    parents,
-                )
-                .ok_or(())?;
+                if !inputs.refresh() {
+                    return Err(());
+                }
                 let (runtime, code, frame) = inputs.contexts();
                 // SAFETY: the sole loader sealed this exact nonempty role7 definition
                 // and its closed local SystemV body. The exact generation binding and
@@ -953,15 +954,16 @@ fn execute(
             };
             #[cfg(test)]
             observation::record(module.metadata.source_identity, initial.resume != 0, status);
-            let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
-            if reductions > initial.reductions || scratch.metadata[1] != initial.observed_epoch {
+            let (x, _, parents, metadata) = inputs.banks_mut();
+            let reductions = i32::try_from(metadata[0] as i64).map_err(|_| ())?;
+            if reductions > initial.reductions || metadata[1] != initial.observed_epoch {
                 return Err(());
             }
-            let active = u32::try_from(scratch.metadata[3]).map_err(|_| ())?;
+            let active = u32::try_from(metadata[3]).map_err(|_| ())?;
             packet
-                .verify_parent_records(&scratch.parents, active, capacity as u32)
+                .verify_parent_records(parents, active, capacity as u32)
                 .map_err(|_| ())?;
-            let source_selector = scratch.metadata[2];
+            let source_selector = metadata[2];
             if status == 3
                 && let Some(calls) = scalar_calls
                 && calls.epoch == initial.observed_epoch
@@ -976,7 +978,7 @@ fn execute(
             {
                 if let ProjectedCallOperation::Binary { source } = &call.operation {
                     let mut bank = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
-                    for (slot, word) in bank.iter_mut().zip(scratch.x) {
+                    for (slot, word) in bank.iter_mut().zip(*x) {
                         *slot = decode(word)?;
                     }
                     if let Some(step) = reader
@@ -987,17 +989,16 @@ fn execute(
                             let Register::X(index) = register else {
                                 return Err(());
                             };
-                            scratch.x[usize::from(index)] =
-                                execution_word_proof().execution_bits(word);
+                            x[usize::from(index)] = execution_word_proof().execution_bits(word);
                         }
-                        scratch.metadata[2] = step.successor as u64 + 1;
+                        metadata[2] = step.successor as u64 + 1;
                         continue;
                     }
                 }
                 let result = match &call.operation {
                     ProjectedCallOperation::Arithmetic { op, a, b } if reductions > call.cost => {
                         if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =
-                            (decode(scratch.x[*a])?, decode(scratch.x[*b])?)
+                            (decode(x[*a])?, decode(x[*b])?)
                         {
                             use crate::compiler::InspectionIntegerOpcode as Op;
                             let value = match op {
@@ -1018,21 +1019,14 @@ fn execute(
                         }
                     }
                     ProjectedCallOperation::Forward { bif } => reader
-                        .probe_argument_forwarding(
-                            *bif,
-                            [decode(scratch.x[0])?, decode(scratch.x[1])?],
-                        )
+                        .probe_argument_forwarding(*bif, [decode(x[0])?, decode(x[1])?])
                         .map_err(|_| ())?
                         .filter(|(_, cost)| reductions > *cost)
-                        .map(|(ordinal, cost)| (Ok(scratch.x[ordinal]), cost)),
+                        .map(|(ordinal, cost)| (Ok(x[ordinal]), cost)),
                     ProjectedCallOperation::FixedCounter { bif, result } => reader
                         .try_fixed_counter_add(
                             *bif,
-                            [
-                                decode(scratch.x[0])?,
-                                decode(scratch.x[1])?,
-                                decode(scratch.x[2])?,
-                            ],
+                            [decode(x[0])?, decode(x[1])?, decode(x[2])?],
                             *result,
                             reductions,
                         )
@@ -1047,10 +1041,10 @@ fn execute(
                 };
                 if let Some((value, cost)) = result {
                     let value = value?;
-                    scratch.x.fill(encode(NativeIntegerSlot::Nil)?);
-                    scratch.x[0] = value;
-                    scratch.metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
-                    scratch.metadata[2] = call.successor as u64 + 1;
+                    x.fill(encode(NativeIntegerSlot::Nil)?);
+                    x[0] = value;
+                    metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
+                    metadata[2] = call.successor as u64 + 1;
                     continue;
                 }
             }

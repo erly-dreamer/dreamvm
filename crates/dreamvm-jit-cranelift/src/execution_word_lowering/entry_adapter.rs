@@ -281,7 +281,10 @@ pub(crate) struct IntegerEntryInputs<'borrow> {
     runtime: RuntimePrefix,
     code: CodePrefix,
     frame: FramePrefix,
-    _borrow: core::marker::PhantomData<&'borrow mut [u64]>,
+    x: &'borrow mut [u64; INTEGER_RUNNING_X_WORDS],
+    y: &'borrow mut [u64; INTEGER_CURRENT_Y_WORDS],
+    parents: &'borrow mut [u64],
+    metadata: &'borrow mut [u64; 4],
 }
 #[cfg(feature = "execution-word-jit")]
 impl<'borrow> IntegerEntryInputs<'borrow> {
@@ -333,8 +336,38 @@ impl<'borrow> IntegerEntryInputs<'borrow> {
                 resume,
                 parent_count: parent_count as u64,
             },
-            _borrow: core::marker::PhantomData,
+            x,
+            y,
+            parents,
+            metadata,
         })
+    }
+    pub(crate) fn banks_mut(
+        &mut self,
+    ) -> (
+        &mut [u64; INTEGER_RUNNING_X_WORDS],
+        &mut [u64; INTEGER_CURRENT_Y_WORDS],
+        &mut [u64],
+        &mut [u64; 4],
+    ) {
+        (
+            &mut *self.x,
+            &mut *self.y,
+            &mut *self.parents,
+            &mut *self.metadata,
+        )
+    }
+    pub(crate) fn refresh(&mut self) -> bool {
+        let Ok(reductions) = i32::try_from(self.metadata[0] as i64) else {
+            return false;
+        };
+        if self.metadata[3] > self.frame.parent_capacity {
+            return false;
+        }
+        self.frame.reductions = i64::from(reductions) as u64;
+        self.frame.resume = self.metadata[2];
+        self.frame.parent_count = self.metadata[3];
+        true
     }
     pub(crate) fn contexts(&mut self) -> (*const u8, *const u8, *mut u8) {
         (

@@ -1,5 +1,12 @@
 # dreamvm-jit-cranelift
 
+One uninterrupted native reader can reuse its original integer entry adapter.
+The adapter borrows the same fixed X/Y, parent and metadata banks until that
+invocation ends. Temporary safe bank borrows end before each machine call;
+reentry refreshes reduction, selector and parent-count fields only. The sealed
+entry, generated header checks, epoch and packet validation, refusal snapshots
+and publication path remain unchanged. No adapter survives suspension or GC.
+
 The scalar bit-syntax spike admits existing-context reuse and bounded
 unsigned big-endian Small extraction through before-instruction handoffs.
 Small `band`, `bor` and `bxor` use the existing tagged arithmetic path. The
