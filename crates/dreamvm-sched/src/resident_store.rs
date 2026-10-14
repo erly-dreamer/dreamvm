@@ -788,6 +788,18 @@ impl ResidentExecution {
                 crate::spawn_child::ChildExecutionKind::RustHost(*attachment),
             ),
             #[cfg(feature = "beam")]
+            ResidentExecutionView::Active(ActiveExecution::Beam(task))
+                if task.rust_apply_parent.is_some() =>
+            {
+                Some(crate::spawn_child::ChildExecutionKind::RustHost(
+                    task.rust_apply_parent
+                        .as_ref()
+                        .expect("the active child retains its original native home")
+                        .home
+                        .key(),
+                ))
+            }
+            #[cfg(feature = "beam")]
             ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _)) => {
                 Some(crate::spawn_child::ChildExecutionKind::BeamIntent)
             }
