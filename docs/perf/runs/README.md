@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Compiler construction refusals, 2026-10-14](compiler-construction-census-2026-10-14.md)
+
 - [Rooted semantic pairs: complete ETF comparison, 2026-10-14](rooted-semantic-slices-2026-10-14.md)
 
 - [Runtime delivery: same-pid costs and historical screen, 2026-10-14](runtime-delivery-screen-2026-10-14.md)
