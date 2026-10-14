@@ -480,6 +480,41 @@ pub enum OwnedMessageBuildRecipe {
     },
 }
 
+// Private experiment: normal builds still construct each source atom.
+mod native_recipe_atoms {
+    macro_rules! define_atom {
+        ($name:ident, $bytes:literal) => {
+            pub(super) fn $name() -> erly_symbols::Atom {
+                #[cfg(test)]
+                {
+                    std::thread_local! {
+                        static VALUE: erly_symbols::Atom =
+                            super::OwnedMessageBuildRecipe::atom($bytes);
+                    }
+                    VALUE.try_with(Clone::clone).unwrap_or_else(|_| {
+                        // A caller's earlier TLS destructor may prepare after
+                        // this cache has already been retired.
+                        super::OwnedMessageBuildRecipe::atom($bytes)
+                    })
+                }
+                #[cfg(not(test))]
+                {
+                    super::OwnedMessageBuildRecipe::atom($bytes)
+                }
+            }
+        };
+    }
+    define_atom!(socket, b"$socket");
+    define_atom!(add, b"add");
+    define_atom!(delete, b"del");
+    define_atom!(select, b"select");
+    define_atom!(abort, b"abort");
+    define_atom!(inet_async, b"inet_async");
+    define_atom!(ok, b"ok");
+    define_atom!(error, b"error");
+    define_atom!(ready_input, b"ready_input");
+}
+
 impl OwnedMessageBuildRecipe {
     fn atom(name: &[u8]) -> Atom {
         Atom::from_utf8(name).expect("native message recipe atom is valid UTF-8")
@@ -502,14 +537,14 @@ impl OwnedMessageBuildRecipe {
         match self {
             Self::PrimTtySelect { tty, reader_token } => {
                 let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
-                    let tag = builder.atom(Self::atom(b"select"))?;
+                    let tag = builder.atom(native_recipe_atoms::select())?;
                     let tty = builder.resource(tty)?;
                     let reader_token = builder.existing(
                         roots
                             .get(0)
                             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                     )?;
-                    let ready_input = builder.atom(Self::atom(b"ready_input"))?;
+                    let ready_input = builder.atom(native_recipe_atoms::ready_input())?;
                     let result = builder.tuple(&[tag, tty, reader_token, ready_input])?;
                     builder.select_result(result)
                 })?;
@@ -533,27 +568,27 @@ impl OwnedMessageBuildRecipe {
             }
             let result = match self {
                 Self::SocketRegistry { action, socket } => {
-                    let marker = builder.atom(Self::atom(b"$socket"))?;
-                    let action = builder.atom(Self::atom(match action {
-                        SocketRegistryAction::Add => b"add",
-                        SocketRegistryAction::Delete => b"del",
-                    }))?;
+                    let marker = builder.atom(native_recipe_atoms::socket())?;
+                    let action = builder.atom(match action {
+                        SocketRegistryAction::Add => native_recipe_atoms::add(),
+                        SocketRegistryAction::Delete => native_recipe_atoms::delete(),
+                    })?;
                     let socket = builder.reference(socket)?;
                     let handle = builder.tuple(&[marker, socket])?;
                     builder.tuple(&[marker, action, handle])?
                 }
                 Self::SocketSelect { socket, event } => {
-                    let marker = builder.atom(Self::atom(b"$socket"))?;
+                    let marker = builder.atom(native_recipe_atoms::socket())?;
                     let socket = builder.reference(socket)?;
                     let socket = builder.tuple(&[marker, socket])?;
                     let (tag, info) = match event {
                         SocketSelectEvent::Select { handle } => {
-                            let tag = builder.atom(Self::atom(b"select"))?;
+                            let tag = builder.atom(native_recipe_atoms::select())?;
                             let handle = builder.reference(handle)?;
                             (tag, handle)
                         }
                         SocketSelectEvent::Abort { handle, reason } => {
-                            let tag = builder.atom(Self::atom(b"abort"))?;
+                            let tag = builder.atom(native_recipe_atoms::abort())?;
                             let handle = builder.reference(handle)?;
                             let reason = builder.atom(reason)?;
                             let info = builder.tuple(&[handle, reason])?;
@@ -567,17 +602,17 @@ impl OwnedMessageBuildRecipe {
                     reference,
                     result,
                 } => {
-                    let tag = builder.atom(Self::atom(b"inet_async"))?;
+                    let tag = builder.atom(native_recipe_atoms::inet_async())?;
                     let listener = builder.resource(listener)?;
                     let reference = builder.small(reference)?;
                     let (status, value) = match result {
                         InetAsyncResult::Accepted(socket) => {
-                            let status = builder.atom(Self::atom(b"ok"))?;
+                            let status = builder.atom(native_recipe_atoms::ok())?;
                             let socket = builder.resource(socket)?;
                             (status, socket)
                         }
                         InetAsyncResult::Error(reason) => {
-                            let status = builder.atom(Self::atom(b"error"))?;
+                            let status = builder.atom(native_recipe_atoms::error())?;
                             let reason = builder.atom(reason)?;
                             (status, reason)
                         }
@@ -4796,3 +4831,40 @@ mod poisoning_tests {
 #[cfg(test)]
 #[path = "native_recipe_perf.rs"]
 mod recipe_perf;
+
+#[cfg(test)]
+mod recipe_atom_teardown_tests {
+    use super::native_recipe_atoms;
+    use std::cell::RefCell;
+    use std::sync::mpsc::Sender;
+
+    struct OnExit(Sender<bool>);
+    impl Drop for OnExit {
+        fn drop(&mut self) {
+            let valid = native_recipe_atoms::select().as_str() == "select";
+            let _ = self.0.send(valid);
+        }
+    }
+
+    std::thread_local! {
+        static ON_EXIT: RefCell<Option<OnExit>> = const { RefCell::new(None) };
+    }
+
+    #[test]
+    fn source_atoms_remain_available_during_thread_teardown() {
+        let (sent, received) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            // Initialized first: its destructor calls preparation after the
+            // later-initialized atom cache has been destroyed.
+            ON_EXIT.with(|slot| *slot.borrow_mut() = Some(OnExit(sent)));
+            assert_eq!(native_recipe_atoms::select().as_str(), "select");
+        })
+        .join()
+        .unwrap();
+        assert!(
+            received
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap()
+        );
+    }
+}
