@@ -1,6 +1,6 @@
 # Owned ETF bignum conversion smoke
 
-Status: Loaded-host smoke; no quiet-host acceptance
+Status: Historical loaded-host smoke; accepted by [current-source qualification](etf-bignum-current-2026-10-14.md)
 
 The candidate replaces intermediate u32 digits and num-bigint construction with
 one checked, fallibly reserved byte buffer. Little-endian limbs, high-zero
@@ -46,5 +46,4 @@ and small controls are available. Baseline frame size is 128 bytes and value
 size is 56 bytes. This conversion does not change either representation.
 
 Fresh-eyes review found no correctness concerns. The source retains normal
-consuming-owner retirement and typed allocation refusal. The audit finding remains
-open until the full control matrix and final measurement qualification are complete.
+consuming-owner retirement and typed allocation refusal. The audit finding is closed by the current-source qualification.

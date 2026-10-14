@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Owned ETF magnitude conversion against current code, 2026-10-14](etf-bignum-current-2026-10-14.md)
+
 - [ETF binary buffering against the current terminal, 2026-10-14](etf-binary-current-2026-10-14.md)
 
 - [Selected NIF first-term tree reuse, 2026-10-14](etf-nif-tree-reuse-2026-10-14.md)
