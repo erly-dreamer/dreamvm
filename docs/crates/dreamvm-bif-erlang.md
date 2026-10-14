@@ -7,6 +7,11 @@ existing rooted comparison continuation with bounded semantic slices, including
 shared-word inputs. Whole-graph lexical equality does not establish scheduler
 fairness; map-key equivalence still requires the exact key relation.
 
+`term_to_binary/1` enters the same resident encoding continuation as its
+option-taking form. Bounded semantic slices preserve reduction charging,
+same-home progress, and collection while the original source remains rooted.
+An immutable whole-graph loan does not provide those scheduling contracts.
+
 Selected loader preparation allocates its copied BEAM image, parsed metadata,
 and prepared-code registry metadata in the current VM's Code accounting
 category. Canonical atom interning retains its nested Atom category. Imported

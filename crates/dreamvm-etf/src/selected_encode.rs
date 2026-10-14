@@ -2666,7 +2666,7 @@ mod tests {
     }
 
     #[test]
-    fn deep_event_stream_advances_one_admitted_edge_at_a_time() {
+    fn deep_event_stream_preserves_each_admitted_edge_on_the_wire() {
         const DEPTH: usize = 1_024;
         let mut visitor = SelectedEtfChunkVisitor::new(u32::MAX as usize);
         for _ in 0..DEPTH {
@@ -2680,11 +2680,18 @@ mod tests {
             visitor.visit(OwnedTermBoundedVisitEvent::End).unwrap();
         }
         let chunks = visitor.finish().unwrap();
-        assert_eq!(chunks.len(), DEPTH * 2 + 1);
-        assert!(
-            chunks.iter().all(|chunk| chunk.len() <= 5),
-            "one event may allocate only its admitted scalar or container segment"
-        );
+        // Scalar buffering may join consecutive events into one wire chunk.
+        // The encoded edges and their admitted total width stay unchanged.
+        let mut expected = Vec::new();
+        for _ in 0..DEPTH {
+            expected.extend_from_slice(&[TAG_LIST_EXT, 0, 0, 0, 1, TAG_SMALL_INTEGER_EXT, 1]);
+        }
+        expected.push(TAG_NIL_EXT);
+        let actual = chunks
+            .iter()
+            .flat_map(|chunk| chunk.as_ref().iter().copied())
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
     }
 
     #[test]

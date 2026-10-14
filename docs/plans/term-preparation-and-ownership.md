@@ -20,6 +20,10 @@ privately in the owning crate behind a direct default-off feature or test
 configuration, on a coherent experiment branch before measurement. Keep one
 runtime owner and writer; do not introduce an alternate production authority.
 
+A borrowed serialization traversal must preserve the original codec's semantic
+charges and bounded continuation before becoming a production consumer. An
+immutable graph loan qualifies lifetime, not scheduling or allocation refusal.
+
 For a candidate that adds a branch, index, cache, algorithm or scratch layout,
 compare matched release builds with the same features. Start with A/A, then
 at least seven interleaved A/B repetitions pinned to the same CPUs. Report
