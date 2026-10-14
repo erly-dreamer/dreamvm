@@ -18,6 +18,16 @@ such as badfun and badarity and disappears after a successful tail entry.
 The root-free entry marker applies only the initial loaded-target policy;
 ordinary called-body code loading remains unchanged.
 
+An uncaught interpreted call retains its exact owned exit reason and ordinary
+active completion until the original Rust home returns. Native dictionary
+custody and attachment return before ordinary owner-exit selection; the child
+bank retires outside its resident lease. The child's preadmitted terminal
+cleanup owner carries the existing completion through fanout refusal and
+Deferred service termination. Original exit and kill hooks run before a
+terminal Closed acknowledgement releases the suspended driver, so it cannot
+resume the call or convert orderly termination into lost-ack cancellation.
+External kill and close use the same original-home restoration.
+
 The original application parent distinguishes opaque Rust host custody from
 an actual Fiber boot task and its original trap future. The latter exposes
 its original interpreter bank through `TaskGcRootParts`. Running and hibernate

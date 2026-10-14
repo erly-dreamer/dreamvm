@@ -21,16 +21,18 @@ Native-only processes allocate no placeholder BEAM task or full register bank.
 
 ## Starting point and reusable work
 
-Async and Thread Rust homes use one resident mailbox and interpreter-based
+Async, Thread, and Fiber homes use one resident mailbox and interpreter-based
 same-pid apply for loaded, exported MFAs and owned local or external funs.
 Initial fun admission leaves absent code unloaded and uses the ordinary
 fun exception. The parent retains its dictionary and resumes only after
 lawful restoration; cancellation and close select the original process
 terminal. Thread receive and probe use the resident owner endpoint and
 park the original OS thread; apply retains its original pool permit and
-finalizer. Hosted service homes still use value channels, and their same-
-pid operations remain unfinished. Fiber process-owned apply and code
-autoload remain unfinished. Broader fun generation, purge, service replay,
+finalizer. Fiber retains the actual boot task and coroutine, includes the
+parked bank in root admission, and restores both before resuming on the
+original scheduler thread. Its retained boot-bank cost remains open. Hosted
+service homes still use value channels, and their same-pid operations and
+initial-target autoload remain unfinished. Broader fun generation, purge, service replay,
 cancellation and close qualification continues. Linked application-
 authored Rust functions and normal/dirty Rustler callbacks already execute
 through the selected provider and module-load owners. Their external

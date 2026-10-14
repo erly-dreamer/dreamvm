@@ -8370,6 +8370,8 @@ pub(crate) struct PreparedResidentTerminalCleanup {
     #[cfg(feature = "beam")]
     active_completion: Option<crate::run_loop::PendingActiveBeamCompletion>,
     #[cfg(feature = "beam")]
+    native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck>,
+    #[cfg(feature = "beam")]
     active_reason_replacement: Option<OwnedTerm>,
     #[cfg(feature = "beam")]
     active_reason_retirement: Option<OwnedTerm>,
@@ -8471,6 +8473,8 @@ impl PreparedResidentTerminalCleanup {
             trace_callback_retirement: None,
             #[cfg(feature = "beam")]
             active_completion: None,
+            #[cfg(feature = "beam")]
+            native_apply_ack: None,
             #[cfg(feature = "beam")]
             active_reason_replacement: None,
             #[cfg(feature = "beam")]
@@ -10509,10 +10513,32 @@ fn build_pending_work_overflow_reason<'roots>(
 /// deferred terminal override instead retains the fully prepared close and a
 /// rootless watcher DTO here, so it adds no process root and cannot alias the
 /// ordinary preparation holder.
+#[cfg(feature = "beam")]
+struct RestoredRustApplyTerminal {
+    cleanup: PreparedResidentTerminalCleanupOwner,
+    reason: Option<OwnedTerm>,
+    incident: Option<crate::host_attachment::HostPanic>,
+}
+
+/// Finish a terminal apply after its original exit notification and lease.
+#[cfg(feature = "beam")]
+struct TerminalApplyAckRetirement(Option<dreamvm_node_substrate::ProcessApplyAck>);
+
+#[cfg(feature = "beam")]
+impl Drop for TerminalApplyAckRetirement {
+    fn drop(&mut self) {
+        if let Some(ack) = self.0.take() {
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Closed));
+        }
+    }
+}
+
 /// Inputs retained before fallible cleanup admission. Resident reasons remain
 /// in the existing Process root slot. Active execution preadmits its cohort
 /// before any instruction can produce a terminal completion.
 pub(crate) struct TerminalCleanupAdmission {
+    #[cfg(feature = "beam")]
+    cleanup: Option<PreparedResidentTerminalCleanupOwner>,
     directory: dreamvm_process::DirectoryGeneration,
     incident: Option<crate::host_attachment::HostPanic>,
     force_immediate: bool,
@@ -10798,6 +10824,8 @@ pub(crate) struct PendingSelectedOwnerExitClaim<'store> {
     retry: Option<PreparedPendingResident>,
     post_close: Option<SelectedOwnerExitPostClose>,
     post_prepared: Option<PreparedSelectedResidentTerminal>,
+    #[cfg(feature = "beam")]
+    native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck>,
 }
 
 struct SelectedOwnerExitPostClose {
@@ -11481,6 +11509,8 @@ impl PendingSelectedOwnerExitClaim<'_> {
 
 impl Drop for PendingSelectedOwnerExitClaim<'_> {
     fn drop(&mut self) {
+        #[cfg(feature = "beam")]
+        let _terminal_ack = TerminalApplyAckRetirement(self.native_apply_ack.take());
         let Some(mut lease) = self.lease.take() else {
             return;
         };
@@ -11735,6 +11765,8 @@ fn arm_pending_owner_exit_claim(
         retry: Some(retry),
         post_close: None,
         post_prepared: None,
+        #[cfg(feature = "beam")]
+        native_apply_ack: None,
     };
     let needs_reason = matches!(
         claim
@@ -11929,7 +11961,14 @@ fn admit_pending_terminal_cleanup(
         unreachable!("the admission driver retains its original purpose")
     };
     assert_eq!(lease.address().directory_generation(), admission.directory);
-    let mut prepared = match prepare_resident_terminal(lease, hosts, fibers) {
+    #[cfg(feature = "beam")]
+    let preparation = match admission.cleanup.take() {
+        Some(cleanup) => prepare_resident_terminal_with_cleanup(lease, hosts, fibers, cleanup),
+        None => prepare_resident_terminal(lease, hosts, fibers),
+    };
+    #[cfg(not(feature = "beam"))]
+    let preparation = prepare_resident_terminal(lease, hosts, fibers);
+    let mut prepared = match preparation {
         Ok(prepared) => prepared,
         Err(ResidentTerminalPrepareError::CleanupAllocation) => {
             admission.attempt = admission.attempt.saturating_add(1);
@@ -12444,6 +12483,21 @@ fn advance_claimed_selected_owner_exit(
             .expect("prepared containment retains its transaction")
             .select_supplemental_roles(lease, host_attachments)
     };
+    #[cfg(feature = "beam")]
+    {
+        let Some(ClaimedSelectedOwnerExitWork::PreparedContainment { prepared, .. }) =
+            claim.work.as_mut()
+        else {
+            unreachable!("a selected original hook retains its prepared owner")
+        };
+        claim.native_apply_ack = prepared
+            .as_mut()
+            .expect("selected close")
+            .prepared
+            .cleanup
+            .native_apply_ack
+            .take();
+    }
     let selection = match selection {
         Ok(selection) => selection,
         Err(_) => {
@@ -13046,6 +13100,7 @@ struct PreparedTerminalCleanupFlight {
     ets_fixation_exit: Vec<PreparedEtsFixationExit>,
     trace_callback_retirement: Option<crate::task::ResidentMaterializationSeatFlight>,
     active_completion: Option<crate::run_loop::PendingActiveBeamCompletionFlight>,
+    native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck>,
     active_reason_replacement: Option<OwnedTerm>,
     active_reason_retirement: Option<OwnedTerm>,
     active_status_replacement: Option<ExitStatusReason>,
@@ -13193,6 +13248,7 @@ impl PreparedResidentTerminalCleanup {
             ets_fixation_exit,
             trace_callback_retirement,
             active_completion,
+            native_apply_ack,
             active_reason_replacement,
             active_reason_retirement,
             active_status_replacement,
@@ -13238,6 +13294,7 @@ impl PreparedResidentTerminalCleanup {
             ets_fixation_exit,
             trace_callback_retirement,
             active_completion,
+            native_apply_ack,
             active_reason_replacement,
             active_reason_retirement,
             active_status_replacement,
@@ -13308,6 +13365,7 @@ impl PreparedTerminalCleanupFlight {
             ets_fixation_exit,
             trace_callback_retirement,
             active_completion,
+            native_apply_ack,
             active_reason_replacement,
             active_reason_retirement,
             active_status_replacement,
@@ -13349,6 +13407,7 @@ impl PreparedTerminalCleanupFlight {
             ets_fixation_exit,
             trace_callback_retirement,
             active_completion,
+            native_apply_ack,
             active_reason_replacement,
             active_reason_retirement,
             active_status_replacement,
@@ -13957,6 +14016,7 @@ pub(crate) fn retain_beam_terminal_detached_roots<'roots>(
 impl TerminalCleanupAdmission {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
+            cleanup,
             directory,
             incident,
             force_immediate,
@@ -13969,6 +14029,7 @@ impl TerminalCleanupAdmission {
             attempt,
             retry_not_before_ms,
         } = self;
+        let _: &Option<PreparedResidentTerminalCleanupOwner> = cleanup;
         let _: &dreamvm_process::DirectoryGeneration = directory;
         let _: &Option<crate::host_attachment::HostPanic> = incident;
         let _: &bool = force_immediate;
@@ -14160,6 +14221,8 @@ impl PreparedResidentTerminalCleanup {
             #[cfg(feature = "beam")]
             active_completion,
             #[cfg(feature = "beam")]
+            native_apply_ack,
+            #[cfg(feature = "beam")]
             active_reason_replacement,
             #[cfg(feature = "beam")]
             active_reason_retirement,
@@ -14188,6 +14251,8 @@ impl PreparedResidentTerminalCleanup {
         let _: &Option<crate::task::ResidentMaterializationSeat> = trace_callback_retirement;
         #[cfg(feature = "beam")]
         let _: &Option<crate::run_loop::PendingActiveBeamCompletion> = active_completion;
+        #[cfg(feature = "beam")]
+        let _: &Option<dreamvm_node_substrate::ProcessApplyAck> = native_apply_ack;
         #[cfg(feature = "beam")]
         let _: &Option<OwnedTerm> = active_reason_replacement;
         #[cfg(feature = "beam")]
@@ -15106,6 +15171,10 @@ fn prepare_resident_terminal(
     hosts: &HostAttachmentStore,
     fibers: &NativeFiberRegistry,
 ) -> Result<PreparedResidentTerminal, ResidentTerminalPrepareError> {
+    #[cfg(feature = "beam")]
+    if lease.requires_rust_apply_terminal_restore() {
+        return Err(ResidentTerminalPrepareError::CleanupAllocation);
+    }
     let cleanup = PreparedResidentTerminalCleanupOwner::try_new()?;
     prepare_resident_terminal_with_cleanup(lease, hosts, fibers, cleanup)
 }
@@ -62809,6 +62878,8 @@ impl ProcessKernel {
                 retry: Some(retry),
                 post_close: None,
                 post_prepared: None,
+                #[cfg(feature = "beam")]
+                native_apply_ack: None,
             };
             let mut advance = advance_claimed_selected_owner_exit(
                 state,
@@ -73883,9 +73954,14 @@ impl ProcessKernel {
             preclose_panic,
             pending_work_overflow,
             false,
+            None,
         )
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the exact terminal producer joins original cause, policy, and optional preadmitted cleanup"
+    )]
     fn select_resident_exit_with_terminal_purpose(
         &mut self,
         pid: &DreamPid,
@@ -73894,8 +73970,24 @@ impl ProcessKernel {
         preclose_panic: Option<crate::host_attachment::HostPanic>,
         pending_work_overflow: Option<PendingWorkOverflowReason>,
         port_signal_terminal: bool,
+        mut cleanup_hint: Option<PreparedResidentTerminalCleanupOwner>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         let mut preclose_panic = preclose_panic;
+        #[cfg(feature = "beam")]
+        if cleanup_hint.is_none()
+            && let Ok(Some(restored)) = self.restore_rust_apply_for_terminal(pid)
+        {
+            let RestoredRustApplyTerminal {
+                mut cleanup,
+                reason,
+                incident,
+            } = restored;
+            cleanup.active_reason_retirement = reason;
+            if let Some(incident) = incident {
+                retain_first_panic(Err(incident), &mut preclose_panic);
+            }
+            cleanup_hint = Some(cleanup);
+        }
         let Self {
             state: _,
             residents,
@@ -73973,10 +74065,18 @@ impl ProcessKernel {
             | ResidentTerminalAttachment::RustHost(_)
             | ResidentTerminalAttachment::Fiber(_) => None,
         };
-        let mut prepared = match prepare_resident_terminal(&lease, host_attachments, fibers) {
+        let preparation = match cleanup_hint {
+            Some(cleanup) => {
+                prepare_resident_terminal_with_cleanup(&lease, host_attachments, fibers, cleanup)
+            }
+            None => prepare_resident_terminal(&lease, host_attachments, fibers),
+        };
+        let mut prepared = match preparation {
             Ok(prepared) => prepared,
             Err(ResidentTerminalPrepareError::CleanupAllocation) => {
                 let admission = TerminalCleanupAdmission {
+                    #[cfg(feature = "beam")]
+                    cleanup: None,
                     directory: lease.address().directory_generation(),
                     incident: preclose_panic,
                     force_immediate: reason.is_kill() || mode.force_immediate(),
@@ -74322,12 +74422,24 @@ impl ProcessKernel {
         pid: &DreamPid,
         replacement: OwnedTerm,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        let selected = match self.select_resident_exit_with_mode(
+        self.select_owned_replacement_host_exit_with_cleanup(pid, replacement, None, None)
+    }
+
+    fn select_owned_replacement_host_exit_with_cleanup(
+        &mut self,
+        pid: &DreamPid,
+        replacement: OwnedTerm,
+        cleanup: Option<PreparedResidentTerminalCleanupOwner>,
+        incident: Option<crate::host_attachment::HostPanic>,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        let selected = match self.select_resident_exit_with_terminal_purpose(
             pid,
             ExitReason::Normal,
             ResidentExitMode::Ordinary,
+            incident,
             None,
-            None,
+            false,
+            cleanup,
         )? {
             ResidentTerminalStart::Ready(selected) => selected,
             ResidentTerminalStart::Missing => return Ok(ResidentTerminalStart::Missing),
@@ -75086,6 +75198,9 @@ impl ProcessKernel {
         );
         terminal.retain_preclose_panic(source_retirement);
         let selection = terminal.select_supplemental_roles(&mut lease, host_attachments);
+        #[cfg(feature = "beam")]
+        let _terminal_ack =
+            TerminalApplyAckRetirement(terminal.prepared.cleanup.native_apply_ack.take());
         let selection = match selection {
             Ok(selection) => selection,
             Err(_) => {
@@ -75769,6 +75884,34 @@ impl ProcessKernel {
             None => due_pending_owner_exit_pid(&mut self.residents, now_ms)?,
         };
         if self.residents.pending_owner_exit_is_admission(&due_pid) {
+            match self.restore_rust_apply_for_terminal(&due_pid) {
+                Ok(Some(restored)) => {
+                    let RestoredRustApplyTerminal {
+                        mut cleanup,
+                        reason,
+                        incident,
+                    } = restored;
+                    cleanup.active_reason_retirement = reason;
+                    let Some(mut lease) = self
+                        .residents
+                        .lease_pid(&due_pid)
+                        .expect("restored original admission")
+                    else {
+                        return None;
+                    };
+                    let Some(PendingSelectedResidentTerminal::Admission(admission)) =
+                        lease.body_mut().pending_owner_exit.as_mut()
+                    else {
+                        unreachable!("original restoration retains its terminal admission")
+                    };
+                    admission.cleanup = Some(cleanup);
+                    if let Some(incident) = incident {
+                        retain_first_panic(Err(incident), &mut admission.incident);
+                    }
+                    lease.finish_parked();
+                }
+                Ok(None) | Err(()) => {}
+            }
             let mut claim =
                 claim_selected_pending_owner_exit_from_store(&mut self.residents, now_ms, exact)?;
             admit_pending_terminal_cleanup(
@@ -77360,6 +77503,70 @@ impl ProcessKernel {
         Ok(())
     }
 
+    /// Restore the original host before selecting its ordinary terminal.
+    #[cfg(feature = "beam")]
+    fn restore_rust_apply_for_terminal(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<Option<RestoredRustApplyTerminal>, ()> {
+        let applied = matches!(
+            self.residents.with_beam_task(pid, |task| {
+                task.process_apply_parent
+                    .as_ref()
+                    .is_some_and(|parent| parent[0].rust_home_key().is_some())
+            }),
+            Ok(Some(true))
+        );
+        if !applied {
+            return Ok(None);
+        }
+        if !self.host_attachments.reserve_apply_restore() {
+            return Err(());
+        }
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .expect("original terminal resident")
+        else {
+            return Ok(None);
+        };
+        let original_status = lease.process().status.clone();
+        let (mut task, mut parent) = lease.leave_rust_apply();
+        lease
+            .process_mut()
+            .restore_native_process_dictionary(task.interp.take_process_dictionary_for_home());
+        let crate::task::ProcessApplyHome::Rust { home, ack, .. } = parent.home else {
+            unreachable!("only an opaque Rust parent enters native terminal restoration")
+        };
+        let mut cleanup = task.take_terminal_cleanup();
+        cleanup.native_apply_ack = Some(ack);
+        self.host_attachments.restore_after_apply(home);
+        lease.process_mut().status = original_status;
+        lease.finish_parked();
+        let (reason, returned, mut incident) = match parent.result.take() {
+            Some(crate::task::ProcessApplySettlement::Uncaught {
+                reason,
+                completion,
+                incident,
+            }) => {
+                cleanup.active_completion = Some(completion);
+                (Some(reason), None, incident)
+            }
+            Some(crate::task::ProcessApplySettlement::Returned(result)) => {
+                (None, Some(result), None)
+            }
+            None => (None, None, None),
+        };
+        if let Some(later) = retire_selected_send_values((task, returned)) {
+            retain_first_panic(Err(later), &mut incident);
+        }
+        Ok(Some(RestoredRustApplyTerminal {
+            cleanup,
+            reason,
+            incident,
+        }))
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn restore_process_apply_parent(&mut self, pid: &DreamPid) -> bool {
         let ready = self.residents.with_beam_task(pid, |task| {
@@ -77380,6 +77587,50 @@ impl ProcessKernel {
             }),
             Ok(Some(true))
         );
+        let uncaught = rust_parent
+            && matches!(
+                self.residents.with_beam_task(pid, |task| {
+                    task.process_apply_parent.as_ref().is_some_and(|parent| {
+                        matches!(
+                            parent[0].result,
+                            Some(crate::task::ProcessApplySettlement::Uncaught { .. })
+                        )
+                    })
+                }),
+                Ok(Some(true))
+            );
+        if uncaught {
+            let Ok(Some(restored)) = self.restore_rust_apply_for_terminal(pid) else {
+                if let Ok(Some(mut lease)) = self.residents.lease_pid(pid) {
+                    lease.process_mut().status = ProcessStatus::Runnable;
+                    assert!(lease.finish_queued(false));
+                }
+                return false;
+            };
+            let RestoredRustApplyTerminal {
+                cleanup,
+                reason,
+                incident,
+            } = restored;
+            let selected = self
+                .select_owned_replacement_host_exit_with_cleanup(
+                    pid,
+                    reason.expect("an uncaught settlement retains its exact exit reason"),
+                    Some(cleanup),
+                    incident,
+                )
+                .expect("the original host retains its terminal authority");
+            match selected {
+                ResidentTerminalStart::Ready(selected) => {
+                    self.finish_selected_resident_terminal(selected)
+                }
+                ResidentTerminalStart::Prepared(prepared) => {
+                    self.finish_prepared_selected_resident_terminal(prepared)
+                }
+                ResidentTerminalStart::Missing | ResidentTerminalStart::Deferred => {}
+            }
+            return true;
+        }
         if rust_parent && !self.host_attachments.reserve_apply_restore() {
             if let Ok(Some(mut lease)) = self.residents.lease_pid(pid) {
                 lease.process_mut().status = ProcessStatus::Runnable;
@@ -77404,10 +77655,13 @@ impl ProcessKernel {
             };
             self.host_attachments.restore_after_apply(home);
             lease.finish_parked();
-            let result = parent
+            let crate::task::ProcessApplySettlement::Returned(result) = parent
                 .result
                 .take()
-                .expect("one completed child owns one terminal");
+                .expect("one completed child owns one terminal")
+            else {
+                unreachable!("uncaught native settlements select an original terminal")
+            };
             if let Err(incident) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(task)))
             {
@@ -77493,6 +77747,7 @@ impl ProcessKernel {
                 None,
                 None,
                 true,
+                None,
             )
             .expect("a port signal terminal retains exact owner authority")
         {

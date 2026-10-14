@@ -8604,10 +8604,13 @@ impl<'store> RunLease<'store> {
         self.process_mut().pending_trap = Some(future);
         self.process_mut().flags.is_fiber = true;
         self.process_mut().status = ProcessStatus::TrapWaiting;
-        let result = parent
+        let crate::task::ProcessApplySettlement::Returned(result) = parent
             .result
             .take()
-            .expect("one detached application terminal");
+            .expect("one detached application terminal")
+        else {
+            unreachable!("an uncaught Fiber exception follows ordinary BEAM retirement")
+        };
         (task, result)
     }
 
@@ -8635,6 +8638,12 @@ impl<'store> RunLease<'store> {
         self.body_mut().execution =
             ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::refill(storage, task)));
         self.process_mut().status = ProcessStatus::Runnable;
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn requires_rust_apply_terminal_restore(&self) -> bool {
+        matches!(&self.body().execution, ResidentExecution::Active(ActiveExecution::Beam(task))
+            if task.process_apply_parent.as_ref().is_some_and(|parent| parent[0].rust_home_key().is_some()))
     }
 
     /// Restore the original native execution association after child loans end.

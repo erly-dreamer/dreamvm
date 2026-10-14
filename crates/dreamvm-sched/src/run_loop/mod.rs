@@ -1757,11 +1757,13 @@ impl BeamSlotDriver<'_> {
                 ExceptionClass::Exit => "exit",
                 ExceptionClass::Throw => "throw",
             });
-            parent.result = Some(Err(dreamvm_node_substrate::ProcessApplyError::Exception {
-                class,
-                reason: value,
-                stacktrace,
-            }));
+            parent.result = Some(crate::task::ProcessApplySettlement::Returned(Err(
+                dreamvm_node_substrate::ProcessApplyError::Exception {
+                    class,
+                    reason: value,
+                    stacktrace,
+                },
+            )));
             active.process_mut().status = ProcessStatus::Waiting;
             *post_effect = PostBeamSlotEffect::ApplyResult {
                 pid: pid.clone(),
@@ -1803,6 +1805,27 @@ impl BeamSlotDriver<'_> {
             dreamvm_interp::OwnedUncaughtException::new(class, flags, value, stacktrace),
             std::mem::replace(post_effect, PostBeamSlotEffect::None),
         );
+        // Native owners must receive their ordinary exit notification. Their
+        // exact dictionary and original attachment return before that hook;
+        // the suspended apply continuation never receives this settlement.
+        if let Some(parent) = task
+            .process_apply_parent
+            .as_mut()
+            .map(|parent| &mut parent[0])
+            .filter(|parent| parent.rust_home_key().is_some())
+        {
+            parent.result = Some(crate::task::ProcessApplySettlement::Uncaught {
+                reason: caught_reason,
+                completion,
+                incident: first_incident,
+            });
+            active.process_mut().status = ProcessStatus::Waiting;
+            *post_effect = PostBeamSlotEffect::ApplyResult {
+                pid: pid.clone(),
+                result: OwnedTerm::portable_nil(),
+            };
+            return;
+        }
         active
             .exit(
                 task,
@@ -2795,7 +2818,12 @@ impl BeamSlotDriver<'_> {
             return RunResult::Yielded(pid);
         }
 
-        let plan = RootCountPlan::hibernate(active.process(), &task.interp, continuation, task.parked_fiber_interpreter());
+        let plan = RootCountPlan::hibernate(
+            active.process(),
+            &task.interp,
+            continuation,
+            task.parked_fiber_interpreter(),
+        );
 
         let stats = {
             let commit = active
@@ -3073,7 +3101,13 @@ fn plan_running_gc_roots(
     x_root_extent: usize,
     y_gc_extent: usize,
 ) -> RootCountPlan {
-    RootCountPlan::running(process, &task.interp, x_root_extent, y_gc_extent, task.parked_fiber_interpreter())
+    RootCountPlan::running(
+        process,
+        &task.interp,
+        x_root_extent,
+        y_gc_extent,
+        task.parked_fiber_interpreter(),
+    )
 }
 
 /// Restore the caller's exact VM installations after nested scheduler entry.
@@ -10779,10 +10813,14 @@ impl Scheduler {
                         let return_value = owned_return_value
                             .take()
                             .expect("a selected terminal detaches X0 before publication");
-                        if let Some(parent) =
-                            task.process_apply_parent.as_mut().map(|parent| &mut parent[0])
+                        if let Some(parent) = task
+                            .process_apply_parent
+                            .as_mut()
+                            .map(|parent| &mut parent[0])
                         {
-                            parent.result = Some(Ok(return_value));
+                            parent.result = Some(crate::task::ProcessApplySettlement::Returned(
+                                Ok(return_value),
+                            ));
                             post_effect = PostBeamSlotEffect::ApplyResult {
                                 pid: erl_pid.clone(),
                                 result: OwnedTerm::portable_nil(),

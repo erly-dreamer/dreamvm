@@ -4295,11 +4295,21 @@ pub(crate) enum ProcessApplyHome {
     },
 }
 
+/// Detached settlement awaiting original-home restoration.
+pub(crate) enum ProcessApplySettlement {
+    Returned(dreamvm_node_substrate::ProcessApplyResult),
+    Uncaught {
+        reason: dreamvm_term::OwnedTerm,
+        completion: crate::run_loop::PendingActiveBeamCompletion,
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
+}
+
 /// One original continuation and its detached application terminal.
 pub(crate) struct ProcessApplyParent {
     pub(crate) home: ProcessApplyHome,
     pub(crate) caught: bool,
-    pub(crate) result: Option<dreamvm_node_substrate::ProcessApplyResult>,
+    pub(crate) result: Option<ProcessApplySettlement>,
 }
 
 impl ProcessApplyParent {
@@ -4472,10 +4482,12 @@ impl<P: SchedulingPolicy> Task<P> {
 
     /// Original boot bank retained by an active fiber application.
     pub(crate) fn parked_fiber_interpreter(&self) -> Option<&ProcessImpl<crate::LatencyPolicy>> {
-        self.process_apply_parent.as_ref().and_then(|parent| match &parent[0].home {
-            ProcessApplyHome::Fiber {boot, ..} => Some(&boot.interp),
-            ProcessApplyHome::Rust {..} => None,
-        })
+        self.process_apply_parent
+            .as_ref()
+            .and_then(|parent| match &parent[0].home {
+                ProcessApplyHome::Fiber { boot, .. } => Some(&boot.interp),
+                ProcessApplyHome::Rust { .. } => None,
+            })
     }
 
     /// Split this task at the scheduler's process-GC ownership seam.
@@ -4513,9 +4525,13 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Vec<crate::selected_native_execution::NativeExternalCallerControl> =
             parked_native_callers;
         let parked_home = process_apply_parent.as_mut().map(|parent| {
-            let ProcessApplyParent {home, caught, result} = &mut parent[0];
+            let ProcessApplyParent {
+                home,
+                caught,
+                result,
+            } = &mut parent[0];
             let _: &bool = caught;
-            let _: &Option<dreamvm_node_substrate::ProcessApplyResult> = result;
+            let _: &Option<ProcessApplySettlement> = result;
             home
         });
         let parked_interp = match parked_home {
@@ -4524,11 +4540,18 @@ impl<P: SchedulingPolicy> Task<P> {
                 // bank is separately exposed to the complete root schema.
                 let _original_future: &dreamvm_error::TrapFuture = future;
                 let parts = boot.split_gc_roots();
-                assert!(parts.parked_interp.is_none(), "a boot continuation has no applied child");
+                assert!(
+                    parts.parked_interp.is_none(),
+                    "a boot continuation has no applied child"
+                );
                 parts.detached.retain();
                 Some(parts.interp)
             }
-            Some(ProcessApplyHome::Rust { home, generation, ack }) => {
+            Some(ProcessApplyHome::Rust {
+                home,
+                generation,
+                ack,
+            }) => {
                 let _: &crate::host_attachment::ParkedRustHome = home;
                 let _: &u64 = generation;
                 let _: &dreamvm_node_substrate::ProcessApplyAck = ack;
@@ -6768,7 +6791,9 @@ impl Task<crate::LatencyPolicy> {
                 plan: crate::root_inventory::RootCountPlan::hibernate(
                     process,
                     &self.interp,
-                    continuation, self.parked_fiber_interpreter(), ),
+                    continuation,
+                    self.parked_fiber_interpreter(),
+                ),
             };
         }
         let saved = self
@@ -6791,7 +6816,9 @@ impl Task<crate::LatencyPolicy> {
                 process,
                 &self.interp,
                 x_extent,
-                y_extent, self.parked_fiber_interpreter(), ),
+                y_extent,
+                self.parked_fiber_interpreter(),
+            ),
         }
     }
 }

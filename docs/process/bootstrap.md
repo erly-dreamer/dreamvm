@@ -20,11 +20,14 @@ then extend homes and native execution through the same handoff. The
 
 The accepted C1/C3 base provides inert execution words, explicit heap and
 Fragment ownership, complete roots, ArrivalIngress, ResidentStore, and
-RunLease. Async and Thread Rust homes support interpreted same-pid calls
+RunLease. Async, Thread, and Fiber homes support interpreted same-pid calls
 to loaded, exported MFAs and owned local or external funs through the
 resident mailbox. Initial targets must be loaded. Thread receive and probe
 use owner roundtrips while retaining the original OS thread and pool
-permit. Remaining homes, nested callbacks, autoload, integrated
+permit. Fiber parks its actual coroutine and boot task, counts the parked bank
+in complete roots, and resumes on the original scheduler thread. Its existing
+boot-bank storage cost remains open. Remaining services, nested callbacks,
+initial-target autoload, integrated
 qualification, and original benchmark recovery remain open. Linked lexical
 Rust functions and supported Rustler normal/dirty callbacks execute
 through the existing provider and exact-generation module-load owners;
