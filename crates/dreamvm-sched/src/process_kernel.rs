@@ -24935,6 +24935,83 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         Ok(advance())
     }
 
+    /// Copy a fitting alias payload while retaining receiver-side signal order.
+    #[allow(clippy::result_large_err)]
+    fn try_running_same_owner_alias_copy(
+        &mut self,
+        containment: &mut PreparedRunningProcessBifContainment,
+        source: &mut dreamvm_gc::ProcessTermScope<'_>,
+        route: dreamvm_process::PreparedResidentDeliveryRoute,
+        alias: &DreamRef,
+        priority: bool,
+        message: dreamvm_term::ExecutionWord,
+    ) -> Result<dreamvm_process::PreparedResidentDeliveryRoute, ()> {
+        let Some((target_pid, action)) = route.prepare_owner_local_message_copy(&mut self.context)
+        else {
+            return Ok(route);
+        };
+        if target_pid == self.process().pid {
+            return Ok(route);
+        }
+        let lease = self.context.state.term_domain_lease();
+        let mut published = false;
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = self.context.residents.with_stopped_send_peer_terms(
+                &target_pid,
+                action,
+                |peer, mut target, ready| {
+                    if !ready {
+                        return (false, false);
+                    }
+                    let accepted = peer
+                        .with_empty_owner_local_arrival_frontier(|peer| {
+                            let prepared = peer
+                                .inbox
+                                .prepare_owner_local_alias_signal(alias.clone(), priority)
+                                .ok()?;
+                            target
+                                .with_prepared_resident_graph_copy(
+                                    source,
+                                    lease,
+                                    &[message],
+                                    |copy| {
+                                        let copy = copy?;
+                                        let built = copy.commit().ok()?;
+                                        published = true;
+                                        if prepared.publish(built).is_err() {
+                                            unreachable!(
+                                                "one qualified alias copy fills its original signal"
+                                            );
+                                        }
+                                        Some(true)
+                                    },
+                                )
+                                .ok()
+                                .flatten()
+                        })
+                        .unwrap_or(false);
+                    // The same Action still owns alias conversion and its wake.
+                    (accepted, false)
+                },
+            );
+            if published {
+                self.context.residents.commit_pending(action);
+            }
+            drop(result);
+        }));
+        match outcome {
+            Ok(()) if published => Err(()),
+            Ok(()) => Ok(route),
+            Err(incident) => {
+                if published {
+                    self.context.residents.commit_pending(action);
+                }
+                containment.terminal.holder_drop_panic = Some(incident);
+                Err(())
+            }
+        }
+    }
+
     #[inline(never)]
     /// Attempt the original untraced same-owner arrival before Fragment detach.
     /// Every miss retains the exact route and the sender's rooted request.
@@ -25130,6 +25207,62 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             }
                         },
                         Err(_) => crate::task::PendingResidentSendDestination::LocalPid {
+                            route,
+                            priority,
+                            roots,
+                        },
+                    }
+                }
+                crate::task::PendingResidentSendDestination::LocalAlias {
+                    alias,
+                    route,
+                    priority,
+                    roots,
+                } if roots.is_empty() => {
+                    let message = match task.interp.selected_send_message_word(&request) {
+                        Ok(message) => message,
+                        Err(failure) => return Err(RunningResidentSendSettlement::Fatal(failure)),
+                    };
+                    let result = {
+                        let terms = dreamvm_process::ProcessTermContext::new(heap_scope);
+                        match task.interp.prepare_selected_send_completion(
+                            &request,
+                            &terms,
+                            self.context.state.atom_table(),
+                        ) {
+                            Ok(result) => result,
+                            Err(failure) => {
+                                return Err(RunningResidentSendSettlement::Fatal(failure));
+                            }
+                        }
+                    };
+                    match self.prepare_running_process_bif_postpublication_containment() {
+                        Ok(mut containment) => match self.try_running_same_owner_alias_copy(
+                            &mut containment,
+                            heap_scope,
+                            route,
+                            &alias,
+                            priority,
+                            message,
+                        ) {
+                            Ok(route) => crate::task::PendingResidentSendDestination::LocalAlias {
+                                alias,
+                                route,
+                                priority,
+                                roots,
+                            },
+                            Err(()) => {
+                                return Err(self.finish_selected_beam_send_after_publication(
+                                    task,
+                                    heap_scope,
+                                    request,
+                                    result,
+                                    containment,
+                                ));
+                            }
+                        },
+                        Err(_) => crate::task::PendingResidentSendDestination::LocalAlias {
+                            alias,
                             route,
                             priority,
                             roots,

@@ -1,5 +1,12 @@
 # dreamvm-process
 
+A stopped owner-local alias payload may fill a borrowed, prevalidated Inbox
+signal credit through the existing graph-copy result. It queues the original
+AliasMsg with its copied root and reset token, without intermediate Fragment
+custody. The receiver still checks alias liveness and priority in signal order.
+The borrowed Inbox retains its empty arrival frontier and exact publication
+snapshot until copy and publication finish; refusal leaves no signal visible.
+
 Successful interpreter instructions select one pending owner-local action
 through the original resident backend. The selection consumes self-GC before
 system-task yield before self-signal drain, leaving later requests pending.

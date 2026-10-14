@@ -6312,6 +6312,55 @@ impl PreparedOwnerLocalDirectMessage {
     }
 }
 
+/// One ordered alias signal reserved while its stopped Inbox stays borrowed.
+#[doc(hidden)]
+pub struct PreparedOwnerLocalAliasSignal<'inbox> {
+    inbox: &'inbox mut Inbox,
+    credit: ResidentSignalPublicationCredit,
+    target: PreparedSignalTarget,
+}
+
+impl PreparedOwnerLocalAliasSignal<'_> {
+    /// Install one copied payload and publish the original ordered alias signal.
+    ///
+    /// # Errors
+    /// Returns the original result when it does not contain one output.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn publish(
+        self,
+        built: dreamvm_gc::ProcessBuiltTerm,
+    ) -> Result<(), dreamvm_gc::ProcessBuiltTerm> {
+        if built.cohort_len() != Some(1) {
+            return Err(built);
+        }
+        let Self {
+            inbox,
+            mut credit,
+            target,
+        } = self;
+        let mut root = dreamvm_term::execution_word_proof().non_value();
+        built
+            .into_cohort()
+            .expect("one copied alias payload")
+            .into_values()
+            .next()
+            .expect("one copied output")
+            .publish_into(&mut root);
+        let signal = target.install([root, dreamvm_term::execution_word_proof().non_value()]);
+        credit.reservation.arm_postcommit();
+        let incident = inbox.publish_scheduler_resident_inbox_postcommit(
+            SchedulerResidentInboxPostcommitPublication {
+                kind: SchedulerResidentInboxPostcommitKind::Signal { credit, signal },
+                retirement_incident: false,
+                _thread_bound: std::marker::PhantomData,
+            },
+        );
+        assert!(!incident, "a lexical alias copy retires no imported source");
+        Ok(())
+    }
+}
+
 impl InboxMessageInsertionReservation {
     /// Identity of the message this exact reservation will publish.
     #[doc(hidden)]
@@ -13112,6 +13161,45 @@ impl Inbox {
             payload: placeholder,
             installed: false,
             _thread_bound: std::marker::PhantomData,
+        })
+    }
+
+    /// Reserve the existing alias signal before a stopped-peer graph copy.
+    /// The borrowed Inbox keeps its exact publication credit unchanged.
+    ///
+    /// # Errors
+    /// Returns before copy on counter, storage or publication refusal.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_owner_local_alias_signal(
+        &mut self,
+        alias: Ref,
+        priority: bool,
+    ) -> Result<PreparedOwnerLocalAliasSignal<'_>, ()> {
+        let after_signal_count = self.signal_count.checked_add(1).ok_or(())?;
+        let reservation = self.publication_identity.reserve().map_err(|_| ())?;
+        self.entries.try_reserve(1).map_err(|_| ())?;
+        let snapshot = self.publication_snapshot();
+        let final_state = snapshot.after_signal(after_signal_count).ok_or(())?;
+        let credit = ResidentSignalPublicationCredit {
+            reservation: reservation.seal(snapshot),
+            after_signal_count,
+            final_state,
+        };
+        self.validate_resident_signal_credit(&credit)
+            .map_err(|_| ())?;
+        let target = PreparedSignalTarget::One {
+            storage: PreparedSignalTarget::storage(),
+            purpose: PreparedOneRootSignal::AliasMessage {
+                alias,
+                token: PreparedScalarMessageToken::Reset,
+                priority,
+            },
+        };
+        Ok(PreparedOwnerLocalAliasSignal {
+            inbox: self,
+            credit,
+            target,
         })
     }
 

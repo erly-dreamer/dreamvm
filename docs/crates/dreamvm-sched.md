@@ -6442,7 +6442,13 @@ The borrowed local PID consumer also accepts a ready non-tail send/3 request.
 It uses the same exact current route and preserves the options parser's priority
 scalar. A foreign or nonlocal route returns the original request before any
 publication, so distribution noconnect/nosuspend policy remains at its existing
-owning consumer. Alias replies still require canonical ordered signal custody.
+owning consumer. A tokenless untraced OwnerLocal alias send may copy its payload
+into the original queued AliasMsg under the stopped-peer and empty-frontier
+loans. It preadmits the same Action and containment before copy. Aliases still
+convert or drop in receiver signal order, and priority is rechecked there.
+Unsupported graphs, older arrival custody, traced sends and nonlocal routes
+keep the original Fragment path before effects. Accepted publication cannot
+replay if peer restoration refuses.
 
 ## Untimed tokenless receive boundary
 
