@@ -983,7 +983,7 @@ fn execute(
                         .try_binary_operation(*source, &bank)
                         .map_err(|_| ())?
                     {
-                        for (register, word) in step.writes {
+                        for (register, word) in step.writes.into_iter().take(step.write_count) {
                             let Register::X(index) = register else {
                                 return Err(());
                             };
