@@ -163,7 +163,8 @@ body then resumes and can receive the remaining mail.
 
 `apply` lets an uncaught BEAM exception terminate the process. `apply_caught`
 returns `ProcessApplyError::Exception` with the original exception class, reason
-and BEAM stacktrace. Both require an exported function in a loaded module.
+and BEAM stacktrace. Caught calls still terminate on process shutdown or an
+untrappable kill. Both require an exported function in a loaded module.
 
 Use `ctx.apply_fun(fun, owned_arguments).await` when BEAM has returned an
 owned local or external fun. `apply_fun_caught` returns its caught

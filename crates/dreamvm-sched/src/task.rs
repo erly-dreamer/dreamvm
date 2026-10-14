@@ -4302,6 +4302,10 @@ pub(crate) struct ProcessApplyPostpublicationRetirement {
 }
 
 /// Detached settlement awaiting original-home restoration.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the already boxed parent preadmits terminal storage before execution; another box adds fallible terminal allocation"
+)]
 pub(crate) enum ProcessApplySettlement {
     Returned(dreamvm_node_substrate::ProcessApplyResult),
     Terminal {

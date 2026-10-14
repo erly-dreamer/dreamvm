@@ -76155,46 +76155,39 @@ impl ProcessKernel {
             None => due_pending_owner_exit_pid(&mut self.residents, now_ms)?,
         };
         if self.residents.pending_owner_exit_is_admission(&due_pid) {
-            match self.restore_rust_apply_for_terminal(&due_pid) {
-                Ok(Some(restored)) => {
-                    let RestoredRustApplyTerminal {
-                        mut cleanup,
-                        reason,
-                        force_immediate,
-                        incident,
-                    } = restored;
-                    if force_immediate {
-                        cleanup.active_reason_replacement = reason;
-                        cleanup.active_status_replacement =
-                            Some(ExitStatusReason { is_normal: false });
-                    } else {
-                        cleanup.active_reason_retirement = reason;
-                    }
-                    let Some(mut lease) = self
-                        .residents
-                        .lease_pid(&due_pid)
-                        .expect("restored original admission")
-                    else {
-                        return None;
-                    };
-                    let Some(PendingSelectedResidentTerminal::Admission(admission)) =
-                        lease.body_mut().pending_owner_exit.as_mut()
-                    else {
-                        unreachable!("original restoration retains its terminal admission")
-                    };
-                    admission.force_immediate |= force_immediate;
-                    admission.install_cleanup(
-                        cleanup,
-                        incident,
-                        if force_immediate {
-                            crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
-                        } else {
-                            crate::host_attachment::HostTerminalExitPolicy::Orderly
-                        },
-                    );
-                    lease.finish_parked();
+            if let Ok(Some(restored)) = self.restore_rust_apply_for_terminal(&due_pid) {
+                let RestoredRustApplyTerminal {
+                    mut cleanup,
+                    reason,
+                    force_immediate,
+                    incident,
+                } = restored;
+                if force_immediate {
+                    cleanup.active_reason_replacement = reason;
+                    cleanup.active_status_replacement = Some(ExitStatusReason { is_normal: false });
+                } else {
+                    cleanup.active_reason_retirement = reason;
                 }
-                Ok(None) | Err(()) => {}
+                let mut lease = self
+                    .residents
+                    .lease_pid(&due_pid)
+                    .expect("restored original admission")?;
+                let Some(PendingSelectedResidentTerminal::Admission(admission)) =
+                    lease.body_mut().pending_owner_exit.as_mut()
+                else {
+                    unreachable!("original restoration retains its terminal admission")
+                };
+                admission.force_immediate |= force_immediate;
+                admission.install_cleanup(
+                    cleanup,
+                    incident,
+                    if force_immediate {
+                        crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
+                    } else {
+                        crate::host_attachment::HostTerminalExitPolicy::Orderly
+                    },
+                );
+                lease.finish_parked();
             }
             let mut claim =
                 claim_selected_pending_owner_exit_from_store(&mut self.residents, now_ms, exact)?;
@@ -105438,6 +105431,20 @@ mod tests {
         assert_eq!(trap_drops.load(Ordering::SeqCst), 0);
         let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             kernel.restore_process_apply_parent(&pid);
+            for _ in 0..64 {
+                if !kernel.contains_resident(&pid) {
+                    break;
+                }
+                let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+                match kernel.drive_due_pending_owner_exit(due) {
+                    Some(PendingSelectedOwnerExitDrive::Prepared(terminal))
+                    | Some(PendingSelectedOwnerExitDrive::Contained(terminal)) => {
+                        kernel.finish_prepared_selected_resident_terminal(terminal);
+                    }
+                    Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                    _ => panic!("the original publication terminal remains driveable"),
+                }
+            }
         }))
         .expect_err("the original first incident survives complete owner retirement");
         assert_eq!(

@@ -1738,6 +1738,7 @@ impl BeamSlotDriver<'_> {
             .map(|parent| &parent[0])
             .is_some_and(|parent| parent.caught)
             && first_incident.is_none()
+            && !flags.is_panic()
         {
             let retired = std::mem::replace(&mut caught_reason, OwnedTerm::portable_nil());
             if let Err(incident) =
@@ -1750,7 +1751,7 @@ impl BeamSlotDriver<'_> {
             .process_apply_parent
             .as_mut()
             .map(|parent| &mut parent[0])
-            .filter(|parent| parent.caught && first_incident.is_none())
+            .filter(|parent| parent.caught && first_incident.is_none() && !flags.is_panic())
         {
             let class = erly_symbols::Atom::known(match class {
                 ExceptionClass::Error => "error",
