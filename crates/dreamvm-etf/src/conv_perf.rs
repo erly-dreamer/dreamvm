@@ -68,6 +68,19 @@ fn cons_stream_requires_exactly_two_children() {
 }
 
 #[test]
+fn nested_cons_requires_its_own_two_children() {
+    let mut visitor = OwnedEtfVisitor::default();
+    visitor.visit(OwnedTermVisitEvent::BeginCons).unwrap();
+    visitor.visit(OwnedTermVisitEvent::Small(7)).unwrap();
+    visitor.visit(OwnedTermVisitEvent::BeginCons).unwrap();
+    visitor.visit(OwnedTermVisitEvent::Small(8)).unwrap();
+    // The two staged values belong to different cons cells. The incomplete
+    // child must not consume its parent's head as its missing tail.
+    assert!(visitor.visit(OwnedTermVisitEvent::End).is_err());
+    assert!(visitor.finish().is_err());
+}
+
+#[test]
 #[ignore = "fixed-work conversion driver; run explicitly under pinned perf stat"]
 fn owned_conversion() {
     let case = std::env::var("DREAM_ETF_CONV_CASE").expect("name a conversion workload");

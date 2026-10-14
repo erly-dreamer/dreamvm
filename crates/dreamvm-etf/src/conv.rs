@@ -41,7 +41,7 @@ enum OwnedEtfFrame {
         values: Vec<OwnedEtfValue>,
     },
     Cons {
-        values: Vec<OwnedEtfValue>,
+        values_start: usize,
     },
     Map {
         pair_count: usize,
@@ -57,21 +57,11 @@ enum OwnedEtfFrame {
     },
 }
 
-impl OwnedEtfFrame {
-    fn values_mut(&mut self) -> &mut Vec<OwnedEtfValue> {
-        match self {
-            Self::Tuple { values, .. }
-            | Self::Cons { values }
-            | Self::Map { values, .. }
-            | Self::Fun { values, .. }
-            | Self::NativeRecord { values, .. } => values,
-        }
-    }
-}
-
 #[derive(Default)]
 struct OwnedEtfVisitor {
     frames: Vec<OwnedEtfFrame>,
+    // Each cons owns the suffix above its saved start in this shared stack.
+    cons_values: Vec<OwnedEtfValue>,
     root: Option<OwnedEtfValue>,
 }
 
@@ -82,7 +72,14 @@ impl OwnedEtfVisitor {
 
     fn append(&mut self, value: OwnedEtfValue) -> Result<(), EtfError> {
         if let Some(frame) = self.frames.last_mut() {
-            frame.values_mut().push(value);
+            let values = match frame {
+                OwnedEtfFrame::Cons { .. } => &mut self.cons_values,
+                OwnedEtfFrame::Tuple { values, .. }
+                | OwnedEtfFrame::Map { values, .. }
+                | OwnedEtfFrame::Fun { values, .. }
+                | OwnedEtfFrame::NativeRecord { values, .. } => values,
+            };
+            values.push(value);
             Ok(())
         } else if self.root.replace(value).is_none() {
             Ok(())
@@ -173,7 +170,10 @@ impl OwnedEtfVisitor {
         Ok(EtfTerm::BigInt(EtfBigInt { sign, digits }))
     }
 
-    fn finish_frame(frame: OwnedEtfFrame) -> Result<OwnedEtfValue, EtfError> {
+    fn finish_frame(
+        frame: OwnedEtfFrame,
+        cons_values: &mut Vec<OwnedEtfValue>,
+    ) -> Result<OwnedEtfValue, EtfError> {
         match frame {
             OwnedEtfFrame::Tuple { arity, values } => {
                 if values.len() != arity {
@@ -183,14 +183,14 @@ impl OwnedEtfVisitor {
                     values.into_iter().map(OwnedEtfValue::into_term).collect(),
                 )))
             }
-            OwnedEtfFrame::Cons { mut values } => {
-                if values.len() != 2 {
+            OwnedEtfFrame::Cons { values_start } => {
+                if cons_values.len().checked_sub(values_start) != Some(2) {
                     return Err(Self::invariant(
                         "owned cons event did not produce two children",
                     ));
                 }
-                let tail = values.pop().expect("the checked cons has a tail");
-                let head = values
+                let tail = cons_values.pop().expect("the checked cons has a tail");
+                let head = cons_values
                     .pop()
                     .expect("the checked cons has a head")
                     .into_term();
@@ -294,7 +294,7 @@ impl OwnedEtfVisitor {
     }
 
     fn finish(self) -> Result<EtfTerm, EtfError> {
-        if !self.frames.is_empty() {
+        if !self.frames.is_empty() || !self.cons_values.is_empty() {
             return Err(Self::invariant(
                 "owned semantic stream ended inside a container",
             ));
@@ -317,8 +317,11 @@ impl OwnedTermVisitor for OwnedEtfVisitor {
                 });
             }
             OwnedTermVisitEvent::BeginCons => {
+                self.cons_values
+                    .try_reserve(2)
+                    .map_err(|_| Self::invariant("semantic visitor cons storage rejected"))?;
                 self.frames.push(OwnedEtfFrame::Cons {
-                    values: Self::reserve_values(2)?,
+                    values_start: self.cons_values.len(),
                 });
             }
             OwnedTermVisitEvent::BeginMap { pair_count } => {
@@ -344,7 +347,7 @@ impl OwnedTermVisitor for OwnedEtfVisitor {
                     .frames
                     .pop()
                     .ok_or_else(|| Self::invariant("owned semantic stream ended no container"))?;
-                let value = Self::finish_frame(frame)?;
+                let value = Self::finish_frame(frame, &mut self.cons_values)?;
                 self.append(value)?;
             }
             leaf => self.append(OwnedEtfValue::Term(Self::leaf(leaf)?))?,
