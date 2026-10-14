@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Final exit fanout source ownership, 2026-10-14](gc-final-fanout-2026-10-14.md)
+
 - [Writable append single-pin allocation, 2026-10-14](gc-single-pin-2026-10-14.md)
 
 - [Shared pending cons-child storage, 2026-10-14](etf-cons-shared-2026-10-14.md)

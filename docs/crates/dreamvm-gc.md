@@ -305,6 +305,12 @@ until success, so owner creation, plan qualification, capacity, and build
 rejection remain retryable. Detach or immutable publication follows the sole
 temporary-owner swap and is terminal rather than replayable.
 
+Process-owned exit fanout detaches its ordered source roles once after exact
+reservation of every destination. Earlier destinations clone immutable role
+owners; the final destination consumes its selected original prefix. Unused
+source suffix roles retire at operation end. Prefix arities, destination order,
+shared Fragment manifests and source validity on refusal remain unchanged.
+
 After a Rust-host terminal has deferred, its process heap is no longer the
 authority for a later terminal-producer panic. The purpose-bound
 `fanout_replacement_owner_exit_reason` boundary consumes that one sealed

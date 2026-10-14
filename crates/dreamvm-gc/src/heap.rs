@@ -4652,6 +4652,11 @@ impl ProcessTermScope<'_> {
     /// before the source cohort detaches. Any error leaves every source word
     /// valid and publishes no destination carrier.
     ///
+    /// # Panics
+    ///
+    /// Panics if internal destination storage contradicts the admitted
+    /// nonempty destination census.
+    ///
     /// # Errors
     ///
     /// Returns an empty-source, empty-destination, arity, scratch, source

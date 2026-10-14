@@ -46,7 +46,9 @@ Raw commands, samples, iteration counts, A/A ranges, source tags and digests:
   `SelectedEtfEncodeStream::finish`, retain the original chunk table and rotate
   a version prefix into it in bounded resume steps. Charge original source
   byte lengths without copying, then let the BIF perform the only byte flatten.
-- **Verdict:** slower.
+- **Verdict:** superseded. The ordinary duplicate-copy path now uses a
+  contiguous-buffer handoff. Loaded-host timings alone did not decide the
+  earlier candidate’s rejection; its changed yields/reductions did.
 - **Evidence:** 2026-10-14, current lower default framing with buffered binary
   payloads versus preserved segments. Default-feature release test executables,
   CPU 2, seven interleaved A/A pairs then seven A/B pairs, `instructions:u`,
@@ -63,16 +65,20 @@ Raw commands, samples, iteration counts, A/A ranges, source tags and digests:
   charges were restored, n+1 output chunks change BIF chunk-measurement and
   bounded-flatten yields/reductions compared with the original two chunks.
   The benchmark excludes that additional scheduler-dispatch cost. The full
-  reduction contract violation and broad-tuple regression reject this kernel.
+  reduction contract violation independently rejects this kernel. The tuple
+  timing regression remains loaded-host evidence, rather than a quiet-host
+  performance conclusion.
 - **Source:** `perf-rejected/dreamvm-etf/preserved-default-chunks` retains the
   full kernel and pointer/budget test; `perf/etf-default-framing/baseline` freezes
   the matched current source. No forced inlining or representation unsafe.
-- **Reopen when:** A complete producer/consumer handoff removes one byte copy
-  while keeping contiguous output and existing logical reduction/slice charges.
-  Prefer a version-prefixed contiguous Vec moved directly into BIF custody.
+- **Reopen when:** A segment-preserving producer/consumer design keeps existing
+  logical reduction/slice charges and wins a matched quiet-host comparison
+  against the current contiguous-buffer handoff.
 
 [Raw comparison](../runs/etf-default-segments-audit-2026-10-14.md) retains all
-samples, A/A ranges, inputs and command details. F2 remains open.
+samples, A/A ranges, inputs and command details. F2 is resolved by the
+[accepted contiguous-buffer handoff](../runs/etf-buffer-handoff-2026-10-14.md),
+whose comparison ran without concurrent Rust compilation.
 
 
 ## Counted inline cons slots with the current conversion
