@@ -60,12 +60,13 @@ fn fixed_work() {
                     let first = round * depth;
                     publish(&sender, first, depth, kind == "prepared");
                     if kind == "drain" {
+                        let mut drain = receiver.drain_owned();
                         for expected in first..first + depth {
-                            // Full-drain control uses the owning iterator below.
-                            digest = digest.wrapping_add(expected);
+                            let value = drain.next().unwrap();
+                            assert_eq!(value, expected);
+                            digest = digest.wrapping_add(value);
                         }
-                        let values: Vec<_> = receiver.drain_owned().collect();
-                        assert_eq!(values, (first..first + depth).collect::<Vec<_>>());
+                        assert!(drain.next().is_none());
                     } else {
                         for expected in first..first + depth {
                             let value = black_box(&receiver).take_front().unwrap();
