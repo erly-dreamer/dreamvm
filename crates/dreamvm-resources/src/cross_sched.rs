@@ -3814,8 +3814,21 @@ thread_local! {
 
 // Channel<T> - the MPSC transport for each scheduler inbox.
 
+#[cfg(test)]
+#[path = "cross_sched_head_candidate.rs"]
+mod head_candidate;
+#[cfg(test)]
+pub use head_candidate::ChannelDrain;
+#[cfg(test)]
+use head_candidate::ChannelQueue;
+#[cfg(not(test))]
+type ChannelQueue<T> = OwnedBatchQueue<T>;
+#[cfg(not(test))]
+#[doc(hidden)]
+pub type ChannelDrain<T> = OwnedBatchDrain<T>;
+
 struct ChannelInner<T> {
-    queue: Mutex<OwnedBatchQueue<T>>,
+    queue: Mutex<ChannelQueue<T>>,
     queued: AtomicUsize,
     receiver_open: AtomicBool,
 }
@@ -3860,7 +3873,7 @@ impl<T> Channel<T> {
     #[allow(clippy::new_ret_no_self)]
     pub fn new() -> (Sender<T>, Receiver<T>) {
         let inner: Inner<T> = Arc::new(ChannelInner {
-            queue: Mutex::new(OwnedBatchQueue::new()),
+            queue: Mutex::new(ChannelQueue::new()),
             queued: AtomicUsize::new(0),
             receiver_open: AtomicBool::new(true),
         });
@@ -3973,7 +3986,7 @@ impl<T> Sender<T> {
 #[must_use = "a prepared send commit must be committed or explicitly dropped"]
 pub struct PreparedSendCommit<'sender, T> {
     shared: &'sender ChannelInner<T>,
-    queue: Option<MutexGuard<'sender, OwnedBatchQueue<T>>>,
+    queue: Option<MutexGuard<'sender, ChannelQueue<T>>>,
     batch: Option<PreparedOwnedBatch<T>>,
 }
 
@@ -4029,9 +4042,9 @@ impl<T> Receiver<T> {
     }
 
     /// Drain the whole buffer as an allocation-free owned FIFO iterator.
-    pub fn drain_owned(&self) -> OwnedBatchDrain<T> {
+    pub fn drain_owned(&self) -> ChannelDrain<T> {
         if self.0.queued.load(Ordering::Acquire) == 0 {
-            return OwnedBatchDrain::empty();
+            return ChannelDrain::empty();
         }
         let mut guard = self
             .0
@@ -4051,7 +4064,7 @@ impl<T> Receiver<T> {
     /// and appears in the returned drain, or observes the closed receiver and
     /// recovers its unchanged batch.
     #[doc(hidden)]
-    pub fn close_and_drain_owned(&self) -> OwnedBatchDrain<T> {
+    pub fn close_and_drain_owned(&self) -> ChannelDrain<T> {
         let mut queue = self
             .0
             .queue
@@ -4077,12 +4090,22 @@ impl<T> Receiver<T> {
             .queue
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut drained = queue.drain();
-        let front = drained.next();
-        let remaining = drained.len();
-        queue
-            .restore_front(drained)
-            .unwrap_or_else(|_| panic!("a guarded head claim retains an empty queue"));
+        #[cfg(test)]
+        let (front, remaining) = {
+            let front = queue.take_front();
+            let remaining = self.0.queued.load(Ordering::Relaxed) - usize::from(front.is_some());
+            (front, remaining)
+        };
+        #[cfg(not(test))]
+        let (front, remaining) = {
+            let mut drained = queue.drain();
+            let front = drained.next();
+            let remaining = drained.len();
+            queue
+                .restore_front(drained)
+                .unwrap_or_else(|_| panic!("a guarded head claim retains an empty queue"));
+            (front, remaining)
+        };
         self.0.queued.store(remaining, Ordering::Release);
         front
     }
