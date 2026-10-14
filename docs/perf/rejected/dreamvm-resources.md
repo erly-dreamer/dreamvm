@@ -109,3 +109,89 @@
   singleton cost while eliminating repeated suffix work and qualifying the
   populated, notification, refusal, storage and full-drain controls. The existing
   data does not judge every possible queue design.
+
+## General native inbox compaction and all-match buffer transfer
+
+- **Idea:** Avoid replacement allocation in both native PID and registered-name
+  selective drains. Keep every predicate decision before mutation, then compare
+  (1) same-type into_iter.zip(decisions).filter_map.collect, (2) a single source
+  iterator with captured decision iterator plus shrink_to(original_len), (3)
+  uniform none/all shortcuts with the original mixed partition, and (4) the
+  same shortcuts shrinking before all-match transfer. Every form is safe Rust
+  and preserves both FIFO orders and exact message custody.
+- **Verdict:** reject general compaction on common actual-carrier singleton
+  CPU and retained-storage costs. Reject unbounded all-match transfer because
+  it moves large spare backing to caller custody; rejecting only the empty
+  queue's apparent footprint would miss that cost. Shrinking the transfer fixes
+  retention but regresses common matched singleton delivery. Select only the
+  no-match guard; matched/mixed replacement remains intentionally unchanged.
+  This is a partial fix plus measured rejection, not a false-positive claim or
+  backlog entry. No selector, representation variant or extra mutable field
+  survives.
+- **Evidence:** 2026-10-15, Intel hybrid Linux, default-feature owning-crate
+  release peers against the current original partition. Each of 166 rows has
+  seven pinned alternating A/A then seven A/B pairs, no concurrent Rust builds.
+  Real 184-byte PID and 176-byte registered carriers use public drains/refill;
+  none/prefix-half/all cases cover depths 1/64/4096, one/four independent owners
+  and shared four-owner nonmatching queues. User instructions/cycles and actual
+  child wait4 user+system CPU are retained. Timing includes setup, refill and
+  retirement, not VM execution. Exact noncontiguous FIFO, payload, sender/token/
+  priority metadata and predicate-panic recovery controls pass.
+
+  Plain zip/filter_map compaction: matched singleton PID instructions
+  +0.732%/+0.740%, cycles +8.156%/+8.535%, CPU +9.095%/+9.571%; registered
+  instructions -0.096%/-0.099%, cycles +7.231%/+7.296%, CPU +9.206%/+8.758%.
+  A/A CPU is within 0.655%. Registered nonmatching depth 64 CPU rises
+  +7.019%/+6.919% (A/A -0.032%/-0.155%). Heaptrack removes one allocation
+  and 11776/11264 requested bytes per depth-64 scan for both carrier kinds,
+  including matched/mixed cases. Fewer allocations do not decide CPU.
+  After a burst of 4096 leaves one residual, another nonmatching scan retains
+  capacity 4096 instead of baseline 1: 753664/720896 shallow payload bytes
+  instead of 184/176. This is retained capacity, not RSS or allocator residency.
+
+  Single-source filter_map plus original capacity target: six common controls
+  show PID matched singleton instructions -1.237%/-1.242%, cycles
+  +6.312%/+6.037%, CPU +7.249%/+6.775%; registered instructions
+  -1.464%/-1.468%, cycles +8.564%/+8.251%, CPU +9.107%/+9.050%.
+  A/A CPU is within 0.241%. Registered nonmatching depth 64 improves
+  12.113%/12.029% CPU. Sparse queue capacity matches baseline 1, but common
+  matched delivery remains slower; stop without expanding that variant.
+
+  Uniform unbounded transfer: all-match singleton CPU improves
+  31.638–33.029%, but after a burst leaves one residual it returns capacity
+  4096 to the caller versus baseline 4 (PID 753664 vs 736 returned payload
+  bytes; registered 720896 vs 704). The census retains the returned vector
+  while measuring the empty queue, then verifies its payload before drop.
+  This changed lifetime is not accepted as free allocation removal.
+
+  Uniform bounded transfer shrinks before all-match custody handoff: sparse
+  returned capacity is 1, but ordinary singleton PID instructions
+  +20.427%/+20.438%, cycles +5.226%/+5.702%, CPU +6.778%/+6.743%; registered
+  instructions +22.192%/+22.184%, cycles +11.333%/+10.918%, CPU
+  +12.172%/+12.057%. A/A CPU is within 0.379%. Large-queue gains do not
+  justify that common-case resize cost or further growth-policy tuning.
+
+  Selected no-match guard: independent nonmatching CPU -63.357% to -94.811%,
+  shared nonmatching -76.553% to -91.288%; matched/mixed CPU -0.252% to
+  +1.688%, accepted as a small added decision-scan cost. Only nonmatching
+  depth-64 allocation slopes lose one request and 11776/11264 bytes;
+  matched/mixed counts and bytes remain identical. Original sparse retained
+  and returned capacity behavior remains. No application speedup is claimed.
+- **Source:** Plain compaction consumes the original Vec via zip(selected),
+  returning Some(message) for unselected entries and pushing selected entries
+  into taken. Single-source form replaces zip with choices.next().expect for
+  each original entry and shrinks the collected Vec to original_len.
+  Uniform forms first check !selected.contains(true), shrink_to_fit the queue
+  and return empty; all-match checks !selected.contains(false) then mem::take
+  the queue. Bounded form shrink_to_fit's before that transfer. Mixed uses the
+  original stable partition and replacement buffer. Current code deletes all
+  compaction/all-match variants and retains only the no-match check, followed
+  by the original matched/mixed implementation. Every path publishes exact
+  queue depth under the original mutex; producer gauge behavior is unchanged.
+  Exact source/tree and executable identities, all rows, allocation traces and
+  diagnostics are in [the packet](../runs/resources-native-inbox-partition-2026-10-15.json).
+- **Reopen when:** A simpler safe alternative beats the selected no-match guard
+  plus original matched partition on actual singleton and populated carriers,
+  with baseline-equivalent queue/returned custody and bounded spare storage.
+  Vec::extract_if is excluded by the current MSRV 1.85; a deliberately changed
+  MSRV may make it a fresh candidate, still requiring the same controls.

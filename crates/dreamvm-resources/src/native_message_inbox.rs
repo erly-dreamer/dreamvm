@@ -225,7 +225,7 @@ impl NativeMessageInbox {
         let selected: Vec<bool> = buf.iter().map(|c| keep(&c.to)).collect();
         if !selected.contains(&true) {
             // Preserve the previous nonempty scan's capacity target without
-            // moving messages belonging to another scheduler.
+            // repartitioning messages belonging to another scheduler.
             buf.shrink_to_fit();
             self.queued.store(buf.len(), Ordering::Relaxed);
             return Vec::new();
@@ -286,7 +286,7 @@ impl NativeMessageInbox {
         let selected: Vec<bool> = buf.iter().map(|message| keep(&message.to)).collect();
         if !selected.contains(&true) {
             // Preserve the previous nonempty scan's capacity target without
-            // moving messages belonging to another scheduler.
+            // repartitioning messages belonging to another scheduler.
             buf.shrink_to_fit();
             self.registered_queued.store(buf.len(), Ordering::Relaxed);
             return Vec::new();
