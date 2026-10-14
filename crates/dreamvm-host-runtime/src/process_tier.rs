@@ -1822,10 +1822,12 @@ impl AsyncCtx {
     /// Invoke an owned BEAM fun as this process and resume with its result.
     ///
     /// The fun shares this pid, mailbox, dictionary and group leader. Its
-    /// target must already be loaded. The runtime also needs a loaded
-    /// `erlang:apply/2` entry; an absent entry reports `Unavailable`.
-    /// An uncaught exception terminates this
+    /// BEAM target must already be loaded. VM-provided builtin funs need no
+    /// loaded OTP wrapper module. An uncaught exception terminates this
     /// process; use [`Self::apply_fun_caught`] to inspect it and continue.
+    /// Entry failures such as `badfun` and `badarity` include the runtime's
+    /// `dreamvm_native_apply:apply/2` frame. Accepted tail calls discard that
+    /// frame, including when the called function raises.
     ///
     /// # Errors
     ///
@@ -1851,10 +1853,10 @@ impl AsyncCtx {
 
     /// Invoke an owned BEAM fun and return exceptions to this continuation.
     ///
-    /// Exceptions retain their exact class, reason and BEAM stacktrace. The
-    /// fun target and the runtime's `erlang:apply/2` entry must already be
-    /// loaded; an absent runtime entry reports `Unavailable`. The first apply
-    /// acknowledges readiness.
+    /// Exceptions retain their exact class, reason and BEAM stacktrace,
+    /// including the entry-failure frame described by [`Self::apply_fun`].
+    /// The fun's BEAM target must already be loaded; VM-provided builtin funs
+    /// need no loaded OTP wrapper module. The first apply acknowledges readiness.
     ///
     /// # Errors
     ///
@@ -3177,10 +3179,12 @@ impl ThreadCtx {
     /// Invoke an owned BEAM fun as this process and resume with its result.
     ///
     /// The fun shares this pid, mailbox, dictionary and group leader. Its
-    /// target must already be loaded. The runtime also needs a loaded
-    /// `erlang:apply/2` entry; an absent entry reports `Unavailable`.
-    /// An uncaught exception terminates this
+    /// BEAM target must already be loaded. VM-provided builtin funs need no
+    /// loaded OTP wrapper module. An uncaught exception terminates this
     /// process; use [`Self::apply_fun_caught`] to inspect it and continue.
+    /// Entry failures such as `badfun` and `badarity` include the runtime's
+    /// `dreamvm_native_apply:apply/2` frame. Accepted tail calls discard that
+    /// frame, including when the called function raises.
     /// The original OS thread resumes after the applied call, retaining its
     /// pool permit and finalizer throughout the operation.
     ///
@@ -3202,10 +3206,10 @@ impl ThreadCtx {
 
     /// Invoke an owned BEAM fun and return exceptions to this continuation.
     ///
-    /// Exceptions retain their exact class, reason and BEAM stacktrace. The
-    /// fun target and the runtime's `erlang:apply/2` entry must already be
-    /// loaded; an absent runtime entry reports `Unavailable`. The first apply
-    /// acknowledges readiness.
+    /// Exceptions retain their exact class, reason and BEAM stacktrace,
+    /// including the entry-failure frame described by [`Self::apply_fun`].
+    /// The fun's BEAM target must already be loaded; VM-provided builtin funs
+    /// need no loaded OTP wrapper module. The first apply acknowledges readiness.
     ///
     /// # Errors
     ///

@@ -133,12 +133,13 @@ Use `ctx.apply_fun(fun, owned_arguments).await` when BEAM has returned an
 owned local or external fun. `apply_fun_caught` returns its caught
 exception through the same error type. The fun runs under this process
 with the same mailbox and dictionary; its callable target must already be
-loaded. These fun forms also need a loaded `erlang:apply/2` entry and report
-`Unavailable` without it; a minimal application-only bundle does not supply
-that OTP entry. An invalid fun or argument count follows BEAM's ordinary `badfun`
-or `badarity` exception behavior. Admission errors leave the original
-context available; `Resources` reports that process storage could not
-admit the call. The native home stays on its original scheduler while the
+loaded when it is a BEAM function. VM-provided builtin funs work without a
+loaded OTP wrapper module. An invalid fun or argument count follows BEAM's
+ordinary `badfun` or `badarity` exception behavior. These entry failures include
+`dreamvm_native_apply:apply/2` in the stacktrace. Once the tail call accepts its
+target, that entry frame disappears, including when the called function raises.
+Admission errors leave the original context available; `Resources` reports that
+process storage could not admit the call. The native home stays on its original scheduler while the
 applied function runs.
 
 After dispatch, dropping the apply future before it returns terminates the

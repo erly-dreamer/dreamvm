@@ -94,11 +94,13 @@ identity, dictionary and unread mail for both homes.
 `ctx.apply_caught(...)` returns `ProcessApplyError::Exception` with the exact
 class, reason and BEAM stacktrace. An uncaught exception terminates the process.
 An owned local or external fun uses `apply_fun` or `apply_fun_caught` with the
-same result and process-state rules. These currently also require the loaded
-`erlang:apply/2` entry, so a minimal bundle containing only your module is not
-enough for fun calls. Thread calls use the same method names without `.await`.
+same result and process-state rules. VM-provided builtin funs work without a
+loaded OTP wrapper module. An invalid fun or wrong argument count includes the
+runtime's `dreamvm_native_apply:apply/2` entry frame in its exception stacktrace.
+Accepted tail calls discard that frame, even if the called function raises.
+Thread calls use the same method names without `.await`.
 
-Initial targets must already be loaded. An unavailable MFA reports
+Initial BEAM targets must already be loaded. An unavailable MFA reports
 `Unavailable`; an absent fun target follows the ordinary BEAM fun exception
 without loading its code. Dropping a dispatched async apply future before it
 returns terminates the applying process and closes the context, including
