@@ -105059,6 +105059,129 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "beam")]
+    #[test]
+    fn parked_rust_terminal_restore_refusal_keeps_original_owner_and_cause() {
+        for uncaught in [true, false] {
+            let mut scheduler =
+                crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+                    .unwrap();
+            scheduler.kernel.claim_resident_home().unwrap();
+            let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+                "fairness_spawn_burst",
+            ))
+            .unwrap();
+            let portable =
+                dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref())
+                    .unwrap();
+            let module = scheduler
+                .activate_portable_module(Arc::new(portable))
+                .unwrap();
+            let kernel = &mut scheduler.kernel;
+            let (probe, _, exits, drops) = root_admission_probe(false);
+            let pid = kernel
+                .admit_root_rust_host(
+                    probe,
+                    RootRustHostConfig::new(SpawnOpts::default(), "apply_terminal_retry"),
+                )
+                .unwrap();
+            assert!(kernel.host_attachments.begin_process_apply(&pid, 1));
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            let interp = lease.with_exact_resident(|_, heap| {
+                InterpreterProcess::new_in_term_scope(pid.clone(), heap)
+            });
+            lease.finish_parked();
+            let mut task = crate::Task::new(pid.clone(), interp, module);
+            task.try_prepare_terminal_cleanup().unwrap();
+            let (ack, mut completion) = dreamvm_node_substrate::ProcessApplyAck::channel();
+            kernel.enter_rust_apply(&pid, task, 1, false, ack).unwrap();
+            let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
+            if uncaught {
+                kernel
+                    .residents
+                    .with_beam_task_mut(&pid, |task| {
+                        task.process_apply_parent.as_mut().unwrap()[0].result =
+                            Some(crate::task::ProcessApplySettlement::Uncaught {
+                                reason: reason.clone(),
+                                completion:
+                                    crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
+                                        pid.clone(),
+                                        reason.clone(),
+                                    ),
+                                incident: None,
+                            });
+                    })
+                    .unwrap()
+                    .unwrap();
+            }
+            kernel.host_attachments.reject_next_apply_restore_for_test();
+            if uncaught {
+                assert!(!kernel.restore_process_apply_parent(&pid));
+            } else {
+                assert!(matches!(
+                    kernel.select_resident_exit(&pid, ExitReason::Kill),
+                    Ok(ResidentTerminalStart::Deferred)
+                ));
+            }
+            assert!(matches!(
+                completion.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            assert_eq!(exits.load(Ordering::SeqCst), 0);
+            assert_eq!(drops.load(Ordering::SeqCst), 0);
+            assert!(!kernel.host_attachments.contains(&pid));
+            assert_eq!(
+                kernel
+                    .residents
+                    .with_beam_task(&pid, |task| {
+                        let parent = &task.process_apply_parent.as_ref().unwrap()[0];
+                        assert!(matches!(
+                            parent.home,
+                            crate::task::ProcessApplyHome::Rust { generation: 1, .. }
+                        ));
+                        match &parent.result {
+                            Some(crate::task::ProcessApplySettlement::Uncaught {
+                                reason: retained,
+                                ..
+                            }) => {
+                                assert_eq!(retained.as_portable_atom(), reason.as_portable_atom());
+                                true
+                            }
+                            None => false,
+                            _ => panic!("the original terminal purpose cannot become a return"),
+                        }
+                    })
+                    .unwrap()
+                    .unwrap(),
+                uncaught
+            );
+            if uncaught {
+                assert!(kernel.restore_process_apply_parent(&pid));
+            }
+            for _ in 0..64 {
+                if !kernel.contains_resident(&pid) {
+                    break;
+                }
+                let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+                match kernel.drive_due_pending_owner_exit(due) {
+                    Some(PendingSelectedOwnerExitDrive::Prepared(terminal))
+                    | Some(PendingSelectedOwnerExitDrive::Contained(terminal)) => {
+                        kernel.finish_prepared_selected_resident_terminal(terminal);
+                    }
+                    Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                    _ => panic!("the same terminal remains driveable after refusal"),
+                }
+            }
+            assert!(!kernel.contains_resident(&pid));
+            assert!(matches!(
+                completion.try_recv().unwrap(),
+                Err(dreamvm_node_substrate::ProcessApplyError::Closed)
+            ));
+            assert_eq!(exits.load(Ordering::SeqCst), usize::from(uncaught));
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
+        }
+    }
+
     #[test]
     fn configured_runtime_limits_exist_before_kernel_publication() {
         let pending_limits = PendingWorkLimits::new()

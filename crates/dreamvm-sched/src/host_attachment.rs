@@ -815,6 +815,8 @@ pub(crate) struct HostAttachmentStore {
     entries: Vec<HostAttachmentEntry>,
     #[cfg(test)]
     fail_next_active_prepare: bool,
+    #[cfg(all(test, feature = "beam"))]
+    fail_next_apply_restore: bool,
 }
 
 impl HostAttachmentStore {
@@ -824,6 +826,8 @@ impl HostAttachmentStore {
             entries: Vec::new(),
             #[cfg(test)]
             fail_next_active_prepare: false,
+            #[cfg(all(test, feature = "beam"))]
+            fail_next_apply_restore: false,
         }
     }
 
@@ -1070,7 +1074,16 @@ impl HostAttachmentStore {
 
     #[cfg(feature = "beam")]
     pub(crate) fn reserve_apply_restore(&mut self) -> bool {
+        #[cfg(test)]
+        if std::mem::take(&mut self.fail_next_apply_restore) {
+            return false;
+        }
         self.entries.try_reserve(1).is_ok()
+    }
+
+    #[cfg(all(test, feature = "beam"))]
+    pub(crate) fn reject_next_apply_restore_for_test(&mut self) {
+        self.fail_next_apply_restore = true;
     }
 
     #[cfg(feature = "beam")]
