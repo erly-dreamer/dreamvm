@@ -2651,6 +2651,8 @@ impl RegionSetConsBuildLoan<'_> {
 pub struct RegionSetTupleBuildLoan<'owner> {
     inputs: RegionSetConsBuildLoan<'owner>,
     words: BuildVec<ObjectStorageWord>,
+    inline_words: [ObjectStorageWord; 5],
+    inline_len: usize,
     arity: Option<usize>,
 }
 
@@ -2674,10 +2676,15 @@ impl<'owner> RegionSetTupleBuildLoan<'owner> {
             u64::try_from(arity).map_err(|_| RegionSetTermBuildRejection::Capacity)?,
         )
         .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        self.words
-            .try_reserve_exact(count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        self.words.push(header);
+        if count <= self.inline_words.len() {
+            self.inline_words[0] = header;
+            self.inline_len = 1;
+        } else {
+            self.words
+                .try_reserve_exact(count)
+                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+            self.words.push(header);
+        }
         self.arity = Some(arity);
         Ok(())
     }
@@ -2688,10 +2695,15 @@ impl<'owner> RegionSetTupleBuildLoan<'owner> {
         let arity = self
             .arity
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-        if self.words.len() > arity {
+        if self.prepared_words().len() > arity {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
-        self.words.push(ObjectStorageWord::execution(word));
+        if self.inline_len != 0 {
+            self.inline_words[self.inline_len] = ObjectStorageWord::execution(word);
+            self.inline_len += 1;
+        } else {
+            self.words.push(ObjectStorageWord::execution(word));
+        }
         Ok(())
     }
     /// Replace a prepared literal atom after original destination admission.
@@ -2706,11 +2718,27 @@ impl<'owner> RegionSetTupleBuildLoan<'owner> {
             .checked_add(1)
             .ok_or(RegionSetTermBuildRejection::Capacity)?;
         let field = self
-            .words
+            .prepared_words_mut()
             .get_mut(index)
             .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
         *field = ObjectStorageWord::execution(word);
         Ok(())
+    }
+
+    fn prepared_words(&self) -> &[ObjectStorageWord] {
+        if self.inline_len != 0 {
+            &self.inline_words[..self.inline_len]
+        } else {
+            &self.words
+        }
+    }
+
+    fn prepared_words_mut(&mut self) -> &mut [ObjectStorageWord] {
+        if self.inline_len != 0 {
+            &mut self.inline_words[..self.inline_len]
+        } else {
+            &mut self.words
+        }
     }
 }
 
@@ -27809,14 +27837,14 @@ struct PreparedSingleTupleTail {
     result: ExecutionWord,
 }
 
-struct PreparedTermBuildTail<'plan> {
+struct PreparedTermBuildTail<'plan, Words = BuildVec<ObjectStorageWord>> {
     base: NonNull<u8>,
     allocation: Layout,
     direct: DirectLayout,
     descriptor: CanonicalDescriptor,
     young_end: usize,
     cold_end: usize,
-    words: BuildVec<ObjectStorageWord>,
+    words: Words,
     starts: PreparedTermTailStarts<'plan>,
     records: BuildVec<(
         DescriptorRecordPlan,
@@ -31384,13 +31412,13 @@ impl RegionSetOwner {
         }))
     }
 
-    fn commit_single_tuple_tail(
+    fn commit_single_tuple_tail<Words: AsRef<[ObjectStorageWord]>>(
         &mut self,
         stage: PreparedSingleTupleTail,
-        initialized: BuildVec<ObjectStorageWord>,
+        initialized: Words,
         binary_base: RegionSetFragmentInstallVHeapBase,
     ) -> RegionSetTermBuildCommit {
-        let words = initialized.len();
+        let words = initialized.as_ref().len();
         self.commit_prepared_term_tail(PreparedTermBuildTail {
             base: stage.base,
             allocation: stage.allocation,
@@ -31425,7 +31453,7 @@ impl RegionSetOwner {
         base: RegionSetFragmentInstallVHeapBase,
         prepare: impl FnOnce(&mut RegionSetTupleBuildLoan<'_>) -> Result<(), E>,
     ) -> Result<Result<Option<RegionSetTermBuildCommit>, E>, RegionSetTermBuildRejection> {
-        let (words, stage) = {
+        let (words, inline_words, inline_len, stage) = {
             let mut loan = RegionSetTupleBuildLoan {
                 inputs: RegionSetConsBuildLoan {
                     owner: self,
@@ -31433,6 +31461,8 @@ impl RegionSetOwner {
                     source: None,
                 },
                 words: BuildVec::new_in(capture_allocator()),
+                inline_words: [ObjectStorageWord::from_raw(0); 5],
+                inline_len: 0,
                 arity: None,
             };
             if let Err(error) = prepare(&mut loan) {
@@ -31442,7 +31472,7 @@ impl RegionSetOwner {
                 .arity
                 .and_then(|arity| arity.checked_add(1))
                 .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-            if loan.words.len() != count {
+            if loan.prepared_words().len() != count {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
             }
             let identity = self
@@ -31450,9 +31480,9 @@ impl RegionSetOwner {
                 .map_err(RegionSetTermBuildRejection::TermDomain)?;
             let mut admission = RegionSetRootAdmissionView {
                 owner: self,
-                source: loan.inputs.source,
+                source: loan.inputs.source.take(),
             };
-            for (index, field) in loan.words.iter().skip(1).copied().enumerate() {
+            for (index, field) in loan.prepared_words().iter().skip(1).copied().enumerate() {
                 let word = field
                     .decode_execution()
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
@@ -31476,10 +31506,14 @@ impl RegionSetOwner {
                     .expect("tuple capacity source is open"),
                 count,
             )?;
-            (loan.words, stage)
+            (loan.words, loan.inline_words, loan.inline_len, stage)
         };
         Ok(Ok(stage.map(|stage| {
-            self.commit_single_tuple_tail(stage, words, base)
+            if inline_len != 0 {
+                self.commit_single_tuple_tail(stage, &inline_words[..inline_len], base)
+            } else {
+                self.commit_single_tuple_tail(stage, words, base)
+            }
         })))
     }
 
@@ -31509,21 +31543,24 @@ impl RegionSetOwner {
     }
 
     /// Publish an already checked tail with no allocation or refusal afterward.
-    fn commit_prepared_term_tail(&mut self, tail: PreparedTermBuildTail<'_>) {
+    fn commit_prepared_term_tail<Words: AsRef<[ObjectStorageWord]>>(
+        &mut self,
+        tail: PreparedTermBuildTail<'_, Words>,
+    ) {
         self.commit_prepared_term_tail_with_literal_origins(tail, None);
     }
 
-    fn commit_prepared_term_tail_with_literal_origins(
+    fn commit_prepared_term_tail_with_literal_origins<Words: AsRef<[ObjectStorageWord]>>(
         &mut self,
-        tail: PreparedTermBuildTail<'_>,
+        tail: PreparedTermBuildTail<'_, Words>,
         literal_origins: Option<Vec<ResidentLiteralOrigin>>,
     ) {
         self.commit_prepared_term_tail_with_origin_append(tail, literal_origins, Vec::new());
     }
 
-    fn commit_prepared_term_tail_with_origin_append(
+    fn commit_prepared_term_tail_with_origin_append<Words: AsRef<[ObjectStorageWord]>>(
         &mut self,
-        tail: PreparedTermBuildTail<'_>,
+        tail: PreparedTermBuildTail<'_, Words>,
         literal_origins: Option<Vec<ResidentLiteralOrigin>>,
         append: Vec<(usize, ResidentLiteralOrigin)>,
     ) {
@@ -31541,7 +31578,7 @@ impl RegionSetOwner {
         // An all-inline or wholly reused graph has no physical tail to
         // publish. In particular, a header-only owner has no canonical
         // descriptor section, so even forming its backing pointers is invalid.
-        if words.is_empty()
+        if words.as_ref().is_empty()
             && starts.is_empty()
             && records.is_empty()
             && literal_origins.is_none()
@@ -31588,7 +31625,7 @@ impl RegionSetOwner {
                 .as_ptr()
                 .add(direct.young_words_offset)
                 .cast::<ObjectStorageWord>();
-            for (offset, word) in words.into_iter().enumerate() {
+            for (offset, word) in words.as_ref().iter().copied().enumerate() {
                 destination.add(descriptor.young_len + offset).write(word);
             }
             for offset in 0..starts.len() {
