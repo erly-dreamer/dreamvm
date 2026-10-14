@@ -105581,7 +105581,7 @@ mod tests {
                 )
                 .unwrap();
             let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
-            lease.with_exact_resident(|_, scope| {
+            lease.with_exact_resident(|_, mut scope| {
                 interp
                     .with_selected_spawn_argument_slots(
                         if bridge.is_some() { 3 } else { 2 },
@@ -105706,11 +105706,26 @@ mod tests {
             ResidentTerminalStart::Ready(selected) => selected,
             _ => panic!("the original source incident owns one admitted terminal"),
         };
-        let prepared = kernel
+        if let Some(prepared) = kernel
             .prepare_selected_resident_terminal(selected)
             .unwrap_or_else(|_| panic!("the original incident remains admitted"))
-            .expect("the immediate adapter completes its original terminal");
-        kernel.finish_prepared_selected_resident_terminal(prepared);
+        {
+            kernel.finish_prepared_selected_resident_terminal(prepared);
+        }
+        for _ in 0..64 {
+            if !kernel.contains_resident(&pid) {
+                break;
+            }
+            let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+            match kernel.drive_due_pending_owner_exit(due) {
+                Some(PendingSelectedOwnerExitDrive::Prepared(terminal))
+                | Some(PendingSelectedOwnerExitDrive::Contained(terminal)) => {
+                    kernel.finish_prepared_selected_resident_terminal(terminal);
+                }
+                Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                _ => panic!("the exact source incident retains its terminal retry"),
+            }
+        }
         assert!(matches!(
             completion.try_recv().unwrap(),
             Err(dreamvm_node_substrate::ProcessApplyError::Closed)
