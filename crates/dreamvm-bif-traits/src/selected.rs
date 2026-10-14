@@ -2343,6 +2343,7 @@ impl<'call> NativeCall<'call> {
     ///
     /// # Errors
     /// Rejects a foreign call, an installed terminal or absent atom preparation.
+    #[inline]
     pub fn return_prepared_atom_ref(
         &mut self,
         args: BifArgs<'call>,

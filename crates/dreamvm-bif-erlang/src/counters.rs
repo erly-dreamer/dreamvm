@@ -731,6 +731,7 @@ pub fn prepare_counters_add_effect_for_scope<'scope>(
 /// terminal to the caller because prior loop iterations may already have
 /// completed effects.
 #[doc(hidden)]
+#[inline]
 pub fn try_dispatch_prepared_counters_add_effect<'call, 'scope>(
     scope: &PreparedCountersAddScope<'scope>,
     call: &mut NativeCall<'call>,
