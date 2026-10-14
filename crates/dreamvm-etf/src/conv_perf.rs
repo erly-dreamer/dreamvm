@@ -103,27 +103,72 @@ fn owned_conversion() {
                 ));
                 builder.integer_from_magnitude(negative_or_improper, &limbs)?
             }
-            "list" => {
-                let mut tail = if negative_or_improper {
-                    builder.small(7)?
+            "list" | "listheads" | "listcompound" => {
+                let (mut tail, expected_tail) = if shape == "listcompound" {
+                    let first = builder.small(7)?;
+                    let second = builder.small(8)?;
+                    (
+                        builder.tuple(&[first, second])?,
+                        erly_etf::Term::Tuple(vec![
+                            erly_etf::Term::SmallInteger(7),
+                            erly_etf::Term::SmallInteger(8),
+                        ]),
+                    )
+                } else if negative_or_improper {
+                    (builder.small(7)?, erly_etf::Term::SmallInteger(7))
                 } else {
-                    builder.nil()?
+                    (builder.nil()?, erly_etf::Term::Nil)
                 };
+                let mut expected_elements = Vec::new();
                 for index in (0..width).rev() {
-                    let head = builder.small((index % 31) as i64)?;
+                    let first = (index % 31) as i64;
+                    let mut head = builder.small(first)?;
+                    let mut expected_head = erly_etf::Term::SmallInteger(first as u8);
+                    if shape == "listheads" {
+                        let second = builder.small((first + 1) % 31)?;
+                        let nil = builder.nil()?;
+                        let inner_tail = builder.cons(second, nil)?;
+                        head = builder.cons(head, inner_tail)?;
+                        expected_head = erly_etf::Term::List {
+                            elements: vec![
+                                expected_head,
+                                erly_etf::Term::SmallInteger(((first + 1) % 31) as u8),
+                            ],
+                            tail: Box::new(erly_etf::Term::Nil),
+                        };
+                    }
                     tail = builder.cons(head, tail)?;
+                    expected_elements.push(expected_head);
                 }
+                expected_elements.reverse();
                 expected = erly_etf::Term::List {
-                    elements: (0..width)
-                        .map(|index| erly_etf::Term::SmallInteger((index % 31) as u8))
-                        .collect(),
-                    tail: Box::new(if negative_or_improper {
-                        erly_etf::Term::SmallInteger(7)
-                    } else {
-                        erly_etf::Term::Nil
-                    }),
+                    elements: expected_elements,
+                    tail: Box::new(expected_tail),
                 };
                 tail
+            }
+            "tuplemixed" => {
+                let mut fields = Vec::new();
+                let mut expected_fields = Vec::new();
+                for index in 0..width {
+                    if index % 2 == 0 {
+                        fields.push(builder.small((index % 31) as i64)?);
+                        expected_fields.push(erly_etf::Term::SmallInteger((index % 31) as u8));
+                    } else {
+                        let mut tail = builder.nil()?;
+                        for n in (0..4).rev() {
+                            let head = builder.small(n)?;
+                            tail = builder.cons(head, tail)?;
+                        }
+                        fields.push(tail);
+                        expected_fields.push(erly_etf::Term::List {
+                            elements: (0..4).map(erly_etf::Term::SmallInteger).collect(),
+                            tail: Box::new(erly_etf::Term::Nil),
+                        });
+                    }
+                }
+                expected = erly_etf::Term::Tuple(expected_fields);
+                builder.tuple(&fields)?
             }
             "tuple" => {
                 let fields = (0..width)
