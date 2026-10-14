@@ -733,3 +733,32 @@ fn async_init_uses_original_pid_and_mailbox_before_ready() {
         *service.pid()
     );
 }
+
+#[test]
+fn uncaught_init_apply_preserves_original_exit_in_start_failure() {
+    let runtime = runtime();
+    let error = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed_async(|context| {
+            Box::pin(async move {
+                let result = context
+                    .apply(
+                        atom("convergence_apply_exception"),
+                        atom("raise_exit"),
+                        vec![],
+                    )
+                    .await;
+                assert!(matches!(
+                    result,
+                    Err(dreamvm_host_runtime::ProcessApplyError::Closed)
+                ));
+                Err::<TypedService, _>(atom("factory_fallback_must_not_replace_exit"))
+            })
+        }))
+        .expect_err("uncaught applied exit prevents init ready");
+    let dreamvm_host_runtime::SpawnError::InitFailed { reason } = error else {
+        panic!("expected exact initialization failure, got {error:?}");
+    };
+    let reason: Atom = decode_owned(reason);
+    assert_eq!(reason, atom("exited"));
+}
