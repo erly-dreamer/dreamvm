@@ -3245,13 +3245,12 @@ pub fn decode_nif_external_term_selected(
     if data.first() != Some(&131) || data.get(1) == Some(&80) {
         return None;
     }
-    let prefix_len = dreamvm_etf::selected_nif_first_term_prefix_len(
+    let (decoded, prefix_len) = dreamvm_etf::selected_nif_first_term(
         data,
         dreamvm_etf::DecodeLimits::default().max_size_bytes,
     )?;
     let prefix = &data[..prefix_len];
     admit_selected_nif_etf_prefix(prefix, safe, atom_table, export_lookup, identity_domain)?;
-    let decoded = erly_etf::decode_with_prefix(prefix).ok()?;
     let document = build_nif_call_document(&decoded, identity_domain, atom_table)?;
     Some((document, prefix_len))
 }

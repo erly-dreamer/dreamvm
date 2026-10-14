@@ -67,6 +67,10 @@ passes between decode, callback completion, and mailbox publication.
   bounded slices. Final reachability and placement sealing also yields;
   destination plan resolution and installation have their own admission
   boundary.
+- `selected_nif_first_term` parses one bounded uncompressed prefix without
+  VM admission, returning its generic format tree and consumed width. NIF
+  decoding can reuse this tree after selected atom/export/identity checks;
+  the format tree supplies no VM authority.
 - `owned_to_etf` consumes an `OwnedTerm` into an `erly_etf::Term` for
   distribution. It retires the owner on both success and failure.
 - `DecodeLimits` bounds version-prefixed input and declared inflated size.
