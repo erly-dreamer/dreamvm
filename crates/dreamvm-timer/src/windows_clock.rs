@@ -40,7 +40,7 @@ fn frequency() -> Result<i64, ClockError> {
     })
 }
 
-pub(super) fn sample() -> Result<HostSample, ClockError> {
+pub(super) fn monotonic() -> Result<i64, ClockError> {
     let frequency = frequency()?;
     let ticks = loop {
         let mut counter = 0_i64;
@@ -58,6 +58,11 @@ pub(super) fn sample() -> Result<HostSample, ClockError> {
         }
         std::hint::spin_loop();
     };
+    i64::try_from(i128::from(ticks) * i128::from(SECOND) / i128::from(frequency))
+        .map_err(|_| ClockError::Range)
+}
+
+pub(super) fn system() -> Result<i64, ClockError> {
     let mut wall = FILETIME {
         dwLowDateTime: 0,
         dwHighDateTime: 0,
@@ -73,17 +78,20 @@ pub(super) fn sample() -> Result<HostSample, ClockError> {
         return Err(ClockError::HostRead);
     }
     let filetime = (u64::from(wall.dwHighDateTime) << 32) | u64::from(wall.dwLowDateTime);
-    let monotonic = i64::try_from(i128::from(ticks) * i128::from(SECOND) / i128::from(frequency))
-        .map_err(|_| ClockError::Range)?;
-    let system =
-        i64::try_from(i128::from(filetime) * 100 - FILETIME_UNIX_SECONDS * i128::from(SECOND))
-            .map_err(|_| ClockError::Range)?;
-    Ok(HostSample { monotonic, system })
+    i64::try_from(i128::from(filetime) * 100 - FILETIME_UNIX_SECONDS * i128::from(SECOND))
+        .map_err(|_| ClockError::Range)
+}
+
+pub(super) fn sample() -> Result<HostSample, ClockError> {
+    super::paired_sources(monotonic, system)
 }
 
 pub(super) fn source_info(monotonic: bool) -> Result<super::HostTimeSource, ClockError> {
-    let sample = sample()?;
-    let frequency = u64::try_from(frequency()?).map_err(|_| ClockError::Range)?;
+    let frequency = if monotonic {
+        u64::try_from(frequency()?).map_err(|_| ClockError::Range)?
+    } else {
+        100
+    };
     Ok(super::HostTimeSource {
         function: if monotonic {
             "QueryPerformanceCounter"
@@ -94,9 +102,9 @@ pub(super) fn source_info(monotonic: bool) -> Result<super::HostTimeSource, Cloc
         resolution: if monotonic { frequency } else { 100 },
         used_resolution: monotonic.then_some(frequency >> 10),
         time_ns: if monotonic {
-            sample.monotonic
+            self::monotonic()?
         } else {
-            sample.system
+            system()?
         },
     })
 }

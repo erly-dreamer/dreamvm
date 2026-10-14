@@ -132,9 +132,17 @@ discard the same ten low bits as pinned `sys/win32/sys_time.c`; wall-clock
 resolution follows that source's 100 Hz qualification, independently of
 FILETIME representation. Windows remains an uncorrected host and uses the
 same VM-owned drift estimator. Native Windows compilation and replay are
-required to qualify that platform; Linux-only checks cannot establish them.
+required for official release qualification; Linux iteration does not gate on
+those checks and cannot establish native Windows behavior.
 
-Native source-info queries use the same host sampler as the paired clock,
+Ordinary observations, deadline reads and admission sample only native
+monotonic time. Correction polls sample wall time only after the committed
+correction deadline is due. Construction and finalization retain monotonic-then-
+wall sampling. Readers share a read lock; admission retains the exclusive write
+guard until commit or cancellation. Only a panic under the write guard poisons
+the clock.
+
+Native source-info queries sample only their requested native provider,
 without VM correction or virtual overrides. Per-source resolution reports
 ticks per second from that source, not the combined correction error bound.
 Windows reports QPC frequency and its discarded-bit effective frequency,

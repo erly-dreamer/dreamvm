@@ -1,20 +1,7 @@
 //! VM-owned paired clock correction prerequisite. Observation never publishes
 //! an offset change; its original prepared update must first be admitted by
 //! the scheduler's time-offset monitor owner.
-#[cfg(not(test))]
-use std::sync::Mutex as StateLock;
-#[cfg(test)]
-use std::sync::RwLock as StateLock;
-#[cfg(not(test))]
-type StateReadGuard<'a> = std::sync::MutexGuard<'a, State>;
-#[cfg(test)]
-type StateReadGuard<'a> = std::sync::RwLockReadGuard<'a, State>;
-#[cfg(not(test))]
-type StateWriteGuard<'a> = std::sync::MutexGuard<'a, State>;
-#[cfg(test)]
-type StateWriteGuard<'a> = std::sync::RwLockWriteGuard<'a, State>;
-#[cfg(all(test, unix))]
-const SPLIT_HOST_SAMPLING: bool = true;
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 const SECOND: i64 = 1_000_000_000;
 const SHORT: i64 = 15 * SECOND;
@@ -272,7 +259,7 @@ impl std::error::Error for ClockUpdateRejection {}
 /// Exact clock admission held while the original return and monitor cohort
 /// finish their own admission. Dropping it leaves the clock unchanged.
 pub struct ClockCommitGuard<'a> {
-    original: StateWriteGuard<'a>,
+    original: RwLockWriteGuard<'a, State>,
     next: State,
 }
 impl ClockCommitGuard<'_> {
@@ -290,7 +277,7 @@ pub struct VmClock {
     mode: TimeWarpMode,
     small: i64,
     large: i64,
-    state: StateLock<State>,
+    state: RwLock<State>,
 }
 /// Metadata and raw nanosecond observation from the clock's native provider.
 #[derive(Clone, Copy, Debug)]
@@ -342,7 +329,7 @@ impl VmClock {
             mode,
             small: large / 10,
             large,
-            state: StateLock::new(State {
+            state: RwLock::new(State {
                 generation: 0,
                 host_anchor: host.monotonic,
                 mono_anchor: 0,
@@ -399,7 +386,7 @@ impl VmClock {
     /// The currently published offset state, without finalizing it.
     ///
     /// # Panics
-    /// Panics if the original clock lock was poisoned by an invariant failure.
+    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     pub fn offset_state(&self) -> TimeOffsetState {
         match self.mode {
             TimeWarpMode::No => TimeOffsetState::Final,
@@ -417,25 +404,11 @@ impl VmClock {
             }
         }
     }
-    fn read_state(&self) -> std::sync::LockResult<StateReadGuard<'_>> {
-        #[cfg(test)]
-        {
-            self.state.read()
-        }
-        #[cfg(not(test))]
-        {
-            self.state.lock()
-        }
+    fn read_state(&self) -> std::sync::LockResult<RwLockReadGuard<'_, State>> {
+        self.state.read()
     }
-    fn write_state(&self) -> std::sync::LockResult<StateWriteGuard<'_>> {
-        #[cfg(test)]
-        {
-            self.state.write()
-        }
-        #[cfg(not(test))]
-        {
-            self.state.lock()
-        }
+    fn write_state(&self) -> std::sync::LockResult<RwLockWriteGuard<'_, State>> {
+        self.state.write()
     }
     /// Extrapolate the committed correction anchor without consuming updates.
     ///
@@ -443,7 +416,7 @@ impl VmClock {
     /// Returns a typed host, range, or qualification rejection without publication.
     ///
     /// # Panics
-    /// Panics if the original clock lock was poisoned by an invariant failure.
+    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     pub fn observe(&self) -> Result<ClockObservation, ClockError> {
         let state = self.read_state().expect("VM clock lock is not poisoned");
         observation(&state, observation_host_monotonic()?)
@@ -483,21 +456,11 @@ impl VmClock {
     /// Returns a typed host, range, or qualification rejection without publication.
     ///
     /// # Panics
-    /// Panics if the original clock lock was poisoned by an invariant failure.
+    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     pub fn prepare_update(&self) -> Result<Option<ClockUpdate>, ClockError> {
         let state = self.read_state().expect("VM clock lock is not poisoned");
-        #[cfg(all(test, unix))]
-        {
-            if SPLIT_HOST_SAMPLING {
-                self.prepare_from_sources(&state, host_monotonic, host_system)
-            } else {
-                self.prepare_from(&state, host_sample()?, false)
-            }
-        }
-        #[cfg(not(all(test, unix)))]
-        self.prepare_from(&state, host_sample()?, false)
+        self.prepare_from_sources(&state, host_monotonic, host_system)
     }
-    #[cfg(all(test, unix))]
     fn prepare_from_sources(
         &self,
         state: &State,
@@ -523,7 +486,7 @@ impl VmClock {
     /// Returns a typed host, range, or qualification rejection without publication.
     ///
     /// # Panics
-    /// Panics if the original clock lock was poisoned by an invariant failure.
+    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     pub fn prepare_finalize(&self) -> Result<ClockUpdate, ClockError> {
         let state = self.read_state().expect("VM clock lock is not poisoned");
         self.prepare_from(&state, host_sample()?, true)?
@@ -708,7 +671,7 @@ impl VmClock {
     /// Returns a typed host, range, or qualification rejection without publication.
     ///
     /// # Panics
-    /// Panics if the original clock lock was poisoned by an invariant failure.
+    /// Panics if an invariant failure while holding the write guard poisoned the clock.
     #[allow(
         clippy::result_large_err,
         reason = "rejection returns the original scalar proposal without a new allocation"
@@ -787,36 +750,25 @@ fn observation(state: &State, host: i64) -> Result<ClockObservation, ClockError>
         offset_ns: state.offset,
     })
 }
-// Private native sampling peer; normal library builds retain paired reads.
+// Reads extrapolate the committed anchor; wall sampling is reserved for
+// construction, due correction, finalization and explicit wall-source queries.
 fn observation_host_monotonic() -> Result<i64, ClockError> {
-    #[cfg(all(test, unix))]
-    {
-        if SPLIT_HOST_SAMPLING {
-            host_monotonic()
-        } else {
-            Ok(host_sample()?.monotonic)
-        }
-    }
-    #[cfg(not(all(test, unix)))]
-    {
-        Ok(host_sample()?.monotonic)
-    }
+    host_monotonic()
 }
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 fn host_monotonic() -> Result<i64, ClockError> {
     host_clock(rustix::time::ClockId::Monotonic)
 }
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 fn host_system() -> Result<i64, ClockError> {
     host_clock(rustix::time::ClockId::Realtime)
 }
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 fn host_clock(id: rustix::time::ClockId) -> Result<i64, ClockError> {
     let value = rustix::time::clock_gettime(id);
     i64::try_from(i128::from(value.tv_sec) * i128::from(SECOND) + i128::from(value.tv_nsec))
         .map_err(|_| ClockError::Range)
 }
-#[cfg(all(test, unix))]
 fn paired_sources(
     monotonic: impl FnOnce() -> Result<i64, ClockError>,
     system: impl FnOnce() -> Result<i64, ClockError>,
@@ -826,23 +778,25 @@ fn paired_sources(
         system: system()?,
     })
 }
-#[cfg(all(test, unix))]
+#[cfg(unix)]
 fn host_sample() -> Result<HostSample, ClockError> {
     paired_sources(host_monotonic, host_system)
 }
-#[cfg(all(unix, not(test)))]
-fn host_sample() -> Result<HostSample, ClockError> {
-    use rustix::time::{ClockId, clock_gettime};
-    let mono = clock_gettime(ClockId::Monotonic);
-    let sys = clock_gettime(ClockId::Realtime);
-    let ns = |value: rustix::time::Timespec| {
-        i64::try_from(i128::from(value.tv_sec) * i128::from(SECOND) + i128::from(value.tv_nsec))
-            .map_err(|_| ClockError::Range)
-    };
-    Ok(HostSample {
-        monotonic: ns(mono)?,
-        system: ns(sys)?,
-    })
+#[cfg(windows)]
+fn host_monotonic() -> Result<i64, ClockError> {
+    windows_host::monotonic()
+}
+#[cfg(windows)]
+fn host_system() -> Result<i64, ClockError> {
+    windows_host::system()
+}
+#[cfg(not(any(unix, windows)))]
+fn host_monotonic() -> Result<i64, ClockError> {
+    Err(ClockError::UnsupportedPlatform)
+}
+#[cfg(not(any(unix, windows)))]
+fn host_system() -> Result<i64, ClockError> {
+    Err(ClockError::UnsupportedPlatform)
 }
 #[cfg(unix)]
 fn host_time_source(monotonic: bool) -> Result<HostTimeSource, ClockError> {
@@ -859,29 +813,10 @@ fn host_time_source(monotonic: bool) -> Result<HostTimeSource, ClockError> {
     }
     let frequency =
         u64::try_from((i128::from(SECOND) / ns).max(1)).map_err(|_| ClockError::Range)?;
-    #[cfg(test)]
-    let time_ns = if SPLIT_HOST_SAMPLING {
-        if monotonic {
-            host_monotonic()?
-        } else {
-            host_system()?
-        }
+    let time_ns = if monotonic {
+        host_monotonic()?
     } else {
-        let sample = host_sample()?;
-        if monotonic {
-            sample.monotonic
-        } else {
-            sample.system
-        }
-    };
-    #[cfg(not(test))]
-    let time_ns = {
-        let sample = host_sample()?;
-        if monotonic {
-            sample.monotonic
-        } else {
-            sample.system
-        }
+        host_system()?
     };
     Ok(HostTimeSource {
         function: "clock_gettime",
