@@ -2767,6 +2767,25 @@ impl ResidentRuntime {
         slot.close_with_native_source_claim(source)
     }
 
+    /// Join the already selected pre-ready terminal without selecting a cause.
+    ///
+    /// This receipt cannot publish ready or claim cleanup. It only waits for
+    /// the original scheduler-selected startup reason and owner retirement.
+    #[doc(hidden)]
+    pub fn selected_initialization_close_claim(&self) -> Option<StartupCloseClaim> {
+        let slot = self.startup_slot.get()?;
+        let state = slot
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let StartupTerminalState::Closing(selected) = &state.terminal else {
+            return None;
+        };
+        Some(StartupCloseClaim {
+            ticket: Arc::clone(&selected.ticket),
+        })
+    }
+
     /// Wait until the consuming ready terminal commits or startup closes.
     ///
     /// A body may acknowledge initialization before the spawning owner has
