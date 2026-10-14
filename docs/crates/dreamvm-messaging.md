@@ -78,6 +78,15 @@ selects the caller pid or alias for routing. Runtime adapters use the hidden
 process-home capability. The source remains move-only across ordered ingress,
 capacity retry, preparation failure, and retirement.
 
+## Same-process application values
+
+The shared `ProcessApplyTarget`, `ProcessApplyError` and `ProcessApplyResult`
+carry an owned MFA or fun and its detached return or exception. They contain
+no execution, scheduler, heap loan, acknowledgement or runtime handle.
+Native homes and cooperative fibers use this one vocabulary; node substrate
+reexports it and owns the upper completion transport. Runtime admission and
+callable dispatch remain interpreter and scheduler responsibilities.
+
 ## Dependencies and verification
 
 The crate depends on term and NIF owned-value foundations, BIF kernel mask

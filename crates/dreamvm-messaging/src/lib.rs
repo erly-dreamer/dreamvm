@@ -96,6 +96,7 @@ mod dest;
 #[path = "selected_kernel.rs"]
 mod kernel;
 mod lifecycle;
+mod process_apply;
 #[path = "selected_reply.rs"]
 mod reply;
 mod request;
@@ -108,6 +109,7 @@ pub use delivery::{
 pub use dest::{Dest, DestCohortForward, DestCohortInverse, DestCohortTransfer, IntoDest};
 pub use kernel::{NodeDownReason, NodeInfo, NodeType};
 pub use lifecycle::{ProcessEffectError, ProcessMonitor};
+pub use process_apply::{ProcessApplyError, ProcessApplyResult, ProcessApplyTarget};
 pub use reply::{ReplyError, ReplyScope, ReplyScopeError, ReplyTo};
 pub use reply::{
     SelectedNodeMessageSource, SelectedNodeReplyPanic, SelectedNodeReplyPreparation,
