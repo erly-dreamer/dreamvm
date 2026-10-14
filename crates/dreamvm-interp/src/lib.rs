@@ -59445,7 +59445,9 @@ fn shared_selected_equality<P: SchedulingPolicy>(
                 _ => None,
             };
             if let Some(equal) = equal {
-                charge_lexical_semantic_work(fcalls, 1);
+                // OTP's immediate is_eq_exact/is_ne_exact guards compare and
+                // branch without a reduction debit. Compound comparisons
+                // retain the selected operation's bounded work receipts.
                 return Ok(equal);
             }
         }

@@ -1,7 +1,9 @@
 # dreamvm-interp
 
 Exact-equality instructions complete only bounded Small/Atom/Nil probes and
-class mismatches lexically, charging the existing one-pair semantic receipt.
+class mismatches lexically. These primitive guards charge no reductions, as
+in OTP's JIT immediate comparison and branch. BIF comparison charging remains
+separate from instruction guard accounting.
 Compound values use the selected resumable operation with original root
 custody, work budget and per-slice receipts. No whole-graph immutable reader
 bypasses that operation, including equal packed words from distinct sources.
