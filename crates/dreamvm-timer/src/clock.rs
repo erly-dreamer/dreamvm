@@ -813,6 +813,10 @@ fn host_resolution() -> Result<i64, ClockError> {
 }
 
 #[cfg(test)]
+#[path = "clock_perf.rs"]
+mod perf;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn legacy_timestamp_sequences_are_vm_owned_and_do_not_wrap() {
