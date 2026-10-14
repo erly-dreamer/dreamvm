@@ -83,6 +83,7 @@ struct HostSample {
     system: i64,
 }
 // OTP erl_time_sup.c keeps one bounded window in the correction owner.
+#[cfg(any(not(target_os = "linux"), test))]
 #[derive(Clone, Copy, Debug, Default)]
 struct DriftInterval {
     mono: i64,
@@ -90,6 +91,7 @@ struct DriftInterval {
     mono_diff: i64,
     system_diff: i64,
 }
+#[cfg(any(not(target_os = "linux"), test))]
 #[derive(Clone, Copy, Debug)]
 struct DriftWindow {
     intervals: [DriftInterval; 50],
@@ -102,6 +104,7 @@ struct DriftWindow {
     use_average: bool,
     initialized: bool,
 }
+#[cfg(any(not(target_os = "linux"), test))]
 impl DriftWindow {
     fn new(host: HostSample, resolution: i64) -> Self {
         let length = 32_i128 * i128::from(resolution) / 1000;
@@ -217,6 +220,7 @@ struct State {
     shadow: i64,
     error: i64,
     drift: i64,
+    #[cfg(not(target_os = "linux"))]
     drift_window: Option<DriftWindow>,
     next_check: i64,
     short_checks: u8,
@@ -337,8 +341,8 @@ impl VmClock {
                 shadow: 0,
                 error: 0,
                 drift: 0,
-                drift_window: (!cfg!(target_os = "linux"))
-                    .then(|| DriftWindow::new(host, resolution)),
+                #[cfg(not(target_os = "linux"))]
+                drift_window: Some(DriftWindow::new(host, resolution)),
                 next_check: host
                     .monotonic
                     .checked_add(SHORT / 10)
@@ -603,6 +607,7 @@ impl VmClock {
             } else {
                 0
             };
+            #[cfg(not(target_os = "linux"))]
             let drift_changed = if let Some(window) = &mut next.drift_window {
                 let (drift, changed) = window.update(host, original.drift)?;
                 next.drift = drift;
@@ -610,6 +615,8 @@ impl VmClock {
             } else {
                 false
             };
+            #[cfg(target_os = "linux")]
+            let drift_changed = false;
             if drift_changed
                 || change.is_some()
                 || next.shadow != original.shadow
@@ -631,7 +638,11 @@ impl VmClock {
             };
             // OTP schedules correction checks at integral milliseconds.
             interval = interval / 1_000_000 * 1_000_000;
-            if next.short_checks != 0 || next.drift_window.is_some_and(|window| window.dirty >= 0) {
+            #[cfg(not(target_os = "linux"))]
+            let drift_dirty = next.drift_window.is_some_and(|window| window.dirty >= 0);
+            #[cfg(target_os = "linux")]
+            let drift_dirty = false;
+            if next.short_checks != 0 || drift_dirty {
                 interval = interval.min(SHORT);
             }
             next.next_check = host

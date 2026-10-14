@@ -127,6 +127,10 @@ clock owner and generation-qualified update. The window uses reported host
 resolution, excludes wall-clock steps, and limits frequency corrections using
 pinned `erl_time_sup.c` rules. Its publication remains part of the original
 prepared update, so rejected proposals cannot advance drift history.
+Linux compiles out the unused drift window from clock state, proposals and
+commit guards. Standalone drift-estimator tests remain enabled on Linux;
+non-Linux hosts retain their window and publication rules.
+
 Windows uses the isolated necessary-FFI `windows_clock` adapter under ADR
 0021. The crate denies unsafe code elsewhere. Standard clock APIs do not
 expose QPC frequency, rustix has no Windows clock adapter, and the existing
