@@ -43,9 +43,22 @@ fn decode_owned<T: Decode>(source: OwnedTerm) -> T {
 }
 
 fn runtime() -> SchedulerRuntime {
+    runtime_with_modules(
+        &["convergence_apply_identity", "convergence_apply_exception"],
+        &[],
+    )
+}
+
+fn runtime_with_modules(local: &[&str], otp: &[&str]) -> SchedulerRuntime {
     let mut scheduler = common::scheduler_on_node(AtomTable::default(), BifTable::new(), None);
-    for name in ["convergence_apply_identity", "convergence_apply_exception"] {
-        let bytes = dreamvm_test_fixtures::fixture_bytes(name);
+    for bytes in local
+        .iter()
+        .map(|name| dreamvm_test_fixtures::fixture_bytes(name))
+        .chain(
+            otp.iter()
+                .map(|name| dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap()),
+        )
+    {
         let repr = dreamvm_loader::parse_beam(bytes).unwrap();
         let module = dreamvm_ir::lower(&repr, &BifTable::new()).unwrap();
         scheduler
@@ -295,6 +308,17 @@ fn service_serializes_queued_call_and_mail_while_applied_fun_receives() {
     }
     let queued = service.clone();
     let second = std::thread::spawn(move || queued.call_blocking(Calls, TIMEOUT).unwrap());
+    loop {
+        let summary = service.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 4 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "second call was not queued: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
     runtime
         .node()
         .send_blocking(&service, atom("fun_release"))
@@ -471,4 +495,116 @@ fn untrappable_kill_retires_suspended_service_without_terminate_or_resume() {
         termination.try_recv().is_err(),
         "untrappable kill invoked terminate"
     );
+}
+
+struct CollectingService;
+impl HandleCall<ApplySelf> for CollectingService {
+    fn handle_call(
+        &mut self,
+        _: ApplySelf,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<Pid, Self> {
+        TypedCallReply::<_, Self>::apply(
+            atom("lists"),
+            atom("seq"),
+            vec![
+                OwnedTerm::portable_small(1).unwrap(),
+                OwnedTerm::portable_small(256).unwrap(),
+            ],
+            |_, result, _| {
+                let retained = result.unwrap();
+                let key = OwnedTerm::portable_atom(atom("service_retained"));
+                TypedCallReply::<_, Self>::apply(
+                    atom("convergence_apply_pdict"),
+                    atom("write"),
+                    vec![key, retained.clone()],
+                    move |_, result, _| {
+                        assert_eq!(decode_owned::<Atom>(result.unwrap()), atom("undefined"));
+                        TypedCallReply::<_, Self>::apply(
+                            atom("convergence_mixed_target"),
+                            atom("gc_then_self"),
+                            vec![],
+                            move |_, result, context| {
+                                assert_eq!(
+                                    decode_owned::<Pid>(result.unwrap()),
+                                    *context.self_pid()
+                                );
+                                TypedCallReply::<_, Self>::apply(
+                                    atom("convergence_apply_pdict"),
+                                    atom("read"),
+                                    vec![OwnedTerm::portable_atom(atom("service_retained"))],
+                                    move |_, result, context| {
+                                        let expected: Vec<u64> = (1..=256).collect();
+                                        assert_eq!(decode_owned::<Vec<u64>>(retained), expected);
+                                        assert_eq!(
+                                            decode_owned::<Vec<u64>>(result.unwrap()),
+                                            expected
+                                        );
+                                        TypedCallReply::Reply(context.self_pid().clone())
+                                    },
+                                )
+                            },
+                        )
+                    },
+                )
+            },
+        )
+    }
+}
+impl TypedGenServer for CollectingService {
+    type Calls = ApplySelf;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+#[test]
+fn service_preserves_heap_dictionary_and_owned_continuation_value_across_gc() {
+    let runtime = runtime_with_modules(
+        &["convergence_apply_pdict", "convergence_mixed_target"],
+        &["lists", "erlang"],
+    );
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| CollectingService))
+        .unwrap();
+    assert_eq!(
+        service.call_blocking(ApplySelf, TIMEOUT).unwrap(),
+        *service.pid()
+    );
+}
+
+#[test]
+fn caller_timeout_drops_reply_alias_without_canceling_service_apply() {
+    let runtime = runtime();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| SerializedService {
+            resumed: 0,
+            seen: vec![],
+        }))
+        .unwrap();
+    let calling = service.clone();
+    let waiting =
+        std::thread::spawn(move || calling.call_blocking(Wait, Duration::from_millis(100)));
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let summary = service.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 3 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "applied receive did not start: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+    assert!(matches!(
+        waiting.join().unwrap(),
+        Err(dreamvm_host_runtime::CallError::Timeout)
+    ));
+    runtime
+        .node()
+        .send_blocking(&service, atom("fun_release"))
+        .unwrap();
+    assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), 1);
+    assert!(service.summary_blocking().unwrap().is_some());
 }
