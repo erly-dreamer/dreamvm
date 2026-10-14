@@ -332,6 +332,8 @@ pub fn prepare_selected_http_bin_message_plan(
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
             fields
         };
+        // At most an unknown method plus two URI fields, or an unknown
+        // header plus its original name and value.
         #[cfg(test)]
         let mut fields = [None; 3];
         let mut field = 0usize;
@@ -350,7 +352,7 @@ pub fn prepare_selected_http_bin_message_plan(
         #[cfg(not(test))]
         let fields = fields.into_iter();
         #[cfg(test)]
-        let fields = fields.into_iter().flatten();
+        let fields = fields.iter().flatten().copied();
         let payload = selected_http_payload(builder, parsed, fields)?;
         let tag = selected_http_atom(
             builder,
@@ -568,7 +570,7 @@ impl SelectedDeferredHttpMessageBuilder {
             #[cfg(not(test))]
             let fields = fields.into_iter();
             #[cfg(test)]
-            let fields = fields.into_iter().flatten();
+            let fields = fields.iter().flatten().copied();
             let payload = selected_http_payload(builder, parsed, fields)?;
             let data_tag = selected_http_atom(
                 builder,
