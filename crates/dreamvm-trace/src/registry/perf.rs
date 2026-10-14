@@ -619,3 +619,229 @@ fn link_source_clear_refuses_changed_membership_and_commits_all_live_flags_once(
     );
     assert_eq!(sessions.2, before_revision + 1);
 }
+
+fn message_fixture(
+    case: &str,
+    count: usize,
+    eligible: usize,
+) -> (SessionMap, ErlPid, Vec<Arc<SelectedTraceSessionHandle>>) {
+    assert!(eligible <= count);
+    let (mut sessions, tracee, _key, handles) = if count == 0 {
+        (
+            SessionMap::default(),
+            pid(1),
+            MfaKey {
+                module: "m".into(),
+                function: "f".into(),
+                arity: 1,
+            },
+            Vec::new(),
+        )
+    } else {
+        call_fixture("empty", count, 8)
+    };
+    let dead = {
+        let identity = SelectedTraceSessionIdentity {
+            id: 100000,
+            name: Atom::known("expired"),
+            weak_id: 100000,
+        };
+        let reference = Ref::external(
+            erly_symbols::Ref::new(Atom::known("nonode@nohost"), 0, &[100000]).unwrap(),
+        );
+        let handle = SelectedTraceSessionHandle::new(
+            identity,
+            reference,
+            SelectedSessionTracer::Pid(pid(2)),
+            |_| {},
+        );
+        Arc::downgrade(&handle)
+    };
+    for (&id, row) in &mut sessions.0 {
+        let (flags, association, _) = row.selected_tracees.get_mut(&tracee).unwrap();
+        *flags = if usize::try_from(id).unwrap() < eligible {
+            crate::flags::TRACE_SEND | crate::flags::TRACE_RECEIVE
+        } else {
+            crate::flags::TRACE_PROCS
+        };
+        row.send_tracing.on = case != "off";
+        row.recv_tracing.on = case != "off";
+        match case {
+            "normal" | "off" | "absent" => {}
+            "self" => {
+                *association = SelectedTraceeAssociation::Direct(SelectedTraceDestination::Process(
+                    tracee.clone(),
+                ))
+            }
+            "expired" => *association = SelectedTraceeAssociation::Session(dead.clone()),
+            "module" => {
+                *association = SelectedTraceeAssociation::Direct(SelectedTraceDestination::Module {
+                    module: Atom::known("perf_tracer"),
+                    state: OwnedTerm::portable_atom(Atom::known("retained_state")),
+                })
+            }
+            _ => panic!("unknown message workload {case}"),
+        }
+        if case == "absent" {
+            row.selected_tracees.remove(&tracee);
+        }
+    }
+    (sessions, tracee, handles)
+}
+
+fn message_snapshot(
+    sessions: &SessionMap,
+    tracee: &ErlPid,
+    class: SelectedMessageTraceClass,
+) -> Result<Vec<SelectedMessageTraceRoute>, std::collections::TryReserveError> {
+    sessions.selected_message_routes(tracee, class)
+}
+
+fn check_messages(
+    sessions: &SessionMap,
+    tracee: &ErlPid,
+    class: SelectedMessageTraceClass,
+    case: &str,
+    eligible: usize,
+) -> usize {
+    let routes = message_snapshot(sessions, tracee, class).unwrap();
+    let expected = if matches!(case, "off" | "absent" | "self" | "expired") {
+        0
+    } else {
+        eligible
+    };
+    assert_eq!(routes.len(), expected);
+    println!(
+        "retained_route_capacity_bytes={}",
+        routes.capacity() * core::mem::size_of::<SelectedMessageTraceRoute>()
+    );
+    for (index, route) in routes.iter().enumerate() {
+        assert_eq!(
+            route.session_id,
+            if index == 0 {
+                0
+            } else {
+                u64::try_from(eligible - index).unwrap()
+            }
+        );
+        assert_eq!(
+            route.flags,
+            crate::flags::TRACE_SEND | crate::flags::TRACE_RECEIVE
+        );
+        assert!(route.program.is_none());
+        match &route.destination {
+            SelectedTraceDestination::Process(destination) => assert_eq!(destination, &pid(2)),
+            SelectedTraceDestination::Module { module, state } => {
+                assert_eq!(case, "module");
+                assert_eq!(module.as_str(), "perf_tracer");
+                assert_eq!(state.as_portable_atom().unwrap().as_str(), "retained_state");
+            }
+            SelectedTraceDestination::Port(_) => panic!("this fixture selects no port"),
+        }
+    }
+    expected
+}
+
+#[test]
+fn message_routes_preserve_eligibility_order_and_suppressed_destinations() {
+    for class in [
+        SelectedMessageTraceClass::Send,
+        SelectedMessageTraceClass::Receive,
+    ] {
+        for case in ["normal", "off", "absent", "self", "expired", "module"] {
+            for eligible in [0, 1, 8] {
+                let (sessions, tracee, _handles) = message_fixture(case, 8, eligible);
+                check_messages(&sessions, &tracee, class, case, eligible);
+            }
+        }
+    }
+}
+
+#[test]
+#[ignore = "fixed-work selected message route comparison"]
+fn message_routes_fixed_work() {
+    let case = std::env::var("DREAM_TRACE_CASE").unwrap_or_else(|_| "normal".into());
+    let count = std::env::var("DREAM_TRACE_SESSIONS").map_or(8, |v| v.parse::<usize>().unwrap());
+    let eligible = std::env::var("DREAM_TRACE_ELIGIBLE").map_or(1, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_TRACE_ITERS").map_or(1000, |v| v.parse::<usize>().unwrap());
+    assert!(iterations > 0);
+    let class = if std::env::var("DREAM_TRACE_CLASS").as_deref() == Ok("receive") {
+        SelectedMessageTraceClass::Receive
+    } else {
+        SelectedMessageTraceClass::Send
+    };
+    let (sessions, tracee, _handles) = message_fixture(&case, count, eligible);
+    let expected = check_messages(&sessions, &tracee, class, &case, eligible);
+    let mut digest = 0;
+    for _ in 0..iterations {
+        let routes = message_snapshot(&sessions, &tracee, class).unwrap();
+        digest += routes.len();
+        drop(std::hint::black_box(routes));
+    }
+    assert_eq!(digest, iterations * expected);
+    println!(
+        "case={case} sessions={count} eligible={eligible} iterations={iterations} work_digest={digest}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "shared-registry message reader comparison"]
+fn message_routes_threaded_fixed_work() {
+    let case = std::env::var("DREAM_TRACE_CASE").unwrap_or_else(|_| "normal".into());
+    let count = std::env::var("DREAM_TRACE_SESSIONS").map_or(64, |v| v.parse::<usize>().unwrap());
+    let eligible = std::env::var("DREAM_TRACE_ELIGIBLE").map_or(1, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_TRACE_ITERS").map_or(1000, |v| v.parse::<usize>().unwrap());
+    assert!(iterations > 0);
+    let (sessions, tracee, _handles) = message_fixture(&case, count, eligible);
+    let expected = check_messages(
+        &sessions,
+        &tracee,
+        SelectedMessageTraceClass::Send,
+        &case,
+        eligible,
+    );
+    let sessions = std::sync::RwLock::new(sessions);
+    let ready = std::sync::Barrier::new(2);
+    let digest = std::thread::scope(|threads| {
+        let workers = (0..2)
+            .map(|worker| {
+                let sessions = &sessions;
+                let tracee = &tracee;
+                let ready = &ready;
+                threads.spawn(move || {
+                    let task = std::fs::read_link("/proc/thread-self").unwrap();
+                    let affinity = std::process::Command::new("taskset")
+                        .args(["-pc", &(2 + worker).to_string()])
+                        .arg(task.file_name().unwrap())
+                        .output()
+                        .unwrap();
+                    assert!(affinity.status.success(), "{affinity:?}");
+                    ready.wait();
+                    let mut digest = 0;
+                    for _ in 0..iterations {
+                        let routes = message_snapshot(
+                            &sessions.read().unwrap(),
+                            tracee,
+                            SelectedMessageTraceClass::Send,
+                        )
+                        .unwrap();
+                        digest += routes.len();
+                        drop(std::hint::black_box(routes));
+                    }
+                    digest
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum::<usize>()
+    });
+    assert_eq!(digest, 2 * iterations * expected);
+    println!(
+        "case={case} workers=2 sessions={count} eligible={eligible} iterations={iterations} work_digest={digest}"
+    );
+}
