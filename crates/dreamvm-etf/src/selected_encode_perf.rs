@@ -294,3 +294,32 @@ fn binary_encoding() {
     assert_eq!(digest, expected.0.wrapping_mul(iterations));
     println!("case={case} iterations={iterations} work_digest={digest}");
 }
+
+#[test]
+fn binary_chunk_refusal_preserves_cursor_and_admitted_width() {
+    let mut visitor = SelectedEtfChunkVisitor::new(13);
+    visitor.begin_binary(96).unwrap();
+    visitor.binary_chunk(0x0102030405060708, 64).unwrap();
+    assert_eq!(visitor.total_len, 13);
+    assert!(visitor.binary_chunk(0x090a0b0c00000000, 32).is_err());
+    assert_eq!(visitor.total_len, 13);
+    assert!(visitor.end_binary().is_err());
+
+    let mut visitor = SelectedEtfChunkVisitor::new(17);
+    visitor.begin_binary(96).unwrap();
+    visitor.binary_chunk(0x0102030405060708, 64).unwrap();
+    // Reject an overlong event without advancing the producer position.
+    assert!(visitor.binary_chunk(0x090a0b0c00000000, 64).is_err());
+    assert_eq!(visitor.total_len, 13);
+    visitor.binary_chunk(0x090a0b0c00000000, 32).unwrap();
+    visitor.end_binary().unwrap();
+    let actual: Vec<u8> = visitor
+        .finish()
+        .unwrap()
+        .iter()
+        .flat_map(|chunk| chunk.as_ref().iter().copied())
+        .collect();
+    let mut expected = vec![109, 0, 0, 0, 12];
+    expected.extend(1..=12);
+    assert_eq!(actual, expected);
+}

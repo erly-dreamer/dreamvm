@@ -507,6 +507,7 @@ enum SelectedEtfScalar {
     Binary {
         bit_len: u64,
         next_bit: u64,
+        payload: SelectedEtfSegment,
     },
     String {
         byte_len: usize,
@@ -945,9 +946,15 @@ impl SelectedEtfChunkVisitor {
             out.push(tail_bits);
         }
         self.append(out)?;
+        // Keep one payload buffer while the producer advances in bounded
+        // chunks. Reserve only the bytes still permitted by the wire budget;
+        // each chunk must pass admission before changing its cursor or count.
+        let capacity = (byte_len as usize).min(self.max_len - self.total_len);
+        let payload = self.allocate_segment(capacity, "ETF binary payload allocation rejected")?;
         self.scalar = Some(SelectedEtfScalar::Binary {
             bit_len,
             next_bit: 0,
+            payload,
         });
         Ok(())
     }
@@ -1009,7 +1016,10 @@ impl SelectedEtfChunkVisitor {
     }
 
     fn binary_chunk(&mut self, bits: u64, width: u8) -> Result<(), EtfError> {
-        let Some(SelectedEtfScalar::Binary { bit_len, next_bit }) = self.scalar.as_ref() else {
+        let Some(SelectedEtfScalar::Binary {
+            bit_len, next_bit, ..
+        }) = self.scalar.as_ref()
+        else {
             return Err(projection("binary chunk arrived outside a binary"));
         };
         if width == 0 || width > 64 || *next_bit % 8 != 0 {
@@ -1020,21 +1030,37 @@ impl SelectedEtfChunkVisitor {
             .filter(|next| *next <= *bit_len)
             .ok_or_else(|| projection("binary chunk exceeded its declared bit count"))?;
         let count = usize::from(width).div_ceil(8);
-        let mut out = self.admitted_vec(count, "ETF binary segment allocation rejected")?;
-        out.extend_from_slice(&bits.to_be_bytes()[..count]);
-        let Some(SelectedEtfScalar::Binary { next_bit, .. }) = self.scalar.as_mut() else {
+        self.admit_segment(count)?;
+        let Some(SelectedEtfScalar::Binary {
+            next_bit, payload, ..
+        }) = self.scalar.as_mut()
+        else {
             unreachable!("binary scalar was retained during segment admission")
         };
+        payload.extend_from_slice(&bits.to_be_bytes()[..count]);
         *next_bit = next;
-        self.append(out)
+        self.total_len += count;
+        Ok(())
     }
 
     fn end_binary(&mut self) -> Result<(), EtfError> {
-        let Some(SelectedEtfScalar::Binary { bit_len, next_bit }) = self.scalar.take() else {
+        let Some(SelectedEtfScalar::Binary {
+            bit_len,
+            next_bit,
+            payload,
+        }) = self.scalar.take()
+        else {
             return Err(projection("binary ended outside a binary"));
         };
         if next_bit != bit_len {
             return Err(projection("binary ended before every bit"));
+        }
+        if let SelectedEtfSegment::Bytes(bytes) = payload {
+            if !bytes.is_empty() {
+                debug_assert!(self.chunks.len() < self.chunks.capacity());
+                self.chunks
+                    .push(EncodedEtfChunk::from(bytes.into_boxed_slice()));
+            }
         }
         Ok(())
     }
