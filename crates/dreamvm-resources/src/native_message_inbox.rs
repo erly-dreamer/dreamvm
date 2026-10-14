@@ -388,3 +388,7 @@ pub fn drain_where(keep: impl Fn(&Pid) -> bool) -> Vec<PidMessage> {
 pub fn drain_registered_where(keep: impl Fn(&Atom) -> bool) -> Vec<RegisteredMessage> {
     current_or_fallback().drain_registered_where(keep)
 }
+
+#[cfg(test)]
+#[path = "native_message_inbox_perf.rs"]
+mod perf;
