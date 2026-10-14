@@ -6,7 +6,7 @@ use dreamvm_interp::{
     NativeLocalCallEntryProbe, NativeLocalCallEntryRequest, NativeLocalCallLoan,
 };
 use dreamvm_ir::{Instruction, Register};
-use dreamvm_native_statepoint::INTEGER_RUNNING_X_WORDS;
+use dreamvm_native_statepoint::{INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS};
 use dreamvm_sched::{
     PreparedNativeExternalCaller, SelectedNativeContinuation, SelectedNativeExecutor,
     SelectedNativeOutcome, SelectedNativeRunLease, SelectedNativeRunResult, SelectedNativeRunScope,
@@ -448,6 +448,10 @@ enum ProjectedCallOperation {
     Forward {
         bif: dreamvm_term::BifRef,
     },
+    FixedCounter {
+        bif: dreamvm_term::BifRef,
+        result: dreamvm_term::ExecutionWord,
+    },
 }
 fn scalar_leaf(
     module: &DreamModule,
@@ -518,6 +522,26 @@ fn prepare_scalar_calls(
             else {
                 continue;
             };
+            if target.arity == 3
+                && let Some(bif) = bifs.lookup(
+                    target.module.as_str(),
+                    target.function.as_str(),
+                    target.arity,
+                )
+                && bifs.is_selected_counters_add(bif)
+            {
+                let atom = bifs.selected_nonreplayable_fixed_return_atom(bif)?;
+                let index = dreamvm_term::atom_registry::try_intern_atom(&atom).ok()?;
+                let result = execution_word_proof().atom(index.index()).ok()?;
+                calls.try_reserve(1).ok()?;
+                calls.push(ScalarCall {
+                    source: site.source().offset.index(),
+                    successor: action.target?.offset().index(),
+                    operation: ProjectedCallOperation::FixedCounter { bif, result },
+                    cost: 0,
+                });
+                continue;
+            }
             if let Some(bif) = bifs.lookup(
                 target.module.as_str(),
                 target.function.as_str(),
@@ -681,7 +705,7 @@ fn finish_invocation(
 
 struct Scratch {
     x: [u64; INTEGER_RUNNING_X_WORDS],
-    y: [u64; 1],
+    y: [u64; INTEGER_CURRENT_Y_WORDS],
     parents: Vec<u64>,
     typed_parents: Vec<NativeIntegerParent>,
     metadata: [u64; 4],
@@ -714,7 +738,7 @@ impl Scratch {
         typed_parents.try_reserve_exact(capacity).ok()?;
         Some(Self {
             x: [0; INTEGER_RUNNING_X_WORDS],
-            y: [0; 1],
+            y: [0; INTEGER_CURRENT_Y_WORDS],
             parents,
             typed_parents,
             metadata: [0; 4],
@@ -799,7 +823,9 @@ fn execute(
     for (word, slot) in scratch.x.iter_mut().zip(initial.x) {
         *word = encode(slot)?;
     }
-    scratch.y = [encode(initial.y[0])?];
+    for (word, slot) in scratch.y.iter_mut().zip(initial.y) {
+        *word = encode(slot)?;
+    }
     scratch.typed_parents.clear();
     for index in 0..initial.parent_count {
         let parent = loan.parent(index).map_err(|_| ())?;
@@ -816,7 +842,11 @@ fn execute(
         .map_err(|_| ())?;
     if initial.resume != 0 {
         let site = packet
-            .verify_current_frame(initial.source, INTEGER_RUNNING_X_WORDS, 1)
+            .verify_current_frame(
+                initial.source,
+                INTEGER_RUNNING_X_WORDS,
+                INTEGER_CURRENT_Y_WORDS,
+            )
             .map_err(|_| ())?;
         if initial.resume != initial.source.offset.index() as u64 + 1
             || initial.frame_words != site.frame_words()
@@ -953,6 +983,24 @@ fn execute(
                     .map_err(|_| ())?
                     .filter(|(_, cost)| reductions > *cost)
                     .map(|(ordinal, cost)| (Ok(scratch.x[ordinal]), cost)),
+                ProjectedCallOperation::FixedCounter { bif, result } => loan
+                    .try_fixed_counter_add(
+                        *bif,
+                        [
+                            decode(scratch.x[0])?,
+                            decode(scratch.x[1])?,
+                            decode(scratch.x[2])?,
+                        ],
+                        *result,
+                        reductions,
+                    )
+                    .map_err(|_| ())?
+                    .map(|remaining| {
+                        (
+                            Ok(execution_word_proof().execution_bits(*result)),
+                            reductions.saturating_sub(remaining),
+                        )
+                    }),
                 _ => None,
             };
             if let Some((value, cost)) = result {
@@ -984,7 +1032,7 @@ fn execute(
         }
         let frame = NativeIntegerFrame {
             x,
-            y: [decode(scratch.y[0])?],
+            y: [decode(scratch.y[0])?, decode(scratch.y[1])?],
             frame_words: site.frame_words(),
             parent_count: active as usize,
             source: site.source(),

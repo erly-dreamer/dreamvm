@@ -4,7 +4,7 @@ use super::*;
 use dreamvm_ir::FrameState;
 use dreamvm_ir::{ExecutionAction, FunctionSourceIdentity, InstructionOffset, InstructionSource};
 use dreamvm_native_statepoint::{
-    INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionSite,
+    INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionSite,
     IntegerRecursionInstructionDebit, StatepointLocation,
 };
 use std::sync::atomic::AtomicU64;
@@ -78,8 +78,8 @@ pub struct NativeIntegerParent {
 pub struct NativeIntegerFrame {
     /// Complete bounded current X bank.
     pub x: [NativeIntegerSlot; INTEGER_RUNNING_X_WORDS],
-    /// Selected current Y0 slot.
-    pub y: [NativeIntegerSlot; 1],
+    /// Complete bounded current Y bank.
+    pub y: [NativeIntegerSlot; INTEGER_CURRENT_Y_WORDS],
     /// Original current Y frame extent.
     pub frame_words: u16,
     /// Active original parent prefix.
@@ -2556,6 +2556,98 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         }))
     }
 
+    /// Invoke the canonical fixed counter body inside this original heap loan.
+    /// The fixed return word is admitted before any effect; argument rejection
+    /// keeps ordinary exception publication without applying an update.
+    #[doc(hidden)]
+    pub fn try_fixed_counter_add(
+        &mut self,
+        bif: BifRef,
+        arguments: [NativeIntegerSlot; 3],
+        result: ProcessWord,
+        reductions: i32,
+    ) -> Result<Option<i32>, NativeLocalCallEntryRefusal> {
+        if !matches!(arguments[1], NativeIntegerSlot::Small(_))
+            || !matches!(arguments[2], NativeIntegerSlot::Small(_))
+            || self.process.resident_stateless_bif.is_some()
+            || self.process.selected_call_trace.is_some()
+            || self.process.selected_completed_call_trace_entry.is_some()
+            || self.process.resident_lexical_semantic.identity.is_some()
+        {
+            return Ok(None);
+        }
+        self.word(NativeIntegerSlot::Resident(result))?;
+        let mut words = [self.heap.nil(); 3];
+        for (word, argument) in words.iter_mut().zip(arguments) {
+            *word = match argument {
+                NativeIntegerSlot::Resident(word) => word,
+                _ => self.word(argument)?,
+            };
+        }
+        let Some(table) = self.process.bif_table.as_deref() else {
+            return Ok(None);
+        };
+        if !table.is_selected_counters_add(bif) {
+            return Ok(None);
+        }
+        let Some(cost) = table.entry_view(bif).and_then(|entry| {
+            (entry.visibility == dreamvm_bif_traits::BifVisibility::Public)
+                .then(|| entry.cost_model.constant())
+                .flatten()
+        }) else {
+            return Ok(None);
+        };
+        let cost = cost
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        if reductions <= cost {
+            return Ok(None);
+        }
+        let atom = erly_symbols::Atom::known("ok");
+        let mut remaining = reductions;
+        let mut incident = None;
+        let mut retirement = Vec::new();
+        let invocation = self
+            .heap
+            .with_term_read_loan(|loan| {
+                let backend = DirectProcessBifTermBackend {
+                    arguments: &words,
+                    context: loan,
+                };
+                ProcessImpl::<P>::invoke_resident_stateless_body(
+                    ResidentBifTarget::Stateless(bif),
+                    ResidentStatelessBifSite::CallExt,
+                    &mut incident,
+                    &mut retirement,
+                    &mut remaining,
+                    &backend,
+                    table,
+                    Some(atom.clone()),
+                    None,
+                )
+            })
+            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        if let Some(incident) = incident {
+            std::panic::resume_unwind(incident);
+        }
+        if !retirement.is_empty() {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        match invocation {
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(returned),
+                retained_pins,
+            } if returned == atom && retained_pins.is_empty() => Ok(Some(remaining)),
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::Exception { value: None, .. },
+                retained_pins,
+            } if retained_pins.is_empty() => Ok(None),
+            _ => Err(NativeLocalCallEntryRefusal::Publication),
+        }
+    }
+
     /// Qualify current native slots against the original process heap.
     /// Fresh entry reads only arguments; resume reads the sealed site's X roots.
     /// Unused bank slots normalize to nil without projecting stale values.
@@ -2586,7 +2678,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         } else {
             Some(
                 packet
-                    .verify_current_frame(source, INTEGER_RUNNING_X_WORDS, 1)
+                    .verify_current_frame(source, INTEGER_RUNNING_X_WORDS, INTEGER_CURRENT_Y_WORDS)
                     .map_err(|_| NativeLocalCallEntryRefusal::Publication)?,
             )
         };
@@ -2614,15 +2706,14 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
             *slot = self.read(word)?;
         }
-        let y = if frame_words == 0 {
-            [NativeIntegerSlot::NonValue]
-        } else {
+        let mut y = [NativeIntegerSlot::NonValue; INTEGER_CURRENT_Y_WORDS];
+        for (index, slot) in y.iter_mut().enumerate().take(usize::from(frame_words)) {
             let word = self
                 .process
-                .resident_process_word(Register::Y(0))
+                .resident_process_word(Register::Y(index as u16))
                 .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
-            [self.read(word)?]
-        };
+            *slot = self.read(word)?;
+        }
         Ok(NativeIntegerFrame {
             x,
             y,
@@ -2686,7 +2777,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         let y = state
             .base_y
             .checked_add(capacity)
-            .and_then(|value| value.checked_add(1))
+            .and_then(|value| value.checked_add(INTEGER_CURRENT_Y_WORDS))
             .ok_or(NativeLocalCallEntryRefusal::Allocation)?;
         let calls = state
             .base_calls
@@ -2748,7 +2839,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             || frame.source.function.module != module.semantic_identity()
             || frame.source.offset.index() >= module.instructions.len()
             || frame.frame_words != site.frame_words()
-            || frame.frame_words > 1
+            || usize::from(frame.frame_words) > INTEGER_CURRENT_Y_WORDS
             || frame.parent_count != parents.len()
             || parents.len() > state_capacity
             || frame.resume != frame.source.offset.index() as u64 + 1
@@ -2774,7 +2865,10 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         for (word, slot) in x.iter_mut().zip(frame.x) {
             *word = self.word(slot)?;
         }
-        let y = self.word(frame.y[0])?;
+        let mut y = [self.heap.non_value(); INTEGER_CURRENT_Y_WORDS];
+        for (word, slot) in y.iter_mut().zip(frame.y) {
+            *word = self.word(slot)?;
+        }
         for root in site.roots() {
             let slot = match root.location {
                 StatepointLocation::RunningXBank { index }
@@ -2782,7 +2876,11 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 {
                     frame.x[index as usize]
                 }
-                StatepointLocation::ActivationWordSpill { word: 0, .. } => frame.y[0],
+                StatepointLocation::ActivationWordSpill { word, .. }
+                    if (word as usize) < INTEGER_CURRENT_Y_WORDS =>
+                {
+                    frame.y[word as usize]
+                }
                 _ => return Err(NativeLocalCallEntryRefusal::Publication),
             };
             if slot == NativeIntegerSlot::NonValue {
@@ -2857,8 +2955,12 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 native_caller: None,
             });
         }
-        if frame.frame_words != 0 {
-            self.process.y_stack[top - 1] = y;
+        for (index, word) in y
+            .into_iter()
+            .enumerate()
+            .take(usize::from(frame.frame_words))
+        {
+            self.process.y_stack[top - 1 - index] = word;
         }
         for word in self.process.y_stack.iter_mut().skip(top) {
             *word = self.process.nil_word;

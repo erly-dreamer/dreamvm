@@ -3062,6 +3062,7 @@ its already-paid instruction debit.
 
 The scoped integer loan borrows the original interpreter and ProcessTermScope.
 Its current X bank covers the bounded four-word reconstruction contract.
+Its current Y bank has two words; recursive parents still save only Y0.
 Fresh entry imports only the argument prefix, while resume imports the exact
 sealed site's roots. Unused cells become nil without projecting stale values.
 It projects Small, Nil and NonValue scalars, plus qualified inert resident
@@ -3075,6 +3076,14 @@ existing complete RootInventory remains canonical. Only source coordinates,
 base extents, resume phase and paid debit stay in the original scalar control
 holder, which the whole interpreter transfer preserves intact. Completed
 native returns rejoin the ordinary return consumer once.
+
+The fixed counter projection invokes the original selected counters:add/3
+body under this same heap loan. It admits the canonical fixed return word and
+checks the original cost and budget before any update. Small index and delta
+operands use the existing validation and counter implementation; rejection
+keeps ordinary exception publication. It creates no independent resource
+owner, counter kernel or alternative process heap. Focused spike evidence
+does not qualify all trace, reload, collection or scheduler fairness cases.
 
 The integer loan keeps its direct ProcessTermScope path. Term control also has
 a context-backed carrier that accepts the slot's original ProcessBifCtx only

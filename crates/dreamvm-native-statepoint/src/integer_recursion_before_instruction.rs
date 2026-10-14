@@ -13,6 +13,8 @@ use thiserror::Error;
 
 /// Exact bounded current X bank shared by integer emission and reconstruction.
 pub const INTEGER_RUNNING_X_WORDS: usize = 4;
+/// Bounded current Y bank; recursive parent records retain one saved word.
+pub const INTEGER_CURRENT_Y_WORDS: usize = 2;
 
 /// Actual compiler publication and reload inventory of an unexecuted instruction.
 ///
@@ -174,7 +176,7 @@ pub fn verify_integer_recursion_before_instruction_schema<'execution>(
         let frame_words = match state.frame {
             FrameState::NoFrame => 0,
             FrameState::Open {
-                slots: slots @ 0..=1,
+                slots: slots @ 0..=2,
             } => slots,
             _ => return Err(Error::Semantic),
         };
@@ -201,21 +203,23 @@ pub fn verify_integer_recursion_before_instruction_schema<'execution>(
         }
         let mut roots = Vec::new();
         roots
-            .try_reserve_exact(INTEGER_RUNNING_X_WORDS + 1)
+            .try_reserve_exact(INTEGER_RUNNING_X_WORDS + INTEGER_CURRENT_Y_WORDS)
             .map_err(|_| Error::Allocation)?;
         for register in (0..INTEGER_RUNNING_X_WORDS)
             .map(|index| Register::X(index as u16))
-            .chain([Register::Y(0)])
+            .chain((0..INTEGER_CURRENT_Y_WORDS).map(|index| Register::Y(index as u16)))
         {
-            if !initialized.contains(register) || (register == Register::Y(0) && frame_words == 0) {
+            if !initialized.contains(register)
+                || matches!(register, Register::Y(index) if index >= frame_words)
+            {
                 continue;
             }
             roots.push(StatepointValueLocation {
                 value: StatepointValue::TermRegister(register),
                 location: match register {
                     Register::X(index) => StatepointLocation::RunningXBank { index },
-                    Register::Y(_) => StatepointLocation::ActivationWordSpill {
-                        word: 0,
+                    Register::Y(index) => StatepointLocation::ActivationWordSpill {
+                        word: u32::from(index),
                         representation: StatepointValueRepresentation::TermWord,
                         mutability: StatepointLocationMutability::Writable,
                     },
@@ -273,7 +277,7 @@ impl IntegerRecursionBeforeInstructionSchema<'_> {
     /// A later term-owner loan must qualify the resulting root locations.
     ///
     /// # Errors
-    /// Rejects banks other than the selected X bank and one spill word, or a source
+    /// Rejects banks other than the selected X and Y banks, or a source
     /// absent from the certified current-frame sites.
     pub fn verify_current_frame(
         &self,
@@ -282,7 +286,7 @@ impl IntegerRecursionBeforeInstructionSchema<'_> {
         spill_words: usize,
     ) -> Result<&IntegerRecursionBeforeInstructionSite, IntegerRecursionBeforeInstructionRejection>
     {
-        if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != 1 {
+        if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != INTEGER_CURRENT_Y_WORDS {
             return Err(IntegerRecursionBeforeInstructionRejection::Extent);
         }
         self.sites
@@ -499,7 +503,7 @@ impl OwnedIntegerRecursionStatepoints {
     /// Check the exact source and physical current-bank extents after codegen.
     ///
     /// # Errors
-    /// Rejects foreign sources or banks other than the selected X bank and one Y word.
+    /// Rejects foreign sources or banks other than the selected X and Y banks.
     pub fn verify_current_frame(
         &self,
         source: InstructionSource,
@@ -507,7 +511,7 @@ impl OwnedIntegerRecursionStatepoints {
         spill_words: usize,
     ) -> Result<&IntegerRecursionBeforeInstructionSite, IntegerRecursionBeforeInstructionRejection>
     {
-        if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != 1 {
+        if running_x_words != INTEGER_RUNNING_X_WORDS || spill_words != INTEGER_CURRENT_Y_WORDS {
             return Err(IntegerRecursionBeforeInstructionRejection::Extent);
         }
         self.sites
@@ -574,6 +578,7 @@ impl OwnedIntegerRecursionStatepoints {
         // Physical bank widths, word bytes, metadata width and parent roles.
         for value in [
             INTEGER_RUNNING_X_WORDS as u64,
+            INTEGER_CURRENT_Y_WORDS as u64,
             1,
             8,
             4,
@@ -612,8 +617,8 @@ impl OwnedIntegerRecursionStatepoints {
                 encoding.register(register);
                 let expected = match register {
                     Register::X(index) => StatepointLocation::RunningXBank { index },
-                    Register::Y(_) => StatepointLocation::ActivationWordSpill {
-                        word: 0,
+                    Register::Y(index) => StatepointLocation::ActivationWordSpill {
+                        word: u32::from(index),
                         representation: StatepointValueRepresentation::TermWord,
                         mutability: StatepointLocationMutability::Writable,
                     },
@@ -705,7 +710,7 @@ fn checked_external_call(
             _ => continue,
         };
         if result.is_some()
-            || !(1..=2).contains(&target.arity)
+            || !(1..=3).contains(&target.arity)
             || action.source.source() != node.source
             || action.source.subsite() != dreamvm_ir::InstructionSubsite::Instruction
             || (!tail

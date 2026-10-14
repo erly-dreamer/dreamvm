@@ -5,10 +5,14 @@ existing charged member boundary. It retains the ordinary initialized-word,
 register, frame, debit, poll and publication checks; other local calls still
 require their original recursive group qualification.
 
-The bounded current integer bank includes X0 through X3 and one Y spill.
+The bounded current integer bank includes X0 through X3 and two Y spills.
 Emitter checks, statepoint extents, typed entry storage and interpreter
 reconstruction share that contract. Bank widths remain part of the packet and
 provider fingerprints; larger banks and frames retain bytecode fallback.
+Recursive parent records still save only Y0 and require a one-word frame.
+Non-tail external calls admit three arguments through the same publication
+boundary. An atom literal move exits before its instruction for ordinary
+literal activation.
 
 Integer source preparation shares the consumer's existing short scalar leaf
 nomination policy. A leaf that ordinary execution always declines cannot
@@ -51,6 +55,13 @@ to probe the selected BIF's canonical argument-forwarding provider. It retains
 only the BIF reference and source coordinates, returns the original argument,
 and charges the provider's cost. It does not clone the BIF table or introduce
 another append implementation. A declined probe retains ordinary dispatch.
+The bridge can also invoke the source-selected counters:add/3 body under the
+original heap loan with Small index and delta operands. Its canonical fixed
+result word is prepared before the effect, and its existing cost evaluator
+charges the invocation. Changed epochs, insufficient budget and argument
+rejection retain ordinary dispatch. No separate counter update kernel or
+retained resource provider is introduced. Rejected arguments can repeat pure
+validation when the ordinary path publishes their exception.
 Physical publication checks join each store to its recorded emitted word;
 the interpreter requalifies resident words before publication. This spike's
 focused yield, deoptimization and word/error checks do not establish complete

@@ -96,8 +96,12 @@ The actual integer emitter also consumes a transient before-instruction schema
 join. It verifies every reconstructible cold exit's current stores, reloads,
 source metadata and exact subtraction phase against actual CLIF before the
 native-statepoint producer joins those facts to the sealed initialization and
-parked-parent authorities. Current initialized X0 through X3 and active Y0 are writable
-roots; uninitialized Y is a NonValue reconstruction slot, never a term root.
+parked-parent authorities. Current initialized X0 through X3 and active Y0
+through Y1 are writable roots; uninitialized Y is a NonValue reconstruction
+slot, never a term root. The two-word current Y extent is shared by the emitter,
+entry adapter and original interpreter publication. Recursive parent records
+retain their independent one-word Y0 contract. Non-tail external calls may
+carry three arguments through the existing source-bound action.
 The independent current-frame verifier requires exact source and bank extents.
 
 The original instruction has not executed. Exception construction and outgoing

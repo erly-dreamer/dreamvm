@@ -23,7 +23,7 @@ use dreamvm_ir::{
     InstructionSource, Label, Operand, Register,
 };
 use dreamvm_native_statepoint::{
-    INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionEmission,
+    INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionEmission,
     IntegerRecursionBeforeInstructionRejection, IntegerRecursionBeforeInstructionSchema,
     IntegerRecursionInitialization, IntegerRecursionParentRejection, IntegerRecursionParentSchema,
     StatepointInterruptRule, StatepointLocation, StatepointLocationMutability,
@@ -162,7 +162,7 @@ impl IntegerBodyDraft {
         IntegerRecursionBeforeInstructionRejection,
     > {
         if self.running_x_words != INTEGER_RUNNING_X_WORDS as u32
-            || self.current_y_words != 1
+            || self.current_y_words != INTEGER_CURRENT_Y_WORDS as u32
             || self.parent_record_bytes != CONTINUATION_RECORD_BYTES
             || self.max_parent_records != MAX_CONTINUATION_RECORDS
         {
@@ -222,10 +222,12 @@ impl IntegerBodyDraft {
                             (parameters[0], i32::from(index) * 8)
                         }
                         StatepointLocation::ActivationWordSpill {
-                            word: 0,
+                            word,
                             representation: StatepointValueRepresentation::TermWord,
                             mutability: StatepointLocationMutability::Writable,
-                        } => (parameters[1], 0),
+                        } if (word as usize) < INTEGER_CURRENT_Y_WORDS => {
+                            (parameters[1], word as i32 * 8)
+                        }
                         _ => return Err(Error::Publication),
                     };
                     if function.dfg.resolve_aliases(args[0]) != function.dfg.resolve_aliases(*word)
@@ -246,14 +248,18 @@ impl IntegerBodyDraft {
                     .find_map(|proof| proof.at(exit.source))
                     .ok_or(Error::Binding)?;
                 let node = self.semantic_site(exit.source).ok_or(Error::Binding)?;
-                if matches!(node.reachability, InstructionReachability::Reachable(state) if state.frame == (FrameState::Open { slots: 1 }))
-                    && !initialized.contains(Register::Y(0))
+                if let InstructionReachability::Reachable(state) = node.reachability
+                    && let FrameState::Open { slots } = state.frame
                 {
-                    let word_proof = dreamvm_term::execution_word_proof();
-                    let sentinel = word_proof.execution_bits(word_proof.non_value());
-                    if !function.layout.block_insts(exit.block).any(|inst| matches!(function.dfg.insts[inst], InstructionData::Store { args, offset, .. }
-                        if args[1] == parameters[1] && i32::from(offset) == 0 && integer_constant(function, args[0]) == Some(sentinel))) {
-                        return Err(Error::Publication);
+                    for index in 0..slots {
+                        if !initialized.contains(Register::Y(index)) {
+                            let word_proof = dreamvm_term::execution_word_proof();
+                            let sentinel = word_proof.execution_bits(word_proof.non_value());
+                            if !function.layout.block_insts(exit.block).any(|inst| matches!(function.dfg.insts[inst], InstructionData::Store { args, offset, .. }
+                                if args[1] == parameters[1] && i32::from(offset) == i32::from(index) * 8 && integer_constant(function, args[0]) == Some(sentinel))) {
+                                return Err(Error::Publication);
+                            }
+                        }
                     }
                 }
                 for (expected_offset, store) in exit.scalar_stores {
@@ -296,7 +302,9 @@ impl IntegerBodyDraft {
                     Register::X(index) if usize::from(*index) < INTEGER_RUNNING_X_WORDS => {
                         i32::from(*index) * 8
                     }
-                    Register::Y(0) => 0,
+                    Register::Y(index) if usize::from(*index) < INTEGER_CURRENT_Y_WORDS => {
+                        i32::from(*index) * 8
+                    }
                     _ => return Err(Error::Publication),
                 };
                 let expected_base = match register {
@@ -415,7 +423,11 @@ impl IntegerBodyDraft {
                     {
                         (parameters[0], i32::from(index) * 8)
                     }
-                    StatepointLocation::ActivationWordSpill { word: 0, .. } => (parameters[1], 0),
+                    StatepointLocation::ActivationWordSpill { word, .. }
+                        if (word as usize) < INTEGER_CURRENT_Y_WORDS =>
+                    {
+                        (parameters[1], word as i32 * 8)
+                    }
                     _ => return Err(Error::Publication),
                 };
                 if value != expected
@@ -594,7 +606,7 @@ struct Variables {
     tagged_words: bool,
     x: [Variable; INTEGER_RUNNING_X_WORDS],
     used_x: [bool; INTEGER_RUNNING_X_WORDS],
-    y: Variable,
+    y: [Variable; INTEGER_CURRENT_Y_WORDS],
     reductions: Variable,
     parent_count: Variable,
 }
@@ -671,7 +683,7 @@ pub(crate) fn lower_integer_body(
             let y_words = match state.frame {
                 FrameState::NoFrame => 0,
                 FrameState::Open {
-                    slots: slots @ 0..=1,
+                    slots: slots @ 0..=2,
                 } => slots,
                 _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
             };
@@ -745,6 +757,10 @@ pub(crate) fn lower_integer_body(
                 | Instruction::IsGe { .. }
                 | Instruction::IsLt { .. }
                 | Instruction::SelectVal { .. }
+                | Instruction::Move {
+                    src: Operand::Literal(_),
+                    ..
+                }
         ) {
             publication_sources.insert(ip);
         }
@@ -829,7 +845,7 @@ pub(crate) fn lower_integer_body(
                 .values()
                 .any(|site| site.initialized.contains(Register::X(index as u16)))
         }),
-        y: builder.declare_var(I64),
+        y: std::array::from_fn(|_| builder.declare_var(I64)),
         reductions: builder.declare_var(I64),
         parent_count: builder.declare_var(I64),
     };
@@ -870,7 +886,9 @@ pub(crate) fn lower_integer_body(
     for variable in variables.x {
         builder.def_var(variable, zero);
     }
-    builder.def_var(variables.y, zero);
+    for variable in variables.y {
+        builder.def_var(variable, zero);
+    }
     let capacity_valid = builder.ins().icmp_imm(
         IntCC::UnsignedLessThanOrEqual,
         capacity,
@@ -1016,11 +1034,24 @@ pub(crate) fn lower_integer_body(
                         0
                     },
                 );
-                builder.def_var(variables.y, zero);
+                for variable in variables.y {
+                    builder.def_var(variable, zero);
+                }
                 jump_next(&mut builder, next)?;
             }
             Instruction::Deallocate { .. } => jump_next(&mut builder, next)?,
             Instruction::Move { src, dst } => {
+                if matches!(src, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_)))
+                {
+                    let deopt = exit_block(
+                        &mut builder,
+                        site,
+                        IntegerBodyExit::Deopt,
+                        &mut pending_exits,
+                    )?;
+                    builder.ins().jump(deopt, &[]);
+                    continue;
+                }
                 let value = operand(&mut builder, &variables, src)?;
                 builder.def_var(register_variable(&variables, *dst)?, value);
                 jump_next(&mut builder, next)?;
@@ -1215,7 +1246,7 @@ pub(crate) fn lower_integer_body(
                     builder.ins().brif(fits, accepted, &[], capacity_exit, &[]);
                     builder.switch_to_block(accepted);
                     let address = record_address(&mut builder, inputs.parents, count);
-                    let saved_word = builder.use_var(variables.y);
+                    let saved_word = builder.use_var(variables.y[0]);
                     let saved = if variables.tagged_words {
                         saved_word
                     } else {
@@ -1324,7 +1355,7 @@ pub(crate) fn lower_integer_body(
                 } else {
                     builder.ins().sshr_imm(saved, i64::from(TAG_SHIFT))
                 };
-                builder.def_var(variables.y, saved);
+                builder.def_var(variables.y[0], saved);
                 let coordinate = builder.ins().load(I64, MemFlagsData::new(), address, 8);
                 let coordinate_load = builder.func.dfg.value_def(coordinate).unwrap_inst();
                 parent_restores
@@ -1447,7 +1478,7 @@ pub(crate) fn lower_integer_body(
         parent_record_bytes: CONTINUATION_RECORD_BYTES,
         max_parent_records: MAX_CONTINUATION_RECORDS,
         running_x_words: INTEGER_RUNNING_X_WORDS as u32,
-        current_y_words: 1,
+        current_y_words: INTEGER_CURRENT_Y_WORDS as u32,
     };
     draft
         .before_instruction_schema()
@@ -1488,13 +1519,15 @@ pub(crate) fn validate_integer_instruction(
         Instruction::Move { src, dst } => valid_word_operand(src) && valid_register(*dst),
         Instruction::Swap { a, b } => valid_register(*a) && valid_register(*b),
         Instruction::Allocate { stack_need, .. } | Instruction::AllocateHeap { stack_need, .. } => {
-            *stack_need <= 1
+            usize::from(*stack_need) <= INTEGER_CURRENT_Y_WORDS
         }
-        Instruction::Deallocate { n } => *n <= 1,
-        Instruction::Call { arity, .. }
-        | Instruction::CallOnly { arity, .. }
-        | Instruction::CallExt { arity, .. }
-        | Instruction::CallExtOnly { arity, .. } => (1..=2).contains(arity),
+        Instruction::Deallocate { n } => usize::from(*n) <= INTEGER_CURRENT_Y_WORDS,
+        Instruction::Call { arity, .. } | Instruction::CallOnly { arity, .. } => {
+            (1..=2).contains(arity)
+        }
+        Instruction::CallExt { arity, .. } | Instruction::CallExtOnly { arity, .. } => {
+            (1..=3).contains(arity)
+        }
         Instruction::IsInteger { src, .. } => valid_operand(src),
         Instruction::IsEqExact { a, b, .. }
         | Instruction::IsGe { a, b, .. }
@@ -1555,11 +1588,11 @@ fn constant_arithmetic_checks(a: &Operand, b: &Operand, subtract: bool) -> (bool
 
 fn valid_register(register: Register) -> bool {
     matches!(register, Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS)
-        || register == Register::Y(0)
+        || matches!(register, Register::Y(index) if usize::from(index) < INTEGER_CURRENT_Y_WORDS)
 }
 fn valid_word_operand(operand: &Operand) -> bool {
     valid_operand(operand)
-        || matches!(operand, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil))
+        || matches!(operand, Operand::Literal(value) if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil | dreamvm_ir::ModuleValue::Atom(_)))
 }
 
 fn valid_operand(operand: &Operand) -> bool {
@@ -1579,7 +1612,9 @@ fn register_variable(
         Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS => {
             Ok(variables.x[index as usize])
         }
-        Register::Y(0) => Ok(variables.y),
+        Register::Y(index) if usize::from(index) < INTEGER_CURRENT_Y_WORDS => {
+            Ok(variables.y[index as usize])
+        }
         _ => Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
     }
 }
@@ -1662,7 +1697,9 @@ fn load_current_word(
         Register::X(index) if usize::from(index) < INTEGER_RUNNING_X_WORDS => {
             (inputs.x, i32::from(index) * 8)
         }
-        Register::Y(0) => (inputs.y, 0),
+        Register::Y(index) if usize::from(index) < INTEGER_CURRENT_Y_WORDS => {
+            (inputs.y, i32::from(index) * 8)
+        }
         _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
     };
     let word = builder.ins().load(I64, MemFlagsData::new(), base, offset);
@@ -1684,17 +1721,17 @@ fn load_current_word(
 fn published_values(site: Site) -> Vec<StatepointValueLocation> {
     (0..INTEGER_RUNNING_X_WORDS)
         .map(|index| Register::X(index as u16))
-        .chain([Register::Y(0)])
+        .chain((0..INTEGER_CURRENT_Y_WORDS).map(|index| Register::Y(index as u16)))
         .filter(|register| {
             site.initialized.contains(*register)
-                && (!matches!(register, Register::Y(_)) || site.y_words != 0)
+                && (!matches!(register, Register::Y(index) if *index >= site.y_words))
         })
         .map(|register| StatepointValueLocation {
             value: StatepointValue::TermRegister(register),
             location: match register {
                 Register::X(index) => StatepointLocation::RunningXBank { index },
-                Register::Y(_) => StatepointLocation::ActivationWordSpill {
-                    word: 0,
+                Register::Y(index) => StatepointLocation::ActivationWordSpill {
+                    word: u32::from(index),
                     representation: StatepointValueRepresentation::TermWord,
                     mutability: StatepointLocationMutability::Writable,
                 },
@@ -1721,7 +1758,7 @@ fn publish(
 > {
     let mut term_stores = Vec::new();
     term_stores
-        .try_reserve_exact(INTEGER_RUNNING_X_WORDS + 1)
+        .try_reserve_exact(INTEGER_RUNNING_X_WORDS + INTEGER_CURRENT_Y_WORDS)
         .map_err(|_| RecursiveCallPublicationError::Storage)?;
     for value in published_values(site) {
         let StatepointValue::TermRegister(register) = value.value else {
@@ -1735,7 +1772,7 @@ fn publish(
         };
         let (base, offset) = match register {
             Register::X(index) => (inputs.x, i32::from(index) * 8),
-            Register::Y(_) => (inputs.y, 0),
+            Register::Y(index) => (inputs.y, i32::from(index) * 8),
         };
         let store = builder.ins().store(MemFlagsData::new(), word, base, offset);
         term_stores.push((value, store, word));
@@ -1750,14 +1787,19 @@ fn publish(
                 .store(MemFlagsData::new(), nil, inputs.x, i32::from(index) * 8);
         }
     }
-    if site.y_words != 0 && !site.initialized.contains(Register::Y(0)) {
-        let proof = dreamvm_term::execution_word_proof();
-        let non_value = builder
-            .ins()
-            .iconst(I64, proof.execution_bits(proof.non_value()) as i64);
-        builder
-            .ins()
-            .store(MemFlagsData::new(), non_value, inputs.y, 0);
+    for index in 0..site.y_words {
+        if !site.initialized.contains(Register::Y(index)) {
+            let proof = dreamvm_term::execution_word_proof();
+            let non_value = builder
+                .ins()
+                .iconst(I64, proof.execution_bits(proof.non_value()) as i64);
+            builder.ins().store(
+                MemFlagsData::new(),
+                non_value,
+                inputs.y,
+                i32::from(index) * 8,
+            );
+        }
     }
     let remaining = builder.use_var(variables.reductions);
     let count = builder.use_var(variables.parent_count);
@@ -2148,7 +2190,7 @@ mod tests {
         assert!(opcodes.contains(&Opcode::Isub));
         assert!(!opcodes.contains(&Opcode::Call));
         assert_eq!(draft.running_x_words, INTEGER_RUNNING_X_WORDS as u32);
-        assert_eq!(draft.current_y_words, 1);
+        assert_eq!(draft.current_y_words, INTEGER_CURRENT_Y_WORDS as u32);
     }
 
     #[test]
@@ -2341,7 +2383,11 @@ mod tests {
             .filter(|exit| exit.exit != IntegerBodyExit::Return)
         {
             let site = schema
-                .verify_current_frame(exit.source, INTEGER_RUNNING_X_WORDS, 1)
+                .verify_current_frame(
+                    exit.source,
+                    INTEGER_RUNNING_X_WORDS,
+                    INTEGER_CURRENT_Y_WORDS,
+                )
                 .expect("actual source and bank extents");
             let publication = draft
                 .publications

@@ -47,7 +47,7 @@ use thiserror::Error;
 
 mod integer_recursion_before_instruction;
 pub use integer_recursion_before_instruction::{
-    INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionEmission,
+    INTEGER_CURRENT_Y_WORDS, INTEGER_RUNNING_X_WORDS, IntegerRecursionBeforeInstructionEmission,
     IntegerRecursionBeforeInstructionRejection, IntegerRecursionBeforeInstructionSchema,
     IntegerRecursionBeforeInstructionSite, IntegerRecursionInstructionDebit,
     IntegerRecursionStatepointOwnership, OwnedIntegerRecursionParentRecords,
