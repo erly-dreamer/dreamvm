@@ -8509,6 +8509,7 @@ enum ResidentExitMode<'ticket> {
 #[cfg(feature = "beam")]
 pub(crate) enum ActiveSelectedExitReason {
     Normal,
+    Kill(OwnedTerm),
     Abnormal(OwnedTerm),
 }
 
@@ -10521,6 +10522,7 @@ fn build_pending_work_overflow_reason<'roots>(
 struct RestoredRustApplyTerminal {
     cleanup: PreparedResidentTerminalCleanupOwner,
     reason: Option<OwnedTerm>,
+    force_immediate: bool,
     incident: Option<crate::host_attachment::HostPanic>,
 }
 
@@ -56604,8 +56606,19 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// keeps it alive through every close retry.
     pub(crate) fn retain_active_terminal_contained_incident(
         &mut self,
+        task: &mut crate::Task<crate::LatencyPolicy>,
         incident: crate::host_attachment::HostPanic,
     ) {
+        if let Some(crate::task::ProcessApplySettlement::Terminal {
+            incident: first, ..
+        }) = task
+            .process_apply_parent
+            .as_mut()
+            .and_then(|parent| parent[0].result.as_mut())
+        {
+            retain_first_panic(Err(incident), first);
+            return;
+        }
         match self.terminal.as_mut() {
             Some(PreparedBeamTerminal::Selected(selected)) => {
                 selected.retain_contained_publication_incident(incident)
@@ -56631,6 +56644,34 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             self.terminal.is_none(),
             "one BEAM slot selects terminal once"
         );
+        if let Some(parent) = task
+            .process_apply_parent
+            .as_mut()
+            .map(|parent| &mut parent[0])
+            .filter(|parent| parent.rust_home_key().is_some())
+        {
+            let (reason, force_immediate) = match reason {
+                ActiveSelectedExitReason::Normal => (
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
+                    false,
+                ),
+                ActiveSelectedExitReason::Abnormal(reason) => (reason, false),
+                ActiveSelectedExitReason::Kill(reason) => (reason, true),
+            };
+            assert!(
+                parent.result.is_none(),
+                "one applied child selects one terminal"
+            );
+            parent.result = Some(crate::task::ProcessApplySettlement::Terminal {
+                reason,
+                force_immediate,
+                containment_retirement: None,
+                completion,
+                incident: None,
+            });
+            self.process_mut().status = ProcessStatus::Waiting;
+            return Ok(ResidentTerminalSelection::Continue);
+        }
         // Resident seating reserves OwnerExit index capacity for every live
         // owner. This exact current insertion performs no later allocation.
         let pid = self.process().pid.clone();
@@ -56663,11 +56704,13 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
         let (reason, replacement, status_replacement) = match reason {
             ActiveSelectedExitReason::Normal => (ExitReason::Normal, None, None),
-            ActiveSelectedExitReason::Abnormal(reason) => (
-                ExitReason::Normal,
-                Some(reason),
-                Some(ExitStatusReason { is_normal: false }),
-            ),
+            ActiveSelectedExitReason::Abnormal(reason) | ActiveSelectedExitReason::Kill(reason) => {
+                (
+                    ExitReason::Normal,
+                    Some(reason),
+                    Some(ExitStatusReason { is_normal: false }),
+                )
+            }
         };
         let status = status_replacement
             .clone()
@@ -56752,6 +56795,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let pending_trap_retirement = pending_trap
             .map(|future| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(future))));
         task.interp.cancel_direct_process_bif_tail_return();
+        if let Some(parent) = task
+            .process_apply_parent
+            .as_mut()
+            .map(|parent| &mut parent[0])
+            .filter(|parent| parent.rust_home_key().is_some())
+        {
+            assert!(
+                parent.result.is_none(),
+                "one published effect selects one terminal"
+            );
+            parent.result = Some(crate::task::ProcessApplySettlement::Terminal {
+                reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("system_limit")),
+                force_immediate: false,
+                containment_retirement: Some(containment),
+                completion,
+                incident: pending_trap_retirement.and_then(Result::err),
+            });
+            self.process_mut().status = ProcessStatus::Waiting;
+            return;
+        }
         let PreparedRunningProcessBifContainment {
             retry,
             mut terminal,
@@ -74150,6 +74213,7 @@ impl ProcessKernel {
             let RestoredRustApplyTerminal {
                 mut cleanup,
                 reason,
+                force_immediate: _,
                 incident,
             } = restored;
             cleanup.active_reason_retirement = reason;
@@ -74593,7 +74657,7 @@ impl ProcessKernel {
         pid: &DreamPid,
         replacement: OwnedTerm,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
-        self.select_owned_replacement_host_exit_with_cleanup(pid, replacement, None, None)
+        self.select_owned_replacement_host_exit_with_cleanup(pid, replacement, None, None, false)
     }
 
     fn select_owned_replacement_host_exit_with_cleanup(
@@ -74602,10 +74666,15 @@ impl ProcessKernel {
         replacement: OwnedTerm,
         cleanup: Option<PreparedResidentTerminalCleanupOwner>,
         incident: Option<crate::host_attachment::HostPanic>,
+        force_immediate: bool,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         let selected = match self.select_resident_exit_with_terminal_purpose(
             pid,
-            ExitReason::Normal,
+            if force_immediate {
+                ExitReason::Kill
+            } else {
+                ExitReason::Normal
+            },
             ResidentExitMode::Ordinary,
             incident,
             None,
@@ -76060,6 +76129,7 @@ impl ProcessKernel {
                     let RestoredRustApplyTerminal {
                         mut cleanup,
                         reason,
+                        force_immediate: _,
                         incident,
                     } = restored;
                     cleanup.active_reason_retirement = reason;
@@ -77711,26 +77781,36 @@ impl ProcessKernel {
         self.host_attachments.restore_after_apply(home);
         lease.process_mut().status = original_status;
         lease.finish_parked();
-        let (reason, returned, mut incident) = match parent.result.take() {
-            Some(crate::task::ProcessApplySettlement::Uncaught {
-                reason,
-                completion,
-                incident,
-            }) => {
-                cleanup.active_completion = Some(completion);
-                (Some(reason), None, incident)
-            }
-            Some(crate::task::ProcessApplySettlement::Returned(result)) => {
-                (None, Some(result), None)
-            }
-            None => (None, None, None),
-        };
-        if let Some(later) = retire_selected_send_values((task, returned)) {
+        let (reason, force_immediate, returned, containment_retirement, mut incident) =
+            match parent.result.take() {
+                Some(crate::task::ProcessApplySettlement::Terminal {
+                    reason,
+                    force_immediate,
+                    containment_retirement,
+                    completion,
+                    incident,
+                }) => {
+                    cleanup.active_completion = Some(completion);
+                    (
+                        Some(reason),
+                        force_immediate,
+                        None,
+                        containment_retirement,
+                        incident,
+                    )
+                }
+                Some(crate::task::ProcessApplySettlement::Returned(result)) => {
+                    (None, false, Some(result), None, None)
+                }
+                None => (None, false, None, None, None),
+            };
+        if let Some(later) = retire_selected_send_values((task, returned, containment_retirement)) {
             retain_first_panic(Err(later), &mut incident);
         }
         Ok(Some(RestoredRustApplyTerminal {
             cleanup,
             reason,
+            force_immediate,
             incident,
         }))
     }
@@ -77761,7 +77841,7 @@ impl ProcessKernel {
                     task.process_apply_parent.as_ref().is_some_and(|parent| {
                         matches!(
                             parent[0].result,
-                            Some(crate::task::ProcessApplySettlement::Uncaught { .. })
+                            Some(crate::task::ProcessApplySettlement::Terminal { .. })
                         )
                     })
                 }),
@@ -77778,6 +77858,7 @@ impl ProcessKernel {
             let RestoredRustApplyTerminal {
                 cleanup,
                 reason,
+                force_immediate,
                 incident,
             } = restored;
             let selected = self
@@ -77786,6 +77867,7 @@ impl ProcessKernel {
                     reason.expect("an uncaught settlement retains its exact exit reason"),
                     Some(cleanup),
                     incident,
+                    force_immediate,
                 )
                 .expect("the original host retains its terminal authority");
             match selected {
@@ -105087,6 +105169,10 @@ mod tests {
                 .unwrap();
             assert!(kernel.host_attachments.begin_process_apply(&pid, 1));
             let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease
+                .process_mut()
+                .prepare_native_process_dictionary()
+                .unwrap();
             let interp = lease.with_exact_resident(|_, heap| {
                 InterpreterProcess::new_in_term_scope(pid.clone(), heap)
             });
@@ -105101,7 +105187,9 @@ mod tests {
                     .residents
                     .with_beam_task_mut(&pid, |task| {
                         task.process_apply_parent.as_mut().unwrap()[0].result =
-                            Some(crate::task::ProcessApplySettlement::Uncaught {
+                            Some(crate::task::ProcessApplySettlement::Terminal {
+                                force_immediate: false,
+                                containment_retirement: None,
                                 reason: reason.clone(),
                                 completion:
                                     crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
@@ -105140,7 +105228,7 @@ mod tests {
                             crate::task::ProcessApplyHome::Rust { generation: 1, .. }
                         ));
                         match &parent.result {
-                            Some(crate::task::ProcessApplySettlement::Uncaught {
+                            Some(crate::task::ProcessApplySettlement::Terminal {
                                 reason: retained,
                                 ..
                             }) => {

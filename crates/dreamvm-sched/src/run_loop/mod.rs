@@ -1814,7 +1814,9 @@ impl BeamSlotDriver<'_> {
             .map(|parent| &mut parent[0])
             .filter(|parent| parent.rust_home_key().is_some())
         {
-            parent.result = Some(crate::task::ProcessApplySettlement::Uncaught {
+            parent.result = Some(crate::task::ProcessApplySettlement::Terminal {
+                force_immediate: false,
+                containment_retirement: None,
                 reason: caught_reason,
                 completion,
                 incident: first_incident,
@@ -1835,7 +1837,7 @@ impl BeamSlotDriver<'_> {
             )
             .expect("active BEAM terminal prevalidation must match its exact lease");
         if let Some(incident) = first_incident {
-            active.retain_active_terminal_contained_incident(incident);
+            active.retain_active_terminal_contained_incident(task, incident);
         }
     }
 }
@@ -5755,6 +5757,25 @@ impl Scheduler {
                                 resuming_incident,
                             ));
                         }
+                        if task.process_apply_parent.as_ref().is_some_and(|parent| {
+                            matches!(
+                                parent[0].result,
+                                Some(crate::task::ProcessApplySettlement::Terminal { .. })
+                            )
+                        }) {
+                            selected_receive_removal_retry.replace(None);
+                            if matches!(&post_effect, PostBeamSlotEffect::None) {
+                                post_effect = PostBeamSlotEffect::ApplyResult {
+                                    pid: active_kernel.process().pid.clone(),
+                                    result: OwnedTerm::portable_nil(),
+                                };
+                            } else {
+                                assert!(
+                                    matches!(&post_effect, PostBeamSlotEffect::ApplyResult { .. }),
+                                    "a terminal parent retains only its original restore effect"
+                                );
+                            }
+                        }
                         if active_kernel.has_selected_terminal() {
                             // A receive candidate can request post-slot
                             // removal before the same iteration selects this
@@ -6828,7 +6849,7 @@ impl Scheduler {
                                             "active BEAM containment must match its exact lease",
                                         );
                                     active_kernel
-                                        .retain_active_terminal_contained_incident(incident);
+                                        .retain_active_terminal_contained_incident(task, incident);
                                     finish_slot!(RunResult::Waiting(erl_pid));
                                 }
                                 crate::task::PendingResidentExceptionContinuation::Uncaught {
@@ -10743,9 +10764,7 @@ impl Scheduler {
                             .exit(
                                 task,
                                 &mut heap_scope,
-                                crate::process_kernel::ActiveSelectedExitReason::from_owned(
-                                    killed_atom,
-                                ),
+                                crate::process_kernel::ActiveSelectedExitReason::Kill(killed_atom),
                                 completion,
                             )
                             .expect(

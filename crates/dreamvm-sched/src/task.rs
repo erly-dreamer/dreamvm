@@ -4298,7 +4298,9 @@ pub(crate) enum ProcessApplyHome {
 /// Detached settlement awaiting original-home restoration.
 pub(crate) enum ProcessApplySettlement {
     Returned(dreamvm_node_substrate::ProcessApplyResult),
-    Uncaught {
+    Terminal {
+        force_immediate: bool,
+        containment_retirement: Option<crate::process_kernel::PreparedRunningProcessBifContainment>,
         reason: dreamvm_term::OwnedTerm,
         completion: crate::run_loop::PendingActiveBeamCompletion,
         incident: Option<crate::host_attachment::HostPanic>,
