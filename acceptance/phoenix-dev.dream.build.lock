@@ -1657,11 +1657,13 @@ dependencies = [
  "erly-symbols",
  "imbl",
  "num-bigint",
+ "sha2",
  "smallvec",
  "stacker",
  "thiserror",
  "tokio",
  "tracing",
+ "triomphe",
 ]
 
 [[package]]
@@ -1775,6 +1777,7 @@ name = "dreamvm-native-statepoint"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-ir",
+ "dreamvm-term",
  "sha2",
  "thiserror",
 ]
@@ -1895,6 +1898,7 @@ dependencies = [
  "dreamvm-bif-traits",
  "dreamvm-error",
  "dreamvm-gc",
+ "dreamvm-messaging",
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-timer",
@@ -1966,6 +1970,7 @@ dependencies = [
  "dreamvm-logging",
  "dreamvm-messaging",
  "dreamvm-native-code",
+ "dreamvm-native-statepoint",
  "dreamvm-nif",
  "dreamvm-node-substrate",
  "dreamvm-persistent-term",
@@ -1996,7 +2001,6 @@ version = "0.8.0-dev"
 dependencies = [
  "allocator-api2",
  "arc-swap",
- "bytes",
  "dreamvm-alloc",
  "erly-etf",
  "erly-symbols",
@@ -2015,6 +2019,7 @@ version = "0.8.0-dev"
 dependencies = [
  "dreamvm-term",
  "erly-symbols",
+ "hashbrown 0.17.1",
  "rustix",
  "windows-sys 0.61.2",
 ]
