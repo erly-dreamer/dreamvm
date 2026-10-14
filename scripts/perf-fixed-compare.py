@@ -73,7 +73,7 @@ def main():
         command = ["taskset", "-c", args.cpu, "perf", "stat", "-x", ";",
                    "-e", "instructions:u,cycles:u," +
                    ("task-clock:u" if args.task_cpu == "user" else "task-clock"), "--",
-                   *([sys.executable, str(Path(__file__).with_name("perf-peak-rss.py").resolve())] if args.peak_rss else []),
+                   *([sys.executable, str(Path(__file__).with_name("perf-peak-rss.py").resolve())] if args.peak_rss or args.task_cpu == "total" else []),
                    str(binary.resolve()), *arguments]
         cpu_before = cpu_snapshot()
         result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
@@ -106,6 +106,14 @@ def main():
             metrics[key] = metrics.get(key, 0.0) + value
         if set(metrics) != {"instructions", "cycles", "task-clock"}:
             raise RuntimeError(f"missing usable counters: {result.stderr}")
+        if args.task_cpu == "total":
+            # Unprivileged perf can silently force even bare task-clock to :u.
+            # wait4 accounts for the actual workload's user and kernel CPU.
+            child_cpu = re.search(r"child_task_cpu_msec=([\d.]+)", result.stderr)
+            if child_cpu is None:
+                raise RuntimeError("wait4 wrapper did not report child task CPU")
+            metrics["perf-task-clock"] = metrics["task-clock"]
+            metrics["task-clock"] = float(child_cpu[1])
         if args.peak_rss:
             rss = re.search(r"peak_rss_kib=(\d+)", result.stderr)
             if rss is None:
@@ -130,7 +138,7 @@ def main():
     summary = {}
     for phase in ("AA", "AB"):
         summary[phase] = {}
-        for metric in ("instructions", "cycles", "task-clock", *(["peak-rss-kib"] if args.peak_rss else [])):
+        for metric in ("instructions", "cycles", "task-clock", *(["perf-task-clock"] if args.task_cpu == "total" else []), *(["peak-rss-kib"] if args.peak_rss else [])):
             samples = {leg: [row["metrics"][metric] for row in records
                              if row["phase"] == phase and row["leg"] == leg]
                        for leg in ("A", "B")}
