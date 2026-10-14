@@ -5,18 +5,22 @@ The wrapper's bytecode remains callable; native callback admission separately
 requires the exact loaded generation. A link-time declaration cannot turn a
 successful ordinary code load into a post-commit framework error.
 
-Original native fun application imports the owned fun and arguments in one
-guarded semantic build under the original RustHost root inventory. A temporary
-heap pair encloses the fun and constructed proper argument list. Both children
-project into the unpublished interpreter bank under the same exclusive lease
-before seating; no separate owner retains the pair. Original input and recipe
-retirement follows lease release under containment, and a retirement incident
-selects the original process terminal. The embedded `dreamvm_native_apply:apply/2` support module supplies real
-code coordinates and tail-calls the interpreter's ordinary apply/2 authority.
-It needs no loaded OTP erlang module. Its frame appears on fun-entry errors
-such as badfun and badarity and disappears after a successful tail entry.
-The root-free entry marker applies only the initial loaded-target policy;
-ordinary called-body code loading remains unchanged.
+Original native fun and unresolved MFA applications import the owned target
+and arguments in one guarded semantic build under the original home root
+inventory. A temporary heap tuple encloses the target roles and constructed
+proper argument list. Its children project into the unpublished interpreter
+bank under the same exclusive lease before seating; no separate owner retains
+the tuple. Original input and recipe retirement follows lease release under
+containment, and a retirement incident selects the original process terminal.
+The embedded `dreamvm_native_apply:apply/2,3` module supplies real coordinates
+and tail-calls ordinary apply authority without loading OTP erlang code.
+Public native MFAs select the existing VM-qualified entry catalog and ordinary
+dispatch rather than entering loaded OTP stubs. Loaded exported bytecode MFAs
+retain direct entry. Initial misses share ordinary
+error-handler selection and loader replay after same-pid admission; embedded
+boot policy still refuses automatic loading. Local fun generation and purge
+resolution remain in the ordinary callable owner. Fun-entry errors retain the
+support frame, while accepted tail entries discard it.
 
 Physical halt marks a newly selected unfinished startup ticket interrupted.
 The synthetic cleanup reason cannot become an initializer failure through the

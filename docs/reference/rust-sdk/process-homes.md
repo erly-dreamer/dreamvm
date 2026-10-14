@@ -79,9 +79,10 @@ Other service callbacks wait until the continuation returns its next action;
 the continuation can return another apply action. `apply_caught` includes exact
 BEAM exceptions in the result. An uncaught exception stops the service without
 invoking the continuation. `apply_fun` and `apply_fun_caught` accept an owned
-local or external fun; initial BEAM targets require loaded code, while builtin
-funs need no loaded OTP wrapper. A native-only build reports `Unavailable` to
-the continuation.
+local or external fun. Initial targets use ordinary code-path loading and
+error-handler rules; embedded runtimes require explicit code admission.
+Builtin funs need no loaded OTP wrapper. A native-only build reports
+`Unavailable` to the continuation.
 
 Startup, cast, info and foreign-message callbacks return
 `TypedAction<Self>`. Its apply constructors use the same state and fresh-context
@@ -155,7 +156,7 @@ mail, updates the dictionary and calls an application-authored Rust helper.
 [Call BEAM code from Rust](../../guides/calling-beam-from-rust.md#call-beam-as-your-rust-process)
 walks through that process-owned call.
 
-With the `beam` feature, an async process can enter an already loaded BEAM
+With the `beam` feature, an async process can enter a BEAM
 function through `ctx.apply(module, function, owned_arguments).await`. It runs
 under the Rust process's pid and retains that process's mailbox, dictionary,
 and group leader. The result is an independently owned term; the original Rust
@@ -164,13 +165,14 @@ body then resumes and can receive the remaining mail.
 `apply` lets an uncaught BEAM exception terminate the process. `apply_caught`
 returns `ProcessApplyError::Exception` with the original exception class, reason
 and BEAM stacktrace. Caught calls still terminate on process shutdown or an
-untrappable kill. Both require an exported function in a loaded module.
+untrappable kill. Initial targets use ordinary code-path loading and error
+handlers. Embedded runtimes require explicit code admission.
 
 Use `ctx.apply_fun(fun, owned_arguments).await` when BEAM has returned an
 owned local or external fun. `apply_fun_caught` returns its caught
 exception through the same error type. The fun runs under this process
-with the same mailbox and dictionary; its callable target must already be
-loaded when it is a BEAM function. VM-provided builtin funs work without a
+with the same mailbox and dictionary; its initial callable target follows
+ordinary code-loading rules. VM-provided builtin funs work without a
 loaded OTP wrapper module. An invalid fun or argument count follows BEAM's
 ordinary `badfun` or `badarity` exception behavior. These entry failures include
 `dreamvm_native_apply:apply/2` in the stacktrace. Once the tail call accepts its
@@ -216,7 +218,7 @@ blocks for an owner roundtrip and returns queued mail or `TryRecvError::Empty`
 without waiting for a later arrival. Unread messages stay in the same resident
 mailbox used by BEAM and async processes.
 
-`ThreadCtx::apply` and `apply_caught` enter an already loaded exported BEAM
+`ThreadCtx::apply` and `apply_caught` enter an exported BEAM
 function under this pid, then return on this exact OS thread. Mailbox,
 dictionary and group leader persist across the call. The admitted thread and
 its ceiling permit remain owned until its body finishes. An uncaught exception
@@ -259,15 +261,16 @@ coroutine so the scheduler can run another process. Ordinary blocking I/O,
 scheduler thread. Put blocking work in a thread process and async work in an
 async process.
 
-Use `fiber.apply(module, function, owned_arguments)` to enter a loaded exported
+Use `fiber.apply(module, function, owned_arguments)` to enter an exported
 BEAM function under the fiber's pid, mailbox, dictionary and group leader.
 `apply_fun` accepts an owned local or external fun through the same operation.
 Both park cooperatively and return an owned result on the original scheduler
 thread. The `apply_caught` and `apply_fun_caught` counterparts return an exact
 exception class, reason and BEAM stacktrace. An uncaught exception or shutdown
 terminates the process and destroys its parked coroutine on that thread.
-Initial targets must already be loaded; a runtime without BEAM execution
-returns `ProcessApplyError::Unavailable`. Admission errors preserve the caller.
+Initial targets follow ordinary loading and error-handler rules; embedded
+runtimes admit code explicitly. A runtime without BEAM execution returns
+`ProcessApplyError::Unavailable`. Admission errors preserve the caller.
 `eval` remains an explicitly isolated operation with a separate process.
 
 Fibers are experimental. A fiber stays on the scheduler thread that first

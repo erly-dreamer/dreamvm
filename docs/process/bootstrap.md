@@ -21,22 +21,23 @@ then extend homes and native execution through the same handoff. The
 The accepted C1/C3 base provides inert execution words, explicit heap and
 Fragment ownership, complete roots, ArrivalIngress, ResidentStore, and
 RunLease. Async, Thread, and Fiber homes support interpreted same-pid calls
-to loaded, exported MFAs and owned local or external funs through the
-resident mailbox. Initial targets must be loaded. Thread receive and probe
+to exported MFAs and owned local or external funs through the
+resident mailbox. Initial targets follow ordinary loading and error-handler
+rules; embedded runtimes require explicit admission. Thread receive and probe
 use owner roundtrips while retaining the original OS thread and pool
 permit. Fiber parks its actual coroutine and boot task, counts the parked bank
 in complete roots, and resumes on the original scheduler thread. Its existing
 boot-bank storage cost remains open. Remaining services, nested callbacks,
-initial-target autoload, integrated
-qualification, and original benchmark recovery remain open. Linked lexical
+integrated qualification, and original benchmark recovery remain open. Linked
+lexical
 Rust functions and supported Rustler normal/dirty callbacks execute
 through the existing provider and exact-generation module-load owners;
 general process-aware callback reentry remains unfinished. Bounded integer
 native execution and spike improvements are not complete native/lifecycle
 qualification. The old owning-value backend is removed.
 
-Native fun entry uses a real embedded tail-call support module and requires
-only the actual target to be loaded. Minimal application-only runtimes need
+Native application uses a real embedded tail-call support module for owned
+funs and unresolved MFAs. Minimal application-only runtimes need
 no separately loaded OTP erlang module. Fun-entry errors retain the real
 bridge frame; accepted callees eliminate it through ordinary tail-call rules.
 

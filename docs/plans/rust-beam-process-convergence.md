@@ -22,17 +22,18 @@ Native-only processes allocate no placeholder BEAM task or full register bank.
 ## Starting point and reusable work
 
 Async, Thread, and Fiber homes use one resident mailbox and interpreter-based
-same-pid apply for loaded, exported MFAs and owned local or external funs.
-Initial fun admission leaves absent code unloaded and uses the ordinary
-fun exception. The parent retains its dictionary and resumes only after
+same-pid apply for exported MFAs and owned local or external funs.
+Initial targets use ordinary loading and error-handler rules; embedded
+runtimes require explicit code admission. The parent retains its dictionary
+and resumes only after
 lawful restoration; cancellation and close select the original process
 terminal. Thread receive and probe use the resident owner endpoint and
 park the original OS thread; apply retains its original pool permit and
 finalizer. Fiber retains the actual boot task and coroutine, includes the
 parked bank in root admission, and restores both before resuming on the
 original scheduler thread. Its retained boot-bank cost remains open. Hosted
-service homes still use value channels, and their same-pid operations and
-initial-target autoload remain unfinished. Broader fun generation, purge, service replay,
+service homes still use value channels, and their same-pid operations remain
+unfinished. Broader fun generation, purge, service replay,
 cancellation and close qualification continues. Linked application-
 authored Rust functions and normal/dirty Rustler callbacks already execute
 through the selected provider and module-load owners. Their external
@@ -168,8 +169,8 @@ The decisive consumer laws are:
 - native-only execution refuses the operation without inventing BEAM backing.
 
 Qualify one actual hosted call and resolver together before extending every
-home. Keep initial loaded-target policy explicit; code autoload and reusable
-external process scopes remain separate consumer cuts.
+home. Preserve ordinary initial-target loading and error-handler precedence.
+Reusable external process scopes remain a separate consumer cut.
 
 ### Funs, nesting, and generation lifetime
 

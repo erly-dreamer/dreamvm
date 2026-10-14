@@ -15549,8 +15549,6 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pending_dynamic_apply_outer: Vec<SelectedDynamicApplyOuter>,
 
     pending_dynamic_apply_replay: bool,
-    /// Initial loaded-target policy for the native tail-call bridge.
-    /// Its fun and argument list occupy the ordinary X0 and X1 roots.
     /// A ready source settlement publishes X0 before the outer apply inputs
     /// can be restored for dispatch. Retain that result until the target's
     /// same-IP terminal consumes it.

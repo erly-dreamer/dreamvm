@@ -138,6 +138,8 @@ thiserror = { workspace = true }
 tempfile = { workspace = true, optional = true }
 
 [dev-dependencies]
+# Exercise the existing explicit-code policy through the public scheduler.
+dreamvm-config = { path = "../dreamvm-config" }
 # Integration tests inspect owned mailbox results without exposing production internals.
 # Scheduler observation preserves native-only tests' engine configuration.
 dreamvm-sched = { path = "../dreamvm-sched", default-features = false, features = ["test-observability"] }

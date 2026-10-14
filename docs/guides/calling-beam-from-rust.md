@@ -100,9 +100,11 @@ runtime's `dreamvm_native_apply:apply/2` entry frame in its exception stacktrace
 Accepted tail calls discard that frame, even if the called function raises.
 Thread calls use the same method names without `.await`.
 
-Initial BEAM targets must already be loaded. An unavailable MFA reports
-`Unavailable`; an absent fun target follows the ordinary BEAM fun exception
-without loading its code. Dropping a dispatched async apply future before it
+Initial targets use the runtime's ordinary code path and error handler. A
+missing module can load before the call enters its function; an absent export
+or unavailable file follows ordinary BEAM `undef` behavior. Embedded runtimes
+require explicit code admission and do not load absent modules automatically.
+A native-only runtime reports `Unavailable`. Dropping a dispatched async apply future before it
 returns terminates the applying process and closes the context, including
 when a result was published concurrently. This also applies to racing the call
 in `select!`. Admission errors preserve the caller. See

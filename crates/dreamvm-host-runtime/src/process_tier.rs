@@ -1807,16 +1807,19 @@ impl AsyncCtx {
         self.mailbox.ensure_live()
     }
 
-    /// Enter a loaded BEAM function as this process and resume with its result.
+    /// Enter a BEAM function as this process and resume with its result.
     ///
     /// The applied function shares this pid, mailbox, dictionary and group
     /// leader. An uncaught BEAM exception terminates this process. Use
-    /// [`Self::apply_caught`] to inspect an exception and continue.
+    /// [`Self::apply_caught`] to inspect an exception and continue. Missing
+    /// initial code uses ordinary runtime loading and error-handler rules; an
+    /// embedded runtime does not load code automatically.
     ///
     /// # Errors
     ///
-    /// Reports unavailable targets, rejected argument installation or storage
-    /// admission, and a closed process. No companion process is created.
+    /// Reports unavailable BEAM execution, rejected argument installation or
+    /// storage admission, and a closed process. Missing exports follow ordinary
+    /// BEAM exception rules. No companion process is created.
     ///
     /// # Cancellation
     ///
@@ -1843,7 +1846,7 @@ impl AsyncCtx {
     ///
     /// An exception preserves its class, original reason and BEAM stacktrace.
     /// The same dictionary, unread mailbox and group leader survive return or
-    /// exception. Targets must already be loaded.
+    /// exception. Initial targets use the runtime's ordinary code-loading policy.
     ///
     /// # Errors
     ///
@@ -1867,7 +1870,7 @@ impl AsyncCtx {
     /// Invoke an owned BEAM fun as this process and resume with its result.
     ///
     /// The fun shares this pid, mailbox, dictionary and group leader. Its
-    /// BEAM target must already be loaded. VM-provided builtin funs need no
+    /// initial target uses ordinary code-loading policy. Builtin funs need no
     /// loaded OTP wrapper module. An uncaught exception terminates this
     /// process; use [`Self::apply_fun_caught`] to inspect it and continue.
     /// Entry failures such as `badfun` and `badarity` include the runtime's
@@ -1900,8 +1903,8 @@ impl AsyncCtx {
     ///
     /// Exceptions retain their exact class, reason and BEAM stacktrace,
     /// including the entry-failure frame described by [`Self::apply_fun`].
-    /// The fun's BEAM target must already be loaded; VM-provided builtin funs
-    /// need no loaded OTP wrapper module. The first apply acknowledges readiness.
+    /// The fun's initial target uses ordinary code-loading policy; builtin
+    /// funs need no loaded OTP wrapper. The first apply acknowledges readiness.
     ///
     /// # Errors
     ///
@@ -3175,15 +3178,18 @@ impl ThreadCtx {
         ))
     }
 
-    /// Enter a loaded exported BEAM function as this process.
+    /// Enter an exported BEAM function as this process.
     ///
     /// This admitted thread parks while the ordinary scheduler runs BEAM under
     /// the same pid, mailbox, dictionary and group leader. Return resumes this
-    /// exact thread. An uncaught exception terminates this process; use
+    /// exact thread. Initial targets use ordinary runtime loading and
+    /// error-handler rules, including explicit code admission in embedded
+    /// runtimes. An uncaught exception terminates this process; use
     /// [`Self::apply_caught`] to inspect exceptions and continue.
     ///
     /// # Errors
-    /// Returns unavailable-target, argument, storage or closed-process errors.
+    /// Returns unavailable-execution, argument, storage or closed-process
+    /// errors. Missing exports follow ordinary BEAM exception rules.
     #[cfg(feature = "beam")]
     pub fn apply(
         &mut self,
@@ -3201,7 +3207,8 @@ impl ThreadCtx {
     /// Enter BEAM as this process and resume this thread with a caught exception.
     ///
     /// The exception retains its exact class, reason and BEAM stacktrace. The
-    /// target must already be loaded. The first apply acknowledges readiness.
+    /// initial target uses ordinary code-loading policy. The first apply
+    /// acknowledges readiness.
     ///
     /// # Errors
     /// Returns a caught exception or the admission errors from [`Self::apply`].
@@ -3222,7 +3229,7 @@ impl ThreadCtx {
     /// Invoke an owned BEAM fun as this process and resume with its result.
     ///
     /// The fun shares this pid, mailbox, dictionary and group leader. Its
-    /// BEAM target must already be loaded. VM-provided builtin funs need no
+    /// initial target uses ordinary code-loading policy. Builtin funs need no
     /// loaded OTP wrapper module. An uncaught exception terminates this
     /// process; use [`Self::apply_fun_caught`] to inspect it and continue.
     /// Entry failures such as `badfun` and `badarity` include the runtime's
@@ -3251,8 +3258,8 @@ impl ThreadCtx {
     ///
     /// Exceptions retain their exact class, reason and BEAM stacktrace,
     /// including the entry-failure frame described by [`Self::apply_fun`].
-    /// The fun's BEAM target must already be loaded; VM-provided builtin funs
-    /// need no loaded OTP wrapper module. The first apply acknowledges readiness.
+    /// The fun's initial target uses ordinary code-loading policy; builtin
+    /// funs need no loaded OTP wrapper. The first apply acknowledges readiness.
     ///
     /// # Errors
     ///

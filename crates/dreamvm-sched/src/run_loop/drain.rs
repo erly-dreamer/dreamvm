@@ -8491,25 +8491,44 @@ impl Scheduler {
         if matches!(&target, dreamvm_messaging::ProcessApplyTarget::Mfa { .. })
             && u32::try_from(arguments.len()).is_err()
         {
-            if let Some(incident) = crate::process_kernel::retire_selected_send_values((target, arguments)) {
+            if let Some(incident) =
+                crate::process_kernel::retire_selected_send_values((target, arguments))
+            {
                 crate::host_attachment::retire_panic_contained(incident);
                 return Err(Failure::Incident);
             }
             return Err(Failure::Arguments);
         }
-        let direct = match &target {
+        let (direct, target) = match target {
             dreamvm_messaging::ProcessApplyTarget::Mfa { module, function } => {
-                u32::try_from(arguments.len()).ok().and_then(|arity| {
-                    let activated = self.acquire_current_dispatch_module(&AtomIndex::pack(*module, 0, 0))?;
-                    let entry = activated.module().resolve_exported_function(function, arity)?;
-                    Some((activated, entry))
-                })
+                let module = AtomIndex::pack(module, 0, 0);
+                let arity = u32::try_from(arguments.len()).expect("original MFA arity is admitted");
+                // The canonical native entry re-enters ordinary dispatch;
+                // loaded OTP wrappers contain stubs, not BIF implementations.
+                let direct = self.env.native_entry(module.atom(), &function, arity).or_else(|| {
+                    self.acquire_current_dispatch_module(&module).and_then(|activated| {
+                        let entry = activated.module().resolve_exported_function(&function, arity)?;
+                        Some((activated, entry))
+                    })
+                });
+                let target = if direct.is_none() {
+                    Some(dreamvm_messaging::ProcessApplyTarget::Mfa {
+                        module: module.atom().clone(),
+                        function,
+                    })
+                } else {
+                    None
+                };
+                (direct, target)
             }
-            dreamvm_messaging::ProcessApplyTarget::Fun(_) => None,
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun) => {
+                (None, Some(dreamvm_messaging::ProcessApplyTarget::Fun(fun)))
+            }
         };
         let (activated, entry, bridge_target) = if let Some((activated, entry)) = direct {
             (activated, entry, None)
         } else {
+            let target = target.expect("an unresolved original target remains owned");
             // The real support caller seats original arguments before ordinary
             // apply dispatch selects an error handler or starts code loading.
             let arity = match &target {
@@ -8517,11 +8536,19 @@ impl Scheduler {
                 dreamvm_messaging::ProcessApplyTarget::Fun(_) => 2,
             };
             let activated = self.acquire_current_dispatch_module(&AtomIndex::pack(
-                erly_symbols::Atom::known("dreamvm_native_apply"), 0, 0));
-            let entry = activated.as_ref().and_then(|owner|
-                owner.module().resolve_exported_function(&erly_symbols::Atom::known("apply"), arity));
+                erly_symbols::Atom::known("dreamvm_native_apply"),
+                0,
+                0,
+            ));
+            let entry = activated.as_ref().and_then(|owner| {
+                owner
+                    .module()
+                    .resolve_exported_function(&erly_symbols::Atom::known("apply"), arity)
+            });
             let (Some(activated), Some(entry)) = (activated, entry) else {
-                if let Some(incident) = crate::process_kernel::retire_selected_send_values((target, arguments)) {
+                if let Some(incident) =
+                    crate::process_kernel::retire_selected_send_values((target, arguments))
+                {
                     crate::host_attachment::retire_panic_contained(incident);
                     return Err(Failure::Incident);
                 }

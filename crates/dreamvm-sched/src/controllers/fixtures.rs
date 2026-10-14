@@ -6,7 +6,7 @@
 //! - `dreamvm_boot_driver` -- boot-script driver (`BootExecutor::run` spawns
 //!   this on a stable long-lived process with `trap_exit = true`, mirroring
 //!   OTP `init.erl::do_boot/2`).
-//! - `dreamvm_native_apply`: original-pid native fun tail-call entry.
+//! - `dreamvm_native_apply`: original-pid native apply tail-call entry.
 //! - `dreamvm_log_handler` -- DREAM OTP logger handler.
 //! - `dreamvm_user_io` -- lightweight io_server for `user` + `standard_error`.
 //! - `dreamvm_dist_ac` -- distributed-application controller skeleton.
@@ -172,7 +172,7 @@ pub fn preload_dream_fixtures(bif_table: &BifTable) -> Vec<Arc<DreamModule>> {
     preload_embedded_modules(
         &[
             ("dreamvm_boot_driver", boot_driver_repr()),
-            // Real tail-call coordinates for original-pid native fun entry.
+            // Real tail-call coordinates for original-pid native apply entry.
             ("dreamvm_native_apply", native_apply_repr()),
             // The DREAM OTP logger handler: `dreamvm_log_handler:log/2` is
             // called by `logger_backend` for every event that passes the

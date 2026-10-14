@@ -22,8 +22,9 @@ Rust-to-BEAM same-pid apply. Bounded native execution and retained prototypes
 still need integrated qualification.
 
 Async, Thread, and Fiber homes now use one resident mailbox and interpreter-
-based same-pid apply for loaded, exported MFAs and owned local or external
-funs. Initial fun admission does not load absent code. Thread receive and
+based same-pid apply for exported MFAs and owned local or external
+funs. Initial targets share ordinary loading and error-handler rules.
+Embedded runtimes require explicit code admission. Thread receive and
 probe park the original OS thread until the resident owner settles the
 request, preserving its pool permit and finalizer. Fiber parks its actual
 coroutine and boot task under complete roots, then restores both on the
@@ -34,8 +35,8 @@ ingress, bounded detachment, roots, attachments, and ordinary interpreter
 dispatch to extend that operation to services and
 nested calls. Broader native execution consumes the same handoff.
 
-Native fun entry uses a real embedded tail-call support module and requires
-only the actual target to be loaded. Minimal application-only runtimes need
+Native application uses a real embedded tail-call support module for owned
+funs and unresolved MFAs. Minimal application-only runtimes need
 no separately loaded OTP erlang module. Fun-entry errors retain the real
 bridge frame; accepted callees eliminate it through ordinary tail-call rules.
 

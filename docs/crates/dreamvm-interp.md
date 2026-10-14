@@ -14,15 +14,12 @@ The unpublished original-heap X0 and X1 contain the fun and proper argument
 list. Actual bridge code supplies current-function and exception coordinates
 without loading OTP erlang code or injecting a dispatcher step. Its genuine
 entry frame remains on badfun and badarity and is eliminated after successful
-tail entry. The ordinary opcode uses existing result handling for service,
-callable admission,
-exception, native callback, and return. A source-preserving same-entry service
-retains the root-free entry marker; accepted call or exception disposition
-consumes it. Interpreter owner flights preserve this marker with the bank.
+tail entry. Unresolved native MFAs use the same module's apply/3 entry with
+original module/function atoms and a proper list in X0 through X2. The
+ordinary opcode owns service replay, callable admission, errors and code loading for both
+entries. No initial native loaded-only marker changes those rules.
 No second fun resolver or dormant callable-generation lease is introduced.
-An initial missing module follows ordinary failed-autoload replay without
-requesting a loader. The pending marker identifies only that entry cutoff;
-called BEAM bodies retain their ordinary code-loading semantics.
+Initial and called-body targets share ordinary loading policy.
 
 Selected dictionary introspection shares one preparation helper between BEAM
 and native execution homes. It pins original dictionary words under the same

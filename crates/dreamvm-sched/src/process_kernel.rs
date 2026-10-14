@@ -77740,7 +77740,7 @@ impl ProcessKernel {
                         )?)?;
                         list = builder.cons(argument, list)?;
                     }
-                    let pair = if prefix_count == 2 {
+                    let entry_inputs = if prefix_count == 2 {
                         let function = builder.existing(roots.get(1).ok_or(
                             dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                         )?)?;
@@ -77748,7 +77748,7 @@ impl ProcessKernel {
                     } else {
                         builder.tuple(&[first, list])?
                     };
-                    builder.select_result(pair)
+                    builder.select_result(entry_inputs)
                 })
                 .map_err(|failure| match failure {
                     dreamvm_term::RegionSetTermBuildRejection::Allocation
@@ -77760,64 +77760,64 @@ impl ProcessKernel {
             );
             let atoms = Arc::clone(&self.atom_table);
             self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
-            let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
-                pid.clone(), scope, entry_arity).ok_or(ProcessApplyAdmissionFailure::Resources)?;
-            let mut zero_roots = None;
-            let installer = scope.prepare_guarded_owned_term_term_build(
-                term_lease, &mut owned, &mut recipe,
-                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
-                |admission| {
-                    let inventory = crate::root_inventory::RootInventory::admit(roots, plan, admission)?;
-                    let (roots, zero) = inventory.into_process_region_install_parts();
-                    zero_roots = Some(zero);
-                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
-                },
-            ).map_err(|failure| match failure {
-                PreparationFailure::Inventory(crate::root_inventory::RootInventoryAdmissionError::Allocation)
-                | PreparationFailure::RootScratchAllocationFailure
-                | PreparationFailure::Build(BuildFailure::OwnedTerm(OwnedFailure::Storage))
-                | PreparationFailure::Build(BuildFailure::Plan(PlanFailure::Allocation)) => ProcessApplyAdmissionFailure::Resources,
-                PreparationFailure::Build(BuildFailure::OwnedTerm(_)) => ProcessApplyAdmissionFailure::Arguments,
-                _ => ProcessApplyAdmissionFailure::Incident,
-            })?;
-            let commit = match installer.install_retaining_recipe() {
-                Ok((commit, source_owned, source_recipe)) => {
-                    owned = Some(source_owned);
-                    recipe = Some(source_recipe);
-                    commit
-                }
-                Err(failure) => {
-                    owned = Some(failure.owned);
-                    recipe = Some(failure.plan);
-                    return Err(if failure.failure.retirement_incident {
-                        ProcessApplyAdmissionFailure::Incident
-                    } else {
-                        match failure.failure.rejection {
-                            InstallFailure::Capacity | InstallFailure::YoungBinaryVHeapAccountingOverflow
-                            | InstallFailure::AllocationFailure => ProcessApplyAdmissionFailure::Resources,
-                            InstallFailure::DestinationVmMismatch | InstallFailure::SourceVmMismatch
-                            | InstallFailure::InvalidSource => ProcessApplyAdmissionFailure::Arguments,
-                            _ => ProcessApplyAdmissionFailure::Incident,
-                        }
-                    });
-                }
-            };
-            let (built, _, _, incident) = commit.into_parts();
-            if incident { return Err(ProcessApplyAdmissionFailure::Incident); }
-            let mut pair = scope.nil();
-            built.publish_into(&mut pair);
-            interp.with_selected_spawn_argument_slots(entry_arity, |outputs| {
-                for (ordinal, output) in outputs.iter_mut().enumerate() {
-                    if !scope.project_tuple_element_into(pair, ordinal, output)
-                        .map_err(|_| ProcessApplyAdmissionFailure::Incident)? {
-                        return Err(ProcessApplyAdmissionFailure::Incident);
+                let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
+                    pid.clone(), scope, entry_arity).ok_or(ProcessApplyAdmissionFailure::Resources)?;
+                let mut zero_roots = None;
+                let installer = scope.prepare_guarded_owned_term_term_build(
+                    term_lease, &mut owned, &mut recipe,
+                    |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                    |admission| {
+                        let inventory = crate::root_inventory::RootInventory::admit(roots, plan, admission)?;
+                        let (roots, zero) = inventory.into_process_region_install_parts();
+                        zero_roots = Some(zero);
+                        Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                    },
+                ).map_err(|failure| match failure {
+                    PreparationFailure::Inventory(crate::root_inventory::RootInventoryAdmissionError::Allocation)
+                    | PreparationFailure::RootScratchAllocationFailure
+                    | PreparationFailure::Build(BuildFailure::OwnedTerm(OwnedFailure::Storage))
+                    | PreparationFailure::Build(BuildFailure::Plan(PlanFailure::Allocation)) => ProcessApplyAdmissionFailure::Resources,
+                    PreparationFailure::Build(BuildFailure::OwnedTerm(_)) => ProcessApplyAdmissionFailure::Arguments,
+                    _ => ProcessApplyAdmissionFailure::Incident,
+                })?;
+                let commit = match installer.install_retaining_recipe() {
+                    Ok((commit, source_owned, source_recipe)) => {
+                        owned = Some(source_owned);
+                        recipe = Some(source_recipe);
+                        commit
                     }
-                }
-                Ok(())
-            }).ok_or(ProcessApplyAdmissionFailure::Incident)??;
-            drop(zero_roots);
-            Ok(interp)
-        })
+                    Err(failure) => {
+                        owned = Some(failure.owned);
+                        recipe = Some(failure.plan);
+                        return Err(if failure.failure.retirement_incident {
+                            ProcessApplyAdmissionFailure::Incident
+                        } else {
+                            match failure.failure.rejection {
+                                InstallFailure::Capacity | InstallFailure::YoungBinaryVHeapAccountingOverflow
+                                | InstallFailure::AllocationFailure => ProcessApplyAdmissionFailure::Resources,
+                                InstallFailure::DestinationVmMismatch | InstallFailure::SourceVmMismatch
+                                | InstallFailure::InvalidSource => ProcessApplyAdmissionFailure::Arguments,
+                                _ => ProcessApplyAdmissionFailure::Incident,
+                            }
+                        });
+                    }
+                };
+                let (built, _, _, incident) = commit.into_parts();
+                if incident { return Err(ProcessApplyAdmissionFailure::Incident); }
+                let mut entry_inputs = scope.nil();
+                built.publish_into(&mut entry_inputs);
+                interp.with_selected_spawn_argument_slots(entry_arity, |outputs| {
+                    for (ordinal, output) in outputs.iter_mut().enumerate() {
+                        if !scope.project_tuple_element_into(entry_inputs, ordinal, output)
+                            .map_err(|_| ProcessApplyAdmissionFailure::Incident)? {
+                            return Err(ProcessApplyAdmissionFailure::Incident);
+                        }
+                    }
+                    Ok(())
+                }).ok_or(ProcessApplyAdmissionFailure::Incident)??;
+                drop(zero_roots);
+                Ok(interp)
+            })
         })();
         let recipe_incident = retire_selected_device_apply_attempt(&mut owned, &mut recipe);
         let target_incident = retire_selected_send_values(target);
