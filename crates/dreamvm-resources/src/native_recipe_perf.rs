@@ -115,7 +115,7 @@ fn fixed_work() {
             let barrier = &barrier;
             workers.push(scope.spawn(move || {
                 pin(cpu);
-                let ([resource, accepted], recipes) = recipes();
+                let (resources, recipes) = recipes();
                 let retained = resources.each_ref().map(|resource| resource.strong_count());
                 // Exercise every literal in each peer; first initialization is
                 // included in command CPU, not multiplied per fixed-work item.
@@ -142,7 +142,7 @@ fn fixed_work() {
 
 #[test]
 fn every_recipe_prepares_without_releasing_source_resources() {
-    let ([resource, accepted], recipes) = recipes();
+    let (resources, recipes) = recipes();
     let count = resources.each_ref().map(|resource| resource.strong_count());
     for recipe in &recipes {
         prepare(recipe);
