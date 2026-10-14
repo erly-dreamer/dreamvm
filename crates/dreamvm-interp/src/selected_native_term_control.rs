@@ -189,12 +189,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                         process.ip += 1;
                     }
                     Instruction::Move { src, dst } => {
-                        let prepared = process.prepare_operand(
-                            src,
-                            *dst,
-                            owner.shared_dispatch_borrow(),
-                            process.ip,
-                        )?;
+                        let prepared = process.prepare_operand(src, *dst, &owner, process.ip)?;
                         process.publish_prepared_operand(prepared, *dst)?;
                         process.ip += 1;
                     }
@@ -255,7 +250,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     Instruction::GetTupleElement { src, index, dst } => {
                         process.selected_tuple_element_projection(
                             terms,
-                            owner.shared_dispatch_borrow(),
+                            &owner,
                             src,
                             *index as usize,
                             *dst,

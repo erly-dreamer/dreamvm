@@ -3322,6 +3322,11 @@ continues through original native terminal and caller custody rather than
 popping a second frame. The scheduler consumes these sites only from the
 original selected term invocation and its sealed source, poll and debit data.
 
+Register moves and tuple projection borrow the dispatch loop's existing module
+handle. A literal that suspends retains its own shared handle at the original
+request boundary. Register validation, prepared destinations and literal replay
+keep their existing contracts; register-only work creates no module owner.
+
 The scoped term plan binds once to the retained admitted callable using the
 original CompilerExecutionBinding. Each helper ordinal and debit/poll argument
 must match the immutable sealed site, actual cost model and current original

@@ -30358,7 +30358,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     pub(crate) fn selected_tuple_element_projection(
         &mut self,
         terms: &dreamvm_process::ProcessTermContext<'_>,
-        owner: ExecutionModuleDispatchBorrow,
+        owner: &ExecutionModuleDispatchBorrow,
         source: &Operand,
         index: usize,
         destination: Register,
@@ -30391,7 +30391,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     request: TupleElementProjectionRequest {
                         resume_ip: self.ip,
                         continuation_ip,
-                        owner,
+                        owner: owner.shared_dispatch_borrow(),
                         value: **value,
                         index,
                         destination,
@@ -34788,7 +34788,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         &mut self,
         operand: &Operand,
         destination: Register,
-        owner: ExecutionModuleDispatchBorrow,
+        owner: &ExecutionModuleDispatchBorrow,
         resume_ip: usize,
     ) -> Result<PreparedOperand, InterpError> {
         match operand {
@@ -34810,6 +34810,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 }
             }
             Operand::Literal(value) => {
+                let owner = owner.shared_dispatch_borrow();
                 let destination = self.reserve_operand_destination(destination)?;
                 resume_ip
                     .checked_add(1)
@@ -61371,7 +61372,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 self.with_canonical_dispatch(ip, fcalls, |this| this.op_debug_line(module, *live))
             }
 
-            Instruction::Move { src, dst } => self.op_move_local(src, dst, ip),
+            Instruction::Move { src, dst } => self.op_move_local(src, dst, module, ip),
 
             Instruction::Allocate { stack_need, live } => {
                 self.op_allocate_local(stack_need, live, ip)
@@ -63054,6 +63055,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         src: &Operand,
         dst: &Register,
+        module: &ExecutionModuleDispatchBorrow,
         ip: &mut usize,
     ) -> Result<(), DispatchStop> {
         match self.try_publish_move_literal_immediate(src, *dst, *ip) {
@@ -63068,12 +63070,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             }
         }
         {
-            let prepared = match self.process.prepare_operand(
-                src,
-                *dst,
-                self.cur_module.owner().dispatch_borrow(),
-                *ip,
-            ) {
+            let prepared = match self.process.prepare_operand(src, *dst, module, *ip) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     self.process.ip = *ip;
@@ -63792,7 +63789,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         &mut self,
         src: &Operand,
         dst: &Register,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
@@ -63802,12 +63799,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         }
         {
             let resume_ip = self.process.ip;
-            let prepared = self.process.prepare_operand(
-                src,
-                *dst,
-                self.cur_module.owner().dispatch_borrow(),
-                resume_ip,
-            )?;
+            let prepared = self.process.prepare_operand(src, *dst, module, resume_ip)?;
             self.process.publish_prepared_operand(prepared, *dst)?;
         }
 
@@ -80316,7 +80308,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         src: &Operand,
         index: &u32,
         dst: &Register,
-        module: &DreamModule,
+        module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
         let _ = module;
 
@@ -80326,7 +80318,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .as_ref()
                 .and_then(|context| context.term_context)
                 .ok_or(InterpError::MissingLexicalTermLender)?;
-            let owner = self.cur_module.owner().dispatch_borrow();
+            let owner = module;
             self.process.selected_tuple_element_projection(
                 terms,
                 owner,
@@ -89105,7 +89097,7 @@ mod tests {
     #[test]
     fn literal_move_retires_only_its_prepared_destination_before_suspension() {
         let module = minimal_module(vec![Instruction::Return]);
-        let owner = ExecutionModuleOwner::activated(module);
+        let owner = ExecutionModuleOwner::activated(module).dispatch_borrow();
         let proof = dreamvm_term::execution_word_proof();
         let old = proof.small(41).expect("41 is an immediate");
         let replacement = proof.small(7).expect("7 is an immediate");
@@ -89116,7 +89108,7 @@ mod tests {
         let error = match literal.prepare_operand(
             &Operand::Literal(Box::new(ModuleValue::Small(7))),
             Register::X(1),
-            owner.dispatch_borrow(),
+            &owner,
             resume_ip,
         ) {
             Err(error) => error,
@@ -89158,7 +89150,7 @@ mod tests {
             .prepare_operand(
                 &Operand::Literal(Box::new(ModuleValue::Small(7))),
                 Register::X(1),
-                owner.dispatch_borrow(),
+                &owner,
                 resume_ip,
             )
             .expect("same-IP replay consumes the ready holder");
@@ -89181,7 +89173,7 @@ mod tests {
             .prepare_operand(
                 &Operand::Register(Register::X(0)),
                 Register::X(0),
-                owner.dispatch_borrow(),
+                &owner,
                 resume_ip,
             )
             .expect("a register move never opens resident materialization");
