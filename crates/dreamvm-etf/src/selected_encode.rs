@@ -642,6 +642,13 @@ impl SelectedEtfChunkVisitor {
             });
         }
         if self.minor_version == SelectedEtfMinorVersion::V0 {
+            if self.size_only {
+                // Finite f64 in e20 notation fits in at most 28 characters;
+                // the legacy field always occupies its tag plus 31 bytes.
+                let mut out = self.admitted_vec(32, "ETF float allocation rejected")?;
+                out.resize(32, 0);
+                return self.append(out);
+            }
             let formatted = format_c_double_e20(value);
             if formatted.len() > 31 {
                 return Err(projection("legacy FLOAT_EXT field overflowed"));

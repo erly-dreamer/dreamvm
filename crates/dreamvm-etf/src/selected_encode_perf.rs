@@ -110,3 +110,47 @@ fn assert_scalar_encoding(term: erly_etf::Term, minor: SelectedEtfMinorVersion) 
     }
     assert_eq!(actual, expected);
 }
+
+#[test]
+fn scalar_wire_and_size_match_generic_codec_at_boundaries() {
+    for minor in [
+        SelectedEtfMinorVersion::V0,
+        SelectedEtfMinorVersion::V1,
+        SelectedEtfMinorVersion::V2,
+    ] {
+        for text in [
+            "ok".to_owned(),
+            "é".repeat(255),
+            format!("λ{}", "x".repeat(254)),
+            format!("{}λ", "x".repeat(254)),
+        ] {
+            assert_scalar_encoding(
+                erly_etf::Term::Atom(Atom::from_utf8(text.as_bytes()).unwrap()),
+                minor,
+            );
+        }
+        for value in [
+            0.0,
+            -0.0,
+            f64::from_bits(1),
+            f64::MAX,
+            -f64::MAX,
+            1.5,
+            1e-100,
+            1e100,
+        ] {
+            assert_scalar_encoding(
+                erly_etf::Term::Float(erly_etf::EtfFloat::try_from(value).unwrap()),
+                minor,
+            );
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for size_only in [false, true] {
+                let mut visitor =
+                    SelectedEtfChunkVisitor::new_with_options(usize::MAX, minor, None);
+                visitor.size_only = size_only;
+                assert!(visitor.float(value).is_err());
+            }
+        }
+    }
+}
