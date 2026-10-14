@@ -154,3 +154,143 @@ fn scalar_wire_and_size_match_generic_codec_at_boundaries() {
         }
     }
 }
+
+fn binary_stream(
+    bytes: &[u8],
+    tail_bits: u8,
+    size: bool,
+) -> (usize, Vec<erly_etf::EncodedEtfChunk>) {
+    use super::{
+        SelectedEtfEncodeEvent as Event, SelectedEtfEncodeFinishProgress as Progress,
+        SelectedEtfEncodeOptions, SelectedEtfEncodeStream,
+    };
+    let bit_len =
+        (bytes.len() as u64) * 8 - u64::from(if tail_bits == 0 { 0 } else { 8 - tail_bits });
+    let options = SelectedEtfEncodeOptions::otp_default();
+    let mut stream = if size {
+        SelectedEtfEncodeStream::new_external_size(options)
+    } else {
+        SelectedEtfEncodeStream::new(options, usize::MAX)
+    };
+    stream
+        .push(Event::BeginBinary {
+            bit_len,
+            iovec_scatter: false,
+        })
+        .unwrap();
+    for (index, chunk) in bytes.chunks(8).enumerate() {
+        let mut word = [0; 8];
+        word[..chunk.len()].copy_from_slice(chunk);
+        let width = if (index + 1) * 8 >= bytes.len() && tail_bits != 0 {
+            (chunk.len() * 8) as u8 - (8 - tail_bits)
+        } else {
+            (chunk.len() * 8) as u8
+        };
+        stream
+            .push(Event::BinaryChunk {
+                bits: u64::from_be_bytes(word),
+                width,
+            })
+            .unwrap();
+    }
+    stream.push(Event::EndBinary).unwrap();
+    if size {
+        return (stream.finish_external_size().unwrap(), Vec::new());
+    }
+    let mut finish = stream.finish().unwrap();
+    loop {
+        match finish.resume(65536) {
+            Progress::Pending {
+                session,
+                work_charged,
+            } => {
+                assert!(work_charged <= 65536);
+                finish = session;
+            }
+            Progress::Ready {
+                encoded,
+                work_charged,
+            } => {
+                assert!(work_charged <= 65536);
+                let width = encoded.wire_len();
+                return (width, encoded.into_parts().0);
+            }
+            Progress::Failed { error, .. } => panic!("binary stream failed: {error:?}"),
+        }
+    }
+}
+
+#[test]
+fn binary_stream_matches_generic_codec_and_counted_width() {
+    for len in [1, 7, 8, 9, 127, 1024] {
+        for tail_bits in [0, 1, 7] {
+            let mut bytes: Vec<u8> = (0..len).map(|n| (n * 17) as u8).collect();
+            if tail_bits != 0 {
+                *bytes.last_mut().unwrap() &= 0xff << (8 - tail_bits);
+            }
+            let term = if tail_bits == 0 {
+                erly_etf::Term::Binary(bytes.clone())
+            } else {
+                erly_etf::Term::BitBinary(
+                    erly_etf::BitBinary::new(bytes.clone(), tail_bits).unwrap(),
+                )
+            };
+            let expected = erly_etf::encode_with_prefix(&term);
+            let (width, chunks) = binary_stream(&bytes, tail_bits, false);
+            let actual: Vec<u8> = chunks
+                .iter()
+                .flat_map(|chunk| chunk.as_ref().iter().copied())
+                .collect();
+            assert_eq!(actual, expected);
+            assert_eq!(width, expected.len());
+            assert_eq!(binary_stream(&bytes, tail_bits, true).0, expected.len());
+        }
+    }
+}
+
+#[test]
+#[ignore = "fixed-work resident-event binary driver; run explicitly under pinned perf stat"]
+fn binary_encoding() {
+    let case = std::env::var("DREAM_ETF_BINARY_CASE").unwrap();
+    let iterations: usize = std::env::var("DREAM_ETF_PERF_ITERS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(iterations > 0);
+    let mut parts = case.split('-');
+    let shape = parts.next().unwrap();
+    let len: usize = parts.next().unwrap().parse().unwrap();
+    assert!(len > 0 && len <= 1048576);
+    let tail_bits = if shape == "partial" { 7 } else { 0 };
+    assert!(matches!(shape, "binary" | "partial" | "size"));
+    let mut bytes: Vec<u8> = (0..len).map(|n| (n * 17) as u8).collect();
+    if tail_bits != 0 {
+        *bytes.last_mut().unwrap() &= 0xfe;
+    }
+    let expected = binary_stream(&bytes, tail_bits, shape == "size");
+    let generic = if tail_bits == 0 {
+        erly_etf::Term::Binary(bytes.clone())
+    } else {
+        erly_etf::Term::BitBinary(erly_etf::BitBinary::new(bytes.clone(), tail_bits).unwrap())
+    };
+    let reference = erly_etf::encode_with_prefix(&generic);
+    assert_eq!(expected.0, reference.len());
+    if shape != "size" {
+        assert_eq!(
+            expected
+                .1
+                .iter()
+                .flat_map(|chunk| chunk.as_ref().iter().copied())
+                .collect::<Vec<_>>(),
+            reference
+        );
+    }
+    let mut digest = 0usize;
+    for _ in 0..iterations {
+        let encoded = binary_stream(black_box(&bytes), tail_bits, shape == "size");
+        digest = digest.wrapping_add(black_box(encoded.0));
+        black_box(encoded);
+    }
+    assert_eq!(digest, expected.0.wrapping_mul(iterations));
+    println!("case={case} iterations={iterations} work_digest={digest}");
+}
