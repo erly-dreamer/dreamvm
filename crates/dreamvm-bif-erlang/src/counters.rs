@@ -1107,6 +1107,8 @@ mod tests {
             recovery: Arc::clone(&recovery),
             backend: Backend::Atomics,
             cells: vec![AtomicI64::new(0)],
+            stripes: Vec::new(),
+            homes: 0,
         });
         assert_eq!(
             colliding
@@ -1144,12 +1146,16 @@ mod tests {
             recovery: Arc::clone(&recovery),
             backend: Backend::Atomics,
             cells: vec![AtomicI64::new(0)],
+            stripes: Vec::new(),
+            homes: 0,
         });
         let replacement = Arc::new(CountersAllocation {
             reference: reference.clone(),
             recovery: Arc::clone(&recovery),
             backend: Backend::Atomics,
             cells: vec![AtomicI64::new(0)],
+            stripes: Vec::new(),
+            homes: 0,
         });
         let stale_key = stale.allocation_key();
         let stale_weak = Arc::downgrade(&stale);
