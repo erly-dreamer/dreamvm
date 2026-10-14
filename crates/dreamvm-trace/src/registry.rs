@@ -3910,3 +3910,6 @@ mod selected_proc_route_tests {
         assert_eq!(order(&sessions), [first_id, second_id, SESSION_DEFAULT]);
     }
 }
+
+#[cfg(test)]
+mod perf;
