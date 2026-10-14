@@ -2425,11 +2425,7 @@ impl SelectedDeferredSocketPortDataBuilder {
         let count = self.next_prefix.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
         let start = self.next_prefix - count;
         let complete = start == 0;
-        let mut prefix = Vec::new();
-        prefix
-            .try_reserve_exact(count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        prefix.extend_from_slice(&self.data[start..self.next_prefix]);
+        let prefix = &self.data[start..self.next_prefix];
         let tail = if !self.started && !self.list && (self.header as usize) <= self.data.len() {
             let mut tail = Vec::new();
             tail.try_reserve_exact(self.data.len() - self.next_prefix)
@@ -2607,11 +2603,7 @@ impl SelectedDeferredSocketDatagramBuilder {
         let count = self.next_byte.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
         let start = self.next_byte - count;
         let complete = start == 0;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        bytes.extend_from_slice(&self.data[start..self.next_byte]);
+        let bytes = &self.data[start..self.next_byte];
         let binary = if self.list {
             None
         } else {
@@ -2636,12 +2628,7 @@ impl SelectedDeferredSocketDatagramBuilder {
             None
         };
         let ancillary = if complete {
-            let mut ancillary = Vec::new();
-            ancillary
-                .try_reserve_exact(self.ancillary.len())
-                .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-            ancillary.extend_from_slice(&self.ancillary);
-            Some(ancillary)
+            Some(self.ancillary.as_slice())
         } else {
             None
         };
@@ -3189,11 +3176,7 @@ impl SelectedDeferredSocketSctpBuilder {
             .next_event_info_flag
             .min(SOCKET_CHARLIST_CELLS_PER_SLICE);
         let start = self.next_event_info_flag - count;
-        let mut flags = Vec::new();
-        flags
-            .try_reserve_exact(count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        flags.extend_from_slice(&info.flags[start..self.next_event_info_flag]);
+        let flags = &info.flags[start..self.next_event_info_flag];
         let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
             let mut list = builder.existing(
                 roots
@@ -3221,11 +3204,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     .next_payload_or_cause
                     .min(SOCKET_CHARLIST_CELLS_PER_SLICE);
                 let start = self.next_payload_or_cause - count;
-                let mut bytes = Vec::new();
-                bytes
-                    .try_reserve_exact(count)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                bytes.extend_from_slice(&data[start..self.next_payload_or_cause]);
+                let bytes = &data[start..self.next_payload_or_cause];
                 let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
                     let mut list = builder.existing(
                         roots
@@ -3374,11 +3353,7 @@ impl SelectedDeferredSocketSctpBuilder {
                     .next_payload_or_cause
                     .min(SOCKET_CHARLIST_CELLS_PER_SLICE);
                 let start = self.next_payload_or_cause - count;
-                let mut cause_slice = Vec::new();
-                cause_slice
-                    .try_reserve_exact(count)
-                    .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-                cause_slice.extend_from_slice(&causes[start..self.next_payload_or_cause]);
+                let cause_slice = &causes[start..self.next_payload_or_cause];
                 let error = *error;
                 let assoc_id = *assoc_id;
                 let complete = start == 0;
@@ -3470,11 +3445,7 @@ impl SelectedDeferredSocketSctpBuilder {
         let start = self.next_ancillary_flag - count;
         let complete = start == 0;
         let fields = SelectedSctpSndRcvInfoFields::from(info);
-        let mut flags = Vec::new();
-        flags
-            .try_reserve_exact(count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        flags.extend_from_slice(&info.flags[start..self.next_ancillary_flag]);
+        let flags = &info.flags[start..self.next_ancillary_flag];
         let plan = PreparedTermBuildPlan::build(4, move |builder, roots| {
             let mut value = builder.existing(
                 roots
@@ -3720,11 +3691,7 @@ impl SelectedDeferredSocketFramedBuilder {
         let count = self.next_prefix.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
         let start = self.next_prefix - count;
         let complete = start == 0;
-        let mut prefix = Vec::new();
-        prefix
-            .try_reserve_exact(count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        prefix.extend_from_slice(&self.data[start..self.next_prefix]);
+        let prefix = &self.data[start..self.next_prefix];
         let tail = if !self.started && (self.header as usize) <= self.data.len() {
             let tail_start = if self.header == 0 {
                 0
@@ -3890,11 +3857,7 @@ impl SelectedDeferredSocketListBuilder {
         let count = self.next_byte.min(SOCKET_CHARLIST_CELLS_PER_SLICE);
         let start = self.next_byte - count;
         let complete = start == 0;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        bytes.extend_from_slice(&self.data[start..self.next_byte]);
+        let bytes = &self.data[start..self.next_byte];
         let socket = self.socket.clone();
         let kind = self.kind;
         let emit_passive = self.emit_passive;

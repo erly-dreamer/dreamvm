@@ -463,7 +463,7 @@ impl SelectedDeferredHttpMessageBuilder {
             self.prepare_complete(root_count, local_roots, count as u32, Some((bytes, start)))
         } else {
             let current_ordinal = self.built.len();
-            let bytes = bytes[start..self.next_byte].to_vec();
+            let bytes = &bytes[start..self.next_byte];
             let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
                 let mut tail = builder.existing(
                     roots
@@ -497,7 +497,7 @@ impl SelectedDeferredHttpMessageBuilder {
         let kind = self.kind;
         let emit_passive = self.emit_passive;
         let built_count = self.built.len();
-        let final_bytes = final_chunk.map(|(bytes, start)| bytes[start..].to_vec());
+        let final_bytes = final_chunk.map(|(bytes, start)| &bytes[start..]);
         let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
             let mut fields = Vec::new();
             fields
