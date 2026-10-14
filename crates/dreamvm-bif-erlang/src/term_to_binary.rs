@@ -3426,6 +3426,16 @@ mod nif_decode_perf {
     use super::*;
     use std::hint::black_box;
 
+    fn assert_small(value: &NifCallTermDocument, expected: i64) {
+        let NifCallTermDocument::Bounded { document, node } = value else {
+            panic!("expected a selected document");
+        };
+        assert_eq!(
+            document.kind(*node),
+            Some(&NifLoadTermNodeKind::Small(expected))
+        );
+    }
+
     #[test]
     #[ignore = "fixed-work selected NIF decoder; run explicitly under pinned perf stat"]
     fn selected_nif_decode() {
@@ -3452,6 +3462,16 @@ mod nif_decode_perf {
                 bytes.push(105);
                 bytes.extend_from_slice(&(width as u32).to_be_bytes());
                 for n in 0..width {
+                    bytes.extend_from_slice(&[97, (n % 31) as u8]);
+                }
+            }
+            "map" => {
+                assert!(width > 0 && width <= 65536);
+                bytes.push(116);
+                bytes.extend_from_slice(&(width as u32).to_be_bytes());
+                for n in 0..width {
+                    bytes.push(98);
+                    bytes.extend_from_slice(&(n as i32).to_be_bytes());
                     bytes.extend_from_slice(&[97, (n % 31) as u8]);
                 }
             }
@@ -3484,8 +3504,28 @@ mod nif_decode_perf {
                     assert_eq!(payload.len(), width);
                     assert!(payload.iter().all(|byte| *byte == 0x5a));
                 }
-                "tuple" => assert_eq!(document.tuple_arity(), Some(width)),
-                "deep" => assert_eq!(document.tuple_arity(), Some(1)),
+                "tuple" => {
+                    assert_eq!(document.tuple_arity(), Some(width));
+                    for n in 0..width {
+                        assert_small(&document.tuple_field(n).unwrap(), (n % 31) as i64);
+                    }
+                }
+                "map" => {
+                    assert_eq!(document.map_pair_count(), Some(width));
+                    for n in 0..width {
+                        let (key, value) = document.map_pair(n).unwrap();
+                        assert_small(&key, n as i64);
+                        assert_small(&value, (n % 31) as i64);
+                    }
+                }
+                "deep" => {
+                    let mut child = document;
+                    for _ in 0..width {
+                        assert_eq!(child.tuple_arity(), Some(1));
+                        child = child.tuple_field(0).unwrap();
+                    }
+                    assert_small(&child, 7);
+                }
                 _ => {
                     let NifCallTermDocument::Bounded { document, node } = document.as_ref() else {
                         panic!("expected a selected document");
