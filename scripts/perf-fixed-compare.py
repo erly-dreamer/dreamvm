@@ -43,6 +43,7 @@ def main():
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--cpu", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--peak-rss", action="store_true", help="measure GNU time maximum RSS alongside CPU counters")
     parser.add_argument("--reps", type=int, default=7)
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -63,8 +64,11 @@ def main():
         nonlocal digest
         command = ["taskset", "-c", args.cpu, "perf", "stat", "-x", ";",
                    "-e", "instructions:u,cycles:u,task-clock:u", "--",
+                   *(["/usr/bin/time", "-f", "peak_rss_kib=%M"] if args.peak_rss else []),
                    str(binary.resolve()), *arguments]
+        cpu_before = Path("/proc/stat").read_text()
         result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+        cpu_after = Path("/proc/stat").read_text()
         observed = re.search(r"work_digest=([^\s]+)", result.stdout)
         if observed is None:
             raise RuntimeError("workload did not supply a correctness digest")
@@ -93,8 +97,14 @@ def main():
             metrics[key] = metrics.get(key, 0.0) + value
         if set(metrics) != {"instructions", "cycles", "task-clock"}:
             raise RuntimeError(f"missing usable counters: {result.stderr}")
+        if args.peak_rss:
+            rss = re.search(r"peak_rss_kib=(\d+)", result.stderr)
+            if rss is None:
+                raise RuntimeError("GNU time did not report peak RSS")
+            metrics["peak-rss-kib"] = int(rss[1])
         records.append(dict(phase=phase, leg=leg, repetition=repetition,
-                            metrics=metrics, stdout=result.stdout, stderr=result.stderr))
+                            metrics=metrics, stdout=result.stdout, stderr=result.stderr,
+                            cpu_stat_before=cpu_before, cpu_stat_after=cpu_after))
 
     environment_before = environment_snapshot()
     # Warm page/cache and initialization paths symmetrically; keep these raw too.
@@ -111,7 +121,7 @@ def main():
     summary = {}
     for phase in ("AA", "AB"):
         summary[phase] = {}
-        for metric in ("instructions", "cycles", "task-clock"):
+        for metric in ("instructions", "cycles", "task-clock", *(["peak-rss-kib"] if args.peak_rss else [])):
             samples = {leg: [row["metrics"][metric] for row in records
                              if row["phase"] == phase and row["leg"] == leg]
                        for leg in ("A", "B")}
@@ -119,7 +129,7 @@ def main():
             summary[phase][metric] = dict(medians, delta_pct=100 * (medians["B"] / medians["A"] - 1),
                                           ranges={leg: [min(v), max(v)] for leg, v in samples.items()})
     artifact = dict(environment_before=environment_before,
-                    environment_after=environment_snapshot(), cpu=args.cpu, env=args.env, arguments=arguments, work_digest=digest,
+                    environment_after=environment_snapshot(), cpu=args.cpu, peak_rss=args.peak_rss, env=args.env, arguments=arguments, work_digest=digest,
                     binaries={leg: dict(path=str(path.resolve()),
                                         sha256=hashlib.sha256(path.read_bytes()).hexdigest())
                               for leg, path in (("A", args.baseline), ("B", args.candidate))},

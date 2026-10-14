@@ -245,7 +245,23 @@ fn binary_stream_mode(
             } => {
                 assert!(work_charged <= 65536);
                 let width = encoded.wire_len();
-                return (width, encoded.into_parts().0);
+                let (chunks, _, segments) = encoded.into_iovec_parts();
+                if iovec {
+                    assert_eq!(segments.len(), 2);
+                    assert_eq!(
+                        segments[0],
+                        super::SelectedEtfIovecSegment::Copied { start: 0, len: 6 }
+                    );
+                    assert_eq!(
+                        segments[1],
+                        super::SelectedEtfIovecSegment::Scattered {
+                            start: 6,
+                            len: bytes.len(),
+                            source_index: 0
+                        }
+                    );
+                }
+                return (width, chunks);
             }
             Progress::Failed { error, .. } => panic!("binary stream failed: {error:?}"),
         }
@@ -373,6 +389,9 @@ fn binary_modes() {
     let len: usize = parts.next().unwrap().parse().unwrap();
     assert!(len <= 1048576);
     let bytes: Vec<u8> = (0..len).map(|n| (n * 17) as u8).collect();
+    if mode == "empty" {
+        assert_eq!(len, 0);
+    }
     let domain = (mode == "local").then(dreamvm_term::VmIdentityDomain::new);
     let range = (mode == "retained").then(|| {
         dreamvm_term::RetainedBinaryRange::try_from_shared_bytes(std::sync::Arc::from(
@@ -407,6 +426,13 @@ fn binary_modes() {
     let reference = erly_etf::Term::Binary(bytes.clone());
     if mode == "local" {
         assert_eq!(&actual[..2], &[131, 121]);
+        let mut hash = crate::SelectedBlockHash::new(
+            domain.as_ref().unwrap().local_ext_seed(),
+            actual.len() - 6,
+        );
+        hash.push(&actual[6..]);
+        let expected_hash = hash.finish_with_last_iov_segment_len(None).unwrap();
+        assert_eq!(&actual[2..6], &expected_hash.to_be_bytes());
         let mut ordinary = vec![131];
         ordinary.extend_from_slice(&actual[6..]);
         assert_eq!(erly_etf::decode_with_prefix(&ordinary).unwrap(), reference);
@@ -425,4 +451,14 @@ fn binary_modes() {
         std::mem::size_of::<SelectedEtfChunkVisitor>(),
         std::mem::size_of::<super::SelectedEtfScalar>()
     );
+}
+
+#[test]
+fn binary_declaration_does_not_reserve_beyond_the_wire_cap() {
+    let mut visitor = SelectedEtfChunkVisitor::new(5);
+    visitor.begin_binary(u64::from(u32::MAX) * 8).unwrap();
+    assert_eq!(visitor.total_len, 5);
+    assert!(visitor.binary_chunk(0, 8).is_err());
+    assert_eq!(visitor.total_len, 5);
+    assert!(visitor.end_binary().is_err());
 }
