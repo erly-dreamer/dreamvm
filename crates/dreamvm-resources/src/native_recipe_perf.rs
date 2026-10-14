@@ -5,12 +5,13 @@ use dreamvm_term::VmIdentityDomain;
 use std::hint::black_box;
 use std::sync::Barrier;
 
-fn recipes() -> (Resource<()>, Vec<OwnedMessageBuildRecipe>) {
+fn recipes() -> ([Resource<()>; 2], Vec<OwnedMessageBuildRecipe>) {
     let domain = VmIdentityDomain::new();
     let socket = domain.mint_ref([1, 0, 0]).unwrap();
     let handle = domain.mint_ref([2, 0, 0]).unwrap();
     let resource = Resource::new_unregistered(());
     let listener = resource.as_resource_ref();
+    let accepted = Resource::new_unregistered(());
     let reason = Atom::known("cancelled");
     let recipes = vec![
         OwnedMessageBuildRecipe::SocketSelect {
@@ -22,7 +23,7 @@ fn recipes() -> (Resource<()>, Vec<OwnedMessageBuildRecipe>) {
         OwnedMessageBuildRecipe::InetAsync {
             listener: listener.clone(),
             reference: 17,
-            result: InetAsyncResult::Accepted(listener.clone()),
+            result: InetAsyncResult::Accepted(accepted.as_resource_ref()),
         },
         OwnedMessageBuildRecipe::SocketSelect {
             socket: socket.clone(),
@@ -49,7 +50,7 @@ fn recipes() -> (Resource<()>, Vec<OwnedMessageBuildRecipe>) {
             reader_token: OwnedTerm::portable_small(19).unwrap(),
         },
     ];
-    (resource, recipes)
+    ([resource, accepted], recipes)
 }
 
 fn prepare(recipe: &OwnedMessageBuildRecipe) {
@@ -114,8 +115,8 @@ fn fixed_work() {
             let barrier = &barrier;
             workers.push(scope.spawn(move || {
                 pin(cpu);
-                let (resource, recipes) = recipes();
-                let retained = resource.strong_count();
+                let ([resource, accepted], recipes) = recipes();
+                let retained = resources.each_ref().map(|resource| resource.strong_count());
                 // Exercise every literal in each peer; first initialization is
                 // included in command CPU, not multiplied per fixed-work item.
                 for recipe in &recipes {
@@ -125,8 +126,11 @@ fn fixed_work() {
                 for iteration in 0..iterations {
                     prepare(&recipes[index.unwrap_or(iteration % recipes.len())]);
                 }
-                assert_eq!(resource.strong_count(), retained);
-                assert!(!resource.is_closed());
+                assert_eq!(
+                    resources.each_ref().map(|resource| resource.strong_count()),
+                    retained
+                );
+                assert!(resources.iter().all(|resource| !resource.is_closed()));
                 iterations
             }));
         }
@@ -138,11 +142,14 @@ fn fixed_work() {
 
 #[test]
 fn every_recipe_prepares_without_releasing_source_resources() {
-    let (resource, recipes) = recipes();
-    let count = resource.strong_count();
+    let ([resource, accepted], recipes) = recipes();
+    let count = resources.each_ref().map(|resource| resource.strong_count());
     for recipe in &recipes {
         prepare(recipe);
     }
-    assert_eq!(resource.strong_count(), count);
-    assert!(!resource.is_closed());
+    assert_eq!(
+        resources.each_ref().map(|resource| resource.strong_count()),
+        count
+    );
+    assert!(resources.iter().all(|resource| !resource.is_closed()));
 }
