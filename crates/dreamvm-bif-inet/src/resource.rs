@@ -3231,6 +3231,7 @@ fn drain_active_frames(
                     header,
                 )
             };
+            consume_active_frame_credit(inner);
             return DrainOutcome {
                 alive: send_active_message(inner, tx, message).is_ok(),
                 delivered: true,
@@ -3285,10 +3286,8 @@ fn drain_active_frames(
             // `message_term` renders it as `{tcp, S, Charlist}`.
             SocketMessage::FramedList(data)
         };
+        consume_active_frame_credit(inner);
         alive = send_active_message(inner, tx, msg).is_ok();
-        if !unlimited {
-            inner.active_budget.store(budget - 1, Ordering::SeqCst);
-        }
         return DrainOutcome {
             alive,
             delivered: true,
@@ -3305,6 +3304,11 @@ fn drain_active_frames(
         FrameMode::Http { binary } => {
             use crate::http_parser::{HttpState, parse_line};
             while remaining > 0 {
+                if inner.active_budget.load(Ordering::SeqCst)
+                    != if unlimited { -1 } else { remaining }
+                {
+                    break;
+                }
                 let line = match dreamvm_alloc::with_current_category(
                     dreamvm_alloc::AllocationCategory::Binary,
                     || {
@@ -3328,6 +3332,7 @@ fn drain_active_frames(
                     }
                 };
                 if !deliver_term {
+                    consume_active_frame_credit(inner);
                     if send_active_message(inner, tx, port_data_message(line, binary_mode, header))
                         .is_err()
                     {
@@ -3360,6 +3365,7 @@ fn drain_active_frames(
                 // list-mode leak). The parse must stay here -- it advances the
                 // shared `http_state` for the next line -- but the term build
                 // defers.
+                consume_active_frame_credit(inner);
                 if tx
                     .send(SocketMessage::FramedHttp { parsed, binary })
                     .is_err()
@@ -3375,6 +3381,11 @@ fn drain_active_frames(
         }
         other => {
             while remaining > 0 {
+                if inner.active_budget.load(Ordering::SeqCst)
+                    != if unlimited { -1 } else { remaining }
+                {
+                    break;
+                }
                 let frame = match dreamvm_alloc::with_current_category(
                     dreamvm_alloc::AllocationCategory::Binary,
                     || try_extract_frame_limited(&mut leftover, &other, line_delim, packet_size),
@@ -3403,6 +3414,7 @@ fn drain_active_frames(
                 } else {
                     SocketMessage::FramedList(frame)
                 };
+                consume_active_frame_credit(inner);
                 if send_active_message(inner, tx, msg).is_err() {
                     alive = false;
                     break;
@@ -3413,18 +3425,27 @@ fn drain_active_frames(
         }
     }
 
-    // Persist the spent budget so the next read/re-arm resumes from here. The
-    // un-extracted bytes stay in `leftover` (held raw), to be re-framed under
-    // whatever options are current at the next pass. `unlimited` never stores.
-    if !unlimited {
-        inner.active_budget.store(remaining, Ordering::SeqCst);
-    }
+    // Un-extracted bytes remain raw for the next pass's current options.
+    // Every credit is already committed before its frame becomes visible.
 
     DrainOutcome {
         alive,
         delivered,
         packet_error: false,
     }
+}
+
+// Commit the frame's credit before the channel makes it visible. A consumer
+// may immediately rearm or make the socket passive after receiving it; there
+// must be no later stale write from this framing pass. Update the current
+// finite credit rather than overwriting a concurrent arm with a sampled count.
+fn consume_active_frame_credit(inner: &SocketInner) {
+    use std::sync::atomic::Ordering;
+    let _ = inner
+        .active_budget
+        .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |budget| {
+            (budget > 0).then_some(budget.saturating_sub(1))
+        });
 }
 
 // OTP io.c counts driver_output{,2,_binary} bytes before mailbox enqueue.
@@ -6616,14 +6637,14 @@ mod tests {
 
         for packet in ["raw", "line", "http"] {
             let inner = loopback_inner().await;
-            *inner.packet_mode.lock().expect("packet mode") =
-                PacketMode::Named(packet.to_string());
+            *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named(packet.to_string());
             inner.arm_budget(ActiveMode::Once);
             let (tx, rx) = std::sync::mpsc::channel();
             let original = inner.clone();
             ACTIVE_FRAME_PUBLISHED.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move || {
-                    rx.try_recv().expect("the consumer receives the published frame");
+                    rx.try_recv()
+                        .expect("the consumer receives the published frame");
                     assert_eq!(
                         original.active_budget.load(Ordering::SeqCst),
                         0,
@@ -6644,6 +6665,81 @@ mod tests {
                 1,
                 "reader completion cannot overwrite the consumer's next credit"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn active_numeric_publication_preserves_new_mode_and_buffered_frames() {
+        use dreamvm_resources::socket_delivery::ActiveMode;
+        use std::sync::atomic::Ordering;
+
+        for mode in [
+            ActiveMode::Passive,
+            ActiveMode::Once,
+            ActiveMode::Multi(4),
+            ActiveMode::True,
+        ] {
+            let inner = loopback_inner().await;
+            *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named("line".to_string());
+            inner.arm_budget(ActiveMode::Multi(2));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let rx = std::rc::Rc::new(rx);
+            let consumer = std::rc::Rc::clone(&rx);
+            let original = inner.clone();
+            ACTIVE_FRAME_PUBLISHED.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    consumer.try_recv().expect("first published frame");
+                    assert_eq!(original.active_budget.load(Ordering::SeqCst), 1);
+                    original.arm_budget(mode);
+                }));
+            });
+            assert!(drain_active_frames(&inner, b"first\nsecond\n", &tx).alive);
+            let expected = if mode == ActiveMode::Once {
+                0
+            } else {
+                active_budget_for(mode)
+            };
+            assert_eq!(inner.active_budget.load(Ordering::SeqCst), expected);
+            if mode == ActiveMode::Once {
+                assert!(
+                    rx.try_recv().is_ok(),
+                    "the newly granted credit serves the next frame"
+                );
+                assert!(inner.recv_buf.lock().await.is_empty());
+            } else {
+                assert!(rx.try_recv().is_err());
+                assert_eq!(&*inner.recv_buf.lock().await, b"second\n");
+                if mode != ActiveMode::Passive {
+                    assert!(drain_active_frames(&inner, &[], &tx).delivered);
+                    assert!(rx.try_recv().is_ok());
+                    assert_eq!(
+                        inner.active_budget.load(Ordering::SeqCst),
+                        if mode == ActiveMode::True { -1 } else { 3 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_active_publication_closes_the_reader_without_replaying_bytes() {
+        use dreamvm_resources::socket_delivery::ActiveMode;
+        use std::sync::atomic::Ordering;
+
+        for packet in ["raw", "line", "http"] {
+            let inner = loopback_inner().await;
+            *inner.packet_mode.lock().expect("packet mode") = PacketMode::Named(packet.to_string());
+            inner.arm_budget(ActiveMode::Once);
+            let (tx, rx) = std::sync::mpsc::channel();
+            drop(rx);
+            let bytes: &[u8] = match packet {
+                "raw" => b"request",
+                "line" => b"request\n",
+                _ => b"GET / HTTP/1.1\r\n",
+            };
+            assert!(!drain_active_frames(&inner, bytes, &tx).alive);
+            assert_eq!(inner.active_budget.load(Ordering::SeqCst), 0);
+            assert!(inner.recv_buf.lock().await.is_empty());
         }
     }
 

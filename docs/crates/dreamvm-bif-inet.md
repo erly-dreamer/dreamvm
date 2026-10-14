@@ -619,6 +619,16 @@ continue to observe `closed` while the write direction remains available. An
 active reader publishes one close only while it has delivery credit; exhausted
 `active, once` and `active, N` readers retain the close for the next passive
 receive.
+The active reader commits each finite framing credit before its channel
+publication. A recipient may immediately rearm after receiving that frame;
+completing the prior framing pass cannot overwrite the new credit. Raw,
+ordinary framed and parsed HTTP deliveries share this ordering. A changed
+credit stops the old framed pass with remaining bytes held raw. This preserves
+the inet driver's serialized `tcp_reply_data` and
+`INET_CHECK_ACTIVE_TO_PASSIVE` boundary across DREAM's separate reader and
+scheduler threads; it does not make a count into packet-option generation
+tracking.
+
 A directional read-shutdown wake keeps the original active reader alive until
 its host read observes EOF. Only explicit close or an already prepared terminal
 can end that reader directly from the shared shutdown notification. The
