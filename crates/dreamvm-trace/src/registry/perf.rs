@@ -423,3 +423,199 @@ fn call_routes_threaded_fixed_work() {
     assert_eq!(digest, 2 * iterations * expected);
     println!("case={case} workers=2 sessions={count} iterations={iterations} work_digest={digest}");
 }
+
+fn link_fixture(
+    case: &str,
+    count: usize,
+) -> (
+    SessionMap,
+    ErlPid,
+    SelectedLinkTraceInheritance,
+    Vec<Arc<SelectedTraceSessionHandle>>,
+) {
+    let (mut sessions, tracee, _key, handles) = call_fixture("empty", count, 8);
+    for (&id, row) in &mut sessions.0 {
+        let flags = &mut row.selected_tracees.get_mut(&tracee).unwrap().0;
+        *flags |= crate::flags::TRACE_PROCS;
+        if case == "persistent" {
+            *flags |= crate::flags::TRACE_SOL;
+        } else if case == "oneshot" || case == "sparse" && id == SESSION_DEFAULT {
+            *flags |= crate::flags::TRACE_SOL | crate::flags::TRACE_SOL1;
+        } else {
+            assert_eq!(case, "sparse");
+        }
+    }
+    let inheritance = sessions
+        .prepare_selected_link_trace_source(&tracee)
+        .unwrap();
+    assert_eq!(
+        inheritance.changes.len(),
+        if case == "sparse" { 1 } else { count }
+    );
+    println!(
+        "retained_change_capacity_bytes={}",
+        inheritance.changes.capacity() * core::mem::size_of::<SelectedLinkTraceChange>()
+    );
+    (sessions, tracee, inheritance, handles)
+}
+
+fn link_iteration(
+    sessions: &mut SessionMap,
+    tracee: &ErlPid,
+    inheritance: &SelectedLinkTraceInheritance,
+    case: &str,
+) -> u32 {
+    // Preserve the scalar baseline calculation; the candidate consumes unit.
+    std::hint::black_box(sessions.prepare_selected_link_trace_source_clear(tracee, inheritance))
+        .unwrap();
+    let flags = sessions.commit_selected_link_trace_source(tracee, inheritance);
+    let expected = crate::flags::TRACE_CALLS
+        | crate::flags::TRACE_PROCS
+        | if case == "persistent" {
+            crate::flags::TRACE_SOL
+        } else {
+            0
+        };
+    assert_eq!(flags, expected);
+    for change in &inheritance.changes {
+        sessions
+            .0
+            .get_mut(&change.session_id)
+            .unwrap()
+            .selected_tracees
+            .get_mut(tracee)
+            .unwrap()
+            .0 |= change.flags_off;
+    }
+    flags
+}
+
+#[test]
+#[ignore = "fixed-work link validation and commit comparison"]
+fn link_source_fixed_work() {
+    let case = std::env::var("DREAM_TRACE_CASE").unwrap_or_else(|_| "oneshot".into());
+    let count = std::env::var("DREAM_TRACE_SESSIONS").map_or(1, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_TRACE_ITERS").map_or(1000, |v| v.parse::<usize>().unwrap());
+    assert!(iterations > 0 && matches!(case.as_str(), "oneshot" | "persistent" | "sparse"));
+    let (mut sessions, tracee, inheritance, _handles) = link_fixture(&case, count);
+    let mut digest = 0u64;
+    for _ in 0..iterations {
+        digest += u64::from(link_iteration(&mut sessions, &tracee, &inheritance, &case));
+    }
+    println!("case={case} sessions={count} iterations={iterations} work_digest={digest}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "contended link validation and commit comparison"]
+fn link_source_threaded_fixed_work() {
+    let case = std::env::var("DREAM_TRACE_CASE").unwrap_or_else(|_| "oneshot".into());
+    let count = std::env::var("DREAM_TRACE_SESSIONS").map_or(64, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_TRACE_ITERS").map_or(1000, |v| v.parse::<usize>().unwrap());
+    assert!(iterations > 0 && matches!(case.as_str(), "oneshot" | "persistent" | "sparse"));
+    let (sessions, tracee, inheritance, _handles) = link_fixture(&case, count);
+    let sessions = std::sync::Mutex::new(sessions);
+    let ready = std::sync::Barrier::new(2);
+    let digest = std::thread::scope(|threads| {
+        let workers = (0..2)
+            .map(|worker| {
+                let sessions = &sessions;
+                let tracee = &tracee;
+                let inheritance = &inheritance;
+                let ready = &ready;
+                let case = &case;
+                threads.spawn(move || {
+                    let task = std::fs::read_link("/proc/thread-self").unwrap();
+                    let affinity = std::process::Command::new("taskset")
+                        .args(["-pc", &(2 + worker).to_string()])
+                        .arg(task.file_name().unwrap())
+                        .output()
+                        .unwrap();
+                    assert!(affinity.status.success(), "{affinity:?}");
+                    ready.wait();
+                    let mut digest = 0u64;
+                    for _ in 0..iterations {
+                        let mut sessions = sessions.lock().unwrap();
+                        digest +=
+                            u64::from(link_iteration(&mut sessions, tracee, inheritance, case));
+                    }
+                    digest
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum::<u64>()
+    });
+    println!("case={case} workers=2 sessions={count} iterations={iterations} work_digest={digest}");
+}
+
+#[test]
+fn link_source_clear_refuses_changed_membership_and_commits_all_live_flags_once() {
+    let (mut sessions, tracee, inheritance, _handles) = link_fixture("sparse", 8);
+    let before_revision = sessions.2;
+    let registration = &mut sessions
+        .0
+        .get_mut(&SESSION_DEFAULT)
+        .unwrap()
+        .selected_tracees
+        .get_mut(&tracee)
+        .unwrap()
+        .2;
+    let order = registration.registration_order;
+    registration.registration_order += 1;
+    assert!(matches!(
+        sessions.prepare_selected_link_trace_source_clear(&tracee, &inheritance),
+        Err(SelectedTraceePublicationRejection::MissingSession)
+    ));
+    assert_eq!(sessions.2, before_revision);
+    assert_ne!(
+        sessions.0[&SESSION_DEFAULT].selected_tracees[&tracee].0 & crate::flags::TRACE_SOL1,
+        0
+    );
+    sessions
+        .0
+        .get_mut(&SESSION_DEFAULT)
+        .unwrap()
+        .selected_tracees
+        .get_mut(&tracee)
+        .unwrap()
+        .2
+        .registration_order = order;
+    sessions
+        .0
+        .get_mut(&1)
+        .unwrap()
+        .selected_tracees
+        .get_mut(&tracee)
+        .unwrap()
+        .0 |= crate::flags::TRACE_SEND;
+    assert!(
+        sessions
+            .prepare_selected_link_trace_source_clear(&tracee, &inheritance)
+            .is_ok()
+    );
+    let flags = sessions.commit_selected_link_trace_source(&tracee, &inheritance);
+    assert_eq!(
+        flags,
+        crate::flags::TRACE_CALLS | crate::flags::TRACE_PROCS | crate::flags::TRACE_SEND
+    );
+    assert_eq!(sessions.2, before_revision + 1);
+    let second = sessions
+        .prepare_selected_link_trace_source(&tracee)
+        .unwrap();
+    assert!(second.changes.is_empty());
+    assert!(
+        sessions
+            .prepare_selected_link_trace_source_clear(&tracee, &second)
+            .is_ok()
+    );
+    assert_eq!(
+        sessions.commit_selected_link_trace_source(&tracee, &second),
+        flags
+    );
+    assert_eq!(sessions.2, before_revision + 1);
+}
