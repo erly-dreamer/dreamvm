@@ -311,6 +311,72 @@ fn fanout_prefixes_retire_a_shared_resource_after_the_last_destination() {
 }
 
 #[test]
+fn reason_only_final_fanout_retains_the_shared_manifest_until_final_drop() {
+    for arities in [vec![1], vec![2, 1]] {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let reason_drops = Arc::new(AtomicUsize::new(0));
+        let label_drops = Arc::new(AtomicUsize::new(0));
+        let reason = ResourceRef::from_erased(
+            Arc::new(CountedResource(Arc::clone(&reason_drops))),
+            "reason",
+        );
+        let label =
+            ResourceRef::from_erased(Arc::new(CountedResource(Arc::clone(&label_drops))), "label");
+        let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+            let reason = builder.resource(reason)?;
+            let label = builder.resource(label)?;
+            let tuple = builder.tuple(&[reason, label])?;
+            builder.select_result(tuple)
+        })
+        .unwrap();
+        let commit = source.with_term_scope(|mut scope| {
+            scope
+                .prepare_term_build(
+                    &lease,
+                    plan,
+                    TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                    |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                    |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                )
+                .unwrap()
+                .build()
+                .unwrap()
+        });
+        let mut tuple = source.with_term_scope(|scope| scope.nil());
+        commit.into_parts().0.publish_into(&mut tuple);
+        let mut roots = [source.with_term_scope(|scope| scope.nil()); 2];
+        source.with_term_scope(|mut scope| {
+            for (index, root) in roots.iter_mut().enumerate() {
+                assert!(
+                    scope
+                        .project_tuple_element_into(tuple, index, root)
+                        .unwrap()
+                );
+            }
+        });
+        let arities = arities
+            .into_iter()
+            .map(|n| NonZeroUsize::new(n).unwrap())
+            .collect::<Vec<_>>();
+        let fanout = source
+            .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
+            .unwrap();
+        drop(source);
+        for (index, cohort) in fanout.into_cohorts().enumerate() {
+            assert_eq!(cohort.len(), arities[index].get());
+            assert_eq!(reason_drops.load(Ordering::Relaxed), 0);
+            assert_eq!(label_drops.load(Ordering::Relaxed), 0);
+            drop(cohort);
+            let expected = usize::from(index + 1 == arities.len());
+            assert_eq!(reason_drops.load(Ordering::Relaxed), expected);
+            assert_eq!(label_drops.load(Ordering::Relaxed), expected);
+        }
+    }
+}
+
+#[test]
 #[ignore = "fixed-work fanout comparison"]
 fn fanout_fixed_work() {
     let width = std::env::var("DREAM_GC_FANOUT_WIDTH").map_or(1, |v| v.parse::<usize>().unwrap());
