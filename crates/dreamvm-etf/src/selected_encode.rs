@@ -414,11 +414,13 @@ fn atom_wire_len_for_minor(
         .as_str()
         .chars()
         .all(|character| u32::from(character) <= 0xff);
-    let latin1_len = atom.as_str().chars().count();
-    if latin1 && latin1_len <= u8::MAX as usize {
-        return 3_usize
-            .checked_add(latin1_len)
-            .ok_or_else(|| projection("atom wire length overflowed"));
+    if latin1 {
+        let latin1_len = atom.as_str().chars().count();
+        if latin1_len <= u8::MAX as usize {
+            return 3_usize
+                .checked_add(latin1_len)
+                .ok_or_else(|| projection("atom wire length overflowed"));
+        }
     }
     atom_wire_len(atom)
 }
@@ -432,13 +434,14 @@ fn write_atom_for_minor(
         return write_atom(atom, out);
     }
     let text = atom.as_str();
-    let latin1_len = text.chars().count();
-    if latin1_len <= u8::MAX as usize && text.chars().all(|character| u32::from(character) <= 0xff)
-    {
-        out.push(TAG_ATOM_EXT);
-        out.extend_from_slice(&(latin1_len as u16).to_be_bytes());
-        out.extend(text.chars().map(|character| character as u8));
-        return Ok(());
+    if text.chars().all(|character| u32::from(character) <= 0xff) {
+        let latin1_len = text.chars().count();
+        if latin1_len <= u8::MAX as usize {
+            out.push(TAG_ATOM_EXT);
+            out.extend_from_slice(&(latin1_len as u16).to_be_bytes());
+            out.extend(text.chars().map(|character| character as u8));
+            return Ok(());
+        }
     }
     write_atom(atom, out)
 }
