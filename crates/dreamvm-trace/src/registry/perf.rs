@@ -69,9 +69,20 @@ fn call_fixture(
                     &reservation,
                     tracee.clone(),
                     SelectedTraceePublication::Set {
-                        flags: crate::flags::TRACE_CALLS,
+                        flags: if case == "untraced" {
+                            crate::flags::TRACE_PROCS
+                        } else {
+                            crate::flags::TRACE_CALLS
+                        },
                         association: SelectedTraceeAssociation::Direct(
-                            SelectedTraceDestination::Process(tracer.clone()),
+                            if case == "module-tracer" {
+                                SelectedTraceDestination::Module {
+                                    module: Atom::known("perf_tracer"),
+                                    state: OwnedTerm::portable_atom(Atom::known("retained_state")),
+                                }
+                            } else {
+                                SelectedTraceDestination::Process(tracer.clone())
+                            },
                         ),
                     },
                 )
@@ -95,7 +106,7 @@ fn call_fixture(
         };
         match case {
             "empty" => {}
-            "exact" => {
+            "exact" | "untraced" | "module-tracer" => {
                 row.local_patterns
                     .insert(key.clone(), MatchSpecValue::Enable);
             }
@@ -155,7 +166,7 @@ fn check_calls(
     count: usize,
 ) -> usize {
     let routes = sessions.selected_call_routes(tracee, &key.module, &key.function, key.arity);
-    let expected = if matches!(case, "empty" | "miss" | "global-disabled") {
+    let expected = if matches!(case, "empty" | "miss" | "global-disabled" | "untraced") {
         0
     } else {
         count
@@ -178,9 +189,17 @@ fn check_calls(
         assert_eq!(route.local, local);
         assert_eq!(route.flags, crate::flags::TRACE_CALLS);
         assert!(matches!(route.pattern, SelectedCallTracePattern::Enable));
-        assert!(
-            matches!(&route.destination, SelectedTraceDestination::Process(destination) if destination == &pid(2))
-        );
+        if case == "module-tracer" {
+            let SelectedTraceDestination::Module { module, state } = &route.destination else {
+                panic!("retained module destination");
+            };
+            assert_eq!(module.as_str(), "perf_tracer");
+            assert_eq!(state.as_portable_atom().unwrap().as_str(), "retained_state");
+        } else {
+            assert!(
+                matches!(&route.destination, SelectedTraceDestination::Process(destination) if destination == &pid(2))
+            );
+        }
     }
     expected
 }
@@ -198,6 +217,8 @@ fn call_pattern_precedence_and_surface_tombstones() {
         "local-disabled",
         "global-disabled",
         "both-surfaces",
+        "untraced",
+        "module-tracer",
     ] {
         let (sessions, tracee, key, _handles) = call_fixture(case, 8, 240);
         check_calls(&sessions, &tracee, &key, case, 8);
@@ -280,4 +301,125 @@ fn call_routes_fixed_work() {
     println!(
         "case={case} sessions={count} name_width={width} iterations={iterations} work_digest={digest}"
     );
+}
+
+struct MarkerProgram;
+impl SelectedTraceMatchProgram for MarkerProgram {
+    fn into_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+    fn source_for_trace_info(&self) -> OwnedTerm {
+        OwnedTerm::portable_nil()
+    }
+}
+
+#[test]
+fn wildcard_disables_stop_only_their_surface_and_preserve_program_identity() {
+    let key = MfaKey {
+        module: "m".into(),
+        function: "f".into(),
+        arity: 3,
+    };
+    let candidates = [
+        key.clone(),
+        MfaKey {
+            arity: u32::MAX,
+            ..key.clone()
+        },
+        MfaKey {
+            module: "m".into(),
+            function: "$all$".into(),
+            arity: u32::MAX,
+        },
+        MfaKey {
+            module: "$all$".into(),
+            function: "$all$".into(),
+            arity: u32::MAX,
+        },
+    ];
+    let marker = Arc::new(MarkerProgram);
+    for disabled in &candidates {
+        let mut registry = TraceRegistry::default();
+        registry
+            .local_patterns
+            .insert(candidates[3].clone(), MatchSpecValue::Enable);
+        registry
+            .local_patterns
+            .insert(disabled.clone(), MatchSpecValue::Disable);
+        registry.patterns.insert(
+            key.clone(),
+            MatchSpecValue::MatchSpec(SelectedTraceMatchProgramRef::new(marker.clone())),
+        );
+        let (value, local) = selected_covering_call_pattern(&registry, &key).unwrap();
+        assert!(!local);
+        let MatchSpecValue::MatchSpec(program) = value else {
+            panic!("global program survives local disable");
+        };
+        let retained = program.downcast_arc::<MarkerProgram>().unwrap();
+        assert!(Arc::ptr_eq(&retained, &marker));
+        registry.local_patterns.clear();
+        registry.patterns.clear();
+        registry
+            .patterns
+            .insert(candidates[3].clone(), MatchSpecValue::Enable);
+        registry
+            .patterns
+            .insert(disabled.clone(), MatchSpecValue::Disable);
+        assert!(selected_covering_call_pattern(&registry, &key).is_none());
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "shared-registry reader comparison"]
+fn call_routes_threaded_fixed_work() {
+    let case = std::env::var("DREAM_TRACE_CASE").unwrap_or_else(|_| "exact".into());
+    let count = std::env::var("DREAM_TRACE_SESSIONS").map_or(64, |v| v.parse::<usize>().unwrap());
+    let width =
+        std::env::var("DREAM_TRACE_NAME_WIDTH").map_or(240, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_TRACE_ITERS").map_or(1000, |v| v.parse::<usize>().unwrap());
+    assert!(iterations > 0);
+    let (sessions, tracee, key, _handles) = call_fixture(&case, count, width);
+    let expected = check_calls(&sessions, &tracee, &key, &case, count);
+    let sessions = std::sync::RwLock::new(sessions);
+    let ready = std::sync::Barrier::new(2);
+    let digest = std::thread::scope(|threads| {
+        let workers = (0..2)
+            .map(|worker| {
+                let sessions = &sessions;
+                let tracee = &tracee;
+                let key = &key;
+                let ready = &ready;
+                threads.spawn(move || {
+                    let task = std::fs::read_link("/proc/thread-self").unwrap();
+                    let affinity = std::process::Command::new("taskset")
+                        .args(["-pc", &(2 + worker).to_string()])
+                        .arg(task.file_name().unwrap())
+                        .output()
+                        .unwrap();
+                    assert!(affinity.status.success(), "{affinity:?}");
+                    ready.wait();
+                    let mut digest = 0;
+                    for _ in 0..iterations {
+                        let routes = sessions.read().unwrap().selected_call_routes(
+                            tracee,
+                            &key.module,
+                            &key.function,
+                            key.arity,
+                        );
+                        digest += routes.len();
+                        drop(std::hint::black_box(routes));
+                    }
+                    digest
+                })
+            })
+            .collect::<Vec<_>>();
+        workers
+            .into_iter()
+            .map(|worker| worker.join().unwrap())
+            .sum::<usize>()
+    });
+    assert_eq!(digest, 2 * iterations * expected);
+    println!("case={case} workers=2 sessions={count} iterations={iterations} work_digest={digest}");
 }
