@@ -23,6 +23,12 @@ capacity refusals. Mixed and compound pairs retain the original fallible
 traversal and relation-qualified memo rules. This does not remove source
 preparation or the separate lexical reader's own workspace admission.
 
+Binary repacking retains the original allocation only through the selected
+`BinaryOwnerLease` representation. Repeated repacks keep that same root and
+captured byte charge without retaining intermediate canonical buffers.
+`BinaryStorage` retains ordinary, native-resource and writable allocations;
+it has no separate fixture-only repacking protocol or byte-buffer dependency.
+
 Normalized complete binary bytes copy through the existing checked source
 and reserved builder boundaries. Joined inline words and aligned leased
 windows read full chunks directly. Partial or unaligned chunks retain their

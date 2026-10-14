@@ -13,7 +13,6 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::cell::Cell;
 
-use bytes::Bytes;
 use dreamvm_alloc::{AllocationCategory, with_current_category};
 use triomphe::ThinArc;
 
@@ -309,16 +308,7 @@ pub(crate) enum RetainedBinaryStorage {
     /// with the other retained shapes so [`BinaryStorage`] keeps two variants
     /// and its sixteen-byte layout.
     Writable(WritableBinaryAlloc),
-    #[allow(
-        dead_code,
-        reason = "the cold binary schema retains its checked 64-byte layout; constructors are fixture-only"
-    )]
-    Repacked {
-        /// Canonical bytes read by value operations.
-        bytes: Bytes,
-        /// Allocation whose lifetime and identity survive derived views.
-        root: RetainedBinaryRoot,
-    },
+
 }
 
 impl RetainedBinaryStorage {
@@ -326,7 +316,6 @@ impl RetainedBinaryStorage {
         match self {
             Self::NativeResource(lease) => Some(lease),
             Self::Writable(_) => None,
-            Self::Repacked { root, .. } => root.native_resource_lease(),
         }
     }
 
@@ -335,7 +324,6 @@ impl RetainedBinaryStorage {
         match self {
             Self::NativeResource(lease) => lease.as_slice(),
             Self::Writable(alloc) => &alloc.bytes,
-            Self::Repacked { bytes, .. } => bytes,
         }
     }
 
@@ -348,7 +336,6 @@ impl RetainedBinaryStorage {
         match self {
             Self::Writable(alloc) => &alloc.bytes[..alloc.logical_byte_size()],
             Self::NativeResource(lease) => lease.as_slice(),
-            Self::Repacked { bytes, .. } => bytes,
         }
     }
 
@@ -359,9 +346,6 @@ impl RetainedBinaryStorage {
             Self::NativeResource(_) => u64::try_from(self.accessible_bytes().len())
                 .ok()?
                 .checked_mul(8),
-            Self::Repacked { .. } => u64::try_from(self.accessible_bytes().len())
-                .ok()?
-                .checked_mul(8),
         }
     }
 
@@ -370,7 +354,6 @@ impl RetainedBinaryStorage {
         match self {
             Self::NativeResource(lease) => lease.retained_byte_size(),
             Self::Writable(alloc) => writable_retained_byte_size(alloc, storage_refcount),
-            Self::Repacked { root, .. } => root.retained_byte_size(),
         }
     }
 
@@ -394,7 +377,6 @@ impl RetainedBinaryStorage {
                 size: writable_retained_byte_size(alloc, storage_refcount),
                 refcount: storage_refcount,
             },
-            Self::Repacked { root, .. } => root.refc_info(storage_refcount),
         }
     }
 }
@@ -404,8 +386,8 @@ impl RetainedBinaryStorage {
 /// `Ordinary` is the common path: cloning it performs exactly one `Arc`
 /// refcount increment and allocates no metadata. `Retained` is the cold path
 /// for a closed native binary lease, a binary accumulator's over-allocated
-/// buffer, or an unaligned repack that must preserve an earlier root. Keeping
-/// two outer variants preserves the common 16-byte layout.
+/// buffer. Repacked owner leases retain their original root separately.
+/// Keeping two outer variants preserves the common 16-byte layout.
 #[derive(Clone)]
 pub(crate) enum BinaryStorage {
     Ordinary(Arc<[u8]>),
@@ -488,14 +470,6 @@ impl BinaryOwnerLease {
                 RetainedBinaryStorage::Writable(alloc) => {
                     (alloc.logical_bits(), true, writable_pin_byte_charge(alloc))
                 }
-                RetainedBinaryStorage::Repacked { bytes, root } => (
-                    u64::try_from(bytes.len())
-                        .ok()
-                        .and_then(|bytes| bytes.checked_mul(8))
-                        .ok_or(BinaryOwnerLeaseRejection::BitExtentOverflow)?,
-                    false,
-                    root.retained_byte_size(),
-                ),
             },
         };
         if accessible_bits > BINARY_OWNER_LEASE_MAX_BITS {
@@ -946,16 +920,11 @@ impl BinaryOwnerLease {
     /// its exact whole value fits the ordinary on-heap threshold.
     #[inline]
     pub(crate) fn is_forced_retained(&self) -> bool {
-        matches!(&self.storage, BinaryOwnerLeaseStorage::IovecCopied(_))
-            || matches!(
-                &self.storage,
-                BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(storage))
-                if matches!(
-                    &**storage,
-                    RetainedBinaryStorage::NativeResource(_)
-                        | RetainedBinaryStorage::Writable(_)
-                )
-            )
+        matches!(
+            &self.storage,
+            BinaryOwnerLeaseStorage::IovecCopied(_)
+                | BinaryOwnerLeaseStorage::Existing(BinaryStorage::Retained(_))
+        )
     }
 
     /// Whether a small subwindow is an OTP iovec view over result_bin.
@@ -1073,7 +1042,6 @@ const _: () = {
     assert!(std::mem::size_of::<BinaryStorage>() == 16);
     assert!(std::mem::size_of::<WritableBinaryAlloc>() == 24);
     assert!(std::mem::size_of::<RetainedBinaryRoot>() == 32);
-    assert!(std::mem::size_of::<RetainedBinaryStorage>() == 64);
     assert!(std::mem::size_of::<BinaryOwnerLease>() == 32);
 };
 
@@ -1225,22 +1193,8 @@ impl BinaryStorage {
                     root: Arc::clone(&alloc.bytes),
                     retained_byte_charge: writable_pin_byte_charge(alloc),
                 },
-                RetainedBinaryStorage::Repacked { root, .. } => root.clone(),
             },
         }
-    }
-
-    /// Repack value bytes while retaining this storage's original root.
-    #[inline]
-    #[cfg(test)]
-    pub(crate) fn repacked(&self, bytes: Vec<u8>) -> Self {
-        let root = self.retained_root();
-        Self::Retained(with_current_category(AllocationCategory::Binary, || {
-            Arc::new(RetainedBinaryStorage::Repacked {
-                bytes: Bytes::from(bytes),
-                root,
-            })
-        }))
     }
 
     #[inline]
@@ -1415,17 +1369,17 @@ mod tests {
         let writable = writable_with_bits(256, 512);
         let root_id = writable.refc_info().id;
         assert_eq!(writable.retained_byte_size(), 256);
-        let repacked = writable.repacked(vec![0x5a; 65]);
+        let source = BinaryOwnerLease::try_from_storage(writable.clone()).ok().unwrap();
+        let lease = source.try_repacked_retaining_root(vec![0x5a; 65]).ok().unwrap();
         assert_eq!(
             writable.retained_byte_size(),
             64,
             "the repacked root edge pins the still-live writable source"
         );
-        let lease = BinaryOwnerLease::try_from_storage(repacked).ok().unwrap();
         assert_eq!(lease.accessible_bytes(), &[0x5a; 65]);
         assert_eq!(lease.accessible_bit_len(), Some(520));
         assert_eq!(lease.retained_byte_charge(), 64);
-        assert_eq!(lease.storage().refc_info().id, root_id);
+        assert_eq!(lease.root_identity(), root_id);
         assert!(!lease.is_forced_retained());
 
         for (writable, expected_charge) in [
@@ -1439,15 +1393,13 @@ mod tests {
             ),
         ] {
             let root_id = writable.refc_info().id;
-            let failure = BinaryOwnerLease::try_from_storage(writable.repacked(Vec::new()))
-                .err()
-                .expect("a derived empty Repacked value stays inline");
-            assert_eq!(
-                failure.rejection,
-                BinaryOwnerLeaseRejection::UnforcedInlineSizedOwner
-            );
-            assert_eq!(failure.storage.refc_info().id, root_id);
-            assert_eq!(failure.storage.refc_info().size, expected_charge);
+            let source = BinaryOwnerLease::try_from_storage(writable).ok().unwrap();
+            assert!(matches!(
+                source.try_repacked_retaining_root(Vec::new()),
+                Err(BinaryOwnerLeaseRepackFailure::Owner)
+            ));
+            assert_eq!(source.root_identity(), root_id);
+            assert_eq!(source.retained_byte_charge(), expected_charge);
         }
     }
 
@@ -1475,17 +1427,37 @@ mod tests {
 
         let root: Arc<[u8]> = Arc::from(vec![0x7c; 1_024]);
         let root_id = root.as_ptr() as usize;
-        let failure = BinaryOwnerLease::try_from_storage(
-            BinaryStorage::ordinary(root).repacked(vec![0x7d; 64]),
-        )
-        .err()
-        .expect("a derived Repacked value at the threshold stays inline");
-        assert_eq!(
-            failure.rejection,
-            BinaryOwnerLeaseRejection::UnforcedInlineSizedOwner
-        );
-        assert_eq!(failure.storage.refc_info().id, root_id);
-        assert_eq!(failure.storage.as_slice(), &[0x7d; 64]);
+        let source = BinaryOwnerLease::try_from_storage(BinaryStorage::ordinary(root))
+            .ok()
+            .unwrap();
+        assert!(matches!(
+            source.try_repacked_retaining_root(vec![0x7d; 64]),
+            Err(BinaryOwnerLeaseRepackFailure::Owner)
+        ));
+        assert_eq!(source.root_identity(), root_id);
+        assert_eq!(source.accessible_bytes(), &[0x7c; 1_024]);
+        assert_eq!(source.retained_byte_charge(), 1_024);
+    }
+
+    #[test]
+    fn owner_lease_repack_chain_retains_one_original_root() {
+        let root: Arc<[u8]> = Arc::from(vec![0x39; 1_024]);
+        let weak = Arc::downgrade(&root);
+        let identity = root.as_ptr() as usize;
+        let source = BinaryOwnerLease::try_from_storage(BinaryStorage::ordinary(root))
+            .ok()
+            .unwrap();
+        let first = source.try_repacked_retaining_root(vec![0xa5; 65]).ok().unwrap();
+        let last = first.try_repacked_retaining_root(vec![0x5a; 67]).ok().unwrap();
+        drop(first);
+        drop(source);
+        assert!(weak.upgrade().is_some());
+        assert_eq!(last.root_identity(), identity);
+        assert_eq!(last.retained_byte_charge(), 1_024);
+        assert_eq!(last.accessible_bytes(), &[0x5a; 67]);
+        assert_eq!(last.accessible_bit_len(), Some(536));
+        drop(last);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]
