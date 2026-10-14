@@ -1,6 +1,7 @@
 //! Fixed reader work concurrent with admitted native clock finalizations.
 use super::*;
 use std::hint::black_box;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
@@ -45,12 +46,14 @@ fn native_writer_fixed_work() {
             .commit();
     }
     let barrier = Arc::new(Barrier::new(readers + 1));
+    let active = AtomicUsize::new(readers);
     std::thread::scope(|scope| {
         let mut threads = Vec::with_capacity(readers);
         for index in 0..readers {
             let clock = Arc::clone(&clock);
             let barrier = Arc::clone(&barrier);
             let cpus = &cpus;
+            let active = &active;
             threads.push(scope.spawn(move || {
                 bind_worker(cpus.as_deref(), index);
                 let mut previous = i64::MIN;
@@ -72,17 +75,21 @@ fn native_writer_fixed_work() {
                     // active; only this original writer publishes any state.
                     black_box(clock.prepare_update().unwrap());
                 }
+                active.fetch_sub(1, Ordering::SeqCst);
                 iterations
             }));
         }
         let writer_clock = Arc::clone(&clock);
         let writer_barrier = Arc::clone(&barrier);
         let writer_cpus = &cpus;
+        let writer_active = &active;
         let writer = scope.spawn(move || {
             bind_worker(writer_cpus.as_deref(), readers);
             let mut latencies = Vec::with_capacity(updates);
+            let mut concurrent_latencies = Vec::with_capacity(updates);
             writer_barrier.wait();
             for index in 0..updates {
+                let all_readers_active = writer_active.load(Ordering::SeqCst) == readers;
                 let started = Instant::now();
                 let update = writer_clock.prepare_finalize().unwrap();
                 let expected = match mode {
@@ -99,7 +106,11 @@ fn native_writer_fixed_work() {
                     expected == TimeOffsetState::Preliminary
                 );
                 writer_clock.admit(update).unwrap().commit();
-                latencies.push(started.elapsed().as_nanos());
+                let elapsed = started.elapsed().as_nanos();
+                latencies.push(elapsed);
+                if all_readers_active && writer_active.load(Ordering::SeqCst) == readers {
+                    concurrent_latencies.push(elapsed);
+                }
             }
             latencies.sort_unstable();
             println!(
@@ -108,6 +119,18 @@ fn native_writer_fixed_work() {
                 latencies[(updates - 1) * 95 / 100],
                 latencies[updates - 1]
             );
+            concurrent_latencies.sort_unstable();
+            let count = concurrent_latencies.len();
+            if count > 0 {
+                println!(
+                    "all_readers_active_updates={count} concurrent_writer_p50_ns={} concurrent_writer_p95_ns={} concurrent_writer_max_ns={}",
+                    concurrent_latencies[count / 2],
+                    concurrent_latencies[(count - 1) * 95 / 100],
+                    concurrent_latencies[count - 1]
+                );
+            } else {
+                println!("all_readers_active_updates=0");
+            }
             updates as u64
         });
         let completed: u64 = threads
