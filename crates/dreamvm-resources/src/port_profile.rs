@@ -275,7 +275,9 @@ impl PortProfileJournal {
                 timestamp,
             });
             #[cfg(test)]
-            self.pending.store(true, Ordering::Release);
+            if state.events.len() == 1 {
+                self.pending.store(true, Ordering::Release);
+            }
             if let Some(captured) = captured {
                 captured.store(true, Ordering::Release);
             }
@@ -312,8 +314,9 @@ impl PortProfileJournal {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = state.events.pop_front();
         #[cfg(test)]
-        self.pending
-            .store(!state.events.is_empty(), Ordering::Release);
+        if state.events.is_empty() {
+            self.pending.store(false, Ordering::Release);
+        }
         self.capacity_notify.notify_waiters();
     }
 
@@ -329,8 +332,9 @@ impl PortProfileJournal {
         self.capacity_notify.notify_waiters();
         while let Some(edge) = state.events.pop_front() {
             #[cfg(test)]
-            self.pending
-                .store(!state.events.is_empty(), Ordering::Release);
+            if state.events.is_empty() {
+                self.pending.store(false, Ordering::Release);
+            }
             if let Some(cancel) = self.cancel.get() {
                 cancel(edge.sequence);
             }
