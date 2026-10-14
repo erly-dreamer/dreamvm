@@ -607,3 +607,107 @@ fn same_pid_apply_runs_an_application_linked_rust_helper_amid_beam_transitions()
         2
     );
 }
+
+#[test]
+fn async_fun_apply_preserves_captured_roots_after_original_heap_collection() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("write"),
+                    vec![name("retained_key"), name("native_dictionary")],
+                )
+                .await
+                .unwrap();
+            let capture = context
+                .apply(atom("lists"), atom("seq"), vec![small(300), small(330)])
+                .await
+                .unwrap();
+            let fun = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("captured_fun"),
+                    vec![capture],
+                )
+                .await
+                .unwrap();
+            context
+                .apply(
+                    atom("convergence_mixed_target"),
+                    atom("gc_then_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let result = context.apply_fun(fun, vec![small(37)]).await.unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Pid(context.self_pid().to_erly()),
+                    erly_etf::Term::List((300..=330).map(erly_etf::Term::Integer).collect()),
+                    erly_etf::Term::Integer(37),
+                    erly_etf::Term::Atom(atom("native_dictionary")),
+                ])
+            );
+            let fun = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("external_fun"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let result = context.apply_fun(fun, vec![]).await.unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Pid(context.self_pid().to_erly())
+            );
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("captured and external funs resume original Rust body");
+}
+
+#[test]
+fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        let failure = context.apply_fun_caught(name("not_a_fun"), vec![]).await.unwrap_err();
+        let dreamvm_host_runtime::ProcessApplyError::Exception {class, reason, stacktrace} = failure else {
+            panic!("ordinary badfun exception");
+        };
+        assert_eq!(class, atom("error"));
+        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(atom("badfun")), erly_etf::Term::Atom(atom("not_a_fun"))]));
+        assert!(!stacktrace.is_portable_nil());
+        let fun = context.apply(atom("convergence_apply_identity"), atom("external_fun"), vec![]).await.unwrap();
+        let failure = context.apply_fun_caught(fun, vec![small(17)]).await.unwrap_err();
+        let dreamvm_host_runtime::ProcessApplyError::Exception {class, reason, stacktrace} = failure else {
+            panic!("ordinary badarity exception");
+        };
+        assert_eq!(class, atom("error"));
+        let reason = dreamvm_etf::owned_to_etf(reason).unwrap();
+        let erly_etf::Term::Tuple(parts) = reason else {panic!("badarity tuple")};
+        assert_eq!(parts[0], erly_etf::Term::Atom(atom("badarity")));
+        let erly_etf::Term::Tuple(details) = &parts[1] else {panic!("fun and argument details")};
+        assert!(matches!(&details[0], erly_etf::Term::Export(export)
+            if export.module == atom("convergence_apply_identity") && export.function == atom("target_self") && export.arity == 0));
+        assert_eq!(details[1], erly_etf::Term::String(vec![17]));
+        assert!(!stacktrace.is_portable_nil());
+        let result = context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(context.self_pid().to_erly()));
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("caught fun errors preserve original caller");
+}
