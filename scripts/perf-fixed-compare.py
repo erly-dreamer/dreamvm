@@ -16,6 +16,7 @@ import re
 import statistics
 import subprocess
 import time
+import sys
 
 
 def cpu_snapshot():
@@ -48,7 +49,7 @@ def main():
     parser.add_argument("--candidate", required=True, type=Path)
     parser.add_argument("--cpu", required=True)
     parser.add_argument("--output", required=True, type=Path)
-    parser.add_argument("--peak-rss", action="store_true", help="measure GNU time maximum RSS alongside CPU counters")
+    parser.add_argument("--peak-rss", action="store_true", help="measure wait4 process maximum RSS alongside CPU counters")
     parser.add_argument("--reps", type=int, default=7)
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -69,7 +70,7 @@ def main():
         nonlocal digest
         command = ["taskset", "-c", args.cpu, "perf", "stat", "-x", ";",
                    "-e", "instructions:u,cycles:u,task-clock:u", "--",
-                   *(["/usr/bin/time", "-f", "peak_rss_kib=%M"] if args.peak_rss else []),
+                   *([sys.executable, str(Path(__file__).with_name("perf-peak-rss.py").resolve())] if args.peak_rss else []),
                    str(binary.resolve()), *arguments]
         cpu_before = cpu_snapshot()
         result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
@@ -105,7 +106,7 @@ def main():
         if args.peak_rss:
             rss = re.search(r"peak_rss_kib=(\d+)", result.stderr)
             if rss is None:
-                raise RuntimeError("GNU time did not report peak RSS")
+                raise RuntimeError("wait4 wrapper did not report peak RSS")
             metrics["peak-rss-kib"] = int(rss[1])
         records.append(dict(phase=phase, leg=leg, repetition=repetition,
                             metrics=metrics, stdout=result.stdout, stderr=result.stderr,
