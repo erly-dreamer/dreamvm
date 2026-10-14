@@ -225,9 +225,9 @@ impl NativeMessageInbox {
         let selected: Vec<bool> = buf.iter().map(|c| keep(&c.to)).collect();
         // Partition in place: matching completions move to `taken`, the rest
         // stay (order-preserving for both, so per-destination FIFO holds).
-        let mut taken = Vec::new();
         #[cfg(not(test))]
-        {
+        let taken = {
+            let mut taken = Vec::new();
             let mut remain = Vec::with_capacity(buf.len());
             for (c, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
                 if chosen {
@@ -237,25 +237,10 @@ impl NativeMessageInbox {
                 }
             }
             *buf = remain;
-        }
+            taken
+        };
         #[cfg(test)]
-        {
-            let original_len = buf.len();
-            let mut choices = selected.into_iter();
-            *buf = std::mem::take(&mut *buf)
-                .into_iter()
-                .filter_map(|message| {
-                    if choices.next().expect("one decision per queued message") {
-                        taken.push(message);
-                        None
-                    } else {
-                        Some(message)
-                    }
-                })
-                .collect();
-            // Preserve the previous scan's capacity target after sparse drains.
-            buf.shrink_to(original_len);
-        }
+        let taken = partition_selected(&mut buf, selected);
         self.queued.store(buf.len(), Ordering::Relaxed);
         taken
     }
@@ -298,9 +283,9 @@ impl NativeMessageInbox {
         // Decide before taking, so a panicking `keep` leaves the queue intact.
         // See [`Self::drain_where`].
         let selected: Vec<bool> = buf.iter().map(|message| keep(&message.to)).collect();
-        let mut taken = Vec::new();
         #[cfg(not(test))]
-        {
+        let taken = {
+            let mut taken = Vec::new();
             let mut remain = Vec::with_capacity(buf.len());
             for (message, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
                 if chosen {
@@ -310,28 +295,36 @@ impl NativeMessageInbox {
                 }
             }
             *buf = remain;
-        }
+            taken
+        };
         #[cfg(test)]
-        {
-            let original_len = buf.len();
-            let mut choices = selected.into_iter();
-            *buf = std::mem::take(&mut *buf)
-                .into_iter()
-                .filter_map(|message| {
-                    if choices.next().expect("one decision per queued message") {
-                        taken.push(message);
-                        None
-                    } else {
-                        Some(message)
-                    }
-                })
-                .collect();
-            // Preserve the previous scan's capacity target after sparse drains.
-            buf.shrink_to(original_len);
-        }
+        let taken = partition_selected(&mut buf, selected);
         self.registered_queued.store(buf.len(), Ordering::Relaxed);
         taken
     }
+}
+
+#[cfg(test)]
+fn partition_selected<T>(buf: &mut Vec<T>, selected: Vec<bool>) -> Vec<T> {
+    if !selected.contains(&true) {
+        // The original nonempty scan requests capacity equal to its input len.
+        buf.shrink_to_fit();
+        return Vec::new();
+    }
+    if !selected.contains(&false) {
+        return std::mem::take(buf);
+    }
+    let mut taken = Vec::new();
+    let mut remain = Vec::with_capacity(buf.len());
+    for (message, chosen) in std::mem::take(buf).into_iter().zip(selected) {
+        if chosen {
+            taken.push(message);
+        } else {
+            remain.push(message);
+        }
+    }
+    *buf = remain;
+    taken
 }
 
 thread_local! {
