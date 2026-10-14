@@ -393,6 +393,7 @@ impl SelectedNativeExecutor for Executor {
         scope: SelectedNativeRunScope<'_, '_, '_>,
         request: NativeLocalCallEntryRequest,
     ) -> Option<SelectedNativeScopedRunResult> {
+        #[cfg(feature = "prepared-effect-loop-jit")]
         let mut scope = scope;
         #[cfg(feature = "prepared-effect-loop-jit")]
         if !request.is_return_resume()
@@ -1146,11 +1147,11 @@ fn execute(
         loan.park_external_caller(action).map_err(|_| ())?;
         return Ok(NativeExit::External);
     }
-    return Ok(if status == 1 {
+    Ok(if status == 1 {
         NativeExit::Yield
     } else {
         NativeExit::Bytecode
-    });
+    })
 }
 
 #[cfg(feature = "scoped-term-control-jit")]

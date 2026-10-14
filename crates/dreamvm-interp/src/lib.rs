@@ -20314,6 +20314,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ///
     /// The word is borrowed only inside the Process owner and never enters an
     /// adapter receipt or an invocation-side root bank.
+    #[cfg(feature = "prepared-effect-loop-jit")]
     fn copy_resident_register_word(
         &mut self,
         source: Register,
@@ -45566,7 +45567,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 dreamvm_bif_erlang::PreparedCountersAddAttempt::Declined => None,
             }
         } else {
-            if let Some(scope) = prepared_scope.as_deref_mut() {
+            if let Some(scope) = prepared_scope {
                 scope.retire();
             }
             None
@@ -59333,16 +59334,14 @@ fn shared_selected_equality<P: SchedulingPolicy>(
             ) = (
                 resolve_lexical_semantic_operand(left, process, module),
                 resolve_lexical_semantic_operand(right, process, module),
-            ) {
-                if left_word != right_word {
-                    if let Ok(Ok(equal)) = terms.with_term_read_loan(|loan| {
-                        loan.with_term_ref_pair(left_word, right_word, |left, right| {
-                            left.exact_equal(&right)
-                        })
-                    }) {
-                        return Ok(equal);
-                    }
-                }
+            ) && left_word != right_word
+                && let Ok(Ok(equal)) = terms.with_term_read_loan(|loan| {
+                    loan.with_term_ref_pair(left_word, right_word, |left, right| {
+                        left.exact_equal(&right)
+                    })
+                })
+            {
+                return Ok(equal);
             }
             let equal = match (&left_probe, &right_probe) {
                 (LexicalExactProbe::Immediate(left), LexicalExactProbe::Immediate(right)) => {
@@ -78414,7 +78413,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         site: DispatchSite,
         is_tail: bool,
         original_lender: Option<&ExecutionModuleDispatchBorrow>,
-        mut prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
+        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<DispatchStep, InterpError> {
         debug_assert_eq!(dest_arity, arity);
         trace_dispatch(
@@ -78447,7 +78446,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             && !semantic.workspace.has_instruction_barrier()
                     })
             })
-            && self.try_inline_fixed_counter_add(bif_ref, prepared_scope.as_deref_mut())?
+            && self.try_inline_fixed_counter_add(bif_ref, prepared_scope)?
         {
             return self.advance_after_intercept(false);
         }

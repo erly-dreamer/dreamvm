@@ -317,22 +317,22 @@ pub(super) enum NativeCallExtDispatchOutcome {
     Pending(InterpError),
 }
 
-fn with_checked_call_ext_successor<R>(
+fn checked_call_ext_successor(
     source_ip: usize,
     success_ip: usize,
-    before_effect: impl FnOnce() -> R,
-) -> Result<(usize, R), NativeLocalCallEntryRefusal> {
+) -> Result<usize, NativeLocalCallEntryRefusal> {
     let canonical_success_ip = source_ip
         .checked_add(1)
         .ok_or(NativeLocalCallEntryRefusal::Publication)?;
     if success_ip != canonical_success_ip {
         return Err(NativeLocalCallEntryRefusal::Publication);
     }
-    Ok((canonical_success_ip, before_effect()))
+    Ok(canonical_success_ip)
 }
 
 /// Result of one source-qualified CallExt dispatched under a prepared effect
 /// scope. Only `PreparedCompleted` permits the generated caller to continue.
+#[cfg(feature = "prepared-effect-loop-jit")]
 #[doc(hidden)]
 pub enum NativePreparedCallExtOutcome {
     /// The exact selected prepared BIF completed and retained its successor.
@@ -1766,6 +1766,7 @@ impl NativePreparedCountersAddScope<'_> {
         self.expected_bif
     }
 
+    #[cfg(feature = "prepared-effect-loop-jit")]
     pub(super) fn current_call_applied(&self) -> bool {
         self.current_call_applied
     }
@@ -2585,18 +2586,15 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         };
         let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
         for (index, slot) in x.iter_mut().enumerate() {
-            let required = if resume == 0 {
-                index < self.request.arity as usize
+            let required = if let Some(site) = site {
+                site.roots().iter().any(|root| {
+                    root.location
+                        == StatepointLocation::RunningXBank {
+                            index: index as u16,
+                        }
+                })
             } else {
-                site.expect("a resumed source has its sealed site")
-                    .roots()
-                    .iter()
-                    .any(|root| {
-                        root.location
-                            == StatepointLocation::RunningXBank {
-                                index: index as u16,
-                            }
-                    })
+                index < self.request.arity as usize
             };
             if !required || (returned_x_clobber && index != 0) {
                 continue;
@@ -3487,15 +3485,13 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
 
-        let (success_ip, call_ext) =
-            with_checked_call_ext_successor(source.offset.index(), success_ip, || {
-                self.op_call_ext_with_prepared_scope(
-                    arity,
-                    dest,
-                    &module,
-                    prepared_scope.as_deref_mut(),
-                )
-            })?;
+        let success_ip = checked_call_ext_successor(source.offset.index(), success_ip)?;
+        let call_ext = self.op_call_ext_with_prepared_scope(
+            arity,
+            dest,
+            &module,
+            prepared_scope.as_deref_mut(),
+        );
         let step = match call_ext {
             Ok(step) => step,
             Err(InterpError::StatelessBifDispatchRequested { mut request })
@@ -4310,12 +4306,12 @@ pub use term_control::{
 
 #[cfg(test)]
 mod call_ext_successor_tests {
-    use super::{NativeLocalCallEntryRefusal, with_checked_call_ext_successor};
+    use super::{NativeLocalCallEntryRefusal, checked_call_ext_successor};
 
     #[test]
     fn wrong_successor_refuses_before_call_ext_effect() {
         let mut effect_called = false;
-        let result = with_checked_call_ext_successor(17, 19, || {
+        let result = checked_call_ext_successor(17, 19).map(|_| {
             effect_called = true;
         });
 
