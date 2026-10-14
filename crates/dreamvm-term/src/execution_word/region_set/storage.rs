@@ -47498,105 +47498,8 @@ impl RegionSetOwner {
             }
         }
 
-        let node_count = plan.nodes.len();
-        let mut binary_payloads = Vec::new();
-        binary_payloads
-            .try_reserve_exact(node_count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&binary_payloads, node_count) {
-            return Err(RegionSetTermBuildRejection::Allocation);
-        }
-        for node in &mut plan.nodes {
-            binary_payloads.push(match node {
-                TermBuildNode::Binary { payload, .. } => Some(
-                    payload
-                        .take()
-                        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?,
-                ),
-                TermBuildNode::Cons { .. }
-                | TermBuildNode::Tuple { .. }
-                | TermBuildNode::TupleUpdate { .. }
-                | TermBuildNode::Fun { .. }
-                | TermBuildNode::FlatMap { .. }
-                | TermBuildNode::NativeRecord { .. }
-                | TermBuildNode::NativeRecordUpdate { .. }
-                | TermBuildNode::Ref { .. }
-                | TermBuildNode::MagicRef { .. }
-                | TermBuildNode::Port { .. }
-                | TermBuildNode::Resource { .. }
-                | TermBuildNode::Pid { .. }
-                | TermBuildNode::BigInt { .. }
-                | TermBuildNode::Float { .. }
-                | TermBuildNode::MatchContext { .. }
-                | TermBuildNode::BinaryView { .. } => None,
-            });
-        }
-        let mut resource_descriptors = Vec::new();
-        resource_descriptors
-            .try_reserve_exact(node_count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&resource_descriptors, node_count) {
-            return Err(RegionSetTermBuildRejection::Allocation);
-        }
-        for node in &mut plan.nodes {
-            resource_descriptors.push(match node {
-                TermBuildNode::Resource { descriptor } => Some(
-                    descriptor
-                        .take()
-                        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?,
-                ),
-                TermBuildNode::Ref { .. }
-                | TermBuildNode::MagicRef { .. }
-                | TermBuildNode::Port { .. }
-                | TermBuildNode::Pid { .. }
-                | TermBuildNode::Fun { .. }
-                | TermBuildNode::Cons { .. }
-                | TermBuildNode::Tuple { .. }
-                | TermBuildNode::TupleUpdate { .. }
-                | TermBuildNode::FlatMap { .. }
-                | TermBuildNode::NativeRecord { .. }
-                | TermBuildNode::NativeRecordUpdate { .. }
-                | TermBuildNode::BigInt { .. }
-                | TermBuildNode::Float { .. }
-                | TermBuildNode::Binary { .. }
-                | TermBuildNode::MatchContext { .. }
-                | TermBuildNode::BinaryView { .. } => None,
-            });
-        }
-        let mut magic_descriptors = Vec::new();
-        magic_descriptors
-            .try_reserve_exact(node_count)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        if !has_exact_capacity(&magic_descriptors, node_count) {
-            return Err(RegionSetTermBuildRejection::Allocation);
-        }
-        for node in &mut plan.nodes {
-            magic_descriptors.push(match node {
-                TermBuildNode::MagicRef { descriptor } => Some(
-                    descriptor
-                        .take()
-                        .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?,
-                ),
-                TermBuildNode::Ref { .. }
-                | TermBuildNode::Port { .. }
-                | TermBuildNode::Resource { .. }
-                | TermBuildNode::Pid { .. }
-                | TermBuildNode::Fun { .. }
-                | TermBuildNode::Cons { .. }
-                | TermBuildNode::Tuple { .. }
-                | TermBuildNode::TupleUpdate { .. }
-                | TermBuildNode::FlatMap { .. }
-                | TermBuildNode::NativeRecord { .. }
-                | TermBuildNode::NativeRecordUpdate { .. }
-                | TermBuildNode::BigInt { .. }
-                | TermBuildNode::Float { .. }
-                | TermBuildNode::Binary { .. }
-                | TermBuildNode::MatchContext { .. }
-                | TermBuildNode::BinaryView { .. } => None,
-            });
-        }
-
-        for (node_index, node) in plan.nodes.iter().enumerate() {
+        for node_index in 0..plan.nodes.len() {
+            let node = &plan.nodes[node_index];
             let placement = *plan
                 .node_placements
                 .get(node_index)
@@ -47637,9 +47540,11 @@ impl RegionSetOwner {
                         .cold_len
                         .checked_add(ordinal)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let descriptor = magic_descriptors
-                        .get_mut(node_index)
-                        .and_then(Option::take)
+                    let TermBuildNode::MagicRef { descriptor } = &mut plan.nodes[node_index] else {
+                        unreachable!("the selected node retains its descriptor family");
+                    };
+                    let descriptor = descriptor
+                        .take()
                         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                     let destination_plan = write_resident_descriptor_record(
                         &mut draft,
@@ -47691,9 +47596,11 @@ impl RegionSetOwner {
                         .cold_len
                         .checked_add(ordinal)
                         .ok_or(RegionSetTermBuildRejection::Capacity)?;
-                    let descriptor = resource_descriptors
-                        .get_mut(node_index)
-                        .and_then(Option::take)
+                    let TermBuildNode::Resource { descriptor } = &mut plan.nodes[node_index] else {
+                        unreachable!("the selected node retains its descriptor family");
+                    };
+                    let descriptor = descriptor
+                        .take()
                         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                     let destination_plan = write_resident_descriptor_record(
                         &mut draft,
@@ -48117,11 +48024,9 @@ impl RegionSetOwner {
                     kind,
                     bit_start,
                     bit_len,
-                    payload,
+                    ..
                 } => {
-                    if payload.is_some() {
-                        return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
-                    }
+                    let (kind, bit_start, bit_len) = (*kind, *bit_start, *bit_len);
                     let TermBuildNodePlacement::Binary {
                         offset,
                         lease_ordinal,
@@ -48129,9 +48034,11 @@ impl RegionSetOwner {
                     else {
                         return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                     };
-                    let payload = binary_payloads
-                        .get_mut(node_index)
-                        .and_then(Option::take)
+                    let TermBuildNode::Binary { payload, .. } = &mut plan.nodes[node_index] else {
+                        unreachable!("the selected node retains its binary family");
+                    };
+                    let payload = payload
+                        .take()
                         .ok_or(RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                     let destination_index = source
                         .descriptor
@@ -48175,7 +48082,7 @@ impl RegionSetOwner {
                                 .map_err(|_| RegionSetTermBuildRejection::OwnerStorageInvariant)?;
                         let mut words = Vec::with_capacity(if active_epoch == 0 { 6 } else { 7 });
                         words.push(
-                            ObjectStorageWord::header(*kind, if active_epoch == 0 { 5 } else { 6 })
+                            ObjectStorageWord::header(kind, if active_epoch == 0 { 5 } else { 6 })
                                 .map_err(|_| RegionSetTermBuildRejection::Capacity)?,
                         );
                         words.push(ObjectStorageWord::from_raw(if active_epoch == 0 {
@@ -48183,8 +48090,8 @@ impl RegionSetOwner {
                         } else {
                             BINARY_WINDOW_ACTIVE_WRITABLE
                         }));
-                        words.push(ObjectStorageWord::from_raw(*bit_len));
-                        words.push(ObjectStorageWord::from_raw(*bit_start));
+                        words.push(ObjectStorageWord::from_raw(bit_len));
+                        words.push(ObjectStorageWord::from_raw(bit_start));
                         if active_epoch != 0 {
                             words.push(ObjectStorageWord::from_raw(active_epoch));
                         }
@@ -48208,12 +48115,12 @@ impl RegionSetOwner {
                         let TermBuildBinaryPayload::Inline(payload) = payload else {
                             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                         };
-                        if *bit_start != 0 {
+                        if bit_start != 0 {
                             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
                         }
                         let data_words = payload.bytes.len().div_ceil(BEAM_WORD_BYTES);
                         let header = ObjectStorageWord::header(
-                            *kind,
+                            kind,
                             u64::try_from(
                                 2_usize
                                     .checked_add(data_words)
@@ -48225,7 +48132,7 @@ impl RegionSetOwner {
                         for (word_offset, word) in [
                             header,
                             ObjectStorageWord::from_raw(BINARY_WINDOW_INLINE),
-                            ObjectStorageWord::from_raw(*bit_len),
+                            ObjectStorageWord::from_raw(bit_len),
                         ]
                         .into_iter()
                         .enumerate()
@@ -48261,7 +48168,15 @@ impl RegionSetOwner {
                 }
             }
         }
-        if binary_payloads.iter().any(Option::is_some) {
+        if plan.nodes.iter().any(|node| {
+            matches!(
+                node,
+                TermBuildNode::Binary {
+                    payload: Some(_),
+                    ..
+                }
+            )
+        }) {
             return Err(RegionSetTermBuildRejection::OwnerStorageInvariant);
         }
         for index in young_len..descriptor.young_capacity {

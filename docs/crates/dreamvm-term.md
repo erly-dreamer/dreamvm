@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+Moving term-build preparation consumes Binary, Resource and MagicRef payloads
+directly from its exclusively owned plan at each original descriptor writer.
+Earlier presence and kind validation stays complete. Remaining payloads keep
+their contained plan guards; initialized records keep draft rollback custody.
+No node-sized side tables copy that ownership before the write loop.
+
 A lexical one-root tuple copy can use the original shallow tuple writer when
 every field is an immediate Small, Atom or Nil. Source identity, published
 extent, object starts, scalar words, literal provenance and destination
