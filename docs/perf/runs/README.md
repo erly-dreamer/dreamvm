@@ -41,6 +41,8 @@ in [`../experiments/`](../experiments/README.md).
 - [Cold-slot headroom in a compiler rebuild, 2026-10-14](cold-slot-headroom-compiler-2026-10-14.md)
 
 - [Compiler construction refusals, 2026-10-14](compiler-construction-census-2026-10-14.md)
+- [Port profile journal hint qualification, 2026-10-15](resources-port-profile-qualification-2026-10-15.md)
+
 - [Channel prefix rejection and count-race fix, 2026-10-15](resources-channel-head-rejection-2026-10-15.md)
 
 - [Port profile journal hint rejections, 2026-10-14](resources-port-profile-hints-2026-10-14.md)
