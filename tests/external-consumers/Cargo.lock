@@ -2030,7 +2030,6 @@ version = "0.8.0-dev"
 dependencies = [
  "allocator-api2",
  "arc-swap",
- "bytes",
  "dreamvm-alloc",
  "erly-etf",
  "erly-symbols",
