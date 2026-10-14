@@ -2111,6 +2111,13 @@ the complete running root inventory. A yielded slice is requeued before any
 ordinary opcode can run, so large encode and decode work interleave without
 replaying a completed slice or visible effect.
 
+The ETF normalized-error differential compares atom-keyed error-info maps
+independently of their pair sequence. ETF MAP_EXT preserves key/value
+association without specifying key order, while runtime canonical maps use
+VM atom ranks. The oracle validates unique atom keys and the error/frame
+shape, then retains exact structural checks for every other value and type.
+Byte-level ETF controls remain separate from this decoded-value comparison.
+
 The global lock order is:
 
 ```text

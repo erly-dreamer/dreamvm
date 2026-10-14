@@ -339,6 +339,89 @@ fn etf_options_match_pinned_otp_exactly() {
     assert_eq!(dream, otp, "options/0 must match pinned OTP exactly");
 }
 
+// MAP_EXT specifies alternating keys/values and forbids duplicate keys, but
+// does not require a key order (OTP erts/doc/guides/erl_ext_dist.md). The
+// generic ETF tree retains pair order, while the VM orders atoms by registry
+// rank. Normalize only this fixture's error_info maps, retaining structural
+// equality for every exception class, reason, frame, arity, key and value.
+fn ordered_error_info(mut result: EtfTerm) -> EtfTerm {
+    let EtfTerm::Tuple(errors) = &mut result else {
+        panic!("normalized errors must be a tuple");
+    };
+    for error in errors {
+        let EtfTerm::Tuple(fields) = error else {
+            panic!("normalized error must be a tuple");
+        };
+        let [_, _, EtfTerm::Tuple(frame)] = fields.as_mut_slice() else {
+            panic!("normalized error must contain class, reason and frame");
+        };
+        let [_, _, _, EtfTerm::Map(info)] = frame.as_mut_slice() else {
+            panic!("normalized frame must contain module, function, arity and error_info");
+        };
+        assert!(
+            info.iter().all(|(key, _)| matches!(key, EtfTerm::Atom(_))),
+            "error_info must have atom keys"
+        );
+        info.sort_unstable_by(|(left, _), (right, _)| {
+            let (EtfTerm::Atom(left), EtfTerm::Atom(right)) = (left, right) else {
+                unreachable!("validated atom keys");
+            };
+            left.cmp(right)
+        });
+        assert!(
+            info.windows(2).all(|pairs| pairs[0].0 != pairs[1].0),
+            "error_info must have unique keys"
+        );
+    }
+    result
+}
+
+#[test]
+fn error_info_order_preserves_exact_fields_and_rejects_invalid_maps() {
+    let result = |info| {
+        EtfTerm::Tuple(vec![EtfTerm::Tuple(vec![
+            atom("error"),
+            atom("badarg"),
+            EtfTerm::Tuple(vec![
+                atom("erlang"),
+                atom("binary_to_term"),
+                EtfTerm::SmallInteger(2),
+                EtfTerm::Map(info),
+            ]),
+        ])])
+    };
+    let pairs = vec![
+        (atom("module"), atom("erl_erts_errors")),
+        (atom("cause"), atom("badopt")),
+    ];
+    let expected = ordered_error_info(result(pairs.clone()));
+    let mut reversed = pairs.clone();
+    reversed.reverse();
+    assert_eq!(ordered_error_info(result(reversed)), expected);
+    let mut wrong_value = pairs.clone();
+    wrong_value[1].1 = atom("wrong_cause");
+    assert_ne!(ordered_error_info(result(wrong_value)), expected);
+    let mut wrong_type = expected.clone();
+    let EtfTerm::Tuple(errors) = &mut wrong_type else {
+        unreachable!()
+    };
+    let EtfTerm::Tuple(fields) = &mut errors[0] else {
+        unreachable!()
+    };
+    let EtfTerm::Tuple(frame) = &mut fields[2] else {
+        unreachable!()
+    };
+    frame[2] = EtfTerm::Float(erly_etf::EtfFloat::try_from(2.0).unwrap());
+    assert_ne!(ordered_error_info(wrong_type), expected);
+    for invalid in [
+        vec![pairs[0].clone(), pairs[0].clone()],
+        vec![(EtfTerm::SmallInteger(1), atom("value"))],
+    ] {
+        assert!(std::panic::catch_unwind(|| ordered_error_info(result(invalid))).is_err());
+    }
+    assert!(std::panic::catch_unwind(|| ordered_error_info(atom("wrong_shape"))).is_err());
+}
+
 #[test]
 fn etf_normalized_errors_match_pinned_otp_exactly() {
     let dream = run_dream("errors");
@@ -346,7 +429,11 @@ fn etf_normalized_errors_match_pinned_otp_exactly() {
         eprintln!("pinned OTP unavailable; ETF error differential excluded precisely");
         return;
     };
-    assert_eq!(dream, otp, "errors/0 must match pinned OTP exactly");
+    assert_eq!(
+        ordered_error_info(dream),
+        ordered_error_info(otp),
+        "errors/0 must match pinned OTP exactly",
+    );
 }
 
 type LocalPidKey = (u32, u32);
