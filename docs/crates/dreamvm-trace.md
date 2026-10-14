@@ -251,6 +251,10 @@ lexical lifecycle publication loan. The scheduler retains that same cohort
 until the loan and registry guard end, including terminal refusal, so target
 publication retires no route owner while the lifecycle coordinator is locked.
 
+Call-pattern selection borrows its exact MFA key, skips empty surfaces and
+constructs each wildcard key only after earlier probes miss. It retains
+exact/function/module/all precedence separately for the local and global maps.
+
 Call-pattern disable tombstones shadow broader patterns within their own
 local or global surface. Clearing local breakpoint tracing while enabling
 global export tracing does not suppress the global route. The selected call
