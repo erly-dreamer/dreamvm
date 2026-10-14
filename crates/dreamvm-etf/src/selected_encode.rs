@@ -1055,12 +1055,12 @@ impl SelectedEtfChunkVisitor {
         if next_bit != bit_len {
             return Err(projection("binary ended before every bit"));
         }
-        if let SelectedEtfSegment::Bytes(bytes) = payload {
-            if !bytes.is_empty() {
-                debug_assert!(self.chunks.len() < self.chunks.capacity());
-                self.chunks
-                    .push(EncodedEtfChunk::from(bytes.into_boxed_slice()));
-            }
+        if let SelectedEtfSegment::Bytes(bytes) = payload
+            && !bytes.is_empty()
+        {
+            debug_assert!(self.chunks.len() < self.chunks.capacity());
+            self.chunks
+                .push(EncodedEtfChunk::from(bytes.into_boxed_slice()));
         }
         Ok(())
     }
