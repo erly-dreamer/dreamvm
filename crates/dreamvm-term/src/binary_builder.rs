@@ -239,7 +239,22 @@ impl BinaryBuilder {
             Some(_) => return Err(BuildError::Badarg(ValueFail::Short)),
         };
         self.check_capacity(take_bits as u64)?;
-        for index in 0..take_bits {
+        #[cfg(feature = "perf-normalized-binary-copy")]
+        let byte_bits = if self.bit_len.is_multiple_of(8)
+            && self
+                .bit_len
+                .checked_add(take_bits)
+                .is_some_and(|end| end <= self.bytes.capacity().saturating_mul(8))
+        {
+            let byte_len = take_bits / 8;
+            self.push_selected_bytes(&value.bytes()[..byte_len])?;
+            byte_len * 8
+        } else {
+            0
+        };
+        #[cfg(not(feature = "perf-normalized-binary-copy"))]
+        let byte_bits = 0;
+        for index in byte_bits..take_bits {
             let byte = value.bytes()[index / 8];
             self.push_bit((byte >> (7 - (index % 8))) & 1);
         }
@@ -608,4 +623,44 @@ fn f16_round_shift(sig: u64, drop: u32, sign: u16, exp_field: u16) -> u16 {
         return sign | 0x7c00; // overflow -> inf
     }
     sign | (e << 10) | (mm as u16 & 0x3ff)
+}
+
+#[cfg(test)]
+mod normalized_copy_tests {
+    use super::*;
+
+    #[test]
+    fn owned_bitstring_append_preserves_prefix_tail_padding_and_refusal() {
+        let source = OwnedBitstringBytes::try_from_vec(vec![0xd6, 0xa8], 13).unwrap();
+        let suffix = OwnedBitstringBytes::try_from_vec(vec![0xe0], 3).unwrap();
+        let mut reserved = BinaryBuilder::try_with_bit_capacity(24).unwrap();
+        reserved.push_selected_bytes(&[0x5a]).unwrap();
+        reserved.push_owned_bitstring(&source, None, 1).unwrap();
+        assert_eq!(reserved.clone().finish_bits(), (vec![0x5a, 0xd6, 0xa8], 21));
+        reserved.push_owned_bitstring(&suffix, None, 1).unwrap();
+        assert_eq!(reserved.finish_bits(), (vec![0x5a, 0xd6, 0xaf], 24));
+
+        for mut builder in [
+            BinaryBuilder::default(),
+            BinaryBuilder::try_with_bit_capacity(14).unwrap(),
+        ] {
+            builder.push_bit(1);
+            builder.push_owned_bitstring(&source, None, 1).unwrap();
+            assert_eq!(builder.finish_bits(), (vec![0xeb, 0x54], 14));
+        }
+        let mut prefix = BinaryBuilder::try_with_bit_capacity(32).unwrap();
+        prefix.push_selected_bytes(&[0x5a]).unwrap();
+        let original = prefix.clone().finish_bits();
+        assert_eq!(
+            prefix.push_owned_bitstring(&source, Some(14), 1),
+            Err(BuildError::Badarg(ValueFail::Short))
+        );
+        assert_eq!(
+            prefix.push_owned_bitstring(&source, None, 8),
+            Err(BuildError::Badarg(ValueFail::Unit))
+        );
+        assert_eq!(prefix.clone().finish_bits(), original);
+        prefix.push_owned_bitstring(&source, Some(11), 1).unwrap();
+        assert_eq!(prefix.finish_bits(), (vec![0x5a, 0xd6, 0xa0], 19));
+    }
 }

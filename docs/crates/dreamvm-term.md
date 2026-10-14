@@ -14,6 +14,12 @@ boundaries, so shared sibling suffixes remain valid. Other compound graphs
 keep relation-qualified visit memoization. Valid list length has no arbitrary
 comparison cap; counters and configured scratch bounds remain checked.
 
+The direct default-off `perf-normalized-binary-copy` experiment replaces
+normalized aligned binary chunks with byte copies through the same private
+source and builder boundaries. Partial or unaligned chunks retain their
+original bit loops; ownership, output padding and semantic charges stay fixed.
+It is not forwarded by facades and requires matched consumer measurement.
+
 External manifests own concrete carriers from fallible acquisition through
 sealing, immutable borrowing and final Drop. They expose no attachment,
 partition or reacquisition protocol. Conservation snapshots and their

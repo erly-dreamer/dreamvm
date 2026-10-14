@@ -1222,6 +1222,28 @@ impl JoinedFragmentBinarySemanticView<'_> {
             return None;
         }
         let width = u8::try_from((self.bit_len - start).min(64)).ok()?;
+        #[cfg(feature = "perf-normalized-binary-copy")]
+        if width == 64 {
+            match self.storage {
+                JoinedFragmentBinarySemanticStorage::Inline(words) if start.is_multiple_of(64) => {
+                    let word = words.get(usize::try_from(start / 64).ok()?)?;
+                    return Some((word.scalar_payload_bits(), width));
+                }
+                JoinedFragmentBinarySemanticStorage::Leased { bit_start, owner } => {
+                    let absolute = bit_start.checked_add(start)?;
+                    if absolute.is_multiple_of(8) {
+                        let first = usize::try_from(absolute / 8).ok()?;
+                        let bytes: [u8; 8] = owner
+                            .accessible_bytes()
+                            .get(first..first.checked_add(8)?)?
+                            .try_into()
+                            .ok()?;
+                        return Some((u64::from_be_bytes(bytes), width));
+                    }
+                }
+                _ => {}
+            }
+        }
         let mut chunk = 0_u64;
         for offset in 0..u64::from(width) {
             let index = start.checked_add(offset)?;
@@ -7652,6 +7674,57 @@ mod tests {
             .unwrap()
             .into_parts()
             .0
+    }
+
+    #[test]
+    fn joined_binary_chunks_preserve_full_words_and_unaligned_windows() {
+        let first = 0x0123_4567_89ab_cdef;
+        let second = 0xfedc_ba98_7654_3210;
+        let proof = execution_word_proof();
+        let words = [
+            proof.fragment_bigint_limb(first),
+            proof.fragment_bigint_limb(second),
+        ];
+        let inline = JoinedFragmentBinarySemanticView {
+            kind: ObjectKind::Binary,
+            bit_len: 128,
+            storage: JoinedFragmentBinarySemanticStorage::Inline(&words),
+        };
+        assert_eq!(inline.chunk_bits(0), Some((first, 64)));
+        assert_eq!(inline.chunk_bits(64), Some((second, 64)));
+        assert_eq!(inline.chunk_bits(8), Some((0x2345_6789_abcd_effe, 64)));
+        assert_eq!(inline.chunk_bits(120), Some((0x1000_0000_0000_0000, 8)));
+        assert_eq!(inline.chunk_bits(128), None);
+
+        let data = first
+            .to_be_bytes()
+            .into_iter()
+            .chain(second.to_be_bytes())
+            .collect();
+        let owner = BinaryOwnerLease::try_from_prepared_bytes(data).unwrap();
+        let leased = |bit_start, bit_len| JoinedFragmentBinarySemanticView {
+            kind: ObjectKind::BitBinary,
+            bit_len,
+            storage: JoinedFragmentBinarySemanticStorage::Leased {
+                bit_start,
+                owner: &owner,
+            },
+        };
+        assert_eq!(leased(0, 128).chunk_bits(0), Some((first, 64)));
+        assert_eq!(
+            leased(8, 120).chunk_bits(0),
+            Some((0x2345_6789_abcd_effe, 64))
+        );
+        assert_eq!(
+            leased(1, 127).chunk_bits(0),
+            Some((0x0246_8acf_1357_9bdf, 64))
+        );
+        assert_eq!(leased(1, 127).chunk_bits(63), Some((second, 64)));
+        assert_eq!(
+            leased(8, 120).chunk_bits(112),
+            Some((0x1000_0000_0000_0000, 8))
+        );
+        assert_eq!(leased(8, 120).chunk_bits(120), None);
     }
 
     #[test]

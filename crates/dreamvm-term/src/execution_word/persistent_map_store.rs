@@ -2033,7 +2033,25 @@ pub(super) fn copy_semantic_binary(
         let (chunk, width) = binary
             .chunk_bits(start)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        for offset in 0..u64::from(width) {
+        #[cfg(feature = "perf-normalized-binary-copy")]
+        let byte_bits = if start.is_multiple_of(8) {
+            let byte_len = usize::from(width) / 8;
+            let first = usize::try_from(start / 8)
+                .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+            let end = first
+                .checked_add(byte_len)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
+            bytes
+                .get_mut(first..end)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?
+                .copy_from_slice(&chunk.to_be_bytes()[..byte_len]);
+            (byte_len * 8) as u64
+        } else {
+            0
+        };
+        #[cfg(not(feature = "perf-normalized-binary-copy"))]
+        let byte_bits = 0;
+        for offset in byte_bits..u64::from(width) {
             let absolute = start
                 .checked_add(offset)
                 .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
@@ -28394,6 +28412,27 @@ mod tests {
         let (shorter, _) = domains.proper_list(&different_values[..different_values.len() - 1]);
         assert!(!semantic_equal(&list, &shorter).unwrap().0);
         assert!(!semantic_equal(&shorter, &list).unwrap().0);
+    }
+
+    #[test]
+    fn semantic_binary_copy_preserves_normalized_windows_and_partial_padding() {
+        let data = [0xd6, 0xa9, 0x5a, 0xe3, 0x10, 0xc7, 0x8b, 0x5d, 0xa0];
+        for (bit_start, bit_len, expected) in [
+            (0, 0, vec![]),
+            (0, 13, vec![0xd6, 0xa8]),
+            (0, 64, vec![0xd6, 0xa9, 0x5a, 0xe3, 0x10, 0xc7, 0x8b, 0x5d]),
+            (0, 67, data.to_vec()),
+            (1, 64, vec![0xad, 0x52, 0xb5, 0xc6, 0x21, 0x8f, 0x16, 0xbb]),
+            (7, 60, vec![0x54, 0xad, 0x71, 0x88, 0x63, 0xc5, 0xae, 0xd0]),
+            (8, 64, data[1..].to_vec()),
+        ] {
+            let source = SemanticBinary::Borrowed {
+                data: &data,
+                bit_start,
+                bit_len,
+            };
+            assert_eq!(copy_semantic_binary(source).unwrap(), (expected, bit_len));
+        }
     }
 
     #[test]
