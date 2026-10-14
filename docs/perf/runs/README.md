@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Shared pending cons-child storage, 2026-10-14](etf-cons-shared-2026-10-14.md)
+
 - [Owned ETF magnitude conversion against current code, 2026-10-14](etf-bignum-current-2026-10-14.md)
 
 - [ETF binary buffering against the current terminal, 2026-10-14](etf-binary-current-2026-10-14.md)

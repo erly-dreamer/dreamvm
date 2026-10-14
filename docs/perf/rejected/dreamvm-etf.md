@@ -147,3 +147,7 @@ sources; every row is compared with the same current Vec peer, not with a
 separate modified baseline. Full raw samples, medians/ranges, iterations,
 executable hashes, compiler identity and per-leg host CPU snapshots are in the
 [raw packet](dreamvm-etf-cons-counted-2026-10-14.json).
+
+The shared pending-cons stack was subsequently accepted against current code;
+see [its qualification](../runs/etf-cons-shared-2026-10-14.md). The rejected
+inline-seat kernels remain absent from production.

@@ -72,7 +72,9 @@ passes between decode, callback completion, and mailbox publication.
   decoding can reuse this tree after selected atom/export/identity checks;
   the format tree supplies no VM authority.
 - `owned_to_etf` consumes an `OwnedTerm` into an `erly_etf::Term` for
-  distribution. It retires the owner on both success and failure.
+  distribution. It retires the owner on both success and failure. Pending
+  cons children share fallibly grown scratch storage; each frame consumes only
+  its own checked suffix before publishing its completed value to its parent.
 - `DecodeLimits` bounds version-prefixed input and declared inflated size.
   Its default size bound is 32 MiB. Depth has no default ceiling, but a
   caller can set one.
