@@ -1270,16 +1270,13 @@ impl OwnedTermVisitCursor {
                             let additional = 1 + usize::from(count != 0);
                             require_slots!(
                                 self.work.len() + additional,
-                                BoundedVisitWork::Node(PortableNode::Fragment {
-                                    owner: owner.clone(),
-                                    resolved,
-                                }),
+                                BoundedVisitWork::Node(PortableNode::Fragment { owner, resolved }),
                                 work_charged
                             );
                             self.work.push(BoundedVisitWork::End);
                             if count != 0 {
                                 self.work.push(BoundedVisitWork::FragmentChildren {
-                                    owner: owner.clone(),
+                                    owner,
                                     resolved,
                                     next: 0,
                                     count,
@@ -1546,31 +1543,29 @@ impl OwnedTermVisitCursor {
                                 }),
                                 work_charged
                             );
+                            let event = OwnedTermBoundedVisitEvent::BeginFun(OwnedTermFunHeader {
+                                kind: fun.kind,
+                                module: fun.module.atom().clone(),
+                                function: fun.function.atom().clone(),
+                                arity: fun.arity,
+                                fun_label: fun.fun_label,
+                                index: fun.index,
+                                old_index: fun.old_index,
+                                old_uniq: fun.old_uniq,
+                                new_uniq: fun.new_uniq,
+                                creator,
+                                env_len: count,
+                            });
                             self.work.push(BoundedVisitWork::End);
                             if count != 0 {
                                 self.work.push(BoundedVisitWork::FragmentChildren {
-                                    owner: owner.clone(),
+                                    owner,
                                     resolved,
                                     next: 0,
                                     count,
                                 });
                             }
-                            emit!(
-                                OwnedTermBoundedVisitEvent::BeginFun(OwnedTermFunHeader {
-                                    kind: fun.kind,
-                                    module: fun.module.atom().clone(),
-                                    function: fun.function.atom().clone(),
-                                    arity: fun.arity,
-                                    fun_label: fun.fun_label,
-                                    index: fun.index,
-                                    old_index: fun.old_index,
-                                    old_uniq: fun.old_uniq,
-                                    new_uniq: fun.new_uniq,
-                                    creator,
-                                    env_len: count,
-                                }),
-                                work_charged
-                            );
+                            emit!(event, work_charged);
                         }
                         FragmentObjectShape::NativeRecord => {
                             let record = match backing.native_record_projection(resolved) {
@@ -1590,6 +1585,12 @@ impl OwnedTermVisitCursor {
                                 }),
                                 work_charged
                             );
+                            let event = OwnedTermBoundedVisitEvent::BeginNativeRecord {
+                                module: record.module.atom().clone(),
+                                name: record.name.atom().clone(),
+                                is_exported: record.is_exported,
+                                field_count: count,
+                            };
                             self.work.push(BoundedVisitWork::End);
                             if count != 0 {
                                 if self.native_record_atom_index_order {
@@ -1611,21 +1612,13 @@ impl OwnedTermVisitCursor {
                                     });
                                 }
                                 self.work.push(BoundedVisitWork::NativeRecordFields {
-                                    owner: owner.clone(),
+                                    owner,
                                     resolved,
                                     next: 0,
                                     count,
                                 });
                             }
-                            emit!(
-                                OwnedTermBoundedVisitEvent::BeginNativeRecord {
-                                    module: record.module.atom().clone(),
-                                    name: record.name.atom().clone(),
-                                    is_exported: record.is_exported,
-                                    field_count: count,
-                                },
-                                work_charged
-                            );
+                            emit!(event, work_charged);
                         }
                         FragmentObjectShape::FlatMap => {
                             let count = match backing.structural_map_projection(resolved) {

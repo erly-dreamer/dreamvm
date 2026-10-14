@@ -204,14 +204,31 @@ impl RegionSetOwner {
         let mut allocation_words = 0usize;
         for node in &traversal.nodes {
             let prepared = match node.shape {
-                FragmentObjectShape::Cons | FragmentObjectShape::Tuple => {
+                FragmentObjectShape::Cons => {
                     let (space, start) = node
                         .direct_coordinate()
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    let first = start + usize::from(node.shape == FragmentObjectShape::Tuple);
+                    let head = source
+                        .word(space, start)
+                        .map_err(map_term_build_relocation_rejection)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let head = graph_value(&source, &traversal, &mut values, head)?;
+                    let tail = source
+                        .word(space, start + 1)
+                        .map_err(map_term_build_relocation_rejection)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let tail = graph_value(&source, &traversal, &mut values, tail)?;
+                    TermBuildNode::Cons { head, tail }
+                }
+                FragmentObjectShape::Tuple => {
+                    let (space, start) = node
+                        .direct_coordinate()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    let first = start + 1;
                     let mut fields = BuildVec::new_in(allocator.clone());
-                    let count =
-                        node.source_span - usize::from(node.shape == FragmentObjectShape::Tuple);
+                    let count = node.source_span - 1;
                     fields
                         .try_reserve_exact(count)
                         .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
@@ -223,16 +240,9 @@ impl RegionSetOwner {
                             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                         fields.push(graph_value(&source, &traversal, &mut values, word)?);
                     }
-                    if node.shape == FragmentObjectShape::Cons {
-                        TermBuildNode::Cons {
-                            head: fields[0],
-                            tail: fields[1],
-                        }
-                    } else {
-                        TermBuildNode::Tuple {
-                            fields: finish_exact_build_box(fields, count)
-                                .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
-                        }
+                    TermBuildNode::Tuple {
+                        fields: finish_exact_build_box(fields, count)
+                            .map_err(|_| RegionSetTermBuildRejection::Allocation)?,
                     }
                 }
                 FragmentObjectShape::Pid => TermBuildNode::Pid {

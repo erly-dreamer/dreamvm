@@ -1361,8 +1361,7 @@ impl PublicationTargetMarker {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<FragmentHeapCopyDestination, TermDomainClockRejection> {
-        let own_domain = Arc::downgrade(&lease.state);
-        if !Weak::ptr_eq(&self.domain, &own_domain) {
+        if !std::ptr::eq(self.domain.as_ptr(), Arc::as_ptr(&lease.state)) {
             return Err(TermDomainClockRejection::DomainMismatch);
         }
         lease.validate_fragment_heap_copy_open()?;
@@ -1424,8 +1423,7 @@ impl PublicationTargetMarker {
         destination: &FragmentHeapCopyDestination,
         lease: &SchedulerTermLease,
     ) -> Result<(), FragmentHeapCopyBindingRejection> {
-        let own_domain = Arc::downgrade(&lease.state);
-        if !Weak::ptr_eq(&self.domain, &own_domain)
+        if !std::ptr::eq(self.domain.as_ptr(), Arc::as_ptr(&lease.state))
             || !Weak::ptr_eq(&self.domain, &destination.domain)
         {
             return Err(FragmentHeapCopyBindingRejection::DomainMismatch);
@@ -1464,8 +1462,7 @@ impl PublicationTargetMarker {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<Self, TermDomainClockRejection> {
-        let own_domain = Arc::downgrade(&lease.state);
-        if !Weak::ptr_eq(&self.domain, &own_domain) {
+        if !std::ptr::eq(self.domain.as_ptr(), Arc::as_ptr(&lease.state)) {
             return Err(TermDomainClockRejection::DomainMismatch);
         }
         if !lease.state.vm.accepts_fragment_publication() {
@@ -1520,8 +1517,7 @@ impl PublicationTargetMarker {
         &self,
         lease: &SchedulerTermLease,
     ) -> Result<PublicationTargetReceipt, TermDomainClockRejection> {
-        let own_domain = Arc::downgrade(&lease.state);
-        if !Weak::ptr_eq(&self.domain, &own_domain) {
+        if !std::ptr::eq(self.domain.as_ptr(), Arc::as_ptr(&lease.state)) {
             return Err(TermDomainClockRejection::DomainMismatch);
         }
         Ok(PublicationTargetReceipt {
@@ -1550,8 +1546,7 @@ impl PublicationTargetMarker {
         &mut self,
         lease: &SchedulerTermLease,
     ) -> Result<TermScopeEpoch, TermDomainClockRejection> {
-        let own_domain = Arc::downgrade(&lease.state);
-        if !Weak::ptr_eq(&self.domain, &own_domain) {
+        if !std::ptr::eq(self.domain.as_ptr(), Arc::as_ptr(&lease.state)) {
             return Err(TermDomainClockRejection::DomainMismatch);
         }
         if !lease.state.vm.accepts_fragment_publication() {
@@ -1783,7 +1778,7 @@ mod tests {
         assert_eq!(live.live_registrations, before.live_registrations + 1);
         assert_eq!(
             live.live_backing_requested_bytes,
-            before.live_backing_requested_bytes + 137,
+            before.live_backing_requested_bytes + 121,
             "the tuple retains its exact segment, start-index, directory, and root bytes"
         );
         assert_eq!(

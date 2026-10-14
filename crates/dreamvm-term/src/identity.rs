@@ -174,9 +174,11 @@ impl Pid {
         &self,
         domain: &VmIdentityDomain,
     ) -> Result<Self, IdentityClassificationError> {
-        let mut retained = self.clone();
-        retained.origin = self.origin.retained_in(domain)?;
-        Ok(retained)
+        Ok(Self {
+            origin: self.origin.retained_in(domain)?,
+            id: self.id,
+            serial: self.serial,
+        })
     }
 
     /// Mint a pid owned by `domain`.
@@ -500,9 +502,11 @@ impl Ref {
         &self,
         domain: &VmIdentityDomain,
     ) -> Result<Self, IdentityClassificationError> {
-        let mut retained = self.clone();
-        retained.origin = self.origin.retained_in(domain)?;
-        Ok(retained)
+        Ok(Self {
+            origin: self.origin.retained_in(domain)?,
+            ids: self.ids,
+            len: self.len,
+        })
     }
 
     /// Mint a reference owned by `domain`.
@@ -723,9 +727,10 @@ impl Port {
         &self,
         domain: &VmIdentityDomain,
     ) -> Result<Self, IdentityClassificationError> {
-        let mut retained = self.clone();
-        retained.origin = self.origin.retained_in(domain)?;
-        Ok(retained)
+        Ok(Self {
+            origin: self.origin.retained_in(domain)?,
+            id: self.id,
+        })
     }
 
     /// Mint a port owned by `domain`.

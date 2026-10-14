@@ -155,27 +155,6 @@ impl BinaryBuilder {
         bit_capacity <= MAX_BITS
     }
 
-    /// A new, empty builder.
-    pub fn new() -> Self {
-        BinaryBuilder::default()
-    }
-
-    /// A new, empty builder with a pre-allocated byte buffer of `capacity`
-    /// bytes. Used by `bs_init_writable` to forward the size hint from the
-    /// BEAM opcode so subsequent appends do not trigger reallocations.
-    ///
-    /// OTP source: `erts_bs_init_writable` allocates a refc binary with
-    /// `orig_size` rounded up from the hint. DREAM does not model an off-heap
-    /// refc binary, so the closest equivalent is a Vec pre-sized to the hint.
-    pub fn with_capacity(capacity: usize) -> Self {
-        BinaryBuilder {
-            bytes: with_current_category(AllocationCategory::Binary, || {
-                Vec::with_capacity(capacity)
-            }),
-            bit_len: 0,
-        }
-    }
-
     /// Fallibly reserve the complete byte capacity for a known bit extent.
     ///
     /// `bs_create_bin` sizes every segment before it commits a leading
@@ -209,34 +188,6 @@ impl BinaryBuilder {
         })
         .map_err(|_| SelectedBinaryBuilderReservationFailure::Allocation)?;
         Ok(Self { bytes, bit_len: 0 })
-    }
-
-    /// A builder seeded from an existing `Vec<u8>` WITHOUT copying.
-    ///
-    /// This is the buffer-coalescing fast path for `private_append` segments
-    /// (`<<Acc/binary, ...>>`): the caller moves the accumulator's Vec here
-    /// so no copy of the existing bytes occurs. The existing capacity is
-    /// preserved, so if the Vec was pre-sized at `bs_init_writable` time the
-    /// loop's extend operations stay within that allocation.
-    ///
-    /// Complexity: O(1) -- `std::mem::take`/move of the Vec header, no byte
-    /// copy. Contrast with [`BinaryBuilder::from_prefix`], which clones the
-    /// slice in O(current_size) and discards the original capacity.
-    pub fn from_vec(bytes: Vec<u8>) -> Self {
-        let bit_len = bytes.len() * 8;
-        BinaryBuilder { bytes, bit_len }
-    }
-
-    /// A builder pre-seeded with `prefix`'s bytes, for the `append` segment
-    /// (`<<Acc/binary, ...>>`). The prefix must be byte-aligned (it always is
-    /// -- it comes from an existing `Repr::Binary`). Used for the non-private
-    /// (shared) append case where the source binary may be aliased and cannot
-    /// be taken by value.
-    pub fn from_prefix(prefix: &[u8]) -> Self {
-        BinaryBuilder {
-            bytes: with_current_category(AllocationCategory::Binary, || prefix.to_vec()),
-            bit_len: prefix.len() * 8,
-        }
     }
 
     /// The number of significant bits accumulated so far.

@@ -1126,7 +1126,7 @@ fn exact_boxed_shape_and_span(
             FragmentObjectShape::Pid
         }
         ObjectKind::Fun if fragment_fun_shape(payload).is_some() => FragmentObjectShape::Fun,
-        ObjectKind::NativeRecord if native_record_layout(payload).is_some() => {
+        ObjectKind::NativeRecord if native_record_shape_layout(payload).is_some() => {
             FragmentObjectShape::NativeRecord
         }
         ObjectKind::FlatMap if payload.len() % 2 == 0 => FragmentObjectShape::FlatMap,

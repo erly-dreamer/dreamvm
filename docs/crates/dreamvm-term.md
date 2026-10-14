@@ -1383,3 +1383,24 @@ backing qualify before the slot changes. The view exposes no child word,
 and rejection retains the prior output. Ordinary interpreter tuple
 projection uses this operation; ordered native read spans must end the view
 before any collection or heap mutation.
+
+
+Portable hash tasks reuse their original immutable local reader for each
+selected descriptor and fun payload. The reader ends before a capacity reply
+or yield; publication, generation, kind and payload qualification remain local
+to each resume. List and native-record field callbacks likewise lend the
+opened source through child projection, validating all batch outputs before
+mutation. Standalone identity views retain complete source opening and its
+refusal order.
+
+Owner-local graph copy stages a cons head and tail directly into its existing
+value plan; tuples keep their variable field storage. Detach traversal retires
+its temporary adjacency graph after producing the exact hybrid dependencies.
+The dependency scanner's unique node-to-hybrid map and visited set already
+ensure that each dependency is appended once. Root inventories, graph order,
+lease custody and the canonical tail writer retain their existing contracts.
+
+[Term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
+own the remaining private scaling changes and unused proof machinery; the
+cross-crate diagnostic crash and repeated-field hash gap live in the backlog
+and parity register.

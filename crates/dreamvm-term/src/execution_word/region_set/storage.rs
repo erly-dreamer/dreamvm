@@ -1,32 +1,28 @@
-//! Canonical coallocated B5 RegionSet storage.
+//! Coallocated process-heap storage and checked value operations.
 //!
-//! This private module owns the raw allocation and destruction mechanics that
-//! ADR 0049 selects for `RegionSetOwner`. Under
+//! `RegionSetOwner` owns one allocation containing its header, direct words,
+//! object-start marks, cold descriptor directory and typed records.
 //! `dreamvm-gc::ProcessHeap` embeds one owner and
 //! reaches it only through purpose-scoped construction, projection, build,
-//! transfer, root, and collection operations. Raw storage and owner authority
-//! remain private to this module.
+//! transfer, root, and collection operations. Immutable checked readers validate
+//! the selected coordinates, descriptor generations and payloads under the
+//! original owner borrow. Raw allocation and destruction remain in this module.
 //!
-//! The implementation closes fresh allocation, checked spare capacity, qualified
-//! cold-record projection, stopped growth and relocation for tuple, cons, and
-//! the exact typed big-int, float, ref, Fun, port, pid, flat-map, native-record,
-//! persistent-map, binary-window, match-context, Resource, and MagicRef
-//! descriptor set. It also closes pre-swap rollback, stopped full-reachability
-//! collection, and terminal teardown for that admitted graph. Active Fragment,
-//! owned-value, and direct-build transactions copy their admitted cohorts into
-//! B5 and rewrite the supplied roots. Flat-map and topology-neutral raw-HAMT
-//! pair carriers of every checked size become one `ResidentFlatMapDescriptor`
-//! with canonical-at-build children; stopped relocation preserves that tag and
-//! exact child order. The production `HamtMapStorage` source-node adapter
-//! remains open.
+//! Tuple and cons fields live in direct word storage. Numeric, identity,
+//! callable, binary, match-context, native-record, Resource and MagicRef
+//! payloads use typed descriptors. Flat maps retain ordered resident children;
+//! HAMT descriptors retain an immutable `PersistentMapStore`, with detached or
+//! hybrid semantic views for their backing and resident overlay children.
 //!
-//! This module deliberately does not claim attachment, unrestricted fresh graph
-//! admission, complete term-family or upper-holder coverage, or the final
-//! default-runtime switch.
+//! Build and import transactions prepare and validate their complete output
+//! before publishing initialized lengths. Fitting tails preserve existing
+//! coordinates; stopped growth and collection relocate live graphs and rewrite
+//! the supplied roots before replacing the allocation. Refusal preserves the
+//! original owner, and retirement releases each retained payload once.
 
 #![allow(
     dead_code,
-    reason = "private typed operations retain focused family, fault, and lifecycle evidence while exact upper consumers and the default cutover remain open"
+    reason = "private typed operations retain focused family, fault, and lifecycle evidence"
 )]
 
 #[cfg(test)]
@@ -7741,7 +7737,7 @@ impl RegionSetOwner {
                             match descriptor.kind {
                                 DescriptorRecordKind::ResidentBigInt => {
                                     let ResidentDescriptorView::BigInt(value) = self
-                                        .project_descriptor(descriptor)
+                                        .project_descriptor_in_source(descriptor, Some(&live))
                                         .map_err(portable_hash_projection)?
                                     else {
                                         return Err(RegionSetPortableHashRejection::Projection);
@@ -7768,7 +7764,7 @@ impl RegionSetOwner {
                                 }
                                 DescriptorRecordKind::ResidentFloat => {
                                     let ResidentDescriptorView::Float(value) = self
-                                        .project_descriptor(descriptor)
+                                        .project_descriptor_in_source(descriptor, Some(&live))
                                         .map_err(portable_hash_projection)?
                                     else {
                                         return Err(RegionSetPortableHashRejection::Projection);
@@ -7781,7 +7777,7 @@ impl RegionSetOwner {
                                 DescriptorRecordKind::ResidentRef
                                 | DescriptorRecordKind::ResidentMagicRef => {
                                     let identity = match self
-                                        .project_descriptor(descriptor)
+                                        .project_descriptor_in_source(descriptor, Some(&live))
                                         .map_err(portable_hash_projection)?
                                     {
                                         ResidentDescriptorView::Ref(value) => &value.identity,
@@ -7799,7 +7795,7 @@ impl RegionSetOwner {
                                 }
                                 DescriptorRecordKind::ResidentPort => {
                                     let ResidentDescriptorView::Port(value) = self
-                                        .project_descriptor(descriptor)
+                                        .project_descriptor_in_source(descriptor, Some(&live))
                                         .map_err(portable_hash_projection)?
                                     else {
                                         return Err(RegionSetPortableHashRejection::Projection);
@@ -7811,7 +7807,7 @@ impl RegionSetOwner {
                                 }
                                 DescriptorRecordKind::ResidentPid => {
                                     let ResidentDescriptorView::Pid(value) = self
-                                        .project_descriptor(descriptor)
+                                        .project_descriptor_in_source(descriptor, Some(&live))
                                         .map_err(portable_hash_projection)?
                                     else {
                                         return Err(RegionSetPortableHashRejection::Projection);
@@ -7823,7 +7819,7 @@ impl RegionSetOwner {
                                 }
                                 DescriptorRecordKind::ResidentFun => {
                                     let fun = self
-                                        .project_fun_descriptor(descriptor)
+                                        .project_fun_descriptor_in_source(descriptor, Some(&live))
                                         .map_err(portable_hash_projection)?;
                                     let count = fun.environment.len();
                                     let additional = 1 + usize::from(count != 0);
@@ -7864,7 +7860,7 @@ impl RegionSetOwner {
                                 }
                                 DescriptorRecordKind::ResidentFlatMap => {
                                     let ResidentDescriptorView::FlatMap(map) = self
-                                        .project_descriptor(descriptor)
+                                        .project_descriptor_in_source(descriptor, Some(&live))
                                         .map_err(portable_hash_projection)?
                                     else {
                                         return Err(RegionSetPortableHashRejection::Projection);
@@ -7941,7 +7937,7 @@ impl RegionSetOwner {
                                 }
                                 DescriptorRecordKind::ResidentNativeRecord => {
                                     let ResidentDescriptorView::NativeRecord(record) = self
-                                        .project_descriptor(descriptor)
+                                        .project_descriptor_in_source(descriptor, Some(&live))
                                         .map_err(portable_hash_projection)?
                                     else {
                                         return Err(RegionSetPortableHashRejection::Projection);
@@ -8105,7 +8101,7 @@ impl RegionSetOwner {
                         LiveRegionSemanticSource::qualified_descriptor(self, &live, reference)
                             .map_err(portable_hash_projection)?;
                     let ResidentDescriptorView::FlatMap(map) = self
-                        .project_descriptor(descriptor)
+                        .project_descriptor_in_source(descriptor, Some(&live))
                         .map_err(portable_hash_projection)?
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
@@ -8154,7 +8150,7 @@ impl RegionSetOwner {
                         LiveRegionSemanticSource::qualified_descriptor(self, &live, reference)
                             .map_err(portable_hash_projection)?;
                     let ResidentDescriptorView::BigInt(value) = self
-                        .project_descriptor(descriptor)
+                        .project_descriptor_in_source(descriptor, Some(&live))
                         .map_err(portable_hash_projection)?
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
@@ -8231,7 +8227,7 @@ impl RegionSetOwner {
                         LiveRegionSemanticSource::qualified_descriptor(self, &live, reference)
                             .map_err(portable_hash_projection)?;
                     let ResidentDescriptorView::NativeRecord(record) = self
-                        .project_descriptor(descriptor)
+                        .project_descriptor_in_source(descriptor, Some(&live))
                         .map_err(portable_hash_projection)?
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
@@ -8282,7 +8278,7 @@ impl RegionSetOwner {
                         LiveRegionSemanticSource::qualified_descriptor(self, &live, reference)
                             .map_err(portable_hash_projection)?;
                     let ResidentDescriptorView::NativeRecord(record) = self
-                        .project_descriptor(descriptor)
+                        .project_descriptor_in_source(descriptor, Some(&live))
                         .map_err(portable_hash_projection)?
                     else {
                         return Err(RegionSetPortableHashRejection::Projection);
@@ -8409,7 +8405,8 @@ impl RegionSetOwner {
                         work_charged += 1;
                     }
                     PersistentMapPairRoot::NestedMap(edge) => {
-                        let pair_count = edge.clone_for_root().into_map_pair_store().len();
+                        let store = edge.into_map_pair_store();
+                        let pair_count = store.len();
                         let additional = 1 + usize::from(pair_count != 0);
                         let required = session
                             .work
@@ -8418,14 +8415,15 @@ impl RegionSetOwner {
                             .ok_or(RegionSetPortableHashRejection::Capacity)?;
                         if session.work.capacity() < required {
                             session.work.push(RegionSetPortableHashWork::Persistent(
-                                PersistentMapPairRoot::NestedMap(edge),
+                                PersistentMapPairRoot::NestedMap(
+                                    PersistentNestedStoreEdge::from_shared(store),
+                                ),
                             ));
                             return Ok(RegionSetPortableHashProgress::NeedCapacity {
                                 work_charged,
                                 need: RegionSetPortableHashCapacityNeed::Traversal { required },
                             });
                         }
-                        let store = edge.into_map_pair_store();
                         session.work.push(RegionSetPortableHashWork::End);
                         if pair_count != 0 {
                             session.work.push(RegionSetPortableHashWork::StoreMapPairs {
@@ -9002,7 +9000,7 @@ impl PreparedMapUpdateHybridVersion {
             && match &self.overlay {
                 PreparedMapUpdateHybridOverlayVersion::Detached => descriptor.origins.is_empty(),
                 PreparedMapUpdateHybridOverlayVersion::Hybrid { origins, .. } => {
-                    origins.ptr_eq(&Arc::downgrade(&descriptor.origins))
+                    std::ptr::eq(origins.as_ptr(), Arc::as_ptr(&descriptor.origins))
                 }
             }
     }
@@ -9027,13 +9025,11 @@ impl PreparedMapUpdateHybridVersion {
                 .origins
                 .lineage
                 .as_ref()
-                .is_some_and(|current| lineage.ptr_eq(&Arc::downgrade(current))),
+                .is_some_and(|current| std::ptr::eq(lineage.as_ptr(), Arc::as_ptr(current))),
             _ => false,
         };
-        self.store.ptr_eq(&Arc::downgrade(&descriptor.store))
-            && self
-                .plan
-                .ptr_eq(&Arc::downgrade(descriptor.semantic_plan()))
+        std::ptr::eq(self.store.as_ptr(), Arc::as_ptr(&descriptor.store))
+            && std::ptr::eq(self.plan.as_ptr(), Arc::as_ptr(descriptor.semantic_plan()))
             && overlay_matches
             && self.base_len == descriptor.store.len()
             && self.overlay_len == descriptor.origins.len()
@@ -17111,7 +17107,7 @@ impl RegionSetTermRef<'_> {
                     if !visit(RegionSetListItem::Element(RegionSetTermRef {
                         owner: self.owner,
                         word: head,
-                        source: None,
+                        source: Some(source),
                         _thread_bound: PhantomData,
                     })) {
                         return Ok(RegionSetListVisit::Stopped { elements });
@@ -17122,7 +17118,7 @@ impl RegionSetTermRef<'_> {
                     let tail = RegionSetTermRef {
                         owner: self.owner,
                         word,
-                        source: None,
+                        source: source.as_ref(),
                         _thread_bound: PhantomData,
                     };
                     if !visit(RegionSetListItem::ImproperTail(tail)) {
@@ -17443,10 +17439,10 @@ impl RegionSetTermRef<'_> {
             .ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let qualified = self
             .owner
-            .descriptor_reference_in_source(one_based_slot, self.source)
+            .descriptor_reference_in_source(one_based_slot, Some(source))
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         self.owner
-            .project_descriptor_in_source(qualified, self.source)
+            .project_descriptor_in_source(qualified, Some(source))
             .map(Some)
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)
     }
@@ -40057,9 +40053,7 @@ impl RegionSetOwner {
                 != Some(PreparedMapUpdateSemanticReceiptSource::ResidentRole(
                     receipt.source_role,
                 ))
-            || !workspace
-                .receipt_plan
-                .ptr_eq(&Arc::downgrade(&receipt.plan))
+            || !std::ptr::eq(workspace.receipt_plan.as_ptr(), Arc::as_ptr(&receipt.plan))
             || !workspace.receipt_store.ptr_eq(&receipt.source_store);
         if receipt_changed || workspace.route_hash != Some(hash) {
             workspace.clear();
@@ -44412,8 +44406,8 @@ impl RegionSetOwner {
                     .map_update_hamt_descriptor_with_open_source(source, open_source)
                     .map(|(_, descriptor)| descriptor)
                     .ok_or(PreparedMapUpdateSemanticPlanRejection::MapRoot)?;
-                if !plan.ptr_eq(&Arc::downgrade(descriptor.semantic_plan()))
-                    || !store.ptr_eq(&Arc::downgrade(&descriptor.store))
+                if !std::ptr::eq(plan.as_ptr(), Arc::as_ptr(descriptor.semantic_plan()))
+                    || !std::ptr::eq(store.as_ptr(), Arc::as_ptr(&descriptor.store))
                 {
                     return Err(PreparedMapUpdateSemanticPlanRejection::PlanIdentityMismatch);
                 }
@@ -44633,9 +44627,10 @@ impl RegionSetOwner {
             .map_update_hamt_descriptor(source)
             .ok_or(PersistentMapRejection::SemanticPlanSourceChanged)?;
         if !Arc::ptr_eq(descriptor.semantic_plan(), &receipt.plan)
-            || !receipt
-                .source_store
-                .ptr_eq(&Arc::downgrade(&descriptor.store))
+            || !std::ptr::eq(
+                receipt.source_store.as_ptr(),
+                Arc::as_ptr(&descriptor.store),
+            )
         {
             return Err(PersistentMapRejection::SemanticPlanIdentityMismatch);
         }
@@ -45632,12 +45627,22 @@ impl RegionSetOwner {
         if fields.len() != output_slots.len() {
             return Err(RegionSetTermProjectionRejection::TraversalControlMismatch);
         }
-        self.validate_owner_term_word(record)
+        let decoded = record
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let source = match decoded {
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => Some(
+                LiveB5Source::open_region_set_detach(self)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+            ),
+            _ => None,
+        };
+        self.validate_decoded_owner_term_in_source(decoded, source.as_ref())
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let term = RegionSetTermRef {
             owner: self,
             word: record,
-            source: None,
+            source: source.as_ref(),
             _thread_bound: PhantomData,
         };
         let Some(projected) =
@@ -45659,8 +45664,11 @@ impl RegionSetOwner {
                         .iter()
                         .position(|candidate| candidate.atom() == field.atom())
                         .expect("every native-record field was prevalidated");
-                    self.validate_owner_term_word(record.descriptor.children.slots[index])
-                        .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    self.validate_owner_term_word_in_source(
+                        record.descriptor.children.slots[index],
+                        source.as_ref(),
+                    )
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
                 }
                 for (field, output) in fields.iter().zip(output_slots) {
                     let index = record
@@ -45692,12 +45700,22 @@ impl RegionSetOwner {
         field: &AtomIndex,
         output_slot: &mut ExecutionWord,
     ) -> Result<RegionSetNativeRecordFieldProjection, RegionSetTermProjectionRejection> {
-        self.validate_owner_term_word(record)
+        let decoded = record
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let source = match decoded {
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => Some(
+                LiveB5Source::open_region_set_detach(self)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+            ),
+            _ => None,
+        };
+        self.validate_decoded_owner_term_in_source(decoded, source.as_ref())
             .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
         let term = RegionSetTermRef {
             owner: self,
             word: record,
-            source: None,
+            source: source.as_ref(),
             _thread_bound: PhantomData,
         };
         let Some(projected) = term.with_native_record(|record| {
@@ -45727,7 +45745,7 @@ impl RegionSetOwner {
                 });
             };
             let value = record.descriptor.children.slots[index];
-            self.validate_owner_term_word(value)
+            self.validate_owner_term_word_in_source(value, source.as_ref())
                 .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
             *output_slot = value;
             Ok(RegionSetNativeRecordFieldProjection::Matched)
@@ -60014,8 +60032,6 @@ type DetachSet<K> = hashbrown::HashSet<K, std::collections::hash_map::RandomStat
 
 struct RegionSetDetachTraversal {
     nodes: BuildVec<RegionSetDetachNode>,
-    /// Exact reachable-object graph in node-ordinal space.
-    edges: BuildVec<BuildVec<usize>>,
     index: DetachMap<RegionSetDetachCoordinate, usize>,
     binary_carriers: DetachMap<RegionSetDetachBinaryLeaseKey, usize>,
     manifest_lease_count: usize,
@@ -60935,7 +60951,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                             let replacement = replacements
                                 .iter()
                                 .find(|replacement| {
-                                    replacement.lineage.ptr_eq(&Arc::downgrade(lineage))
+                                    std::ptr::eq(replacement.lineage.as_ptr(), Arc::as_ptr(lineage))
                                 })
                                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
                             (false, Some(Arc::clone(&replacement.store)))
@@ -61220,9 +61236,7 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
                     dependencies
                         .try_reserve(1)
                         .map_err(|_| RegionSetFragmentDetachRejection::AllocationFailure)?;
-                    if !dependencies.contains(&dependency) {
-                        dependencies.push(dependency);
-                    }
+                    dependencies.push(dependency);
                     continue;
                 }
                 pending
@@ -61235,7 +61249,6 @@ fn trace_region_set_detach_cohort_with_hybrid_replacements(
     }
     Ok(RegionSetDetachTraversal {
         nodes,
-        edges,
         index,
         binary_carriers,
         manifest_lease_count,
@@ -61475,7 +61488,7 @@ fn persistent_root_from_detach_word(
                             &replacements
                                 .iter()
                                 .find(|replacement| {
-                                    replacement.lineage.ptr_eq(&Arc::downgrade(lineage))
+                                    std::ptr::eq(replacement.lineage.as_ptr(), Arc::as_ptr(lineage))
                                 })
                                 .ok_or(RegionSetFragmentDetachRejection::OwnerStorageInvariant)?
                                 .store,
@@ -61931,7 +61944,6 @@ fn seal_region_set_detach_traversal(
         .map_err(|_| RegionSetFragmentDetachRejection::OwnerStorageInvariant)?;
     let RegionSetDetachTraversal {
         nodes,
-        edges: _,
         index,
         binary_carriers,
         manifest_lease_count,
@@ -76505,7 +76517,10 @@ mod tests {
         assert_eq!(inline.exported_roots[0], ExecutionWord::small(7).unwrap());
         assert_eq!(
             inline.exported_roots[1],
-            ExecutionWord::atom(atom("inline_literal_atom").index()).unwrap()
+            ExecutionWord::atom(
+                atom_registry::intern_atom(&Atom::known("inline_literal_atom")).index()
+            )
+            .unwrap()
         );
         assert_eq!(inline.exported_roots[2], ExecutionWord::nil());
         assert_eq!(inline.report.replacement_young_binary_words, 41);

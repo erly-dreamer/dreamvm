@@ -84,11 +84,11 @@ impl MapKeyHash64 {
 /// no promise about OTP's private `erts_map_hash` bits, and no promise that
 /// two DREAM versions agree.
 ///
-/// Both of DREAM's map owners route through this one mixer: the production
-/// large-map store (`imbl` keyed by `BuildHasherDefault<MapKeyHasher64>`) and
-/// the in-tree persistent kernel. A fixed seed rather than a per-process
-/// random one is what makes DREAM's own large-map enumeration order stable
-/// from run to run.
+/// The in-tree persistent HAMT uses this mixer for semantic key routing,
+/// including `PersistentMapStore` backing and resident map overlays. Its fixed
+/// seed makes routing deterministic for the same local semantic stream.
+/// Enumeration follows DREAM's topology and key ordering; it does not promise
+/// OTP's enumeration order or stability across DREAM versions.
 #[derive(Clone)]
 pub struct MapKeyHasher64 {
     state: u64,
@@ -1582,9 +1582,8 @@ impl<K, V> OtpHamtMap<K, V> {
     /// Borrowing point lookup.
     ///
     /// Identical routing to [`Self::get`], but the result borrows the retained
-    /// leaf instead of cloning its `Arc`. Retained for the map owner a later
-    /// cutover puts on this kernel: a `Term` read path only reads through the
-    /// borrow and must not pay a refcount pair for it.
+    /// leaf instead of cloning its `Arc`. Immutable Store lookups use this
+    /// borrow while cloning only the selected result value into its own owner.
     pub(crate) fn get_ref<S>(
         &self,
         hash: MapKeyHash64,
@@ -3157,7 +3156,7 @@ impl<K, V> PreparedPointInsert<K, V> {
     /// Commit owns no fallible collection operation. `Arc::new` control blocks
     /// remain Rust's ordinary allocator-abort boundary.
     fn commit(mut self) -> OtpHamtMutation<K, V> {
-        let mut assembly = self.leaf.commit(Arc::clone(&self.incoming));
+        let mut assembly = self.leaf.commit(self.incoming);
         while let Some(layer) = self.path.pop() {
             let PreparedAssembly::Child(child) = assembly else {
                 panic!("prepared head has no ancestor");

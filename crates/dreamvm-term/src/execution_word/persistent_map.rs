@@ -346,6 +346,13 @@ impl PersistentFragmentSemanticEdge {
         self.owner.joined_external_identity_semantic(resolved)
     }
 
+    pub(super) fn has_joined_persistent_map_for_semantic_operation(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<bool, FragmentBuildRejection> {
+        self.owner.has_persistent_map(resolved)
+    }
+
     pub(super) fn clone_joined_persistent_map_for_semantic_operation(
         &self,
         resolved: ResolvedFragmentRoot,

@@ -2286,8 +2286,7 @@ impl FragmentSemanticOwner for PersistentFragmentSemanticEdge {
         if resolved.shape() != FragmentObjectShape::HamtMap {
             return Ok(false);
         }
-        self.clone_joined_persistent_map_for_semantic_operation(resolved)
-            .map(|store| store.is_some())
+        self.has_joined_persistent_map_for_semantic_operation(resolved)
             .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)
     }
 
@@ -18344,7 +18343,8 @@ impl PersistentNestedStoreWeakEdge {
     }
 
     fn matches_semantic_owner(&self, owner: &PersistentNestedStoreEdge) -> bool {
-        self.identity == owner.identity() && self.store.ptr_eq(&Arc::downgrade(&owner.0))
+        self.identity == owner.identity()
+            && std::ptr::eq(self.store.as_ptr(), Arc::as_ptr(&owner.0))
     }
 }
 
@@ -18634,9 +18634,25 @@ impl PersistentMapStore {
         &self,
         key: &PersistentRoot,
     ) -> Result<Option<PersistentMapPairRoot>, PersistentMapRejection> {
-        self.scope(&self.vm)?
-            .get(key)
-            .map(|(entry, _)| entry.map(|entry| entry.value().clone_for_map_pair_import()))
+        let scope = self.scope(&self.vm)?;
+        if !key.belongs_to_vm(scope.vm) {
+            return Err(PersistentMapRejection::ForeignRoot);
+        }
+        let mut workspace = PersistentSemanticWorkspace::default();
+        let hash = workspace.hash_root(&FixedMapKeyState, key)?;
+        let lookup = scope
+            .store
+            .map
+            .get_ref(
+                MapKeyHash64::from_raw(hash),
+                key,
+                &PersistentSemantics,
+                &mut workspace,
+            )
+            .map_err(map_hamt_error)?;
+        Ok(lookup
+            .entry
+            .map(|entry| entry.value().clone_for_map_pair_import()))
     }
 
     pub(super) fn persistent_term_value_equals(

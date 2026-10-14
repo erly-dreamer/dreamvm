@@ -4236,10 +4236,10 @@ impl OwnedTermCohort {
                     let SharedFragmentRoot { fragment, root: _ } = root;
                     if let Some(expected) = &shared_fragment {
                         debug_assert!(Arc::ptr_eq(&expected.backing, &fragment.backing));
+                        drop(fragment);
                     } else {
-                        shared_fragment = Some(fragment.clone());
+                        shared_fragment = Some(fragment);
                     }
-                    drop(fragment);
                     let selected = shared_roots.len();
                     shared_roots.push(resolved);
                     roles.push(PreparedOwnedTermCohortRole::SharedRoot(selected));
@@ -5673,9 +5673,7 @@ impl WeakSharedFragmentRoot {
 
     pub(super) fn matches_semantic_owner(&self, owner: &SharedFragmentRoot) -> bool {
         self.identity == owner.fragment_identity()
-            && self
-                .backing
-                .ptr_eq(&Arc::downgrade(&owner.fragment.backing))
+            && std::ptr::eq(self.backing.as_ptr(), Arc::as_ptr(&owner.fragment.backing))
     }
 }
 
@@ -5921,6 +5919,17 @@ impl SharedFragmentRoot {
         resolved: ResolvedFragmentRoot,
     ) -> Result<Option<Arc<PersistentMapStore>>, FragmentBuildRejection> {
         self.fragment.backing.clone_persistent_map_for_b5(resolved)
+    }
+
+    pub(super) fn has_persistent_map(
+        &self,
+        resolved: ResolvedFragmentRoot,
+    ) -> Result<bool, FragmentBuildRejection> {
+        Ok(self
+            .fragment
+            .backing
+            .persistent_map_owner(resolved)?
+            .is_some())
     }
 
     pub(super) fn vm(&self) -> &VmIdentityDomain {
