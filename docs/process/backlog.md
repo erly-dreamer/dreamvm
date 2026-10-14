@@ -31,6 +31,62 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
+### Deferred-message root enumeration allocations
+
+High-priority performance follow-up: `DeferredMessageBuilder::execution_word_roots_mut`
+in `dreamvm-error` requires a boxed iterator. Socket list and framed builders
+in `dreamvm-resources/src/socket_delivery.rs` box one root reference, SCTP
+boxes four, and `http_delivery.rs` boxes its built/current chain.
+`dreamvm-process/src/process.rs::visit_execution_roots_mut` immediately consumes
+and drops each iterator while recording `DeferredMessage` roots. Prepared
+message slices in `dreamvm-sched/src/root_inventory.rs` admit the complete
+inventory again, so every visit pays one allocation/free per live root-bearing
+builder. Rootless empty iterators are zero-sized and do not incur this cost.
+
+Replace the protocol with an object-safe lifetime-generic callback:
+`fn visit_execution_word_roots_mut<'roots>(&'roots mut self, visit: &mut dyn FnMut(&'roots mut ExecutionWord))`.
+Cut all implementations and the process consumer over together, preserving root
+order, lifetimes, classifications and census checks. Update the error scope's
+protocol description. This is a coordinated runtime-root API change requiring
+process, resource and scheduler qualification, rather than a local iterator
+edit. Prove exact roots through yielding, collection and resident movement;
+exercise real socket list, framed, HTTP and SCTP delivery paths with pinned-OTP
+oracles. Confirm temporary allocation removal with populated builders and
+multiple queued messages; any nontrivial performance trade needs matched
+release A/A and interleaved A/B evidence.
+
+### Completion wrapper and filesystem retry allocation candidates
+
+Two verified low-priority costs remain in `dreamvm-error`; neither candidate
+has been measured against the current code. Their changes add branching or
+retry state and require a separate measurement slice before adoption.
+
+- `resume::with_reductions` always allocates `ChargedRecipe`, including zero
+  charges. `dreamvm-sched/src/code_service.rs` supplies zero for native-info
+  replies even though `runtime_native_info.rs::resume_selected_native_info_lens`
+  already carries their metadata charge. Return the original recipe for zero;
+  keep nonzero charging before refusal or unwind. Check zero, nonzero and
+  saturating mixed charges, with native-info and module-load controls.
+- `ResumeContext::return_loader_file_error_request` and
+  `return_prim_file_list_dir_request` allocate a new retry box on every refusal.
+  `LoaderFileRetryRecipe` and `PrimFileListDirRetryRecipe` then call the same
+  helper and discard their prior box. File-trap producers have already finished
+  the host operation; process-kernel preparation/allocation refusals return the
+  intact request. Retain the original retry box after its first allocation,
+  using an `Option<Request>` taken for an attempt and restored on retry. Factor
+  terminal-latch handling so first-attempt success still needs no retry box.
+  Prove repeated-refusal identity, exact request retirement, no replay of host
+  effects, and unchanged committed/final-failure latch behavior.
+
+For each candidate, freeze a crate-owned harness and source before measurement.
+Count requested allocations and bytes, then run pinned release A/A and at least
+seven interleaved A/B repetitions reporting median instructions, cycles and CPU
+time. Compare both the targeted path and its ordinary control: zero/nonzero
+completions, and initial success/single/repeated file-terminal refusal. Adopt
+only a faster or equal and clearer result; retain measured rejection evidence
+in the owning performance ledger otherwise. These are untested candidates,
+not rejected optimizations or measured throughput claims.
+
 ### Resource-bearing table diagnostics can panic the scheduler
 
 Critical correctness bug: raw `file:open/2` descriptors contain native

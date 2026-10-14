@@ -74,45 +74,53 @@ where
     }
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "the boxed recipe retains Fragment custody without a second allocation"
-)]
-enum OwnedCompletionRecipe {
-    ReturnDetached(DetachedTerm),
-    Return(OwnedTerm),
-    Raise(OwnedException),
-}
+struct ReturnDetachedRecipe(DetachedTerm);
+struct ReturnOwnedRecipe(OwnedTerm);
+struct RaiseOwnedRecipe(OwnedException);
 
-impl ResumeRecipe for OwnedCompletionRecipe {
+impl ResumeRecipe for ReturnDetachedRecipe {
     fn resume(
         self: Box<Self>,
         context: &mut ResumeContext<'_>,
     ) -> Result<ResumeDisposition, ResumeFailure> {
-        match *self {
-            Self::ReturnDetached(value) => context.return_detached_term(value),
-            Self::Return(value) => context.return_owned_term(value),
-            Self::Raise(exception) => context.raise_owned_exception(exception),
-        }
+        context.return_detached_term(self.0)
+    }
+}
+
+impl ResumeRecipe for ReturnOwnedRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.return_owned_term(self.0)
+    }
+}
+
+impl ResumeRecipe for RaiseOwnedRecipe {
+    fn resume(
+        self: Box<Self>,
+        context: &mut ResumeContext<'_>,
+    ) -> Result<ResumeDisposition, ResumeFailure> {
+        context.raise_owned_exception(self.0)
     }
 }
 
 /// Consume one move-only same-VM detached result at the selected destination.
 #[must_use]
 pub fn return_detached(value: DetachedTerm) -> Box<dyn ResumeRecipe + Send> {
-    Box::new(OwnedCompletionRecipe::ReturnDetached(value))
+    Box::new(ReturnDetachedRecipe(value))
 }
 
 /// Consume one process-independent term at the selected resume destination.
 #[must_use]
 pub fn return_owned(value: OwnedTerm) -> Box<dyn ResumeRecipe + Send> {
-    Box::new(OwnedCompletionRecipe::Return(value))
+    Box::new(ReturnOwnedRecipe(value))
 }
 
 /// Consume one process-independent exception at the selected resume destination.
 #[must_use]
 pub fn raise_owned(exception: OwnedException) -> Box<dyn ResumeRecipe + Send> {
-    Box::new(OwnedCompletionRecipe::Raise(exception))
+    Box::new(RaiseOwnedRecipe(exception))
 }
 
 /// Build and return one rootless term at the selected resume destination.
@@ -206,6 +214,14 @@ mod tests {
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn owned_return_recipe_allocates_only_its_source() {
+        let recipe = return_owned(OwnedTerm::portable_nil());
+        let recipe_bytes = std::mem::size_of_val(&*recipe);
+        let source_bytes = std::mem::size_of::<OwnedTerm>();
+        assert_eq!(recipe_bytes, source_bytes);
+    }
 
     #[derive(Default)]
     struct Destination {
