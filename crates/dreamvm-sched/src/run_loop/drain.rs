@@ -8477,7 +8477,7 @@ impl Scheduler {
         }
     }
 
-    /// Retain one selected file-device MFA source at the HostOp FIFO head.
+    /// Enter one exported target under its original async native resident.
     fn apply_in_process(
         &mut self,
         pid: DreamPid,
@@ -8511,15 +8511,42 @@ impl Scheduler {
             ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Unavailable));
             return;
         };
-        let Ok(mut interp) = self.kernel.prepare_rust_apply_interp(&pid, arguments) else {
-            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Arguments));
-            return;
-        };
-        interp.ip = entry;
-        let task = crate::Task::new(pid.clone(), interp, activated);
-        let _ = self
-            .kernel
-            .enter_rust_apply(&pid, task, generation, caught, ack);
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
+            let accounting = self.kernel.process_accounting_context();
+            let _scope = accounting
+                .as_ref()
+                .map(dreamvm_alloc::AccountingContext::enter);
+            let mut interp = match self.kernel.prepare_rust_apply_interp(&pid, arguments) {
+                Ok(interp) => interp,
+                Err(crate::process_kernel::RustApplyAdmissionFailure::Incident) => {
+                    self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+                    return;
+                }
+                Err(failure) => {
+                    let error = match failure {
+                        crate::process_kernel::RustApplyAdmissionFailure::Closed => {
+                            dreamvm_node_substrate::ProcessApplyError::Closed
+                        }
+                        crate::process_kernel::RustApplyAdmissionFailure::Arguments => {
+                            dreamvm_node_substrate::ProcessApplyError::Arguments
+                        }
+                        crate::process_kernel::RustApplyAdmissionFailure::Resources => {
+                            dreamvm_node_substrate::ProcessApplyError::Resources
+                        }
+                        crate::process_kernel::RustApplyAdmissionFailure::Incident => {
+                            unreachable!()
+                        }
+                    };
+                    ack.complete(Err(error));
+                    return;
+                }
+            };
+            interp.ip = entry;
+            let task = crate::Task::new(pid.clone(), interp, activated);
+            let _ = self
+                .kernel
+                .enter_rust_apply(&pid, task, generation, caught, ack);
+        });
     }
 
     fn apply_host_apply_mfa(
