@@ -22,19 +22,22 @@ Native-only processes allocate no placeholder BEAM task or full register bank.
 ## Starting point and reusable work
 
 Async and Thread Rust homes use one resident mailbox and interpreter-based
-same-pid apply for loaded, exported MFAs. The parent retains its dictionary
-and resumes only after lawful restoration; cancellation and close select the original process
-terminal. Thread receive and probe use the resident owner endpoint and park
-the original OS thread; apply retains its original pool permit and finalizer.
-Hosted service homes still use value channels, and their same-pid operations
-remain unfinished. Fiber process-owned apply, fun calls, and code autoload
-remain unfinished. Linked application-authored Rust functions and normal/dirty
-Rustler callbacks
-already execute through the selected provider and module-load owners. Their
-external consumer covers wrapper activation, exceptions, resource identity,
-reload rejection, and independent VM activation. Current C1/C3 owners
-already provide ingress, exact roots, resident leases, canonical detached
-values, and bounded mailbox-detach progress. Selected interpreter fun routes
+same-pid apply for loaded, exported MFAs and owned local or external funs.
+Initial fun admission leaves absent code unloaded and uses the ordinary
+fun exception. The parent retains its dictionary and resumes only after
+lawful restoration; cancellation and close select the original process
+terminal. Thread receive and probe use the resident owner endpoint and
+park the original OS thread; apply retains its original pool permit and
+finalizer. Hosted service homes still use value channels, and their same-
+pid operations remain unfinished. Fiber process-owned apply and code
+autoload remain unfinished. Broader fun generation, purge, service replay,
+cancellation and close qualification continues. Linked application-
+authored Rust functions and normal/dirty Rustler callbacks already execute
+through the selected provider and module-load owners. Their external
+consumer covers wrapper activation, exceptions, resource identity, reload
+rejection, and independent VM activation. Current C1/C3 owners already
+provide ingress, exact roots, resident leases, canonical detached values,
+and bounded mailbox-detach progress. Selected interpreter fun routes
 already have callable-generation rules. Reuse these consumers and their
 fixtures instead of restarting their proof as inactive packages.
 

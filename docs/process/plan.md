@@ -21,14 +21,15 @@ accepted authority cut does not establish performance recovery or general
 Rust-to-BEAM same-pid apply. Bounded native execution and retained prototypes
 still need integrated qualification.
 
-Async and Thread Rust homes now use one resident mailbox and interpreter-based
-same-pid apply for loaded, exported MFAs. Thread receive and probe park the
-original OS thread until the resident owner settles the request, preserving
-its pool permit and finalizer. Integrated qualification continues alongside
-attributed cost removal. Reuse current ingress, bounded detachment, roots,
-attachments, and ordinary interpreter dispatch to extend that operation to
-the remaining homes, services, funs, and nested calls. Broader native execution
-consumes the same handoff.
+Async and Thread Rust homes now use one resident mailbox and interpreter-
+based same-pid apply for loaded, exported MFAs and owned local or external
+funs. Initial fun admission does not load absent code. Thread receive and
+probe park the original OS thread until the resident owner settles the
+request, preserving its pool permit and finalizer. Integrated
+qualification continues alongside attributed cost removal. Reuse current
+ingress, bounded detachment, roots, attachments, and ordinary interpreter
+dispatch to extend that operation to the remaining homes, services, and
+nested calls. Broader native execution consumes the same handoff.
 
 The [interop plan](../plans/rust-beam-process-convergence.md) and
 [ProcessHome design](../design/process/process-home-mailbox.md) own that

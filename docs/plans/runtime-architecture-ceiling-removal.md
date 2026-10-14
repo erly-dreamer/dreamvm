@@ -33,20 +33,24 @@ Residency is fixed. The old owning-term runtime is removed. Bounded integer
 native execution and recovery prototypes do not establish broad generated
 execution or integrated performance acceptance.
 
-Async and Thread Rust homes receive through the resident mailbox and can enter
-a loaded, exported MFA under the original pid through the interpreter. The
-parked parent preserves dictionary, roots, and lifecycle across return, caught exceptions,
-cancellation, and close. Fun calls, code autoload, and the remaining homes are
+Async and Thread Rust homes receive through the resident mailbox and can
+enter a loaded, exported MFA or owned local or external fun under the
+original pid through the interpreter. Initial fun admission leaves absent
+targets unloaded. The parked parent preserves dictionary, roots, and
+lifecycle across return, caught exceptions, cancellation, and close.
+Broader fun qualification, code autoload, and the remaining homes are
 unfinished. Thread receive and probe park the original OS thread for the
-resident owner response, and apply preserves the pool permit and finalizer.
-Hosted Rust services still forward unread values to external channels. Linked
-lexical Rust functions and supported Rustler normal/dirty callbacks execute through the selected provider and module-load owners. General
-process-aware callback reentry is unfinished. General
-same-pid apply, parent publication across homes, and broader native statepoints
+resident owner response, and apply preserves the pool permit and
+finalizer. Hosted Rust services still forward unread values to external
+channels. Linked lexical Rust functions and supported Rustler normal/dirty
+callbacks execute through the selected provider and module-load owners.
+General process-aware callback reentry is unfinished. General same-pid
+apply, parent publication across homes, and broader native statepoints
 remain unfinished. Existing source already provides bounded native-mailbox
 detachment and rooted progress; reuse it before adding another preparation
 owner. The [C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) and
-[performance status](../perf/status.md) own attribution and measured standing.
+[performance status](../perf/status.md) own attribution and measured
+standing.
 
 ## Preserve semantics, reopen physical choices
 
