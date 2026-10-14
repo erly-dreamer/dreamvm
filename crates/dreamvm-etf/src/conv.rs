@@ -92,6 +92,7 @@ impl OwnedEtfVisitor {
         EtfError::OwnedTermProjection { reason }
     }
 
+    #[inline(always)]
     fn append(&mut self, value: OwnedEtfValue) -> Result<(), EtfError> {
         if let Some(frame) = self.frames.last_mut() {
             frame.append(value)
@@ -315,7 +316,6 @@ impl OwnedEtfVisitor {
 impl OwnedTermVisitor for OwnedEtfVisitor {
     type Error = EtfError;
 
-    #[inline]
     fn visit(&mut self, event: OwnedTermVisitEvent) -> Result<(), Self::Error> {
         match event {
             OwnedTermVisitEvent::BeginTuple { arity } => {
