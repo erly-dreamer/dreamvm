@@ -753,6 +753,15 @@ fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
             assert!(elements.iter().all(|frame| !matches!(frame, erly_etf::Term::Tuple(fields)
                 if fields[0] == erly_etf::Term::Atom(atom("dreamvm_native_apply")))));
         } else {assert_eq!(stack, erly_etf::Term::Nil);}
+        for (arity, info) in [(2, "none"), (3, "tail_cause")] {
+            let result = context.apply(atom("convergence_apply_exception"), atom("dynamic_raise_frame"), vec![small(arity)]).await.unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(atom("convergence_apply_exception")),
+                erly_etf::Term::Atom(atom("dynamic_raise_frame")),
+                erly_etf::Term::List {elements: vec![erly_etf::Term::Atom(atom("shown"))], tail: Box::new(erly_etf::Term::Nil)},
+                erly_etf::Term::Atom(atom(info)),
+            ]));
+        }
         let result = context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await.unwrap();
         assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(context.self_pid().to_erly()));
         done.send(()).unwrap();

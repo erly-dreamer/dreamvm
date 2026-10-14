@@ -21,7 +21,7 @@
 %%     malformed MFA and `undef` on a missing target
 %%   erts/emulator/beam/beam_emu.c      i_apply_fun / badfun / badarity
 -module(convergence_apply_exception).
--export([run/0, raise_error/0, raise_throw/0, raise_exit/0, ok_target/0]).
+-export([run/0, raise_error/0, raise_throw/0, raise_exit/0, ok_target/0, dynamic_raise_frame/1]).
 
 run() ->
     Mod = ?MODULE,
@@ -156,3 +156,24 @@ top([]) ->
     empty_stack;
 top([Frame | _]) ->
     Frame.
+
+%% A real surviving caller receives error/2,3 Args and EEP-54 information
+%% after the dynamic tail entry discards its own frame.
+dynamic_raise_frame(Arity) ->
+    try dynamic_raise_tail(Arity)
+    catch error:boom:Stack ->
+        [{Module, Function, Args, Location} | _] = Stack,
+        {Module, Function, Args, find_error_info(Location)}
+    end.
+
+dynamic_raise_tail(Arity) ->
+    {Fun, Args} = case Arity of
+        2 -> {fun erlang:error/2, [boom, [shown]]};
+        3 -> {fun erlang:error/3,
+            [boom, [shown], [{error_info, #{cause => tail_cause}}]]}
+    end,
+    erlang:apply(Fun, Args).
+
+find_error_info([{error_info, #{cause := Cause}} | _]) -> Cause;
+find_error_info([_ | Rest]) -> find_error_info(Rest);
+find_error_info([]) -> none.
