@@ -1,10 +1,10 @@
 {module, comparison_bif_sites}.
 
-{exports, [{bif_eq,2},{gc_bif_eq,2},{call_ext_eq,2},{bif_ne,2}]}.
+{exports, [{bif_eq,2},{gc_bif_eq,2},{call_ext_eq,2},{bif_ne,2},{exact_guard,2}]}.
 
 {attributes, []}.
 
-{labels, 9}.
+{labels, 12}.
 
 %% OTP normally lowers comparison expressions to the allocation-free `bif`
 %% opcode. Assemble the other legal native-dispatch sites explicitly so the
@@ -37,4 +37,17 @@
     {func_info,{atom,comparison_bif_sites},{atom,bif_ne},2}.
   {label,8}.
     {bif,'/=',{f,0},[{x,0},{x,1}],{x,0}}.
+    return.
+
+%% OTP folds a boolean-returning source guard back into a BIF, so retain its
+%% legal exact-equality guard site explicitly for continuation qualification.
+{function, exact_guard, 2, 10}.
+  {label,9}.
+    {func_info,{atom,comparison_bif_sites},{atom,exact_guard},2}.
+  {label,10}.
+    {test,is_eq_exact,{f,11},[{x,0},{x,1}]}.
+    {move,{atom,true},{x,0}}.
+    return.
+  {label,11}.
+    {move,{atom,false},{x,0}}.
     return.

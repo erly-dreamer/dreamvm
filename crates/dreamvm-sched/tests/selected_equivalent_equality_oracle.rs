@@ -594,3 +594,54 @@ fn compare_cases_match_pinned_otp() {
         "[true,false,false,true,true,true,true,false,true,true,true,true,true,true,true,true,true,true,false,true,true,true,true,true]\n{true,true,true}\n"
     );
 }
+
+#[cfg(feature = "test-observability")]
+#[test]
+fn selected_exact_guard_yields_and_charges_compound_comparison() {
+    const WIDTH: usize = 8_192;
+    let module = lower_fixture(SITE_FIXTURE);
+    assert!(
+        function_body(&module, "exact_guard", 2)
+            .iter()
+            .any(|instruction| { matches!(instruction, Instruction::IsEqExact { .. }) })
+    );
+    let mut scheduler =
+        Scheduler::new(AtomTable::default(), BifTable::new()).expect("qualified test VM clock");
+    let owner = scheduler
+        .activate_portable_module(Arc::new(module))
+        .unwrap();
+    let function = scheduler.atom_table().intern("exact_guard").unwrap();
+    let operand = EtfTerm::Tuple(vec![EtfTerm::Integer(1); WIDTH]);
+    let prepared = scheduler
+        .prepare_selected_direct_entry(function, &[operand.clone(), operand])
+        .expect("prepare two independent compound operands");
+    let entry = scheduler.spawn_activated_module(owner, prepared, SpawnOpts::default());
+    let mut reductions = 0;
+    let mut yielded = 0;
+    let mut observed = None;
+    for _ in 0..DRIVE_BUDGET {
+        reductions = scheduler
+            .test_with_resident(&entry, |process| process.reductions)
+            .unwrap_or(reductions);
+        match scheduler.run_one() {
+            RunResult::Yielded(pid) if pid == entry => yielded += 1,
+            RunResult::Exited(pid, SchedulerExitReason::Normal, value) if pid == entry => {
+                observed = Some(decode_bool(value));
+                break;
+            }
+            RunResult::Exception(pid, error) if pid == entry => {
+                panic!("selected exact guard raised: {error:?}")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(observed, Some(true));
+    assert!(
+        yielded > 0,
+        "compound guard yields its semantic continuation"
+    );
+    assert!(
+        reductions >= WIDTH as u64,
+        "compound guard accounts its logical pairs: {reductions}"
+    );
+}
