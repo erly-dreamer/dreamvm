@@ -76490,7 +76490,7 @@ impl ProcessKernel {
                     &heap_scope,
                     argument_count,
                 )
-                .ok_or(RustApplyAdmissionFailure::Arguments)?;
+                .ok_or(RustApplyAdmissionFailure::Resources)?;
                 if argument_count != 0 {
                     let plan = RootCountPlan::rust_host(process);
                     let authorities = RustHostResidentRootAuthorities {
@@ -76518,12 +76518,18 @@ impl ProcessKernel {
                                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
                                 },
                             ).map_err(|failure| match failure {
-                                ImportFailure::Inventory(_)
+                                ImportFailure::Inventory(crate::root_inventory::RootInventoryAdmissionError::Allocation)
                                 | ImportFailure::RootScratchAllocationFailure
                                 | ImportFailure::OwnedTerm(OwnedFailure::Storage) => {
                                     RustApplyAdmissionFailure::Resources
                                 },
-                                _ => RustApplyAdmissionFailure::Arguments,
+                                ImportFailure::Inventory(
+                                    crate::root_inventory::RootInventoryAdmissionError::Region { .. }
+                                    | crate::root_inventory::RootInventoryAdmissionError::Inventory(_)
+                                )
+                                | ImportFailure::TermDomain(_)
+                                | ImportFailure::OutputArity { .. } => RustApplyAdmissionFailure::Incident,
+                                ImportFailure::OwnedTerm(_) => RustApplyAdmissionFailure::Arguments,
                             })?;
                             let commit = installer.install_import_batch().map_err(|failure| {
                                 if failure.retirement_incident {
@@ -76550,7 +76556,7 @@ impl ProcessKernel {
                             }
                             Ok(())
                         })
-                        .ok_or(RustApplyAdmissionFailure::Arguments)??;
+                        .ok_or(RustApplyAdmissionFailure::Incident)??;
                 }
                 Ok(interp)
             })
