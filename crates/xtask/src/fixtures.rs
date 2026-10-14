@@ -1877,12 +1877,8 @@ fn escript_recipe_hash(recipe_dir: &Path) -> Result<String, String> {
         let entry = entry.map_err(|e| format!("reading recipe dir entry: {e}"))?;
         let path = entry.path();
         if path.is_file()
-            && !path
-                .extension()
-                .is_some_and(|extension| extension == "beam")
-            && !path
-                .file_name()
-                .is_some_and(|name| name == "erl_crash.dump")
+            && path.extension().is_none_or(|extension| extension != "beam")
+            && path.file_name().is_none_or(|name| name != "erl_crash.dump")
         {
             files.push(path);
         }
