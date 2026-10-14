@@ -56807,7 +56807,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         &mut self,
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
-        containment: PreparedRunningProcessBifContainment,
+        mut containment: PreparedRunningProcessBifContainment,
         completion: crate::run_loop::PendingActiveBeamCompletion,
     ) {
         let pending_trap = self.process_mut().pending_trap.take();
@@ -56825,6 +56825,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 parent.result.is_none(),
                 "one published effect selects one terminal"
             );
+            let incident = containment.terminal.holder_drop_panic.take();
             parent.result = Some(crate::task::ProcessApplySettlement::Terminal {
                 reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("system_limit")),
                 force_immediate: false,
@@ -56833,7 +56834,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     trap: pending_trap,
                 }),
                 completion,
-                incident: None,
+                incident,
             });
             self.process_mut().status = ProcessStatus::Waiting;
             return;
@@ -105340,6 +105341,118 @@ mod tests {
             );
             assert_eq!(drops.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn postpublication_parent_retires_trap_after_lease_and_keeps_first_incident() {
+        struct TrapDrop {
+            active: Arc<AtomicBool>,
+            observed_active: Arc<AtomicBool>,
+            drops: Arc<AtomicUsize>,
+            thread: std::thread::ThreadId,
+        }
+        impl Drop for TrapDrop {
+            fn drop(&mut self) {
+                self.observed_active
+                    .store(self.active.load(Ordering::SeqCst), Ordering::SeqCst);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(std::thread::current().id(), self.thread);
+                panic!("later trap destruction");
+            }
+        }
+        let mut scheduler =
+            crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
+                .unwrap();
+        scheduler.kernel.claim_resident_home().unwrap();
+        let beam = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(
+            "fairness_spawn_burst",
+        ))
+        .unwrap();
+        let portable =
+            dreamvm_ir::lower(&beam, scheduler.arc_environment().bifs.bif_table.as_ref()).unwrap();
+        let module = scheduler
+            .activate_portable_module(Arc::new(portable))
+            .unwrap();
+        let kernel = &mut scheduler.kernel;
+        let (probe, _, exits, drops) = root_admission_probe(false);
+        let pid = kernel
+            .admit_root_rust_host(
+                probe,
+                RootRustHostConfig::new(SpawnOpts::default(), "apply_terminal_retry"),
+            )
+            .unwrap();
+        assert!(kernel.host_attachments.begin_process_apply(&pid, 1));
+        let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+        lease
+            .process_mut()
+            .prepare_native_process_dictionary()
+            .unwrap();
+        let interp = lease.with_exact_resident(|_, heap| {
+            InterpreterProcess::new_in_term_scope(pid.clone(), heap)
+        });
+        lease.finish_parked();
+        let mut task = crate::Task::new(pid.clone(), interp, module);
+        task.try_prepare_terminal_cleanup().unwrap();
+        let (ack, mut completion) = dreamvm_node_substrate::ProcessApplyAck::channel();
+        kernel.enter_rust_apply(&pid, task, 1, false, ack).unwrap();
+        let active = Arc::new(AtomicBool::new(false));
+        let observed_active = Arc::new(AtomicBool::new(false));
+        let trap_drops = Arc::new(AtomicUsize::new(0));
+        let trap = TrapDrop {
+            active: active.clone(),
+            observed_active: observed_active.clone(),
+            drops: trap_drops.clone(),
+            thread: std::thread::current().id(),
+        };
+        active.store(true, Ordering::SeqCst);
+        kernel
+            .drive_next_beam(1, &std::sync::atomic::AtomicU64::new(0), |scope| {
+                let (task, mut heap, mut owner) = scope.into_parts();
+                let mut containment = owner
+                    .prepare_running_process_bif_postpublication_containment()
+                    .unwrap();
+                containment.terminal.holder_drop_panic =
+                    Some(Box::new("first publication incident"));
+                owner.process_mut().pending_trap = Some(Box::pin(async move {
+                    let _trap = trap;
+                    std::future::pending().await
+                }));
+                let completion = crate::run_loop::PendingActiveBeamCompletion::port_signal_exit(
+                    pid.clone(),
+                    OwnedTerm::portable_atom(erly_symbols::Atom::known("system_limit")),
+                );
+                owner.contain_running_process_bif_postpublication(
+                    task,
+                    &mut heap,
+                    containment,
+                    completion,
+                );
+                assert_eq!(trap_drops.load(Ordering::SeqCst), 0);
+            })
+            .unwrap()
+            .unwrap();
+        active.store(false, Ordering::SeqCst);
+        kernel.host_attachments.reject_next_apply_restore_for_test();
+        assert!(!kernel.restore_process_apply_parent(&pid));
+        assert_eq!(trap_drops.load(Ordering::SeqCst), 0);
+        let incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            kernel.restore_process_apply_parent(&pid);
+        }))
+        .expect_err("the original first incident survives complete owner retirement");
+        assert_eq!(
+            incident.downcast_ref::<&str>(),
+            Some(&"first publication incident")
+        );
+        assert_eq!(trap_drops.load(Ordering::SeqCst), 1);
+        assert!(!observed_active.load(Ordering::SeqCst));
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        assert!(!kernel.contains_resident(&pid));
+        assert!(matches!(
+            completion.try_recv().unwrap(),
+            Err(dreamvm_node_substrate::ProcessApplyError::Closed)
+        ));
     }
 
     #[test]

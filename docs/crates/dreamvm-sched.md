@@ -26,7 +26,13 @@ cleanup owner carries the existing completion through fanout refusal and
 Deferred service termination. Original exit and kill hooks run before a
 terminal Closed acknowledgement releases the suspended driver, so it cannot
 resume the call or convert orderly termination into lost-ack cancellation.
-External kill and close use the same original-home restoration.
+External kill and close use the same original-home restoration. Active fatal
+exits and postpublication BIF containment retain the same parent terminal,
+including explicit untrappable kill policy. A refused restoration keeps that
+policy through a competing orderly exit and admission retry. Unused admitted
+containment and pending trap futures retire independently outside the original
+heap lease, preserving the first publication or destruction incident. These
+paths fix the existing public termination contract rather than add an API.
 
 The original application parent distinguishes opaque Rust host custody from
 an actual Fiber boot task and its original trap future. The latter exposes
