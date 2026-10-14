@@ -1349,7 +1349,7 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_presence_does_not_bypass_an_uncommitted_module_nif_wrapper() {
+    fn loaded_wrapper_dispatch_does_not_activate_its_native_binding() {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
@@ -1379,12 +1379,12 @@ mod tests {
         );
         assert!(matches!(
             scheduler.request_module_autoload(&module, &caller(&scheduler, 3)),
-            AutoloadRequest::Parked
+            AutoloadRequest::Ready
         ));
     }
 
     #[test]
-    fn current_wrapper_without_a_native_binding_is_never_published_ready() {
+    fn current_wrapper_without_a_native_binding_is_published_as_bytecode() {
         let mut scheduler = Scheduler::new(
             dreamvm_atom_table::AtomTable::default(),
             dreamvm_bif_erlang::BifTable::new(),
@@ -1448,7 +1448,7 @@ mod tests {
             },
         );
 
-        assert!(!scheduler.env.modules.contains(&module));
+        assert!(scheduler.env.modules.contains(&module));
         assert!(matches!(
             scheduler
                 .env
@@ -1456,9 +1456,12 @@ mod tests {
                 .lock()
                 .unwrap()
                 .take_completion(&waiter),
-            Some((_, AutoloadCompletion::Failed(detail)))
-                if detail.contains("without a committed native binding")
+            Some((_, AutoloadCompletion::Loaded))
         ));
-        assert!(!scheduler.env.modules.contains(&module));
+        assert!(scheduler.env.modules.contains(&module));
+        assert_eq!(scheduler.env.code_server.lock().unwrap()
+            .module_nif_interception_ready(module.atom()), Some(false));
+        assert!(matches!(scheduler.request_module_autoload(&module, &waiter),
+            AutoloadRequest::Ready));
     }
 }
