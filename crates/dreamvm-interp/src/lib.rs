@@ -9574,6 +9574,129 @@ pub struct SelectedIntrospectExecutionSnapshot {
     pub lookup_value_pins: Vec<Option<usize>>,
 }
 
+/// Dictionary roles pinned from one process's original heap for introspection.
+#[doc(hidden)]
+pub struct SelectedIntrospectDictionarySnapshot {
+    pub dictionary: Vec<(usize, usize)>,
+    pub label_pin: Option<usize>,
+    pub lookup_value_pins: Vec<Option<usize>>,
+}
+
+/// Pin dictionary and label roles under their original process heap loan.
+///
+/// Every dictionary word must belong to `scope`'s original heap. Lookup key
+/// ordinals refer to the request pins already retained in `pins`; returned
+/// ordinals refer to that same vector. The caller retains these pins until
+/// building or abandoning the selected answer, without moving the heap.
+///
+/// # Errors
+/// Rejects a stale lookup pin or a dictionary role that cannot be qualified or
+/// pinned in the original heap, including allocation refusal.
+#[doc(hidden)]
+pub fn prepare_process_dictionary_introspection(
+    dictionary_words: &[(ExecutionWord, ExecutionWord)],
+    scope: &mut dreamvm_gc::ProcessTermScope<'_>,
+    parsed: &SelectedIntrospectParsedRequest,
+    pins: &mut Vec<dreamvm_term::RegionSetPinnedTerm>,
+    sensitive: bool,
+) -> Result<SelectedIntrospectDictionarySnapshot, ResidentStatelessBifFailure> {
+    let wants_dictionary = parsed.keys.iter().any(|key| {
+        matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "dictionary")
+    });
+    let wants_label = parsed.keys.iter().any(
+        |key| matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "label"),
+    );
+    let mut dictionary = Vec::new();
+    let mut label_pin = None;
+    if (!sensitive && wants_dictionary) || wants_label {
+        if !sensitive && wants_dictionary {
+            dictionary
+                .try_reserve_exact(dictionary_words.len())
+                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+        }
+        for (key, value) in dictionary_words {
+            let is_label = wants_label
+                && scope
+                    .with_term_ref(*key, |key| key.as_atom())
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .is_some_and(|key| key.as_str() == "$process_label");
+            let mut dictionary_value_ordinal = None;
+            if !sensitive && wants_dictionary {
+                let key_pin = scope
+                    .with_term_ref(*key, |key| key.pin())
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let value_pin = scope
+                    .with_term_ref(*value, |value| value.pin())
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                let key_ordinal = pins.len();
+                pins.push(key_pin);
+                let value_ordinal = pins.len();
+                pins.push(value_pin);
+                dictionary.push((key_ordinal, value_ordinal));
+                dictionary_value_ordinal = Some(value_ordinal);
+            }
+            if is_label {
+                let value_ordinal = match dictionary_value_ordinal {
+                    Some(ordinal) => ordinal,
+                    None => {
+                        let value_pin = scope
+                            .with_term_ref(*value, |value| value.pin())
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                        let ordinal = pins.len();
+                        pins.push(value_pin);
+                        ordinal
+                    }
+                };
+                label_pin = Some(value_ordinal);
+            }
+        }
+    }
+
+    let mut lookup_value_pins = Vec::new();
+    lookup_value_pins
+        .try_reserve_exact(parsed.keys.len())
+        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+    for key in &parsed.keys {
+        let SelectedIntrospectParsedKey::DictionaryLookup { key_pin, .. } = key else {
+            lookup_value_pins.push(None);
+            continue;
+        };
+        let mut selected = None;
+        if !sensitive {
+            let lookup = pins
+                .get(*key_pin)
+                .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
+            for (candidate, value) in dictionary_words {
+                let equal = scope
+                    .with_pinned_term_ref_pair(lookup, *candidate, |lookup, candidate| {
+                        lookup.equivalent_equal(&candidate)
+                    })
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                if equal {
+                    let pin = scope
+                        .with_term_ref(*value, |value| value.pin())
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
+                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
+                    selected = Some(pins.len());
+                    pins.push(pin);
+                    break;
+                }
+            }
+        }
+        lookup_value_pins.push(selected);
+    }
+    Ok(SelectedIntrospectDictionarySnapshot {
+        dictionary,
+        label_pin,
+        lookup_value_pins,
+    })
+}
+
 impl ResidentIntrospectSourcePartition<'_> {
     /// Publish one completely imported request role without allocation.
     pub fn publish(self, result: dreamvm_gc::ProcessBuiltTerm) {
@@ -50447,105 +50570,17 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             |function, arity| (Atom::known("init"), Atom::known(function), arity as u32),
         );
 
-        let wants_dictionary = parsed.keys.iter().any(|key| {
-            matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "dictionary")
-        });
-        let wants_label = parsed.keys.iter().any(|key| {
-            matches!(key, SelectedIntrospectParsedKey::Atom(name) if name.as_str() == "label")
-        });
-        let mut dictionary = Vec::new();
-        let mut label_pin = None;
-        if (!sensitive && wants_dictionary) || wants_label {
-            if !sensitive && wants_dictionary {
-                dictionary
-                    .try_reserve_exact(self.pdict.len())
-                    .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-            }
-            for (key, value) in &self.pdict {
-                let is_label = wants_label
-                    && scope
-                        .with_term_ref(*key, |key| key.as_atom())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                        .is_some_and(|key| key.as_str() == "$process_label");
-                let mut dictionary_value_ordinal = None;
-                if !sensitive && wants_dictionary {
-                    let key_pin = scope
-                        .with_term_ref(*key, |key| key.pin())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    let value_pin = scope
-                        .with_term_ref(*value, |value| value.pin())
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    let key_ordinal = pins.len();
-                    pins.push(key_pin);
-                    let value_ordinal = pins.len();
-                    pins.push(value_pin);
-                    dictionary.push((key_ordinal, value_ordinal));
-                    dictionary_value_ordinal = Some(value_ordinal);
-                }
-                if is_label {
-                    let value_ordinal = match dictionary_value_ordinal {
-                        Some(ordinal) => ordinal,
-                        None => {
-                            let value_pin = scope
-                                .with_term_ref(*value, |value| value.pin())
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                                .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                            let ordinal = pins.len();
-                            pins.push(value_pin);
-                            ordinal
-                        }
-                    };
-                    label_pin = Some(value_ordinal);
-                }
-            }
-        }
-
-        let mut lookup_value_pins = Vec::new();
-        lookup_value_pins
-            .try_reserve_exact(parsed.keys.len())
-            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-        for key in &parsed.keys {
-            let SelectedIntrospectParsedKey::DictionaryLookup { key_pin, .. } = key else {
-                lookup_value_pins.push(None);
-                continue;
-            };
-            let mut selected = None;
-            if !sensitive {
-                let lookup = pins
-                    .get(*key_pin)
-                    .ok_or(ResidentStatelessBifFailure::StaleRequest)?;
-                for (candidate, value) in &self.pdict {
-                    let equal = scope
-                        .with_pinned_term_ref_pair(lookup, *candidate, |lookup, candidate| {
-                            lookup.equivalent_equal(&candidate)
-                        })
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                        .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                    if equal {
-                        let pin = scope
-                            .with_term_ref(*value, |value| value.pin())
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
-                            .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
-                        selected = Some(pins.len());
-                        pins.push(pin);
-                        break;
-                    }
-                }
-            }
-            lookup_value_pins.push(selected);
-        }
+        let dictionary =
+            prepare_process_dictionary_introspection(&self.pdict, scope, parsed, pins, sensitive)?;
         Ok(SelectedIntrospectExecutionSnapshot {
             current,
             frames,
             backtrace,
             stack_size: self.y_top,
             catch_level: self.catch_stack.len(),
-            dictionary,
-            label_pin,
-            lookup_value_pins,
+            dictionary: dictionary.dictionary,
+            label_pin: dictionary.label_pin,
+            lookup_value_pins: dictionary.lookup_value_pins,
         })
     }
 

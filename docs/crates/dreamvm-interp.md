@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+Selected dictionary introspection shares one preparation helper between BEAM
+and native execution homes. It pins original dictionary words under the same
+heap scope and returns ordinals into the original transient pin vector. The
+caller keeps pins alive through answer construction; this seam adds no copied
+dictionary, independently rooted words, or alternate snapshot algorithm.
+
 The native-home dictionary seam moves the original dictionary Vec directly.
 The detached owner keeps its key/value words in the complete root inventory of
 the same original heap, including collection relocation. Installation requires
