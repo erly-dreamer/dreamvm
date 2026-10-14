@@ -370,7 +370,10 @@ impl IntegerBodyDraft {
         {
             return Err(Error::Publication);
         }
-        let parents = self.parent_schema().map_err(|_| Error::Binding)?;
+        let parents = self.parent_schema().map_err(|error| match error {
+            IntegerRecursionParentRejection::Allocation => Error::Allocation,
+            _ => Error::Binding,
+        })?;
         verify_integer_recursion_before_instruction_schema(
             &self.execution,
             &self.initialization,
@@ -718,7 +721,15 @@ pub(crate) fn lower_integer_body(
     let mut publication_sources = BTreeSet::new();
     let mut external_successors = BTreeSet::new();
     for (instruction, &ip) in instructions.iter().zip(source_ips) {
-        if sites.contains_key(&ip) && matches!(instruction, Instruction::CallExt { .. }) {
+        if sites.contains_key(&ip)
+            && matches!(
+                instruction,
+                Instruction::CallExt { .. }
+                    | Instruction::BsStartMatch3 { .. }
+                    | Instruction::BsStartMatch4 { .. }
+                    | Instruction::BsMatch { .. }
+            )
+        {
             let successor = ip
                 .checked_add(1)
                 .ok_or(RecursiveCallPublicationError::Offset)?;
@@ -757,6 +768,9 @@ pub(crate) fn lower_integer_body(
                 | Instruction::IsGe { .. }
                 | Instruction::IsLt { .. }
                 | Instruction::SelectVal { .. }
+                | Instruction::BsStartMatch3 { .. }
+                | Instruction::BsStartMatch4 { .. }
+                | Instruction::BsMatch { .. }
                 | Instruction::Move {
                     src: Operand::Literal(_),
                     ..
@@ -766,6 +780,14 @@ pub(crate) fn lower_integer_body(
         }
     }
     publication_sources.extend(external_successors.iter().copied());
+    for instruction in instructions {
+        if let Instruction::BsMatch { fail, .. } = instruction
+            && let Some(ip) = label_ips.get(fail)
+            && sites.contains_key(ip)
+        {
+            publication_sources.insert(*ip);
+        }
+    }
     // Internal backward branches can form an uncharged loop. The initial
     // integer product admits recursion only through the charged call/return
     // boundaries; a broader body requires independent bounded-step accounting.
@@ -835,7 +857,11 @@ pub(crate) fn lower_integer_body(
         tagged_words: instructions.iter().any(|instruction| {
             matches!(
                 instruction,
-                Instruction::CallExt { .. } | Instruction::CallExtOnly { .. }
+                Instruction::CallExt { .. }
+                    | Instruction::CallExtOnly { .. }
+                    | Instruction::BsStartMatch3 { .. }
+                    | Instruction::BsStartMatch4 { .. }
+                    | Instruction::BsMatch { .. }
             ) || matches!(instruction, Instruction::Move { src: Operand::Literal(value), .. }
                     if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Nil))
         }),
@@ -1125,18 +1151,25 @@ pub(crate) fn lower_integer_body(
             }
             Instruction::GcBif2 { bif, a, b, dst, .. }
             | Instruction::Bif2 { bif, a, b, dst, .. } => {
-                let subtract = match crate::compiler::inspection_integer_opcode(bif_table, *bif) {
-                    Some(crate::compiler::InspectionIntegerOpcode::Add) => false,
-                    Some(crate::compiler::InspectionIntegerOpcode::Sub) => true,
+                use crate::compiler::InspectionIntegerOpcode as Op;
+                let op = match crate::compiler::inspection_integer_opcode(bif_table, *bif) {
+                    Some(op @ (Op::Add | Op::Sub | Op::Band | Op::Bor | Op::Bxor)) => op,
                     _ => return Err(RecursiveCallPublicationError::UnsupportedIntegerBody),
                 };
-                let (check_lower, check_upper) = constant_arithmetic_checks(a, b, subtract);
+                let (check_lower, check_upper) = if matches!(op, Op::Band | Op::Bor | Op::Bxor) {
+                    (false, false)
+                } else {
+                    constant_arithmetic_checks(a, b, matches!(op, Op::Sub))
+                };
                 let a = small_operand(&mut builder, &variables, a, site, &mut pending_exits)?;
                 let b = small_operand(&mut builder, &variables, b, site, &mut pending_exits)?;
-                let value = if subtract {
-                    builder.ins().isub(a, b)
-                } else {
-                    builder.ins().iadd(a, b)
+                let value = match op {
+                    Op::Sub => builder.ins().isub(a, b),
+                    Op::Add => builder.ins().iadd(a, b),
+                    Op::Band => builder.ins().band(a, b),
+                    Op::Bor => builder.ins().bor(a, b),
+                    Op::Bxor => builder.ins().bxor(a, b),
+                    _ => unreachable!(),
                 };
                 // Two i61 operands cannot overflow i64 under addition/subtraction;
                 // their mathematical result still must fit the selected i61 tag.
@@ -1181,6 +1214,17 @@ pub(crate) fn lower_integer_body(
                 };
                 builder.def_var(register_variable(&variables, *dst)?, word);
                 jump_next(&mut builder, next)?;
+            }
+            Instruction::BsStartMatch3 { .. }
+            | Instruction::BsStartMatch4 { .. }
+            | Instruction::BsMatch { .. } => {
+                let handoff = exit_block(
+                    &mut builder,
+                    site,
+                    IntegerBodyExit::Deopt,
+                    &mut pending_exits,
+                )?;
+                builder.ins().jump(handoff, &[]);
             }
             Instruction::CallExt { .. } | Instruction::CallExtOnly { .. } => {
                 let cost = StandardCost::cost(instruction);
@@ -1482,7 +1526,12 @@ pub(crate) fn lower_integer_body(
     };
     draft
         .before_instruction_schema()
-        .map_err(|_| RecursiveCallPublicationError::Semantic)?;
+        .map_err(|error| match error {
+            IntegerRecursionBeforeInstructionRejection::Allocation => {
+                RecursiveCallPublicationError::Storage
+            }
+            _ => RecursiveCallPublicationError::Semantic,
+        })?;
     Ok(draft)
 }
 
@@ -1517,6 +1566,49 @@ pub(crate) fn validate_integer_instruction(
         | Instruction::Jump { .. }
         | Instruction::TestHeap { .. } => true,
         Instruction::Move { src, dst } => valid_word_operand(src) && valid_register(*dst),
+        Instruction::BsStartMatch3 {
+            src: Operand::Register(Register::X(src)),
+            dst: Register::X(dst),
+            ..
+        }
+        | Instruction::BsStartMatch4 {
+            src: Operand::Register(Register::X(src)),
+            dst: Register::X(dst),
+            ..
+        } => {
+            usize::from(*src) < INTEGER_RUNNING_X_WORDS
+                && usize::from(*dst) < INTEGER_RUNNING_X_WORDS
+        }
+        Instruction::BsMatch {
+            ctx: Operand::Register(Register::X(index)),
+            commands,
+            ..
+        } => {
+            usize::from(*index) < INTEGER_RUNNING_X_WORDS
+                && commands.iter().all(|command| match command {
+                    dreamvm_ir::BsMatchCommand::Integer {
+                        dst: Register::X(index),
+                        flags,
+                        size,
+                        unit,
+                        ..
+                    } => {
+                        usize::from(*index) < INTEGER_RUNNING_X_WORDS
+                            && !flags.signed
+                            && !flags.little
+                            && !flags.native
+                            && size
+                                .checked_mul(u64::from(*unit))
+                                .is_some_and(|bits| bits <= 60)
+                    }
+                    dreamvm_ir::BsMatchCommand::NeverMatches
+                    | dreamvm_ir::BsMatchCommand::EnsureAtLeast { .. }
+                    | dreamvm_ir::BsMatchCommand::EnsureExactly { .. }
+                    | dreamvm_ir::BsMatchCommand::Eq { .. }
+                    | dreamvm_ir::BsMatchCommand::Skip { .. } => true,
+                    _ => false,
+                })
+        }
         Instruction::Swap { a, b } => valid_register(*a) && valid_register(*b),
         Instruction::Allocate { stack_need, .. } | Instruction::AllocateHeap { stack_need, .. } => {
             usize::from(*stack_need) <= INTEGER_CURRENT_Y_WORDS
@@ -1541,8 +1633,19 @@ pub(crate) fn validate_integer_instruction(
                     Some(
                         crate::compiler::InspectionIntegerOpcode::Add
                             | crate::compiler::InspectionIntegerOpcode::Sub
+                            | crate::compiler::InspectionIntegerOpcode::Band
+                            | crate::compiler::InspectionIntegerOpcode::Bor
+                            | crate::compiler::InspectionIntegerOpcode::Bxor
                     )
                 )
+                && (!matches!(
+                    crate::compiler::inspection_integer_opcode(bif_table, *bif),
+                    Some(
+                        crate::compiler::InspectionIntegerOpcode::Band
+                            | crate::compiler::InspectionIntegerOpcode::Bor
+                            | crate::compiler::InspectionIntegerOpcode::Bxor
+                    )
+                ) || bif_table.selected_small_arithmetic_operator(*bif).is_some())
         }
         Instruction::SelectVal { src, cases, .. } => {
             valid_operand(src)

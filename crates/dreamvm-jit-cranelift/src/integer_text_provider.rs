@@ -74,7 +74,10 @@ impl PreparedIntegerTextArtifactBuild {
         })?;
         let (body, statepoints) = draft
             .into_context_and_statepoints()
-            .map_err(|_| Error::Statepoints)?;
+            .map_err(|error| match error {
+                dreamvm_native_statepoint::IntegerRecursionBeforeInstructionRejection::Allocation => Error::Allocation,
+                _ => Error::Statepoints,
+            })?;
         runtime.helper_abi = dreamvm_native_code::helper_abi_fingerprint();
         runtime.bif_abi =
             crate::static_catalog::static_bif_abi_fingerprint(bif_table).map_err(|_| Error::Key)?;

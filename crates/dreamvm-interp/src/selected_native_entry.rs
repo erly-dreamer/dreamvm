@@ -2523,8 +2523,13 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         callback: impl for<'reader, 'owner> FnOnce(NativeLocalCallReader<'reader, 'owner, P>) -> R,
     ) -> R {
         let process = &*self.process;
-        self.heap
-            .with_term_read_loan(|terms| callback(NativeLocalCallReader { process, terms }))
+        self.heap.with_term_read_loan(|terms| {
+            callback(NativeLocalCallReader {
+                process,
+                terms,
+                request: self.request,
+            })
+        })
     }
 
     /// Qualify current native slots against the original process heap.
@@ -2917,8 +2922,158 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
 pub struct NativeLocalCallReader<'reader, 'owner, P: SchedulingPolicy> {
     process: &'reader ProcessImpl<P>,
     terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
+    request: &'reader NativeLocalCallEntryRequest,
+}
+
+/// Prepared rootless register writes and exact successor of a scalar match.
+#[doc(hidden)]
+pub struct NativeBinaryStep {
+    /// Original instruction or failure-label coordinate to execute next.
+    pub successor: usize,
+    /// Canonical words prepared before committing the original match cursor.
+    pub writes: smallvec::SmallVec<[(Register, ProcessWord); INTEGER_RUNNING_X_WORDS]>,
 }
 impl<P: SchedulingPolicy> NativeLocalCallReader<'_, '_, P> {
+    /// Evaluate the original scalar bit-syntax operation without a build holder.
+    /// Creating a context, non-scalar outputs and unsupported commands decline
+    /// before any cursor or register update.
+    ///
+    /// # Errors
+    /// Rejects a foreign source or a word outside the original reader's owner.
+    #[doc(hidden)]
+    pub fn try_binary_operation(
+        &self,
+        source: InstructionSource,
+        bank: &[NativeIntegerSlot; INTEGER_RUNNING_X_WORDS],
+    ) -> Result<Option<NativeBinaryStep>, NativeLocalCallEntryRefusal> {
+        let owner = &self.request.owner;
+        let module = owner.module();
+        if source.function.module != module.semantic_identity() {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        let ip = source.offset.index();
+        let slot = |register: Register| match register {
+            Register::X(index) => bank.get(usize::from(index)).copied(),
+            Register::Y(_) => None,
+        };
+        let Some(instruction) = module.instructions.get(ip) else {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        };
+        match instruction {
+            Instruction::BsStartMatch3 {
+                src: Operand::Register(src),
+                dst,
+                ..
+            }
+            | Instruction::BsStartMatch4 {
+                src: Operand::Register(src),
+                dst,
+                ..
+            } => {
+                if !matches!(dst, Register::X(index) if usize::from(*index) < INTEGER_RUNNING_X_WORDS)
+                {
+                    return Ok(None);
+                }
+                let Some(input) = slot(*src) else {
+                    return Ok(None);
+                };
+                let word = self.word(input)?;
+                let reuse = self
+                    .terms
+                    .with_term_ref(word, |term| term.is_binary_match_context())
+                    .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+                    .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+                if !reuse {
+                    return Ok(None);
+                }
+                Ok(Some(NativeBinaryStep {
+                    successor: ip + 1,
+                    writes: smallvec::smallvec![(*dst, word)],
+                }))
+            }
+            Instruction::BsMatch {
+                fail,
+                ctx: Operand::Register(ctx),
+                commands,
+            } => {
+                let Some(input) = slot(*ctx) else {
+                    return Ok(None);
+                };
+                let word = self.word(input)?;
+                let mut destinations = smallvec::smallvec![*ctx];
+                for command in commands {
+                    match command {
+                        BsMatchCommand::Integer {
+                            dst: Register::X(index),
+                            flags,
+                            size,
+                            unit,
+                            ..
+                        } if usize::from(*index) < INTEGER_RUNNING_X_WORDS
+                            && !flags.signed
+                            && !flags.little
+                            && !flags.native
+                            && size
+                                .checked_mul(u64::from(*unit))
+                                .is_some_and(|bits| bits <= 60) =>
+                        {
+                            if destinations.len() == INTEGER_RUNNING_X_WORDS {
+                                return Ok(None);
+                            }
+                            destinations.push(Register::X(*index));
+                        }
+                        BsMatchCommand::NeverMatches
+                        | BsMatchCommand::EnsureAtLeast { .. }
+                        | BsMatchCommand::EnsureExactly { .. }
+                        | BsMatchCommand::Eq { .. }
+                        | BsMatchCommand::Skip { .. } => {}
+                        _ => return Ok(None),
+                    }
+                }
+                let argument_count = 1 + destinations.len();
+                let arguments = [word; INTEGER_RUNNING_X_WORDS + 1];
+                let answer = ResidentBinaryMatchAnswer {
+                    operation: ResidentBinaryMatchOperation::Match {
+                        instruction_ip: ip,
+                        opcode_debit: Some(0),
+                    },
+                    input_count: 1,
+                    destinations,
+                    cursor_update: None,
+                };
+                let mismatch = module.label_offsets.get(fail).copied();
+                self.terms.with_term_ref(word, |term| {
+                    term.with_scalar_binary_match_source(|view| {
+                        let Some(view) = view.filter(|view| view.has_original_context_cursor()) else {
+                            return Ok((None, None));
+                        };
+                        let evaluated = answer.evaluate_from_source(
+                            &arguments[..argument_count], &owner, ip, None, Some(view),
+                        ).map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        let Some(evaluated) = evaluated else {
+                            return Ok((mismatch.map(|successor| NativeBinaryStep {
+                                successor, writes: smallvec::SmallVec::new(),
+                            }), None));
+                        };
+                        let mut writes = smallvec::SmallVec::new();
+                        writes.push((*ctx, word));
+                        for (value, destination) in evaluated.values.iter().zip(answer.destinations.iter().skip(1)) {
+                            let dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) = value else {
+                                return Ok((None, None));
+                            };
+                            let result = dreamvm_term::execution_word_proof().small(*value)
+                                .map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                            writes.push((*destination, result));
+                        }
+                        Ok((Some(NativeBinaryStep { successor: ip + 1, writes }), Some(evaluated.source.bit_position())))
+                    })
+                }).map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Borrow the original VM epoch while this reader is live.
     pub fn code_epoch(&self) -> &AtomicU64 {
         self.process.code_load_epoch().as_atomic()

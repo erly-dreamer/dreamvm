@@ -2241,6 +2241,12 @@ impl NativeCodeService {
             Err(IntegerTextProviderError::Unsupported) => {
                 return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
             }
+            Err(IntegerTextProviderError::Lowering | IntegerTextProviderError::Statepoints) => {
+                // Immutable source and sealed-proof rejection cannot improve
+                // on the next call. Remember this exact head/generation through
+                // the existing refusal path rather than recompiling per call.
+                return NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions);
+            }
             Err(_) => return NativeTextRequest::Bypass(NativeTextTerminal::BackendRejected),
         };
         if prepared

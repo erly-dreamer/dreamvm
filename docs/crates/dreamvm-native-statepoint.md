@@ -1,5 +1,14 @@
 # dreamvm-native-statepoint
 
+The scalar bit-syntax spike retains unresolved internal context-type, frame-Y
+and live-prefix prerequisites in its owned IR and canonical fingerprint. An
+empty saved-parent inventory can defer only those command-local prerequisites
+to the before-instruction consumer. It makes no internal collector-statepoint
+claim. Actual returning local calls still require their exact emitted parent
+pushes; non-tail groups and other unresolved outcomes refuse. The interpreter
+checks the original context and prepares only Small results without allocation,
+or returns before the opcode. This boundary still needs production review.
+
 Layer: 7 (see `crates/xtask/src/main.rs::layer_map`)
 
 ## Purpose

@@ -191,12 +191,12 @@ mod selected_native_entry;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
 pub use selected_native_entry::{
-    NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
-    NativeLocalCallContextLoan, NativeLocalCallEntryMode, NativeLocalCallEntryProbe,
-    NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest, NativeLocalCallKind,
-    NativeLocalCallLoan, NativeLocalCallReader, NativeTermControlInvocationEscape,
-    NativeTermControlInvocationScope, NativeTermControlLoan, NativeTermControlResult,
-    NativeTermControlStep, NativeTermReturnRequest,
+    NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent,
+    NativeIntegerSlot, NativeLocalCallContextLoan, NativeLocalCallEntryMode,
+    NativeLocalCallEntryProbe, NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest,
+    NativeLocalCallKind, NativeLocalCallLoan, NativeLocalCallReader,
+    NativeTermControlInvocationEscape, NativeTermControlInvocationScope, NativeTermControlLoan,
+    NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
 };
 #[cfg(feature = "prepared-effect-loop-jit")]
 #[doc(hidden)]

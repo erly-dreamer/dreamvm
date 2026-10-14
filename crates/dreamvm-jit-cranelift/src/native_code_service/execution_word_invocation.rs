@@ -463,6 +463,9 @@ struct ScalarCall {
     cost: i32,
 }
 enum ProjectedCallOperation {
+    Binary {
+        source: dreamvm_ir::InstructionSource,
+    },
     Arithmetic {
         op: crate::compiler::InspectionIntegerOpcode,
         a: usize,
@@ -533,9 +536,41 @@ fn prepare_scalar_calls(
 ) -> Option<ScalarCalls> {
     let packet = binding.binding.artifact.as_ref()?.integer_packet()?;
     let epoch = lease.observed_code_epoch();
+    let module = binding
+        .binding
+        .generation
+        .as_ref()?
+        .admission
+        .as_ref()?
+        .module()
+        .module();
     let calls = lease.with_native_binding(|server, bifs| {
         let mut calls = Vec::new();
         for site in packet.sites() {
+            let ip = site.source().offset.index();
+            if matches!(
+                module.instructions.get(ip),
+                Some(
+                    Instruction::BsStartMatch3 { .. }
+                        | Instruction::BsStartMatch4 { .. }
+                        | Instruction::BsMatch { .. }
+                )
+            ) {
+                let successor = ip.checked_add(1)?;
+                // The emitter prepares these exact zero-debit reload targets
+                // as it already does for an external-call successor. A source
+                // marker has no cold exit and therefore no packet.sites row.
+                calls.try_reserve(1).ok()?;
+                calls.push(ScalarCall {
+                    source: ip,
+                    successor,
+                    operation: ProjectedCallOperation::Binary {
+                        source: site.source(),
+                    },
+                    cost: 0,
+                });
+                continue;
+            }
             let Some(action) = packet.external_call(site.source()) else {
                 continue;
             };
@@ -683,7 +718,7 @@ fn run<'store>(
         };
         continuation.external = Some(prepared);
     }
-    if external_calls && continuation.scalar_calls.is_none() {
+    if continuation.scalar_calls.is_none() {
         continuation.scalar_calls = prepare_scalar_calls(&mut lease, &continuation.binding);
     }
     let result = {
@@ -939,6 +974,26 @@ fn execute(
                     .iter()
                     .find(|call| call.source as u64 + 1 == source_selector)
             {
+                if let ProjectedCallOperation::Binary { source } = &call.operation {
+                    let mut bank = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+                    for (slot, word) in bank.iter_mut().zip(scratch.x) {
+                        *slot = decode(word)?;
+                    }
+                    if let Some(step) = reader
+                        .try_binary_operation(*source, &bank)
+                        .map_err(|_| ())?
+                    {
+                        for (register, word) in step.writes {
+                            let Register::X(index) = register else {
+                                return Err(());
+                            };
+                            scratch.x[usize::from(index)] =
+                                execution_word_proof().execution_bits(word);
+                        }
+                        scratch.metadata[2] = step.successor as u64 + 1;
+                        continue;
+                    }
+                }
                 let result = match &call.operation {
                     ProjectedCallOperation::Arithmetic { op, a, b } if reductions > call.cost => {
                         if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =

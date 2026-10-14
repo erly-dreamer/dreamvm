@@ -8,8 +8,9 @@
 use std::collections::HashSet;
 
 use dreamvm_ir::{
-    CallTarget, CompilerExecutionIr, ControlFlowEdgeKind, ExecutionAction, FrameState,
-    FrameTransfer, InstructionReachability, Register,
+    BsMatchProofGap, CallTarget, CompilerExecutionIr, ControlFlowEdgeKind, ExecutionAction,
+    FrameState, FrameTransfer, InstructionReachability, InternalSiteProofGap, Register,
+    UnresolvedOutcomeProof,
 };
 use thiserror::Error;
 
@@ -124,7 +125,27 @@ pub fn verify_integer_recursion_parent_schema<'execution>(
         .try_reserve_exact(emitted_actions.len())
         .map_err(|_| IntegerRecursionParentRejection::Allocation)?;
     for ir in execution {
-        if !ir.unresolved_outcomes().is_empty() {
+        // An empty parent inventory makes no internal collector-site claim.
+        // Keep the exact unresolved bit-syntax facts in the owned IR while the
+        // before-instruction consumer either runs a nonallocating scalar read
+        // or returns to bytecode before the operation. Non-tail parent groups
+        // and every other unresolved outcome retain the original refusal.
+        if ir.unresolved_outcomes().iter().any(|proof| {
+            !emitted_actions.is_empty()
+                || !matches!(
+                    proof,
+                    UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                        gap: BsMatchProofGap::SitePrerequisite {
+                            gap: InternalSiteProofGap::MatchContextTypeUnavailable
+                                | InternalSiteProofGap::WholeFrameYInitializationUnavailable
+                        },
+                        ..
+                    } | UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                        gap: BsMatchProofGap::LivePrefixInitializationUnproven { .. },
+                        ..
+                    }
+                )
+        }) {
             return Err(IntegerRecursionParentRejection::Semantic);
         }
         for node in ir.instructions() {

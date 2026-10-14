@@ -1,5 +1,12 @@
 # dreamvm-interp
 
+Scalar native bit-syntax handoffs reuse the original match-context evaluator
+under the invocation reader. Context type and backing bounds are checked before
+reading; all output words are prepared before the original term owner commits
+its cursor. Mismatch follows the exact loaded failure label without cursor
+mutation. Unsupported commands, context creation and non-scalar output keep
+ordinary before-instruction execution. The generated body has no binary address.
+
 Whole stopped-owner transfer preadmits forward and source-local inverse
 storage while the complete original interpreter inventory remains visitable.
 Withdrawal preserves every original field, operation nonce and progress stage.

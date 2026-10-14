@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+The scalar native match callback borrows the original qualified binary window.
+It returns only prepared owned words and an optional cursor, never a borrowed
+source. The term owner commits that cursor within the same source loan after
+all output preparation succeeds. Missing or rejected scalar completion leaves
+the original cursor unchanged. No descriptor or backing clone is needed.
+
 Opaque resident match contexts share one checked cursor position across their
 aliases, matching OTP's internal bit-syntax state. Position updates change only
 that scalar inside the original record; source edges, checked ends, descriptor

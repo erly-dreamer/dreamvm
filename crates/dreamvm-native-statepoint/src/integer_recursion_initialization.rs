@@ -221,6 +221,9 @@ fn prove_initialization(
                 | Instruction::SelectVal { .. }
                 | Instruction::Jump { .. }
                 | Instruction::TestHeap { .. }
+                | Instruction::BsStartMatch3 { .. }
+                | Instruction::BsStartMatch4 { .. }
+                | Instruction::BsMatch { .. }
         ) || (term_control
             && matches!(
                 opcode,

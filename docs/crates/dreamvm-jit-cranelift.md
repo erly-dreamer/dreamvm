@@ -1,5 +1,14 @@
 # dreamvm-jit-cranelift
 
+The scalar bit-syntax spike admits existing-context reuse and bounded
+unsigned big-endian Small extraction through before-instruction handoffs.
+Small `band`, `bor` and `bxor` use the existing tagged arithmetic path. The
+shared reader invokes the original match evaluator and prepares canonical
+outputs before committing the original cursor. Context creation, unsupported
+commands and non-scalar results retain ordinary bytecode. Zero-debit successor
+and failure-label reloads use the same source-bound mechanism as external
+projection. No generated binary pointer or independent parser is introduced.
+
 The selected integer body admits a singleton self-tail call through its
 existing charged member boundary. It retains the ordinary initialized-word,
 register, frame, debit, poll and publication checks; other local calls still

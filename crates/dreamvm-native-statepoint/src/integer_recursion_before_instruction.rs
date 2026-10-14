@@ -810,10 +810,44 @@ impl CanonicalIntegerEncoding {
         self.bytes(execution.function.function.as_str().as_bytes())?;
         self.word(u64::from(execution.function.arity));
         self.length(execution.instruction_range().end.index())?;
-        if !execution.unresolved_outcomes().is_empty() {
+        if term_consumption && !execution.unresolved_outcomes().is_empty() {
             return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
         }
-        self.word(0);
+        self.length(execution.unresolved_outcomes().len())?;
+        for proof in execution.unresolved_outcomes() {
+            let UnresolvedOutcomeProof::UnprovenBsMatchCommand {
+                instruction,
+                command,
+                remaining,
+                gap,
+            } = proof
+            else {
+                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+            };
+            self.word(1);
+            self.length(instruction.index())?;
+            self.word(u64::from(*command));
+            match remaining {
+                BsMatchRemainingProof::Unproven => self.word(0),
+                BsMatchRemainingProof::Ensured(bits) => {
+                    self.word(1);
+                    self.word(*bits);
+                }
+            }
+            match gap {
+                BsMatchProofGap::SitePrerequisite {
+                    gap: InternalSiteProofGap::MatchContextTypeUnavailable,
+                } => self.word(1),
+                BsMatchProofGap::SitePrerequisite {
+                    gap: InternalSiteProofGap::WholeFrameYInitializationUnavailable,
+                } => self.word(2),
+                BsMatchProofGap::LivePrefixInitializationUnproven { live } => {
+                    self.word(3);
+                    self.word(u64::from(*live));
+                }
+                _ => return Err(IntegerRecursionBeforeInstructionRejection::Semantic),
+            }
+        }
         self.length(execution.instructions().len())?;
         for node in execution.instructions() {
             self.source(node.source)?;
@@ -873,10 +907,26 @@ impl CanonicalIntegerEncoding {
             for action in node.actions() {
                 self.action(action)?;
             }
-            if !node.internal_subsites().is_empty() {
-                return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+            self.length(node.internal_subsites().len())?;
+            for facts in node.internal_subsites() {
+                if !matches!(
+                    facts.site().subsite(),
+                    InstructionSubsite::BsMatchCommand(_)
+                ) {
+                    return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+                }
+                self.source(facts.site().source())?;
+                self.subsite(facts.site().subsite())?;
+                self.frame(facts.pre_state().frame);
+                if facts.pre_state().active_handler.is_some() {
+                    return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
+                }
+                self.word(0);
+                self.length(facts.actions().len())?;
+                for action in facts.actions() {
+                    self.action(action)?;
+                }
             }
-            self.word(0);
         }
         Ok(())
     }
@@ -908,8 +958,12 @@ impl CanonicalIntegerEncoding {
                 self.word(0);
                 Ok(())
             }
-            dreamvm_ir::InstructionSubsite::BsMatchCommand(_)
-            | dreamvm_ir::InstructionSubsite::CatchEndStacktrace
+            dreamvm_ir::InstructionSubsite::BsMatchCommand(command) => {
+                self.word(1);
+                self.word(u64::from(command));
+                Ok(())
+            }
+            dreamvm_ir::InstructionSubsite::CatchEndStacktrace
             | dreamvm_ir::InstructionSubsite::CatchEndExitTuple => {
                 Err(IntegerRecursionBeforeInstructionRejection::Semantic)
             }
@@ -956,6 +1010,11 @@ impl CanonicalIntegerEncoding {
                 });
             }
             SemanticEffectKind::Heap(HeapEffect::Consume(kind)) => {
+                if !term_consumption && kind == HeapValueKind::Binary {
+                    self.word(6);
+                    self.word(3);
+                    return Ok(());
+                }
                 if !term_consumption {
                     return Err(IntegerRecursionBeforeInstructionRejection::Semantic);
                 }

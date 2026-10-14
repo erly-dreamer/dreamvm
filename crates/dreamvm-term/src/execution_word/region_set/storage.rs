@@ -15623,6 +15623,51 @@ impl RegionSetTermRef<'_> {
         self.with_published_source(|source| self.prepare_binary_match_source_in_source(source))
     }
 
+    /// Evaluate a scalar match against the original borrowed source and commit
+    /// its cursor only after the callback prepares every output.
+    ///
+    /// The callback cannot retain a source view. A missing cursor leaves the
+    /// original context unchanged, including after mismatch or scalar refusal.
+    ///
+    /// # Errors
+    /// Rejects malformed source storage or a cursor outside the checked context.
+    #[doc(hidden)]
+    pub fn with_scalar_binary_match_source<R>(
+        &self,
+        prepare: impl for<'source> FnOnce(
+            Option<ResidentBinaryMatchSource<'source>>,
+        )
+            -> Result<(R, Option<u64>), RegionSetTermProjectionRejection>,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        self.with_published_source(|source| {
+            let mut qualification = None;
+            let view = self.prepare_binary_match_source_with_window(source, &mut qualification)?;
+            let (result, position) = prepare(view)?;
+            if let Some(position) = position {
+                let (_, _, Some((_, end))) =
+                    qualification.ok_or(RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                if position > end {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                }
+                let DecodedExecutionWord::External(reference) = self
+                    .word
+                    .decode()
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?
+                else {
+                    return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+                };
+                let context = source
+                    .project_match_context((reference.owner_slot() - 1) as usize)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                context.bit_position.set(position);
+            }
+            Ok(result)
+        })
+    }
+
     fn prepare_binary_match_source_in_source(
         &self,
         source: &LiveB5Source<'_>,
