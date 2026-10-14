@@ -5329,7 +5329,7 @@ struct PreparedBulkCollisionSequence<K, V> {
 }
 
 impl<K, V> PreparedBulkCollisionSequence<K, V> {
-    fn prepare<E>(len: usize, _control: &mut BulkPrepareControl) -> Result<Self, OtpHamtError<E>> {
+    fn prepare<E>(len: usize, control: &mut BulkPrepareControl) -> Result<Self, OtpHamtError<E>> {
         if len < 2 {
             return Err(OtpHamtError::Invariant(
                 "bulk collision sequence requires at least two entries",
@@ -5343,14 +5343,14 @@ impl<K, V> PreparedBulkCollisionSequence<K, V> {
                 "bulk collision leaf partition is underfull",
             ));
         }
-        let mut leaf_groups = _control.reserve(leaf_count, "bulk collision leaf groups")?;
+        let mut leaf_groups = control.reserve(leaf_count, "bulk collision leaf groups")?;
         for group in 0..leaf_count {
-            leaf_groups.push(_control.reserve(
+            leaf_groups.push(control.reserve(
                 leaf_base + usize::from(group < leaf_remainder),
                 "bulk collision leaf entries",
             )?);
         }
-        let leaf_nodes = _control.reserve(leaf_count, "bulk collision leaf nodes")?;
+        let leaf_nodes = control.reserve(leaf_count, "bulk collision leaf nodes")?;
 
         let mut level_counts = [0usize; COLLISION_SEQUENCE_STACK_CAPACITY];
         let mut level_count = 0;
@@ -5366,7 +5366,7 @@ impl<K, V> PreparedBulkCollisionSequence<K, V> {
             level_count += 1;
             child_count = parent_count;
         }
-        let mut branch_levels = _control.reserve(level_count, "bulk collision branch levels")?;
+        let mut branch_levels = control.reserve(level_count, "bulk collision branch levels")?;
         for child_count in level_counts.into_iter().take(level_count) {
             let group_count = child_count.div_ceil(COLLISION_SEQUENCE_FANOUT);
             let base = child_count / group_count;
@@ -5376,16 +5376,16 @@ impl<K, V> PreparedBulkCollisionSequence<K, V> {
                     "bulk collision branch partition is underfull",
                 ));
             }
-            let mut groups = _control.reserve(group_count, "bulk collision branch groups")?;
+            let mut groups = control.reserve(group_count, "bulk collision branch groups")?;
             for group in 0..group_count {
-                groups.push(_control.reserve(
+                groups.push(control.reserve(
                     base + usize::from(group < remainder),
                     "bulk collision branch children",
                 )?);
             }
             branch_levels.push(PreparedBulkCollisionSequenceLevel {
                 groups,
-                nodes: _control.reserve(group_count, "bulk collision branch nodes")?,
+                nodes: control.reserve(group_count, "bulk collision branch nodes")?,
             });
         }
         Ok(Self {
