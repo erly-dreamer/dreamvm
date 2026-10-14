@@ -56,6 +56,12 @@ the payload, live trace label, and any missing receiver cold state are prepared
 fallibly. Rejection preserves the message, both save cursors, packed root and
 message counts, receiver token, and absent cold state.
 
+Demand-driven implementations use the hidden `take_message_owned` hook to
+arbitrate receive intent and cancellation around the existing bounded resident
+take. Async homes keep unrequested messages resident; committed results pass
+through the same receive-trace settlement before external delivery. Canceled
+preparation retires under owner service without touching the source message.
+
 Channel-backed implementations publish a generation-local pending-message
 tracker when they are spawned. Each forwarded envelope retains that count
 until the receiving body takes it or teardown drops it. This keeps queue limits

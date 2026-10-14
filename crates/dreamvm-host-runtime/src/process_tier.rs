@@ -489,18 +489,24 @@ enum TaskBridgeHome {
     Async {
         mailbox: Arc<AsyncMailbox>,
         selected: Option<u64>,
+        preparing: Option<u64>,
     },
-    Thread(Mutex<StdSender<PendingMessage<TaskBridgePayload>>>),
+    Thread {
+        sender: Mutex<StdSender<PendingMessage<TaskBridgePayload>>>,
+        pending: PendingMessageTracker,
+    },
 }
 
 struct TaskBridge {
     home: TaskBridgeHome,
-    pending: PendingMessageTracker,
 }
 
 impl RustProcess for TaskBridge {
     fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
-        Some(self.pending.clone())
+        match &self.home {
+            TaskBridgeHome::Async { .. } => None,
+            TaskBridgeHome::Thread { pending, .. } => Some(pending.clone()),
+        }
     }
 
     fn take_message_owned(
@@ -511,16 +517,26 @@ impl RustProcess for TaskBridge {
         Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
         dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
-        let TaskBridgeHome::Async { mailbox, selected } = &mut self.home else {
+        let TaskBridgeHome::Async {
+            mailbox,
+            selected,
+            preparing,
+        } = &mut self.home
+        else {
             return dreamvm_rust_process::take_native_message_with_residents(residents, pid);
         };
         let mut state = mailbox
             .state
             .lock()
             .expect("async receive endpoint poisoned");
-        let Some(request) = state.request.as_mut() else {
+        let generation = state.request.as_ref().map(|request| request.generation);
+        if preparing.is_some() && *preparing != generation {
             drop(state);
             residents.cancel_native_mailbox_receive(pid);
+            *preparing = None;
+            return Ok(None);
+        }
+        let Some(request) = state.request.as_mut() else {
             return Ok(None);
         };
         if request.result.is_some() || selected.is_some() {
@@ -528,9 +544,13 @@ impl RustProcess for TaskBridge {
         }
         let taken = dreamvm_rust_process::take_native_message_with_residents(residents, pid);
         match &taken {
-            Ok(Some(_)) => *selected = Some(request.generation),
+            Ok(Some(_)) => {
+                *selected = Some(request.generation);
+                *preparing = None;
+            }
             Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
-                request.claimed = true
+                request.claimed = true;
+                *preparing = Some(request.generation);
             }
             Ok(None)
                 if !request.claimed
@@ -553,10 +573,11 @@ impl RustProcess for TaskBridge {
     }
 
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
-        let pending = self.pending.track(msg);
         let (rejected, poisoned) = match &mut self.home {
-            TaskBridgeHome::Async { mailbox, selected } => {
-                let source = pending.into_inner();
+            TaskBridgeHome::Async {
+                mailbox, selected, ..
+            } => {
+                let source = msg;
                 let (retired, waker) = {
                     let mut state = mailbox
                         .state
@@ -583,10 +604,13 @@ impl RustProcess for TaskBridge {
                 }
                 (None, false)
             }
-            TaskBridgeHome::Thread(tx) => match tx.get_mut() {
-                Ok(tx) => (tx.send(pending).err().map(|error| error.0), false),
-                Err(_) => (Some(pending), true),
-            },
+            TaskBridgeHome::Thread { sender, pending } => {
+                let message = pending.track(msg);
+                match sender.get_mut() {
+                    Ok(sender) => (sender.send(message).err().map(|error| error.0), false),
+                    Err(_) => (Some(message), true),
+                }
+            }
         };
         if let Some(rejected) = rejected {
             retire_selected_task_bridge_payload(rejected.into_inner());
@@ -743,8 +767,8 @@ mod async_effect_cancellation_tests {
             home: TaskBridgeHome::Async {
                 mailbox: Arc::clone(&mailbox),
                 selected: Some(generation),
+                preparing: None,
             },
-            pending: PendingMessageTracker::new(),
         };
         // Ordinary owner dispatch publishes only after receive-trace settlement.
         bridge.handle_message_owned(OwnedTerm::portable_small(7).unwrap());
@@ -796,8 +820,8 @@ mod async_effect_cancellation_tests {
             home: TaskBridgeHome::Async {
                 mailbox: Arc::clone(&mailbox),
                 selected: Some(generation),
+                preparing: None,
             },
-            pending: PendingMessageTracker::new(),
         };
         bridge.handle_message_owned(OwnedTerm::portable_small(7).unwrap());
         assert!(next.as_mut().poll(&mut context).is_pending());
@@ -805,6 +829,87 @@ mod async_effect_cancellation_tests {
             bridge.home,
             TaskBridgeHome::Async { selected: None, .. }
         ));
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn canceled_bounded_detach_retires_before_a_new_receive_generation() {
+        std::thread::Builder::new()
+            .stack_size(dreamvm_sched::BEAM_INTERP_STACK_SIZE)
+            .spawn(|| {
+                let mut scheduler = dreamvm_sched::Scheduler::new(
+                    dreamvm_atom_table::AtomTable::default(),
+                    dreamvm_bif_erlang::BifTable::new(),
+                )
+                .expect("test scheduler");
+                let mailbox = Arc::new(AsyncMailbox::default());
+                let effects = RuntimeHostEffects::trusted(scheduler.host_op_sender());
+                let pid = scheduler
+                    .admit_root_rust_host(
+                        TaskBridge {
+                            home: TaskBridgeHome::Async {
+                                mailbox: Arc::clone(&mailbox),
+                                selected: None,
+                                preparing: None,
+                            },
+                        },
+                        dreamvm_sched::RootRustHostConfig::new(SpawnOpts::default(), "test-async"),
+                    )
+                    .expect("admit original async bridge");
+                assert!(
+                    scheduler
+                        .test_deliver_owned_message(&pid, OwnedTerm::portable_small(11).unwrap())
+                );
+                let mut context = Context::from_waker(Waker::noop());
+                let mut first = Box::pin(mailbox.receive(&effects, None, false));
+                assert!(first.as_mut().poll(&mut context).is_pending());
+                scheduler.run_one();
+                let original = scheduler
+                    .test_with_resident(&pid, |process| {
+                        process.resident_native_mailbox_detach_request()
+                    })
+                    .flatten()
+                    .expect("original bounded detach retains its source");
+                drop(first);
+                let mut next = Box::pin(mailbox.receive(&effects, None, false));
+                assert!(next.as_mut().poll(&mut context).is_pending());
+                scheduler.run_one();
+                let current = scheduler
+                    .test_with_resident(&pid, |process| {
+                        process.resident_native_mailbox_detach_request()
+                    })
+                    .flatten();
+                assert_ne!(
+                    current,
+                    Some(original),
+                    "new receive cannot inherit old candidate preparation"
+                );
+                assert_eq!(
+                    scheduler.test_with_resident(&pid, |process| process.pending_message_len()),
+                    Some(1)
+                );
+                let mut result = None;
+                for _ in 0..100 {
+                    scheduler.run_one();
+                    if let Poll::Ready(value) = next.as_mut().poll(&mut context) {
+                        result = Some(value.expect("bounded receive succeeds"));
+                        break;
+                    }
+                }
+                assert_eq!(
+                    result
+                        .expect("bounded receive completes")
+                        .as_portable_small(),
+                    Some(11)
+                );
+                assert_eq!(
+                    scheduler.test_with_resident(&pid, |process| process.pending_message_len()),
+                    Some(0)
+                );
+            })
+            .expect("spawn canonical scheduler stack")
+            .join()
+            .unwrap();
     }
 
     #[test]
@@ -3136,7 +3241,6 @@ pub(crate) fn async_spawn_factory(
     let plan = ChildPlan::new(
         opts,
         Box::new(move |admission, runtime_receiver| {
-            let pending = PendingMessageTracker::new();
             let mailbox = Arc::new(AsyncMailbox::default());
             let seat = seat_tier_bridge(
                 admission,
@@ -3144,8 +3248,8 @@ pub(crate) fn async_spawn_factory(
                     home: TaskBridgeHome::Async {
                         mailbox: Arc::clone(&mailbox),
                         selected: None,
+                        preparing: None,
                     },
-                    pending,
                 },
                 &registration,
                 trap_exit,
@@ -3281,8 +3385,10 @@ pub(crate) fn thread_spawn_factory(
             let seat = seat_tier_bridge(
                 admission,
                 TaskBridge {
-                    home: TaskBridgeHome::Thread(Mutex::new(inbound_tx)),
-                    pending,
+                    home: TaskBridgeHome::Thread {
+                        sender: Mutex::new(inbound_tx),
+                        pending,
+                    },
                 },
                 &registration,
                 trap_exit,

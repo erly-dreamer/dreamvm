@@ -443,7 +443,8 @@ sleep operations.
 runtime. Both feature modes configure the thread-home ceiling and shutdown
 deadline. Queue backstops are off by default, preserving OTP's unbounded
 behavior. When enabled, their process-owned counts follow deliveries through
-native process homes and hosted-service channels until the body receives them.
+the resident async inbox until owner commit, and thread or hosted-service
+channels until the body receives them.
 They are resilience bounds, not hostile-tenant isolation.
 
 Native-only startup passes `VmConfig`'s checked process ceiling and compact
@@ -822,19 +823,25 @@ Restart and dynamic-child factories repeat that check for every fresh
 VM defaults and process-local pending-work limits compose by taking the lower
 finite threshold for messages and signals. A supervised replacement reapplies
 the local value with fresh generation-local accounting.
-Async and thread contexts provide `try_recv` for nonblocking drains and report
-empty and closed mailboxes separately. Fibers provide `try_recv` with no closed
-state because their mailbox is owned directly by the VM process.
-In the selected term-kernel composition, the VM mailbox hands one exact
-`OwnedTerm` to the async or thread bridge. The first receive that dequeues it
-also settles the process's pending-message count, then completes semantic
-classification synchronously in bounded positive work slices. The classifier
-retains its one source and workspace through cursor-capacity or storage
-refusal; it does not detach, reconstruct, or reclassify the message. Timeout
-and cancellation therefore apply only while a receive is waiting on the
-bridge channel. After dequeue, the same call returns the completed delivery or
-terminates that process with a contained `rust_panic` reason when an internal
-ownership invariant fails.
+Async contexts expose `probe().await` for exact inspection at an owner turn;
+thread contexts retain immediate `try_recv`. Both distinguish empty from closed.
+Fibers provide `try_recv` without a closed state because their mailbox is
+owned directly by the VM process.
+
+Async unread mail remains in the resident inbox. One endpoint intent admits
+bounded `ResidentNativeMailboxDetachSession` progress. Cancellation and take
+arbitrate under its mutex; no decoder or user body runs there. Cancel before
+commit preserves the source and prompts owner cleanup without needing the user
+future to be polled again. Cancel after commit discards the independently owned
+completion. Receive-trace settlement still precedes delivery, and an abandoned
+traced result cannot satisfy a newer request generation. Close wakes waits and
+retains independently owned committed results until their consumer retires them.
+
+Thread receives still dequeue a bridge envelope. Both homes classify their
+owned result synchronously in bounded positive work slices after all resident
+borrows end. The classifier retains its source and workspace through cursor
+capacity or storage refusal without reconstructing or reclassifying it. An
+internal ownership invariant fails through the body's contained panic terminal.
 
 Every home also exposes a VM-scoped resource-owner capability through
 `resource_owner()`. Pass it to `Resource::new_owned` or `track_owner` when a

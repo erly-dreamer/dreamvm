@@ -425,9 +425,12 @@ already expose several refs and need to wait for whichever completes first.
 Async and thread process homes use `recv_timeout`. Both distinguish an empty
 deadline from a closed process mailbox through `RecvTimeout`.
 
-Async and thread contexts also provide `try_recv` for a nonblocking mailbox
-poll. It returns `TryRecvError::Empty` when nothing is queued and
-`TryRecvError::Closed` when the VM-side process has been torn down. Fibers use
+Async contexts provide `probe().await` for inspection at the resident owner's
+mailbox cutoff. It awaits owner service but does not wait for another arrival.
+Thread contexts retain immediate `try_recv`. Both return `TryRecvError::Empty`
+when no eligible mail is queued and `TryRecvError::Closed` after process teardown.
+Dropping an async receive before owner commit preserves unread mail; dropping
+after commit discards the delivery, including a concurrent `select!` winner. Fibers use
 `Fiber::try_recv`, which returns `None` for an empty mailbox and cannot observe
 a separate channel-close state. Use these methods to drain work that is already
 queued, not to busy-poll for future messages. The [process

@@ -144,7 +144,7 @@ fn process_summary_keeps_unread_async_messages_in_resident_mailbox() {
             .summary_blocking()
             .expect("scheduler answers")
             .expect("process remains alive");
-        if summary.pending_message_count == 0 && summary.message_queue_len == 2 {
+        if summary.pending_message_count == 2 && summary.message_queue_len == 2 {
             break;
         }
         assert!(
@@ -239,7 +239,7 @@ fn async_process_pending_limit_exits_owner_with_typed_reason() {
             .summary_blocking()
             .expect("scheduler answers")
             .expect("target remains live below the cap");
-        if summary.pending_message_count == 0 && summary.message_queue_len == 1 {
+        if summary.pending_message_count == 1 && summary.message_queue_len == 1 {
             break;
         }
         assert!(
@@ -1289,4 +1289,46 @@ mod native_terminal_reply {
         assert_eq!(tag.as_str(), "rust_panic");
         assert_eq!(message, "termination callback failed");
     }
+}
+
+#[cfg(feature = "beam")]
+#[test]
+fn panicking_receive_hook_exits_its_owner_without_unwinding_scheduler() {
+    struct PanickingReceive;
+    impl dreamvm_rust_process::RustProcess for PanickingReceive {
+        fn take_message_owned(
+            &mut self,
+            _residents: &mut dreamvm_process::ResidentOps<'_>,
+            _pid: &DreamPid,
+        ) -> Result<
+            Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
+            dreamvm_process::ResidentNativeMailboxTakeFailure,
+        > {
+            panic!("receive hook fixture");
+        }
+        fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+            panic!("a failed receive cannot dispatch a message");
+        }
+    }
+    let mut scheduler =
+        common::scheduler_on_node(AtomTable::default(), BifTable::new(), Some(NODE));
+    let pid = scheduler
+        .admit_root_rust_host(
+            PanickingReceive,
+            dreamvm_sched::RootRustHostConfig::new(
+                dreamvm_process::SpawnOpts::default(),
+                "panicking-receive",
+            ),
+        )
+        .expect("admit host");
+    for _ in 0..100 {
+        scheduler.run_one();
+        if !scheduler.test_contains_resident(&pid) {
+            break;
+        }
+    }
+    assert!(
+        !scheduler.test_contains_resident(&pid),
+        "contained receive panic removes only its owner"
+    );
 }

@@ -327,12 +327,33 @@ impl<T: RustProcess> RustProcessHost<T> {
                 ),
             };
         }
-        let taken = self
-            .resource
-            .with_value_mut(|implementation: &mut T| {
-                implementation.take_message_owned(residents, &self.pid)
-            })
-            .expect("an open host retains its receive implementation");
+        let taken = {
+            let _caught = dreamvm_resources::CaughtDispatch::new();
+            std::panic::catch_unwind(AssertUnwindSafe(|| {
+                self.resource.with_value_mut(|implementation: &mut T| {
+                    implementation.take_message_owned(residents, &self.pid)
+                })
+            }))
+        };
+        let taken = match taken {
+            Ok(Ok(taken)) => taken,
+            Ok(Err(_closed)) => {
+                return (
+                    Vec::new(),
+                    0,
+                    None,
+                    SelectedRustProcessDriveStop::Fatal(RustHostFatalExit::Closed),
+                );
+            }
+            Err(payload) => {
+                return (
+                    Vec::new(),
+                    0,
+                    None,
+                    SelectedRustProcessDriveStop::Fatal(self.exit_on_panic_selected(&*payload)),
+                );
+            }
+        };
         let (message, token) = match taken {
             Ok(Some(message)) => message,
             Ok(None) => {
