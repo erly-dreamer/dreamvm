@@ -3745,12 +3745,9 @@ mod selected_proc_route_tests {
             before_flags
         );
         sessions.2 = revision;
-        assert_eq!(
-            sessions
-                .prepare_selected_link_trace_source_clear(&tracee, &inheritance)
-                .unwrap(),
-            ()
-        );
+        sessions
+            .prepare_selected_link_trace_source_clear(&tracee, &inheritance)
+            .unwrap();
         assert_eq!(
             sessions.commit_selected_link_trace_source(&tracee, &inheritance),
             TRACE_PROCS
