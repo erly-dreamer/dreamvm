@@ -4277,13 +4277,34 @@ impl OnLoadCoordinatorTerminalEffect {
     }
 }
 
-/// Parked original Rust continuation and its one detached terminal.
-pub(crate) struct RustApplyParent {
-    pub(crate) home: crate::host_attachment::ParkedRustHome,
-    pub(crate) generation: u64,
+/// Original execution home retained while an ordinary BEAM child runs.
+/// A fiber retains its actual boot task and original-thread trap future.
+pub(crate) enum ProcessApplyHome {
+    Rust {
+        home: crate::host_attachment::ParkedRustHome,
+        generation: u64,
+        ack: dreamvm_node_substrate::ProcessApplyAck,
+    },
+    Fiber {
+        boot: crate::resident_store::BeamTaskOwner,
+        future: dreamvm_error::TrapFuture,
+    },
+}
+
+/// One original continuation and its detached application terminal.
+pub(crate) struct ProcessApplyParent {
+    pub(crate) home: ProcessApplyHome,
     pub(crate) caught: bool,
-    pub(crate) ack: dreamvm_node_substrate::ProcessApplyAck,
     pub(crate) result: Option<dreamvm_node_substrate::ProcessApplyResult>,
+}
+
+impl ProcessApplyParent {
+    pub(crate) fn rust_home_key(&self) -> Option<crate::host_attachment::HostAttachmentKey> {
+        match &self.home {
+            ProcessApplyHome::Rust { home, .. } => Some(home.key()),
+            ProcessApplyHome::Fiber { .. } => None,
+        }
+    }
 }
 
 /// Per-process execution state co-owned by a resident body.
@@ -4374,7 +4395,7 @@ pub struct Task<P: SchedulingPolicy> {
     pub(crate) pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     pub(crate) parked_native_callers:
         Vec<crate::selected_native_execution::NativeExternalCallerControl>,
-    pub(crate) rust_apply_parent: Option<Box<[RustApplyParent; 1]>>,
+    pub(crate) process_apply_parent: Option<Box<[ProcessApplyParent; 1]>>,
 }
 
 const _: [(); core::mem::size_of::<usize>()] =
@@ -4385,6 +4406,8 @@ const _: [(); core::mem::size_of::<usize>()] =
 pub(crate) struct TaskGcRootParts<'roots, P: SchedulingPolicy> {
     /// Interpreter-owned execution roots.
     pub(crate) interp: &'roots mut ProcessImpl<P>,
+    /// Complete original interpreter bank parked by a fiber application.
+    pub(crate) parked_interp: Option<&'roots mut ProcessImpl<crate::LatencyPolicy>>,
     /// Proof that the remaining task fields are identity or metadata only.
     pub(crate) detached: TaskDetachedRootAuthority,
 }
@@ -4439,8 +4462,16 @@ impl<P: SchedulingPolicy> Task<P> {
             lexical_semantic_workspace: None,
             pending_native_execution: None,
             parked_native_callers: Vec::new(),
-            rust_apply_parent: None,
+            process_apply_parent: None,
         }
+    }
+
+    /// Original boot bank retained by an active fiber application.
+    pub(crate) fn parked_fiber_interpreter(&self) -> Option<&ProcessImpl<crate::LatencyPolicy>> {
+        self.process_apply_parent.as_ref().and_then(|parent| match &parent[0].home {
+            ProcessApplyHome::Fiber {boot, ..} => Some(&boot.interp),
+            ProcessApplyHome::Rust {..} => None,
+        })
     }
 
     /// Split this task at the scheduler's process-GC ownership seam.
@@ -4472,14 +4503,35 @@ impl<P: SchedulingPolicy> Task<P> {
             lexical_semantic_workspace,
             pending_native_execution,
             parked_native_callers,
-            rust_apply_parent,
+            process_apply_parent,
         } = self;
         let _: &Option<Box<dyn crate::SelectedNativeContinuation>> = pending_native_execution;
         let _: &Vec<crate::selected_native_execution::NativeExternalCallerControl> =
             parked_native_callers;
-        // Native parent custody and completion retain independent owned
-        // values. No parent field addresses this resident heap.
-        let _: &Option<Box<[RustApplyParent; 1]>> = rust_apply_parent;
+        let parked_home = process_apply_parent.as_mut().map(|parent| {
+            let ProcessApplyParent {home, caught, result} = &mut parent[0];
+            let _: &bool = caught;
+            let _: &Option<dreamvm_node_substrate::ProcessApplyResult> = result;
+            home
+        });
+        let parked_interp = match parked_home {
+            Some(ProcessApplyHome::Fiber { boot, future }) => {
+                // The trap owns detached native values. The actual original
+                // bank is separately exposed to the complete root schema.
+                let _: &dreamvm_error::TrapFuture = future;
+                let parts = boot.split_gc_roots();
+                assert!(parts.parked_interp.is_none(), "a boot continuation has no applied child");
+                parts.detached.retain();
+                Some(parts.interp)
+            }
+            Some(ProcessApplyHome::Rust { home, generation, ack }) => {
+                let _: &crate::host_attachment::ParkedRustHome = home;
+                let _: &u64 = generation;
+                let _: &dreamvm_node_substrate::ProcessApplyAck = ack;
+                None
+            }
+            None => None,
+        };
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
@@ -4504,6 +4556,7 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Option<Box<[PreparedLexicalSemanticWorkspace; 1]>> = lexical_semantic_workspace;
         TaskGcRootParts {
             interp,
+            parked_interp,
             detached: TaskDetachedRootAuthority { _private: () },
         }
     }
@@ -6210,7 +6263,7 @@ impl<P: SchedulingPolicy> Task<P> {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<TaskOwnerTransferStorage<P>, TaskHolderRefusal> {
         assert!(
-            self.rust_apply_parent.is_none(),
+            self.process_apply_parent.is_none(),
             "native apply custody stays in its original resident"
         );
         let interp = self.interp.prepare_owner_transfer_storage(scope, lease)?;
@@ -6250,7 +6303,7 @@ impl<P: SchedulingPolicy> Task<P> {
         storage: TaskOwnerTransferStorage<P>,
     ) -> (TaskOwnerTransfer<P>, TaskOwnerRollbackStorage<P>) {
         assert!(
-            self.rust_apply_parent.is_none(),
+            self.process_apply_parent.is_none(),
             "only a transferable ordinary Task enters the owner flight"
         );
         let Self {
@@ -6271,7 +6324,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
-            rust_apply_parent: _,
+            process_apply_parent: _,
         } = self;
         let (interp, inverse_interp) = interp.into_prepared_owner_transfer(storage.interp);
         let (workspace, inverse_workspace) = match (lexical_semantic_workspace, storage.workspace) {
@@ -6374,7 +6427,7 @@ impl TaskOwnerMetadata {
         let pending_fiber_receive =
             pending_fiber_receive.map(|flight| flight.restore(&mut receive));
         Task {
-            rust_apply_parent: None,
+            process_apply_parent: None,
             interp,
             lexical_semantic_workspace,
             pid,
@@ -6711,8 +6764,7 @@ impl Task<crate::LatencyPolicy> {
                 plan: crate::root_inventory::RootCountPlan::hibernate(
                     process,
                     &self.interp,
-                    continuation,
-                ),
+                    continuation, self.parked_fiber_interpreter(), ),
             };
         }
         let saved = self
@@ -6735,8 +6787,7 @@ impl Task<crate::LatencyPolicy> {
                 process,
                 &self.interp,
                 x_extent,
-                y_extent,
-            ),
+                y_extent, self.parked_fiber_interpreter(), ),
         }
     }
 }

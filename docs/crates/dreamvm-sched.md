@@ -18,6 +18,18 @@ such as badfun and badarity and disappears after a successful tail entry.
 The root-free entry marker applies only the initial loaded-target policy;
 ordinary called-body code loading remains unchanged.
 
+The original application parent distinguishes opaque Rust host custody from
+an actual Fiber boot task and its original trap future. The latter exposes
+its original interpreter bank through `TaskGcRootParts`. Running and hibernate
+count plans include that bank before capacity and work admission, using the
+same interpreter role categories and complete suspended extents. Mutable
+inventory visits retain the original words after child slots, preserving
+child-local category ordinals. The parked bootstrap carries no pending
+semantic postcollection operation. Every applied parent prevents migration
+before extraction, so its coroutine remains on the original scheduler thread.
+The Fiber consumer activates only with its coordinated seating and return cut;
+the boot bank's existing storage cost remains separate unfinished work.
+
 System-monitor events borrow the current-home host-effect sender already
 captured by the original active resident drive. Emission activates the
 original ingress flag before enqueue. Ordinary slots construct no second

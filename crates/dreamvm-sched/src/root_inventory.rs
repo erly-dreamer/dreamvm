@@ -384,6 +384,7 @@ impl StoreZeroRoots<'_> {
 
 struct InterpreterZeroRoots<'roots> {
     public_call: PublicCallRootAuthority,
+    parked_public_call: Option<PublicCallRootAuthority>,
     task: &'roots TaskDetachedRootAuthority,
     native_owner: TaskNativeOwnerAuthority<'roots>,
 }
@@ -505,6 +506,7 @@ impl<'roots> InterpreterZeroRoots<'roots> {
         let public_call = authorities.into_public_call();
         Self {
             public_call,
+            parked_public_call: None,
             task,
             native_owner,
         }
@@ -598,6 +600,7 @@ impl RetainedZeroRoots<'_> {
             ExecutionZeroRoots::Interpreter(zero) => {
                 let InterpreterZeroRoots {
                     public_call,
+                    parked_public_call,
                     task,
                     native_owner,
                 } = zero;
@@ -605,6 +608,7 @@ impl RetainedZeroRoots<'_> {
                 let _: &&TaskDetachedRootAuthority = task;
                 let _: &TaskNativeOwnerAuthority<'_> = native_owner;
                 public_call.retain();
+                if let Some(parked) = parked_public_call { parked.retain(); }
                 task.retain();
                 native_owner.retain();
                 categories.insert(RootCategory::PublicCall);
@@ -641,17 +645,20 @@ impl RetainedZeroRoots<'_> {
 enum ExecutionRoots<'roots> {
     Running {
         interp: &'roots mut InterpreterProcess,
+        parked: Option<&'roots mut InterpreterProcess>,
         x_extent: usize,
         y_extent: usize,
         zero: InterpreterZeroRoots<'roots>,
     },
     Hibernate0 {
         interp: &'roots mut InterpreterProcess,
+        parked: Option<&'roots mut InterpreterProcess>,
         continuation: HibernateContinuation,
         zero: InterpreterZeroRoots<'roots>,
     },
     Hibernate3 {
         interp: &'roots mut InterpreterProcess,
+        parked: Option<&'roots mut InterpreterProcess>,
         continuation: HibernateContinuation,
         arity: usize,
         zero: InterpreterZeroRoots<'roots>,
@@ -681,16 +688,20 @@ impl<'roots> RootScope<'roots> {
         y_extent: usize,
         table: BeamResidentRootAuthorities<'roots>,
     ) -> Self {
-        let zero = InterpreterZeroRoots::new(
+        let mut zero = InterpreterZeroRoots::new(
             task.interp.gc_root_authorities(),
             &task.detached,
             native_owner,
         );
+        zero.parked_public_call = task.parked_interp.as_ref()
+            .map(|bank| bank.gc_root_authorities().into_public_call());
+        let parked = task.parked_interp.take();
         let interp = &mut *task.interp;
         Self {
             process: split_process(process),
             execution: ExecutionRoots::Running {
                 interp,
+            parked,
                 x_extent,
                 y_extent,
                 zero,
@@ -706,20 +717,25 @@ impl<'roots> RootScope<'roots> {
         continuation: HibernateContinuation,
         table: BeamResidentRootAuthorities<'roots>,
     ) -> Self {
-        let zero = InterpreterZeroRoots::new(
+        let mut zero = InterpreterZeroRoots::new(
             task.interp.gc_root_authorities(),
             &task.detached,
             native_owner,
         );
+        zero.parked_public_call = task.parked_interp.as_ref()
+            .map(|bank| bank.gc_root_authorities().into_public_call());
+        let parked = task.parked_interp.take();
         let interp = &mut *task.interp;
         let execution = match continuation {
             HibernateContinuation::ResumeCaller { .. } => ExecutionRoots::Hibernate0 {
                 interp,
+            parked,
                 continuation,
                 zero,
             },
             HibernateContinuation::ResumeMfa { arity, .. } => ExecutionRoots::Hibernate3 {
                 interp,
+            parked,
                 continuation,
                 arity,
                 zero,
@@ -975,8 +991,9 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         x_extent: usize,
         y_extent: usize,
+        parked: Option<&InterpreterProcess>,
     ) -> Self {
-        Self::running_with_admission::<false>(process, interp, x_extent, y_extent)
+        Self::running_with_admission::<false>(process, interp, x_extent, y_extent, parked)
     }
 
     fn running_with_admission<const HEAP_BEARING_ONLY: bool>(
@@ -984,12 +1001,18 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         x_extent: usize,
         y_extent: usize,
+        parked: Option<&InterpreterProcess>,
     ) -> Self {
         let mut plan = Self::new(RootLifecycle::Running, x_extent, y_extent);
         plan.count_execution::<HEAP_BEARING_ONLY>(
             interp,
             ExecutionLifecycle::Running { x_extent, y_extent },
         );
+        if let Some(parked) = parked {
+            let (x_extent, y_extent) = parked.suspended_execution_root_extents();
+            plan.count_execution::<HEAP_BEARING_ONLY>(parked,
+                ExecutionLifecycle::Running {x_extent, y_extent});
+        }
         plan.count_process(process);
         plan
     }
@@ -998,14 +1021,16 @@ impl RootCountPlan {
         process: &Process,
         interp: &InterpreterProcess,
         continuation: HibernateContinuation,
+        parked: Option<&InterpreterProcess>,
     ) -> Self {
-        Self::hibernate_with_admission::<false>(process, interp, continuation)
+        Self::hibernate_with_admission::<false>(process, interp, continuation, parked)
     }
 
     fn hibernate_with_admission<const HEAP_BEARING_ONLY: bool>(
         process: &Process,
         interp: &InterpreterProcess,
         continuation: HibernateContinuation,
+        parked: Option<&InterpreterProcess>,
     ) -> Self {
         let (lifecycle, execution, x_extent, y_extent) = match continuation {
             HibernateContinuation::ResumeCaller { .. } => (
@@ -1023,6 +1048,11 @@ impl RootCountPlan {
         };
         let mut plan = Self::new(lifecycle, x_extent, y_extent);
         plan.count_execution::<HEAP_BEARING_ONLY>(interp, execution);
+        if let Some(parked) = parked {
+            let (x_extent, y_extent) = parked.suspended_execution_root_extents();
+            plan.count_execution::<HEAP_BEARING_ONLY>(parked,
+                ExecutionLifecycle::Running {x_extent, y_extent});
+        }
         plan.count_process(process);
         plan
     }
@@ -3333,6 +3363,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3342,7 +3373,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a direct process-BIF detach retains its complete running root plan"
         );
         let detached =
@@ -3376,6 +3407,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3385,7 +3417,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "print detachment retains the complete caller root plan"
         );
         let detached = interp.detach_direct_process_bif_seq_trace_print_roles(
@@ -3419,6 +3451,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3428,7 +3461,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a direct process-BIF detach retains its complete running root plan"
         );
         let detached = interp.detach_direct_process_bif_tuple_element(
@@ -3456,6 +3489,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3465,7 +3499,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a direct process-BIF detach retains its complete running root plan"
         );
         let detached = interp.detach_direct_process_bif_suspend_tag(
@@ -3496,6 +3530,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3505,7 +3540,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a direct process-BIF detach retains its complete running root plan"
         );
         let detached = interp.detach_direct_process_bif_monitor_tag(
@@ -3541,6 +3576,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3550,7 +3586,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a yielding detach retains its complete running root plan"
         );
         let detached = interp.take_resident_yielding_owned_roots(heap_scope, term_lease, roots);
@@ -3589,6 +3625,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3598,7 +3635,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a selected receive terminal retains its complete running root plan"
         );
 
@@ -3652,6 +3689,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3665,7 +3703,7 @@ impl<'roots> RunningRootInventory<'roots> {
         );
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a selected fiber receive retains its complete running root plan"
         );
 
@@ -3703,6 +3741,7 @@ impl<'roots> RunningRootInventory<'roots> {
         } = scope;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3712,7 +3751,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process.process, interp, x_extent, y_extent),
+            RootCountPlan::running(process.process, interp, x_extent, y_extent, parked.as_deref()),
             "an inet mailbox transfer retains its complete running root plan"
         );
 
@@ -3743,6 +3782,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3752,7 +3792,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a resident NIF-init detach retains its complete running root plan"
         );
 
@@ -3913,6 +3953,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -3922,7 +3963,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a Rustler argument detach retains its complete running root plan"
         );
 
@@ -4065,6 +4106,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -4074,7 +4116,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a authored-call detach retains its complete running root plan"
         );
 
@@ -4280,6 +4322,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -4289,7 +4332,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a persistent-term detach retains its complete running root plan"
         );
 
@@ -4442,6 +4485,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -4451,7 +4495,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a ETS detach retains its complete running root plan"
         );
 
@@ -4590,6 +4634,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -4599,7 +4644,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a direct port detach retains its complete running root plan"
         );
 
@@ -4738,6 +4783,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -4747,7 +4793,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a completed return detach retains its complete running root plan"
         );
 
@@ -4902,6 +4948,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -4911,7 +4958,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a init notification detach retains its complete running root plan"
         );
 
@@ -5066,6 +5113,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -5075,7 +5123,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a match-spec test detach retains its complete running root plan"
         );
 
@@ -5216,6 +5264,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -5225,7 +5274,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a trace-pattern detach retains its complete running root plan"
         );
 
@@ -5365,6 +5414,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -5374,7 +5424,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a call-trace source detach retains its complete running root plan"
         );
 
@@ -5516,6 +5566,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -5525,7 +5576,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a runtime debugger send retains its complete running root plan"
         );
         let message = interp
@@ -5562,6 +5613,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -5571,7 +5623,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a selected native send retains its complete running root plan"
         );
         let result = term_context
@@ -5603,6 +5655,7 @@ impl<'roots> RunningRootInventory<'roots> {
         let ProcessRootScope { process } = process;
         let ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -5612,7 +5665,7 @@ impl<'roots> RunningRootInventory<'roots> {
         };
         assert_eq!(
             plan,
-            RootCountPlan::running(process, interp, x_extent, y_extent),
+            RootCountPlan::running(process, interp, x_extent, y_extent, parked.as_deref()),
             "a selected runtime NIF send retains its complete running root plan"
         );
         let result = term_context
@@ -5834,6 +5887,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
     let execution = match execution {
         ExecutionRoots::Running {
             interp,
+            parked,
             x_extent,
             y_extent,
             zero,
@@ -5852,10 +5906,12 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                 yielding_semantic_pair_post_collection = retained.4;
             }
 
+            visit_parked_fiber_interpreter::<HEAP_BEARING_ONLY>(parked, sink);
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate0 {
             interp,
+            parked,
             continuation,
             zero,
         } => {
@@ -5870,10 +5926,12 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                     && retained.4.is_none(),
                 "hibernate cannot retain map semantic postcollection work"
             );
+            visit_parked_fiber_interpreter::<HEAP_BEARING_ONLY>(parked, sink);
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate3 {
             interp,
+            parked,
             continuation,
             arity,
             zero,
@@ -5892,6 +5950,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                     && retained.4.is_none(),
                 "hibernate/3 cannot retain map semantic postcollection work"
             );
+            visit_parked_fiber_interpreter::<HEAP_BEARING_ONLY>(parked, sink);
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Taskless { native_owner } => ExecutionZeroRoots::Taskless(native_owner),
@@ -5914,6 +5973,20 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
         yielding_map_snapshot_post_collection,
 
         yielding_semantic_pair_post_collection,
+    }
+}
+
+fn visit_parked_fiber_interpreter<'roots, const HEAP_BEARING_ONLY: bool>(
+    parked: Option<&'roots mut InterpreterProcess>,
+    sink: &mut impl RootSink<'roots, RootWord>,
+) {
+    if let Some(parked) = parked {
+        let (x_extent, y_extent) = parked.suspended_execution_root_extents();
+        let retained = visit_execution::<HEAP_BEARING_ONLY>(parked,
+            ExecutionLifecycle::Running {x_extent, y_extent}, sink);
+        assert!(retained.0.is_none() && retained.1.is_none() && retained.2.is_none()
+            && retained.3.is_empty() && retained.4.is_none(),
+            "a parked fiber boot bank has no pending semantic operation");
     }
 }
 

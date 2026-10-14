@@ -1733,7 +1733,7 @@ impl BeamSlotDriver<'_> {
         let mut first_incident = first_incident;
         let mut caught_reason = caught_reason;
         if task
-            .rust_apply_parent
+            .process_apply_parent
             .as_ref()
             .map(|parent| &parent[0])
             .is_some_and(|parent| parent.caught)
@@ -1747,7 +1747,7 @@ impl BeamSlotDriver<'_> {
             }
         }
         if let Some(parent) = task
-            .rust_apply_parent
+            .process_apply_parent
             .as_mut()
             .map(|parent| &mut parent[0])
             .filter(|parent| parent.caught && first_incident.is_none())
@@ -2795,7 +2795,7 @@ impl BeamSlotDriver<'_> {
             return RunResult::Yielded(pid);
         }
 
-        let plan = RootCountPlan::hibernate(active.process(), &task.interp, continuation);
+        let plan = RootCountPlan::hibernate(active.process(), &task.interp, continuation, task.parked_fiber_interpreter());
 
         let stats = {
             let commit = active
@@ -3073,7 +3073,7 @@ fn plan_running_gc_roots(
     x_root_extent: usize,
     y_gc_extent: usize,
 ) -> RootCountPlan {
-    RootCountPlan::running(process, &task.interp, x_root_extent, y_gc_extent)
+    RootCountPlan::running(process, &task.interp, x_root_extent, y_gc_extent, task.parked_fiber_interpreter())
 }
 
 /// Restore the caller's exact VM installations after nested scheduler entry.
@@ -6373,7 +6373,7 @@ impl Scheduler {
                 // Restoration capacity refusal requeues this exact completed
                 // child. Retry its parent publication without another opcode.
                 if task
-                    .rust_apply_parent
+                    .process_apply_parent
                     .as_ref()
                     .map(|parent| &parent[0])
                     .is_some_and(|parent| parent.result.is_some())
@@ -10780,7 +10780,7 @@ impl Scheduler {
                             .take()
                             .expect("a selected terminal detaches X0 before publication");
                         if let Some(parent) =
-                            task.rust_apply_parent.as_mut().map(|parent| &mut parent[0])
+                            task.process_apply_parent.as_mut().map(|parent| &mut parent[0])
                         {
                             parent.result = Some(Ok(return_value));
                             post_effect = PostBeamSlotEffect::ApplyResult {

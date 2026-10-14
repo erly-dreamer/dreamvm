@@ -653,7 +653,7 @@ impl ResidentExecution {
             (
                 Self::Active(ActiveExecution::Beam(task)),
                 ResolvedPidRouteState::Active { home: actual },
-            ) => actual == home && task.rust_apply_parent.is_none(),
+            ) => actual == home && task.process_apply_parent.is_none(),
             (Self::PendingSpawn(plan), ResolvedPidRouteState::PendingSpawn { home: actual }) => {
                 actual == home && matches!(plan.plan(), PendingPlan::Beam(..))
             }
@@ -663,7 +663,7 @@ impl ResidentExecution {
 
     #[cfg(feature = "beam")]
     fn is_migratable_beam(&self) -> bool {
-        matches!(self, Self::Active(ActiveExecution::Beam(task)) if task.rust_apply_parent.is_none())
+        matches!(self, Self::Active(ActiveExecution::Beam(task)) if task.process_apply_parent.is_none())
             || matches!(self, Self::PendingSpawn(plan) if matches!(plan.plan(), PendingPlan::Beam(..)))
     }
 
@@ -789,16 +789,16 @@ impl ResidentExecution {
             ),
             #[cfg(feature = "beam")]
             ResidentExecutionView::Active(ActiveExecution::Beam(task))
-                if task.rust_apply_parent.is_some() =>
+                if task.process_apply_parent.is_some() =>
             {
-                Some(crate::spawn_child::ChildExecutionKind::RustHost(
-                    task.rust_apply_parent
-                        .as_ref()
-                        .map(|parent| &parent[0])
-                        .expect("the active child retains its original native home")
-                        .home
-                        .key(),
-                ))
+                match &task.process_apply_parent.as_ref().expect("original parent")[0].home {
+                    crate::task::ProcessApplyHome::Rust { home, .. } => {
+                        Some(crate::spawn_child::ChildExecutionKind::RustHost(home.key()))
+                    }
+                    crate::task::ProcessApplyHome::Fiber { .. } => {
+                        Some(crate::spawn_child::ChildExecutionKind::BeamFiber)
+                    }
+                }
             }
             #[cfg(feature = "beam")]
             ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _)) => {
@@ -932,9 +932,9 @@ impl ResidentExecution {
             ResidentExecutionView::Active(ActiveExecution::Taskless) => true,
             #[cfg(feature = "beam")]
             ResidentExecutionView::Active(ActiveExecution::Beam(task)) => task
-                .rust_apply_parent
+                .process_apply_parent
                 .as_ref()
-                .is_none_or(|parent| host(parent[0].home.key())),
+                .is_none_or(|parent| parent[0].rust_home_key().is_none_or(host)),
         }
     }
 
@@ -8534,12 +8534,12 @@ impl<'store> RunLease<'store> {
         );
         assert_eq!(task.pid, self.process().pid);
         assert_eq!(
-            task.rust_apply_parent
+            task.process_apply_parent
                 .as_ref()
                 .map(|parent| &parent[0])
                 .expect("same-pid child retains its parent")
-                .home
-                .key(),
+                .rust_home_key()
+                .expect("a Rust application retains its original host key"),
             key
         );
         self.body_mut().execution =
@@ -8551,15 +8551,15 @@ impl<'store> RunLease<'store> {
     #[cfg(feature = "beam")]
     pub(crate) fn leave_rust_apply(
         &mut self,
-    ) -> (Task<crate::LatencyPolicy>, crate::task::RustApplyParent) {
+    ) -> (Task<crate::LatencyPolicy>, crate::task::ProcessApplyParent) {
         let key = match &self.body().execution {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => task
-                .rust_apply_parent
+                .process_apply_parent
                 .as_ref()
                 .map(|parent| &parent[0])
                 .expect("same-pid child retains its parent")
-                .home
-                .key(),
+                .rust_home_key()
+                .expect("a Rust application retains its original host key"),
             _ => panic!("only an interpreted child can restore its native parent"),
         };
         let prior = std::mem::replace(
@@ -8571,7 +8571,7 @@ impl<'store> RunLease<'store> {
         };
         let (mut task, _storage) = task.into_original_storage();
         let [parent] = *task
-            .rust_apply_parent
+            .process_apply_parent
             .take()
             .expect("one original parent restores once");
         self.process_mut().status = ProcessStatus::Runnable;

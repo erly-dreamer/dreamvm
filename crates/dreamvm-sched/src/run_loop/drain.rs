@@ -9299,7 +9299,7 @@ impl Scheduler {
     /// before committing the wake. Every other route retains its existing
     /// one-shot terminal.
     pub(super) fn route_transient_apply_result(&mut self, pid: &DreamPid, result: OwnedTerm) {
-        if self.kernel.restore_rust_apply_parent(pid) {
+        if self.kernel.restore_process_apply_parent(pid) {
             return;
         }
         if self.io.apply_result_routes.is_empty() {
