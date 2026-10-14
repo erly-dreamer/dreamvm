@@ -182,10 +182,28 @@ mod bridge_accounting_tests {
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
 
-    use super::{ReceiveTimeout, ReceiveTimeoutArm};
+    use super::{
+        ExitDisposition, ReceiveTimeout, ReceiveTimeoutArm, RustProcess, SupervisedGenServer,
+    };
     use dreamvm_atom_table::AtomTable;
     use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
     use dreamvm_process::PidGenerator;
+    use erly_symbols::Atom;
+
+    #[test]
+    fn retired_service_driver_refuses_deferred_exit_after_weak_upgrade() {
+        let (mut bridge, inbound) = SupervisedGenServer::new();
+        // A concurrent exit has upgraded the weak route before the original
+        // driver retires. That temporary strong reference is no consumer.
+        let _in_flight_exit = bridge.exit.upgrade().unwrap();
+        drop(inbound);
+        assert_eq!(
+            bridge.handle_exit_owned(dreamvm_term::OwnedTerm::portable_atom(Atom::known(
+                "shutdown"
+            ))),
+            ExitDisposition::Immediate,
+        );
+    }
 
     #[test]
     fn receive_timeout_arm_treats_a_closed_host_op_lane_as_shutdown() {
