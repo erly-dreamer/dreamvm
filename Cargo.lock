@@ -2321,6 +2321,7 @@ dependencies = [
  "inventory",
  "loom",
  "num-bigint",
+ "rustix",
  "tokio",
  "tracing",
 ]
