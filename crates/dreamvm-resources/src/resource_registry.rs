@@ -207,7 +207,7 @@ impl ResourceOwnerRegistry {
             && state
                 .leases
                 .get(&owner)
-                .is_some_and(|stored| stored.ptr_eq(&Arc::downgrade(lease)))
+                .is_some_and(|stored| std::ptr::eq(stored.as_ptr(), Arc::as_ptr(lease)))
         {
             state.leases.remove(&owner);
         }
@@ -404,7 +404,7 @@ pub(crate) struct OwnerRegistration {
 
 impl OwnerRegistration {
     pub(crate) fn belongs_to(&self, registry: &Arc<ResourceOwnerRegistry>) -> bool {
-        self.registry.ptr_eq(&Arc::downgrade(registry))
+        std::ptr::eq(self.registry.as_ptr(), Arc::as_ptr(registry))
     }
 
     pub(crate) fn unregister(self) {

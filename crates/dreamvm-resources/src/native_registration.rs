@@ -610,7 +610,7 @@ impl NativeResourceDomain {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let exact_generation_is_searchable = searchable
             .get(&(callback_gate.module(), callback_gate.name()))
-            .is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(&callback_gate.owner)));
+            .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(&callback_gate.owner)));
         if !exact_generation_is_searchable {
             return Err(NativeResourceFinalizerAdmissionError::GenerationNotSearchable);
         }
@@ -1422,7 +1422,7 @@ impl NativeResourceSet {
         names.sort_unstable();
         for name in &names {
             if let Some(existing) = searchable.get(&(module, *name))
-                && !Weak::ptr_eq(existing, &Arc::downgrade(self))
+                && !std::ptr::eq(existing.as_ptr(), Arc::as_ptr(self))
             {
                 return Err(NativeResourceOpenError::AlreadyExists { module, name });
             }
@@ -1440,7 +1440,7 @@ impl NativeResourceSet {
         let (Some(domain), Some(module)) = (&self.domain, self.module) else {
             return;
         };
-        let owner = Arc::downgrade(self);
+        let owner = Arc::as_ptr(self);
         let mut searchable = domain
             .searchable
             .lock()
@@ -1448,7 +1448,7 @@ impl NativeResourceSet {
         searchable.retain(|(entry_module, name), existing| {
             !(*entry_module == module
                 && self.by_name.contains_key(name)
-                && Weak::ptr_eq(existing, &owner))
+                && std::ptr::eq(existing.as_ptr(), owner))
                 && existing.strong_count() != 0
         });
     }
@@ -1465,7 +1465,7 @@ impl NativeResourceSet {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         searchable
             .get(&(module, name))
-            .is_some_and(|owner| Weak::ptr_eq(owner, &Arc::downgrade(self)))
+            .is_some_and(|owner| std::ptr::eq(owner.as_ptr(), Arc::as_ptr(self)))
     }
 
     /// Retain the active registration for `type_id` and this exact generation.

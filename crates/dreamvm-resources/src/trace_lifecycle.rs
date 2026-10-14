@@ -327,7 +327,7 @@ impl TraceLifecycleRequest {
     #[doc(hidden)]
     pub fn matches_reservation(&self, reservation: &TraceLifecycleReservation) -> bool {
         self.generation == reservation.generation
-            && self.owner.ptr_eq(&Arc::downgrade(&reservation.owner))
+            && std::ptr::eq(self.owner.as_ptr(), Arc::as_ptr(&reservation.owner))
     }
 
     /// Whether this exact control still needs an already admitted producer.
