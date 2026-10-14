@@ -7622,11 +7622,10 @@ fn fused_non_tail_typed_hot_admitted(
     members: &[SccMember],
     bif_table: &BifTable,
 ) -> bool {
-    if members.iter().any(|m| m.func_ir.arity != 1) {
+    if members.iter().any(|m| !(1..=2).contains(&m.func_ir.arity)) {
         return false;
     }
 
-    let member_labels: HashSet<u32> = members.iter().map(|m| m.func_ir.entry.0).collect();
     let mut saw_member_call = false;
 
     for m in members {
@@ -7678,7 +7677,9 @@ fn fused_non_tail_typed_hot_admitted(
                     }
                 }
                 Instruction::Call { label, arity } => {
-                    if *arity != 1 || !member_labels.contains(&label.0) {
+                    if !members.iter().any(|member| {
+                        member.func_ir.entry == *label && member.func_ir.arity == *arity
+                    }) {
                         return false;
                     }
                     let y_len = m
@@ -7719,7 +7720,8 @@ fn typed_hot_move_admitted(src: &Operand, dst: Register) -> bool {
         (Operand::Register(Register::X(0) | Register::X(1)), Register::X(0) | Register::X(1)) => {
             true
         }
-        (Operand::Register(Register::X(0)), Register::Y(0)) => true,
+        (Operand::Register(Register::X(0) | Register::X(1)), Register::Y(0))
+        | (Operand::Register(Register::Y(0)), Register::X(0) | Register::X(1)) => true,
         (Operand::Literal(t), Register::X(0) | Register::X(1)) => t.as_small().is_some(),
         _ => false,
     }

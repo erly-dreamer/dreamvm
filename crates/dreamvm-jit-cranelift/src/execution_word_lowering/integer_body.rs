@@ -852,12 +852,14 @@ pub(crate) fn lower_integer_body(
         .map(|&ip| (ip, builder.create_block()))
         .collect();
     let variables = Variables {
-        // Nil and an unknown external return require tagged transport. Bodies
-        // whose admitted values need only Small keep the untagged scalar path.
+        // Two-argument non-tail recursion can preserve an opaque second
+        // argument in Y0. External returns and nil also need tagged transport.
+        // Existing scalar groups and tail cycles keep their payload mode.
         tagged_words: instructions.iter().any(|instruction| {
             matches!(
                 instruction,
-                Instruction::CallExt { .. }
+                Instruction::Call { arity: 2, .. }
+                    | Instruction::CallExt { .. }
                     | Instruction::CallExtOnly { .. }
                     | Instruction::BsStartMatch3 { .. }
                     | Instruction::BsStartMatch4 { .. }

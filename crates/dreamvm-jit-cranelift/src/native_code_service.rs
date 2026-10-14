@@ -5250,6 +5250,152 @@ mod tests {
 
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
+    fn real_scheduler_opaque_parent_term(
+        native_capacity: Option<usize>,
+        collect: bool,
+    ) -> execution_word_invocation::observation::Counts {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module = lowered_fixture_module("rec_hold", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = if native_capacity.is_some() {
+            let plan = production_plan(&bifs);
+            let (construction, provider) =
+                execution_word_invocation::build_selected((*plan).clone());
+            let service = provider.upgrade().expect("original service owner");
+            let request = service.request_module(&module, &bifs, declaration(plan.limits()));
+            let waiter = match request {
+                NativeTextRequest::Pending(waiter) => waiter,
+                NativeTextRequest::Bypass(terminal) => {
+                    panic!("real opaque parent must prepare native text: {terminal:?}")
+                }
+                NativeTextRequest::Owned => panic!("cold preparation must supply its waiter"),
+            };
+            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            drop(waiter);
+            drop(service);
+            Scheduler::with_environment_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                bifs,
+                environment,
+                construction,
+            )
+            .expect("selected original runtime")
+        } else {
+            Scheduler::with_environment(dreamvm_atom_table::AtomTable::default(), bifs, environment)
+                .expect("independent interpreter runtime")
+        };
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("real exact-generation activation");
+        let expected = erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(erly_symbols::Atom::known("kept")),
+            erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(73)]),
+            erly_etf::Term::Binary(vec![0x5a; 64]),
+        ]);
+        let function = scheduler.atom_table().intern("hold").expect("entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(
+                function,
+                &[erly_etf::Term::Integer(20000), expected.clone()],
+            )
+            .expect("original heap-backed argument cohort");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original runtime process");
+        execution_word_invocation::observation::begin(source, native_capacity.unwrap_or(256));
+        if collect {
+            for _ in 0..1000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, _, _) | RunResult::Exception(owner, _)
+                        if owner == pid =>
+                    {
+                        panic!("opaque parent returned before native suspension")
+                    }
+                    _ => {}
+                }
+                if execution_word_invocation::observation::snapshot().exits[1] > 0 {
+                    break;
+                }
+            }
+            let before = execution_word_invocation::observation::snapshot();
+            assert!(
+                before.exits[1] > 0,
+                "actual native budget yield: {before:?}"
+            );
+            let collections = scheduler.vm_registries().gc_accounting.totals().0;
+            assert!(scheduler.test_request_major_gc(&pid, &pid, 97003));
+            let mut collected = false;
+            for _ in 0..1000 {
+                scheduler.run_one();
+                assert_eq!(
+                    execution_word_invocation::observation::snapshot().resumes,
+                    before.resumes,
+                    "moving collection precedes native reentry"
+                );
+                if scheduler.vm_registries().gc_accounting.totals().0 > collections {
+                    collected = true;
+                    break;
+                }
+            }
+            assert!(
+                collected,
+                "the original complete root inventory is collected"
+            );
+        }
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("original tuple result"),
+                        expected
+                    );
+                    return execution_word_invocation::observation::snapshot();
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("opaque parent raised {error:?}")
+                }
+                _ => {}
+            }
+        }
+        panic!("opaque parent did not finish within its ordinary slot bound");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_opaque_parent_survives_yield_and_major_gc() {
+        let counts = real_scheduler_opaque_parent_term(Some(4096), true);
+        assert!(counts.calls > 0 && counts.exits[1] > 0 && counts.resumes > 0);
+        assert_eq!(counts.exits[4], 0);
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
+    fn real_scheduler_opaque_parent_capacity_deopt_matches_interpreter() {
+        let counts = real_scheduler_opaque_parent_term(Some(1), false);
+        assert!(
+            counts.calls > 0 && counts.exits[3] > 0,
+            "actual capacity deopt: {counts:?}"
+        );
+        assert_eq!(counts.exits[4], 0);
+        let interpreter = real_scheduler_opaque_parent_term(None, false);
+        assert_eq!(
+            interpreter.calls, 0,
+            "the independent control executes no native text"
+        );
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
     #[test]
     // This real BEAM law uses host direct entry into a private function.
     // It qualifies native overflow deopt, not exported OTP entry behavior.

@@ -21,6 +21,18 @@ existing charged member boundary. It retains the ordinary initialized-word,
 register, frame, debit, poll and publication checks; other local calls still
 require their original recursive group qualification.
 
+Non-tail recursion admits the existing one- or two-argument bank and one
+initialized Y0 parent word. Two-argument non-tail calls use the existing tagged
+transport so moves, saved parents and returns can preserve an opaque resident
+term. Numeric operations still guard Small inputs and deoptimize at the exact
+source on mismatch or overflow. No tuple field or binary payload is read by
+generated code. Ordinary scalar groups and tail cycles retain their prior
+payload representation, slot debit, interrupt polls and parent capacity.
+The real `rec_hold:hold/2` consumer keeps a tuple with a binary child through a
+native yield and full collection, then resumes from the relocated canonical
+bank. A one-record parent control deoptimizes without losing that same term;
+an independent interpreter run and pinned OTP preserve the exact result.
+
 The bounded current integer bank includes X0 through X3 and two Y spills.
 Emitter checks, statepoint extents, typed entry storage and interpreter
 reconstruction share that contract. Bank widths remain part of the packet and
