@@ -1,6 +1,6 @@
 # ETF bounded binary payload buffering
 
-Status: Candidate implemented and reviewed; final quiet-control qualification open
+Status: Accepted after [current-terminal qualification](etf-binary-current-2026-10-14.md)
 
 The resident binary writer previously allocated and retained one wire buffer per
 at-most-eight-byte event. The candidate keeps one copied payload buffer in the
@@ -77,5 +77,4 @@ boundaries remain identified in the packet. Reproduce with
 mode controls use `binary_modes`, and RSS adds `--peak-rss`.
 
 Documentation effect: implementation-only allocation change and maintainer
-measurement evidence; no public behavior/API change. F8 remains in its findings
-report until final qualification completes; no backlog entry was created.
+measurement evidence; no public behavior/API change. F8 is closed by the current-terminal qualification; no backlog entry was created.
