@@ -57554,6 +57554,7 @@ fn drive_running_yielding_semantic_pair(
     }
 }
 
+#[cfg(feature = "beam")]
 impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestination<'_, '_> {
     fn admit_trace_transaction(
         &mut self,
