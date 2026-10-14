@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Runtime delivery: same-pid costs and historical screen, 2026-10-14](runtime-delivery-screen-2026-10-14.md)
+
 - [Scalar comparison preparation in persistent-term operations, 2026-10-14](scalar-root-preparation-2026-10-14.md)
 
 - [Normalized binary copy through UDP sendmmsg, 2026-10-14](normalized-binary-copy-2026-10-14.md)

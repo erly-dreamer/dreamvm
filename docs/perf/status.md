@@ -36,6 +36,24 @@ agrees with both historical executables. None of these rows recovers the old
 product. The dated record includes the full subset, instructions and
 interpreter controls, input identity, local wins, and qualification limits.
 
+## Integrated delivery screen
+
+The [integrated delivery screen](runs/runtime-delivery-screen-2026-10-14.md)
+refreshes the retained subset with frozen current and historical executables.
+All outputs agree, but every row still misses historical default performance.
+It is one round without noise qualification, so it prioritizes work rather
+than certifying recovery or small gains. ETF roundtrip now takes 15.86 CPU
+seconds versus 0.71 historically; its sampled semantic-source preparation
+motivates a compound-comparison investigation. The earlier spike table above
+remains evidence for its own frozen source.
+
+The same record measures Async and Thread same-pid apply inside the original
+Rust process: warm MFA means are about 23 to 26 microseconds, and queued send
+plus selective receive about 70 microseconds. These timings exclude VM startup
+and process creation. First calls, confidence intervals, and raw samples are
+recorded separately; mixed-load latency, other homes, cancellation, footprint,
+and scaling remain open.
+
 ## Application compiler workload
 
 The latest adapter control is about 28.27 CPU seconds for rebuild and 2.53 for
