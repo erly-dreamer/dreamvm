@@ -402,6 +402,14 @@ fn uncaught_service_apply_retires_continuation_without_reply_or_resume() {
         matches!(reason,Term::Tuple(ref fields) if fields.first() == Some(&Term::Atom(atom("boom")))),
         "original service received {reason:?}"
     );
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while state_drops.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original state was not retired after terminate"
+        );
+        std::thread::yield_now();
+    }
     assert_eq!(resumes.load(Ordering::SeqCst), 0);
     assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
     assert_eq!(state_drops.load(Ordering::SeqCst), 1);
@@ -607,4 +615,54 @@ fn caller_timeout_drops_reply_alias_without_canceling_service_apply() {
         .unwrap();
     assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), 1);
     assert!(service.summary_blocking().unwrap().is_some());
+}
+
+#[test]
+fn vm_close_retires_original_service_and_suspended_continuation_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = runtime();
+    let continuation_drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let state_drops = Arc::new(AtomicUsize::new(0));
+    let (terminated, _termination) = std::sync::mpsc::channel();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed({
+            let continuation_drops = continuation_drops.clone();
+            let resumes = resumes.clone();
+            let state_drops = state_drops.clone();
+            move || UncaughtService {
+                continuation_drops: continuation_drops.clone(),
+                resumes: resumes.clone(),
+                state_drop: DropWitness(state_drops.clone()),
+                terminated: terminated.clone(),
+            }
+        }))
+        .unwrap();
+    let calling = service.clone();
+    let waiting = std::thread::spawn(move || calling.call_blocking(Wait, TIMEOUT));
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let summary = service.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "applied receive did not start: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        runtime.shutdown(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
+    assert!(matches!(
+        waiting.join().unwrap(),
+        Err(dreamvm_host_runtime::CallError::VmStopped
+            | dreamvm_host_runtime::CallError::ServerDown(_))
+    ));
+    assert_eq!(state_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
 }
