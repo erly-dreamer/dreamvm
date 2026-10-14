@@ -774,6 +774,10 @@ impl TimerWheel {
     /// (`erl_hl_timer.c`, `hlt_delete_timer` / `cancel_tw_timer`).
     fn compact_stale_slots(&mut self) {
         #[cfg(test)]
+        if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
+            return;
+        }
+        #[cfg(test)]
         self.compact_stale_slots_rebuild_with(
             |entries, count| entries.try_reserve(count),
             |heap, count| heap.try_reserve(count),
@@ -794,9 +798,6 @@ impl TimerWheel {
             usize,
         ) -> Result<(), std::collections::TryReserveError>,
     ) {
-        if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
-            return;
-        }
         let sparse_entries = if self.entries.capacity() > self.heap.len() {
             #[allow(
                 clippy::mutable_key_type,
