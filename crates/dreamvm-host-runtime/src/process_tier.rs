@@ -554,8 +554,7 @@ impl NativeMailbox {
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
         pid: &DreamPid,
-        module: Atom,
-        function: Atom,
+        target: dreamvm_node_substrate::ProcessApplyTarget,
         arguments: Vec<OwnedTerm>,
         caught: bool,
     ) -> Result<
@@ -586,8 +585,7 @@ impl NativeMailbox {
                 pid: pid.clone(),
                 request: dreamvm_node_substrate::ProcessApplyRequest {
                     generation,
-                    module,
-                    function,
+                    target,
                     arguments,
                     caught,
                     ack,
@@ -1788,7 +1786,12 @@ impl AsyncCtx {
         function: Atom,
         arguments: Vec<OwnedTerm>,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
-        self.apply_owned(module, function, arguments, false).await
+        self.apply_owned(
+            dreamvm_node_substrate::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            false,
+        )
+        .await
     }
 
     /// Enter BEAM as this process and return exceptions to the Rust continuation.
@@ -1808,28 +1811,77 @@ impl AsyncCtx {
         function: Atom,
         arguments: Vec<OwnedTerm>,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
-        self.apply_owned(module, function, arguments, true).await
+        self.apply_owned(
+            dreamvm_node_substrate::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            true,
+        )
+        .await
+    }
+
+    /// Invoke an owned BEAM fun as this process and resume with its result.
+    ///
+    /// The fun shares this pid, mailbox, dictionary and group leader. Its
+    /// target must already be loaded. An uncaught exception terminates this
+    /// process; use [`Self::apply_fun_caught`] to inspect it and continue.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission and closed-process errors from [`Self::apply`].
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a dispatched call before it returns terminates this process,
+    /// with the same policy as [`Self::apply`].
+    #[cfg(feature = "beam")]
+    pub async fn apply_fun(
+        &mut self,
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_owned(
+            dreamvm_node_substrate::ProcessApplyTarget::Fun(fun),
+            arguments,
+            false,
+        )
+        .await
+    }
+
+    /// Invoke an owned BEAM fun and return exceptions to this continuation.
+    ///
+    /// Exceptions retain their exact class, reason and BEAM stacktrace. The
+    /// fun target must already be loaded. The first apply acknowledges readiness.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caught exception or admission errors from [`Self::apply_fun`].
+    #[cfg(feature = "beam")]
+    pub async fn apply_fun_caught(
+        &mut self,
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_owned(
+            dreamvm_node_substrate::ProcessApplyTarget::Fun(fun),
+            arguments,
+            true,
+        )
+        .await
     }
 
     #[cfg(feature = "beam")]
     async fn apply_owned(
         &mut self,
-        module: Atom,
-        function: Atom,
+        target: dreamvm_node_substrate::ProcessApplyTarget,
         arguments: Vec<OwnedTerm>,
         caught: bool,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
         self.ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
-        let (receive, mut cancellation) = self.mailbox.dispatch_apply(
-            &self.host_op_tx,
-            &self.pid,
-            module,
-            function,
-            arguments,
-            caught,
-        )?;
+        let (receive, mut cancellation) =
+            self.mailbox
+                .dispatch_apply(&self.host_op_tx, &self.pid, target, arguments, caught)?;
         let result = receive
             .await
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
@@ -3090,7 +3142,11 @@ impl ThreadCtx {
         function: Atom,
         arguments: Vec<OwnedTerm>,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
-        self.apply_owned(module, function, arguments, false)
+        self.apply_owned(
+            dreamvm_node_substrate::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            false,
+        )
     }
 
     /// Enter BEAM as this process and resume this thread with a caught exception.
@@ -3107,14 +3163,62 @@ impl ThreadCtx {
         function: Atom,
         arguments: Vec<OwnedTerm>,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
-        self.apply_owned(module, function, arguments, true)
+        self.apply_owned(
+            dreamvm_node_substrate::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            true,
+        )
+    }
+
+    /// Invoke an owned BEAM fun as this process and resume with its result.
+    ///
+    /// The fun shares this pid, mailbox, dictionary and group leader. Its
+    /// target must already be loaded. An uncaught exception terminates this
+    /// process; use [`Self::apply_fun_caught`] to inspect it and continue.
+    /// The original OS thread resumes after the applied call, retaining its
+    /// pool permit and finalizer throughout the operation.
+    ///
+    /// # Errors
+    ///
+    /// Returns the admission and closed-process errors from [`Self::apply`].
+    #[cfg(feature = "beam")]
+    pub fn apply_fun(
+        &mut self,
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_owned(
+            dreamvm_node_substrate::ProcessApplyTarget::Fun(fun),
+            arguments,
+            false,
+        )
+    }
+
+    /// Invoke an owned BEAM fun and return exceptions to this continuation.
+    ///
+    /// Exceptions retain their exact class, reason and BEAM stacktrace. The
+    /// fun target must already be loaded. The first apply acknowledges readiness.
+    ///
+    /// # Errors
+    ///
+    /// Returns the caught exception or admission errors from [`Self::apply_fun`].
+    #[cfg(feature = "beam")]
+    pub fn apply_fun_caught(
+        &mut self,
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_owned(
+            dreamvm_node_substrate::ProcessApplyTarget::Fun(fun),
+            arguments,
+            true,
+        )
     }
 
     #[cfg(feature = "beam")]
     fn apply_owned(
         &mut self,
-        module: Atom,
-        function: Atom,
+        target: dreamvm_node_substrate::ProcessApplyTarget,
         arguments: Vec<OwnedTerm>,
         caught: bool,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
@@ -3122,14 +3226,9 @@ impl ThreadCtx {
             .ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
-        let (receive, mut cancellation) = self.mailbox.dispatch_apply(
-            &self.host_op_tx,
-            &self.pid,
-            module,
-            function,
-            arguments,
-            caught,
-        )?;
+        let (receive, mut cancellation) =
+            self.mailbox
+                .dispatch_apply(&self.host_op_tx, &self.pid, target, arguments, caught)?;
         let result = receive
             .blocking_recv()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;

@@ -122,8 +122,14 @@ body then resumes and can receive the remaining mail.
 `apply` lets an uncaught BEAM exception terminate the process. `apply_caught`
 returns `ProcessApplyError::Exception` with the original exception class, reason
 and BEAM stacktrace. Both require an exported function in a loaded module.
-Admission errors leave the original context available; `Resources` reports that process storage could
-not admit the call. The native home stays on its original scheduler while the
+
+Use `ctx.apply_fun(fun, owned_arguments).await` when BEAM has returned an owned
+local or external fun. `apply_fun_caught` returns its caught exception through
+the same error type. The fun runs under this process with the same mailbox and
+dictionary; its callable target must already be loaded. An invalid fun or
+argument count follows BEAM's ordinary `badfun` or `badarity` exception behavior.
+Admission errors leave the original context available; `Resources` reports
+that process storage could not admit the call. The native home stays on its original scheduler while the
 applied function runs.
 
 After dispatch, dropping the apply future before it returns terminates the
@@ -168,6 +174,8 @@ function under this pid, then return on this exact OS thread. Mailbox,
 dictionary and group leader persist across the call. The admitted thread and
 its ceiling permit remain owned until its body finishes. An uncaught exception
 closes the process; `apply_caught` returns its class, reason and stacktrace.
+`apply_fun` and `apply_fun_caught` accept an owned BEAM fun and the same owned
+argument vector, with the same thread, mailbox and exception rules.
 A lost apply completion closes the execution context immediately, so later
 sends, timers and lifecycle effects refuse while owner teardown proceeds.
 Blocking `Node` calls and sends run directly on this thread home. From an async
