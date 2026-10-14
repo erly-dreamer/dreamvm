@@ -1,5 +1,10 @@
 # Historical timer compaction: heap-scan candidate
 
+Source labels in this record are historical lookup keys. The local experiment
+branches and tags were removed after consolidation. The [frozen source
+inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
+exact revisions retained in the history of `audrey-improvements-20261013`.
+
 Status: Candidate rejected; Timer F3 remains open
 
 The private cfg(test) candidate keeps the existing compaction trigger and
@@ -57,8 +62,8 @@ allocation-profile, retained-byte census, native-platform or runtime oracle
 claim. CPU regressions already reject its scan trade.
 
 Source tags `perf/timer-compaction/baseline` and
-`perf-rejected/dreamvm-timer/historical-heap-scan` retain both peers. Branch
-`experiment/timer-compaction-scan` retains the private kernel; accepted source
+`perf-rejected/dreamvm-timer/historical-heap-scan` identify both archived peers. Historical label
+`experiment/timer-compaction-scan` identifies the archived private kernel; accepted source
 has only the common owning harness and refusal seam, not the rejected scan.
 The [raw packet](timer-compaction-scan-2026-10-14.json) retains all nine rows,
 commands, samples and compilation/test/lint outputs. F3 is genuine and remains

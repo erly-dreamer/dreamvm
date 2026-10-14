@@ -1,5 +1,10 @@
 # Borrowed message eligibility cache
 
+Source labels in this record are historical lookup keys. The local experiment
+branches and tags were removed after consolidation. The [frozen source
+inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
+exact revisions retained in the history of `audrey-improvements-20261013`.
+
 Status: Candidate rejected; Trace F6 remains open
 
 The private test-configured kernel scans membership and event eligibility once,
@@ -90,8 +95,8 @@ would be required before adoption of a future kernel; these performance results
 already reject this one, so no runtime semantic qualification is claimed.
 
 Source tags are `perf/trace-message-routes/baseline` and
-`perf-rejected/dreamvm-trace/borrowed-message-eligibility`; experiment branch
-`experiment/trace-message-borrowed` retains the candidate. The
+`perf-rejected/dreamvm-trace/borrowed-message-eligibility`; historical experiment label
+`experiment/trace-message-borrowed` identifies the archived candidate. The
 [raw packet](trace-message-borrowed-2026-10-14.json) includes all thirty comparison
 rows, fourteen allocation pairs, compile/test/lint output and exact commands.
 The finding remains genuine and open. The next design must address the dense

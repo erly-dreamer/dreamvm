@@ -1,5 +1,10 @@
 # Inline borrowed message eligibility
 
+Source labels in this record are historical lookup keys. The local experiment
+branches and tags were removed after consolidation. The [frozen source
+inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
+exact revisions retained in the history of `audrey-improvements-20261013`.
+
 Status: Candidate rejected
 
 The private cfg(test) kernel caches eight borrowed eligible entries inline;
@@ -88,7 +93,8 @@ kernel is rejected on measured cost and has no runtime semantic claim.
 
 Source tags `perf/trace-message-routes/baseline` and
 `perf-rejected/dreamvm-trace/inline-message-eligibility` freeze both peers.
-Branch `experiment/trace-message-inline-cache` retains the private kernel;
+The historical branch label `experiment/trace-message-inline-cache` identifies
+the archived private kernel;
 it is absent from accepted source. The [raw packet](trace-message-inline-2026-10-14.json)
 includes all thirty-four comparison rows, eighteen allocation pairs and build,
 test and lint logs. This rejects the inline cache implementation. Documentation

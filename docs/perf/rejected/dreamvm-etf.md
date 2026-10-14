@@ -1,5 +1,10 @@
 # Rejected dreamvm-etf performance changes
 
+Source labels in this record are historical lookup keys. The local experiment
+branches and tags were removed after consolidation. The [frozen source
+inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
+exact revisions retained in the history of `audrey-improvements-20261013`.
+
 ## Inline cons child seats with the existing generic dispatch
 
 - **Idea:** Replace `OwnedEtfFrame::Cons`'s reserved two-child Vec with inline
@@ -105,7 +110,8 @@ whose comparison ran without concurrent Rust compilation.
 - **Change/source:** `perf/etf-cons-counted/expanded-baseline` is the Vec peer;
   `perf/etf-cons-counted/candidate` is counted slots with original root handling;
   `perf/etf-cons-counted/direct-root` is counted slots with direct root assignment.
-  The complete tried source is retained on `experiment/etf-cons-counted`.
+  The complete tried source is archived under the historical label
+  `experiment/etf-cons-counted` in the frozen source inventory.
   Both kernels are absent from the accepted worktree; no selector or inactive
   production precursor remains. Typed missing/excess-child refusal, complete
   compound values, source retirement and all owning unit/clippy/format checks

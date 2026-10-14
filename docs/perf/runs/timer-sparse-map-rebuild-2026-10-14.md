@@ -1,5 +1,10 @@
 # Fallible sparse timer-map rebuilding
 
+Source labels in this record are historical lookup keys. The local experiment
+branches and tags were removed after consolidation. The [frozen source
+inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
+exact revisions retained in the history of `audrey-improvements-20261013`.
+
 Status: Accepted; Timer F3 resolved
 
 Compaction now repacks a historically large live-entry map when its capacity
@@ -126,7 +131,7 @@ acceptance.
 
 Source tags `perf/timer-rebuild/baseline` and
 `perf/timer-rebuild/production-candidate` freeze final peers. The private
-experiment lives on `experiment/timer-sparse-map-rebuild`; production contains
+experiment is archived under historical label `experiment/timer-sparse-map-rebuild`; production contains
 one compactor and no selector or old alternative. The
 [raw packet](timer-sparse-map-rebuild-2026-10-14.json) includes all three separately
 frozen21-row matrices, ten final allocation pairs, ten earlier private pairs,

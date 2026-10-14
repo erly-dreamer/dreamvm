@@ -1,0 +1,983 @@
+{
+  "purpose": "Frozen source inventory for local audit experiment refs removed during consolidation. Exact source commits are archived as ancestry of audrey-improvements-20261013; labels below are historical, not active branches/tags.",
+  "pre_rebase_audit_head": "ed7247ad6b4b5ab92fcd2508a60a351786b59e82",
+  "rebase_origin_main": "494e10c0c4f1cfc5cb02d270622326e215bed281",
+  "snapshots": [
+    {
+      "label": "experiment/etf-bignum-current-baseline",
+      "ref": "refs/heads/experiment/etf-bignum-current-baseline",
+      "ref_object": "a13778e87ec846c451f6e14ddc68b54f30e68565",
+      "commit": "a13778e87ec846c451f6e14ddc68b54f30e68565",
+      "tree": "c5206c5880b5cd25bf9accd080b805f5b868ed80",
+      "subject": "perf(etf): freeze current arithmetic bignum conversion peer"
+    },
+    {
+      "label": "experiment/etf-binary-current-baseline",
+      "ref": "refs/heads/experiment/etf-binary-current-baseline",
+      "ref_object": "a13d47303a4a3decebf733923590960f1b1e5654",
+      "commit": "a13d47303a4a3decebf733923590960f1b1e5654",
+      "tree": "d47c7df590aaab41859b4b5d3b7dd5b2e2e1968b",
+      "subject": "test(etf): enforce retained binary work charge"
+    },
+    {
+      "label": "experiment/etf-cons-counted",
+      "ref": "refs/heads/experiment/etf-cons-counted",
+      "ref_object": "1c1648bb3808d6fc4a8e50fe58449181882b5480",
+      "commit": "1c1648bb3808d6fc4a8e50fe58449181882b5480",
+      "tree": "73dea5fc3b8d27b60b83d0678697c935881212bc",
+      "subject": "perf(etf): qualify direct root publication with inline cons slots"
+    },
+    {
+      "label": "experiment/etf-cons-shared",
+      "ref": "refs/heads/experiment/etf-cons-shared",
+      "ref_object": "5ce89b4eaf330a5d5198b0d1538def693f646039",
+      "commit": "5ce89b4eaf330a5d5198b0d1538def693f646039",
+      "tree": "db1d593a57e7386fe7eb6851be101a9c4148bb47",
+      "subject": "perf(etf): qualify shared pending cons child storage"
+    },
+    {
+      "label": "experiment/etf-cons-shared-baseline",
+      "ref": "refs/heads/experiment/etf-cons-shared-baseline",
+      "ref_object": "9aca62167fbf13030cbbf621334fd4a7fb988ca3",
+      "commit": "9aca62167fbf13030cbbf621334fd4a7fb988ca3",
+      "tree": "3f1de1191efe3c70c9e7506edc1254dd88ac29a6",
+      "subject": "test(etf): freeze nested cons refusal in the allocation peer"
+    },
+    {
+      "label": "experiment/gc-final-fanout",
+      "ref": "refs/heads/experiment/gc-final-fanout",
+      "ref_object": "2e582d23e8d614a59bd80ceddedd6782a457a6b9",
+      "commit": "2e582d23e8d614a59bd80ceddedd6782a457a6b9",
+      "tree": "84e1561eda977eac2f0a4d26eb634c5d38881c9b",
+      "subject": "test(gc): preserve distinct suffix resources through final fanout retirement"
+    },
+    {
+      "label": "experiment/gc-final-fanout-pinned-baseline",
+      "ref": "refs/heads/experiment/gc-final-fanout-pinned-baseline",
+      "ref_object": "fb96fc0c6168792d04da6cd0d91b63e07ca158ab",
+      "commit": "fb96fc0c6168792d04da6cd0d91b63e07ca158ab",
+      "tree": "414bdfd7eaa6cb9723b5ee8ac97868728dcb2dbe",
+      "subject": "test(gc): pin concurrent fanout workers before fixture setup"
+    },
+    {
+      "label": "experiment/gc-final-fanout-threaded-baseline",
+      "ref": "refs/heads/experiment/gc-final-fanout-threaded-baseline",
+      "ref_object": "36c462692792b920d02a5bd5fed899974ac642be",
+      "commit": "36c462692792b920d02a5bd5fed899974ac642be",
+      "tree": "5e773aedac26b2792ceb6897dc727a3c0f3f4f07",
+      "subject": "perf(gc): freeze shared-domain control with original final clones"
+    },
+    {
+      "label": "experiment/gc-single-pin-baseline",
+      "ref": "refs/heads/experiment/gc-single-pin-baseline",
+      "ref_object": "b49c8e8d7b5511c21a33f12d344a1529cb5bdc25",
+      "commit": "b49c8e8d7b5511c21a33f12d344a1529cb5bdc25",
+      "tree": "1903eba09a4f4d4f1298eaeb42f7de883db66846",
+      "subject": "perf(gc): freeze matched pin-vector allocation control"
+    },
+    {
+      "label": "experiment/gc-single-pin-candidate",
+      "ref": "refs/heads/experiment/gc-single-pin-candidate",
+      "ref_object": "4b3d488f439d8c80a12c7a47e75c0d7efe7f3940",
+      "commit": "4b3d488f439d8c80a12c7a47e75c0d7efe7f3940",
+      "tree": "dda807fab0fee3719990d766866f6818ddf0eeab",
+      "subject": "perf(gc): qualify consuming single-pin root scratch without staging allocation"
+    },
+    {
+      "label": "experiment/timer-borrowed-expiry",
+      "ref": "refs/heads/experiment/timer-borrowed-expiry",
+      "ref_object": "02b2bb8aaae7190e5b7ea69626ab3d06736304af",
+      "commit": "02b2bb8aaae7190e5b7ea69626ab3d06736304af",
+      "tree": "5c77bae3a4671e00f2832f969040c0c34a72fad1",
+      "subject": "test(timer): keep hash-count fixture wheel borrow immutable"
+    },
+    {
+      "label": "experiment/timer-clock-paired-read-lock",
+      "ref": "refs/heads/experiment/timer-clock-paired-read-lock",
+      "ref_object": "fd112f1e3ad39e24bb2a38e14365b01f3093e91b",
+      "commit": "fd112f1e3ad39e24bb2a38e14365b01f3093e91b",
+      "tree": "9eebec372626a0d7d0a9682c8caf78769e6b927d",
+      "subject": "chore(timer): checkpoint reader and writer qualification before consolidation"
+    },
+    {
+      "label": "experiment/timer-clock-read-lock",
+      "ref": "refs/heads/experiment/timer-clock-read-lock",
+      "ref_object": "bab3992211d03d4176c3a9185e17ecf9bbd752f1",
+      "commit": "bab3992211d03d4176c3a9185e17ecf9bbd752f1",
+      "tree": "73b365fc25a9c779a92244a6ff949a44c2369e62",
+      "subject": "perf(timer): experiment with shared immutable clock reads"
+    },
+    {
+      "label": "experiment/timer-compaction-scan",
+      "ref": "refs/heads/experiment/timer-compaction-scan",
+      "ref_object": "5353ba221ab6c67831f14c0007aefaeea06800b7",
+      "commit": "5353ba221ab6c67831f14c0007aefaeea06800b7",
+      "tree": "bb1e6a5ea323c930454a0eee7ce7f4f97865175a",
+      "subject": "perf(timer): compare current heap scan against historical map capacity"
+    },
+    {
+      "label": "experiment/timer-native-sampling",
+      "ref": "refs/heads/experiment/timer-native-sampling",
+      "ref_object": "5b7515b4529239dfd39e33dece9a05e682b7715a",
+      "commit": "5b7515b4529239dfd39e33dece9a05e682b7715a",
+      "tree": "5c4df1745f6963f7ba9d65a6918fa73698aafffc",
+      "subject": "fix(perf): name task CPU accounting by its actual provider"
+    },
+    {
+      "label": "experiment/timer-sparse-map-rebuild",
+      "ref": "refs/heads/experiment/timer-sparse-map-rebuild",
+      "ref_object": "bdad5a6ad29d7ed1c911d3de0303e5e974e30a92",
+      "commit": "bdad5a6ad29d7ed1c911d3de0303e5e974e30a92",
+      "tree": "fdbb0aeb31d8672f0eda5b92b50baf15dcf52197",
+      "subject": "perf(timer): guard ordinary cancellation before sparse rebuild helper"
+    },
+    {
+      "label": "experiment/trace-call-pattern",
+      "ref": "refs/heads/experiment/trace-call-pattern",
+      "ref_object": "ff1b89043a4637bc8de47c9ada8f6fb9665444f0",
+      "commit": "ff1b89043a4637bc8de47c9ada8f6fb9665444f0",
+      "tree": "518fd8b0e02e79df97ce5dc58bf0fedd30340216",
+      "subject": "test(trace): qualify wildcard tombstones and concurrent route ownership"
+    },
+    {
+      "label": "experiment/trace-call-pattern-control-baseline",
+      "ref": "refs/heads/experiment/trace-call-pattern-control-baseline",
+      "ref_object": "d6f4e00fe4d0711114dc275841fc54220e89d421",
+      "commit": "d6f4e00fe4d0711114dc275841fc54220e89d421",
+      "tree": "df69d5ed36f8c3f3ca30cdbce11f9faa3246d68e",
+      "subject": "perf(trace): freeze original key copies with shared reader controls"
+    },
+    {
+      "label": "experiment/trace-link-clear",
+      "ref": "refs/heads/experiment/trace-link-clear",
+      "ref_object": "a59be097bedaf0e158178e5b1c7f24c9a85f0e4e",
+      "commit": "a59be097bedaf0e158178e5b1c7f24c9a85f0e4e",
+      "tree": "4314ea37e4dd33336f9808bc1241e6c298580490",
+      "subject": "test(trace): assert validation success without a unit comparison"
+    },
+    {
+      "label": "experiment/trace-message-borrowed",
+      "ref": "refs/heads/experiment/trace-message-borrowed",
+      "ref_object": "99e06e1b2077e324a617211dd6d361a36dc2193e",
+      "commit": "99e06e1b2077e324a617211dd6d361a36dc2193e",
+      "tree": "1b7e8ff13407bc3315b48a45d74dcfa4d83a58f9",
+      "subject": "perf(trace): stage borrowed eligible message rows before destination admission"
+    },
+    {
+      "label": "experiment/trace-message-counted",
+      "ref": "refs/heads/experiment/trace-message-counted",
+      "ref_object": "f3e2c6b3c3ddec98cedf3d99d1ce11414ceb9fc8",
+      "commit": "f3e2c6b3c3ddec98cedf3d99d1ce11414ceb9fc8",
+      "tree": "008a17aaecf43aab9f32d822f4235e61d0b0ea9a",
+      "subject": "perf(trace): freeze private counted message-route reservation candidate"
+    },
+    {
+      "label": "experiment/trace-message-inline-cache",
+      "ref": "refs/heads/experiment/trace-message-inline-cache",
+      "ref_object": "0f33a0b9a4aa7f6728251f47ec462ad334c53104",
+      "commit": "0f33a0b9a4aa7f6728251f47ec462ad334c53104",
+      "tree": "7d969ca5b5dccc4a462f3b2a19ab83def7f6abd2",
+      "subject": "perf(trace): test inline borrowed eligibility seats before message retention"
+    },
+    {
+      "label": "perf/etf-binary-segments/baseline",
+      "ref": "refs/tags/perf/etf-binary-segments/baseline",
+      "ref_object": "a7436fd3ae219f97919f854292ce18de6ad79d3b",
+      "commit": "a7436fd3ae219f97919f854292ce18de6ad79d3b",
+      "tree": "a61cedf3fee90def54783a9403c63964eaa8ca8a",
+      "subject": "perf(etf): add bounded binary event and finalization workloads"
+    },
+    {
+      "label": "perf/etf-binary-segments/candidate",
+      "ref": "refs/tags/perf/etf-binary-segments/candidate",
+      "ref_object": "adabc6e709e23dbe8684d6b8921261c6f9d64178",
+      "commit": "adabc6e709e23dbe8684d6b8921261c6f9d64178",
+      "tree": "e35c1bc3429c65e598cd4a8376a54559e58a4bcf",
+      "subject": "perf(etf): retain one buffer for bounded binary events"
+    },
+    {
+      "label": "perf/etf-binary-segments/coalesced",
+      "ref": "refs/tags/perf/etf-binary-segments/coalesced",
+      "ref_object": "5aee3c8799e3fc383d925fca8e6b169cac02b096",
+      "commit": "5aee3c8799e3fc383d925fca8e6b169cac02b096",
+      "tree": "68fdf539c6835918f58a26d4a901c05738e37c3e",
+      "subject": "perf(etf): keep binary terminal branch lint clean"
+    },
+    {
+      "label": "perf/etf-binary-segments/control-baseline",
+      "ref": "refs/tags/perf/etf-binary-segments/control-baseline",
+      "ref_object": "d1775bbec25ea6a78f2b762ae6b67dd3b8e2ba78",
+      "commit": "d1775bbec25ea6a78f2b762ae6b67dd3b8e2ba78",
+      "tree": "ddb84f7e380a9650f013899f6d6985d5901da70d",
+      "subject": "perf(etf): freeze original binary storage with full control harness"
+    },
+    {
+      "label": "perf/etf-binary-segments/control-candidate",
+      "ref": "refs/tags/perf/etf-binary-segments/control-candidate",
+      "ref_object": "d14cd816e3ea58b7160c8b7e9b250e7839204f76",
+      "commit": "d14cd816e3ea58b7160c8b7e9b250e7839204f76",
+      "tree": "17d038fc4bb408b80fd440fc46b7945c216dd5f7",
+      "subject": "perf(etf): restore buffered binary candidate for full comparison"
+    },
+    {
+      "label": "perf/etf-binary-segments/final-baseline",
+      "ref": "refs/tags/perf/etf-binary-segments/final-baseline",
+      "ref_object": "cb63b252d48806a75ab282b471ff3aa439bdf36d",
+      "commit": "cb63b252d48806a75ab282b471ff3aa439bdf36d",
+      "tree": "f799ade64c3a7880fb3f126a93e4a3ff2e59fcbe",
+      "subject": "perf(etf): freeze final binary control baseline"
+    },
+    {
+      "label": "perf/etf-binary-segments/final-candidate",
+      "ref": "refs/tags/perf/etf-binary-segments/final-candidate",
+      "ref_object": "523f222da4a545e7697144f5cf868b36d2c09074",
+      "commit": "523f222da4a545e7697144f5cf868b36d2c09074",
+      "tree": "eaef223234b18f3bc5e706b776858d6674a4af33",
+      "subject": "perf(etf): freeze buffered binary candidate with validated controls"
+    },
+    {
+      "label": "perf/etf-buffer-handoff/baseline",
+      "ref": "refs/tags/perf/etf-buffer-handoff/baseline",
+      "ref_object": "3873f91085a1d70ad05b289120886a56ebc969f4",
+      "commit": "3873f91085a1d70ad05b289120886a56ebc969f4",
+      "tree": "609209ca63c00095cadf5d677867ffe58076b8bb",
+      "subject": "perf(etf): add a consuming buffer handoff for encoded terminals"
+    },
+    {
+      "label": "perf/etf-buffer-handoff/candidate",
+      "ref": "refs/tags/perf/etf-buffer-handoff/candidate",
+      "ref_object": "e6711bc6d53fc4f93628e3c33238becdbd903823",
+      "commit": "e6711bc6d53fc4f93628e3c33238becdbd903823",
+      "tree": "8a3c63bad84737adf283884b15cb595f8c5e154f",
+      "subject": "perf(etf): restore the consuming wire-buffer producer"
+    },
+    {
+      "label": "perf/etf-buffer-handoff/capacity-baseline",
+      "ref": "refs/tags/perf/etf-buffer-handoff/capacity-baseline",
+      "ref_object": "ff928170e83a372e4f8ecae7ab1c05e0a2646426",
+      "commit": "ff928170e83a372e4f8ecae7ab1c05e0a2646426",
+      "tree": "47e0edd1817f3ab955ee1642f56203ca3cfafa80",
+      "subject": "perf(etf): freeze the copied-buffer baseline with capacity reporting"
+    },
+    {
+      "label": "perf/etf-cons-counted/baseline",
+      "ref": "refs/tags/perf/etf-cons-counted/baseline",
+      "ref_object": "09e77fb1d83fd6ec470d8a973e8b9c498be68cf7",
+      "commit": "09e77fb1d83fd6ec470d8a973e8b9c498be68cf7",
+      "tree": "41725a3ff4937ca265b8d99224a6d444efa3df38",
+      "subject": "test(etf): permit typed excess-child refusal during cons append"
+    },
+    {
+      "label": "perf/etf-cons-counted/candidate",
+      "ref": "refs/tags/perf/etf-cons-counted/candidate",
+      "ref_object": "d02c85b27a37e50006c5cd0dca687b68ae37feb3",
+      "commit": "d02c85b27a37e50006c5cd0dca687b68ae37feb3",
+      "tree": "0b29450594c65616089f5de29fdf974b51ed1560",
+      "subject": "perf(etf): qualify counted inline cons child slots"
+    },
+    {
+      "label": "perf/etf-cons-counted/direct-root",
+      "ref": "refs/tags/perf/etf-cons-counted/direct-root",
+      "ref_object": "1c1648bb3808d6fc4a8e50fe58449181882b5480",
+      "commit": "1c1648bb3808d6fc4a8e50fe58449181882b5480",
+      "tree": "73dea5fc3b8d27b60b83d0678697c935881212bc",
+      "subject": "perf(etf): qualify direct root publication with inline cons slots"
+    },
+    {
+      "label": "perf/etf-cons-counted/expanded-baseline",
+      "ref": "refs/tags/perf/etf-cons-counted/expanded-baseline",
+      "ref_object": "ac32650f7b648ca8ddd9806c2869d8fab90bda2c",
+      "commit": "ac32650f7b648ca8ddd9806c2869d8fab90bda2c",
+      "tree": "ab2e728f4bf26ed8a9119c7ba73204eaa0b0ddbf",
+      "subject": "test(etf): freeze compound cons conversion controls"
+    },
+    {
+      "label": "perf/etf-cons-shared/baseline",
+      "ref": "refs/tags/perf/etf-cons-shared/baseline",
+      "ref_object": "5e3d6e9332ec215052ba51298d2760a37eb4b13e",
+      "commit": "5e3d6e9332ec215052ba51298d2760a37eb4b13e",
+      "tree": "c7da920cce6f87aaf3eae872ca30cc92d7f22dbd",
+      "subject": "test(etf): freeze populated map and cons interleaving control"
+    },
+    {
+      "label": "perf/etf-cons-shared/candidate",
+      "ref": "refs/tags/perf/etf-cons-shared/candidate",
+      "ref_object": "5ce89b4eaf330a5d5198b0d1538def693f646039",
+      "commit": "5ce89b4eaf330a5d5198b0d1538def693f646039",
+      "tree": "db1d593a57e7386fe7eb6851be101a9c4148bb47",
+      "subject": "perf(etf): qualify shared pending cons child storage"
+    },
+    {
+      "label": "perf/etf-cons-shared/final-baseline",
+      "ref": "refs/tags/perf/etf-cons-shared/final-baseline",
+      "ref_object": "392ccb0c91bde61f68d4f3da5893e4a9ef6bdd84",
+      "commit": "392ccb0c91bde61f68d4f3da5893e4a9ef6bdd84",
+      "tree": "18aa4c96d6e8060ee58e45c9678a881f06209b8a",
+      "subject": "test(etf): admit populated map setup within its work envelope"
+    },
+    {
+      "label": "perf/etf-cons-shared/nested-baseline",
+      "ref": "refs/tags/perf/etf-cons-shared/nested-baseline",
+      "ref_object": "9aca62167fbf13030cbbf621334fd4a7fb988ca3",
+      "commit": "9aca62167fbf13030cbbf621334fd4a7fb988ca3",
+      "tree": "3f1de1191efe3c70c9e7506edc1254dd88ac29a6",
+      "subject": "test(etf): freeze nested cons refusal in the allocation peer"
+    },
+    {
+      "label": "perf/etf-current-bignum/baseline",
+      "ref": "refs/tags/perf/etf-current-bignum/baseline",
+      "ref_object": "a13778e87ec846c451f6e14ddc68b54f30e68565",
+      "commit": "a13778e87ec846c451f6e14ddc68b54f30e68565",
+      "tree": "c5206c5880b5cd25bf9accd080b805f5b868ed80",
+      "subject": "perf(etf): freeze current arithmetic bignum conversion peer"
+    },
+    {
+      "label": "perf/etf-current-bignum/candidate",
+      "ref": "refs/tags/perf/etf-current-bignum/candidate",
+      "ref_object": "01f700832eb64f6df5c313bceb30eaeee7262ecf",
+      "commit": "01f700832eb64f6df5c313bceb30eaeee7262ecf",
+      "tree": "3f05ca46bfc75ad67b936f261f459390f6e38e23",
+      "subject": "perf(etf): accept current-source binary buffering"
+    },
+    {
+      "label": "perf/etf-current-binary/baseline",
+      "ref": "refs/tags/perf/etf-current-binary/baseline",
+      "ref_object": "2242ac6c22e854b1eb2fb220eea1ff963ef763d2",
+      "commit": "2242ac6c22e854b1eb2fb220eea1ff963ef763d2",
+      "tree": "e8185267382dca5c335faea571a6023183d2a0bf",
+      "subject": "perf(etf): freeze current per-event binary allocation peer"
+    },
+    {
+      "label": "perf/etf-current-binary/candidate",
+      "ref": "refs/tags/perf/etf-current-binary/candidate",
+      "ref_object": "e2d68d670416316c637fe504084edb17198b6d1d",
+      "commit": "e2d68d670416316c637fe504084edb17198b6d1d",
+      "tree": "67eb2a8183add66653c07795c3f2f2e948bd9a60",
+      "subject": "perf(etf): accept measured single-tree NIF decoding"
+    },
+    {
+      "label": "perf/etf-current-binary/final-baseline",
+      "ref": "refs/tags/perf/etf-current-binary/final-baseline",
+      "ref_object": "a13d47303a4a3decebf733923590960f1b1e5654",
+      "commit": "a13d47303a4a3decebf733923590960f1b1e5654",
+      "tree": "d47c7df590aaab41859b4b5d3b7dd5b2e2e1968b",
+      "subject": "test(etf): enforce retained binary work charge"
+    },
+    {
+      "label": "perf/etf-current-binary/final-candidate",
+      "ref": "refs/tags/perf/etf-current-binary/final-candidate",
+      "ref_object": "e2705bf192a6ef958080416aaff53e263645e127",
+      "commit": "e2705bf192a6ef958080416aaff53e263645e127",
+      "tree": "897bc7a9f786ac296b39ec1817aea78f3392a45d",
+      "subject": "test(etf): enforce retained binary work charge"
+    },
+    {
+      "label": "perf/etf-current-binary/owned-baseline",
+      "ref": "refs/tags/perf/etf-current-binary/owned-baseline",
+      "ref_object": "8ce229bba8468fcb435aa40e92e652d3ace941e7",
+      "commit": "8ce229bba8468fcb435aa40e92e652d3ace941e7",
+      "tree": "4cb182801ace8675f54008458a845034ba9eb6ad",
+      "subject": "test(etf): freeze real owned binary geometry controls"
+    },
+    {
+      "label": "perf/etf-current-binary/owned-candidate",
+      "ref": "refs/tags/perf/etf-current-binary/owned-candidate",
+      "ref_object": "9b89ca5f1f58b49a9b39066215de9a6e9cd390ae",
+      "commit": "9b89ca5f1f58b49a9b39066215de9a6e9cd390ae",
+      "tree": "a126bf86b2f71f3442497a86825cd3516496624a",
+      "subject": "test(etf): freeze real owned binary geometry controls"
+    },
+    {
+      "label": "perf/etf-default-framing/baseline",
+      "ref": "refs/tags/perf/etf-default-framing/baseline",
+      "ref_object": "43f642f918c800b0b68a36fb2f54dfce81462cbe",
+      "commit": "43f642f918c800b0b68a36fb2f54dfce81462cbe",
+      "tree": "7c31f59180727fece98b40310d5bd387cf83db52",
+      "subject": "perf(etf): exercise version framing with the bounded consumer sink"
+    },
+    {
+      "label": "perf/etf-default-framing/candidate",
+      "ref": "refs/tags/perf/etf-default-framing/candidate",
+      "ref_object": "8cbd9dc415566cee488ad39413d574b23a619d70",
+      "commit": "8cbd9dc415566cee488ad39413d574b23a619d70",
+      "tree": "41cea229ee64937f2be851d23b960642b1416516",
+      "subject": "perf(etf): frame default output without flattening its payloads"
+    },
+    {
+      "label": "perf/etf-nif-tree/baseline",
+      "ref": "refs/tags/perf/etf-nif-tree/baseline",
+      "ref_object": "744f9d9f51d01ded722b539fd3d759de2ca794af",
+      "commit": "744f9d9f51d01ded722b539fd3d759de2ca794af",
+      "tree": "ba202f62734b752cbc9aa07cd10fbec586d39993",
+      "subject": "test(etf): freeze selected NIF decode comparison workloads"
+    },
+    {
+      "label": "perf/etf-nif-tree/binary-root-candidate",
+      "ref": "refs/tags/perf/etf-nif-tree/binary-root-candidate",
+      "ref_object": "b804a80e7c19ff013683df33fdf92022ff67cb04",
+      "commit": "b804a80e7c19ff013683df33fdf92022ff67cb04",
+      "tree": "578adf0fdbd0ea18566b3b56bb2abdfb85519492",
+      "subject": "perf(etf): avoid effect-free binary root admission copies"
+    },
+    {
+      "label": "perf/etf-nif-tree/linear-baseline",
+      "ref": "refs/tags/perf/etf-nif-tree/linear-baseline",
+      "ref_object": "15e808cb021a528ae9cb9fa8cde3b60e109e7c72",
+      "commit": "15e808cb021a528ae9cb9fa8cde3b60e109e7c72",
+      "tree": "2ee755c76c6acbe7f67e8ef9aaa3a6af96bcbf1b",
+      "subject": "test(etf): keep NIF workload validation linear"
+    },
+    {
+      "label": "perf/etf-nif-tree/qualified-baseline",
+      "ref": "refs/tags/perf/etf-nif-tree/qualified-baseline",
+      "ref_object": "f445bb0179be3aa8d730daaf5409cfa1374e88b3",
+      "commit": "f445bb0179be3aa8d730daaf5409cfa1374e88b3",
+      "tree": "96e62098687773f2537cfe820313b0eb9f304a89",
+      "subject": "test(etf): validate complete NIF workload documents"
+    },
+    {
+      "label": "perf/etf-nif-tree/retained-candidate",
+      "ref": "refs/tags/perf/etf-nif-tree/retained-candidate",
+      "ref_object": "ed8b486a2e35981d8350a64f645d002c0ac6becd",
+      "commit": "ed8b486a2e35981d8350a64f645d002c0ac6becd",
+      "tree": "c1933e0980bf5e60e8b2397956cca79f6745f1df",
+      "subject": "perf(etf): qualify reuse of the first NIF format tree"
+    },
+    {
+      "label": "perf/etf-owned-bignum-audit/baseline",
+      "ref": "refs/tags/perf/etf-owned-bignum-audit/baseline",
+      "ref_object": "83736d7cd088bffc3a0ba1dfac07ef715dc141c0",
+      "commit": "88e9f1f5cdde87a74b47d965809b0716fcd2602a",
+      "tree": "a31b57613afe58dfa25e200e45e026f2ab6a3929",
+      "subject": "test(etf): retain the deep conversion oracle outside its builder closure"
+    },
+    {
+      "label": "perf/etf-owned-bignum-audit/helper",
+      "ref": "refs/tags/perf/etf-owned-bignum-audit/helper",
+      "ref_object": "089d33b0d21a496b02cfcfa1fab1885c6d62eada",
+      "commit": "c0d2805bbec3f6ed5bdb5194c6c8af4689447e2d",
+      "tree": "c04bf6e6facbe0303b80f30bba50d5c9d346e8f8",
+      "subject": "perf(etf): separate magnitude conversion from scalar dispatch for comparison"
+    },
+    {
+      "label": "perf/etf-owned-bignum-audit/inline",
+      "ref": "refs/tags/perf/etf-owned-bignum-audit/inline",
+      "ref_object": "1224386bca6ab1870673040d8fb6a638ae06d31b",
+      "commit": "d23c4ab11cae9f851b93a3c0c365032c1b1e94f9",
+      "tree": "4cfe344a0111cf1174501b9f16ffbbb024b37304",
+      "subject": "perf(etf): checkpoint direct owned bignum magnitude conversion"
+    },
+    {
+      "label": "perf/etf-owned-cons-audit/baseline",
+      "ref": "refs/tags/perf/etf-owned-cons-audit/baseline",
+      "ref_object": "c0d2805bbec3f6ed5bdb5194c6c8af4689447e2d",
+      "commit": "c0d2805bbec3f6ed5bdb5194c6c8af4689447e2d",
+      "tree": "c04bf6e6facbe0303b80f30bba50d5c9d346e8f8",
+      "subject": "perf(etf): separate magnitude conversion from scalar dispatch for comparison"
+    },
+    {
+      "label": "perf/etf-owned-cons-audit/candidate",
+      "ref": "refs/tags/perf/etf-owned-cons-audit/candidate",
+      "ref_object": "135dd6572023d4cd26a444093d88768efc8b8279",
+      "commit": "135dd6572023d4cd26a444093d88768efc8b8279",
+      "tree": "f049755cb86be50144c80b52c154db99246d2517",
+      "subject": "perf(etf): inline cons child seats for measured comparison"
+    },
+    {
+      "label": "perf/etf-owned-cons-audit/inline",
+      "ref": "refs/tags/perf/etf-owned-cons-audit/inline",
+      "ref_object": "306ac6597208fa0c39b0956f3c4c1fbba442a9d1",
+      "commit": "306ac6597208fa0c39b0956f3c4c1fbba442a9d1",
+      "tree": "66f5db1b804c193524790566ffb6a18015162c19",
+      "subject": "perf(etf): test inlining of cons append dispatch"
+    },
+    {
+      "label": "perf/etf-owned-cons-audit/root-inline",
+      "ref": "refs/tags/perf/etf-owned-cons-audit/root-inline",
+      "ref_object": "41c2bb3b42253eaa661faa2764ed38ad224c13be",
+      "commit": "41c2bb3b42253eaa661faa2764ed38ad224c13be",
+      "tree": "5272097e347dea6b77312f833ca0ba30afb8eca7",
+      "subject": "perf(etf): compare forced root append after dispatch profiling"
+    },
+    {
+      "label": "perf/etf-owned-cons-audit/visit-inline",
+      "ref": "refs/tags/perf/etf-owned-cons-audit/visit-inline",
+      "ref_object": "d2eac44b73fade81ab5560d4ba69f0447bc6f7e7",
+      "commit": "d2eac44b73fade81ab5560d4ba69f0447bc6f7e7",
+      "tree": "ca757752920ee82b976a332e384d5a66fc49367d",
+      "subject": "perf(etf): compare cons event dispatch inlining"
+    },
+    {
+      "label": "perf/etf-scalar-audit/atom",
+      "ref": "refs/tags/perf/etf-scalar-audit/atom",
+      "ref_object": "26904c451420116a7de82a9c74548fb4699a8da9",
+      "commit": "e5662d094834dbd44cccc7e05d23ee063d16108f",
+      "tree": "8d909bb484c145ae7e672dbe66e667133292249e",
+      "subject": "perf(etf): freeze lazy atom counting against guarded baseline"
+    },
+    {
+      "label": "perf/etf-scalar-audit/baseline",
+      "ref": "refs/tags/perf/etf-scalar-audit/baseline",
+      "ref_object": "2b2ff0be85b790ad20bea0dda0f2c2b39aaf8b31",
+      "commit": "41392593f156133820c7d3f3f9a0745c3ca48e5b",
+      "tree": "85779033e2b8618a6c94ff6bddd9c998b4e7f998",
+      "subject": "test(etf): freeze scalar comparison baseline with byte guards"
+    },
+    {
+      "label": "perf/etf-scalar-audit/float",
+      "ref": "refs/tags/perf/etf-scalar-audit/float",
+      "ref_object": "379c7143ca78dc0a0ac422529f8bdf83046a249a",
+      "commit": "d58993d2b2a5bbfa5391385504823a258385ef31",
+      "tree": "3a7566f0cf9891cd12ac23aaeb9db50c1fdadc9b",
+      "subject": "perf(etf): checkpoint direct legacy float size counting"
+    },
+    {
+      "label": "perf/gc-final-fanout/baseline",
+      "ref": "refs/tags/perf/gc-final-fanout/baseline",
+      "ref_object": "930dc105276fe002b4ffacf0902d39bc46955d5a",
+      "commit": "930dc105276fe002b4ffacf0902d39bc46955d5a",
+      "tree": "ddb6ee68ea52c1367b7c5e5c09ac545321ea02a6",
+      "subject": "test(gc): freeze fanout workloads and final resource retirement"
+    },
+    {
+      "label": "perf/gc-final-fanout/candidate",
+      "ref": "refs/tags/perf/gc-final-fanout/candidate",
+      "ref_object": "696f058490858522cceada22c110d7c05eeefdb5",
+      "commit": "696f058490858522cceada22c110d7c05eeefdb5",
+      "tree": "45030a90028c717fd37186a4210f054820475fa4",
+      "subject": "perf(gc): move original roles into the final exit fanout destination"
+    },
+    {
+      "label": "perf/gc-final-fanout/final-candidate",
+      "ref": "refs/tags/perf/gc-final-fanout/final-candidate",
+      "ref_object": "39c5f090839a8702c97d132791b2f6a34283fa18",
+      "commit": "39c5f090839a8702c97d132791b2f6a34283fa18",
+      "tree": "1828ed9a64e29d1d74189388d7ea164630f46a7a",
+      "subject": "fix(gc): consume the existing detached role vector directly"
+    },
+    {
+      "label": "perf/gc-final-fanout/pinned-threaded-baseline",
+      "ref": "refs/tags/perf/gc-final-fanout/pinned-threaded-baseline",
+      "ref_object": "fb96fc0c6168792d04da6cd0d91b63e07ca158ab",
+      "commit": "fb96fc0c6168792d04da6cd0d91b63e07ca158ab",
+      "tree": "414bdfd7eaa6cb9723b5ee8ac97868728dcb2dbe",
+      "subject": "test(gc): pin concurrent fanout workers before fixture setup"
+    },
+    {
+      "label": "perf/gc-final-fanout/pinned-threaded-candidate",
+      "ref": "refs/tags/perf/gc-final-fanout/pinned-threaded-candidate",
+      "ref_object": "1f279288e8ca1b9710ca7cb7391baca4419b80b3",
+      "commit": "1f279288e8ca1b9710ca7cb7391baca4419b80b3",
+      "tree": "d5c7f5405afe42eb7081d94c1e9f23d0fc2e7116",
+      "subject": "test(gc): pin concurrent fanout workers before fixture setup"
+    },
+    {
+      "label": "perf/gc-final-fanout/threaded-baseline",
+      "ref": "refs/tags/perf/gc-final-fanout/threaded-baseline",
+      "ref_object": "36c462692792b920d02a5bd5fed899974ac642be",
+      "commit": "36c462692792b920d02a5bd5fed899974ac642be",
+      "tree": "5e773aedac26b2792ceb6897dc727a3c0f3f4f07",
+      "subject": "perf(gc): freeze shared-domain control with original final clones"
+    },
+    {
+      "label": "perf/gc-final-fanout/threaded-candidate",
+      "ref": "refs/tags/perf/gc-final-fanout/threaded-candidate",
+      "ref_object": "a2d06cb254f31729380016c7460cb6d50ec127d6",
+      "commit": "a2d06cb254f31729380016c7460cb6d50ec127d6",
+      "tree": "4eaee2e1a59e1a7b8756beb0b2036fa94e21b6b6",
+      "subject": "test(gc): freeze shared-domain threaded fanout control"
+    },
+    {
+      "label": "perf/gc-single-pin/candidate",
+      "ref": "refs/tags/perf/gc-single-pin/candidate",
+      "ref_object": "4b3d488f439d8c80a12c7a47e75c0d7efe7f3940",
+      "commit": "4b3d488f439d8c80a12c7a47e75c0d7efe7f3940",
+      "tree": "dda807fab0fee3719990d766866f6818ddf0eeab",
+      "subject": "perf(gc): qualify consuming single-pin root scratch without staging allocation"
+    },
+    {
+      "label": "perf/gc-single-pin/final-baseline",
+      "ref": "refs/tags/perf/gc-single-pin/final-baseline",
+      "ref_object": "b49c8e8d7b5511c21a33f12d344a1529cb5bdc25",
+      "commit": "b49c8e8d7b5511c21a33f12d344a1529cb5bdc25",
+      "tree": "1903eba09a4f4d4f1298eaeb42f7de883db66846",
+      "subject": "perf(gc): freeze matched pin-vector allocation control"
+    },
+    {
+      "label": "perf/gc-single-pin/final-candidate",
+      "ref": "refs/tags/perf/gc-single-pin/final-candidate",
+      "ref_object": "2d7868891b0552ecbf3350ecb7083b4d1b7a7e4e",
+      "commit": "2d7868891b0552ecbf3350ecb7083b4d1b7a7e4e",
+      "tree": "723dd067de50d20655f5f143616dc1c04ae1a4ee",
+      "subject": "test(gc): verify populated pin paths and stale admission ordering"
+    },
+    {
+      "label": "perf/timer-clock-read-lock/paired-peer",
+      "ref": "refs/tags/perf/timer-clock-read-lock/paired-peer",
+      "ref_object": "4a167ebbebcce40bf8065ce5cbfc3005cb7a1cf2",
+      "commit": "4a167ebbebcce40bf8065ce5cbfc3005cb7a1cf2",
+      "tree": "b06f4e4898e036ed37e3997bdffc104317fa93a9",
+      "subject": "perf(timer): freeze paired-sampling shared-read attribution peer"
+    },
+    {
+      "label": "perf/timer-clock-read-lock/split-candidate",
+      "ref": "refs/tags/perf/timer-clock-read-lock/split-candidate",
+      "ref_object": "bab3992211d03d4176c3a9185e17ecf9bbd752f1",
+      "commit": "bab3992211d03d4176c3a9185e17ecf9bbd752f1",
+      "tree": "73b365fc25a9c779a92244a6ff949a44c2369e62",
+      "subject": "perf(timer): experiment with shared immutable clock reads"
+    },
+    {
+      "label": "perf/timer-compaction/baseline",
+      "ref": "refs/tags/perf/timer-compaction/baseline",
+      "ref_object": "0359f8f1f7048b2cf8cb9c6ac46cf2f9bc0e9dd8",
+      "commit": "0359f8f1f7048b2cf8cb9c6ac46cf2f9bc0e9dd8",
+      "tree": "1a5574175f9ee9f43f850bb1c9290c313ec150a3",
+      "subject": "test(timer): freeze historical capacity compaction and refusal controls"
+    },
+    {
+      "label": "perf/timer-compaction/candidate",
+      "ref": "refs/tags/perf/timer-compaction/candidate",
+      "ref_object": "5353ba221ab6c67831f14c0007aefaeea06800b7",
+      "commit": "5353ba221ab6c67831f14c0007aefaeea06800b7",
+      "tree": "bb1e6a5ea323c930454a0eee7ce7f4f97865175a",
+      "subject": "perf(timer): compare current heap scan against historical map capacity"
+    },
+    {
+      "label": "perf/timer-entry-ref/baseline",
+      "ref": "refs/tags/perf/timer-entry-ref/baseline",
+      "ref_object": "51f1daa65c80c790a139a680418e849632dad28e",
+      "commit": "51f1daa65c80c790a139a680418e849632dad28e",
+      "tree": "33f41aeacd4d53e0334230cb1964e26953f315eb",
+      "subject": "test(timer): freeze complete expiry lifetime and explicit RandomState policy"
+    },
+    {
+      "label": "perf/timer-entry-ref/candidate",
+      "ref": "refs/tags/perf/timer-entry-ref/candidate",
+      "ref_object": "60f74bf0524e19d8a81c606df6767e07349ea325",
+      "commit": "60f74bf0524e19d8a81c606df6767e07349ea325",
+      "tree": "4790ac7760813bcfe62d726d017797546c8ae2c8",
+      "subject": "perf(timer): qualify sequence and remove through one borrowed entry lookup"
+    },
+    {
+      "label": "perf/timer-entry-ref/final-production",
+      "ref": "refs/tags/perf/timer-entry-ref/final-production",
+      "ref_object": "d69e9b50e7fcc6209751105527db8367e3488e78",
+      "commit": "d69e9b50e7fcc6209751105527db8367e3488e78",
+      "tree": "5904e76c3198fbd790ddeb74dcc340a4e9699275",
+      "subject": "chore(timer): normalize dependency manifest ending"
+    },
+    {
+      "label": "perf/timer-entry-ref/map-only",
+      "ref": "refs/tags/perf/timer-entry-ref/map-only",
+      "ref_object": "a2058d53c86bfc55c6b0f9b2011f71a36e6e1774",
+      "commit": "a2058d53c86bfc55c6b0f9b2011f71a36e6e1774",
+      "tree": "2c762a14a6f2831b496ee3e0a8835dab42e557e3",
+      "subject": "perf(timer): freeze test-only hashbrown map peer with standard RandomState"
+    },
+    {
+      "label": "perf/timer-entry-ref/production-candidate",
+      "ref": "refs/tags/perf/timer-entry-ref/production-candidate",
+      "ref_object": "529ebd99279a3f88112dd075bcd78fd76427cba1",
+      "commit": "529ebd99279a3f88112dd075bcd78fd76427cba1",
+      "tree": "267fd6f616171a290b47cab290a6479b8a8811d8",
+      "subject": "perf(timer): expire sequence-qualified timers through one borrowed lookup"
+    },
+    {
+      "label": "perf/timer-entry-ref/qualified-candidate",
+      "ref": "refs/tags/perf/timer-entry-ref/qualified-candidate",
+      "ref_object": "02b2bb8aaae7190e5b7ea69626ab3d06736304af",
+      "commit": "02b2bb8aaae7190e5b7ea69626ab3d06736304af",
+      "tree": "5c77bae3a4671e00f2832f969040c0c34a72fad1",
+      "subject": "test(timer): keep hash-count fixture wheel borrow immutable"
+    },
+    {
+      "label": "perf/timer-native-sampling/baseline",
+      "ref": "refs/tags/perf/timer-native-sampling/baseline",
+      "ref_object": "0fec3263a9516753973c7c9747e9bcbe14f664a4",
+      "commit": "0fec3263a9516753973c7c9747e9bcbe14f664a4",
+      "tree": "a2a2b4dc56e8364dc056d2653e54b6886a030b21",
+      "subject": "test(timer): add native clock fixed-work qualification"
+    },
+    {
+      "label": "perf/timer-native-sampling/pinned-baseline",
+      "ref": "refs/tags/perf/timer-native-sampling/pinned-baseline",
+      "ref_object": "84e5db287a747a5b40de3eeafb6be9f1736abc59",
+      "commit": "84e5db287a747a5b40de3eeafb6be9f1736abc59",
+      "tree": "c7d3b69ccc1839888f7edbef659600d62f133203",
+      "subject": "test(timer): pin native clock qualification workers independently"
+    },
+    {
+      "label": "perf/timer-native-sampling/pinned-unix-candidate",
+      "ref": "refs/tags/perf/timer-native-sampling/pinned-unix-candidate",
+      "ref_object": "2f4fcb5f21bb4c40ceb5d4af50bac960af4ff608",
+      "commit": "2f4fcb5f21bb4c40ceb5d4af50bac960af4ff608",
+      "tree": "747dd8546fab3f73c2e18d8cde3d81187e906401",
+      "subject": "test(timer): pin native clock qualification workers independently"
+    },
+    {
+      "label": "perf/timer-native-sampling/qualified-baseline",
+      "ref": "refs/tags/perf/timer-native-sampling/qualified-baseline",
+      "ref_object": "c21a25d609119bd75b1898ea8aed2f68a1075ed2",
+      "commit": "c21a25d609119bd75b1898ea8aed2f68a1075ed2",
+      "tree": "f4c8b0a8853ef29ffd58a94cbde6e3ecb9b2f9c7",
+      "subject": "test(timer): reject empty clock qualification workloads"
+    },
+    {
+      "label": "perf/timer-native-sampling/qualified-total-cpu-runner",
+      "ref": "refs/tags/perf/timer-native-sampling/qualified-total-cpu-runner",
+      "ref_object": "b5e6ad580cb314844aebd03241f7002e0ee0f129",
+      "commit": "b5e6ad580cb314844aebd03241f7002e0ee0f129",
+      "tree": "3737ace0b646f30c7ed04b0f6809213d22f44e9d",
+      "subject": "chore(perf): keep raw perf task CPU explicitly user mode"
+    },
+    {
+      "label": "perf/timer-native-sampling/qualified-unix-candidate",
+      "ref": "refs/tags/perf/timer-native-sampling/qualified-unix-candidate",
+      "ref_object": "5e084f0c94ada4039b8dccf06d4c26f5ae8ed8f2",
+      "commit": "5e084f0c94ada4039b8dccf06d4c26f5ae8ed8f2",
+      "tree": "c4d6c283e23af2402525e2c8d9c04e97bee7d482",
+      "subject": "test(timer): qualify private native provider selection and failures"
+    },
+    {
+      "label": "perf/timer-native-sampling/qualified-wait4-runner",
+      "ref": "refs/tags/perf/timer-native-sampling/qualified-wait4-runner",
+      "ref_object": "5b7515b4529239dfd39e33dece9a05e682b7715a",
+      "commit": "5b7515b4529239dfd39e33dece9a05e682b7715a",
+      "tree": "5c4df1745f6963f7ba9d65a6918fa73698aafffc",
+      "subject": "fix(perf): name task CPU accounting by its actual provider"
+    },
+    {
+      "label": "perf/timer-native-sampling/total-cpu-runner",
+      "ref": "refs/tags/perf/timer-native-sampling/total-cpu-runner",
+      "ref_object": "d92ea2b08ee5845b6d00153b2b8c8ce71edb45fe",
+      "commit": "d92ea2b08ee5845b6d00153b2b8c8ce71edb45fe",
+      "tree": "37255719df33d7e9b4954254958cb86c3ff03884",
+      "subject": "chore(perf): distinguish user CPU from total threaded task CPU"
+    },
+    {
+      "label": "perf/timer-native-sampling/unix-candidate",
+      "ref": "refs/tags/perf/timer-native-sampling/unix-candidate",
+      "ref_object": "22740f1ebd07ff61ccc810a55153f0812abb7292",
+      "commit": "22740f1ebd07ff61ccc810a55153f0812abb7292",
+      "tree": "fa766d7d11ef32dd4f0dcde1fdfe01de3a4a8243",
+      "subject": "test(timer): reject empty clock qualification workloads"
+    },
+    {
+      "label": "perf/timer-native-sampling/wait4-total-cpu-runner",
+      "ref": "refs/tags/perf/timer-native-sampling/wait4-total-cpu-runner",
+      "ref_object": "0683e7aa62bbd69b3adbdfddd963c2600e78f383",
+      "commit": "0683e7aa62bbd69b3adbdfddd963c2600e78f383",
+      "tree": "98ea786cd4e73ca3393bee1a24efc2f9208fa4b9",
+      "subject": "fix(perf): use wait4 for total workload CPU accounting"
+    },
+    {
+      "label": "perf/timer-rebuild/baseline",
+      "ref": "refs/tags/perf/timer-rebuild/baseline",
+      "ref_object": "97dab288fca4574e30b34f70e6ab8514738177d9",
+      "commit": "97dab288fca4574e30b34f70e6ab8514738177d9",
+      "tree": "90f83d52677afea3f9b0a6bd22eb12a8dfa37b21",
+      "subject": "test(timer): freeze full arm read cancel churn and replacement controls"
+    },
+    {
+      "label": "perf/timer-rebuild/candidate",
+      "ref": "refs/tags/perf/timer-rebuild/candidate",
+      "ref_object": "97011d6d3470eedfc3797588cea8aaa22eb94eeb",
+      "commit": "97011d6d3470eedfc3797588cea8aaa22eb94eeb",
+      "tree": "1725971a205318823355075047e988f272d91b49",
+      "subject": "perf(timer): admit sparse map rebuilding before live entry transfer"
+    },
+    {
+      "label": "perf/timer-rebuild/guarded-candidate",
+      "ref": "refs/tags/perf/timer-rebuild/guarded-candidate",
+      "ref_object": "bdad5a6ad29d7ed1c911d3de0303e5e974e30a92",
+      "commit": "bdad5a6ad29d7ed1c911d3de0303e5e974e30a92",
+      "tree": "fdbb0aeb31d8672f0eda5b92b50baf15dcf52197",
+      "subject": "perf(timer): guard ordinary cancellation before sparse rebuild helper"
+    },
+    {
+      "label": "perf/timer-rebuild/production-candidate",
+      "ref": "refs/tags/perf/timer-rebuild/production-candidate",
+      "ref_object": "f3cfefb369e7404146caab4fed3d6763c3651f92",
+      "commit": "f3cfefb369e7404146caab4fed3d6763c3651f92",
+      "tree": "909a62aceabaf01c712eac4d6b426d33f0b2a367",
+      "subject": "perf(timer): compact historically sparse timer maps with admitted ownership transfer"
+    },
+    {
+      "label": "perf/timer-rebuild/qualified-candidate",
+      "ref": "refs/tags/perf/timer-rebuild/qualified-candidate",
+      "ref_object": "7190609197589a1fb6e862868e80a386c1a4f69d",
+      "commit": "7190609197589a1fb6e862868e80a386c1a4f69d",
+      "tree": "d8fb27c3ee61aa9789c0c74e25439312846fcaac",
+      "subject": "test(timer): prove original resource custody across sparse rebuild refusal"
+    },
+    {
+      "label": "perf/trace-call-pattern/baseline",
+      "ref": "refs/tags/perf/trace-call-pattern/baseline",
+      "ref_object": "f238334761c97039fc841b47125391a8c432c66d",
+      "commit": "f238334761c97039fc841b47125391a8c432c66d",
+      "tree": "2578d5c7f2a409879f2cc296609201f774041c4a",
+      "subject": "test(trace): freeze populated call-pattern lookup controls"
+    },
+    {
+      "label": "perf/trace-call-pattern/control-baseline",
+      "ref": "refs/tags/perf/trace-call-pattern/control-baseline",
+      "ref_object": "d6f4e00fe4d0711114dc275841fc54220e89d421",
+      "commit": "d6f4e00fe4d0711114dc275841fc54220e89d421",
+      "tree": "df69d5ed36f8c3f3ca30cdbce11f9faa3246d68e",
+      "subject": "perf(trace): freeze original key copies with shared reader controls"
+    },
+    {
+      "label": "perf/trace-call-pattern/control-candidate",
+      "ref": "refs/tags/perf/trace-call-pattern/control-candidate",
+      "ref_object": "ff1b89043a4637bc8de47c9ada8f6fb9665444f0",
+      "commit": "ff1b89043a4637bc8de47c9ada8f6fb9665444f0",
+      "tree": "518fd8b0e02e79df97ce5dc58bf0fedd30340216",
+      "subject": "test(trace): qualify wildcard tombstones and concurrent route ownership"
+    },
+    {
+      "label": "perf/trace-call-pattern/final-baseline",
+      "ref": "refs/tags/perf/trace-call-pattern/final-baseline",
+      "ref_object": "0a76f57028891ac3b7869a63faba78f2fb88e889",
+      "commit": "0a76f57028891ac3b7869a63faba78f2fb88e889",
+      "tree": "3d3647914fe4eacb965752bb12a5e6eb064bbf42",
+      "subject": "test(trace): retain output route capacity in comparison evidence"
+    },
+    {
+      "label": "perf/trace-call-pattern/final-candidate",
+      "ref": "refs/tags/perf/trace-call-pattern/final-candidate",
+      "ref_object": "301f8038373522a669f65ed9572c00ba4d7738ae",
+      "commit": "301f8038373522a669f65ed9572c00ba4d7738ae",
+      "tree": "0b7d427e480877ff7e502fce22088c738921f1a5",
+      "subject": "perf(trace): borrow exact call keys and build fallback keys lazily"
+    },
+    {
+      "label": "perf/trace-link-clear/baseline",
+      "ref": "refs/tags/perf/trace-link-clear/baseline",
+      "ref_object": "c3d841806ce0ed161a667d318a7b6f7a1c82c3a5",
+      "commit": "c3d841806ce0ed161a667d318a7b6f7a1c82c3a5",
+      "tree": "fe537ff58ff3a187c2a7bcefbeca8a87a8e414df",
+      "subject": "test(trace): freeze link clear admission and contention controls"
+    },
+    {
+      "label": "perf/trace-link-clear/candidate",
+      "ref": "refs/tags/perf/trace-link-clear/candidate",
+      "ref_object": "99d35d94ec564608280922bfcdb5d08d09670827",
+      "commit": "99d35d94ec564608280922bfcdb5d08d09670827",
+      "tree": "c19530834ff32f1b0e21d863cabe09d22c23a7d1",
+      "subject": "perf(trace): publish committed link flags after validation-only admission"
+    },
+    {
+      "label": "perf/trace-link-clear/final-candidate",
+      "ref": "refs/tags/perf/trace-link-clear/final-candidate",
+      "ref_object": "a59be097bedaf0e158178e5b1c7f24c9a85f0e4e",
+      "commit": "a59be097bedaf0e158178e5b1c7f24c9a85f0e4e",
+      "tree": "4314ea37e4dd33336f9808bc1241e6c298580490",
+      "subject": "test(trace): assert validation success without a unit comparison"
+    },
+    {
+      "label": "perf/trace-message-routes/baseline",
+      "ref": "refs/tags/perf/trace-message-routes/baseline",
+      "ref_object": "8fe0919bb82f58211b43d1a551370292ef01cfba",
+      "commit": "8fe0919bb82f58211b43d1a551370292ef01cfba",
+      "tree": "5d24f27f1c4938af83a23d894f109763386ddfb0",
+      "subject": "test(trace): freeze message eligibility and retained capacity controls"
+    },
+    {
+      "label": "perf/trace-message-routes/borrowed",
+      "ref": "refs/tags/perf/trace-message-routes/borrowed",
+      "ref_object": "99e06e1b2077e324a617211dd6d361a36dc2193e",
+      "commit": "99e06e1b2077e324a617211dd6d361a36dc2193e",
+      "tree": "1b7e8ff13407bc3315b48a45d74dcfa4d83a58f9",
+      "subject": "perf(trace): stage borrowed eligible message rows before destination admission"
+    },
+    {
+      "label": "perf/trace-message-routes/counted",
+      "ref": "refs/tags/perf/trace-message-routes/counted",
+      "ref_object": "f3e2c6b3c3ddec98cedf3d99d1ce11414ceb9fc8",
+      "commit": "f3e2c6b3c3ddec98cedf3d99d1ce11414ceb9fc8",
+      "tree": "008a17aaecf43aab9f32d822f4235e61d0b0ea9a",
+      "subject": "perf(trace): freeze private counted message-route reservation candidate"
+    },
+    {
+      "label": "perf/trace-message-routes/inline-cache",
+      "ref": "refs/tags/perf/trace-message-routes/inline-cache",
+      "ref_object": "0f33a0b9a4aa7f6728251f47ec462ad334c53104",
+      "commit": "0f33a0b9a4aa7f6728251f47ec462ad334c53104",
+      "tree": "7d969ca5b5dccc4a462f3b2a19ab83def7f6abd2",
+      "subject": "perf(trace): test inline borrowed eligibility seats before message retention"
+    },
+    {
+      "label": "perf-rejected/dreamvm-etf/cons-inline-seats",
+      "ref": "refs/tags/perf-rejected/dreamvm-etf/cons-inline-seats",
+      "ref_object": "135dd6572023d4cd26a444093d88768efc8b8279",
+      "commit": "135dd6572023d4cd26a444093d88768efc8b8279",
+      "tree": "f049755cb86be50144c80b52c154db99246d2517",
+      "subject": "perf(etf): inline cons child seats for measured comparison"
+    },
+    {
+      "label": "perf-rejected/dreamvm-etf/preserved-default-chunks",
+      "ref": "refs/tags/perf-rejected/dreamvm-etf/preserved-default-chunks",
+      "ref_object": "8cbd9dc415566cee488ad39413d574b23a619d70",
+      "commit": "8cbd9dc415566cee488ad39413d574b23a619d70",
+      "tree": "41cea229ee64937f2be851d23b960642b1416516",
+      "subject": "perf(etf): frame default output without flattening its payloads"
+    },
+    {
+      "label": "perf-rejected/dreamvm-timer/historical-heap-scan",
+      "ref": "refs/tags/perf-rejected/dreamvm-timer/historical-heap-scan",
+      "ref_object": "5353ba221ab6c67831f14c0007aefaeea06800b7",
+      "commit": "5353ba221ab6c67831f14c0007aefaeea06800b7",
+      "tree": "bb1e6a5ea323c930454a0eee7ce7f4f97865175a",
+      "subject": "perf(timer): compare current heap scan against historical map capacity"
+    },
+    {
+      "label": "perf-rejected/dreamvm-timer/unguarded-sparse-map-rebuild",
+      "ref": "refs/tags/perf-rejected/dreamvm-timer/unguarded-sparse-map-rebuild",
+      "ref_object": "7190609197589a1fb6e862868e80a386c1a4f69d",
+      "commit": "7190609197589a1fb6e862868e80a386c1a4f69d",
+      "tree": "d8fb27c3ee61aa9789c0c74e25439312846fcaac",
+      "subject": "test(timer): prove original resource custody across sparse rebuild refusal"
+    },
+    {
+      "label": "perf-rejected/dreamvm-trace/borrowed-message-eligibility",
+      "ref": "refs/tags/perf-rejected/dreamvm-trace/borrowed-message-eligibility",
+      "ref_object": "99e06e1b2077e324a617211dd6d361a36dc2193e",
+      "commit": "99e06e1b2077e324a617211dd6d361a36dc2193e",
+      "tree": "1b7e8ff13407bc3315b48a45d74dcfa4d83a58f9",
+      "subject": "perf(trace): stage borrowed eligible message rows before destination admission"
+    },
+    {
+      "label": "perf-rejected/dreamvm-trace/count-before-message-retention",
+      "ref": "refs/tags/perf-rejected/dreamvm-trace/count-before-message-retention",
+      "ref_object": "f3e2c6b3c3ddec98cedf3d99d1ce11414ceb9fc8",
+      "commit": "f3e2c6b3c3ddec98cedf3d99d1ce11414ceb9fc8",
+      "tree": "008a17aaecf43aab9f32d822f4235e61d0b0ea9a",
+      "subject": "perf(trace): freeze private counted message-route reservation candidate"
+    },
+    {
+      "label": "perf-rejected/dreamvm-trace/inline-message-eligibility",
+      "ref": "refs/tags/perf-rejected/dreamvm-trace/inline-message-eligibility",
+      "ref_object": "0f33a0b9a4aa7f6728251f47ec462ad334c53104",
+      "commit": "0f33a0b9a4aa7f6728251f47ec462ad334c53104",
+      "tree": "7d969ca5b5dccc4a462f3b2a19ab83def7f6abd2",
+      "subject": "perf(trace): test inline borrowed eligibility seats before message retention"
+    },
+    {
+      "label": "perf/fixed-compare/host-and-rss",
+      "ref": "refs/tags/perf/fixed-compare/host-and-rss",
+      "ref_object": "bd39e4abe569ba1b3e94c073b6461a94d9b761b0",
+      "commit": "bd39e4abe569ba1b3e94c073b6461a94d9b761b0",
+      "tree": "7120fb7269f59c0c3cbdb3ac2262e7cc2bb6e783",
+      "subject": "perf: keep per-leg CPU evidence compact"
+    },
+    {
+      "label": "perf/fixed-compare/wait4-rss",
+      "ref": "refs/tags/perf/fixed-compare/wait4-rss",
+      "ref_object": "be7b3ed67d55be90d12dedf5718d66ed2e11d56a",
+      "commit": "be7b3ed67d55be90d12dedf5718d66ed2e11d56a",
+      "tree": "6e4c58b6e077b9285f564b93df0d2a7d17f745ff",
+      "subject": "perf: measure process RSS through wait4 without extra packages"
+    }
+  ]
+}

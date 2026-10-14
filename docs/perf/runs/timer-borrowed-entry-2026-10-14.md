@@ -1,5 +1,10 @@
 # Borrowed-entry timer expiry
 
+Source labels in this record are historical lookup keys. The local experiment
+branches and tags were removed after consolidation. The [frozen source
+inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
+exact revisions retained in the history of `audrey-improvements-20261013`.
+
 Status: Accepted
 
 The sole wheel map now uses hashbrown 0.17.1 with explicit standard RandomState.
@@ -125,8 +130,8 @@ accepted the evidence after distinguishing initially armed timers from
 surviving expiry outputs in both timing and allocation row metadata.
 
 Source tags `perf/timer-entry-ref/baseline`, `map-only`, `qualified-candidate`
-and `final-production` retain the four builds. The private experiment remains
-on `experiment/timer-borrowed-expiry`; accepted source has one map and expiry
+and `final-production` retain the four builds. The private experiment is archived under
+historical label `experiment/timer-borrowed-expiry`; accepted source has one map and expiry
 path, with no conditional std peer or test-only selector. The
 [raw packet](timer-borrowed-entry-2026-10-14.json) contains 51 private rows,17 final
 rows, two extended controls,24 private and 16 final native allocation profiles'

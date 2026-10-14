@@ -1,5 +1,10 @@
 # Writable append single-pin allocation
 
+Source labels in this record are historical lookup keys. The local experiment
+branches and tags were removed after consolidation. The [frozen source
+inventory](../experiments/audrey-source-snapshots-2026-10-14.json) maps them to
+exact revisions retained in the history of `audrey-improvements-20261013`.
+
 Status: Accepted
 
 `ProcessTermScope::try_active_writable_append` now consumes its pin directly
