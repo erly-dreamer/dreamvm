@@ -3206,3 +3206,7 @@ mod tests {
         assert_eq!(published, 65);
     }
 }
+
+#[cfg(test)]
+#[path = "selected_encode_perf.rs"]
+mod perf;
