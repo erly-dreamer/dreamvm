@@ -105762,7 +105762,9 @@ mod tests {
                 dreamvm_rust_process::ExitDisposition::Deferred
             }
         }
-        for refuse_cleanup in [false, true] {
+        for (refuse_cleanup, actual_incident) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut kernel = claimed_kernel();
             let (probe, _, exits, drops) = root_admission_probe(false);
             let kills = Arc::new(AtomicUsize::new(0));
@@ -105779,8 +105781,12 @@ mod tests {
             if refuse_cleanup {
                 reject_next_terminal_cleanup_allocation_for_test();
             }
+            let incident = actual_incident.then(|| {
+                std::panic::catch_unwind(|| panic!("original pre-seating encoder incident"))
+                    .unwrap_err()
+            });
             match kernel
-                .select_process_apply_admission_incident(&pid, ack, None)
+                .select_process_apply_admission_incident(&pid, ack, incident)
                 .unwrap()
             {
                 ResidentTerminalStart::Ready(selected) => {
