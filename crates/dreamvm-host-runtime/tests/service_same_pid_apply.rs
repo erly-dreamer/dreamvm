@@ -706,6 +706,25 @@ fn async_init_uses_original_pid_and_mailbox_before_ready() {
                         .unwrap(),
                 );
                 assert_eq!(stored, 73);
+                match context
+                    .apply_caught(
+                        atom("convergence_apply_exception"),
+                        atom("raise_exit"),
+                        vec![],
+                    )
+                    .await
+                {
+                    Err(dreamvm_host_runtime::ProcessApplyError::Exception {
+                        class,
+                        reason,
+                        stacktrace,
+                    }) => {
+                        assert_eq!(class, atom("exit"));
+                        assert_eq!(decode_owned::<Atom>(reason), atom("exited"));
+                        drop(stacktrace);
+                    }
+                    other => panic!("expected caught init exit, got {other:?}"),
+                }
                 context.send_self(73_u64).unwrap();
                 let applied: Pid = decode_owned(
                     context

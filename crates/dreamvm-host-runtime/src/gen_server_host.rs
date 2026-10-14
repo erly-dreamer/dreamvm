@@ -614,8 +614,8 @@ impl GenServerWiring {
 
 /// Callback-specific work run inside the shared hosted-service lifecycle.
 ///
-/// The raw driver converts through ETF and delegates to `erly-genserver-core`.
-/// The typed driver decodes the mailbox's DREAM terms directly. Both retain
+/// The raw driver converts callback payloads through ETF; the typed driver
+/// decodes DREAM terms directly. Both settle owned actions and retain
 /// the same pid bridge, timeout arbitration, hibernation waits, termination
 /// ordering, and scheduler effect route.
 pub(crate) trait HostedDriver: Send + 'static {
@@ -1105,7 +1105,25 @@ where
         };
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
         let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
-        let Some(result) = await_async_owned_init(inbound.cancel_rx.clone(), init).await else {
+        let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
+        if let Some(reason) = inbound.take_exit() {
+            // The scheduler already selected the exact startup reason and
+            // original hosted exit purpose. Join that cleanup, without
+            // replacing it with a factory result or publishing ready.
+            crate::process_tier::retire_native_home_value((reason, result));
+            let _ = wiring.effects.complete_hosted_exit_owned();
+            let cleanup = runtime_authority.selected_initialization_close_claim();
+            let _ = ack_tx.send(InitAck::Failed { cleanup });
+            return;
+        }
+        if let Some(cleanup) = runtime_authority.selected_initialization_close_claim() {
+            crate::process_tier::retire_native_home_value(result);
+            let _ = ack_tx.send(InitAck::Failed {
+                cleanup: Some(cleanup),
+            });
+            return;
+        }
+        let Some(result) = result else {
             return;
         };
         let mut state = match result {
@@ -1471,7 +1489,25 @@ where
         };
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
         let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
-        let Some(result) = await_async_owned_init(inbound.cancel_rx.clone(), init).await else {
+        let result = await_async_owned_init(inbound.cancel_rx.clone(), init).await;
+        if let Some(reason) = inbound.take_exit() {
+            // The scheduler already selected the exact startup reason and
+            // original hosted exit purpose. Join that cleanup, without
+            // replacing it with a factory result or publishing ready.
+            crate::process_tier::retire_native_home_value((reason, result));
+            let _ = wiring.effects.complete_hosted_exit_owned();
+            let cleanup = runtime_authority.selected_initialization_close_claim();
+            let _ = ack_tx.send(InitAck::Failed { cleanup });
+            return;
+        }
+        if let Some(cleanup) = runtime_authority.selected_initialization_close_claim() {
+            crate::process_tier::retire_native_home_value(result);
+            let _ = ack_tx.send(InitAck::Failed {
+                cleanup: Some(cleanup),
+            });
+            return;
+        }
+        let Some(result) = result else {
             return;
         };
         let mut state = match result {
