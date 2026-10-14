@@ -105400,7 +105400,8 @@ mod tests {
                     | Some(PendingSelectedOwnerExitDrive::Contained(terminal)) => {
                         kernel.finish_prepared_selected_resident_terminal(terminal);
                     }
-                    Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                    Some(PendingSelectedOwnerExitDrive::Reparked)
+                    | Some(PendingSelectedOwnerExitDrive::Deferred) => {}
                     _ => panic!("original incident remains driveable"),
                 }
             }
@@ -105412,8 +105413,12 @@ mod tests {
             assert_eq!(kills.load(Ordering::SeqCst), 0);
             assert_eq!(
                 drops.load(Ordering::SeqCst),
-                0,
-                "original deferred termination still owns the home"
+                1,
+                "original host attachment retires after its deferred notification"
+            );
+            assert!(
+                kernel.contains_resident(&pid),
+                "the original deferred completion fence remains resident"
             );
             match kernel.select_hosted_exit_owned_completion(&pid).unwrap() {
                 ResidentTerminalStart::Prepared(terminal) => {
