@@ -58,7 +58,7 @@ use dreamvm_ir::{DreamModule, lower};
 use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::Pid;
-use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
+use dreamvm_trace::registry::MfaKey;
 use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
@@ -105,27 +105,21 @@ fn build_sched() -> (Scheduler, Arc<ActivatedExecutionModule>) {
 fn install_pattern(sched: &mut Scheduler, ms_term: Term) {
     let program = compile_pattern(sched, ms_term);
     let vm = sched.vm_registries();
-    {
-        let mut map = vm.trace.write().unwrap();
-        let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
-        let key = MfaKey {
+    // Publish rows, derived counters and the dispatch invalidation stamp
+    // together, including after tracer startup cached an empty registry.
+    dreamvm_bif_erlang::trace::publish_selected_call_pattern_if_generation(
+        &vm,
+        dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm),
+        0,
+        MfaKey {
             module: "trace_matchspec".to_string(),
             function: "classify".to_string(),
             arity: 1,
-        };
-        reg.local_patterns
-            .insert(key, MatchSpecValue::MatchSpec(program));
-    }
-    // Bump the "sessions with patterns" fast-path counter ON THIS SCHEDULER'S
-    // VM. We must write to `sched.vm_registries()` directly rather than via the
-    // `session_pattern_count_delta` helper: that helper targets the
-    // slot-scoped `CURRENT_VM`, which is unset here (we run off-slot), so it
-    // would land on the process-wide fallback VM instead of the scheduler VM
-    // the interpreter reads during dispatch. With patterns installed but the
-    // counter on the wrong VM, `call_trace_active` takes its
-    // `sessions_with_patterns == 0` fast-path and traces nothing.
-    vm.sessions_with_patterns
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        },
+        true,
+        dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(program),
+    )
+    .unwrap_or_else(|_| panic!("publish the compiled pattern at its exact VM generation"));
 }
 
 /// Run `trace_matchspec:run_classify/0` with TRACE_CALLS + the given pattern,
@@ -907,29 +901,26 @@ fn oracle_process_dump_action_appends_backtrace_binary() {
 /// `run_scenario`, an UNCAUGHT exception terminating the tracee is an expected
 /// end (the trace events are emitted during the unwind, before the exit).
 fn run_boom(entry_fn: &str) -> Vec<Term> {
-    use std::sync::atomic::Ordering;
-
     let (mut sched, module) = build_sched();
     let tracer_pid = spawn_parked(&mut sched);
 
     let program = compile_pattern(&mut sched, ms_exception_trace());
-    // Install the exception_trace pattern on boom/1.
-    {
-        let vm = sched.vm_registries();
-        {
-            let mut map = vm.trace.write().unwrap();
-            let reg = map.get_or_default_mut(0 /* SESSION_DEFAULT */);
-            reg.local_patterns.insert(
-                MfaKey {
-                    module: "trace_matchspec".to_string(),
-                    function: "boom".to_string(),
-                    arity: 1,
-                },
-                MatchSpecValue::MatchSpec(program),
-            );
-        }
-        vm.sessions_with_patterns.fetch_add(1, Ordering::Relaxed);
-    }
+    let vm = sched.vm_registries();
+    dreamvm_bif_erlang::trace::publish_selected_call_pattern_if_generation(
+        &vm,
+        dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm),
+        0,
+        MfaKey {
+            module: "trace_matchspec".to_string(),
+            function: "boom".to_string(),
+            arity: 1,
+        },
+        true,
+        dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(program),
+    )
+    .unwrap_or_else(|_| {
+        panic!("publish the compiled exception pattern at its exact VM generation")
+    });
 
     let run_fn = sched.atom_table().intern(entry_fn).expect("intern");
     let tracee_pid = sched.spawn_activated_module(

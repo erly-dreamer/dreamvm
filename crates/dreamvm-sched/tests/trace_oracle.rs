@@ -51,7 +51,7 @@ use dreamvm_process::SpawnOpts;
 use dreamvm_sched::{EntryPoint, RunResult, Scheduler};
 use dreamvm_term::{OwnedTerm, Pid as DreamPid};
 use dreamvm_trace::flags as trace_flags;
-use dreamvm_trace::registry::{MatchSpecValue, MfaKey};
+use dreamvm_trace::registry::MfaKey;
 use erly_etf::Term;
 
 // ---------------------------------------------------------------------------
@@ -293,30 +293,20 @@ fn run_matchspec(ms_term: Term) -> Vec<String> {
     let tracer = spawn_parked(&mut sched);
 
     let program = compile_pattern(&mut sched, ms_term);
-    // Install the pattern on classify/1 in the default session.
-    //
-    // Bump the "sessions with patterns" fast-path counter ON THIS SCHEDULER'S
-    // VM directly (not via `session_pattern_count_delta`, which targets the
-    // slot-scoped `CURRENT_VM` -- unset here, so it would land on the
-    // process-wide fallback VM rather than the scheduler VM the interpreter
-    // reads during dispatch). With the counter on the wrong VM,
-    // `call_trace_active` takes its `sessions_with_patterns == 0` fast-path and
-    // traces nothing.
-    {
-        let vm = sched.vm_registries();
-        let mut map = vm.trace.write().unwrap();
-        let reg = map.get_or_default_mut(0);
-        reg.local_patterns.insert(
-            MfaKey {
-                module: "trace_matchspec".to_string(),
-                function: "classify".to_string(),
-                arity: 1,
-            },
-            MatchSpecValue::MatchSpec(program),
-        );
-        vm.sessions_with_patterns
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
+    let vm = sched.vm_registries();
+    dreamvm_bif_erlang::trace::publish_selected_call_pattern_if_generation(
+        &vm,
+        dreamvm_bif_erlang::trace::selected_trace_pattern_generation(&vm),
+        0,
+        MfaKey {
+            module: "trace_matchspec".to_string(),
+            function: "classify".to_string(),
+            arity: 1,
+        },
+        true,
+        dreamvm_bif_erlang::trace::SelectedTracePatternPublication::Program(program),
+    )
+    .unwrap_or_else(|_| panic!("publish the compiled pattern at its exact VM generation"));
 
     let run_fn = sched.atom_table().intern("run_classify").expect("intern");
     let tracee = sched.spawn_activated_module(
