@@ -686,6 +686,7 @@ fn render_dimensions(output: &mut String, prefix: &str, dimensions: &ArtifactDim
         match dimensions.product {
             NativeExecutionProduct::LegacyOwningAbi12 => "LegacyOwningAbi12",
             NativeExecutionProduct::ExecutionWordIntegerAbi20 => "ExecutionWordIntegerAbi20",
+            NativeExecutionProduct::PreparedBifEffectLoopAbi21 => "PreparedBifEffectLoopAbi21",
             NativeExecutionProduct::ScopedTermControlAbi30 => "ScopedTermControlAbi30",
         },
     );
@@ -1030,6 +1031,9 @@ fn role_name(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::FusedTail => "fused-tail",
         NativeFunctionRole::ExecutionWordIntegerEntry => "execution-word-integer-entry",
         NativeFunctionRole::ExecutionWordIntegerBody => "execution-word-integer-body",
+        NativeFunctionRole::PreparedBifEffectLoopEntry => "prepared-bif-effect-loop-entry",
+        NativeFunctionRole::PreparedBifEffectLoopBody => "prepared-bif-effect-loop-body",
+        NativeFunctionRole::PreparedBifEffectCallout => "prepared-bif-effect-callout",
         NativeFunctionRole::ScopedTermControlEntry => "scoped-term-control-entry",
         NativeFunctionRole::ScopedTermControlBody => "scoped-term-control-body",
         NativeFunctionRole::ScopedTermControlOperationThunk => {

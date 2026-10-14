@@ -934,6 +934,9 @@ const fn function_role(role: NativeFunctionRole) -> &'static str {
         NativeFunctionRole::FusedTail => "fused_tail",
         NativeFunctionRole::ExecutionWordIntegerEntry => "execution_word_integer_entry",
         NativeFunctionRole::ExecutionWordIntegerBody => "execution_word_integer_body",
+        NativeFunctionRole::PreparedBifEffectLoopEntry => "prepared_bif_effect_loop_entry",
+        NativeFunctionRole::PreparedBifEffectLoopBody => "prepared_bif_effect_loop_body",
+        NativeFunctionRole::PreparedBifEffectCallout => "prepared_bif_effect_callout",
         NativeFunctionRole::ScopedTermControlEntry => "scoped_term_control_entry",
         NativeFunctionRole::ScopedTermControlBody => "scoped_term_control_body",
         NativeFunctionRole::ScopedTermControlOperationThunk => {
