@@ -1,5 +1,12 @@
 //! Destination-owned activation of one portable module term image.
 
+#[cfg(test)]
+thread_local! {
+    static RESERVATION_FAILURE_AFTER: core::cell::Cell<Option<usize>> = const {
+        core::cell::Cell::new(None)
+    };
+}
+
 use core::fmt;
 use std::collections::HashMap;
 use std::num::{NonZeroU32, NonZeroU64};
@@ -1662,6 +1669,20 @@ where
         values: &mut Vec<T>,
         additional: usize,
     ) -> Result<(), ModuleLiteralActivationRejection<Resolve::Error>> {
+        #[cfg(test)]
+        if RESERVATION_FAILURE_AFTER.with(|fault| match fault.get() {
+            Some(0) => {
+                fault.set(None);
+                true
+            }
+            Some(remaining) => {
+                fault.set(Some(remaining - 1));
+                false
+            }
+            None => false,
+        }) {
+            return Err(ModuleLiteralActivationRejection::Allocation);
+        }
         values
             .try_reserve(additional)
             .map_err(|_| ModuleLiteralActivationRejection::Allocation)
@@ -1707,6 +1728,7 @@ where
                 EtfTerm::NativeRecord(record) => {
                     self.resolve_one_atom(&record.module)?;
                     self.resolve_one_atom(&record.name)?;
+                    Self::reserve_vec(&mut work, record.fields.len())?;
                     for (name, value) in record.fields.iter().rev() {
                         self.resolve_one_atom(name)?;
                         work.push(Source::Etf(value));
@@ -2946,6 +2968,72 @@ mod tests {
             NonZeroU64::new(1).unwrap(),
             NonZeroU64::new(1).unwrap(),
         )
+    }
+
+    #[test]
+    fn native_record_atom_work_reservation_refuses_before_graph_construction() {
+        let (_runtime, _owner, lease) = term_domain();
+        let record = EtfTerm::NativeRecord(Box::new(NativeRecord {
+            module: Atom::known("literal_record_module"),
+            name: Atom::known("literal_record_name"),
+            is_exported: false,
+            fields: (0..16)
+                .map(|index| {
+                    (
+                        Atom::known(&format!("literal_field_{index}")),
+                        EtfTerm::Atom(Atom::known(&format!("literal_value_{index}"))),
+                    )
+                })
+                .collect(),
+        }));
+        let inputs = [ModuleLiteralInput::etf(&record)];
+        let before = lease.fragment_lifecycle_snapshot_for_test();
+        let mut visited = Vec::new();
+        let mut planner = ModuleLiteralPlanner::new(&lease, |atom: Atom| {
+            visited.push(atom.clone());
+            resolve_atom(atom)
+        });
+        RESERVATION_FAILURE_AFTER.with(|fault| fault.set(Some(1)));
+        let result = planner.resolve_atoms(&inputs);
+        RESERVATION_FAILURE_AFTER.with(|fault| fault.set(None));
+        assert!(matches!(
+            result,
+            Err(ModuleLiteralActivationRejection::Allocation)
+        ));
+        assert!(planner.nodes.is_empty());
+        assert!(planner.roots.is_empty());
+        assert!(planner.words.is_empty());
+        assert!(planner.manifest.is_empty());
+        drop(planner);
+        assert_eq!(
+            visited,
+            [
+                Atom::known("literal_record_module"),
+                Atom::known("literal_record_name")
+            ]
+        );
+        assert_eq!(lease.fragment_lifecycle_snapshot_for_test(), before);
+
+        // Retry the same source: metadata names retain reverse visitation and
+        // field values retain forward visitation after the stack unwinds.
+        let mut visited = Vec::new();
+        ModuleLiteralPlanner::new(&lease, |atom: Atom| {
+            visited.push(atom.clone());
+            resolve_atom(atom)
+        })
+        .resolve_atoms(&inputs)
+        .unwrap();
+        let mut expected = vec![
+            Atom::known("literal_record_module"),
+            Atom::known("literal_record_name"),
+        ];
+        expected.extend(
+            (0..16)
+                .rev()
+                .map(|index| Atom::known(&format!("literal_field_{index}"))),
+        );
+        expected.extend((0..16).map(|index| Atom::known(&format!("literal_value_{index}"))));
+        assert_eq!(visited, expected);
     }
 
     #[test]
