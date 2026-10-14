@@ -196,7 +196,7 @@ fn owned_conversion() {
                 expected = erly_etf::Term::Map(expected_pairs);
                 builder.canonical_map(
                     &pairs,
-                    dreamvm_term::CanonicalMapBuildBudget::new(64, 65536, 1048576, 1048576),
+                    dreamvm_term::CanonicalMapBuildBudget::new(64, 65536, 67108864, 1048576),
                 )?
             }
             "tuple" => {
