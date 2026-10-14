@@ -23,7 +23,16 @@ impl<T> ChannelQueue<T> {
         if self.prefix.is_empty() {
             self.prefix = self.pending.drain();
         }
-        self.prefix.next()
+        let front = self.prefix.next();
+        if self.prefix.is_empty() {
+            // Preserve ordinary burst storage reuse when no producer has
+            // appended a newer segment. This moves only exhausted storage.
+            let exhausted = std::mem::replace(&mut self.prefix, OwnedBatchDrain::empty());
+            if let Err(exhausted) = self.pending.restore_front(exhausted) {
+                self.prefix = exhausted;
+            }
+        }
+        front
     }
     pub(super) fn restore_entry_front(&mut self, entry: T) -> Result<(), T> {
         self.prefix.restore_front(entry)
@@ -121,6 +130,18 @@ mod tests {
         sender.send(7);
         assert_eq!(receiver.take_front(), Some(7));
         assert!(receiver.is_empty());
+    }
+
+    #[test]
+    fn completed_ordinary_burst_reuses_its_backing() {
+        let (sender, receiver) = Channel::<u64>::new();
+        sender.send(1);
+        let before = sender.0.queue.lock().unwrap().pending.current.as_ptr();
+        assert_eq!(receiver.take_front(), Some(1));
+        sender.send(2);
+        let after = sender.0.queue.lock().unwrap().pending.current.as_ptr();
+        assert_eq!(before, after);
+        assert_eq!(receiver.take_front(), Some(2));
     }
 
     #[test]
