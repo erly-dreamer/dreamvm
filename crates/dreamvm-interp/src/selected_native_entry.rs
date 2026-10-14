@@ -2528,6 +2528,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 process,
                 terms,
                 request: self.request,
+                binary: std::cell::RefCell::new(None),
             })
         })
     }
@@ -2923,6 +2924,7 @@ pub struct NativeLocalCallReader<'reader, 'owner, P: SchedulingPolicy> {
     process: &'reader ProcessImpl<P>,
     terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
     request: &'reader NativeLocalCallEntryRequest,
+    binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
 }
 
 /// Prepared rootless register writes and exact successor of a scalar match.
@@ -2933,7 +2935,27 @@ pub struct NativeBinaryStep {
     /// Canonical words prepared before committing the original match cursor.
     pub writes: smallvec::SmallVec<[(Register, ProcessWord); INTEGER_RUNNING_X_WORDS]>,
 }
-impl<P: SchedulingPolicy> NativeLocalCallReader<'_, '_, P> {
+impl<'reader, 'owner, P: SchedulingPolicy> NativeLocalCallReader<'reader, 'owner, P> {
+    fn binary_context(
+        &self,
+        word: ProcessWord,
+    ) -> Result<
+        std::cell::RefMut<'_, Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
+        NativeLocalCallEntryRefusal,
+    > {
+        let mut cached = self.binary.borrow_mut();
+        if cached
+            .as_ref()
+            .is_none_or(|context| !context.matches_word(word))
+        {
+            let terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner> = self.terms;
+            *cached = terms
+                .borrow_scalar_binary_context(word)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
+        }
+        Ok(cached)
+    }
+
     /// Evaluate the original scalar bit-syntax operation without a build holder.
     /// Creating a context, non-scalar outputs and unsupported commands decline
     /// before any cursor or register update.
@@ -2983,12 +3005,7 @@ impl<P: SchedulingPolicy> NativeLocalCallReader<'_, '_, P> {
                     NativeIntegerSlot::Resident(word) => word,
                     _ => self.word(input)?,
                 };
-                let reuse = self
-                    .terms
-                    .with_term_ref(word, |term| term.is_binary_match_context())
-                    .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
-                    .map_err(|_| NativeLocalCallEntryRefusal::Slot)?;
-                if !reuse {
+                if self.binary_context(word)?.is_none() {
                     return Ok(None);
                 }
                 Ok(Some(NativeBinaryStep {
@@ -3052,33 +3069,32 @@ impl<P: SchedulingPolicy> NativeLocalCallReader<'_, '_, P> {
                     cursor_update: None,
                 };
                 let mismatch = module.label_offsets.get(fail).copied();
-                self.terms.with_term_ref(word, |term| {
-                    term.with_scalar_binary_match_source(|view| {
-                        let Some(view) = view.filter(|view| view.has_original_context_cursor()) else {
-                            return Ok((None, None));
+                let mut cached = self.binary_context(word)?;
+                let Some(context) = cached.as_mut() else {
+                    return Ok(None);
+                };
+                context.with_source(|source| {
+                    let evaluated = answer.evaluate_from_source_ref(
+                        &arguments[..argument_count], owner, ip, None, source,
+                    ).map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                    let Some((values, include_context)) = evaluated else {
+                        return Ok((mismatch.map(|successor| NativeBinaryStep {
+                            successor, writes: smallvec::SmallVec::new(),
+                        }), false));
+                    };
+                    if !include_context { return Ok((None, false)); }
+                    let mut writes = smallvec::SmallVec::new();
+                    writes.push((*ctx, word));
+                    for (value, destination) in values.iter().zip(answer.destinations.iter().skip(1)) {
+                        let dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) = value else {
+                            return Ok((None, false));
                         };
-                        let evaluated = answer.evaluate_from_source(
-                            &arguments[..argument_count], &owner, ip, None, Some(view),
-                        ).map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                        let Some(evaluated) = evaluated else {
-                            return Ok((mismatch.map(|successor| NativeBinaryStep {
-                                successor, writes: smallvec::SmallVec::new(),
-                            }), None));
-                        };
-                        let mut writes = smallvec::SmallVec::new();
-                        writes.push((*ctx, word));
-                        for (value, destination) in evaluated.values.iter().zip(answer.destinations.iter().skip(1)) {
-                            let dreamvm_term::PreparedResidentBinaryMatchValue::Small(value) = value else {
-                                return Ok((None, None));
-                            };
-                            let result = dreamvm_term::execution_word_proof().small(*value)
-                                .map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
-                            writes.push((*destination, result));
-                        }
-                        Ok((Some(NativeBinaryStep { successor: ip + 1, writes }), Some(evaluated.source.bit_position())))
-                    })
-                }).map_err(|_| NativeLocalCallEntryRefusal::Slot)?
-                    .map_err(|_| NativeLocalCallEntryRefusal::Publication)
+                        let result = dreamvm_term::execution_word_proof().small(*value)
+                            .map_err(|_| dreamvm_term::RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+                        writes.push((*destination, result));
+                    }
+                    Ok((Some(NativeBinaryStep { successor: ip + 1, writes }), true))
+                }).map_err(|_| NativeLocalCallEntryRefusal::Publication)
             }
             _ => Ok(None),
         }

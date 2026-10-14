@@ -239,7 +239,7 @@ pub use region_set::{
     RegionSetPortableHashRejection, RegionSetPortableHashSemanticRootAdmission,
     RegionSetPortableHashSession, RegionSetPortableHashSessionOwnerRestoreStorage,
     RegionSetPortableHashSessionOwnerTransferStorage, RegionSetPortableHashSessionTransfer,
-    RegionSetResidentListCell, RegionSetRootAdmissionView,
+    RegionSetResidentListCell, RegionSetRootAdmissionView, RegionSetScalarBinaryMatch,
     RegionSetScalarOverlaySnapshotBatchCommit, RegionSetSemanticPairLoan,
     RegionSetSemanticWorkspaceTransferRejection, RegionSetTermBuildCommit,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermReadLoan,

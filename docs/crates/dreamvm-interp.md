@@ -1,5 +1,12 @@
 # dreamvm-interp
 
+The native reader keeps one borrowed scalar match context/window for its exact
+inert word. Reusing that word avoids repeated directory and window validation;
+another word replaces the borrow. The term owner refreshes the original cursor
+and commits it only after canonical outputs are prepared. The same evaluator
+handles owned and borrowed sources. This view stays inside the uninterrupted
+reader and drops before publication, collection or suspension.
+
 Scalar native bit-syntax handoffs reuse the original match-context evaluator
 under the invocation reader. Context type and backing bounds are checked before
 reading; all output words are prepared before the original term owner commits

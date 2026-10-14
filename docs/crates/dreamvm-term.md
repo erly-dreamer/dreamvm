@@ -1,5 +1,12 @@
 # `dreamvm-term`
 
+One scalar native read can borrow an original match context and checked binary
+window for the reader's lifetime. The view retains no heap, root or descriptor
+owner. It refreshes position from the original cursor before each operation
+and commits only after successful output preparation; aliases remain visible.
+The immutable owner borrow ends before movement, publication or suspension.
+Owned match-source snapshots keep their independent cursor and Send/Sync shape.
+
 The scalar native match callback borrows the original qualified binary window.
 It returns only prepared owned words and an optional cursor, never a borrowed
 source. The term owner commits that cursor within the same source loan after

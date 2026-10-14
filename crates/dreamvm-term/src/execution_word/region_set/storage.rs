@@ -2518,6 +2518,41 @@ pub struct ResidentBinaryMatchSource<'source> {
     bit_end: u64,
 }
 
+/// Borrowed scalar context/window for one uninterrupted owner read.
+/// Its cursor is the original context's Cell; no snapshot cursor is authority.
+#[doc(hidden)]
+pub struct RegionSetScalarBinaryMatch<'loan> {
+    word: ExecutionWord,
+    source: ResidentBinaryMatchSource<'loan>,
+    cursor: &'loan Cell<u64>,
+}
+impl RegionSetScalarBinaryMatch<'_> {
+    /// Test the original inert word before reusing this borrow.
+    pub fn matches_word(&self, word: ExecutionWord) -> bool {
+        self.word == word
+    }
+    /// Run pure preparation and optionally publish its checked cursor.
+    /// A declined or failed preparation preserves the original cursor.
+    /// # Errors
+    /// Rejects invalid cursor state or a preparation error before publication.
+    pub fn with_source<R>(
+        &mut self,
+        prepare: impl for<'source> FnOnce(
+            &mut ResidentBinaryMatchSource<'source>,
+        )
+            -> Result<(R, bool), RegionSetTermProjectionRejection>,
+    ) -> Result<R, RegionSetTermProjectionRejection> {
+        if !self.source.set_bit_position(self.cursor.get()) {
+            return Err(RegionSetTermProjectionRejection::OwnerStorageMalformed);
+        }
+        let (result, commit) = prepare(&mut self.source)?;
+        if commit {
+            self.cursor.set(self.source.bit_position());
+        }
+        Ok(result)
+    }
+}
+
 /// Owned snapshot retained by host recipes and stopped build preparation.
 #[doc(hidden)]
 pub type PreparedResidentBinaryMatchSource = ResidentBinaryMatchSource<'static>;
@@ -7286,6 +7321,50 @@ type PreparedMapUpdateCandidateRoute<'receipt> = (
 );
 
 impl<'owner> RegionSetTermReadLoan<'owner> {
+    /// Borrow one original match context and its checked window until this
+    /// immutable reader ends. No heap or root ownership is retained.
+    ///
+    /// # Errors
+    /// Rejects stale context, source, backing or cursor storage.
+    #[doc(hidden)]
+    pub fn borrow_scalar_binary_context<'loan>(
+        &'loan self,
+        word: ExecutionWord,
+    ) -> Result<Option<RegionSetScalarBinaryMatch<'loan>>, RegionSetTermProjectionRejection> {
+        let decoded = word
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let source = self
+            .source_for(decoded)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let Some(source) = source else {
+            return Ok(None);
+        };
+        let term = RegionSetTermRef {
+            owner: self.owner,
+            source: Some(source),
+            word,
+            _thread_bound: PhantomData,
+        };
+        let Some(view) = term.prepare_binary_match_source_with_window(source, &mut None)? else {
+            return Ok(None);
+        };
+        if !view.has_original_context_cursor() {
+            return Ok(None);
+        }
+        let DecodedExecutionWord::External(reference) = decoded else {
+            return Ok(None);
+        };
+        let context = source
+            .project_match_context((reference.owner_slot() - 1) as usize)
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        Ok(Some(RegionSetScalarBinaryMatch {
+            word,
+            source: view,
+            cursor: &context.bit_position,
+        }))
+    }
+
     fn source_for<'loan>(
         &'loan self,
         decoded: DecodedExecutionWord,
@@ -14300,7 +14379,7 @@ pub enum RegionSetBoundedMapProjection {
     Pairs(Vec<(LexicalBoundedMapField, LexicalBoundedMapField)>),
 }
 
-impl RegionSetTermRef<'_> {
+impl<'owner> RegionSetTermRef<'owner> {
     fn semantic_source(&self) -> Result<LiveRegionSemanticSource<'_>, PersistentMapRejection> {
         match self.source {
             Some(source) => {
@@ -15677,11 +15756,14 @@ impl RegionSetTermRef<'_> {
             .transpose()
     }
 
-    fn prepare_binary_match_source_with_window(
+    fn prepare_binary_match_source_with_window<'source>(
         &self,
-        source: &LiveB5Source<'_>,
+        source: &'source LiveB5Source<'_>,
         qualification: &mut Option<BinaryMatchSourceQualification>,
-    ) -> Result<Option<ResidentBinaryMatchSource<'_>>, RegionSetTermProjectionRejection> {
+    ) -> Result<Option<ResidentBinaryMatchSource<'source>>, RegionSetTermProjectionRejection>
+    where
+        'owner: 'source,
+    {
         let source_word = self.word;
         let mut binary_word = source_word;
         let mut context_window = None;

@@ -17369,7 +17369,7 @@ impl ResidentBinaryMatchAnswer {
         arguments: &[ProcessWord],
         owner: &ExecutionModuleDispatchBorrow,
         resume_ip: usize,
-        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+        scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
         source: Option<dreamvm_term::ResidentBinaryMatchSource<'source>>,
     ) -> Result<Option<EvaluatedResidentBinaryMatch<'source>>, ResidentStatelessBifFailure> {
         if arguments.len() < self.input_count
@@ -17385,6 +17385,36 @@ impl ResidentBinaryMatchAnswer {
                 Err(ResidentStatelessBifFailure::Dispatch)
             };
         };
+        Ok(self
+            .evaluate_from_source_ref(arguments, owner, resume_ip, scope, &mut source)?
+            .map(|(values, include_context)| EvaluatedResidentBinaryMatch {
+                source,
+                values,
+                include_context,
+            }))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn evaluate_from_source_ref(
+        &self,
+        arguments: &[ProcessWord],
+        owner: &ExecutionModuleDispatchBorrow,
+        resume_ip: usize,
+        mut scope: Option<&mut dreamvm_gc::ProcessTermScope<'_>>,
+        source: &mut dreamvm_term::ResidentBinaryMatchSource<'_>,
+    ) -> Result<
+        Option<(
+            smallvec::SmallVec<[PreparedResidentBinaryMatchValue; 4]>,
+            bool,
+        )>,
+        ResidentStatelessBifFailure,
+    > {
+        if arguments.len() < self.input_count
+            || self.destinations.is_empty()
+            || arguments.len() != self.input_count + self.destinations.len()
+        {
+            return Err(ResidentStatelessBifFailure::Dispatch);
+        }
         let mut values = smallvec::SmallVec::<[PreparedResidentBinaryMatchValue; 4]>::new();
         values
             .try_reserve_exact(self.destinations.len())
@@ -17621,11 +17651,7 @@ impl ResidentBinaryMatchAnswer {
         if values.len() != expected {
             return Err(ResidentStatelessBifFailure::Dispatch);
         }
-        Ok(Some(EvaluatedResidentBinaryMatch {
-            source,
-            values,
-            include_context,
-        }))
+        Ok(Some((values, include_context)))
     }
 
     fn plan_from_evaluation(

@@ -173,7 +173,7 @@ pub use execution_word::{
     RegionSetPortableHashSemanticRootAdmission, RegionSetPortableHashSession,
     RegionSetPortableHashSessionOwnerRestoreStorage,
     RegionSetPortableHashSessionOwnerTransferStorage, RegionSetPortableHashSessionTransfer,
-    RegionSetResidentListCell, RegionSetRootAdmissionView,
+    RegionSetResidentListCell, RegionSetRootAdmissionView, RegionSetScalarBinaryMatch,
     RegionSetScalarOverlaySnapshotBatchCommit, RegionSetSemanticPairLoan,
     RegionSetSemanticWorkspaceTransferRejection, RegionSetTermBuildCommit,
     RegionSetTermBuildRejection, RegionSetTermProjectionRejection, RegionSetTermReadLoan,
