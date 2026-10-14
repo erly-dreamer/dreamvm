@@ -20,23 +20,35 @@ impl<T> ChannelQueue<T> {
         self.pending.commit_prepared(batch);
     }
     pub(super) fn take_front(&mut self) -> Option<T> {
-        if self.prefix.as_ref().is_none_or(OwnedBatchDrain::is_empty) {
-            self.prefix = Some(self.pending.drain());
+        if let Some(prefix) = self.prefix.as_mut()
+            && !prefix.is_empty()
+        {
+            let front = prefix.next();
+            if prefix.is_empty() {
+                let exhausted = self
+                    .prefix
+                    .take()
+                    .expect("the exhausted prefix remains owned");
+                self.retain_or_recycle(exhausted);
+            }
+            return front;
         }
-        let prefix = self.prefix.as_mut().expect("a channel head owns its drain");
+        // Refill locally: a singleton burst needs no retained iterator.
+        drop(self.prefix.take());
+        let mut prefix = self.pending.drain();
         let front = prefix.next();
+        self.retain_or_recycle(prefix);
+        front
+    }
+
+    fn retain_or_recycle(&mut self, prefix: OwnedBatchDrain<T>) {
         if prefix.is_empty() {
-            // Recycle exhausted ordinary backing when no newer publication
-            // occupies the pending queue. A rejected empty drain owns no T.
-            let prefix = self
-                .prefix
-                .take()
-                .expect("the exhausted prefix remains owned");
             if let Err(prefix) = self.pending.restore_front(prefix) {
                 self.prefix = Some(prefix);
             }
+        } else {
+            self.prefix = Some(prefix);
         }
-        front
     }
     pub(super) fn restore_entry_front(&mut self, entry: T) -> Result<(), T> {
         if let Some(prefix) = self.prefix.as_mut() {

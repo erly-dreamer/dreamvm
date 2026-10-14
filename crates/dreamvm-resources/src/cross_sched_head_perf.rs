@@ -3,7 +3,13 @@ use super::*;
 use std::hint::black_box;
 use std::sync::Barrier;
 
-fn publish(sender: &Sender<u64>, first: u64, depth: u64, prepared: bool) {
+fn publish(
+    sender: &Sender<u64>,
+    first: u64,
+    depth: u64,
+    prepared: bool,
+    wake: Option<&tokio::sync::Notify>,
+) {
     for entry in first..first + depth {
         if prepared {
             let mut batch = PreparedOwnedBatch::try_with_capacity(1).unwrap();
@@ -11,6 +17,9 @@ fn publish(sender: &Sender<u64>, first: u64, depth: u64, prepared: bool) {
             assert!(sender.commit_prepared(batch).is_ok());
         } else {
             sender.send(entry);
+        }
+        if let Some(wake) = wake {
+            wake.notify_one();
         }
     }
 }
@@ -70,7 +79,10 @@ fn fixed_work() {
         .split(',')
         .map(|s| s.parse().unwrap())
         .collect();
-    let concurrent = matches!(kind.as_str(), "worker" | "worker-refusal");
+    let concurrent = matches!(
+        kind.as_str(),
+        "worker" | "worker-refusal" | "notified" | "notified-refusal"
+    );
     assert!(depth > 0 && rounds > 0 && matches!(threads, 1 | 4));
     assert_eq!(cpus.len(), if concurrent { 2 * threads } else { threads });
     assert!(
@@ -80,7 +92,14 @@ fn fixed_work() {
     );
     assert!(matches!(
         kind.as_str(),
-        "ordinary" | "prepared" | "refusal" | "drain" | "worker" | "worker-refusal"
+        "ordinary"
+            | "prepared"
+            | "refusal"
+            | "drain"
+            | "worker"
+            | "worker-refusal"
+            | "notified"
+            | "notified-refusal"
     ));
     let entries = depth.checked_mul(rounds).unwrap();
     let expected_digest = entries.checked_mul(entries - 1).unwrap() / 2;
@@ -98,37 +117,67 @@ fn fixed_work() {
                 start.wait();
                 let mut digest = 0;
                 if concurrent {
+                    let wake = kind.starts_with("notified").then(tokio::sync::Notify::new);
+                    let runtime = wake.as_ref().map(|_| {
+                        tokio::runtime::Builder::new_current_thread()
+                            .build()
+                            .unwrap()
+                    });
+                    let mut empty_probes = 0;
                     let ready = Barrier::new(2);
                     let done = Barrier::new(2);
                     std::thread::scope(|publishers| {
                         let ready = &ready;
                         let done = &done;
                         let sender = &sender;
+                        let wake = wake.as_ref();
                         publishers.spawn(move || {
                             pin(cpus[threads + index]);
                             for round in 0..rounds {
                                 ready.wait();
-                                publish(sender, round * depth, depth, kind == "worker-refusal");
+                                publish(
+                                    sender,
+                                    round * depth,
+                                    depth,
+                                    matches!(kind.as_str(), "worker-refusal" | "notified-refusal"),
+                                    wake,
+                                );
                                 done.wait();
                             }
                         });
                         for round in 0..rounds {
                             ready.wait();
-                            digest += consume(
-                                &receiver,
-                                round * depth,
-                                depth,
-                                kind == "worker-refusal",
-                                true,
-                            );
+                            if let Some(wake) = wake {
+                                let (completed, probes) = consume_notified(
+                                    &receiver,
+                                    round * depth,
+                                    depth,
+                                    kind == "notified-refusal",
+                                    wake,
+                                    runtime.as_ref().unwrap(),
+                                );
+                                digest += completed;
+                                empty_probes += probes;
+                            } else {
+                                digest += consume(
+                                    &receiver,
+                                    round * depth,
+                                    depth,
+                                    kind == "worker-refusal",
+                                    true,
+                                );
+                            }
                             done.wait();
                             assert!(receiver.is_empty());
                         }
                     });
+                    if wake.is_some() {
+                        println!("owner={index} notified_empty_probes={empty_probes}");
+                    }
                 } else {
                     for round in 0..rounds {
                         let first = round * depth;
-                        publish(&sender, first, depth, kind == "prepared");
+                        publish(&sender, first, depth, kind == "prepared", None);
                         if kind == "drain" {
                             let mut drain = receiver.drain_owned();
                             for expected in first..first + depth {
@@ -283,4 +332,35 @@ fn assert_signal(signal: CrossSchedSignal, expected: u64, target: &Pid, from: &P
     assert_eq!(id, expected);
     assert_eq!(&actual_target, target);
     assert_eq!(&actual_from, from);
+}
+
+fn consume_notified(
+    receiver: &Receiver<u64>,
+    first: u64,
+    depth: u64,
+    refusal: bool,
+    wake: &tokio::sync::Notify,
+    runtime: &tokio::runtime::Runtime,
+) -> (u64, u64) {
+    let mut digest = 0;
+    let mut empty_probes = 0;
+    for expected in first..first + depth {
+        let value = loop {
+            let notified = wake.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(value) = black_box(receiver).take_front() {
+                break value;
+            }
+            empty_probes += 1;
+            runtime.block_on(notified);
+        };
+        assert_eq!(value, expected);
+        if refusal {
+            receiver.restore_front(value);
+            assert_eq!(receiver.take_front(), Some(expected));
+        }
+        digest += value;
+    }
+    (digest, empty_probes)
 }
