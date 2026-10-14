@@ -14,9 +14,9 @@ The `Enum.join/2` call combines a Rust list and a string separator using
 VM and returns an `OwnedTerm`; an `OwnedDecodeSession<String>` reads that reply
 in bounded slices without borrowing a process heap.
 
-The other direction (BEAM code calling Rust) is the
-[native extension example](../native-extension/). Most real applications do
-both; [embedded rules](../embedded-rules/) and
+[Embedded rules](../embedded-rules/) also shows BEAM code calling a linked
+Rust function while Async and Thread callers keep their original pid, mailbox
+and dictionary. Most real applications do both; it and
 [embedded Elixir](../embedded-elixir/) show the round trip.
 
 ## Run it

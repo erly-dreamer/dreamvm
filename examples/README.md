@@ -32,7 +32,6 @@ components live here as external-style packages.
 | [tokio-host](tokio-host/) | Async startup, calls, and shutdown while dreamvm borrows the host runtime. |
 | [embedded-rules](embedded-rules/) | A Cargo-embedded Erlang application with linked Rust functions and Async/Thread calls sharing pid, mailbox and dictionary. |
 | [embedded-elixir](embedded-elixir/) | Filesystem-backed Elixir calling a typed Rust service. |
-| [native-extension](native-extension/) | `#[bif]` functions, opaque resources, and live OTP application config. |
 | [ported-nif](ported-nif/) | One unchanged Elixir wrapper on stock BEAM/Rustler and on dreamvm. |
 | [erlang-interop](erlang-interop/) | Erlang and a typed Rust service assembled with rebar3. |
 | [supervised-counter](supervised-counter/) | An Elixir supervisor restarts a Rust service called with `GenServer.call/2`. |

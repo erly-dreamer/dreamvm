@@ -94,8 +94,9 @@ identity, dictionary and unread mail for both homes.
 `ctx.apply_caught(...)` returns `ProcessApplyError::Exception` with the exact
 class, reason and BEAM stacktrace. An uncaught exception terminates the process.
 An owned local or external fun uses `apply_fun` or `apply_fun_caught` with the
-same result and process-state rules. Thread calls use the same method names
-without `.await`.
+same result and process-state rules. These currently also require the loaded
+`erlang:apply/2` entry, so a minimal bundle containing only your module is not
+enough for fun calls. Thread calls use the same method names without `.await`.
 
 Initial targets must already be loaded. An unavailable MFA reports
 `Unavailable`; an absent fun target follows the ordinary BEAM fun exception
@@ -193,9 +194,9 @@ them individually and use the `_terms` forms; the example shows
 
 ## Understand what a call actually does
 
-Every one of these calls runs the function in **a fresh BEAM process** created
-for that call and thrown away afterwards. That single fact explains most of the
-behavior you will observe:
+The eval and typed import forms run the function in **a fresh BEAM process**
+created for that call and thrown away afterwards. This explains their
+isolation and failure behavior:
 
 - **A raise does not reach you as a panic.** The helper process dies; your Rust
   code gets an `Err`. The Rust program keeps running.
