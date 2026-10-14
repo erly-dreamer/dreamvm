@@ -2792,7 +2792,7 @@ mod tests {
         let empty =
             super::super::persistent_term_store::ResidentPersistentTermStoreVersion::new(vm);
         let version = empty
-            .put(OwnedTerm::portable_small(1).unwrap(), source.clone())
+            .put(OwnedTerm::portable_small(1).unwrap(), source)
             .unwrap()
             .into_version()
             .unwrap();
@@ -2813,7 +2813,6 @@ mod tests {
                 }
             }
         }
-        drop(source);
         assert_eq!(
             drops.load(Ordering::SeqCst),
             0,
