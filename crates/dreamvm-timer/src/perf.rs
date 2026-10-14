@@ -435,3 +435,59 @@ fn expiry_fixed_work() {
         wheel.heap.capacity()
     );
 }
+
+#[test]
+fn borrowed_expiry_entry_hashes_once_without_removing_stale_membership() {
+    use std::hash::{BuildHasher, RandomState};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct CountedState {
+        state: RandomState,
+        hashes: Arc<AtomicUsize>,
+    }
+    impl BuildHasher for CountedState {
+        type Hasher = <RandomState as BuildHasher>::Hasher;
+        fn build_hasher(&self) -> Self::Hasher {
+            self.hashes.fetch_add(1, Ordering::SeqCst);
+            self.state.build_hasher()
+        }
+    }
+    let hashes = Arc::new(AtomicUsize::new(0));
+    #[allow(
+        clippy::mutable_key_type,
+        reason = "canonical Ref hashes immutable normalized IDs"
+    )]
+    let mut entries = hashbrown::HashMap::with_hasher(CountedState {
+        state: RandomState::new(),
+        hashes: Arc::clone(&hashes),
+    });
+    let mut wheel = TimerWheel::new_in_domain(VmIdentityDomain::new());
+    let reference = wheel.reserve_selected_ref();
+    entries.insert(reference.clone(), 7u64);
+    hashes.store(0, Ordering::SeqCst);
+    assert_eq!(entries.get(&reference), Some(&7));
+    assert_eq!(entries.remove(&reference), Some(7));
+    assert_eq!(hashes.load(Ordering::SeqCst), 2);
+    entries.insert(reference.clone(), 7);
+    hashes.store(0, Ordering::SeqCst);
+    match entries.entry_ref(&reference) {
+        hashbrown::hash_map::EntryRef::Occupied(entry) if *entry.get() == 7 => {
+            assert_eq!(entry.remove(), 7);
+        }
+        _ => panic!("matching sequence must remove its occupied entry"),
+    }
+    assert_eq!(hashes.load(Ordering::SeqCst), 1);
+    entries.insert(reference.clone(), 8);
+    hashes.store(0, Ordering::SeqCst);
+    assert!(
+        matches!(entries.entry_ref(&reference), hashbrown::hash_map::EntryRef::Occupied(entry) if *entry.get() != 7)
+    );
+    assert_eq!(hashes.load(Ordering::SeqCst), 1);
+    assert_eq!(entries.get(&reference), Some(&8));
+    let absent = wheel.reserve_selected_ref();
+    hashes.store(0, Ordering::SeqCst);
+    assert!(matches!(
+        entries.entry_ref(&absent),
+        hashbrown::hash_map::EntryRef::Vacant(_)
+    ));
+    assert_eq!(hashes.load(Ordering::SeqCst), 1);
+}

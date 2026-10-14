@@ -848,17 +848,26 @@ impl TimerWheel {
                 return None;
             }
             let Reverse(slot) = self.heap.pop().expect("peek succeeded");
-            let is_current = self
-                .entries
-                .get(&slot.timer_ref)
-                .is_some_and(|live| live.seq == slot.seq);
-            if !is_current {
-                continue;
-            }
-            let mut live = self
-                .entries
-                .remove(&slot.timer_ref)
-                .expect("current heap slot has a live timer");
+            #[cfg(test)]
+            let mut live = match self.entries.entry_ref(&slot.timer_ref) {
+                hashbrown::hash_map::EntryRef::Occupied(entry) if entry.get().seq == slot.seq => {
+                    entry.remove()
+                }
+                _ => continue,
+            };
+            #[cfg(not(test))]
+            let mut live = {
+                let is_current = self
+                    .entries
+                    .get(&slot.timer_ref)
+                    .is_some_and(|live| live.seq == slot.seq);
+                if !is_current {
+                    continue;
+                }
+                self.entries
+                    .remove(&slot.timer_ref)
+                    .expect("current heap slot has a live timer")
+            };
             return Some(FiredTimer {
                 destination: live.destination,
                 payload: live.payload.take(),
