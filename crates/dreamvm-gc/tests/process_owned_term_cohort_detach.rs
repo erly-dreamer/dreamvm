@@ -396,6 +396,7 @@ fn fanout_fixed_work() {
     );
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 #[ignore = "shared-domain threaded fanout comparison"]
 fn fanout_threaded_fixed_work() {
@@ -411,10 +412,20 @@ fn fanout_threaded_fixed_work() {
     let ready = std::sync::Barrier::new(2);
     let digest = std::thread::scope(|threads| {
         let workers = (0..2)
-            .map(|_| {
+            .map(|worker| {
                 let lease = owner.acquire_scheduler_lease().unwrap();
                 let ready = &ready;
                 threads.spawn(move || {
+                    // Pin each simulated scheduler before fixture setup, rather
+                    // than allowing both workers to migrate within the CPU set.
+                    let task = std::fs::read_link("/proc/thread-self").unwrap();
+                    let tid = task.file_name().unwrap();
+                    let affinity = std::process::Command::new("taskset")
+                        .args(["-pc", &(2 + worker).to_string()])
+                        .arg(tid)
+                        .output()
+                        .unwrap();
+                    assert!(affinity.status.success(), "{affinity:?}");
                     fanout_workload(
                         &lease,
                         128,
