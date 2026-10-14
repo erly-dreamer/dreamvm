@@ -32,10 +32,10 @@ general process-aware callback reentry remains unfinished. Bounded integer
 native execution and spike improvements are not complete native/lifecycle
 qualification. The old owning-value backend is removed.
 
-Native fun entry currently also requires loaded `erlang:apply/2` code beside
-the callable target. Minimal application-only runtimes do not guarantee that
-entry; they report `Unavailable` when it is absent. Proper callerless entry
-remains open.
+Native fun entry uses a real embedded tail-call support module and requires
+only the actual target to be loaded. Minimal application-only runtimes need
+no separately loaded OTP erlang module. Fun-entry errors retain the real
+bridge frame; accepted callees eliminate it through ordinary tail-call rules.
 
 The [ProcessHome mailbox design](../design/process/process-home-mailbox.md)
 contains the repo-owned replacement for the external draft. Reuse current

@@ -704,6 +704,19 @@ fn async_fun_apply_preserves_captured_roots_after_original_heap_collection() {
         .expect("captured and external funs resume original Rust body");
 }
 
+fn assert_native_fun_entry_frame(stacktrace: dreamvm_term::OwnedTerm) {
+    let stack = dreamvm_etf::owned_to_etf(stacktrace).unwrap();
+    let erly_etf::Term::List { elements, .. } = stack else {
+        panic!("stack list")
+    };
+    let erly_etf::Term::Tuple(frame) = &elements[0] else {
+        panic!("frame tuple")
+    };
+    assert_eq!(frame[0], erly_etf::Term::Atom(atom("dreamvm_native_apply")));
+    assert_eq!(frame[1], erly_etf::Term::Atom(atom("apply")));
+    assert_eq!(frame[2], erly_etf::Term::SmallInteger(2));
+}
+
 #[test]
 fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
     let runtime = runtime();
@@ -716,7 +729,7 @@ fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
         assert_eq!(class, atom("error"));
         assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(atom("badfun")), erly_etf::Term::Atom(atom("not_a_fun"))]));
-        assert!(!stacktrace.is_portable_nil());
+        assert_native_fun_entry_frame(stacktrace);
         let fun = context.apply(atom("convergence_apply_identity"), atom("external_fun"), vec![]).await.unwrap();
         let failure = context.apply_fun_caught(fun, vec![small(17)]).await.unwrap_err();
         let dreamvm_host_runtime::ProcessApplyError::Exception {class, reason, stacktrace} = failure else {
@@ -730,7 +743,16 @@ fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
         assert!(matches!(&details[0], erly_etf::Term::Export(export)
             if export.module == atom("convergence_apply_identity") && export.function == atom("target_self") && export.arity == 0));
         assert_eq!(details[1], erly_etf::Term::List { elements: vec![erly_etf::Term::SmallInteger(17)], tail: Box::new(erly_etf::Term::Nil) });
-        assert!(!stacktrace.is_portable_nil());
+        assert_native_fun_entry_frame(stacktrace);
+        let fun = context.apply(atom("convergence_apply_identity"), atom("error_fun"), vec![]).await.unwrap();
+        let failure = context.apply_fun_caught(fun, vec![name("bridge_boom")]).await.unwrap_err();
+        let dreamvm_host_runtime::ProcessApplyError::Exception {reason, stacktrace, ..} = failure else {panic!("accepted callee error")};
+        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Atom(atom("bridge_boom")));
+        let stack = dreamvm_etf::owned_to_etf(stacktrace).unwrap();
+        if let erly_etf::Term::List {elements, ..} = stack {
+            assert!(elements.iter().all(|frame| !matches!(frame, erly_etf::Term::Tuple(fields)
+                if fields[0] == erly_etf::Term::Atom(atom("dreamvm_native_apply")))));
+        } else {assert_eq!(stack, erly_etf::Term::Nil);}
         let result = context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await.unwrap();
         assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(context.self_pid().to_erly()));
         done.send(()).unwrap();
@@ -968,7 +990,7 @@ fn native_fun_apply_follows_reload_and_purge_without_a_dormant_binding() {
 }
 
 #[test]
-fn native_fun_entry_reports_its_erlang_home_prerequisite_in_a_minimal_runtime() {
+fn native_fun_entry_needs_only_the_actual_loaded_target_in_a_minimal_runtime() {
     let runtime = runtime_with_loaded_modules(&["convergence_apply_identity"], &[], None);
     let (done, received) = std::sync::mpsc::channel();
     runtime
@@ -982,10 +1004,25 @@ fn native_fun_entry_reports_its_erlang_home_prerequisite_in_a_minimal_runtime() 
                 )
                 .await
                 .unwrap();
-            assert!(matches!(
-                context.apply_fun_caught(fun, vec![small(37)]).await,
-                Err(dreamvm_host_runtime::ProcessApplyError::Unavailable)
-            ));
+            let result = context.apply_fun(fun, vec![small(37)]).await.unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Tuple(vec![
+                    erly_etf::Term::Pid(context.self_pid().to_erly()),
+                    erly_etf::Term::SmallInteger(17),
+                    erly_etf::Term::SmallInteger(37),
+                    erly_etf::Term::Atom(atom("undefined")),
+                ])
+            );
+            let fun = context
+                .apply(atom("convergence_apply_identity"), atom("bif_fun"), vec![])
+                .await
+                .unwrap();
+            let result = context.apply_fun(fun, vec![]).await.unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Pid(context.self_pid().to_erly())
+            );
             let result = context
                 .apply(
                     atom("convergence_apply_identity"),
@@ -1004,7 +1041,7 @@ fn native_fun_entry_reports_its_erlang_home_prerequisite_in_a_minimal_runtime() 
         .unwrap();
     received
         .recv_timeout(Duration::from_secs(5))
-        .expect("minimal runtime demonstrates missing actual entry home");
+        .expect("local and builtin fun entry requires no OTP erlang module");
 }
 
 #[test]

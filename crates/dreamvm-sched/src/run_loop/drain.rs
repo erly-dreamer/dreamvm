@@ -8503,7 +8503,7 @@ impl Scheduler {
                 (module, function, arity, None)
             }
             dreamvm_node_substrate::ProcessApplyTarget::Fun(fun) => (
-                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("dreamvm_native_apply"),
                 erly_symbols::Atom::known("apply"),
                 2,
                 Some(fun),

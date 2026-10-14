@@ -31,10 +31,10 @@ ingress, bounded detachment, roots, attachments, and ordinary interpreter
 dispatch to extend that operation to the remaining homes, services, and
 nested calls. Broader native execution consumes the same handoff.
 
-The current fun entry also requires a loaded `erlang:apply/2` home. A minimal
-application-only runtime does not guarantee that entry and reports
-`Unavailable` without it. Removing this unrelated bootstrap requirement needs
-a proper callerless entry, preserving actual root and code ownership.
+Native fun entry uses a real embedded tail-call support module and requires
+only the actual target to be loaded. Minimal application-only runtimes need
+no separately loaded OTP erlang module. Fun-entry errors retain the real
+bridge frame; accepted callees eliminate it through ordinary tail-call rules.
 
 The [interop plan](../plans/rust-beam-process-convergence.md) and
 [ProcessHome design](../design/process/process-home-mailbox.md) own that

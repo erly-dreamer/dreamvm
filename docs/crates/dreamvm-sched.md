@@ -11,8 +11,12 @@ heap pair encloses the fun and constructed proper argument list. Both children
 project into the unpublished interpreter bank under the same exclusive lease
 before seating; no separate owner retains the pair. Original input and recipe
 retirement follows lease release under containment, and a retirement incident
-selects the original process terminal. The loaded erlang apply home is only a
-coordinate for the interpreter's existing cold apply/2 entry authority.
+selects the original process terminal. The embedded `dreamvm_native_apply:apply/2` support module supplies real
+code coordinates and tail-calls the interpreter's ordinary apply/2 authority.
+It needs no loaded OTP erlang module. Its frame appears on fun-entry errors
+such as badfun and badarity and disappears after a successful tail entry.
+The root-free entry marker applies only the initial loaded-target policy;
+ordinary called-body code loading remains unchanged.
 
 System-monitor events borrow the current-home host-effect sender already
 captured by the original active resident drive. Emission activates the

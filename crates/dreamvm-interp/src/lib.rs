@@ -15524,7 +15524,7 @@ pub struct ProcessImpl<P: SchedulingPolicy> {
     pending_dynamic_apply_outer: Vec<SelectedDynamicApplyOuter>,
 
     pending_dynamic_apply_replay: bool,
-    /// Cold original-pid entry into the existing apply/2 dispatch authority.
+    /// Initial loaded-target policy for the native tail-call bridge.
     /// Its fun and argument list occupy the ordinary X0 and X1 roots.
     native_fun_entry_pending: bool,
     /// A ready source settlement publishes X0 before the outer apply inputs
@@ -20491,12 +20491,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         Some(process)
     }
 
-    /// Enter ordinary apply/2 dispatch before executing the loaded home body.
+    /// Apply the loaded-only policy to the native fun bridge entry.
     ///
     /// The unpublished bank already owns its original-heap fun and proper
-    /// argument list in X0 and X1. The scheduler seats the loaded erlang:apply/2
-    /// home for current-function and exception coordinates. This cold producer
-    /// creates no instruction or fun resolver; the ordinary dispatcher owns
+    /// argument list in X0 and X1. The runtime support bridge supplies real
+    /// code coordinates and tail-calls apply/2. This marker supplies only the
+    /// initial loaded-target policy; the ordinary dispatcher owns
     /// callable generation, service replay, and exception materialization.
     ///
     /// # Panics
@@ -60091,41 +60091,31 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             if !module_arc.same_owner(self.cur_module.owner()) {
                 module_arc = self.cur_module.owner().dispatch_borrow();
             }
-            let native_fun_entry = self.process.native_fun_entry_pending;
-            let instr = if native_fun_entry {
-                None
-            } else {
-                Some(match module_arc.instructions.get(ip) {
-                    Some(i) => i,
-                    None => {
-                        // Boundary: flush before leaving the loop.
-                        self.process.ip = ip;
-                        self.process.fcalls = fcalls;
-                        return Err(InterpError::InstructionPointerOutOfRange {
-                            ip,
-                            module: module_arc.module_name().as_str().to_owned(),
-                        });
-                    }
-                })
+            let instr = match module_arc.instructions.get(ip) {
+                Some(i) => i,
+                None => {
+                    self.process.ip = ip;
+                    self.process.fcalls = fcalls;
+                    return Err(InterpError::InstructionPointerOutOfRange {
+                        ip,
+                        module: module_arc.module_name().as_str().to_owned(),
+                    });
+                }
             };
             let fcalls_before_instruction = fcalls;
-
-            let semantic_continuation = native_fun_entry
-                || instr.is_some_and(|instr| {
-                    matches!(
-                        instr,
-                        Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
+            let semantic_continuation = matches!(
+                instr,
+                Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. }
+            ) && self
+                .proc_ctx
+                .as_ref()
+                .and_then(|context| context.lexical_semantics.as_ref())
+                .is_some_and(|context| {
+                    context.workspace.instruction_barrier_matches(
+                        ip,
+                        PreparedLexicalSemanticPurpose::ExactEquality,
                     )
-                }) && self
-                    .proc_ctx
-                    .as_ref()
-                    .and_then(|context| context.lexical_semantics.as_ref())
-                    .is_some_and(|context| {
-                        context.workspace.instruction_barrier_matches(
-                            ip,
-                            PreparedLexicalSemanticPurpose::ExactEquality,
-                        )
-                    })
+                })
                 || self
                     .process
                     .selected_trace_pattern_call_cost_already_paid(ip)
@@ -60153,11 +60143,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let cost = if semantic_continuation {
                 0
             } else {
-                retained_binary_match_debit.unwrap_or_else(|| {
-                    P::CostModel::cost(
-                        instr.expect("ordinary opcode dispatch retains its instruction"),
-                    )
-                })
+                retained_binary_match_debit.unwrap_or_else(|| P::CostModel::cost(instr))
             };
             fcalls = fcalls.saturating_sub(cost as i32);
             steps = steps.saturating_add(1);
@@ -60197,33 +60183,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Err(InterpError::Yielded { resume_ip: ip });
             }
 
-            let dispatched = if native_fun_entry {
-                self.process.ip = ip;
-                self.process.fcalls = fcalls;
-                let step = self
-                    .try_intercept_apply2("erlang", "apply", 2, true)
-                    .expect("the apply/2 entry authority claims its exact target");
-                self.process.native_fun_entry_pending =
-                    selected_dynamic_mfa_requires_register_restore(&step)
-                        || selected_dynamic_apply_retains_outer(&step);
-                ip = self.process.ip;
-                fcalls = self.process.fcalls;
-                match step {
-                    Ok(DispatchStep::Continue) => Ok(()),
-                    Ok(step) => Err(DispatchStop::Step(step)),
-                    Err(error) => Err(DispatchStop::Error(error)),
-                }
-            } else {
-                self.process.consume_native_instruction_debit(ip);
-                self.dispatch_instr(
-                    instr.expect("ordinary opcode dispatch retains its instruction"),
-                    &module_arc,
-                    fcalls_before_instruction,
-                    &mut ip,
-                    &mut fcalls,
-                )
-            };
-            match dispatched {
+            self.process.consume_native_instruction_debit(ip);
+            match self.dispatch_instr(
+                instr,
+                &module_arc,
+                fcalls_before_instruction,
+                &mut ip,
+                &mut fcalls,
+            ) {
                 Ok(()) => {
                     self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
                     continue;
@@ -75806,6 +75773,23 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
     /// expanded target registers until their scheduler holder accepts them,
     /// while process-owned `PendingApply` frames retain the outer inputs.
     fn try_intercept_apply2(
+        &mut self,
+        module_name: &str,
+        func_name: &str,
+        arity: u32,
+        is_tail: bool,
+    ) -> Option<Result<DispatchStep, InterpError>> {
+        let native_entry = self.process.native_fun_entry_pending;
+        let outcome = self.dispatch_apply2(module_name, func_name, arity, is_tail);
+        if native_entry && let Some(step) = &outcome {
+            self.process.native_fun_entry_pending =
+                selected_dynamic_mfa_requires_register_restore(step)
+                    || selected_dynamic_apply_retains_outer(step);
+        }
+        outcome
+    }
+
+    fn dispatch_apply2(
         &mut self,
         module_name: &str,
         func_name: &str,

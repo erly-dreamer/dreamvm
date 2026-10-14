@@ -6,6 +6,7 @@
 //! - `dreamvm_boot_driver` -- boot-script driver (`BootExecutor::run` spawns
 //!   this on a stable long-lived process with `trap_exit = true`, mirroring
 //!   OTP `init.erl::do_boot/2`).
+//! - `dreamvm_native_apply`: original-pid native fun tail-call entry.
 //! - `dreamvm_log_handler` -- DREAM OTP logger handler.
 //! - `dreamvm_user_io` -- lightweight io_server for `user` + `standard_error`.
 //! - `dreamvm_dist_ac` -- distributed-application controller skeleton.
@@ -91,11 +92,19 @@ pub const NET_KERNEL_BEAM: &[u8] = include_bytes!("../../fixtures/dreamvm_net_ke
 // caller's `atom_table` + `bif_table` references.
 // ---------------------------------------------------------------------------
 
+static NATIVE_APPLY_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static BOOT_DRIVER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static DREAM_LOG_HANDLER_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static USER_IO_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static DIST_AC_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
 static NET_KERNEL_REPR: OnceLock<Arc<dreamvm_loader::ModuleRepr>> = OnceLock::new();
+
+fn native_apply_repr() -> Arc<dreamvm_loader::ModuleRepr> {
+    Arc::clone(NATIVE_APPLY_REPR.get_or_init(|| {
+        Arc::new(dreamvm_loader::parse_beam(include_bytes!("../../fixtures/dreamvm_native_apply.beam"))
+            .expect("dreamvm_native_apply.beam: committed fixture failed to parse"))
+    }))
+}
 
 fn boot_driver_repr() -> Arc<dreamvm_loader::ModuleRepr> {
     Arc::clone(BOOT_DRIVER_REPR.get_or_init(|| {
@@ -163,6 +172,8 @@ pub fn preload_dream_fixtures(bif_table: &BifTable) -> Vec<Arc<DreamModule>> {
     preload_embedded_modules(
         &[
             ("dreamvm_boot_driver", boot_driver_repr()),
+            // Real tail-call coordinates for original-pid native fun entry.
+            ("dreamvm_native_apply", native_apply_repr()),
             // The DREAM OTP logger handler: `dreamvm_log_handler:log/2` is
             // called by `logger_backend` for every event that passes the
             // handler-chain filters. Preloaded so it is available immediately

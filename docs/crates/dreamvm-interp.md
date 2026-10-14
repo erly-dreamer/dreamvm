@@ -8,11 +8,14 @@ Compound values use the selected resumable operation with original root
 custody, work budget and per-slice receipts. No whole-graph immutable reader
 bypasses that operation, including equal packed words from distinct sources.
 
-Native fun application has one cold entry producer for ordinary `apply/2`.
+Native fun application uses the real embedded
+`dreamvm_native_apply:apply/2` tail-call bridge for ordinary `apply/2`.
 The unpublished original-heap X0 and X1 contain the fun and proper argument
-list, and the loaded `erlang:apply/2` home supplies current-function and
-exception coordinates. The producer executes no synthetic instruction and
-uses the existing dispatcher result handling for service, callable admission,
+list. Actual bridge code supplies current-function and exception coordinates
+without loading OTP erlang code or injecting a dispatcher step. Its genuine
+entry frame remains on badfun and badarity and is eliminated after successful
+tail entry. The ordinary opcode uses existing result handling for service,
+callable admission,
 exception, native callback, and return. A source-preserving same-entry service
 retains the root-free entry marker; accepted call or exception disposition
 consumes it. Interpreter owner flights preserve this marker with the bank.
