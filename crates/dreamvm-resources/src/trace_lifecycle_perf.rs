@@ -18,7 +18,7 @@ fn fixed_work() {
     let case = std::env::var("DREAM_LIFECYCLE_CASE").unwrap();
     assert!(matches!(
         case.as_str(),
-        "empty" | "debt" | "publication" | "reservation"
+        "empty" | "slot" | "debt" | "publication" | "reservation"
     ));
     assert!(case != "reservation" || threads == 1);
     let cpus: Vec<usize> = std::env::var("DREAM_LIFECYCLE_CPUS")
@@ -55,6 +55,14 @@ fn fixed_work() {
                 for _ in 0..iterations {
                     match case.as_str() {
                         "empty" => {}
+                        "slot" => {
+                            // Mirror the real slot restoration guard's retained
+                            // Arc, flush-before-owner-drop ordering included.
+                            let restored_owner = Arc::clone(&control);
+                            restored_owner.flush_wake_after_restore();
+                            drop(restored_owner);
+                            continue;
+                        }
                         // Isolate the actual notification branch without
                         // attributing a producer's mutex/owner work to flush.
                         "debt" => control.wake_pending.store(true, Ordering::Release),
