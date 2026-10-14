@@ -597,3 +597,7 @@ impl DeferredMessageBuilder for SelectedDeferredHttpMessageBuilder {
         self.root_count()
     }
 }
+
+#[cfg(test)]
+#[path = "http_delivery_perf.rs"]
+mod perf;
