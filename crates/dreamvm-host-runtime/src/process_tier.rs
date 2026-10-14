@@ -264,7 +264,7 @@ impl AckLatch {
 
 const TASK_BRIDGE_DELIVERY_WORK_BUDGET: usize = 64;
 
-fn drop_selected_task_bridge_value_contained<T>(value: T) {
+pub(crate) fn retire_native_home_value<T>(value: T) {
     let Some(incident) = std::panic::catch_unwind(AssertUnwindSafe(|| drop(value))).err() else {
         return;
     };
@@ -274,7 +274,7 @@ fn drop_selected_task_bridge_value_contained<T>(value: T) {
 }
 
 fn retire_selected_task_bridge_payload(source: OwnedTerm) {
-    drop_selected_task_bridge_value_contained(source);
+    retire_native_home_value(source);
 }
 
 fn drive_selected_task_bridge_delivery<T: Decode>(
@@ -326,7 +326,7 @@ fn drive_selected_task_bridge_delivery<T: Decode>(
             } => {
                 let rejection = failure.rejection;
                 retire_selected_task_bridge_payload(failure.source);
-                drop_selected_task_bridge_value_contained((failure.paths, draft, scope));
+                retire_native_home_value((failure.paths, draft, scope));
                 panic!("selected task-bridge role selection invariant failed: {rejection:?}");
             }
             SelectedDeliveryProgress::Ready {
@@ -372,7 +372,7 @@ impl Drop for ProcessApplyCancellation {
 /// One receive intent and one independently owned completion. Unread values
 /// never enter this endpoint; they remain in the resident inbox.
 #[derive(Default)]
-struct NativeMailbox {
+pub(crate) struct NativeMailbox {
     state: Mutex<NativeMailboxState>,
 }
 
@@ -418,7 +418,7 @@ impl Drop for NativeReceiveGuard {
         };
         // Owned delivery retirement and arbitrary resource destructors run
         // outside the endpoint lock. Owner service cancels source preparation.
-        drop_selected_task_bridge_value_contained(retired);
+        retire_native_home_value(retired);
         self.effects.wake_scheduler();
     }
 }
@@ -431,7 +431,7 @@ impl NativeMailbox {
         Ok(())
     }
 
-    async fn receive(
+    pub(crate) async fn receive(
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
         timeout: Option<Duration>,
@@ -602,7 +602,7 @@ impl NativeMailbox {
         Ok((receive, cancellation))
     }
 
-    fn close(&self) {
+    pub(crate) fn close(&self) {
         let waker = {
             let mut state = self.state.lock().expect("native receive endpoint poisoned");
             state.closed = true;
@@ -617,11 +617,21 @@ impl NativeMailbox {
     }
 }
 
-/// One resident receive owner for asynchronous and thread Rust homes.
-struct TaskBridge {
+/// One resident receive owner shared by native Rust execution homes.
+pub(crate) struct TaskBridge {
     mailbox: Arc<NativeMailbox>,
     selected: Option<u64>,
     preparing: Option<u64>,
+}
+
+impl TaskBridge {
+    pub(crate) fn new(mailbox: Arc<NativeMailbox>) -> Self {
+        Self {
+            mailbox,
+            selected: None,
+            preparing: None,
+        }
+    }
 }
 
 impl RustProcess for TaskBridge {

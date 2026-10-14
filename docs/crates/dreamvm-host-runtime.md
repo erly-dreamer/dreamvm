@@ -351,6 +351,14 @@ scheduler-owned mailbox
     -> scheduler applies the result
 ```
 
+Hosted service drivers share the native resident receive endpoint. They
+withdraw one owner only for an active driver receive, including the exact
+zero-time hibernation probe. There is no eager forwarding or second unread
+value queue. One separate terminal control slot retains an orderly exit reason
+until the driver invokes termination; untrappable kill instead cancels the
+drive without invoking termination. Service timeout and system-message
+classification stay in the existing serialized driver.
+
 The bridge owns the BEAM-visible pid and mailbox. Off-scheduler host state asks
 the scheduler to send, reply, register, exit, or manage timers through queued
 effects. An explicit query channel covers the small set of authoritative reads

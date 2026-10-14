@@ -11,16 +11,14 @@
 
 use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 
 use dreamvm_node_substrate::SelectedNativeExitSource;
 use dreamvm_node_substrate::{DreamSubstrateTx, ResidentHostEffects, SubstrateError};
-use dreamvm_process::{
-    PendingMessage, PendingMessageTracker, PendingWorkLimits, PidGenerator, SpawnOpts,
-};
+use dreamvm_process::{PendingWorkLimits, PidGenerator, SpawnOpts};
 use dreamvm_rust_process::{ExitDisposition, RustProcess};
 use dreamvm_sched::{
     ChildAdmission, ChildConfig, ChildSeat, ChildSpawnError, ResidentRuntime,
@@ -41,11 +39,12 @@ use erly_node_substrate::{
 use erly_symbols::Atom;
 use futures_util::FutureExt;
 use tokio::runtime::Handle;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::gen_supervisor_host::StartedChild;
 use crate::hibernate::{Hibernate, HibernateAfter};
-use crate::process_tier::{InitAck, duration_to_relative_ms};
+use crate::process_tier::{
+    InitAck, NativeMailbox, RecvTimeout, TaskBridge, duration_to_relative_ms,
+};
 use crate::raw_gen_server::{self as raw, GenServer as RawGenServer};
 
 /// Whether an enqueue-only callback effect can accept `target`.
@@ -63,91 +62,118 @@ pub(crate) fn callback_can_route_pid(
         || live_node.as_str() != "nonode@nohost"
 }
 
-/// The `RustProcess` that supervises a hosted gen_server's drive task.
+/// The resident mailbox and lifecycle owner of a hosted service.
 ///
-/// Its resident pid is the identity the gen_server's registered name
-/// resolves to, so an inbound `gen_server:call(Name, Req)` (which sends
-/// `{'$gen_call', {From, Tag}, Req}` to the name), a `gen_server:cast`, a
-/// `{system, ...}` sys message, a plain `!` message, and a fired receive-timeout
-/// all land in this process's mailbox; the scheduler drives them through
-/// [`RustProcess::handle_message_owned`], which transfers each mailbox owner to
-/// the drive task. On exit `Drop` closes the inbound channel and the drive loop
-/// ends, tying the task's lifetime to this process.
+/// Mail is withdrawn only for the driver's one receive intent. During a
+/// suspended callback the same resident inbox belongs to the applied BEAM
+/// body. Orderly exit has one separate control slot so termination can run
+/// without turning unread mail into an off-slot value queue.
 pub struct SupervisedGenServer {
-    /// The inbound bridge to the drive task.
-    inbound_tx: UnboundedSender<GenServerInboundEvent>,
-    pending: PendingMessageTracker,
-    _cancel_tx: tokio::sync::watch::Sender<bool>,
+    bridge: TaskBridge,
+    mailbox: Arc<NativeMailbox>,
+    exit: Weak<Mutex<Option<dreamvm_term::OwnedTerm>>>,
+    cancel_tx: tokio::sync::watch::Sender<bool>,
 }
 
-/// The receiver half of the inbound bridge, handed to the drive task.
 struct GenServerInbound {
-    rx: UnboundedReceiver<GenServerInboundEvent>,
+    mailbox: Arc<NativeMailbox>,
+    exit: Arc<Mutex<Option<dreamvm_term::OwnedTerm>>>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
 
-/// Scheduler-to-task events. A terminal event carries the exact reason while
-/// ordinary sender closure remains the fallback for VM-wide shutdown.
 enum GenServerInboundEvent {
-    Message(PendingMessage<dreamvm_term::OwnedTerm>),
-
+    Message(dreamvm_term::OwnedTerm),
     Exit(dreamvm_term::OwnedTerm),
+}
+
+impl GenServerInbound {
+    fn take_exit(&self) -> Option<dreamvm_term::OwnedTerm> {
+        self.exit
+            .lock()
+            .expect("service terminal slot poisoned")
+            .take()
+    }
+
+    async fn receive(
+        &self,
+        effects: &crate::RuntimeHostEffects,
+        timeout: Option<Duration>,
+        probe: bool,
+    ) -> Result<GenServerInboundEvent, RecvTimeout> {
+        if let Some(reason) = self.take_exit() {
+            return Ok(GenServerInboundEvent::Exit(reason));
+        }
+        let message = self.mailbox.receive(effects, timeout, probe).await;
+        if let Some(reason) = self.take_exit() {
+            crate::process_tier::retire_native_home_value(message);
+            return Ok(GenServerInboundEvent::Exit(reason));
+        }
+        message.map(GenServerInboundEvent::Message)
+    }
 }
 
 impl SupervisedGenServer {
     fn new() -> (Self, GenServerInbound) {
-        let (inbound_tx, rx) = unbounded_channel::<GenServerInboundEvent>();
+        let mailbox = Arc::new(NativeMailbox::default());
+        let exit = Arc::new(Mutex::new(None));
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
         (
             Self {
-                inbound_tx,
-                pending: PendingMessageTracker::new(),
-                _cancel_tx: cancel_tx,
+                bridge: TaskBridge::new(Arc::clone(&mailbox)),
+                mailbox: Arc::clone(&mailbox),
+                exit: Arc::downgrade(&exit),
+                cancel_tx,
             },
-            GenServerInbound { rx, cancel_rx },
+            GenServerInbound {
+                mailbox,
+                exit,
+                cancel_rx,
+            },
         )
     }
 }
 
-impl Drop for SupervisedGenServer {
-    fn drop(&mut self) {
-        // Dropping `inbound_tx` (the only sender) closes the drive task's
-        // `recv().await`, ending the loop.
-    }
-}
-
 impl RustProcess for SupervisedGenServer {
-    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
-        Some(self.pending.clone())
+    fn take_message_owned(
+        &mut self,
+        residents: &mut dreamvm_process::ResidentOps<'_>,
+        pid: &DreamPid,
+    ) -> Result<
+        Option<(
+            dreamvm_term::OwnedTerm,
+            Option<dreamvm_process::OwnedSeqTraceToken>,
+        )>,
+        dreamvm_process::ResidentNativeMailboxTakeFailure,
+    > {
+        self.bridge.take_message_owned(residents, pid)
     }
 
-    /// Move one selected mailbox owner into the shared drive task. Channel
-    /// closure and task cancellation retire queued owners through the pending
-    /// tracker without rebuilding a process term.
     fn handle_message_owned(
         &mut self,
-        msg: dreamvm_term::OwnedTerm,
+        message: dreamvm_term::OwnedTerm,
     ) -> Vec<dreamvm_term::OwnedTerm> {
-        let _ = self
-            .inbound_tx
-            .send(GenServerInboundEvent::Message(self.pending.track(msg)));
-        Vec::new()
+        self.bridge.handle_message_owned(message)
     }
 
     fn handle_kill(&mut self) {
-        self._cancel_tx.send_replace(true);
+        self.cancel_tx.send_replace(true);
     }
 
     fn handle_exit_owned(&mut self, reason: dreamvm_term::OwnedTerm) -> ExitDisposition {
-        if self
-            .inbound_tx
-            .send(GenServerInboundEvent::Exit(reason))
-            .is_ok()
-        {
-            ExitDisposition::Deferred
+        let Some(exit) = self.exit.upgrade() else {
+            return ExitDisposition::Immediate;
+        };
+        let mut slot = exit.lock().expect("service terminal slot poisoned");
+        let retired = if slot.is_none() {
+            *slot = Some(reason);
+            None
         } else {
-            ExitDisposition::Immediate
-        }
+            Some(reason)
+        };
+        drop(slot);
+        crate::process_tier::retire_native_home_value(retired);
+        self.mailbox.close();
+        ExitDisposition::Deferred
     }
 }
 
@@ -1069,8 +1095,8 @@ where
         "gen_server",
         exit_route,
         drive::<D>(
-            boot.inbound.cancel_rx,
-            boot.inbound.rx,
+            boot.inbound.cancel_rx.clone(),
+            boot.inbound,
             boot.wiring,
             boot.pid,
             boot.state,
@@ -1131,8 +1157,8 @@ where
         D::bind_pid(&mut state, &pid);
         let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive::<D>(
-            inbound.cancel_rx,
-            inbound.rx,
+            inbound.cancel_rx.clone(),
+            inbound,
             wiring,
             pid,
             state,
@@ -1206,8 +1232,8 @@ where
         }
         let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive::<D>(
-            inbound.cancel_rx,
-            inbound.rx,
+            inbound.cancel_rx.clone(),
+            inbound,
             wiring,
             pid,
             state,
@@ -1431,8 +1457,8 @@ where
         "gen_server",
         exit_route,
         drive_hibernating::<D>(
-            boot.inbound.cancel_rx,
-            boot.inbound.rx,
+            boot.inbound.cancel_rx.clone(),
+            boot.inbound,
             boot.wiring,
             boot.pid,
             boot.state,
@@ -1495,8 +1521,8 @@ where
         D::bind_pid(&mut state, &pid);
         let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive_hibernating::<D>(
-            inbound.cancel_rx,
-            inbound.rx,
+            inbound.cancel_rx.clone(),
+            inbound,
             wiring,
             pid,
             state,
@@ -1572,8 +1598,8 @@ where
         }
         let exit_route = Some(wiring.terminal_producer_exit_route(&pid));
         let drive = drive_hibernating::<D>(
-            inbound.cancel_rx,
-            inbound.rx,
+            inbound.cancel_rx.clone(),
+            inbound,
             wiring,
             pid,
             state,
@@ -1779,7 +1805,7 @@ fn run_continue_chain<G: GenServer>(
 #[allow(clippy::too_many_arguments)]
 async fn drive<D: HostedDriver>(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
-    inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
+    inbound: GenServerInbound,
     wiring: GenServerWiring,
     pid: DreamPid,
     mut state: D::State,
@@ -1789,7 +1815,7 @@ async fn drive<D: HostedDriver>(
     D::bind_cancellation(&mut state, cancel_rx.clone());
     until_untrappable_kill(
         cancel_rx,
-        drive_inner::<D>(inbound_rx, wiring, pid, state, init_timeout, init_continue),
+        drive_inner::<D>(inbound, wiring, pid, state, init_timeout, init_continue),
     )
     .await;
 }
@@ -1797,7 +1823,7 @@ async fn drive<D: HostedDriver>(
 #[allow(clippy::too_many_arguments)]
 async fn drive_hibernating<D: HostedHibernateDriver>(
     cancel_rx: tokio::sync::watch::Receiver<bool>,
-    inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
+    inbound: GenServerInbound,
     wiring: GenServerWiring,
     pid: DreamPid,
     mut state: D::State,
@@ -1809,7 +1835,7 @@ async fn drive_hibernating<D: HostedHibernateDriver>(
     until_untrappable_kill(
         cancel_rx,
         drive_hibernating_inner::<D>(
-            inbound_rx,
+            inbound,
             wiring,
             pid,
             state,
@@ -1849,13 +1875,14 @@ async fn until_untrappable_kill(
 
 #[allow(clippy::too_many_arguments)]
 async fn drive_inner<D: HostedDriver>(
-    mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
+    inbound: GenServerInbound,
     wiring: GenServerWiring,
     pid: DreamPid,
     mut state: D::State,
     init_timeout: Timeout,
     init_continue: Option<EtfTerm>,
 ) {
+    let receive_effects = crate::RuntimeHostEffects::resident(wiring.effects.clone());
     let (mut tx, atom_table) = wiring.into_substrate(&pid);
     let mut timer = ReceiveTimeout::new();
 
@@ -1874,7 +1901,7 @@ async fn drive_inner<D: HostedDriver>(
         match D::run_continue(&mut tx, &mut timer, &pid, state, cont) {
             ContinueControl::Continue(next) => state = next,
             // The plain host has no dormant representation. Its task still
-            // parks on the same unbounded receive as a hibernated server.
+            // parks on the same resident receive as a hibernated server.
             ContinueControl::Hibernate(next) => state = next,
             ContinueControl::SubstrateClosed(state) => {
                 D::shutdown(&mut tx, &pid, state);
@@ -1897,12 +1924,10 @@ async fn drive_inner<D: HostedDriver>(
         return;
     }
 
-    while let Some(event) = inbound_rx.recv().await {
+    while let Ok(event) = inbound.receive(&receive_effects, None, false).await {
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                let Some(delivery) =
-                    classify_owned_gen_server_message(dream_term.into_inner()).await
-                else {
+                let Some(delivery) = classify_owned_gen_server_message(dream_term).await else {
                     continue;
                 };
                 let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
@@ -1962,7 +1987,7 @@ async fn drive_inner<D: HostedDriver>(
 /// rather than leaving a server wedged around a dormant state it cannot rebuild.
 #[allow(clippy::too_many_arguments)]
 async fn drive_hibernating_inner<D: HostedHibernateDriver>(
-    mut inbound_rx: UnboundedReceiver<GenServerInboundEvent>,
+    inbound: GenServerInbound,
     wiring: GenServerWiring,
     pid: DreamPid,
     state: D::State,
@@ -1970,6 +1995,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
     init_continue: Option<EtfTerm>,
     hibernate_after: HibernateAfter,
 ) {
+    let receive_effects = crate::RuntimeHostEffects::resident(wiring.effects.clone());
     let (mut tx, atom_table) = wiring.into_substrate(&pid);
     let mut timer = ReceiveTimeout::new();
 
@@ -2014,12 +2040,12 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         // already waiting, process it without shedding and rebuilding state.
         let next = if hibernate_now {
             hibernate_now = false;
-            match inbound_rx.try_recv() {
+            match inbound.receive(&receive_effects, None, true).await {
                 Ok(event) => Some(event),
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => None,
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                Err(RecvTimeout::Closed) => None,
+                Err(RecvTimeout::Timeout) => {
                     let dormant = D::hibernate(state);
-                    let woken = inbound_rx.recv().await;
+                    let woken = inbound.receive(&receive_effects, None, false).await.ok();
                     match D::resume(dormant) {
                         Ok(next_state) => state = next_state,
                         Err(reason) => {
@@ -2036,13 +2062,17 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         // silence. The deadline is skipped whenever a receive-timeout is armed.
         } else {
             match idle.filter(|_| !timer.is_armed()) {
-                None => inbound_rx.recv().await,
-                Some(deadline) => match tokio::time::timeout(deadline, inbound_rx.recv()).await {
-                    Ok(msg) => msg,
-                    Err(_elapsed) => {
+                None => inbound.receive(&receive_effects, None, false).await.ok(),
+                Some(deadline) => match inbound
+                    .receive(&receive_effects, Some(deadline), false)
+                    .await
+                {
+                    Ok(msg) => Some(msg),
+                    Err(RecvTimeout::Closed) => None,
+                    Err(RecvTimeout::Timeout) => {
                         // Quiescent: shed the working set and sleep properly.
                         let dormant = D::hibernate(state);
-                        let woken = inbound_rx.recv().await;
+                        let woken = inbound.receive(&receive_effects, None, false).await.ok();
                         match D::resume(dormant) {
                             Ok(next_state) => state = next_state,
                             Err(reason) => {
@@ -2065,9 +2095,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         let Some(event) = next else { break };
         match event {
             GenServerInboundEvent::Message(dream_term) => {
-                let Some(delivery) =
-                    classify_owned_gen_server_message(dream_term.into_inner()).await
-                else {
+                let Some(delivery) = classify_owned_gen_server_message(dream_term).await else {
                     continue;
                 };
                 let Some(delivery) = timer.intercept_owned(&mut tx, &pid, delivery) else {
