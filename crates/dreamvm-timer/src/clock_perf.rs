@@ -22,8 +22,8 @@ fn read_lock_peer_keeps_admission_exclusive_and_rejects_original_stale_proposal(
     let guard = clock
         .admit_with_host(update, || Ok(host.monotonic))
         .unwrap();
-    assert!(clock.state.try_read().is_err());
-    assert!(clock.state.try_write().is_err());
+    assert!(clock.state.try_lock().is_err());
+    assert!(clock.state.try_lock().is_err());
     drop(guard);
     assert_eq!(clock.read_state().unwrap().generation, 0);
     assert_eq!(
