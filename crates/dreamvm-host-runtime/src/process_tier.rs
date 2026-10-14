@@ -534,7 +534,13 @@ impl RustProcess for TaskBridge {
             drop(state);
             residents.cancel_native_mailbox_receive(pid);
             *preparing = None;
-            return Ok(None);
+            // The prompt which published a replacement intent may have been
+            // consumed by this cleanup turn. Recheck it now instead of waiting
+            // for an idle polling backstop.
+            state = mailbox
+                .state
+                .lock()
+                .expect("async receive endpoint poisoned");
         }
         let Some(request) = state.request.as_mut() else {
             return Ok(None);
