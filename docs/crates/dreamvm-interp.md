@@ -15,6 +15,9 @@ exception, native callback, and return. A source-preserving same-entry service
 retains the root-free entry marker; accepted call or exception disposition
 consumes it. Interpreter owner flights preserve this marker with the bank.
 No second fun resolver or dormant callable-generation lease is introduced.
+An initial missing module follows ordinary failed-autoload replay without
+requesting a loader. The pending marker identifies only that entry cutoff;
+called BEAM bodies retain their ordinary code-loading semantics.
 
 Selected dictionary introspection shares one preparation helper between BEAM
 and native execution homes. It pins original dictionary words under the same

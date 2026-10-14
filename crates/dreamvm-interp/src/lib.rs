@@ -20498,11 +20498,25 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     /// home for current-function and exception coordinates. This cold producer
     /// creates no instruction or fun resolver; the ordinary dispatcher owns
     /// callable generation, service replay, and exception materialization.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the unpublished bank lacks X0 and X1, or already has a
+    /// native fun entry waiting for dispatch.
     #[doc(hidden)]
     pub fn prepare_native_fun_apply_entry(&mut self) {
         assert!(self.x_regs.len() >= 2);
         assert!(!self.native_fun_entry_pending);
         self.native_fun_entry_pending = true;
+    }
+
+    /// Whether the original native fun target still awaits callable entry.
+    /// The scheduler uses this cold boundary to refuse automatic code loading
+    /// for the initial target, while called BEAM bodies keep ordinary rules.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn native_fun_entry_pending(&self) -> bool {
+        self.native_fun_entry_pending
     }
 
     /// Create the hidden selected fiber-bootstrap task under its process heap.

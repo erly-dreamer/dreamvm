@@ -13,6 +13,10 @@ fn atom(name: &str) -> Atom {
 }
 
 fn runtime() -> SchedulerRuntime {
+    runtime_with_code_path(None)
+}
+
+fn runtime_with_code_path(path: Option<std::path::PathBuf>) -> SchedulerRuntime {
     let mut scheduler = common::scheduler_on_node(
         AtomTable::default(),
         BifTable::new(),
@@ -42,6 +46,9 @@ fn runtime() -> SchedulerRuntime {
             .activate_portable_module(Arc::new(module))
             .unwrap();
         scheduler.register_module(activated);
+    }
+    if let Some(path) = path {
+        scheduler.code_path_mut().add_pathz(path);
     }
     SchedulerRuntime::spawn(scheduler).unwrap()
 }
@@ -615,7 +622,7 @@ fn async_fun_apply_preserves_captured_roots_after_original_heap_collection() {
     runtime
         .node()
         .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
-            context
+            let _ = context
                 .apply(
                     atom("convergence_apply_pdict"),
                     atom("write"),
@@ -635,7 +642,7 @@ fn async_fun_apply_preserves_captured_roots_after_original_heap_collection() {
                 )
                 .await
                 .unwrap();
-            context
+            let _ = context
                 .apply(
                     atom("convergence_mixed_target"),
                     atom("gc_then_self"),
@@ -648,8 +655,11 @@ fn async_fun_apply_preserves_captured_roots_after_original_heap_collection() {
                 dreamvm_etf::owned_to_etf(result).unwrap(),
                 erly_etf::Term::Tuple(vec![
                     erly_etf::Term::Pid(context.self_pid().to_erly()),
-                    erly_etf::Term::List((300..=330).map(erly_etf::Term::Integer).collect()),
-                    erly_etf::Term::Integer(37),
+                    erly_etf::Term::List {
+                        elements: (300..=330).map(erly_etf::Term::Integer).collect(),
+                        tail: Box::new(erly_etf::Term::Nil)
+                    },
+                    erly_etf::Term::SmallInteger(37),
                     erly_etf::Term::Atom(atom("native_dictionary")),
                 ])
             );
@@ -695,12 +705,12 @@ fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
         };
         assert_eq!(class, atom("error"));
         let reason = dreamvm_etf::owned_to_etf(reason).unwrap();
-        let erly_etf::Term::Tuple(parts) = reason else {panic!("badarity tuple")};
+        let erly_etf::Term::Tuple(parts) = &reason else {panic!("badarity tuple")};
         assert_eq!(parts[0], erly_etf::Term::Atom(atom("badarity")));
         let erly_etf::Term::Tuple(details) = &parts[1] else {panic!("fun and argument details")};
         assert!(matches!(&details[0], erly_etf::Term::Export(export)
             if export.module == atom("convergence_apply_identity") && export.function == atom("target_self") && export.arity == 0));
-        assert_eq!(details[1], erly_etf::Term::String(vec![17]));
+        assert_eq!(details[1], erly_etf::Term::List { elements: vec![erly_etf::Term::SmallInteger(17)], tail: Box::new(erly_etf::Term::Nil) });
         assert!(!stacktrace.is_portable_nil());
         let result = context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await.unwrap();
         assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(context.self_pid().to_erly()));
@@ -710,4 +720,67 @@ fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
     received
         .recv_timeout(Duration::from_secs(5))
         .expect("caught fun errors preserve original caller");
+}
+
+#[test]
+fn async_fun_apply_does_not_autoload_its_initial_callable_target() {
+    let directory = tempfile::tempdir().unwrap();
+    std::fs::write(
+        directory.path().join("convergence_fun_identity.beam"),
+        dreamvm_test_fixtures::fixture_bytes("convergence_fun_identity"),
+    )
+    .unwrap();
+    let runtime = runtime_with_code_path(Some(directory.path().to_path_buf()));
+    let (done, received) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let fun = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("unloaded_external_fun"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let failure = context.apply_fun_caught(fun, vec![]).await.unwrap_err();
+            let dreamvm_host_runtime::ProcessApplyError::Exception {
+                class,
+                reason,
+                stacktrace,
+            } = failure
+            else {
+                panic!("ordinary missing external-fun exception");
+            };
+            assert_eq!(class, atom("error"));
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(reason).unwrap(),
+                erly_etf::Term::Atom(atom("undef"))
+            );
+            assert!(!stacktrace.is_portable_nil());
+            assert!(matches!(
+                context
+                    .apply(atom("convergence_fun_identity"), atom("run"), vec![])
+                    .await,
+                Err(dreamvm_host_runtime::ProcessApplyError::Unavailable)
+            ));
+            let result = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Pid(context.self_pid().to_erly())
+            );
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("missing target stays unloaded and preserves caller");
 }
