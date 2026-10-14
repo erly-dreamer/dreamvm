@@ -1110,7 +1110,8 @@ where
             // The scheduler already selected the exact startup reason and
             // original hosted exit purpose. Join that cleanup, without
             // replacing it with a factory result or publishing ready.
-            crate::process_tier::retire_native_home_value((reason, result));
+            crate::process_tier::retire_native_home_value(reason);
+            crate::process_tier::retire_native_home_value(result);
             let _ = wiring.effects.complete_hosted_exit_owned();
             let cleanup = runtime_authority.selected_initialization_close_claim();
             let _ = ack_tx.send(InitAck::Failed { cleanup });
@@ -1494,7 +1495,8 @@ where
             // The scheduler already selected the exact startup reason and
             // original hosted exit purpose. Join that cleanup, without
             // replacing it with a factory result or publishing ready.
-            crate::process_tier::retire_native_home_value((reason, result));
+            crate::process_tier::retire_native_home_value(reason);
+            crate::process_tier::retire_native_home_value(result);
             let _ = wiring.effects.complete_hosted_exit_owned();
             let cleanup = runtime_authority.selected_initialization_close_claim();
             let _ = ack_tx.send(InitAck::Failed { cleanup });
