@@ -1,6 +1,6 @@
 # ETF scalar audit measurement setup
 
-Status: In progress
+Status: Loaded-host smoke; no quiet-host acceptance
 
 Two candidates have correctness and loaded-host counter comparisons; neither
 has quiet-host acceptance. The pending audit findings remain open.

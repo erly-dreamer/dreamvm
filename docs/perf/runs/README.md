@@ -14,6 +14,10 @@ in [`../experiments/`](../experiments/README.md).
 
 ## Index
 
+### 2026-10
+
+- [ETF scalar audit measurement setup: 2026-10-14](etf-scalar-audit-2026-10-14.md)
+
 
 ### 2026-08
 
