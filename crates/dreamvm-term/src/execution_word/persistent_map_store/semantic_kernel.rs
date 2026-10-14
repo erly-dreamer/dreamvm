@@ -134,6 +134,44 @@ pub(in crate::execution_word) fn scalar_equal_with(
     }
 }
 
+// Brent's doubling checkpoints detect a repeated scalar tail without retaining
+// every cons cell. Each source has its own checkpoint, so unrelated cycle
+// lengths cannot delay detection until their pair repeats.
+struct ScalarTailCycle<Object> {
+    checkpoint: Object,
+    distance: u64,
+    span: u64,
+}
+
+impl<Object: Copy + Eq> ScalarTailCycle<Object> {
+    fn visit(state: &mut Option<Self>, object: Object) -> Result<(), PersistentMapRejection> {
+        let Some(state) = state else {
+            *state = Some(Self {
+                checkpoint: object,
+                distance: 0,
+                span: 1,
+            });
+            return Ok(());
+        };
+        if object == state.checkpoint {
+            return Err(PersistentMapRejection::CyclicFragmentGraph);
+        }
+        state.distance = state
+            .distance
+            .checked_add(1)
+            .ok_or(PersistentMapRejection::CounterOverflow)?;
+        if state.distance == state.span {
+            state.checkpoint = object;
+            state.distance = 0;
+            state.span = state
+                .span
+                .checked_mul(2)
+                .ok_or(PersistentMapRejection::CounterOverflow)?;
+        }
+        Ok(())
+    }
+}
+
 struct SemanticEqualityScratch<'budget, 'left, 'right, LeftObject, RightObject> {
     stack: Vec<EqualityTask<'left, 'right, LeftObject, RightObject>>,
     seen: HashMap<(LeftObject, RightObject, SemanticEquality), EqualityVisit>,
@@ -227,12 +265,16 @@ where
     let mut stack_peak_len = scratch.stack.len();
     let mut seen_peak_len = 0;
     let mut equal = true;
+    let mut left_scalar_tail = None;
+    let mut right_scalar_tail = None;
 
     while let Some(task) = scratch.stack.pop() {
         let EqualityTask::Values(left_value, right_value, relation) = task else {
             let EqualityTask::Finish(left_object, right_object, relation) = task else {
                 unreachable!()
             };
+            left_scalar_tail = None;
+            right_scalar_tail = None;
             scratch
                 .seen
                 .insert((left_object, right_object, relation), EqualityVisit::Done);
@@ -242,15 +284,10 @@ where
             .exact_comparisons
             .checked_add(1)
             .ok_or(PersistentMapRejection::CounterOverflow)?;
-        // Bound the audit's scalar spine counterfactual. Canonical production
-        // integration still needs its original resumable work and cycle laws.
-        if work.exact_comparisons > 1_000_000 {
-            return Err(PersistentMapRejection::SemanticContract {
-                message: "audit borrowed equality exceeds its work bound",
-            });
-        }
         match (left_value, right_value) {
             (SemanticValue::Scalar(left_scalar), SemanticValue::Scalar(right_scalar)) => {
+                left_scalar_tail = None;
+                right_scalar_tail = None;
                 if !scalar_equal_with(&left_scalar, &right_scalar, relation) {
                     equal = false;
                     break;
@@ -282,13 +319,24 @@ where
                     if let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) =
                         (left_head, right_head)
                     {
+                        ScalarTailCycle::visit(&mut left_scalar_tail, left_object)?;
+                        ScalarTailCycle::visit(&mut right_scalar_tail, right_object)?;
                         if !scalar_equal_with(&left, &right, relation) {
                             equal = false;
                             break;
                         }
-                        work.object_visits += 2;
-                        work.field_visits += 4;
-                        work.exact_comparisons += 1;
+                        work.object_visits = work
+                            .object_visits
+                            .checked_add(2)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        work.field_visits = work
+                            .field_visits
+                            .checked_add(4)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
+                        work.exact_comparisons = work
+                            .exact_comparisons
+                            .checked_add(1)
+                            .ok_or(PersistentMapRejection::CounterOverflow)?;
                         scratch.reserve_stack(1, false)?;
                         scratch.stack.push(EqualityTask::Values(
                             left_source.object_field_value(left_object, 1)?,
@@ -298,6 +346,8 @@ where
                         continue;
                     }
                 }
+                left_scalar_tail = None;
+                right_scalar_tail = None;
                 let pair = (left_object, right_object, relation);
                 match scratch.seen.get(&pair).copied() {
                     Some(EqualityVisit::Visiting) => {

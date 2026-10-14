@@ -28380,8 +28380,20 @@ mod tests {
         let domains = TestDomains::new();
         let values = vec![1; 500_001];
         let (list, _) = domains.proper_list(&values);
-        let (equal, _) = semantic_equal(&list, &list).unwrap();
-        assert!(equal);
+        let (other_list, _) = domains.proper_list(&values);
+        for right in [&list, &other_list] {
+            let (equal, work) = semantic_equal(&list, right).unwrap();
+            assert!(equal);
+            assert_eq!(work.equality_stack_peak_len, 1);
+            assert_eq!(work.equality_seen_peak_len, 0);
+        }
+        let mut different_values = values;
+        *different_values.last_mut().unwrap() = 2;
+        let (different, _) = domains.proper_list(&different_values);
+        assert!(!semantic_equal(&list, &different).unwrap().0);
+        let (shorter, _) = domains.proper_list(&different_values[..different_values.len() - 1]);
+        assert!(!semantic_equal(&list, &shorter).unwrap().0);
+        assert!(!semantic_equal(&shorter, &list).unwrap().0);
     }
 
     #[test]

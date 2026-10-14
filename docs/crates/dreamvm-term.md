@@ -7,6 +7,11 @@ This follows OTP's `erts_cmp_compound` map-key exact mode and value-mode
 restoration in `erts/emulator/beam/utils.c`. Same-owner compound identity
 still traverses descendants and rejects cycles. Integer/float equality uses
 the canonical significand/exponent comparison rather than a rounded cast.
+Scalar-headed cons tails retain constant scratch with independent doubling
+cycle checkpoints for each source. Checkpoints reset at branch and terminal
+boundaries, so shared sibling suffixes remain valid. Other compound graphs
+keep relation-qualified visit memoization. Valid list length has no arbitrary
+comparison cap; counters and configured scratch bounds remain checked.
 
 External manifests own concrete carriers from fallible acquisition through
 sealing, immutable borrowing and final Drop. They expose no attachment,

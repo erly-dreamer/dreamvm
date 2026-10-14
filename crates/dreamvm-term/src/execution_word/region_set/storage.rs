@@ -84048,7 +84048,88 @@ mod tests {
                 );
             })
             .unwrap();
+        // Exercise the shared kernel directly: scalar-headed tails have no
+        // per-cell memo rows, but a malformed tail must still terminate.
+        cycle_owner
+            .overwrite_direct_execution_for_test(
+                DirectSpace::Young,
+                0,
+                ExecutionWord::small(1).unwrap(),
+            )
+            .unwrap();
+        cycle_owner
+            .overwrite_direct_execution_for_test(DirectSpace::Young, 1, cycle)
+            .unwrap();
+        cycle_owner
+            .with_owner_term_ref(cycle, |cycle| {
+                for relation in [SemanticEquality::Exact, SemanticEquality::Equivalent] {
+                    assert_eq!(
+                        cycle.semantic_equal_with_limit(
+                            &cycle,
+                            relation,
+                            MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                        ),
+                        Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                    );
+                }
+            })
+            .unwrap();
         cycle_owner.close();
+    }
+
+    #[test]
+    fn live_equality_rejects_scalar_tail_cycles_with_unequal_periods() {
+        let domain = Domain::new();
+        let mut owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: direct_input(10, DirectStartShape::Cons),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: Box::new([]),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 0,
+            },
+        )
+        .unwrap();
+        let cells: Vec<_> = (0..10)
+            .step_by(2)
+            .map(|offset| {
+                owner
+                    .direct_execution_word_for_test(DirectSpace::Young, offset, DirectKind::Cons)
+                    .unwrap()
+            })
+            .collect();
+        // Separate periods must terminate on either source's repeated object,
+        // without waiting for the pair's common period.
+        for (index, next) in [1, 0, 3, 4, 2].into_iter().enumerate() {
+            owner
+                .overwrite_direct_execution_for_test(
+                    DirectSpace::Young,
+                    index * 2,
+                    ExecutionWord::small(1).unwrap(),
+                )
+                .unwrap();
+            owner
+                .overwrite_direct_execution_for_test(DirectSpace::Young, index * 2 + 1, cells[next])
+                .unwrap();
+        }
+        owner
+            .with_owner_term_ref_pair(cells[0], cells[2], |left, right| {
+                for relation in [SemanticEquality::Exact, SemanticEquality::Equivalent] {
+                    for (left, right) in [(&left, &right), (&right, &left)] {
+                        assert_eq!(
+                            left.semantic_equal_with_limit(
+                                right,
+                                relation,
+                                MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES,
+                            ),
+                            Err(RegionSetTermProjectionRejection::OwnerStorageMalformed)
+                        );
+                    }
+                }
+            })
+            .unwrap();
+        owner.close();
     }
 
     fn relocation_fixture(domain: &Domain) -> (RegionSetOwner, Box<[ExecutionWord]>) {
