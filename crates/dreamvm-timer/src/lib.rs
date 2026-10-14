@@ -773,7 +773,59 @@ impl TimerWheel {
     /// unlinks a cancelled timer from its service tree immediately
     /// (`erl_hl_timer.c`, `hlt_delete_timer` / `cancel_tw_timer`).
     fn compact_stale_slots(&mut self) {
+        #[cfg(test)]
+        self.compact_stale_slots_rebuild_with(
+            |entries, count| entries.try_reserve(count),
+            |heap, count| heap.try_reserve(count),
+        );
+        #[cfg(not(test))]
         self.compact_stale_slots_with(|heap, count| heap.try_reserve(count));
+    }
+
+    #[cfg(test)]
+    fn compact_stale_slots_rebuild_with(
+        &mut self,
+        reserve_entries: impl FnOnce(
+            &mut HashMap<Ref, LiveTimer>,
+            usize,
+        ) -> Result<(), std::collections::TryReserveError>,
+        reserve_heap: impl FnOnce(
+            &mut BinaryHeap<Reverse<HeapSlot>>,
+            usize,
+        ) -> Result<(), std::collections::TryReserveError>,
+    ) {
+        if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
+            return;
+        }
+        let mut sparse_entries = if self.entries.capacity() > self.heap.len() {
+            let mut entries = HashMap::with_hasher(self.entries.hasher().clone());
+            if reserve_entries(&mut entries, self.entries.len()).is_err() {
+                return;
+            }
+            Some(entries)
+        } else {
+            None
+        };
+        let mut compacted = BinaryHeap::new();
+        if reserve_heap(&mut compacted, self.entries.len()).is_err() {
+            return;
+        }
+        // Admit both complete replacements before moving any live owner.
+        // Canonical keys hash without callbacks; the old map retires empty.
+        if let Some(mut entries) = sparse_entries.take() {
+            for (timer_ref, live) in self.entries.drain() {
+                entries.insert(timer_ref, live);
+            }
+            self.entries = entries;
+        }
+        for (timer_ref, live) in &self.entries {
+            compacted.push(Reverse(HeapSlot {
+                deadline: live.deadline,
+                seq: live.seq,
+                timer_ref: timer_ref.clone(),
+            }));
+        }
+        self.heap = compacted;
     }
 
     fn compact_stale_slots_with(

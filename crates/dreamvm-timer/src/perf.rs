@@ -191,3 +191,72 @@ fn churn_fixed_work() {
     });
     check_survivors(wheel, &live);
 }
+
+#[test]
+fn sparse_rebuild_admits_both_stores_before_moving_live_payloads() {
+    for fail_map in [true, false] {
+        let (mut wheel, live, stale) = fixture(4096, 1);
+        // Restore a historically sparse map even if fixture cancellation
+        // already compacted it in this experimental test configuration.
+        wheel.entries.try_reserve(4096).unwrap();
+        let message = wheel.reserve_selected_ref();
+        wheel.reserve_selected_insertion().unwrap();
+        wheel
+            .commit_selected(
+                message.clone(),
+                1000,
+                SelectedTimerDestination::Pid(wheel.identity_domain.mint_pid(1, 0).unwrap()),
+                OwnedTerm::portable_small(43).unwrap(),
+                DeliveryKind::Bare,
+            )
+            .unwrap();
+        wheel.heap.extend(stale);
+        let before_heap = wheel.heap.clone();
+        let before_seq = wheel.seq;
+        let before_capacity = wheel.entries.capacity();
+        let payload_before = wheel
+            .entries
+            .get(&message)
+            .unwrap()
+            .payload
+            .as_ref()
+            .unwrap()
+            .0
+            .as_ref()
+            .unwrap() as *const OwnedTerm;
+        let mut heap_admitted = false;
+        wheel.compact_stale_slots_rebuild_with(
+            |entries, count| entries.try_reserve(if fail_map { usize::MAX } else { count }),
+            |heap, _count| {
+                heap_admitted = true;
+                heap.try_reserve(usize::MAX)
+            },
+        );
+        assert_eq!(heap_admitted, !fail_map);
+        assert_eq!(wheel.entries.capacity(), before_capacity);
+        assert_eq!(wheel.seq, before_seq);
+        assert_eq!(wheel.heap.as_slice(), before_heap.as_slice());
+        assert_eq!(wheel.read(&live[0], 0), Some(1000));
+        assert_eq!(wheel.read(&message, 0), Some(1000));
+        assert_eq!(
+            wheel
+                .entries
+                .get(&message)
+                .unwrap()
+                .payload
+                .as_ref()
+                .unwrap()
+                .0
+                .as_ref()
+                .unwrap() as *const OwnedTerm,
+            payload_before
+        );
+        wheel.compact_stale_slots();
+        assert!(wheel.entries.capacity() < before_capacity);
+        assert_eq!(wheel.take_next_expired(1000).unwrap().timer_ref, live[0]);
+        let fired = wheel.take_next_expired(1000).unwrap();
+        assert_eq!(fired.timer_ref, message);
+        assert!(fired.payload.is_some());
+        assert!(wheel.take_next_expired(2000).is_none());
+    }
+}
