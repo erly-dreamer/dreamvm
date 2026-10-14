@@ -50,6 +50,8 @@ def main():
     parser.add_argument("--cpu", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--peak-rss", action="store_true", help="measure wait4 process maximum RSS alongside CPU counters")
+    parser.add_argument("--task-cpu", choices=("user", "total"), default="user",
+                        help="count user task CPU, or total task CPU including kernel work")
     parser.add_argument("--reps", type=int, default=7)
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -69,7 +71,8 @@ def main():
     def run(binary, phase, leg, repetition):
         nonlocal digest
         command = ["taskset", "-c", args.cpu, "perf", "stat", "-x", ";",
-                   "-e", "instructions:u,cycles:u,task-clock:u", "--",
+                   "-e", "instructions:u,cycles:u," +
+                   ("task-clock:u" if args.task_cpu == "user" else "task-clock"), "--",
                    *([sys.executable, str(Path(__file__).with_name("perf-peak-rss.py").resolve())] if args.peak_rss else []),
                    str(binary.resolve()), *arguments]
         cpu_before = cpu_snapshot()
@@ -135,7 +138,7 @@ def main():
             summary[phase][metric] = dict(medians, delta_pct=100 * (medians["B"] / medians["A"] - 1),
                                           ranges={leg: [min(v), max(v)] for leg, v in samples.items()})
     artifact = dict(environment_before=environment_before,
-                    environment_after=environment_snapshot(), cpu=args.cpu, peak_rss=args.peak_rss, env=args.env, arguments=arguments, work_digest=digest,
+                    environment_after=environment_snapshot(), cpu=args.cpu, task_cpu=args.task_cpu, peak_rss=args.peak_rss, env=args.env, arguments=arguments, work_digest=digest,
                     binaries={leg: dict(path=str(path.resolve()),
                                         sha256=hashlib.sha256(path.read_bytes()).hexdigest())
                               for leg, path in (("A", args.baseline), ("B", args.candidate))},
