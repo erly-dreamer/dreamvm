@@ -44,6 +44,16 @@ refusal keeps its separate meaning. Readiness and cold observation share one
 current store borrow. This does not inline external calls or broaden scalar
 operand and frame restrictions.
 
+A local tail into a function outside the current recursion group remains a
+typed native preparation refusal. The real exported `jit_tailchain:run/1`
+consumer distinguishes this guard-only wrapper from its charged native
+ping/pong cycle. Admitting the wrapper would change the canonical prebuild
+choice without performing useful native arithmetic before its tail escape.
+A future extension needs a consumer with useful work before that boundary and
+complete-operation evidence, rather than weakening nomination to increase
+entry counts. Ordinary bytecode preserves this local call's generation and
+arguments; the existing native cycle still yields and resumes normally.
+
 The integer emitter supports bounded register swaps using the original
 initialization proof. Raw BEAM `call_last` already lowers to the existing
 deallocation and tail-call pair with its original provenance.

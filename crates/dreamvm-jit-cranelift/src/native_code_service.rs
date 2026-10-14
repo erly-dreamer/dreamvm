@@ -5175,6 +5175,82 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
+    fn real_scheduler_nonmember_tail_wrapper_keeps_useful_native_cycle() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let plan = production_plan(&bifs);
+        let module = lowered_fixture_module("jit_tailchain", &bifs);
+        let source = match module.metadata.source_identity {
+            BeamSourceIdentity::RawBeam(source) => source,
+            _ => panic!("real fixture source"),
+        };
+        let run = module
+            .resolve_exported_function(&erly_symbols::Atom::known("run"), 1)
+            .expect("the actual public BEAM entry");
+        let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
+        let service = provider.upgrade().expect("original service owner");
+        // This guard-only wrapper ends in a local tail call outside its own
+        // recursion group. It has no useful native arithmetic before escaping.
+        // Preserve its current typed refusal; admitting this head would change
+        // the canonical prebuild choice from the useful ping/pong cycle.
+        assert!(matches!(
+            service.request_integer_head(&module, run, 1, &bifs, declaration(plan.limits())),
+            NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+        ));
+        let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
+        assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+        drop(waiter);
+        drop(service);
+        let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+            std::iter::empty::<(String, String)>(),
+        ));
+        let mut scheduler = Scheduler::with_environment_and_native_code_service(
+            dreamvm_atom_table::AtomTable::default(),
+            bifs,
+            environment,
+            construction,
+        )
+        .expect("original selected provider");
+        let activated = scheduler
+            .activate_portable_module(module)
+            .expect("original exact-generation activation");
+        let function = scheduler.atom_table().intern("run").expect("entry atom");
+        let entry = scheduler
+            .prepare_selected_direct_entry(function, &[erly_etf::Term::Integer(20000)])
+            .expect("ordinary exported entry");
+        let pid = scheduler
+            .try_spawn_activated_boot_driver(activated, entry)
+            .expect("original runtime process");
+        execution_word_invocation::observation::begin(source, 256);
+        for _ in 0..10000 {
+            match scheduler.run_one() {
+                RunResult::Exited(owner, SchedulerExitReason::Normal, value) if owner == pid => {
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(value).expect("exact result"),
+                        erly_etf::Term::Integer(20000)
+                    );
+                    let counts = execution_word_invocation::observation::snapshot();
+                    assert!(counts.calls > 0, "actual native cycle: {counts:?}");
+                    assert!(
+                        counts.exits[1] > 0 && counts.resumes > 0,
+                        "charged cycle yields and resumes: {counts:?}"
+                    );
+                    assert_eq!(counts.exits[4], 0);
+                    return;
+                }
+                RunResult::Exception(owner, error) if owner == pid => {
+                    panic!("real tail cycle raised {error:?}")
+                }
+                _ => {}
+            }
+        }
+        panic!("real tail cycle did not finish within its ordinary slot bound");
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
     // This real BEAM law uses host direct entry into a private function.
     // It qualifies native overflow deopt, not exported OTP entry behavior.
     fn real_scheduler_tailchain_overflow() {
