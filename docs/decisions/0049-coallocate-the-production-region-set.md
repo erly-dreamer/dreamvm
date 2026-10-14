@@ -1,6 +1,6 @@
 # 0049: Coallocate the production RegionSet
 
-Status: Accepted
+Status: Accepted (physical selection reopened by ADR 0058)
 Date: 2026-08-09
 
 Supersedes: ADR 0046 (RegionSet storage evidence kernel).
@@ -12,6 +12,12 @@ separate storage ownership).
 Relates to: ADR 0008 (differential testing), ADR 0028 (allocator posture), ADR
 0048 (direct runtime authority cutovers), and the
 [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md).
+
+Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
+retains current B5 and its narrow audited exception, but reopens the single
+allocation requirement as a future physical choice. It selects no replacement
+or new unsafe permission. Ownership correctness and whole-operation performance
+must both justify the next layout; allocation count alone is insufficient.
 
 ## Context
 

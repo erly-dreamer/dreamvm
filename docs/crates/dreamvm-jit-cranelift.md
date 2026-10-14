@@ -121,7 +121,7 @@ have been removed. The maintained source history and measurements remain in
 their ADRs and performance records. Neither candidate grants current product
 support or changes the ABI 2.0 integer and ABI 3.0 term-control products.
 
-The [build-time AOT plan](../plans/aot.md) records the completed private product
+The [AOT design](../design/native/aot-compilation.md) records the private product
 boundary and the conditions for reopening public support. This scope remains
 authoritative for the JIT and artifact-planning contracts implemented here.
 The selected

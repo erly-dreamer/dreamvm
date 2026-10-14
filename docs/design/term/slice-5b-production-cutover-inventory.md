@@ -1,7 +1,9 @@
 # Slice 5b production cutover inventory
 
-Status: file 02 accepted. Ordinary C1 defaults use the sole selected term,
-heap and root authority on the production C3 resident base.
+Status: Current ownership coverage for the accepted C1 cut. Ordinary execution
+uses the selected term, heap, and root authority on the C3 resident base.
+New implementation order and revisable physical choices belong to the
+[joint delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
 
 ADRs 0049 and 0051 select one coallocated B5 owner and the safe production
 collector. The incompatible owning-term implementation, migration selector,

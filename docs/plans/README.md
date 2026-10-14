@@ -1,91 +1,68 @@
-# Maintainer plans
+# Remaining work
 
-These plans turn the current project direction into bounded programs of work.
-They name outcomes, ordering, dependencies, and completion gates without
-duplicating the crate scopes, ADRs, compatibility ledgers, or measurement
-records that remain authoritative for their individual contracts.
+The main shipping path is [runtime delivery](runtime-architecture-ceiling-removal.md).
+Native Rust interop and performance have equal priority. Start there for order
+and completion criteria; [performance status](../perf/status.md) owns numerical
+standing and evidence limits.
 
-Plan checkboxes are durable package state: checked means the named slice has
-landed on main, while unchecked means work remains. A pause marker leaves its
-unchecked packages open without presenting them as scheduled, complete, or
-permanently declined. Transient execution bookkeeping and commit identifiers
-do not belong in these plans.
+## Active plans
 
-The current portfolio is:
+| Plan | Work left |
+| --- | --- |
+| [Runtime delivery](runtime-architecture-ceiling-removal.md) | Deliver the joint interop/performance path and qualify the integrated product |
+| [Rust and BEAM process convergence](rust-beam-process-convergence.md) | One mailbox, interpreted same-pid apply, application callbacks, remaining homes, and public activation |
+| [Performance recovery and OTP gaps](otp-performance-gap-closure.md) | Recover every original pre-C1/C3 benchmark and remove attributed complete-operation costs |
+| [Rustler compatibility](rustler-compatibility.md) | Restore linked application registration, settle the upstream-version choice, and qualify current ownership |
+| [OTP parity closure](otp-parity-closure.md) | Close observable gaps against pinned OTP |
+| [Conformance coverage](conformance-corpus-breadth.md) | Refresh and classify evidence, resolve incomplete runs, add missing upstream paths and cross-engine coverage |
 
-- [Rust and BEAM process convergence](rust-beam-process-convergence.md): the
-  selected same-pid endpoint remains parked behind the file 02 C1 closeout and
-  later file 03 process-home work. Current helper-process behavior remains
-  explicit until that program's activation gate passes.
-- [Rustler compatibility](rustler-compatibility.md): preserve the certified
-  high-level Rustler 0.37.4 surface and its explicit VM identity-provenance
-  foundation up to DREAM's permanent semantic boundaries. It owns *sequencing*
-  and gates; the per-surface support facts live in the ledger below.
-- [Rustler shim ledger](rustler-shim-ledger.md): the authoritative per-surface
-  record of what the compatibility shim supports, consulted by
-  `dreamvm inspect rustler-compatibility` through the `LEDGER_AUTHORITY`
-  constant in `crates/dreamvm-cli/src/rustler_compatibility.rs`.
-- [NIF ergonomics and cost](nif-ergonomics-and-cost.md): keep the landed
-  authoring and advisory-measurement surface coherent; further cost automation
-  is paused at the empty-overlay boundary.
-- [Boot performance](boot-performance.md): preserve the adopted measured Stored
-  archive default and production image-detached path; dormant BootImage cleanup
-  and the historical `<100 ms` idea remain paused.
-- [Build-time AOT](aot.md): complete at the private product boundary, including
-  module emission, generated executable integration, retained runtime binding,
-  three-tier differential proof, quiet-host measurement, and matched AOT/JIT
-  diagnostics.
-- [OTP performance gap closure](otp-performance-gap-closure.md): run the
-  counter-first, self-expanding program that attributes and reduces the current
-  emergency and Red performance gaps without weakening OTP behavior.
-- [Runtime architecture ceiling removal](runtime-architecture-ceiling-removal.md):
-  finish the file 02 C1 default-authority and deletion closeout on the
-  production C3 resident base. Later movement, process-home, and native
-  execution work remain outside that closeout.
-- [OTP parity closure](otp-parity-closure.md): run the impact-ordered program
-  that closes the remaining pinned-OTP parity gaps, ordered so that silent wrong
-  behaviour precedes loudly-missing capability, and bounded away from the
-  structural work above.
-- [Conformance corpus and test architecture](conformance-corpus-and-test-architecture.md):
-  adopt the upstream test corpora as a conformance oracle fetched by immutable
-  commit, make engine identity explicit so no differential can compare DREAM
-  against itself, and give each test tier one question and one budget.
-- [Conformance corpus breadth](conformance-corpus-breadth.md): run every
-  feasible upstream suite rather than a token subset, generate the per-language
-  status and the user-facing support matrix from the baselines, and reach the
-  ecosystem packages that decide whether real code has a good time on DREAM.
+Plans describe unfinished outcomes, dependencies, and acceptance. They do not
+retain completed implementation checklists or dated counts. The runtime plans
+share one sequence; their specialized pages explain different boundaries, not
+separate architecture programs to finish in series.
 
-The process-convergence plan remains parked until the runtime closeout and its
-later process-home prerequisites are complete. The AOT arc is closed and stays
-private under its completed product decision. Further NIF-cost automation
-remains paused. Performance gap closure remains the measurement and acceptance
-engine. Runtime architecture ceiling removal currently owns the C1 production
-switch and deletion. These programs may use AOT as an inspection surface
-without reopening its product or startup boundary.
+The first mixed-language consumer can use the interpreter and existing ingress,
+bounded detachment, roots, and dispatch. Full generated execution, resident
+movement, and new term layouts need not precede it. A justified physical change
+may proceed alongside it when measurements identify the cost.
 
-These plans are intentionally not release diaries. Completed implementation
-belongs in crate scopes and public documentation, durable decisions in ADRs,
-and experimental evidence in `docs/perf/`. Cross-cutting unfinished work that
-is not part of one of these active or paused programs belongs in the
-[backlog](../process/backlog.md).
+## Conditional work and the wider queue
 
-Checkpoint/restore is a researched later-wave program, not an active fifth
-plan. Its reopen conditions and experiment contract live in
-[checkpoint and restore](../design/future/checkpoint-restore.md).
+[Conditional runtime extensions](runtime-architecture-continuation.md) retains
+unselected heap, term-family, mailbox, native-engine, and deployment candidates.
+Promote one when a concrete consumer or attributed cost makes it useful. It is
+not a requirement to implement every listed candidate.
 
-Other later-wave work remains routed to its existing authority:
+The [backlog](../process/backlog.md) keeps smaller cross-cutting work and
+conditional follow-ups. Crate scopes own local deferred work. Wider goals
+remain there and in their designs: assembly/toolchains,
+[Rust LiveView](../design/rust-liveview.md),
+[compiler harvesting](../design/jit/compiler-observatory.md), virtual time,
+overlays, invariant monitors, and the
+[test veneer](../design/testing/testing-experience.md). The
+[roadmap](../design/roadmap.md) retains deployment and later product goals.
 
-- measured runtime evidence to the [performance status](../perf/status.md) and
-  dated run records, with implementation ordered by the active performance
-  plan;
-- LiveView and compiler-observatory follow-ons to
-  [Rust LiveView](../design/rust-liveview.md) and the
-  [compiler observatory](../design/jit/compiler-observatory.md);
-- virtual time, code overlays, invariant monitors, snapshot consumers, and the
-  capability-gated test veneer to the
-  [testing experience design](../design/testing/testing-experience.md);
-- toolchain updates, assembly expansion, the child-command resolver, release
-  acceptance, and runtime-boundary audits to the backlog and their linked
-  scopes; and
-- WASM, embedded, and unikernel exploration to the roadmap and backlog until a
-  concrete deployment program opens.
+Use small prototypes for expensive choices, focused checks while iterating,
+and integrated validation at actual cutovers. Keep justified gains without a
+fixed percentage threshold. Every abstraction, test, and procedural step needs
+a purpose that pays for its cost.
+
+## Current contracts and references
+
+Completed capability guidance lives with the implementation contracts:
+
+- [AOT compilation](../design/native/aot-compilation.md): private compilation
+  and inspection; public activation remains conditional.
+- [Boot archives and startup](../design/boot-startup.md): measured archive
+  choice; dormant carriage cleanup remains in the backlog.
+- [BIF authoring and costs](../design/native/bif-authoring-ergonomics.md):
+  lexical declarations, provenance, and paused cost automation.
+- [Conformance harness](../design/testing/conformance-harness.md): independent
+  engines, acquisition, partial records, and current test tiers.
+
+The [Rustler shim ledger](rustler-shim-ledger.md) is a tool-consumed surface
+reference retained at its stable path. Its earlier source certification is not
+a claim that application Rustler activation is currently available.
+The [runtime shim ledger](runtime-shim-ledger.toml) is the tool-consumed register
+for temporary runtime adapters. It also keeps its stable path; neither ledger
+is a separate implementation plan.

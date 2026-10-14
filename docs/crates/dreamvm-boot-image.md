@@ -6,8 +6,8 @@ same-binary measurement. Current activation regresses startup and is not an
 accelerator; production bundles leave it detached, and extension is rejected
 pending cleanup or a separately evidenced redesign of the dormant carriage.
 
-The decision and remaining implementation sequence are tracked in the
-[boot performance plan](../plans/boot-performance.md) and
+The decision and cleanup boundary are described in
+[Boot archives and startup](../design/boot-startup.md) and the
 [quiet-host closeout](../perf/runs/boot-image-cold-start-2026-07-22.md).
 
 Layer: 7 (`crates/xtask/src/main.rs::layer_map`)

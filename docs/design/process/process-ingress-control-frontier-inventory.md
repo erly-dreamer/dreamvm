@@ -1,7 +1,7 @@
 # Process ingress and control frontier inventory
 
-Status: Selected by the
-[runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
+Status: Current audit index for the
+[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
 The production resident, lease, lane, root, and close cut is complete. Live
 resident transfer remains future work.
 
@@ -660,7 +660,8 @@ per-PID authority; the non-PID owner remains separate.
   PID-effect apply contract. Replace raw per-home routing and reply cells with
   exact target capabilities. Keep non-PID operations out of the resident API.
   Narrow transient apply routes to explicit isolated and genuinely off-VM
-  users after C5 supplies the process-owned parent continuation.
+  users when the interpreted same-pid consumer supplies the process-owned
+  parent continuation; generated execution is not a prerequisite.
 - **VM and density risk:** host routes, reply scopes, and fences remain per VM
   and cold. A VM without Rust hosts allocates no process-local host state.
 - **Evidence:** `host_op.rs`, both scheduler apply paths, and

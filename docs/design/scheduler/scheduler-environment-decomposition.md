@@ -1,5 +1,8 @@
 # Shared scheduler environment
 
+Status: Current. Selected extensions follow the
+[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
+
 Every BEAM scheduler in one DREAM VM owns its execution state and shares one
 `Arc<Environment>`. This page explains how that shared state is synchronized.
 For the complete scheduler ownership model, see the

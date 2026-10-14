@@ -6,15 +6,11 @@ live in [status.md](status.md), durable work lives in
 [the project backlog](../process/backlog.md), and completed investigations live
 under [experiments/](experiments/).
 
-Before taking a lead from this page:
-
-- verify that the described code path still exists;
-- name the maintained workload that exercises it, or add one to
-  [subsystem-measurements.md](subsystem-measurements.md);
-- profile before changing the implementation;
-- compare the change on a quiet host with instruction counts and the relevant
-  allocation or contention evidence; and
-- move accepted work to the backlog or a design document.
+Use a lead only after checking the current producer and consumer. Start with a
+small real workload and its output; add a profile or temporary census when the
+owner is unclear. Measure the candidate on relevant controls before expanding
+implementation or validation. The [performance plan](../plans/otp-performance-gap-closure.md)
+owns retention and integrated acceptance.
 
 ## Atom-table UTF-8 length checks
 
@@ -42,16 +38,17 @@ scans and branch overhead on short names. Adopt a faster or equal and clearer
 result; record a measured rejection in the owning performance ledger otherwise.
 This candidate has not been compared against current code and is not rejected.
 
-## Raw BIF arguments clone `Term`
+## Native argument and result ownership
 
-Generated synchronous BIF wrappers clone arguments decoded as an owned `Term`.
-The macro also supports `&Term`, which borrows from the dispatch slice. A hot
-native boundary that accepts several raw terms may therefore pay avoidable
-reference-count traffic before its own work begins.
+Inspect the current lexical callback, decode, promotion, and result boundary
+for repeated ownership or conversion work. C1 retired the old owned-Term
+argument wrapper; that old clone count is not a current attribution. Scope
+reuse and borrowed inputs help only when sources remain valid and results have
+exact independent ownership before the call ends.
 
-Measure a named BIF or compatibility facade with allocation and instruction
-counts. Prefer borrowed arguments only where the borrow cannot escape dispatch;
-do not make the public ABI lifetime-heavy merely to remove an unmeasured clone.
+Measure a real callback and representative argument/result shapes. Preserve
+aliases, failure, collection, suspension, and Rust-owned lifetimes. Do not make
+the public API harder to use solely to remove an unmeasured clone.
 
 ## Hash-backed ETS cursor walks
 
@@ -91,32 +88,17 @@ lengths; preserve OTP byte-exact results and error behavior. The ETF oracle
 uses a compile-time binary literal so this separate construction lead cannot
 mask decoder parity.
 
-## Box allocation accounting in arena GC
+## Captured closure sharing across repeated sends
 
-Physical-word heap accounting keeps a two-`usize` generation record for every
-process-local boxed allocation: 16 bytes per record on the supported 64-bit
-targets, before spare `Vec` capacity. Box-bearing collections also retain a
-temporary address vector and build a hash set while reconciling live boxes with
-their allocation generations. The pure-cons allocation path does neither.
+Compare construction, never-sent closures, and repeated or multi-hop delivery
+using current typed fun descriptors and canonical Fragment ownership. Captured
+roots, same-VM provenance, callable identity, and invocation-time generation
+leases must remain exact. Retaining immutable backing may reduce copying while
+increasing escaped-subterm retention; measure both effects.
 
-Measure this bookkeeping on a maintained box-heavy workload before changing
-the ownership design. Record allocation counts, peak memory, and collection
-instructions separately; the existing correctness and full-gate coverage does
-not establish that the overhead is immaterial. A useful experiment should
-compare current generation-accurate accounting with an instrumented baseline,
-not remove provenance or recursively guess reachable sizes.
-
-## Closure sharing across repeated sends
-
-`FunClosure` is immutable, but its environment contains owned terms that take
-part in process-copy and garbage-collection rules. Repeatedly sending the same
-closure may duplicate more state than necessary. The existing
-`dreamvm-term` closure benchmark is a starting point, not evidence for changing
-ownership.
-
-Measure both never-sent closure construction and multi-hop sends. A lazy
-detach-on-first-send design is worth considering only if it improves the latter
-without charging the common construction path or weakening process isolation.
+The old environment of owning Terms and boxed-allocation generation ledger are
+retired C1 implementations. Profile current cold records, manifests, and
+construction resources instead of reinstating their accounting or clone paths.
 
 ## Cold module loading
 
@@ -208,8 +190,9 @@ integrated workload before deciding.
   [term-build-arena.md](../design/term/term-build-arena.md) and the project backlog.
 - Shared byte-aligned sub-binaries are owned by
   [arc-b-refc-binaries.md](experiments/arc-b-refc-binaries.md) and the backlog.
-- Gate-2 JIT coverage and process-row work are owned by their design documents
-  and ranked backlog lanes.
+- Native coverage and message-operation work follow the
+  [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md) and
+  [statepoint contract](../design/native/native-statepoint-kernel.md).
 - Atom-table shard locks and the cross-scheduler inbox need a new contention
   profile before reopening. Existing profiles did not find them significant.
 - Distribution send copying is an erly-owned seam already recorded in the

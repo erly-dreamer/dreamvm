@@ -1,6 +1,6 @@
 # C4 cons-cell arena implementation playbook (the sieve lever)
 
-Status: Historical implementation playbook. The owning cons slab and arena
+Status: Closed. Historical implementation playbook. The owning cons slab and arena
 collector described below are retired. The ordinary runtime uses the B5
 RegionSet and selected ProcessHeap collector; see
 [dreamvm-term](../../crates/dreamvm-term.md) and
@@ -21,8 +21,9 @@ the DEFAULT cons path; the `dreamvm-term/safe-cons-box` opt-out reverts to `Box`
 (Sections 1-8 below describe the FIRST SLICE as built, which used a default-off
 `unsafe-cons-arena` opt-in feature; section 9 records the soundness fix and the
 default-on flip that renamed the gate to the `safe-cons-box` opt-out.)
-Audience: the implementor extending or finishing C4. Read this
-end-to-end before touching the cons allocation path.
+Historical audience: the implementor of the retired C4 path. This playbook
+does not govern current allocation changes; use the C1 term contract and
+[operation-cost design](../runtime-operation-costs.md).
 
 C4 is the single highest-leverage remaining perf lever per
 `docs/perf/status.md`: sieve is the worst-FAIL

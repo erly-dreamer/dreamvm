@@ -10,7 +10,12 @@ guard against lost findings, not a reporting ritual.
   crate scope document, and any ADR that owns the boundary being changed.
 - Choose the smallest slice that produces useful, recoverable progress. Make
   reasonable reversible decisions without waiting for routine confirmation.
-- Prefer a failing regression or external compile proof before fixing a bug.
+- For a correctness bug, prefer a focused failing regression or external
+  compile proof. For a performance hypothesis, start with a small real workload,
+  output agreement, and a baseline/candidate measurement. Add the missing
+  regression coverage after the approach proves useful, before accepting it as
+  a permanent change. Do not build a test framework to evaluate a reversible
+  spike.
 - Treat a focused failure that reproduces on its exact command as real evidence.
   Fix it before claiming an integrated candidate, but do not hold a branch
   checkpoint open merely to make an incomplete path green. If it is known red,
@@ -33,11 +38,11 @@ guard against lost findings, not a reporting ritual.
   need no status ledger or command transcript; only a known red needs a brief
   failure and next-step note.
 - When several checkpoints form an integrated candidate, run the risk-matched
-  checks for the behavior they join. For a file 02 runtime-authority candidate,
-  run its affected semantic and feature-composition checks, then batch `just
-  gate` and workspace nextest. Run one serialized `just preflight` only before
-  accepting file 02 or at another explicit release boundary. Do not use broad
-  sweeps as the iteration loop.
+  checks for the behavior they join. For a runtime authority cut, run its
+  affected semantic, resource, and feature-composition checks, then batch
+  `just gate` and workspace nextest.
+  Run one serialized `just preflight` at final integrated acceptance or an
+  explicit release boundary. Do not use broad sweeps as the iteration loop.
 - Review an integrated candidate for accidental API growth, stale comments,
   missing error context, and claims unsupported by tests. Preserve exact OTP
   behavior and safety at the accepted boundary even when intermediate branch
@@ -52,6 +57,13 @@ with the integrating maintainer. Every subagent brief names the documentation
 classification and the public or maintainer surfaces it owns.
 
 ## Test build class
+
+Choose validation by the question. A focused perf command may take less time
+and answer more than a broad test run. Use it early when speed, copying, or
+contention is the uncertainty. Use affected tests when ordering, roots,
+cancellation, errors, or lifetime are the uncertainty. Expand checks when a
+retained change crosses those boundaries, then run integrated validation once
+the pieces work together. There is no fixed tests-first or perf-last sequence.
 
 The workspace test profile uses `opt-level = 1` with debug assertions and
 overflow checks enabled. Interpreter workloads retain their original inputs,

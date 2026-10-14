@@ -1,6 +1,6 @@
 # 0041: Separate execution words from term ownership
 
-Status: Accepted (amended by ADRs 0046 and 0049)
+Status: Accepted (amended by ADRs 0046 and 0049; planning amended by ADR 0058)
 Date: 2026-08-08
 
 Amends: ADR 0013 (narrow `Term` representation).
@@ -19,6 +19,11 @@ Design homes:
 - [execution-word holder and detachment inventory](../design/term/execution-word-holder-inventory.md)
 - [term RegionSet contract and layout proof](../perf/experiments/term-region-set-layout.md)
 - [runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md)
+
+Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
+preserves inert words, explicit owners, and exact roots while reopening physical
+layout and consumer sequencing. Current schemas and audited B5 remain the
+implementation control; a future replacement must qualify its own boundary.
 
 ## Completion-shape clarification
 

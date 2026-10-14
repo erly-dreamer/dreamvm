@@ -1,5 +1,8 @@
 # Architecture
 
+Status: Current. Future runtime changes follow the
+[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md).
+
 DREAM is split into small Cargo crates with an enforced dependency direction.
 Lower layers own formats and runtime values; higher layers assemble those
 pieces into a VM, an embedding API, and applications. A crate may depend on a
@@ -111,16 +114,16 @@ The loader parses and validates `.beam` data. The IR crate lowers decoded
 instructions into DREAM's fixed execution form. The interpreter executes that
 form against a process, while the scheduler owns fairness, lifecycle, timers,
 asynchronous completion, and cross-scheduler coordination. The interpreter is
-the sole admitted execution engine in the ordinary product. Cranelift lowering
-and passive AOT object inspection remain available, but generated JIT and AOT
-execution is disabled until the selected statepoint and code-binding contracts
-are integrated.
+the general execution tier. A bounded integer native product and recovery
+prototypes use the selected C1/C3 owners; they do not
+establish general statepoint or same-pid interop qualification. Broader native
+execution consumes the shared process, root, effect, and code-binding contracts.
 
-`dreamvm-boot-image` is the layer-7 home for pre-lowered module envelopes. No
-build or CLI path generates or carries the envelope yet, so the raw `.beam`
-archive loaded by `dreamvm-code-server` remains the required path. Boot images
-and ahead-of-time lowering share exact source provenance but are independent
-artifacts.
+`dreamvm-boot-image` owns deterministic pre-lowered envelopes. Production
+bundles keep image activation detached after the measured regression. Ordinary
+source loading remains available, and the selected Stored archive policy is
+the current default. AOT and BootImage have distinct admission and lifetime
+contracts.
 
 BIFs are registered through the `#[bif]` surface. Pure or synchronous BIF
 families generally live at layer 6. BIFs that need VM services receive those
@@ -131,9 +134,9 @@ upward into application composition.
 
 Mutable process lifecycle state belongs to its scheduler. Host tasks, OS
 threads, distribution drivers, and other asynchronous producers do not borrow
-ProcessState or the resident Store. They submit typed effects or queries, wake the owner, and let
-the scheduler apply the result. This keeps ordering visible and prevents two
-threads from independently mutating one process.
+ProcessState or the resident Store. They submit typed effects or queries, wake
+the owner, and let the scheduler apply the result. This keeps ordering visible
+and prevents two threads from independently mutating one process.
 
 The selected C1 term authority is the ordinary product default: one B5
 `RegionSetOwner` per `ProcessHeap`, non-owning `ExecutionWord` storage, and one
@@ -144,12 +147,17 @@ The incompatible owning-term backend and migration selector are deleted.
 
 The selected C3 PID lifecycle, stable `ArrivalIngress`, indexed `ResidentStore`,
 run membership, scoped `ResidentOps`, and exclusive `RunLease` are production
-authorities. Residency is fixed. Consuming owner-granted movement, same-pid
-Rust and BEAM process-home transitions, optional Fragment attachment, generated
-statepoints, and native code binding remain later work. The
-[runtime authority protocols](runtime-authority-protocols.md) specify both the
-selected authorities and those deferred contracts. Source cutover does not
-establish integrated validation acceptance.
+authorities. Residency is fixed. General same-pid Rust/BEAM execution and
+broader native statepoints remain target contracts. The [runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
+puts interop and performance together: establish a small interpreted
+mode-switch consumer early and qualify native execution through the same
+handoff. Movement is not a prerequisite for that first consumer.
+
+Current heap-only messages and B5 coallocation are physical controls.
+[Operation-cost work](runtime-operation-costs.md) may reopen their organization
+when complete measurements justify it. One logical owner and exact roots do
+not by themselves establish fast consumers. The
+[authority protocols](runtime-authority-protocols.md) keep those roles distinct.
 
 All schedulers in a VM share an `Environment` containing VM-owned registries
 and configuration. Each scheduler owns its `ProcessState`, resident Store and

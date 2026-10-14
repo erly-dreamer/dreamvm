@@ -1,5 +1,8 @@
 # Concurrency: scheduler run loops and trap-and-resume
 
+Status: Current. Selected extensions follow the
+[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
+
 DREAM runs BEAM work on dedicated scheduler threads. Each scheduler's
 `ProcessKernel` owns one `ProcessState` and one `ResidentStore`, while every
 scheduler in a VM shares the VM environment. The Store owns resident bodies,

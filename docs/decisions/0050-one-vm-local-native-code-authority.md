@@ -1,6 +1,6 @@
 # 0050: Use one VM-local native code authority
 
-Status: Accepted (amended by ADRs 0053 and 0054)
+Status: Accepted (amended by ADRs 0053 and 0054; planning clarified by ADR 0058)
 Date: 2026-08-09
 
 ADRs 0053 and 0054 select the integer and scoped term-control products within
@@ -22,6 +22,11 @@ code-load transactions), ADR 0043 (resident and `RunLease` authority), ADR
 0045 (same-pid Rust and BEAM execution), ADR 0048 (direct runtime authority
 cutovers), ADR 0049 (the C1 holder cut), and the
 [native execution contract](../design/native/native-execution-contract.md).
+
+Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
+retains the native service and binding contract. Interpreter same-pid apply is
+an earlier independent consumer and does not require native artifact admission.
+Broad generated execution consumes its established process handoff.
 
 ## Context
 

@@ -18,8 +18,9 @@
   `dreamvm-jit-cranelift/unsafe-jit` boundary.
 
 This note defines the diagnostic portion of the [AOT
-program](../../plans/aot.md). It remains maintainer-only and opt-in. It does not
-create a stable telemetry API or make AOT a supported user capability.
+compiler](../../design/native/aot-compilation.md). It remains maintainer-only
+and opt-in. It does not create a stable telemetry API or make AOT a supported
+user capability.
 
 ## Outcome and opportunity
 

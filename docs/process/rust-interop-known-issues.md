@@ -6,13 +6,32 @@ Maintainer-only internal record. Not part of the public learning path.
 
 This is the maintainer register for confirmed Rust interoperability defects,
 missing runtime mechanisms, and sharp edges. User-visible deployment limits are
-summarized in [Known limitations](../reference/known-limitations.md). Planned work belongs
-in the [interop backlog](../process/backlog.md#1-the-interop-buildout).
+summarized in [Known limitations](../reference/known-limitations.md). Shared
+interop and performance work follows the
+[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md);
+other unfinished work remains in the [backlog](backlog.md#1-the-interop-buildout).
 
 Delete an entry when it is fixed. Git history records the fix; this page does
 not keep resolved items.
 
 ## Missing runtime mechanisms
+
+### Live native imports and unread mail still use separate routes
+
+Ordinary native MFA and fun imports still create transient BEAM helper
+processes. Async, thread, and hosted-service channels still contain unread
+values forwarded out of the resident Inbox. A pending count does not make
+those values visible to a BEAM child or preserve their queue position through
+an execution-mode switch.
+
+The [interop plan](../plans/rust-beam-process-convergence.md) delivers one
+interpreted same-pid consumer and then adopts the supported homes. The
+[ProcessHome design](../design/process/process-home-mailbox.md) defines the
+single-mailbox and receive contract. Current public wrappers retain their
+existing helper semantics until activation; no new context or apply API is
+advertised as available by that plan.
+
+Owner: host-runtime, process, scheduler, interpreter, and public SDK boundary.
 
 ### Native-only VMs do not have a scheduler topology
 

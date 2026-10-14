@@ -1,5 +1,7 @@
 # Signal and message arrival ordering
 
+Status: Current for resident ordering and ArrivalIngress.
+
 DREAM keeps ordinary messages and process signals in one arrival-ordered
 inbox. A signal that becomes a visible `EXIT` or `DOWN` message is converted at
 its original queue position, so receiving the signal cannot reorder it behind a
@@ -63,7 +65,7 @@ enqueue, incoming-signal handling, `convert_to_msg`, and priority-message paths.
 - cached message and signal counts;
 - a signal scan floor for avoiding repeated scans of a long message prefix;
   and
-- an optional stable `InboxProducer` for cross-scheduler delivery.
+- ArrivalIngress for admitted cross-owner work, with exact route generations.
 
 `InboxEntry::Message` carries an `ExecutionWord`, its resident sequence-trace
 token, and its publication epoch. `InboxEntry::Signal` boxes the rarer, larger
@@ -98,24 +100,25 @@ parked Rust await and a BEAM receive.
 
 ## Cross-scheduler delivery
 
-Only the scheduler that owns a process mutates its inner inbox. Other scheduler
-threads send through the stable `Arc<InboxProducer>` published in the VM-wide
-inbox directory. Staged terms and signal payloads are detached from the
-sender's movable heap before crossing the thread boundary.
+Only the owning scheduler mutates a process's resident inbox. Cross-owner
+producers resolve the exact pid generation through PidDirectory and publish
+independently owned message or signal work to ArrivalIngress. Late and stale
+routes cannot mutate a reused pid. InboxDirectory is a read-only route facade.
 
-The producer serializes concurrent arrivals. The owner takes the staged batch
-and folds it into the inner inbox in that recorded order before draining or
-scanning. The producer handle stays with the process across migration, so a
-sender does not switch to a second queue when the process changes scheduler
-homes.
+An ingress owner claim joins accepted work, fold, wake, close, and the exact
+resident service. At receive or exact inspection, reconcile the causally prior
+accepted prefix before selecting a message or reporting empty. Preserve FIFO
+for a sender-target pair; unrelated senders have no global wall-clock order.
+Local owner delivery does not need remote staging allocation at one scheduler.
 
-Same-scheduler delivery ingests older staged entries before appending a direct
-entry. Otherwise an earlier cross-scheduler send could be overtaken by a later
-resident send immediately after migration.
+Priority intent stays explicit through publication and installation. Ordinary
+messages and signals preserve their common order; priority messages use their
+separate FIFO lane. Source preparation and capacity refusal preserve the queued
+owner until installation can commit.
 
-Priority intent is carried explicitly while an entry is staged. At ingest,
-ordinary messages and all signals append to the shared arrival order. Priority
-messages enter the separate priority-message lane.
+Residency is currently fixed. A future transfer fences source work, retains the
+same ingress, and restamps the route before the new owner runs. A second staging
+queue cannot reconstruct that ordering after the move.
 
 ## Term ownership and garbage collection
 
@@ -141,11 +144,11 @@ ordinary append to one deque operation and caches counts needed by scheduler
 polling. The signal scan floor makes steady-state signal draining start after
 the already-known message-only prefix rather than rescanning from index zero.
 
-The staged producer has a lock-free empty check; it acquires its mutex only when
-work is present. A future producer implementation may replace the mutex behind
-the same boundary, but it must retain FIFO reasoning, detached ownership, and
-migration stability. Performance changes remain subject to the ordinary
-benchmark and no-`unsafe` disciplines.
+ArrivalIngress uses its current owned batching, mutex, and generation-bound
+wake/owner-claim protocol. Evaluate synchronization against actual payload and
+backlog distributions, including the owner-local control. A readiness flag or
+cached count alone does not prove exact empty. A replacement preserves accepted
+work, close, signal fencing, and once-only installation.
 
 ## Verification
 
@@ -162,7 +165,7 @@ Supporting coverage includes:
 - `dreamvm-sched/tests/signal_drain.rs` for visible signal effects and wakeups;
 - `dreamvm-sched/tests/inbox_signal_gc_rootset.rs` for signal and message roots
   across collection; and
-- migration and cross-scheduler stress tests for stable staged delivery.
+- cross-owner arrival and close tests, with transfer coverage when movement lands.
 
 Run the affected tests in the ordinary runtime composition when changing entry
 layout or term ownership:

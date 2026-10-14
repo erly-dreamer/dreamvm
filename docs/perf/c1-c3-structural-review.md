@@ -1,6 +1,11 @@
 # Why C1/C3 has not recovered performance
 
 Research date: 2026-10-12.
+
+This is a dated review of its captured sources. Later recovery evidence and
+planning implications are maintained in [recovery lessons](c1-c3-recovery-lessons.md)
+and the [joint delivery plan](../plans/runtime-architecture-ceiling-removal.md).
+Older catastrophic ratios below are not current-tip measurements.
 Documentation effect: maintainer research and implementation priorities.
 
 ## Judgment
@@ -600,7 +605,7 @@ self-tail iteration with a single-cell accumulator and nil RHS. The current
 [`++/2` BIF](../../crates/dreamvm-bif-erlang/src/stdlib.rs) validates that
 one-cell proper list and returns the same root directly. The frozen
 post-singleton row in the [performance status](status.md) is still about 247
-times its pre-arc row, but the [earlier frame-pointer profile](runs/c1-c3-broader-runtime-2026-10-11.md#current-append-callers)
+times its pre-arc row, but the [earlier frame-pointer profile](runs/c1-c3-broader-runtime-2026-10-11.md#earlier-append-caller-capture)
 predates this direct return and does not predict the current row's caller
 shares.
 
@@ -1258,7 +1263,7 @@ the original boundary. Do not extend a process scope across scheduler service
 work or another slot. VM-origin opaque standard-library allocations can outlive
 their producer scope, cross threads, and release after VM shutdown, so their
 exact origin and final release remain per-allocation index work
-([origin tracking](../../crates/dreamvm-alloc/src/origin.rs)). The selected
+([origin tracking](../../crates/dreamvm-alloc/src/index.rs)). The selected
 `OriginAllocator` handles already bypass that index for private buffers when
 their existing owner can retain the original handle. Current allocator samples
 do not identify a compiler scratch producer whose complete lifetime can move to

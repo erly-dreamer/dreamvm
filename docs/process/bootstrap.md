@@ -1,128 +1,98 @@
 # Repository orientation
 
-This page helps a maintainer resume work without relying on an earlier session.
-Read [AGENTS.md](../../AGENTS.md) first for the project contract, build commands,
-and common pitfalls.
+Read [AGENTS.md](../../AGENTS.md) for the project contract. This workspace is
+self-contained; no external handoff or home-directory design file is required
+to understand the active implementation path.
 
-This repository is self-contained. No home-directory bootstrap, session plan,
-or external documentation checkout is required or authoritative for grounding.
+## Product and current direction
 
-## Project posture
+DREAM implements a BEAM-compatible VM and native Rust processes on erly
+primitives. It runs Erlang/Elixir code and lets Rust participate in the same
+process, mailbox, supervision, and distribution model. Public documentation
+must describe available behavior accurately.
 
-DREAM is a Rust implementation of a BEAM-compatible virtual machine built on
-erly foundation crates. Compatibility is the default: a `.beam` file should
-observe the same behavior on DREAM and the pinned OTP release unless a feature
-is explicitly documented as an additive DREAM extension.
+The [current work](plan.md) and
+[joint runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
+give native Rust interop and performance equal shipping priority. Start with a
+small interpreted same-pid consumer while removing attributed existing costs;
+then extend homes and native execution through the same handoff. The
+[plan index](../plans/README.md) routes other active and conditional work.
 
-`v0.7.0` is the latest tagged internal milestone. v0.8 Rust and BEAM
-interoperability is the current program. [The roadmap](../design/roadmap.md)
-maps milestone outcomes; [plan.md](plan.md) and [backlog.md](backlog.md) own
-current priorities and unfinished work.
+The accepted C1/C3 base provides inert execution words, explicit heap and
+Fragment ownership, complete roots, ArrivalIngress, ResidentStore, and
+RunLease. General same-pid apply and original benchmark recovery remain open.
+Bounded integer native execution and spike improvements are not complete
+native/lifecycle qualification. The old owning-value backend is removed.
 
-The main engineering constraints are:
+The [ProcessHome mailbox design](../design/process/process-home-mailbox.md)
+contains the repo-owned replacement for the external draft. Reuse current
+bounded detachment and root consumers. Physical heap, mailbox, and operation
+choices are revisable through actual consumers and measurements;
+[ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md)
+records this planning direction without granting a new unsafe exception.
 
-- layered dependencies checked by `cargo xtask check-layers`;
-- canonical atom, pid, port, and reference identities from `erly-symbols`;
-- real `.beam` fixtures for bytecode execution tests;
-- differential testing where behavior must match OTP;
-- safe Rust by default, with benchmarked and feature-gated exceptions;
-- no public API compatibility shims before 1.0 when a cleaner design is
-  available.
+The [C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) preserve why isolated
+layout decisions did not establish whole-runtime speed. Numerical standing and
+qualification live in [performance status](../perf/status.md), with exact
+identities in dated runs. Do not apply old ratios or retired code profiles to
+the current tip.
 
-The stewardship documents under [`docs/stewardship/`](../stewardship/) explain
-the reasoning and boundaries in more detail.
+## Start or resume work
 
-## Resume current work
+1. Inspect status, current diff, and recent commits. Preserve unfamiliar work
+   and do not reset, stash, or change the checkout merely to make it look clean.
+2. Read [plan.md](plan.md), the relevant focused plan, and [loop.md](loop.md).
+3. Read the scope for the crate whose contract changes. Current private types,
+   source, and scoped safety evidence matter more than an old packet checklist.
+4. Choose one consumer boundary or attributed cost. Reuse existing fixtures and
+   tools, and resolve reversible implementation choices with evidence.
+5. Use focused checks for checkpoints and full required validation at integrated
+   cutover or release. Do not use broad sweeps as a spike iteration loop.
 
-- Inspect `git status --short`, the current diff, and recent commits. Preserve
-  unfamiliar worktree changes. The main checkout may already be on the active
-  work branch; do not reset it to `main`, create a routine recovery branch, or
-  stash work merely to obtain a clean-looking start.
-- Read [plan.md](plan.md) for the active project direction.
-- Follow the relevant [maintainer plan](../plans/) for the current focused arc.
-- Read the relevant [crate scope document](../crates/) before changing a crate.
-- Consult [backlog.md](backlog.md) when selecting or placing durable unfinished
-  work.
-- Read relevant [ADRs](../decisions/) when a design boundary is involved.
-- Verify any status claim against current code and tests before acting on it.
-
-`plan.md` is intentionally brief. Git owns chronology, ADRs own decisions, and
-the backlog or crate scope documents own unfinished work. Do not reconstruct a
-session log in the plan.
-
-File 02 is accepted at the C1 authority and deletion boundary on the
-production C3 resident base. Ordinary execution uses the sole B5 process heap,
-complete root inventory, canonical Fragment transfer, resident and RunLease
-contracts. The replaced owning-term, collector, callback, selector, and
-fallback authorities are deleted. Integrated gate, workspace tests and
-serialized preflight validate the authority composition and its pinned-OTP
-behavior. Subsequent affected
-interpreter, CLI, lint and density checks qualify the complete match-spec
-owner cold-storage correction; acceptance reuses the unaffected preflight
-evidence.
-
-Ordinary CLI run and daemon accounts use the qualified global allocation
-provider and original-owner contexts. `erlang:memory` reports live requested
-blocks without double-charging shared imports. Independent embedded runtimes
-remain unsupported unless actual global observation and complete adapter
-contexts are certified. File 02 stops here; file 03 `ProcessHome`, later
-resident movement, C2 policy and C5 native execution remain separate work.
+Layered dependencies, canonical erly identities, real BEAM fixtures, pinned-OTP
+behavior, safe Rust by default, and accurate resource ownership remain project
+constraints. Existing decisions may evolve; distinguish logical contracts,
+current implementation, and open physical alternatives.
 
 ## Environment
 
-- Run `mise install` for the Erlang, Elixir, Gleam, cargo-nextest, and other
-  tools pinned in `mise.toml`. Use `mise current` to inspect the active
-  versions.
-- Keep the erly checkout available at `../erly/`; DREAM uses path dependencies
-  during development.
-- OTP source used for compatibility research lives at
-  `~/github/erlang/otp/`. Verify behavior there rather than relying on memory.
-- Use targeted affected tests while iterating. Branch checkpoints may be
-  incomplete or known-red and do not require `just gate`. For a file 02
-  runtime-authority candidate, batch `just gate` and workspace nextest. Use
-  `just preflight` once for the final file 02 acceptance or another explicit
-  release boundary.
-- `just preflight` is the strict release-validation path. It fails up front if
-  a pinned language install, the offline Hex fixture cache, `cargo-nextest`, or
-  Unix PTY support is missing. Before that strict check, it installs missing
-  Hex and rebar3 archives, prepares the Hex registry cache, and downloads
-  packages named by the committed fixture locks. Use
-  `cargo xtask check-preflight-prerequisites` for a read-only check of that
-  environment.
-- Verify that Cargo's target and temporary directories are on disk rather than
-  the RAM-backed `/tmp`; [AGENTS.md](../../AGENTS.md) documents worktree
-  isolation. The `just` recipes set `TMPDIR` automatically. In the main
-  checkout, the init and guard scripts intentionally no-op and the alias-only
-  Cargo config otherwise resolves to an in-tree target. Check for a concurrent
-  Cargo, rustc, or nextest user, then export
-  `CARGO_TARGET_DIR=/home/devuser/dream-main-disk` and
-  `TMPDIR=/home/devuser/dream-main-disk/tmp` before building. Coordinate or
-  wait if that warm cache is already in use.
-- Performance measurement needs Linux `perf` (the `scripts/perf-*.sh` harness
-  counts `task-clock:u`/`cycles:u`/`instructions:u` on child processes, which
-  works at the default `kernel.perf_event_paranoid=2`; `perf record -g`
-  profiling needs `1` or `CAP_PERFMON`). On hybrid P/E-core CPUs read the
-  counter rules in
-  [quiet-host-measurement.md](../perf/quiet-host-measurement.md) before
-  trusting any number. `just release-pgo` additionally needs
-  `rustup component add llvm-tools`.
-- Elixir and Gleam compiler sources for compatibility research live at
-  `~/github/elixir-lang/elixir/` and `~/github/gleam-lang/gleam/`; like the
-  OTP checkout, cite them instead of memory.
+Use mise.toml-pinned Erlang, Elixir, Gleam, and nextest. Keep the erly checkout
+at ../erly available. OTP, Elixir, and Gleam source checkouts under ~/github
+provide behavior research; do not invent source precedent.
 
-## Find the right documentation
+Build and test caches belong on disk, not RAM-backed /tmp. Linked worktrees use
+the guard/init scripts described in AGENTS.md. In the main checkout, check for
+concurrent cargo, rustc, or nextest use before selecting the warm cache:
 
-- [Documentation index](../README.md): task and audience routes.
-- [Architecture](../design/architecture.md): crate layers and ownership.
-- [Roadmap](../design/roadmap.md): milestone direction.
-- [Maintainer plans](../plans/): active and intentionally paused focused arcs.
-- [Rust interop](../reference/rust-sdk/README.md): native SDK and Rust/BEAM boundary.
-- [Working loop](loop.md): implement, verify, route findings, and commit.
-- [Orchestration](orchestration.md): parallel worktree and integration rules.
-- [Upstream issues](upstream-issues.md): findings to report or follow
-  upstream.
-- [Upstream footguns](upstream-footguns.md): surprising ecosystem behavior
-  to audit when touching the same surface.
+```bash
+pgrep -ax 'cargo|rustc|cargo-nextest|nextest'
+export CARGO_TARGET_DIR=/home/devuser/dream-main-disk
+export TMPDIR=/home/devuser/dream-main-disk/tmp
+```
 
-When context becomes uncertain, re-read the owning source, scope document, or
-ADR. A quick check is cheaper than carrying a guessed invariant into code.
+Do not share that cache with a concurrent build. Source history provides
+recoverable checkpoints; preserve another agent's working files.
+
+Performance uses frozen ordinary release binaries, matched inputs, correct
+hardware counters, and serialized timing where required. Diagnostic builds and
+instrumentation explain mechanisms; they do not supply ordinary-release time.
+Read [quiet-host measurement](../perf/quiet-host-measurement.md) before timing.
+
+CLI allocation-origin observation does not qualify every embedded composition.
+Preserve original producer attribution, shared backing lifetime, and truthful
+memory reporting when modifying storage or runtime construction. The allocator
+scope and runtime consumer own that evidence.
+
+## Find the right authority
+
+- [Architecture](../design/architecture.md): current crate and ownership map.
+- [Process contract](../design/process/rust-beam-process-convergence.md): target
+  same-pid semantics and home rules.
+- [Operation costs](../design/runtime-operation-costs.md): common work and real
+  handoff boundaries.
+- [Crate scopes](../crates/): current contracts and private implementation owner.
+- [Stewardship](../stewardship/README.md): compatibility, safety, simplicity,
+  documentation, and trust.
+- [Backlog](backlog.md): durable unfinished work outside the current consumer.
+- [Rust SDK](../reference/rust-sdk/README.md): currently available user contracts.
+- [Decisions](../decisions/README.md): current judgments, evidence, and amendments.

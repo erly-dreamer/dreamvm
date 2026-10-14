@@ -4,14 +4,17 @@ This directory contains the measurements, benchmark rigs, and experiment notes
 used to improve DREAM without weakening BEAM compatibility or scheduler
 fairness.
 
-Start with [status.md](status.md) for the current measured comparison with the
-pinned OTP release. The performance target and unsafe-code rules live in the
+Start with [status.md](status.md) for current standing and evidence limits.
+Historical DREAM recovery and pinned-OTP comparison remain separate obligations.
+The performance target and unsafe-code rules live in the
 [performance stewardship guide](../stewardship/performance.md), ADR 0023,
 ADR 0009, and ADR 0021.
 
-The [C1/C3 structural review](c1-c3-structural-review.md) explains why the
-authority changes have not recovered the preceding product's performance and
-prioritizes the next investigations against live source and frozen evidence.
+The [C1/C3 recovery lessons](c1-c3-recovery-lessons.md) preserve the concrete
+runtime findings. The [joint delivery plan](../plans/runtime-architecture-ceiling-removal.md)
+uses them alongside same-pid Rust interop. The older
+[structural review](c1-c3-structural-review.md) retains its dated source context;
+it is not a current-tip baseline.
 
 ## Run the main measurements
 
@@ -45,9 +48,10 @@ Maintainers investigating default native-function costs can collect physical-
 work evidence with the fail-closed
 [advisory native-cost measurement](native-cost-calibration.md) runbook. That
 evidence does not derive reductions or change runtime costs. The
-[NIF ergonomics and cost plan](../plans/nif-ergonomics-and-cost.md) records the
-current pause boundary. Startup work is sequenced in the
-[boot performance plan](../plans/boot-performance.md).
+[BIF authoring design](../design/native/bif-authoring-ergonomics.md) records the
+current pause boundary and the need for a real process measurement context.
+[Boot archives and startup](../design/boot-startup.md) preserves the measured
+archive choice; unfinished cleanup lives in the backlog.
 
 This directory is organised as method, standing, levers, and evidence:
 [`status.md`](status.md) is where things stand now,
@@ -58,9 +62,12 @@ records with their sidecar data, and [`ideal/`](ideal/README.md) is a bounded
 study. The rigs those runs execute are executables and live in
 `scripts/perf-rigs/`.
 
-Wall-clock comparisons must run on a quiet host and alternate DREAM and OTP
-samples. Cross-VM counter comparisons must use matched scheduler settings and
-subtract each VM's boot cost. [Quiet-host measurement](quiet-host-measurement.md)
+Use a quiet host and interleave comparator/candidate samples for timing
+decisions. Match scheduler settings. Report whole-command work, including boot,
+when that is the original metric. A subsystem probe may also subtract its own
+matched zero-work control; never borrow startup cost from a different command
+or use subtraction to hide the original regression.
+[Quiet-host measurement](quiet-host-measurement.md)
 and [the ideal-code study](ideal/README.md) describe the exact procedure.
 The fixed-work `pingpong.escript` message rig emits one stable record in this
 form:

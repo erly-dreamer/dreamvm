@@ -1,0 +1,492 @@
+# Pre-C1/C3 benchmark baseline summary
+
+This is the preserved historical benchmark summary formerly carried in
+performance status. Its measurements describe their recorded products and
+toolchains, including later pre-cut followups, not the current C1/C3 runtime.
+Use dated source records to select the exact recovery comparator.
+
+## Historical baseline
+
+The following complete baseline compares the release defaults at capture with
+OTP 29.0.1 at matched scheduler settings. It predates the C1 heap and root
+cutover and its disabled legacy generated execution. Its tables characterize
+the historical product, not the current runtime composition.
+
+The latest complete baseline is
+[v0.8-full-baseline-2026-08-02.md](v0.8-full-baseline-2026-08-02.md).
+It refreshes CPU, subsystem, daemon, wall-clock, hot-BIF, application,
+scheduler-saturation, distribution, memory, startup, native-boundary, and
+application-compiler measurements. Every maintained measurement completed;
+the dated record includes the setup failures repaired before rerunning them.
+The preceding CPU-focused baseline is
+[v0.8-pre-aot-baseline-2026-08-01.md](v0.8-pre-aot-baseline-2026-08-01.md).
+The binary-match ownership follow-up and refreshed subsystem rows are in
+[bitmatch-ownership-repair-2026-08-02.md](bitmatch-ownership-repair-2026-08-02.md).
+The rejected shared-command follow-up is in
+[bitmatch-shared-command-rejection-2026-08-02.md](bitmatch-shared-command-rejection-2026-08-02.md).
+The retained startup and multi-VM AOT matrix is in
+[aot-multivm-startup-2026-08-02.md](aot-multivm-startup-2026-08-02.md).
+The bounded native-cost observation is in
+[native-cost-encode-hex-2026-08-02.md](native-cost-encode-hex-2026-08-02.md).
+The second bounded observation is in
+[native-cost-term-to-binary-2026-08-02.md](native-cost-term-to-binary-2026-08-02.md).
+The retained shared AOT/JIT counter lowering and refreshed counter baseline are
+in
+[counters-native-boundary-2026-08-02.md](counters-native-boundary-2026-08-02.md).
+
+## CPU instruction baseline
+
+These quiet-host rows come from `scripts/perf-counters.sh` with boot cost
+removed and seven repetitions. The default release build enables the JIT and
+jemalloc.
+
+| Workload | DREAM instructions | OTP instructions | Instruction ratio | DREAM cycles | OTP cycles | Cycle ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| fib | 3.531 B | 2.841 B | 1.24 | 0.610 B | 0.662 B | 0.92 |
+| mutual recursion | 15.693 B | 12.014 B | 1.31 | 2.882 B | 2.646 B | 1.09 |
+| tail-call chain | 2.119 B | 2.944 B | 0.72 | 0.520 B | 0.539 B | 0.97 |
+| ring | 10.729 B | 2.109 B | 5.09 | 4.266 B | 0.847 B | 5.04 |
+| gen_server | 41.192 B | 3.251 B | 12.67 | 14.692 B | 1.247 B | 11.78 |
+
+Native recursion remains near cycle parity with OTP. Ring and gen_server are
+still dominated by process and term machinery, and their instruction ratios
+have risen from the July 17 v0.8 checks of 4.39 and 11.81.
+
+### External-call paths
+
+The focused counter rows use larger workloads so VM boot is at most 10% of the
+raw measurement.
+
+| Workload | DREAM instructions | OTP instructions | Instruction ratio | DREAM cycles | OTP cycles | Cycle ratio |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| call_ext | 16.980 B | 6.525 B | 2.60 | 2.183 B | 2.842 B | 0.77 |
+| call_ext BIF | 19.419 B | 28.352 B | 0.68 | 2.575 B | 6.561 B | 0.39 |
+
+The `erlang:++/2` call-ext BIF row is materially ahead of OTP by both
+counters. The ordinary cross-module Erlang call retires more instructions but
+fewer cycles.
+
+## Subsystem instruction baseline
+
+These quiet-host rows come from `scripts/perf-subsystems.sh` with seven
+repetitions. The counter rows use the later seven-round interleaved candidate
+campaign, with a same-binary boot sample for every workload process.
+
+| Workload | DREAM instructions | OTP instructions | Instruction ratio | Cycle ratio | Note |
+| --- | ---: | ---: | ---: | ---: | --- |
+| socket receive, binary | 2.327 B | 3.817 B | 0.61 | 0.42 | Boot-sensitive |
+| TLS record | 1.661 B | 3.044 B | 0.55 | 0.45 | Boot-sensitive |
+| zlib codec | 2.353 B | 2.551 B | 0.92 | 1.07 | Boot-sensitive |
+| ETF round trip | 12.790 B | 2.726 B | 4.69 | 7.90 | Term construction and copying |
+| timer churn | 4.518 B | 1.411 B | 3.20 | 2.76 | Boot-sensitive, fix retained |
+| socket receive, list | 362.725 B | 7.518 B | 48.25 | 31.16 | List construction and GC |
+| binary parse | 47.174 B | 2.731 B | 17.27 | 21.18 | Shared bit-match command engine |
+| counters add, +S1 | 12.574 B | 2.959 B | 4.25 | 3.44 | Retained direct checked lowering |
+| counters add, +S4 | 12.553 B | 2.972 B | 4.22 | 4.44 | Helper and term residual |
+
+The load-tolerant [passive socket list and GC observer](socket-list-gc-observer-2026-08-02.md)
+attributes the list row to exactly 60,000,000 cons constructions followed by
+essentially one complete 120,000,000-word spine move. It rejects repeated
+evacuation and routes the next candidate to the builder and ownership boundary.
+
+The TLS row is not a bulk-throughput claim: one short connection gives the
+handshake a large share of the sample. Use a sustained transfer workload before
+making a TLS throughput decision.
+
+The timer signal-queue fix retains its July 17 result. The checked unique
+match-context projection reduced the binary-parse row by 44.1% of DREAM
+instructions and improved its cycle ratio by 52.8% from the August 1 baseline.
+Its Criterion A/B is 5.26 times faster than the former generic copy-on-write
+projection. Small shifts in boot-sensitive rows are not regression evidence.
+
+**Two rows in this table have moved a long way since it was taken, in opposite
+directions.** Re-measured on 2026-08-19 with the same rig and the same row
+definitions, binary parse is 139.013 B instructions and 50.74x OTP, against the
+47.174 B and 17.27x above; socket receive, list is 38.392 B and 5.11x, against
+362.725 B and 48.25x. Both movements are DREAM-side: the same run reproduces
+this table's OTP column to within 0.33% and 0.03% on those two rows. The
+socket-list row's former repeated-GC-evacuation reading no longer describes a
+5.11x row, and that improvement is still unattributed. Treat the two DREAM cells
+above as superseded until a full rebaseline replaces the table. Evidence:
+[jit-less-comparator-2026-08-19.md](jit-less-comparator-2026-08-19.md).
+
+The binary-parse regression is attributed. It is two deliberate correctness
+commits, not one, and one of them costs nothing by itself. Preserving the BEAM
+compiler's `BsStartMode` distinction removed a resume-in-place short circuit and
+costs 1.552x on this row, with and without the JIT. Charging one reduction per
+call rather than per instruction, which puts the counter 0.25% from OTP's,
+costs another 1.759x, and none of that is interpreter work: built without the
+JIT the two sides of that commit are 1.3% apart. What moved is
+`Process::jit_pick_slot`, whose demotion constants were calibrated when a
+reduction was roughly an instruction. Evidence:
+[binparse-regression-bisect-2026-08-19.md](binparse-regression-bisect-2026-08-19.md).
+
+Those constants are now recalibrated, and half the row came back. Demoting
+after six idle slots rather than three, and re-arming after 128 rather than 64,
+takes binary parse from 139.011 B instructions and 50.73x OTP to 68.287 B and
+24.92x. The idle threshold is set from a measured quantity: the row's parse loop
+spends exactly five consecutive slots outside native code between walks, so any
+threshold at or below five threw it out of the JIT once per iteration. Seven CPU
+rows do not move. VM boot pays 3.4% and four subsystem rows pay between 0.3% and
+2.6%, because what a promoted slot costs a JIT-useless process is cold
+admission, not the per-call hook: an eightfold change in hook exposure moves
+ring and gen_server by 0.03%. The conservative alternative is measured and
+recorded rather than merely mentioned. The `bs_start_match` `Resume` lowering,
+worth another 1.55x of the same row, stays queued. Evidence:
+[jit-demotion-recalibration-2026-08-19.md](jit-demotion-recalibration-2026-08-19.md).
+
+### AOT and JIT attribution
+
+The first matched [AOT and JIT binary-parse
+attribution](aot-jit-binparse-attribution-2026-08-01.md) joined one exact
+`subsys_binparse:walk/2` definition across retained AOT and live JIT. Both
+tiers used the same source identity, ordinary recipe, semantic decisions, and
+canonical completed CLIF. The generated body accounted for only 0.65% of AOT
+samples and 1.22% of JIT samples. The larger costs were bit-match helpers,
+match-context handling, and term copying, cloning, and dropping.
+
+Five alternating pairs put AOT at 0.997620 times JIT instructions and 0.992743
+times JIT wall time. This is neutral for product and backend decisions. It
+rejects a new guard or type-fact consumer for this subject: the whole
+generated body is only 0.65% of AOT and 1.22% of JIT samples, so no guard
+could gain more than that, which does not pay for the added compiler code. Future binary-parse work belongs at the bit-match context and term
+ownership boundary, not in speculative native specialization.
+
+The ownership repair validates that routing. A repeated generated campaign
+put retained AOT at `0.999943` times matched generated fallback instructions
+for binary parsing. Its startup-to-ready median was 43.960 ms versus 41.585 ms
+for fallback, so AOT does not improve that startup boundary. Post-repair
+profiles remove `copy_into` and `clone_leaf` from the reported hot set and put
+the shared command engine at 57.58% of AOT and 45.62% of JIT samples. The next
+exact shared-Rust specialization saved only 0.05% of interpreter instructions
+and 0.15% of JIT instructions, so it is rejected. Its 12.79% JIT cycle
+improvement was not kept under an earlier retain rule that also required an
+instruction gain; that rule no longer applies, so it is open for re-evaluation.
+Backend-specific fixed-field lowering and an SSA cursor remain closed for this
+subject.
+
+The retained startup and multi-VM matrix separates native execution value from
+boot. At N=20 with the minimal runtime, AOT uses 77.93% fewer instructions and
+49.01% fewer cycles than interpretation by the warm boundary. At ready, it is
+within 0.09% of interpreter instructions. The OTP profile instead pays 4.53%
+more AOT instructions and 7.00% more cycles at ready. The same overhead appears
+in the dynamic-JIT and process-per-VM controls. Current AOT is a hot-code win,
+not a time-to-first-boot accelerator. Clone versus fresh bundle construction
+does not clear a reuse gate, so archive and catalog reuse remain unimplemented.
+Exactly 636 dynamic native completions and 9 cache insertions recur per VM
+before OTP ready, which opens diagnostic boot-closure coverage and
+publication-contract research. Loader-integrated runtime AOT remains gated on
+that inventory.
+
+The load-agnostic `cargo xtask native-text-corpus` packet now joins that exact
+boot inventory with sorted named BEAM roots and relative lists, then observes
+each load-order candidate through real object emission, P1 load, P2 seal, and
+final drop. It reports declarations, actual mapped and retained bytes,
+lifecycle counters and conservation, provider/compiler/build/host provenance,
+duplicate parseable module generations, distributions, and a checked
+conservative coexistence high-water without requiring a quiet host. Missing
+actuals, saturated dependent accounting, or unavailable build, host, or page
+evidence makes that high-water typed unavailable. The committed small golden
+validates the measurement boundary; it is not representative product-corpus
+evidence. The representative run over the complete pinned OTP installation
+plus one generated application observes 1,356 distinct modules, including 921
+complete native artifact lifecycles, 427 modules with no native definitions,
+and eight typed compiler fallbacks. It selects fixed, zero-allocation
+per-artifact byte
+declarations and VM-local byte reservations. Because the corpus is sequential,
+the concurrency and waiter limits are explicit conservative admission policy,
+not measurements. The P3 store and every publication or invocation route
+remain absent. See
+[the native-text production-envelope evidence](native-text-production-envelope-2026-08-09.md).
+
+The exact counter follow-up is the first large positive shared-code-generation
+result from this cycle. One compiler-produced `counters:add(Ref, 1, 1)`
+self-tail window now calls the shared checked semantic seam directly. Relative
+to matched pre-candidate binaries, it removes 79.38% of JIT instructions and
+78.93% to 78.94% of AOT instructions. Median cycles improve by 71.38% to
+76.17%. The exact observer records one completing native Entry after eight
+interpreter warmup calls, with no deoptimization or interpreter trampoline.
+The linked AOT executable retains and executes the same Entry shape.
+
+The improvement moves the remaining owner. Post-candidate JIT profiles put the
+checked helper closure, `Term::clone`, and `drop_word` at 85.70% to 86.50% of
+instruction self. `dispatch_resolved_mfa` falls from roughly 12% to below
+0.1%. Further counter work belongs at checked-helper validation, atomic work,
+and term ownership, not the resolved-MFA transition that this candidate
+removes.
+
+### What the JIT is worth, and what a JIT-less build costs
+
+Slice 5b disables every generated route, so the shipped binary loses its
+default-on JIT until a post-C3 C5 product reopens native execution and earns its
+own default decision. That interval was priced against these same CPU rows, one
+variable changed and the collector arm held at `unsafe-arena`, comparing the
+shipped build with a build carrying no `unsafe-jit` feature at all.
+
+| Row | DREAM/OTP with the JIT | DREAM/OTP without it | Instruction cost |
+| --- | ---: | ---: | ---: |
+| tail-call chain | 0.53 | 58.9 | 111.2x |
+| fib | 1.16 | 70.5 | 60.6x |
+| mutual recursion | 1.22 | 70.9 | 58.3x |
+| call_ext BIF | 0.65 | 27.9 | 43.0x |
+| call_ext | 2.42 | 83.2 | 34.4x |
+| sieve | | | 1.39x |
+| gen_server | 13.05 | 13.8 | 1.06x |
+| ring | 6.04 | 6.4 | 1.06x |
+
+Both ratio columns come from that run's own same-session OTP measurement, which
+reproduces the CPU baseline table's OTP column above to within 1.42% and mostly
+within 0.1%. The DREAM side has moved since that table was taken, most visibly
+on tail-call chain and ring, so read the two ratio columns here against each
+other rather than against the CPU baseline table.
+
+The interpreter alone runs at 28x to 83x OTP on dispatch-bound code, broadly the
+band the interpreted-library-code and `compile:forms/2` rows already occupy. The
+low end is call_ext BIF, where OTP is itself doing real O(n) work in
+`erlang:++/2`. The rows that read at or better than OTP today do so because of
+the JIT.
+
+The cost is not uniform. It falls entirely on dispatch-bound execution: tight
+self and mutual recursion, tail-call chains, and cross-module call loops.
+Rows dominated by term construction and GC (sieve, 1.39x), by process and
+message machinery (ring and gen_server, 1.06x), or by module loading (both CLI
+one-liners, within 3%) do not move. Compile-heavy work gets 35% cheaper, because
+the JIT was already losing there. On a quiet host the wall-clock ratios are
+larger than the instruction ratios on the call rows (call_ext BIF 85.7x
+task-clock against 43.0x instructions), so a timing harness sees more than the
+counters predict. The record is
+[jit-less-interval-2026-08-19.md](jit-less-interval-2026-08-19.md).
+
+The subsystem, daemon and application-compiler rows were then measured the same
+way, so the three tiers have a like-for-like comparator too. Same arms, same
+collector arm, boot or control subtracted, median of five interleaved rounds for
+the subsystem and daemon rows and three for the application rows.
+
+| Row | With the JIT | Without it | Instruction cost |
+| --- | ---: | ---: | ---: |
+| daemon fib, +S1 to +S4 | 2.585 B to 2.590 B | 124.102 B to 124.114 B | 48.0x |
+| counters add, +S1 and +S4 | 11.896 B | 59.778 B | 5.03x |
+| daemon mixed, +S1 to +S4 | 64.965 B to 65.466 B | 190.442 B to 190.876 B | 2.92x |
+| binary parse | 139.013 B | 153.122 B | 1.10x |
+| EEx-200 | 84.039 B | 91.646 B | 1.09x |
+| timer churn | 4.885 B | 5.250 B | 1.07x |
+| daemon ping-pong, +S1 to +S4 | 61.065 B to 61.592 B | 64.538 B to 65.024 B | 1.06x |
+| Plug.Debugger | 298.511 B | 312.733 B | 1.05x |
+| TLS record | 1.630 B | 1.640 B | 1.01x |
+| socket receive binary, socket receive list, zlib codec, ETF round trip | | | 1.00x |
+| Mix app rebuild | 47.745 B | 41.213 B | **0.86x** |
+| `elixir` boot | 9.153 B | 6.814 B | **0.74x** |
+
+Twenty-one further rows turn the two-regime reading above into a spectrum
+ordered by how much of a row is a tight interpreted BEAM loop. Rows whose work
+happens in Rust BIFs do not move at all; rows that are almost entirely a BEAM
+loop fall off the cliff; `counters add` and the daemon's deliberately mixed row
+sit in between. The gain regime is larger than the compile row alone suggested:
+a real Mix application rebuild is 14% cheaper without the JIT and 20% cheaper
+with admission denied in the same binary, and an Elixir boot is 26% cheaper,
+all of it the VM-global cache invalidation described under the application
+tier. On a quiet host the daemon `fib` row's task-clock ratio is 55.7x to 60.8x
+against 48.0x on instructions, so a timing harness or a test deadline sees more
+than the counters predict there as well. The record is
+[jit-less-comparator-2026-08-19.md](jit-less-comparator-2026-08-19.md).
+
+The same sweeps establish a measurement rule worth reusing: `instructions:u` on
+this host is invariant to load. Cell medians taken at a one-minute load average
+of 294 and at 3 agree to within 0.019% across 24 CPU cells, while task-clock on
+an unchanged instruction count moved by a factor of 3.3 over the same range. The
+comparator run reproduces that on 46 subsystem and daemon cells across a loadavg
+range of 5.5 to 167, worst disagreement 0.299% once `timer churn` is excluded.
+An instruction A/B does not need a quiet box; a time A/B does. The exception is
+worth knowing: `timer churn` arms its timers against a fixed 300 ms deadline, so
+under load it genuinely does different work and its instruction count moves by
+11% to 14%. Instructions are invariant when the work is fixed, not
+unconditionally.
+
+## Wall-clock microbenchmarks
+
+The maintained throughput harness reported these boot-subtracted DREAM to OTP
+compute ratios with eleven repetitions. Every workload returned the same
+result on both VMs.
+
+| Workload | DREAM compute | OTP compute | Ratio | 1.5x bar |
+| --- | ---: | ---: | ---: | --- |
+| ring | 63.13 ms | 14.64 ms | 4.31 | fail |
+| sieve | 163.14 ms | 10.94 ms | 14.92 | fail |
+| factorial | 1,211.85 ms | 615.03 ms | 1.97 | fail |
+| fib | 48.75 ms | 50.36 ms | 0.97 | pass |
+| gen_server | 159.51 ms | 10.59 ms | 15.06 | fail |
+| mutual recursion | 14.45 ms | 12.22 ms | 1.18 | pass |
+| tail-call chain | 108.51 ms | 102.40 ms | 1.06 | pass |
+| call_ext | 39.44 ms | 28.93 ms | 1.36 | pass |
+| call_ext BIF | 13.17 ms | 33.23 ms | 0.40 | pass |
+
+The BIF wall row is close to DREAM's 48.14 ms start-up subtraction floor, so
+the larger counter row is the authoritative signal. The full run record also
+contains current DREAM-only Criterion anchors for BIF dispatch, list search,
+and map iteration.
+
+## Memory and startup
+
+- The predecessor to `scripts/perf-process-density.py` measured 5.0 KiB per
+  process at 10,000 DREAM
+  processes, compared with 2.5 KiB on OTP. At 1,000 processes, allocator and
+  page quantization produced 7.7 KiB and 3.1 KiB. These are historical rows
+  from the retired fixture and are not comparable to the current bounded,
+  status-probed fixture without a fresh retained campaign.
+- The full cold-start campaign measured scheduler initialization at 0.521 ms,
+  synthetic kernel boot to ready at 129.6 ms, and disk boot to ready at
+  149.3 ms. The historical synthetic `<100 ms` bar fails.
+- BootImage activation measured 170.5 ms at the integrated embedded boundary,
+  versus 156.6 ms with the image disabled. At the public embedded CLI
+  boundary it measured 289.013 ms versus 245.465 ms, with OTP at 95.189 ms.
+- The enabled full-evidence row retires 1.382 billion instructions and 0.644
+  billion cycles with 130,816 KiB peak RSS. The image-disabled control retires
+  1.132 billion instructions and 0.488 billion cycles with 103,608 KiB peak
+  RSS. Current AOT machinery is a hot-code tool, not a startup accelerator.
+
+Startup and process-memory figures remain host-sensitive. The campaign uses a
+warm page cache and is not a first-access latency guarantee.
+
+## Scheduler scaling
+
+The last migration-era Phoenix saturation curve used the locked assembled
+Tokenboard host, 32 clients, pipeline depth 8, and matched scheduler counts.
+Every request completed without an error. It is retained as historical evidence
+until a fixed-residency campaign replaces it.
+
+| Schedulers | DREAM requests/s | Scale from DREAM +S1 | OTP requests/s | OTP/DREAM throughput |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 2,302.3 | 1.00x | 46,969.0 | 20.40x |
+| 4 | 66.9 | 0.03x | 138,102.6 | 2,064.31x |
+| 8 | 39.1 | 0.02x | 221,034.8 | 5,653.06x |
+| 16 | 33.2 | 0.01x | 198,055.1 | 5,965.52x |
+
+This table records the retired migration implementation. It is a real reversal
+from the older scaling result, not a missing or failed measurement. A +S4
+diagnostic found normal VM operation, zero request errors, short handler body
+times, and 325 cross-scheduler migrations. A requested two-second load took 9.3
+seconds to drain. Current fixed-residency measurements must be recorded as a new
+campaign rather than compared as if movement were still enabled.
+
+The subsequent
+[fixed-work scheduler observer](phoenix-fixed-work-scheduler-observer-2026-08-02.md)
+executes exactly 3,200 round trips per VM. Fast-resume attempts, accepts, and
+declines are all zero at +S1, +S2, and +S4, which rejects the registered-socket
+fast-resume veto as the owner of this Phoenix path. Disabling serving-time
+stealing restored +S2 and +S4 to approximately +S1 throughput, identifying the
+retired serving-time steal and migration policy as the owner of essentially the
+full observed reversal. A separate approximately 6.5x to 7.2x fixed-work gap
+remains for the normal-slot process and message ladder. A repeated +S2 row logs
+1,492 migrations, approximately 0.466 per request, while a matched one-request
+control logs zero. July's healthy +S4 gate logged roughly 15,000 to 17,000
+migrations, so raw volume was not causal by itself. The observer rates are
+historical diagnostics and do not replace a new pinned-residency baseline.
+
+The current mixed application basket also completed with zero errors at +S1,
++S4, and +S32. Its aggregate latency ratios are 2.21, 2.10, and 2.09. Fanout
+is the dominant gap, with p99 ratios of 12.14, 7.72, and 7.87.
+
+## Distribution
+
+`scripts/perf-dist-throughput.sh` measured 44,294.86 small-message round trips
+per second on DREAM and 69,265.51 on OTP, a 1.56 throughput ratio. Large
+messages measured 12,766.35 and 25,644.97 round trips per second, a 2.01
+ratio, with DREAM sustaining 3.347 GB/s. DREAM's small-message RTT was 21 us
+p50, 27 us p95, and 36 us p99. Two-daemon EPMD registration and listener
+formation took 110.0 ms. The bounded bare-daemon responder probe confirms that
+the listener accepts its peer but cannot answer legacy `rex` calls until an
+OTP release is booted.
+
+## Rust interop boundary
+
+The full baseline refreshes the native-boundary medians. Raw and typed
+gen_servers cost 32.300 us and 32.939 us for the control request, while async,
+thread, and fiber callbacks cost 30.888 us, 32.850 us, and 42.675 us.
+`send_owned` reduces deep-list delivery from 51.665 us to 6.2811 us, while the
+small and shared-binary rows remain near parity. Use
+`just native-boundary-bench` for the maintained smoke measurement. The codec,
+resident service, and cross-runtime comparison rules are described in
+[Performance at the Rust and BEAM boundary](../../reference/rust-sdk/performance.md).
+
+The observational native-cost campaign classifies `binary:encode_hex/1` as
+growing physical work: about 648 fixed instructions plus 23.303 instructions
+per input byte over the tested range, with R squared `0.9999998908`. Its
+explicit authoritative reduction policy remains unchanged, and the evidence
+packet emits no policy recommendation.
+
+The second campaign classifies `erlang:term_to_binary/1` as growing over
+proper lists: about 3,360 fixed instructions plus 248.826 instructions per
+list cell over 0 through 4,000 cells, with R squared `0.9999868238`. The 0
+through 1,024-cell sensitivity fit also passes at `0.9998339904`. Its explicit
+authoritative cost of 1 remains unchanged, and the evidence packet emits no
+policy recommendation.
+
+## Jiffy native path
+
+The current split record is
+[Jiffy encode and decode, measured separately](jiffy-split-2026-07-15.md).
+At roughly 23 KiB, encode is 1.30x OTP instructions and 1.88x cycles, within the
+2x Jiffy guidance. The latest decode follow-up is 4.09x instructions and 4.83x
+cycles. Batching parser phases to the existing scheduler-slice limit reduced
+the current-tree 23 KiB row by 12.31% in instructions and 17.07% in cycles.
+The earlier small-call loaded-module lookup problem is fixed; current profiles
+point to general term construction, result ownership, and GC live-box tracking.
+The old combined Jiffy ratio predates the direct parser and should not be used.
+
+## Application compiler workload
+
+The current EEx-200 probe retires 94.986 billion instructions and 17.344
+billion branches with a 13.743-second median. Plug.Debugger retires 332.739
+billion instructions and 58.133 billion branches in 24.994 seconds. These are
+17.0% and 15.9% more instructions than the previous maintained rows, but they
+are not a same-workload regression: the previous probes used Elixir
+1.20.0-rc.6 and the current probes use Elixir 1.20.2 with its expanded type
+inference work.
+
+The historical three-round Mix probe measured a 6.217-second DREAM median and
+a 0.329-second OTP median, an 18.90x ratio. Its honest boundary is a fresh-VM
+app rebuild, not application compilation alone: every sample starts Elixir and
+Mix, loads compiler modules, discovers manifests, and recompiles the app after
+only its build directory is removed. The separate 45 ms DREAM versus 106 ms
+OTP boot proxy runs different subjects and cannot subtract that surrounding
+Elixir/Mix work.
+
+A single Erlang module through `compile:forms/2` is the same gap without the
+surrounding flow. In a warm VM on an embedded OTP profile, with boot and
+compiler-chain first-load subtracted, one 58-line module costs 2.738 billion
+instructions against OTP's 41.7 million: a 65.6x instruction ratio, 45.8x on
+cycles and 41x on task-clock. That sits inside the interpreted-library-code band
+rather than above it, so the compiler is not a distinct problem from ordinary
+Erlang throughput. First-load of the compiler chain out of the embedded archive
+is 2.97x OTP's off the filesystem and pays once. The record is
+[erlang-compile-forms-attribution-2026-08-19.md](erlang-compile-forms-attribution-2026-08-19.md).
+
+About 40% of that compile is the JIT reacting to module loading rather than
+compiling Erlang. Interleaving one `code:load_binary/3` between compiles makes
+the JIT cost 66.3% more instructions than an admission-off control in the same
+binary; without the load, the same admission on the same functions costs 2.1%.
+The difference is that `CraneliftLeafJit::sync_epoch` clears the whole cache
+whenever the VM-global code-load epoch moves, and every module publication moves
+it, so the same 218 compiler functions are recompiled about eleven times each.
+Raising the hotness threshold only reduces the loss by admitting less, and the
+setting that reaches the interpreter floor compiles nothing at all. The
+admission threshold is not the defect; scoped invalidation is the open work. The
+record is
+[jit-admission-and-invalidation-2026-08-19.md](jit-admission-and-invalidation-2026-08-19.md).
+
+These rows now have a JIT-less comparator, and it is the tier where removing
+the JIT wins. Re-measured on 2026-08-19 against the current Elixir 1.20.3 pin,
+EEx-200 and Plug.Debugger are within 6% either way of their JIT-on cost, but a
+fresh-VM Mix application rebuild is 14% cheaper without the JIT feature and 20%
+cheaper with admission denied in the same binary, and an `elixir` boot is 26%
+cheaper. All of it is the VM-global cache invalidation described above, at
+real-workload scale rather than on the `compile:forms/2` probe. The record is
+[jit-less-comparator-2026-08-19.md](jit-less-comparator-2026-08-19.md).
+
+The maintained sampler now interleaves DREAM and OTP, retains raw samples,
+pins matching scheduler counts, verifies the exact generated module and
+artifact set, and measures an already-built fresh-VM no-op through the same
+launcher. A same-VM warm rebuild remains a separate measurement boundary: it
+needs a dedicated driver that re-enables Mix compiler tasks and invalidates
+manifests while proving a complete rebuild, rather than accidentally measuring
+Mix's task cache.

@@ -1,7 +1,7 @@
 # Runtime replacement unsafe boundary inventory
 
-Status: Selected by the
-[runtime architecture ceiling-removal plan](../plans/runtime-architecture-ceiling-removal.md),
+Status: Current audit index for the
+[runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md),
 with the C0 inventory closed. Its retired term and arena records describe the
 pre-cut boundary; the audited B5 `RegionSetOwner` is the production foundation,
 and C3 uses the production `RunLease`. Native product and static catalog rows
@@ -19,11 +19,14 @@ lifecycle and each exact module/literal owner. One VM-local
 `NativeCodeService` owns the bounded text store and capability-keyed binding
 directory and mints `BindingOpen` only from an exact code-server capability.
 Active activations and suspended continuations own `CodeBindingLease`.
-Legacy generated execution is disabled after the C1 default switch. A new
-native product still needs its own admission and evidence gate after file 02
-acceptance and minimum C5. The C3 resident authority is already production. Any row below that assigns generation or literal
-ownership to a binding, extends the legacy bridge until P4, or converts every
-route is superseded by this split.
+The owning-term native bridge is deleted. Bounded integer invocation has its
+own selected product and remains an ordinary default candidate; broad native
+and same-pid qualification are not implied. Current activation and exact
+unsafe scopes live in the owning crate contracts and
+[native execution design](native/native-execution-contract.md). A new unsafe
+operation closes its actual changed boundary, not an obsolete file-number
+gate. Rows assigning generation/literal ownership to bindings or retaining the
+legacy bridge are capture-time rationale superseded by this split.
 
 This C0 ledger records unsafe seams assigned to C1, C3, C4, and C5. C1 and
 the production C3 cut have retired their owning-term and arena seams; C4 and
@@ -54,8 +57,8 @@ This ledger deliberately does not repeat normal safe entry routes:
 Together, this ledger and its integrated companions close the broader C0
 inventory row. Remaining native, statepoint, and movement gates are described
 by their own records. B5 and C3 own ordinary production paths; the integrated
-C1 default-switch and deletion acceptance remains open until validation is
-green.
+C1 source switch and deletion are complete; original performance recovery and
+general mixed-language activation remain open.
 
 Necessary OS and library FFI unsafe governed by
 [ADR 0021](../decisions/0021-necessary-ffi-unsafe-carve-out.md) is outside
@@ -66,6 +69,11 @@ dependency is also not a DREAM operation, although U13 still records DREAM's
 ownership and accounting obligations for Cranelift executable memory. A later
 design that moves any excluded operation across one of the selected
 authorities must add a row before implementation.
+
+[ADR 0058](../decisions/0058-deliver-interop-and-performance-together.md)
+reopens future physical choices without enlarging an unsafe exception. This
+inventory preserves exact audit responsibility and retirement evidence; it
+requires no new record for a safe local optimization already inside its owner.
 
 ## Reading the records
 

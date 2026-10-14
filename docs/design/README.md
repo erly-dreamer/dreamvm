@@ -6,9 +6,10 @@ the evidence behind a structure.
 
 The split from neighbouring trees:
 
-- **[Decisions](../decisions/README.md)** record *what was decided* and why,
-  and are immutable once accepted.
-- **Design** records *the resulting mechanism* — how the thing works now.
+- **[Decisions](../decisions/README.md)** record judgments and evidence.
+  Amend them when new consumers or measurements justify a better choice.
+- **Design** records mechanisms and contracts, with current implementation
+  distinguished from selected targets and research.
 - **[Crate scope docs](../crates/README.md)** record *one crate's contract*:
   what it owns and refuses.
 - **[Plans](../plans/README.md)** record *sequencing* for work in flight.
@@ -31,10 +32,16 @@ Pages under `archive/` are `Closed` or `Superseded`. Pages under `future/` are
 
 ## Start here
 
-- [Architecture](architecture.md) — the crate map and layer tiers.
-- [Runtime authority protocols](runtime-authority-protocols.md) — the target
+- [Architecture](architecture.md): the crate map and layer tiers.
+- [Runtime authority protocols](runtime-authority-protocols.md): the target
   protocols for runtime-owned state.
-- [Roadmap](roadmap.md) — the milestone arc.
+- [Runtime operation costs](runtime-operation-costs.md): ordinary work and
+  necessary ownership transitions.
+- [Rust and BEAM process convergence](process/rust-beam-process-convergence.md):
+  the selected one-process contract and native-home rules.
+- [ProcessHome mailbox](process/process-home-mailbox.md): shared receive,
+  cancellation, close, and the first mode-switch consumer.
+- [Roadmap](roadmap.md): the milestone arc.
 
 ## Subsystems
 
@@ -50,7 +57,7 @@ row layout, and the reduction cost model.
 - [Reduction cost model](scheduler/reduction-cost-model.md)
 - [Scheduler decomposition](scheduler/sched-decomposition.md) and
   [environment decomposition](scheduler/scheduler-environment-decomposition.md)
-  — crate-layout notes that belong inside the multi-scheduler design; folding
+ : crate-layout notes that belong inside the multi-scheduler design; folding
   them in is a pending cleanup.
 
 ### [`process/`](process/)
@@ -59,15 +66,18 @@ Process lifecycle and every frontier which can admit, wake, inspect, move, or
 close a resident.
 
 - [Process ingress and control frontier inventory](process/process-ingress-control-frontier-inventory.md)
+- [One process across Rust and BEAM](process/rust-beam-process-convergence.md)
+- [ProcessHome receive and shared mailbox](process/process-home-mailbox.md)
+- [Runtime counters and conservation](process/convergence-counter-rules.md)
 
 ### [`term/`](term/)
 
-Term representation and memory: the build arena, the heap kernel migration,
-cons arenas, and bit-level binary layout.
+Term representation, allocation, roots, detached values, and bit-level binary
+layout. C1 ownership is current; further physical changes remain measured choices.
 
-- [Term build arena](term/term-build-arena.md)
-- [Term heap kernel migration](term/term-heap-kernel-migration.md)
-- [C4 cons arena](term/c4-cons-arena.md)
+- [Term construction and allocation](term/term-build-arena.md)
+- [Execution words, heap ownership, and detached values](term/term-heap-kernel-migration.md)
+- [C4 cons-arena study](term/c4-cons-arena.md): historical allocator work
 - [Bit-level binary representation](term/bit-level-binary-representation.md)
 
 ### [`native/`](native/)
@@ -82,6 +92,7 @@ how it is described.
 - [Native execution contract](native/native-execution-contract.md)
 - [Native publication and binding frontier inventory](native/native-publication-frontier-inventory.md)
 - [Native statepoint kernel](native/native-statepoint-kernel.md)
+- [AOT compilation and inspection](native/aot-compilation.md)
 - [BIF authoring ergonomics](native/bif-authoring-ergonomics.md)
 - [Rustler resource finalization](native/rustler-resource-finalization.md)
 
@@ -89,7 +100,7 @@ how it is described.
 
 Compilation and dispatch studies.
 
-- [BEAMAsm architecture study](jit/beamasm-architecture-study.md) — a study of
+- [BEAMAsm architecture study](jit/beamasm-architecture-study.md): a study of
   *OTP's* JIT, for comparison.
 - [Threaded dispatch feasibility](jit/threaded-dispatch-feasibility.md)
 - [Compiler observatory](jit/compiler-observatory.md)
@@ -126,6 +137,7 @@ How DREAM proves itself.
 
 - [Testing experience](testing/testing-experience.md)
 - [BEAM test veneer](testing/beam-test-veneer.md)
+- [Conformance harness](testing/conformance-harness.md)
 - [Remaining perf rigs](testing/remaining-perf-rigs.md)
 
 ### Other
@@ -133,7 +145,9 @@ How DREAM proves itself.
 - [Runtime replacement unsafe boundary inventory](runtime-unsafe-boundary-inventory.md)
   - the C0 deletion and recertification ledger for term, resident, generated
   code, executable-memory, and statepoint unsafe seams.
-- [Rust LiveView](rust-liveview.md) — the Rust surface for Phoenix LiveView.
+- [Rust LiveView](rust-liveview.md): the Rust surface for Phoenix LiveView.
+- [Boot archives and startup](boot-startup.md): current packaging choice and
+  measurement contract.
 
 ## [`future/`](future/)
 
@@ -147,8 +161,8 @@ Closed programs and superseded designs, kept because ADRs and later work cite
 them.
 
 - [Gate-2 JIT program](archive/gate2-jit-program.md) and
-  [capability map](archive/gate2-capability-map.md) — the v0.6-era performance
+  [capability map](archive/gate2-capability-map.md): the v0.6-era performance
   program. ADR 0023 dropped its bar and ADR 0024 shipped its outcome.
-- [Overview](archive/overview.md) — the original statement of DREAM's layering
+- [Overview](archive/overview.md): the original statement of DREAM's layering
   intent, superseded by [concepts](../concepts/README.md) for readers and
   [architecture](architecture.md) for maintainers.

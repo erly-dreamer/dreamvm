@@ -1,26 +1,30 @@
-# <lever name>
+# <Question or operation>
 
-One experiment = one lever = one file. A parked `perf/<lever>` branch's logbook
-lives here, so a stalled attempt is always findable: how far it got and why it
-stopped. Failed attempts are the most valuable entries: they stop us
-re-treading. Update in place as the lever progresses.
+Use this template when a comparison needs a durable explanation. A simple
+local fix can use a dated result and its commit rationale. Record enough to
+reproduce the decision, without a transcript of every iteration.
 
-- **Lever**: <what is being changed, in one line>
-- **Branch**: `perf/<lever>` (parked WIP) | landed `<commit/where>` | none yet
-- **Status**: idea | trying | parked | landed | rejected
-- **Current state**: what exists today; cite `file:line`.
-- **Hypothesis**: what should move and why. Tie to a named attribution lever
-  (reduction density / parallel scaling / GC / syscall RTT / boot bytecode).
-- **Sub-chunks**: ordered breakdown, each sized S/M/L/XL.
-- **Attribution target**: which rig + metric proves it (the app-latency rig,
-  `perf-throughput.sh`, `perf-cold-start.sh`, `perf-dist-throughput.sh`,
-  `perf-process-density.py`), and the before/after signal (usually the in-VM
-  reduction / throughput-scaling counter, since the dev box has no `perf`).
-- **Risks**: the hard parts; correctness blast radius.
-- **Dependencies / sequencing**: what must land first; what this unblocks.
-- **Safe/unsafe**: does it want ADR-0009 feature-gated unsafe (default-off +
-  >=20% criterion) or ADR-0021 necessary-FFI? Where does the safe default live?
-- **Result** (fill on each A/B): before -> after, the numbers, the verdict.
-  Record the perf delta AND any readability/clarity gain. A null perf result
-  with a readability win is still a win (land on that merit); a win on either
-  axis is not discarded. Park (never delete) the branch if it lands neither.
+## Question
+
+Name the real consumer, current cost, smallest candidate, and why it could help.
+State the relevant correctness, ownership, or resource constraint. Name a
+specific unsafe scope and its required evidence only if one is involved.
+
+## Comparison
+
+Record frozen source/executable, inputs, features, toolchain, host/scheduler
+settings, comparator, and replay command. Separate diagnostic instrumentation
+from ordinary-build timing. Choose CPU, instructions, latency, throughput, or
+memory according to the question. Use focused checks while prototyping.
+
+## Result and decision
+
+Give before/after observations, uncertainty, output/semantic controls, and
+cross-workload tradeoffs. Keep useful small gains; added complexity needs value
+that pays for it. Readability can justify a neutral change, not an unexplained
+regression. There is no fixed percentage threshold.
+
+Name the retained change or why the candidate was rejected, what remains
+unproven, and when to reopen. Remove losing runtime source and keep evidence in
+Git or dated artifacts. Do not require a permanent branch, selector, observer,
+or new full-suite run merely to record a negative result.

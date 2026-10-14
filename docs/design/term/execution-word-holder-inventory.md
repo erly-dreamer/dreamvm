@@ -18,6 +18,12 @@ policy only. Rows below that retain a candidate choice, reserve an attached
 5b arm, defer a durable holder to C2, or permit valid-graph rejection are
 superseded. Holder names and the complete connected cut remain authoritative.
 
+Current holder coverage and exact private contracts remain useful. The
+[joint delivery plan](../../plans/runtime-architecture-ceiling-removal.md)
+owns new work and physical choices; pre-cut tables below are historical
+coverage rationale, not instructions to recreate removed carriers or a gating
+sequence. New prepared holders reuse current owners and visitors where possible.
+
 ## Purpose
 
 This inventory is the C0 authority for every durable place that can retain a

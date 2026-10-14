@@ -1,7 +1,7 @@
 # 0043: Join PID admission, resident, and transfer authority
 
 Status: Accepted (clarified by ADRs 0045 and 0051; cutover governed by ADR
-0048)
+0048; planning clarified by ADR 0058)
 Date: 2026-08-08
 
 Amends: ADR 0014 (multi-scheduler ownership and migration) and ADR 0022
@@ -21,6 +21,11 @@ cut replaces that producer and routed prompt atomically with the selected
 `ArrivalIngress`. Each switch leaves one owner for its boundary. Comparison and
 rollback use separate revisions rather than a shadow resident or runtime
 selector.
+
+Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
+preserves one pid, resident, mailbox, lifecycle, and execution owner. Interpreted
+same-pid apply may precede movement and broad native execution. Current physical
+lease and ingress forms remain controls, not permanent performance assumptions.
 
 ## Context
 

@@ -60,7 +60,7 @@ authorities. Selected generated execution uses the separate
 belong to the current native execution scope. The curated C backends are
 different: ADRs 0026 and
 0027 deliberately keep `c-openssl` and `c-pcre2` default-off, and
-[ADR 0045](../decisions/0045-cli-c-backend-forwarding.md) forwards them to the
+[ADR 0047](../decisions/0047-cli-c-backend-forwarding.md) forwards them to the
 CLI as `c-openssl`, `c-pcre2`, and the aggregate `c-backends`, still default-off.
 So the C-only crypto and regular-expression tails are reachable by opt-in rather
 than unreachable, while the ordinary build stays pure Rust for both. Enabling
@@ -194,7 +194,7 @@ ordinary defaults are still pure Rust for both capability tails.
 The tails are therefore reachable by opt-in rather than unreachable. They are
 still not *on* out of the box, and the aggregate feature is deliberately not
 called "full parity" — enabling it leaves SLH-DSA, wx, and every other DEFERRED
-and OUT-OF-DOMAIN row below untouched. ADR 0045 makes no static-packaging or
+and OUT-OF-DOMAIN row below untouched. ADR 0047 makes no static-packaging or
 prebuilt-binary promise; an embedder enables the same features on its own
 dependency edge.
 
@@ -229,7 +229,6 @@ observability answer).
 | Post-fullsweep heap sizing headroom | `dreamvm-gc` | DREAM grows the post-fullsweep heap to fit twice the survivor count where OTP passes the survivor count undoubled, reserving roughly double OTP's headroom. Deliberate but currently unmeasured: a tight one-table-step grow made a monotonically-growing live structure thrash major collections. An allocation strategy rather than observable-contract surface, matching the `min_heap_size` row below; [BEAM compatibility](../stewardship/beam-compatibility.md) grants DREAM its own allocation strategies. Whether the constant is *right* is a process-density question owned by the runtime architecture program's density gate, not a parity question, and it must be re-derived under the selected compacting word heap regardless. |
 | Custom `-epmd_module Mod` | `dreamvm-node` | Niche custom-registrar feature; fails loud (`CustomEpmdModuleUnsupported`), not a silent wrong result. |
 | Default-composition `min_heap_size` post-GC floor not enforced | `dreamvm-process` | The default collector applies the flag only to initial capacity, so GC timing and `process_info` heap-size edges can differ. The selected collector enforces the process-local floor after ordinary collection; OTP-compatible hibernation may still compact below it. |
-| Large-map enumeration order depends on insertion history | `dreamvm-term` `HamtStore` | ERTS' hashmap is canonical: its trie shape, and therefore `maps:keys/1`, is a function of the key hashes alone, so two `=:=`-equal maps always enumerate identically. DREAM's `imbl` trie places entries inside a node at the first free SIMD control slot, which is insertion-ordered, so a map built by repeated `maps:put/3` can enumerate differently from an equal map built by `maps:from_list/1`: same set, same groups, permuted within a group. Bulk constructors sort before inserting, so the common shapes agree; the divergence needs two differently-built equal maps to observe. | This does NOT make enumeration run-dependent. One construction path always yields one order, because the store's `BuildHasher` is fixed and `Term` hashes atoms by name rather than by table index, so a given program enumerates identically on every run and recorded baselines stay stable. Only two DIFFERENTLY-built equal maps can disagree, which is what makes deferring this safe. Fixing it inside `imbl` is not available: node slot assignment is the storage's own layout. The candidates are sorting enumeration by routing hash, which restores the per-call O(n log n) this change deleted, or a canonical trie. The in-tree `otp_hamt` kernel is already canonical, so the C1 HAMT train closes this for free if it adopts that kernel, at the mutation cost `docs/perf/experiments/large-map-storage-kernel.md` measured. Design input for that train, not a separate fix. |
 | Exact numeric value of large-map `erts_internal:map_next/3` paths | `dreamvm-bif-maps` | OTP encodes private ERTS HAMT trie positions in four-bit path elements; DREAM's persistent map uses `imbl` with different private geometry and encodes an index into its immutable iteration snapshot. Both expose non-negative integer paths with the same tuple/list continuation shapes, bounded chunks, invalid-type and negative-path errors, and complete immutable traversal. OTP's public `maps` API treats the path as opaque and only round-trips it. Direct callers can observe different numbers and representation-dependent results for hand-authored non-negative paths, so this is documented rather than claimed as exact path-value parity. |
 | Backward (N-1) OTP stdlib selection | `backlog.md` | Post-1.0, and about running against older OTP, not a current-pinned-parity gap. |
 

@@ -2,7 +2,11 @@
 
 `#[bif]` and the Rustler shim define Rust callback surfaces for BEAM
 code. The runtime provides scoped value and resource codecs. BEAM-started
-Rust registration and generated native execution are currently unavailable. Use DREAM-native for new DREAM-specific code. Choose
+Rust function registration and application callback dispatch are currently
+unavailable. The declaration and codec examples below describe their source
+surface; they are not an active assembled-application workflow. Runtime-installed
+Rust process factories are a separate available path. Use DREAM-native for new
+DREAM-specific code. Choose
 Rustler compatibility when keeping the source runnable on standard Erlang/OTP
 is a concrete requirement.
 

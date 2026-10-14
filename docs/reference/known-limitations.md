@@ -23,8 +23,8 @@ the most people, so check them against your plans first.
    regex, zlib, and zstd already have first-party surfaces. See
    [Native extension compatibility](#native-extension-compatibility).
 3. **BEAM-callable Rust function and Rustler registration remain unavailable.**
-   The `#[bif]` and Rustler shim codecs have focused tests, but generated native
-   execution remains unavailable. Runtime-installed compiled Rust process
+   The `#[bif]` and Rustler shim codecs have focused tests, but application
+   callback registration and dispatch remain unavailable. Runtime-installed compiled Rust process
    factories support `dreamvm:spawn_native/2,3`; see
    [Use Erlang and Rust](../guides/erlang-with-rust.md).
    See [Native extension compatibility](#native-extension-compatibility).

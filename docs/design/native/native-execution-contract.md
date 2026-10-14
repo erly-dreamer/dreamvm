@@ -2,26 +2,20 @@
 
 ## Status and outcome
 
-Status: Selected contract. The P1 loader, P2 `TextArtifact` seal, bounded
-VM-local P3 store and exact-generation P4 binding directory supply the
-execution-word integer default candidate selected by ADR 0053. Ordinary
-scheduled execution consumes the production C3 `RunLease` and selected C1
-heap and roots. Integrated native acceptance and performance recovery remain
-open. The selected P4 contract gives each generation one service-owned
-admission owner with exact artifact views beneath it. Current service code
-now retains one admission owner and exact artifact views, with later view
-attachments revalidated through the code server. This source change and its
-multi-view laws are still unqualified pending focused checks and independent
-review. The former ABI 3.1 counter-loop product has been deleted after its
-bounded whole-row evaluation did not show a useful gain; it has no current
-selector or invocation path. Cold observations now retain exact product
-identity; their focused laws also await verification. The default scalar
-external-caller park and re-entry route exists, but its qualification remains
-open under ADR 0053.
-ADR 0054 separately selects the scoped term-control product; its source plan
-and physical producer are implemented, with actual invocation pending.
-The [runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md)
-owns the broader convergence gates.
+Status: Selected by the
+[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
+
+Current loader, sealed artifact, bounded VM-local store, generation binding,
+and scheduled integer invocation support the ordinary default candidate.
+Invocation consumes current C1/C3 owners; integrated performance and broad
+native lifecycle acceptance remain open. Scoped term-control and other product
+experiments qualify only their measured surface and do not establish general
+same-pid parent reconstruction.
+
+Interpreter same-pid apply is independent of native text admission. Broader
+native execution consumes its established process handoff and exact statepoint
+contract. Historical private ABI products and rejected experiments remain
+source/evidence history rather than production alternatives.
 
 ADR 0050 deletes owning-term native admission and invocation. The historical
 tag remains solely for stale-artifact rejection. Neither selected product

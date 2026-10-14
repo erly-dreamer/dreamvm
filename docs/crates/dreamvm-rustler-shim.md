@@ -2,6 +2,17 @@
 
 Layer: exempt (compile-time compatibility shim, package name `rustler`; see ADR 0001 and `layer_excluded_crates`)
 
+## Current activation boundary
+
+The source profile and earlier certification below describe the intended
+compatibility surface. Application registration and linked Rustler callback
+execution are unavailable in the current C1 product; codec and declaration
+tests do not establish an active application workflow. The
+[restoration plan](../plans/rustler-compatibility.md) and
+[public native-function reference](../reference/rust-sdk/native-functions.md)
+own that distinction. Historical callback/resource proofs must be requalified
+through the restored selected-runtime consumer before activation.
+
 ## Purpose
 
 A `rustler`-named drop-in compatibility shim so an **unmodified** high-level

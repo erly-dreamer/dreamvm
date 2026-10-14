@@ -13,6 +13,12 @@ without importing this audit history or advertising a design-gated row.
 The [focused maintainer plan](../plans/rustler-compatibility.md) summarizes the
 program order and completion gates without replacing this ledger.
 
+The completed rows preserve earlier source-surface certification. Current C1
+application Rustler registration is not publicly activated; declarations and
+shim machinery alone do not qualify that workflow. The focused plan owns its
+restoration and any upstream-version change. Read the current crate scope
+before treating an earlier passing row as evidence for the current executor.
+
 Authorities: the shim's scope doc
 (`docs/crates/dreamvm-rustler-shim.md`), the BIF-authoring decision
 (`docs/design/native/bif-authoring-ergonomics.md`, 2026-07-18) that made Rustler

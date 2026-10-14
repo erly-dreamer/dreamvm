@@ -1,5 +1,8 @@
 # Scheduler crate layout
 
+Status: Current. Selected extensions follow the
+[runtime delivery plan](../../plans/runtime-architecture-ceiling-removal.md).
+
 `dreamvm-sched` is split by ownership boundary rather than by the order in
 which the code was implemented. This page is a short map for maintainers who
 need to find scheduler code. The full behavioral contract lives in the

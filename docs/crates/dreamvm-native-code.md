@@ -1,6 +1,6 @@
 # dreamvm-native-code
 
-The [build-time AOT plan](../plans/aot.md) records the completed private product
+The [AOT design](../design/native/aot-compilation.md) records the private product
 boundary and the conditions for reopening public support. This scope remains
 authoritative for the crate's contract.
 The selected

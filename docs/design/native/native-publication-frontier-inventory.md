@@ -2,33 +2,27 @@
 
 ## Status and purpose
 
-Status: Selected supporting inventory for C0 of the
-[runtime architecture ceiling-removal plan](../../plans/runtime-architecture-ceiling-removal.md).
+Status: Current audit index. Detailed pre-cut rows retain the publication and
+deletion obligations; current activation is described by the
+[native execution contract](native-execution-contract.md) and owning scopes.
 
-[ADR 0042](../../decisions/0042-native-execution-products-and-generation-bindings.md)
-and the [native execution contract](native-execution-contract.md) own the
-closed-product, complete-generation seal, late binding-open, and legacy-bridge
-rules applied by this inventory.
-[ADR 0044](../../decisions/0044-per-artifact-native-text-ownership.md) owns the
-safe closed-object loader, by-value artifact maps, exact mapping ledger,
-VM-local store, and P1 through P4 ordering applied to its text rows.
+The owning-term LegacyOwningAbi12 and per-hook publication authority are
+removed. The VM-local service, exact generation owner, artifact binding, and
+bounded integer invocation support the ordinary default candidate. Scoped
+term-control and prepared-effect experiments qualify only their actual surface;
+general statepoints, reentry, and integrated performance remain open.
 
-ADR 0050 fixes this inventory's current-versus-selected disposition. Current
-production before 5b executes only default-on `LegacyOwningAbi12` through
-`LegacyPerHookBindingV1`. Slice 5b deletes that admission and leaves every
-generated route interpreter-only; its persistent tag is then rejection-only.
-P3 and P4 proof work may remain unreachable, but the first new native route
-opens only after C1, the completed C3 resident cutover, and the minimum C5
-statepoint packet. Its exact product is initially default-off, and its first
-call consumes production `RunLease`. Rows below inventory current legacy
-frontiers; they do not authorize legacy publication after 5b or require every
-route to become native before the bridge loses production authority.
+Rows naming a legacy current owner describe the inventory's capture point,
+not a live runtime or a permission to restore it. Earlier source or loader
+proof does not certify a new product. ADRs 0042, 0044, and 0050 retain source,
+text, generation, binding, and activation roles; later product decisions govern
+exact admission. The [statepoint contract](native-statepoint-kernel.md) owns
+broader reconstruction.
 
-The P4 code-server precursor is now current. Exact single and batch load
-transactions retain a non-cloneable receipt through dispatch, module
-generation, and epoch publication, then store one unissued generation seal in
-each exact code-server slot. No native-code crate can query or take that seal.
-The P4 service directory, binding open, and generated consumer remain absent.
+The [delivery plan](../../plans/runtime-architecture-ceiling-removal.md) orders
+new work. Interpreted same-pid apply and linked Rust callback restoration do not
+wait for generated artifact admission. AOT, JIT, and linked application Rust
+callbacks have different publication mechanisms and must not be conflated.
 
 The code server remains the sole generation-lifecycle and exact module/literal
 owner. The `NativeCodeService` owns a binding directory keyed by exact
@@ -37,15 +31,15 @@ that literal owner and compatible text. Activations and continuations own the
 outstanding `CodeBindingLease` values minted from those bindings. The service
 does not duplicate generation status or retain every lease itself.
 
-This document records the current routes that can prepare, compile, register,
+This document records the audited routes that can prepare, compile, register,
 select, bind, publish, retain, retire, or invoke generated native text. It is a
 closure inventory, not an implementation claim. The selected production
 destination keeps exact `NativeExecutionProduct`, source, `TextArtifact`,
 `CommittedGenerationSeal`, `CodeBinding`, and typed-lease identities separate.
 The detailed lifetime protocol remains in
 [runtime authority protocols](../runtime-authority-protocols.md). Nothing in
-this inventory enables generated execution, changes the C4 or C5 sequence, or
-certifies a current route as production-ready for that destination.
+this inventory enables a new product or certifies an old route as current
+production evidence. The delivery plan supersedes its capture-time sequencing.
 
 The inventory follows code-load commitment outward. It includes ordinary JIT,
 retained static AOT, external fun and host entry, explicit code operations,
@@ -894,9 +888,9 @@ the service may bind it.
 ### N24: dispatch slots and targets
 
 - Frontier: `OPEN`.
-- Evidence: [`DispatchSlot::install`, `install_target`, `reset`, and
+- Evidence: `DispatchSlot::install`, `install_target`, `reset`, and
   `clear_target_ptr_if`, plus `DispatchTable::install`, `install_target`,
-  `reset_all`, and `clear_all_entries`](../../../crates/dreamvm-jit-cranelift/src/dispatch.rs),
+  `reset_all`, and `clear_all_entries` (retired dispatch.rs),
   and [`NativeTarget`](../../../crates/dreamvm-native-code/src/abi.rs).
 - Current authority: each hook owns address-stable atomic target/generation
   slots. Installation can resolve a raw pointer through the global registry or
@@ -1091,7 +1085,7 @@ the service may bind it.
 
 - Frontier: `OPEN` because current generated calls borrow raw frame/context
   pointers without a typed binding lease.
-- Evidence: [`runtime_helper_bindings` and the generated ABI shims](../../../crates/dreamvm-jit-cranelift/src/shims.rs),
+- Evidence: `runtime_helper_bindings` and the generated ABI shims (retired shims.rs),
   [`NativeHelper`, `RuntimeHelperBinding`, and
   `validate_runtime_helper_table`](../../../crates/dreamvm-native-code/src/helper.rs),
   and the material/context owners in
@@ -1232,7 +1226,7 @@ the service may bind it.
 - Evidence: [`JitCache`, `CompiledFunction`, retained-static maps, and
   `CraneliftLeafJit`](../../../crates/dreamvm-jit-cranelift/src/compiler.rs),
   [`CodeBinding`, `PublishedNativeTarget`, and raw-address recovery`](../../../crates/dreamvm-jit-cranelift/src/context.rs),
-  and [`DispatchTable`](../../../crates/dreamvm-jit-cranelift/src/dispatch.rs).
+  and `DispatchTable` (retired dispatch.rs).
 - Current authority: ADR 0042 names the existing per-hook aggregate
   `LegacyPerHookBindingV1`. It is a documentation classification, not a Rust
   type, new compatibility layer, or additional runtime owner. It remains the
@@ -1360,7 +1354,7 @@ an address into callable code.
 
 ### U06: dispatch atomics and generated indirect calls
 
-- Evidence: [`dispatch.rs`](../../../crates/dreamvm-jit-cranelift/src/dispatch.rs).
+- Evidence: `dispatch.rs` (retired dispatch.rs).
 - Gate: callable portions require `unsafe-jit`.
 - Authority gap and fail-closed rule: atomic pairing prevents torn entry/context
   values, but numeric epoch and retained `Arc` do not prove VM generation or
@@ -1372,7 +1366,7 @@ an address into callable code.
 
 ### U07: generated helper shims
 
-- Evidence: [`shims.rs`](../../../crates/dreamvm-jit-cranelift/src/shims.rs).
+- Evidence: `shims.rs` (retired shims.rs).
 - Gate: the unsafe implementations compile only with `unsafe-jit`; the module
   has a local unsafe allowance.
 - Authority gap and fail-closed rule: raw frame/register/context dereferences,

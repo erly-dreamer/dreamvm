@@ -1,6 +1,6 @@
 # 0045: Rust and BEAM execution share one process
 
-Status: Accepted (cutover governed by ADR 0048)
+Status: Accepted (cutover governed by ADR 0048; planning clarified by ADR 0058)
 Date: 2026-08-09
 
 Amends: ADR 0029 (the ordinary Rust import endpoint).
@@ -15,6 +15,11 @@ Production replacement follows ADR 0048. Process-owned apply may use inactive
 precursors, but opening one same-pid home deletes the corresponding helper and
 second-mailbox authority. The old split runtime is not retained as a selector,
 shadow, or A/B backend.
+
+Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
+puts this interop endpoint alongside performance in one delivery sequence.
+The semantic handoff remains selected; physical mode encoding and receive
+transport are chosen through the first complete interpreted consumer.
 
 ## Context
 

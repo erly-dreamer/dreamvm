@@ -1,6 +1,6 @@
 # 0051: Put production authority before reversible policy
 
-Status: Accepted
+Status: Accepted (sequencing amended by ADR 0058)
 Date: 2026-08-11
 
 Amends: ADR 0048 (direct runtime authority cutovers).
@@ -15,6 +15,12 @@ Relates to: ADR 0041 (term ownership), ADR 0043 (process authority), ADR 0050
 plan](../plans/runtime-architecture-ceiling-removal.md), and the
 [runtime architecture continuation
 plan](../plans/runtime-architecture-continuation.md).
+
+Planning amendment: [ADR 0058](0058-deliver-interop-and-performance-together.md)
+replaces the blanket post-checkpoint policy ordering. Measured heap, mailbox,
+and operation-interface work may accompany the next interop consumer before
+broad native execution closes. Complete authority, safety, resource, and
+behavior proof remains required at the boundary actually replaced.
 
 ## Context
 

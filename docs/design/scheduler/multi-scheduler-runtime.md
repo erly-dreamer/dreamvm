@@ -1,6 +1,6 @@
 # Multi-scheduler runtime
 
-Status: describes the implemented joined-resident runtime. Production has
+Status: Current. Production has
 adopted ADR 0043's scheduler-local resident, lease, ingress, wake, and close
 authority. Live resident transfer remains future work.
 
@@ -136,24 +136,23 @@ runtime authority.
 
 ## Message and signal delivery
 
-Every process has a stable `Arc<InboxProducer>`. The inbox directory
-maps the pid to that producer and its current scheduler. A sender on another
-scheduler stages the message or signal in the producer and posts a wake hint to
-the recorded owner. The owner drains staged entries into its local process
-state.
+Cross-owner delivery resolves the exact pid generation through PidDirectory
+and publishes detached work to ArrivalIngress. The owning scheduler consumes
+the generation-bound owner claim and folds that work into its resident. Wake
+publication prompts that owner; it does not grant execution or resident access.
+InboxDirectory is a read-only diagnostic facade over the joined publication
+authority, not a second route writer.
 
-Co-resident sends can use the direct path, but they first ingest staged entries
-from the same producer. That single visibility point preserves per-sender order
-when a pair changes between local and remote delivery. A direct kill uses the
-high-priority signal lane and may deliberately overtake ordinary messages,
-matching BEAM signal semantics.
+At one scheduler, routes are disabled and owner-local delivery requires no
+remote ingress allocation. Co-resident arrival retains an exact-owner path.
+Ordering preserves each sender-target pair and causally prior signals, not a
+global wall-clock ordering between unrelated senders. Receive and exact
+inspection reconcile their required accepted prefix before answering.
 
-That paragraph describes current production, which over-serializes unrelated
-senders through one producer. ADR 0043 retains BEAM FIFO for each
-sender-target pair, not a global wall-clock order. C3 owner-local arrival need
-not drain unrelated remote staging. A consuming transfer fence instead orders
-causally prior same-lane work before a future transferred sender runs or target
-uses a path-changing direct arrival.
+Current residency is fixed. A later consuming transfer must quiesce and
+restamp this same ingress before destination execution. A direct kill follows
+its qualified high-priority signal law while earlier effects settle; ordinary
+signals do not acquire that priority automatically.
 
 Links, monitors, demonitoring, exits, group-leader changes, aliases, and host
 queries follow the same residency rule. A producer reports work to the owning
@@ -163,7 +162,7 @@ Distribution uses a separate event inbox. The primary scheduler owns the peer
 pool and inbound coordinator; each sibling has a lightweight runtime service
 that publishes ordered sends, relationship operations, distributed-spawn work,
 and auto-connect requests to it between scheduler slots. Pid-targeted
-completions use the stable producer and re-check the fixed owner.
+completions use exact generation-bound ingress and re-check the fixed owner.
 Registered-name work resolves through the VM-wide registry before taking that
 same route.
 
