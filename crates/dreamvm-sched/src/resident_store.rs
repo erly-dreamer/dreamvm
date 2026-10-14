@@ -8521,6 +8521,96 @@ impl<'store> RunLease<'store> {
             .commit_selected_terminal_holder_reprojection(expected)
     }
 
+    /// Park the actual fiber task and future before running its BEAM child.
+    #[cfg(feature = "beam")]
+    pub(crate) fn enter_fiber_apply(
+        &mut self,
+        task: Task<crate::LatencyPolicy>,
+        storage: Vec<Task<crate::LatencyPolicy>>,
+        mut parent_storage: Vec<crate::task::ProcessApplyParent>,
+        caught: bool,
+    ) {
+        assert!(self.process().flags.is_fiber);
+        assert_eq!(task.pid, self.process().pid);
+        assert!(parent_storage.is_empty() && parent_storage.capacity() == 1);
+        let future = self
+            .process_mut()
+            .pending_trap
+            .take()
+            .expect("the original fiber retains its suspended future");
+        let child = BeamTaskOwner::refill(storage, task);
+        let prior = std::mem::replace(
+            &mut self.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::Beam(child)),
+        );
+        let ResidentExecution::Active(ActiveExecution::Beam(mut boot)) = prior else {
+            unreachable!("only an actual boot task enters a fiber application")
+        };
+        assert!(boot.process_apply_parent.is_none());
+        let dictionary = boot.interp.take_process_dictionary_for_home();
+        parent_storage.push(crate::task::ProcessApplyParent {
+            home: crate::task::ProcessApplyHome::Fiber { boot, future },
+            caught,
+            result: None,
+        });
+        let parent = parent_storage
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| panic!("one preadmitted original fiber parent"));
+        let ResidentExecution::Active(ActiveExecution::Beam(child)) =
+            &mut self.body_mut().execution
+        else {
+            unreachable!("the complete child retains the selected execution slot")
+        };
+        child.interp.install_process_dictionary_for_home(dictionary);
+        child.process_apply_parent = Some(parent);
+        // This flag denotes which future is currently in pending_trap. The
+        // original coroutine is parked; child traps use ordinary BEAM routing.
+        self.process_mut().flags.is_fiber = false;
+        self.process_mut().status = ProcessStatus::Runnable;
+    }
+
+    /// Restore the exact original task and future without allocating a bank.
+    #[cfg(feature = "beam")]
+    pub(crate) fn leave_fiber_apply(
+        &mut self,
+    ) -> (
+        Task<crate::LatencyPolicy>,
+        dreamvm_messaging::ProcessApplyResult,
+    ) {
+        assert!(self.process().pending_trap.is_none());
+        let ResidentExecution::Active(ActiveExecution::Beam(child)) =
+            &mut self.body_mut().execution
+        else {
+            unreachable!("a completed child retains its original parent")
+        };
+        let [mut parent] = *child
+            .process_apply_parent
+            .take()
+            .expect("one original fiber parent");
+        let crate::task::ProcessApplyHome::Fiber { mut boot, future } = parent.home else {
+            unreachable!("the fiber return restores only its original coroutine")
+        };
+        boot.interp
+            .install_process_dictionary_for_home(child.interp.take_process_dictionary_for_home());
+        let prior = std::mem::replace(
+            &mut self.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::Beam(boot)),
+        );
+        let ResidentExecution::Active(ActiveExecution::Beam(child)) = prior else {
+            unreachable!()
+        };
+        let (task, _storage) = child.into_original_storage();
+        self.process_mut().pending_trap = Some(future);
+        self.process_mut().flags.is_fiber = true;
+        self.process_mut().status = ProcessStatus::TrapWaiting;
+        let result = parent
+            .result
+            .take()
+            .expect("one detached application terminal");
+        (task, result)
+    }
+
     /// Attach the ordinary interpreter after withdrawing the exact native host.
     #[cfg(feature = "beam")]
     pub(crate) fn enter_rust_apply(
@@ -9883,32 +9973,9 @@ impl<'store> RunLease<'store> {
             .startup_cleanup
             .as_ref()
             .is_some_and(|cleanup| cleanup.drive_gate_matches(gate));
-        gate_matches
-            && match (&self.body().execution, kind) {
-                (
-                    ResidentExecution::Active(ActiveExecution::RustHost(attachment)),
-                    crate::spawn_child::ChildExecutionKind::RustHost(expected),
-                ) => *attachment == expected,
-                #[cfg(feature = "beam")]
-                (
-                    ResidentExecution::PendingSpawn(_),
-                    crate::spawn_child::ChildExecutionKind::BeamIntent,
-                ) => matches!(
-                    self.body().execution.view(),
-                    ResidentExecutionView::PendingSpawn(PendingPlan::Beam(_, _))
-                ),
-                #[cfg(feature = "beam")]
-                (
-                    ResidentExecution::Active(ActiveExecution::Beam(_)),
-                    crate::spawn_child::ChildExecutionKind::BeamFiber,
-                ) => self.process().flags.is_fiber,
-                #[cfg(not(feature = "beam"))]
-                (
-                    ResidentExecution::Active(ActiveExecution::Fiber(_)),
-                    crate::spawn_child::ChildExecutionKind::NativeFiber,
-                ) => true,
-                _ => false,
-            }
+        // An applied child retains the original startup witness even while
+        // its current interpreter uses ordinary BEAM trap routing.
+        gate_matches && self.body().execution.startup_child_kind(self.process()) == Some(kind)
     }
 
     pub(crate) fn release_pending_child_gate(

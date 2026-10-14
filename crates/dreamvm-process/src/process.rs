@@ -667,6 +667,8 @@ pub enum FiberDeliver {
     TimerAccess(Option<u64>),
     /// Node monitoring was armed, with the subscribe-then-snapshot view.
     NodeSnapshot(Vec<erly_symbols::NodeName>),
+    /// One same-process application settled after original fiber restoration.
+    ApplyResult(dreamvm_messaging::ProcessApplyResult),
     /// A crash-isolated eval returned normally.
     EvalReturn(OwnedTerm),
     /// A crash-isolated eval raised with its exception parts preserved.
@@ -720,6 +722,9 @@ impl FiberDeliver {
             }
             Self::NodeSnapshot(nodes) => {
                 let _: &Vec<erly_symbols::NodeName> = nodes;
+            }
+            Self::ApplyResult(result) => {
+                let _: &dreamvm_messaging::ProcessApplyResult = result;
             }
             Self::EvalReturn(value) => {
                 let _: &OwnedTerm = value;

@@ -15,6 +15,7 @@ fault-inject = ["dreamvm-resources/fault-inject"]
 test-observability = ["dreamvm-resources/test-observability"]
 
 [dependencies]
+dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
 dreamvm-resources = { path = "../dreamvm-resources" }

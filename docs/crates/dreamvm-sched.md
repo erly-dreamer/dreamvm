@@ -27,8 +27,13 @@ inventory visits retain the original words after child slots, preserving
 child-local category ordinals. The parked bootstrap carries no pending
 semantic postcollection operation. Every applied parent prevents migration
 before extraction, so its coroutine remains on the original scheduler thread.
-The Fiber consumer activates only with its coordinated seating and return cut;
-the boot bank's existing storage cost remains separate unfinished work.
+Fiber application seats the same original-heap child entry as Rust homes.
+Completion restores the actual boot task, dictionary and trap future before
+publishing one detached result through the existing Fiber delivery state.
+Child traps use ordinary BEAM routing while the original startup witness
+continues to name the Fiber parent. Native-only composition returns typed
+Unavailable without loading BEAM support. The boot bank's existing storage
+cost remains separate unfinished work.
 
 System-monitor events borrow the current-home host-effect sender already
 captured by the original active resident drive. Emission activates the

@@ -1,5 +1,10 @@
 # dreamvm-process
 
+Fiber completion carries the canonical detached `ProcessApplyResult` from
+`dreamvm-messaging`. This lower pure vocabulary adds no scheduler or I/O
+ownership. The original future is restored before its one result enters the
+existing Fiber delivery state; unread mailbox values remain resident.
+
 A native home parks its original process-dictionary Vec in a lazy cold slot.
 The complete process inventory counts and relocates every key and value while
 Rust runs. An interpreted apply moves the same Vec into the interpreter under

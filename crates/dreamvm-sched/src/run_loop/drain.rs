@@ -8477,92 +8477,62 @@ impl Scheduler {
         }
     }
 
-    /// Enter one exported target under its original async native resident.
+    /// Prepare the same original-heap entry for opaque Rust and Fiber homes.
+    fn prepare_same_pid_apply_task(
+        &mut self,
+        pid: &DreamPid,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<crate::Task<crate::LatencyPolicy>, crate::process_kernel::ProcessApplyAdmissionFailure> {
+        use crate::process_kernel::ProcessApplyAdmissionFailure as Failure;
+        let (module, function, fun) = match target {
+            dreamvm_messaging::ProcessApplyTarget::Mfa {module, function} => (module, function, None),
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun) => (
+                erly_symbols::Atom::known("dreamvm_native_apply"), erly_symbols::Atom::known("apply"), Some(fun)),
+        };
+        let arity = if fun.is_some() {Some(2)} else {u32::try_from(arguments.len()).ok()};
+        let activated = self.acquire_current_dispatch_module(&AtomIndex::pack(module, 0, 0));
+        let entry = activated.as_ref().and_then(|owner| arity.and_then(|arity|
+            owner.module().resolve_exported_function(&function, arity)));
+        let (Some(activated), Some(entry)) = (activated, entry) else {
+            if let Some(incident) = crate::process_kernel::retire_selected_send_values((fun, arguments)) {
+                crate::host_attachment::retire_panic_contained(incident);
+                return Err(Failure::Incident);
+            }
+            return Err(if arity.is_none() {Failure::Arguments} else {Failure::Unavailable});
+        };
+        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
+            let accounting = self.kernel.process_accounting_context();
+            let _scope = accounting.as_ref().map(dreamvm_alloc::AccountingContext::enter);
+            let mut interp = match fun {
+                Some(fun) => self.kernel.prepare_process_fun_apply_interp(pid, fun, arguments),
+                None => self.kernel.prepare_process_apply_interp(pid, arguments),
+            }?;
+            interp.ip = entry;
+            Ok(crate::Task::new(pid.clone(), interp, activated))
+        })
+    }
+
+    /// Enter an ordinary interpreter child under its original opaque Rust home.
     fn apply_in_process(
         &mut self,
         pid: DreamPid,
         request: dreamvm_node_substrate::ProcessApplyRequest,
     ) {
-        let dreamvm_node_substrate::ProcessApplyRequest {
-            generation,
-            target,
-            arguments,
-            caught,
-            ack,
-        } = request;
+        let dreamvm_node_substrate::ProcessApplyRequest {generation, target, arguments, caught, ack} = request;
         if !self.kernel.begin_process_apply(&pid, generation) {
-            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Closed));
+            ack.complete(Err(dreamvm_messaging::ProcessApplyError::Closed));
             return;
         }
-        let (module, function, arity, fun) = match target {
-            dreamvm_node_substrate::ProcessApplyTarget::Mfa { module, function } => {
-                let Some(arity) = u32::try_from(arguments.len()).ok() else {
-                    ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Arguments));
-                    return;
-                };
-                (module, function, arity, None)
+        let task = match self.prepare_same_pid_apply_task(&pid, target, arguments) {
+            Ok(task) => task,
+            Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident) => {
+                self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+                return;
             }
-            dreamvm_node_substrate::ProcessApplyTarget::Fun(fun) => (
-                erly_symbols::Atom::known("dreamvm_native_apply"),
-                erly_symbols::Atom::known("apply"),
-                2,
-                Some(fun),
-            ),
+            Err(failure) => {ack.complete(Err(failure.into_public_error())); return;}
         };
-        let module_index = AtomIndex::pack(module, 0, 0);
-        let Some(activated) = self.acquire_current_dispatch_module(&module_index) else {
-            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Unavailable));
-            return;
-        };
-        let Some(entry) = activated
-            .module()
-            .resolve_exported_function(&function, arity)
-        else {
-            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Unavailable));
-            return;
-        };
-        dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
-            let accounting = self.kernel.process_accounting_context();
-            let _scope = accounting
-                .as_ref()
-                .map(dreamvm_alloc::AccountingContext::enter);
-            let prepared = match fun {
-                Some(fun) => self
-                    .kernel
-                    .prepare_rust_fun_apply_interp(&pid, fun, arguments),
-                None => self.kernel.prepare_rust_apply_interp(&pid, arguments),
-            };
-            let mut interp = match prepared {
-                Ok(interp) => interp,
-                Err(crate::process_kernel::RustApplyAdmissionFailure::Incident) => {
-                    self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
-                    return;
-                }
-                Err(failure) => {
-                    let error = match failure {
-                        crate::process_kernel::RustApplyAdmissionFailure::Closed => {
-                            dreamvm_node_substrate::ProcessApplyError::Closed
-                        }
-                        crate::process_kernel::RustApplyAdmissionFailure::Arguments => {
-                            dreamvm_node_substrate::ProcessApplyError::Arguments
-                        }
-                        crate::process_kernel::RustApplyAdmissionFailure::Resources => {
-                            dreamvm_node_substrate::ProcessApplyError::Resources
-                        }
-                        crate::process_kernel::RustApplyAdmissionFailure::Incident => {
-                            unreachable!()
-                        }
-                    };
-                    ack.complete(Err(error));
-                    return;
-                }
-            };
-            interp.ip = entry;
-            let task = crate::Task::new(pid.clone(), interp, activated);
-            let _ = self
-                .kernel
-                .enter_rust_apply(&pid, task, generation, caught, ack);
-        });
+        let _ = self.kernel.enter_rust_apply(&pid, task, generation, caught, ack);
     }
 
     fn apply_host_apply_mfa(
@@ -15322,6 +15292,7 @@ impl Scheduler {
                 FiberDeliver::TimerAccess(remaining) => Resume::TimerAccess(remaining),
                 FiberDeliver::NodeSnapshot(nodes) => Resume::NodeSnapshot(nodes),
 
+                FiberDeliver::ApplyResult(result) => Resume::ApplyResult(result),
                 FiberDeliver::EvalReturn(term) => Resume::EvalReturn(term),
                 FiberDeliver::EvalRaised {
                     class,
@@ -15456,6 +15427,23 @@ impl Scheduler {
                     self.kernel.with_resident_mut(pid, |proc| {
                         proc.set_fiber_park(FiberPark::Deliver(FiberDeliver::EffectDone));
                     });
+                }
+            }
+            Desire::Apply {target, arguments, caught} => {
+                let entered = match self.prepare_same_pid_apply_task(pid, target, arguments) {
+                    Ok(task) => self.kernel.enter_fiber_apply(pid, task, caught),
+                    Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident) => {
+                        self.terminate_process_immediately(pid, ExitReason::SystemLimit);
+                        return false;
+                    }
+                    Err(failure) => Err(failure.into_public_error()),
+                };
+                match entered {
+                    Ok(()) => return false,
+                    Err(error) => {
+                        self.kernel.with_resident_mut(pid, |process| process.set_fiber_park(
+                            FiberPark::Deliver(FiberDeliver::ApplyResult(Err(error)))));
+                    }
                 }
             }
             Desire::Eval {

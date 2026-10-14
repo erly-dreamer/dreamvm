@@ -12,11 +12,26 @@ pub(crate) struct SelectedSendSideConsumers {
 
 #[cfg(feature = "beam")]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum RustApplyAdmissionFailure {
+pub(crate) enum ProcessApplyAdmissionFailure {
     Closed,
+    Unavailable,
     Arguments,
     Resources,
     Incident,
+}
+
+#[cfg(feature = "beam")]
+impl ProcessApplyAdmissionFailure {
+    pub(crate) fn into_public_error(self) -> dreamvm_messaging::ProcessApplyError {
+        use dreamvm_messaging::ProcessApplyError as Error;
+        match self {
+            Self::Closed => Error::Closed,
+            Self::Unavailable => Error::Unavailable,
+            Self::Arguments => Error::Arguments,
+            Self::Resources => Error::Resources,
+            Self::Incident => unreachable!("a framework incident terminates its original process"),
+        }
+    }
 }
 
 use std::cell::Cell;
@@ -76926,125 +76941,216 @@ impl ProcessKernel {
         self.host_attachments.begin_process_apply(pid, generation)
     }
 
+    /// Borrow the actual original execution home for one unpublished apply bank.
     #[cfg(feature = "beam")]
-    pub(crate) fn prepare_rust_apply_interp(
+    fn with_process_apply_scope(
         &mut self,
         pid: &DreamPid,
-        arguments: Vec<OwnedTerm>,
-    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, RustApplyAdmissionFailure> {
+        action: impl FnOnce(
+            &mut dreamvm_gc::ProcessTermScope<'_>,
+            &dreamvm_term::SchedulerTermLease,
+            RootScope<'_>,
+            RootCountPlan,
+        ) -> Result<
+            dreamvm_interp::ProcessImpl<crate::LatencyPolicy>,
+            ProcessApplyAdmissionFailure,
+        >,
+    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
+    {
         if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
             self.release_runtime_host_gate_for_effect(pid, generation);
         }
-        let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
-            return Err(RustApplyAdmissionFailure::Closed);
-        };
+        if let Some((directory, key)) = self.host_attachments.active_identity(pid) {
+            let (state, residents, native_owner) = self
+                .split_rust_host_gc_owner(pid, directory, RustHostEffectPurpose::Live)
+                .map_err(|_| ProcessApplyAdmissionFailure::Closed)?;
+            let Some(mut lease) = residents
+                .lease_pid(pid)
+                .map_err(|_| ProcessApplyAdmissionFailure::Closed)?
+            else {
+                return Err(ProcessApplyAdmissionFailure::Closed);
+            };
+            let term_lease = state.term_domain_lease();
+            let result = lease
+                .with_rust_host_gc_scope(key, |process, mut heap, mut store| {
+                    process
+                        .prepare_native_process_dictionary()
+                        .map_err(|_| ProcessApplyAdmissionFailure::Resources)?;
+                    let plan = RootCountPlan::rust_host(process);
+                    let roots = RootScope::split_rust_host(
+                        process,
+                        RustHostResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store: store.reborrow(),
+                        },
+                        native_owner.reborrow(),
+                    );
+                    action(&mut heap, term_lease, roots, plan)
+                })
+                .map_err(|_| ProcessApplyAdmissionFailure::Closed)?;
+            lease.finish_parked();
+            result
+        } else {
+            let (state, residents, absence) = self
+                .split_resident_gc_owner(pid)
+                .map_err(|_| ProcessApplyAdmissionFailure::Closed)?;
+            let Some(mut lease) = residents
+                .lease_pid(pid)
+                .map_err(|_| ProcessApplyAdmissionFailure::Closed)?
+            else {
+                return Err(ProcessApplyAdmissionFailure::Closed);
+            };
+            let term_lease = state.term_domain_lease();
+            let result = lease
+                .with_active_beam(|scope| {
+                    let (task, mut heap, store, mut resident) = scope.into_parts();
+                    if !resident.process().flags.is_fiber
+                        || resident.process().pending_trap.is_none()
+                        || task.process_apply_parent.is_some()
+                    {
+                        return Err(ProcessApplyAdmissionFailure::Closed);
+                    }
+                    let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
+                    let plan = RootCountPlan::running(
+                        resident.process(),
+                        &task.interp,
+                        x_extent,
+                        y_extent,
+                        task.parked_fiber_interpreter(),
+                    );
+                    let mut task_roots = task.split_gc_roots();
+                    let roots = RootScope::split_running(
+                        resident.process_mut(),
+                        &mut task_roots,
+                        TaskNativeOwnerAuthority { absence },
+                        x_extent,
+                        y_extent,
+                        BeamResidentRootAuthorities {
+                            state: state.gc_root_authorities(),
+                            store,
+                        },
+                    );
+                    action(&mut heap, term_lease, roots, plan)
+                })
+                .map_err(|_| ProcessApplyAdmissionFailure::Closed)?;
+            lease.finish_parked();
+            result
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_process_apply_interp(
+        &mut self,
+        pid: &DreamPid,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
+    {
+        use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
+        use dreamvm_interp::ProcessImpl;
+        use dreamvm_term::OwnedTermImportBatchPreparationRejection as OwnedFailure;
+        use dreamvm_term::RegionSetFragmentInstallRejection as InstallFailure;
         let atoms = Arc::clone(&self.atom_table);
         let argument_count = arguments.len();
-        let (state, residents, native_owner) = self
-            .split_rust_host_gc_owner(pid, directory, RustHostEffectPurpose::Live)
-            .map_err(|_| RustApplyAdmissionFailure::Closed)?;
-        let Some(mut lease) = residents
-            .lease_pid(pid)
-            .map_err(|_| RustApplyAdmissionFailure::Closed)?
-        else {
-            return Err(RustApplyAdmissionFailure::Closed);
-        };
-        let term_lease = state.term_domain_lease();
-        let transaction = lease
-            .with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
-                use dreamvm_gc::ProcessRegionOwnedTermImportBatchInstallPreparationFailure as ImportFailure;
-                use dreamvm_interp::ProcessImpl;
-                use dreamvm_term::OwnedTermImportBatchPreparationRejection as OwnedFailure;
-                use dreamvm_term::RegionSetFragmentInstallRejection as InstallFailure;
-                process.prepare_native_process_dictionary()
-                    .map_err(|_| RustApplyAdmissionFailure::Resources)?;
-                let mut interp = ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
+        self.with_process_apply_scope(pid, |heap_scope, term_lease, roots, plan| {
+            let mut interp =
+                ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
                     pid.clone(),
-                    &heap_scope,
+                    heap_scope,
                     argument_count,
                 )
-                .ok_or(RustApplyAdmissionFailure::Resources)?;
-                if argument_count != 0 {
-                    let plan = RootCountPlan::rust_host(process);
-                    let authorities = RustHostResidentRootAuthorities {
-                        state: state.gc_root_authorities(),
-                        store: store_roots.reborrow(),
-                    };
-                    let roots = RootScope::split_rust_host(
-                        process, authorities, native_owner.reborrow(),
-                    );
-                    let inventory = RustHostRootInventory::new(roots, plan);
-                    let mut retained_zero_roots = None;
-                    let mut arguments = Some(arguments);
-                    interp
-                        .with_selected_spawn_argument_slots(argument_count, |outputs| {
-                            let installer = heap_scope.prepare_guarded_owned_term_import_batch_install(
+                .ok_or(ProcessApplyAdmissionFailure::Resources)?;
+            if argument_count != 0 {
+                let mut retained_zero_roots = None;
+                let mut arguments = Some(arguments);
+                interp
+                    .with_selected_spawn_argument_slots(argument_count, |outputs| {
+                        let installer = heap_scope
+                            .prepare_guarded_owned_term_import_batch_install(
                                 term_lease,
                                 &mut arguments,
                                 |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                                 outputs,
                                 |admission| {
-                                    let inventory = inventory.admit(admission)?;
+                                    let inventory = crate::root_inventory::RootInventory::admit(
+                                        roots, plan, admission,
+                                    )?;
                                     let (roots, zero_roots) =
                                         inventory.into_process_region_install_parts();
                                     retained_zero_roots = Some(zero_roots);
-                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(
+                                        roots,
+                                    )
                                 },
-                            ).map_err(|failure| match failure {
-                                ImportFailure::Inventory(crate::root_inventory::RootInventoryAdmissionError::Allocation)
+                            )
+                            .map_err(|failure| match failure {
+                                ImportFailure::Inventory(
+                                    crate::root_inventory::RootInventoryAdmissionError::Allocation,
+                                )
                                 | ImportFailure::RootScratchAllocationFailure
                                 | ImportFailure::OwnedTerm(OwnedFailure::Storage) => {
-                                    RustApplyAdmissionFailure::Resources
-                                },
+                                    ProcessApplyAdmissionFailure::Resources
+                                }
                                 ImportFailure::Inventory(
-                                    crate::root_inventory::RootInventoryAdmissionError::Region { .. }
-                                    | crate::root_inventory::RootInventoryAdmissionError::Inventory(_)
+                                    crate::root_inventory::RootInventoryAdmissionError::Region {
+                                        ..
+                                    }
+                                    | crate::root_inventory::RootInventoryAdmissionError::Inventory(
+                                        _,
+                                    ),
                                 )
                                 | ImportFailure::TermDomain(_)
-                                | ImportFailure::OutputArity { .. } => RustApplyAdmissionFailure::Incident,
-                                ImportFailure::OwnedTerm(_) => RustApplyAdmissionFailure::Arguments,
-                            })?;
-                            let commit = installer.install_import_batch().map_err(|failure| {
-                                if failure.retirement_incident {
-                                    RustApplyAdmissionFailure::Incident
-                                } else {
-                                    match failure.rejection {
-                                        InstallFailure::Capacity
-                                        | InstallFailure::YoungBinaryVHeapAccountingOverflow
-                                        | InstallFailure::AllocationFailure => RustApplyAdmissionFailure::Resources,
-                                        InstallFailure::OwnerStorageInvariant
-                                        | InstallFailure::PreparationPanicked
-                                        | InstallFailure::TermDomain(_)
-                                        | InstallFailure::Root { .. }
-                                        | InstallFailure::ExportedRootCountMismatch { .. } => RustApplyAdmissionFailure::Incident,
-                                        InstallFailure::DestinationVmMismatch
-                                        | InstallFailure::SourceVmMismatch
-                                        | InstallFailure::InvalidSource => RustApplyAdmissionFailure::Arguments,
-                                    }
+                                | ImportFailure::OutputArity { .. } => {
+                                    ProcessApplyAdmissionFailure::Incident
+                                }
+                                ImportFailure::OwnedTerm(_) => {
+                                    ProcessApplyAdmissionFailure::Arguments
                                 }
                             })?;
-                            drop(retained_zero_roots);
-                            if commit.retirement_incident {
-                                return Err(RustApplyAdmissionFailure::Incident);
+                        let commit = installer.install_import_batch().map_err(|failure| {
+                            if failure.retirement_incident {
+                                ProcessApplyAdmissionFailure::Incident
+                            } else {
+                                match failure.rejection {
+                                    InstallFailure::Capacity
+                                    | InstallFailure::YoungBinaryVHeapAccountingOverflow
+                                    | InstallFailure::AllocationFailure => {
+                                        ProcessApplyAdmissionFailure::Resources
+                                    }
+                                    InstallFailure::OwnerStorageInvariant
+                                    | InstallFailure::PreparationPanicked
+                                    | InstallFailure::TermDomain(_)
+                                    | InstallFailure::Root { .. }
+                                    | InstallFailure::ExportedRootCountMismatch { .. } => {
+                                        ProcessApplyAdmissionFailure::Incident
+                                    }
+                                    InstallFailure::DestinationVmMismatch
+                                    | InstallFailure::SourceVmMismatch
+                                    | InstallFailure::InvalidSource => {
+                                        ProcessApplyAdmissionFailure::Arguments
+                                    }
+                                }
                             }
-                            Ok(())
-                        })
-                        .ok_or(RustApplyAdmissionFailure::Incident)??;
-                }
-                Ok(interp)
-            })
-            .map_err(|_| RustApplyAdmissionFailure::Closed)?;
-        lease.finish_parked();
-        transaction
+                        })?;
+                        drop(retained_zero_roots);
+                        if commit.retirement_incident {
+                            return Err(ProcessApplyAdmissionFailure::Incident);
+                        }
+                        Ok(())
+                    })
+                    .ok_or(ProcessApplyAdmissionFailure::Incident)??;
+            }
+            Ok(interp)
+        })
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn prepare_rust_fun_apply_interp(
+    pub(crate) fn prepare_process_fun_apply_interp(
         &mut self,
         pid: &DreamPid,
         fun: OwnedTerm,
         arguments: Vec<OwnedTerm>,
-    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, RustApplyAdmissionFailure> {
+    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
+    {
         use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
         use dreamvm_term::{
             OwnedTermImportBatchPreparationRejection as OwnedFailure,
@@ -77062,10 +77168,10 @@ impl ProcessKernel {
             let role_count = arguments
                 .len()
                 .checked_add(1)
-                .ok_or(RustApplyAdmissionFailure::Resources)?;
+                .ok_or(ProcessApplyAdmissionFailure::Resources)?;
             arguments
                 .try_reserve(1)
-                .map_err(|_| RustApplyAdmissionFailure::Resources)?;
+                .map_err(|_| ProcessApplyAdmissionFailure::Resources)?;
             arguments.insert(0, fun.take().expect("original fun source remains owned"));
             recipe = Some(
                 PreparedTermBuildPlan::build(role_count, |builder, roots| {
@@ -77086,45 +77192,21 @@ impl ProcessKernel {
                 .map_err(|failure| match failure {
                     dreamvm_term::RegionSetTermBuildRejection::Allocation
                     | dreamvm_term::RegionSetTermBuildRejection::Capacity => {
-                        RustApplyAdmissionFailure::Resources
+                        ProcessApplyAdmissionFailure::Resources
                     }
-                    _ => RustApplyAdmissionFailure::Incident,
+                    _ => ProcessApplyAdmissionFailure::Incident,
                 })?,
             );
-            if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
-                self.release_runtime_host_gate_for_effect(pid, generation);
-            }
-            let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
-                return Err(RustApplyAdmissionFailure::Closed);
-            };
             let atoms = Arc::clone(&self.atom_table);
-            let (state, residents, native_owner) = self
-                .split_rust_host_gc_owner(pid, directory, RustHostEffectPurpose::Live)
-                .map_err(|_| RustApplyAdmissionFailure::Closed)?;
-            let Some(mut lease) = residents
-                .lease_pid(pid)
-                .map_err(|_| RustApplyAdmissionFailure::Closed)?
-            else {
-                return Err(RustApplyAdmissionFailure::Closed);
-            };
-            let term_lease = state.term_domain_lease();
-            let transaction = lease.with_rust_host_gc_scope(key, |process, mut scope, mut store_roots| {
-            process.prepare_native_process_dictionary()
-                .map_err(|_| RustApplyAdmissionFailure::Resources)?;
+            self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
             let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
-                pid.clone(), &scope, 2).ok_or(RustApplyAdmissionFailure::Resources)?;
-            let plan = RootCountPlan::rust_host(process);
-            let authorities = RustHostResidentRootAuthorities {
-                state: state.gc_root_authorities(), store: store_roots.reborrow(),
-            };
-            let roots = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
-            let inventory = RustHostRootInventory::new(roots, plan);
+                pid.clone(), &scope, 2).ok_or(ProcessApplyAdmissionFailure::Resources)?;
             let mut zero_roots = None;
             let installer = scope.prepare_guarded_owned_term_term_build(
                 term_lease, &mut owned, &mut recipe,
                 |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
                 |admission| {
-                    let inventory = inventory.admit(admission)?;
+                    let inventory = crate::root_inventory::RootInventory::admit(roots, plan, admission)?;
                     let (roots, zero) = inventory.into_process_region_install_parts();
                     zero_roots = Some(zero);
                     Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
@@ -77133,9 +77215,9 @@ impl ProcessKernel {
                 PreparationFailure::Inventory(crate::root_inventory::RootInventoryAdmissionError::Allocation)
                 | PreparationFailure::RootScratchAllocationFailure
                 | PreparationFailure::Build(BuildFailure::OwnedTerm(OwnedFailure::Storage))
-                | PreparationFailure::Build(BuildFailure::Plan(PlanFailure::Allocation)) => RustApplyAdmissionFailure::Resources,
-                PreparationFailure::Build(BuildFailure::OwnedTerm(_)) => RustApplyAdmissionFailure::Arguments,
-                _ => RustApplyAdmissionFailure::Incident,
+                | PreparationFailure::Build(BuildFailure::Plan(PlanFailure::Allocation)) => ProcessApplyAdmissionFailure::Resources,
+                PreparationFailure::Build(BuildFailure::OwnedTerm(_)) => ProcessApplyAdmissionFailure::Arguments,
+                _ => ProcessApplyAdmissionFailure::Incident,
             })?;
             let commit = match installer.install_retaining_recipe() {
                 Ok((commit, source_owned, source_recipe)) => {
@@ -77147,48 +77229,81 @@ impl ProcessKernel {
                     owned = Some(failure.owned);
                     recipe = Some(failure.plan);
                     return Err(if failure.failure.retirement_incident {
-                        RustApplyAdmissionFailure::Incident
+                        ProcessApplyAdmissionFailure::Incident
                     } else {
                         match failure.failure.rejection {
                             InstallFailure::Capacity | InstallFailure::YoungBinaryVHeapAccountingOverflow
-                            | InstallFailure::AllocationFailure => RustApplyAdmissionFailure::Resources,
+                            | InstallFailure::AllocationFailure => ProcessApplyAdmissionFailure::Resources,
                             InstallFailure::DestinationVmMismatch | InstallFailure::SourceVmMismatch
-                            | InstallFailure::InvalidSource => RustApplyAdmissionFailure::Arguments,
-                            _ => RustApplyAdmissionFailure::Incident,
+                            | InstallFailure::InvalidSource => ProcessApplyAdmissionFailure::Arguments,
+                            _ => ProcessApplyAdmissionFailure::Incident,
                         }
                     });
                 }
             };
             let (built, _, _, incident) = commit.into_parts();
-            if incident { return Err(RustApplyAdmissionFailure::Incident); }
+            if incident { return Err(ProcessApplyAdmissionFailure::Incident); }
             let mut pair = scope.nil();
             built.publish_into(&mut pair);
             interp.with_selected_spawn_argument_slots(2, |outputs| {
                 for (ordinal, output) in outputs.iter_mut().enumerate() {
                     if !scope.project_tuple_element_into(pair, ordinal, output)
-                        .map_err(|_| RustApplyAdmissionFailure::Incident)? {
-                        return Err(RustApplyAdmissionFailure::Incident);
+                        .map_err(|_| ProcessApplyAdmissionFailure::Incident)? {
+                        return Err(ProcessApplyAdmissionFailure::Incident);
                     }
                 }
                 Ok(())
-            }).ok_or(RustApplyAdmissionFailure::Incident)??;
+            }).ok_or(ProcessApplyAdmissionFailure::Incident)??;
             drop(zero_roots);
             interp.prepare_native_fun_apply_entry();
             Ok(interp)
-        }).map_err(|_| RustApplyAdmissionFailure::Closed)?;
-            lease.finish_parked();
-            transaction
+        })
         })();
         let recipe_incident = retire_selected_device_apply_attempt(&mut owned, &mut recipe);
         let fun_incident = retire_selected_send_values(fun);
         if let Some(incident) = fun_incident {
             crate::host_attachment::retire_panic_contained(incident);
-            return Err(RustApplyAdmissionFailure::Incident);
+            return Err(ProcessApplyAdmissionFailure::Incident);
         }
         if recipe_incident {
-            return Err(RustApplyAdmissionFailure::Incident);
+            return Err(ProcessApplyAdmissionFailure::Incident);
         }
         transaction
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn enter_fiber_apply(
+        &mut self,
+        pid: &DreamPid,
+        task: crate::Task<crate::LatencyPolicy>,
+        caught: bool,
+    ) -> Result<(), dreamvm_messaging::ProcessApplyError> {
+        let mut task_storage = Vec::new();
+        let mut parent_storage = Vec::new();
+        if task_storage.try_reserve_exact(1).is_err()
+            || parent_storage.try_reserve_exact(1).is_err()
+            || task_storage.capacity() != 1
+            || parent_storage.capacity() != 1
+        {
+            return Err(dreamvm_messaging::ProcessApplyError::Resources);
+        }
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .map_err(|_| dreamvm_messaging::ProcessApplyError::Resources)?
+        else {
+            return Err(dreamvm_messaging::ProcessApplyError::Closed);
+        };
+        if !lease.process().flags.is_fiber
+            || lease.process().pending_trap.is_none()
+            || lease.execution_kind() != ResidentExecutionKind::Beam
+        {
+            lease.finish_parked();
+            return Err(dreamvm_messaging::ProcessApplyError::Closed);
+        }
+        lease.enter_fiber_apply(task, task_storage, parent_storage, caught);
+        assert!(lease.finish_queued(false));
+        Ok(())
     }
 
     #[cfg(feature = "beam")]
@@ -77256,7 +77371,16 @@ impl ProcessKernel {
         if !matches!(ready, Ok(Some(true))) {
             return false;
         }
-        if !self.host_attachments.reserve_apply_restore() {
+        let rust_parent = matches!(
+            self.residents.with_beam_task(pid, |task| {
+                task.process_apply_parent
+                    .as_ref()
+                    .and_then(|parent| parent[0].rust_home_key())
+                    .is_some()
+            }),
+            Ok(Some(true))
+        );
+        if rust_parent && !self.host_attachments.reserve_apply_restore() {
             if let Ok(Some(mut lease)) = self.residents.lease_pid(pid) {
                 lease.process_mut().status = ProcessStatus::Runnable;
                 assert!(lease.finish_queued(false));
@@ -77270,24 +77394,41 @@ impl ProcessKernel {
         else {
             return false;
         };
-        let (mut task, mut parent) = lease.leave_rust_apply();
-        lease
-            .process_mut()
-            .restore_native_process_dictionary(task.interp.take_process_dictionary_for_home());
-        let crate::task::ProcessApplyHome::Rust { home, ack, .. } = parent.home else {
-            unreachable!("the Rust home restore only consumes its original host")
-        };
-        self.host_attachments.restore_after_apply(home);
-        lease.finish_parked();
-        let result = parent
-            .result
-            .take()
-            .expect("one completed child owns one terminal");
-        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(task)))
-        {
-            crate::host_attachment::retire_panic_contained(incident);
+        if rust_parent {
+            let (mut task, mut parent) = lease.leave_rust_apply();
+            lease
+                .process_mut()
+                .restore_native_process_dictionary(task.interp.take_process_dictionary_for_home());
+            let crate::task::ProcessApplyHome::Rust { home, ack, .. } = parent.home else {
+                unreachable!("the Rust home restore only consumes its original host")
+            };
+            self.host_attachments.restore_after_apply(home);
+            lease.finish_parked();
+            let result = parent
+                .result
+                .take()
+                .expect("one completed child owns one terminal");
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(task)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            ack.complete(result);
+        } else {
+            let (task, result) = lease.leave_fiber_apply();
+            lease
+                .process_mut()
+                .set_fiber_park(dreamvm_process::FiberPark::Deliver(
+                    dreamvm_process::FiberDeliver::ApplyResult(result),
+                ));
+            lease.finish_parked();
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(task)))
+            {
+                crate::host_attachment::retire_panic_contained(incident);
+            }
+            assert!(self.publish_pending_trap(pid));
         }
-        ack.complete(result);
         true
     }
 
@@ -97017,6 +97158,13 @@ impl ProcessKernel {
                         Desire::TrapSignal { .. } => {
                             let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
                             fiber.resume = Resume::EffectSignalUnsupported;
+                            NativeFiberPark::Ready
+                        }
+                        Desire::Apply { .. } => {
+                            let fiber = self.fibers.get_mut(&pid).expect("pending fiber exists");
+                            fiber.resume = Resume::ApplyResult(Err(
+                                dreamvm_messaging::ProcessApplyError::Unavailable,
+                            ));
                             NativeFiberPark::Ready
                         }
                         Desire::Eval { .. } => {
