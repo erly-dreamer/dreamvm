@@ -102,12 +102,30 @@ reply. Later membership deltas use the same bounded delivery decoder and select
 their group value as a same-backing child owner. No PG-specific mailbox or
 message authority exists beside the process mailbox.
 
+## Process-owned application producer
+
+`Fiber::apply` and `apply_caught` record the same detached target and argument
+vocabulary as external native homes, then cooperatively suspend. The fun
+counterparts use the same request with an owned fun target. `Resume::ApplyResult`
+returns the common detached result after the scheduler restores the actual
+original boot task and coroutine. This producer grants no heap borrow, callable
+resolver or alternate acknowledgement authority. Isolated `eval` is unchanged.
+
+The scheduler consumer remains a coordinated checkpoint dependency. Activation
+requires complete roots for the parked boot bank, original-thread poll and drop,
+explicit migration exclusion while applied BEAM uses ordinary trap routing,
+and native-only refusal without placeholder BEAM execution. This producer
+does not remove the permanently retained boot bank for a Rust-only fiber
+workload or establish density completion.
+
 ## Body API
 
 `Fiber` currently provides:
 
 - `recv`, `try_recv`, `recv_timeout`, and `recv_refs`;
 - `sleep`;
+- `apply`, `apply_caught`, `apply_fun`, and `apply_fun_caught` through the
+  coordinated process-owned application consumer;
 - a cached `self_pid` query;
 - fire-and-forget `send` to local or remote pids, local registered names, and
   local or remote `{Name, Node}`, `global`, and `via` destinations;

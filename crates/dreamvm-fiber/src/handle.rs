@@ -21,6 +21,7 @@
 //! [`read_timer`](Fiber::read_timer), [`cancel_timer`](Fiber::cancel_timer),
 //! [`call`](Fiber::call), [`multi_call`](Fiber::multi_call),
 //! [`monitor_nodes`](Fiber::monitor_nodes), [`trap_signal`](Fiber::trap_signal),
+//! [`apply`](Fiber::apply), [`apply_fun`](Fiber::apply_fun),
 //! [`eval`](Fiber::eval), and
 //! [`pg_monitor`](Fiber::pg_monitor).
 //!
@@ -36,11 +37,11 @@
 
 use corosensei::Yielder;
 
-use dreamvm_messaging::SelectedDeliveryProgress;
 use dreamvm_messaging::{
     Delivery, Dest, IntoDest, KernelMask, ProcessEffectError, ProcessMonitor, ReplyTo, Request,
     Sig, classify, classify_scoped,
 };
+use dreamvm_messaging::{ProcessApplyResult, ProcessApplyTarget, SelectedDeliveryProgress};
 use dreamvm_nif::imports::{
     BeamImportRegistration, FiberImportHost, ImportError, raised_import_error,
 };
@@ -1216,6 +1217,100 @@ impl<'y> Fiber<'y> {
             }
             Resume::EffectSignalUnsupported => Err(ProcessEffectError::SignalUnsupported),
             other => unreachable!("trap_signal resumed with {other:?}"),
+        }
+    }
+
+    /// Enter a loaded exported BEAM function as this process.
+    ///
+    /// The call shares this pid, mailbox, dictionary and group leader. The
+    /// fiber parks cooperatively while BEAM runs and resumes on its original
+    /// scheduler thread with an independently owned result. An uncaught
+    /// exception terminates this process; use [`Self::apply_caught`] to inspect
+    /// it and continue. [`Self::eval`] remains a separate isolated operation.
+    ///
+    /// # Errors
+    ///
+    /// Reports unavailable loaded targets or runtime, argument or storage
+    /// refusal, or a closed process. Admission errors preserve the caller.
+    pub fn apply(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+    ) -> ProcessApplyResult {
+        self.apply_owned(
+            ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            false,
+        )
+    }
+
+    /// Enter a loaded BEAM function and return exceptions to this fiber.
+    ///
+    /// Exceptions preserve their exact class, reason and BEAM stacktrace.
+    /// The original mailbox and dictionary survive return or exception.
+    ///
+    /// # Errors
+    ///
+    /// Returns a caught exception or the admission errors from [`Self::apply`].
+    pub fn apply_caught(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+    ) -> ProcessApplyResult {
+        self.apply_owned(
+            ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            true,
+        )
+    }
+
+    /// Invoke an owned BEAM fun under this process's original identity.
+    ///
+    /// The callable target must already be loaded. This parks the fiber and
+    /// resumes on its original scheduler thread with the same process state.
+    /// An uncaught exception terminates the process and destroys the original
+    /// parked coroutine on that thread, as does process or VM shutdown.
+    ///
+    /// # Errors
+    ///
+    /// Reports the admission errors from [`Self::apply`]. Invalid funs and
+    /// argument counts follow ordinary BEAM exception behavior.
+    pub fn apply_fun(&mut self, fun: OwnedTerm, arguments: Vec<OwnedTerm>) -> ProcessApplyResult {
+        self.apply_owned(ProcessApplyTarget::Fun(fun), arguments, false)
+    }
+
+    /// Invoke an owned BEAM fun and return exceptions to this fiber.
+    ///
+    /// The exception retains its exact class, reason and BEAM stacktrace.
+    ///
+    /// # Errors
+    ///
+    /// Returns a caught exception or the admission errors from [`Self::apply_fun`].
+    pub fn apply_fun_caught(
+        &mut self,
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+    ) -> ProcessApplyResult {
+        self.apply_owned(ProcessApplyTarget::Fun(fun), arguments, true)
+    }
+
+    fn apply_owned(
+        &mut self,
+        target: ProcessApplyTarget,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+    ) -> ProcessApplyResult {
+        channel::record_desire(Desire::Apply {
+            target,
+            arguments,
+            caught,
+        });
+        self.yielder.suspend(());
+        match channel::take_resume() {
+            Resume::ApplyResult(result) => result,
+            _ => unreachable!("fiber apply resumes with its original application terminal"),
         }
     }
 

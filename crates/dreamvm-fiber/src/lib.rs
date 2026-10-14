@@ -105,6 +105,7 @@ pub mod handle;
 pub mod registry;
 
 pub use channel::{Desire, Resume, TimerDeadline};
+pub use dreamvm_messaging::ProcessApplyError;
 
 pub use future::{DEFAULT_STACK_BYTES, FiberBuild, FiberFuture, TestCoroutine};
 #[doc(hidden)]

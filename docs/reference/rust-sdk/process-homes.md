@@ -222,6 +222,17 @@ coroutine so the scheduler can run another process. Ordinary blocking I/O,
 scheduler thread. Put blocking work in a thread process and async work in an
 async process.
 
+Use `fiber.apply(module, function, owned_arguments)` to enter a loaded exported
+BEAM function under the fiber's pid, mailbox, dictionary and group leader.
+`apply_fun` accepts an owned local or external fun through the same operation.
+Both park cooperatively and return an owned result on the original scheduler
+thread. The `apply_caught` and `apply_fun_caught` counterparts return an exact
+exception class, reason and BEAM stacktrace. An uncaught exception or shutdown
+terminates the process and destroys its parked coroutine on that thread.
+Initial targets must already be loaded; a runtime without BEAM execution
+returns `ProcessApplyError::Unavailable`. Admission errors preserve the caller.
+`eval` remains an explicitly isolated operation with a separate process.
+
 Fibers are experimental. A fiber stays on the scheduler thread that first
 polls it and has a finite stack, which defaults to 1 MiB. Size the stack for
 recursion and large frames, and keep values that cross a fiber wait owned.

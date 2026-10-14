@@ -11,7 +11,7 @@
 
 use std::cell::RefCell;
 
-use dreamvm_messaging::{ReplyScope, Sig};
+use dreamvm_messaging::{ProcessApplyResult, ProcessApplyTarget, ReplyScope, Sig};
 use dreamvm_nif::ExceptionClass;
 
 use dreamvm_nif::SelectedEncodeRecipe;
@@ -102,6 +102,8 @@ pub enum Resume {
     EvalTimedOut,
     /// This runtime has no BEAM engine in which to run the requested MFA.
     EvalUnavailable,
+    /// Detached application terminal, published after original fiber restoration.
+    ApplyResult(ProcessApplyResult),
     /// A `self_pid` query resolved: the fiber's own pid, which the poller knows
     /// (it polls by pid). Cached on the `Fiber` after the first query.
     SelfPid(Pid),
@@ -197,6 +199,15 @@ pub enum Desire {
     TrapSignal {
         /// The signal to route to this process.
         signal: Sig,
+    },
+    /// Enter interpreted BEAM under this fiber's original process identity.
+    Apply {
+        /// Loaded MFA or owned fun, resolved by ordinary interpreter dispatch.
+        target: ProcessApplyTarget,
+        /// Detached arguments retained through admission and suspension.
+        arguments: Vec<OwnedTerm>,
+        /// Whether an exception returns to this original continuation.
+        caught: bool,
     },
     /// Run an MFA in a crash-isolated transient BEAM process.
     Eval {
