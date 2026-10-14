@@ -98,6 +98,13 @@ the same owner, while independent constructors create independent accounts.
 Supplied atom storage retains its allocation origin. These joins neither certify
 complete allocation coverage nor activate a supported memory query.
 
+Terminal cleanup backing retains its original allocation handle through
+preparation, containment and source inverse storage. Restoration admits new
+backing under the destination context. The existing allocator provider charges
+and releases the same requested bytes directly when globally qualified;
+uninstalled embedders keep its ordinary global allocation path. Cleanup
+reservation, ownership, retry and retirement semantics are unchanged.
+
 The original Port Home serves prim_inet async accept control without a
 provider-TLS lookup. It admits the response, listener operation, canonical
 child Port and derived empty locator before polling the captured host runtime.

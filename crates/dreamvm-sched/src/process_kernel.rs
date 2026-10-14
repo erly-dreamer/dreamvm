@@ -8298,7 +8298,8 @@ pub(crate) struct PreparedResidentTerminalRecord {
 
 /// One fallibly admitted cleanup cohort, moved unchanged through terminal retries.
 pub(crate) struct PreparedResidentTerminalCleanupOwner {
-    storage: Vec<PreparedResidentTerminalCleanup>,
+    storage:
+        allocator_api2::vec::Vec<PreparedResidentTerminalCleanup, dreamvm_alloc::OriginAllocator>,
 }
 
 /// Preadmitted empty cleanup storage, before any terminal owns its fields.
@@ -8375,7 +8376,7 @@ impl PreparedResidentTerminalCleanupOwner {
         if REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)) {
             return Err(ResidentTerminalPrepareError::CleanupAllocation);
         }
-        let mut storage = Vec::new();
+        let mut storage = allocator_api2::vec::Vec::new_in(dreamvm_alloc::capture_allocator());
         storage
             .try_reserve_exact(1)
             .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
@@ -13047,7 +13048,8 @@ pub(crate) struct PreparedTerminalOwnerForward {
 }
 #[cfg(feature = "beam")]
 pub(crate) struct PreparedTerminalOwnerInverse {
-    values: Vec<PreparedResidentTerminalCleanup>,
+    values:
+        allocator_api2::vec::Vec<PreparedResidentTerminalCleanup, dreamvm_alloc::OriginAllocator>,
     inverse: Vec<PreparedTerminalStateInverse>,
 }
 #[cfg(feature = "beam")]
@@ -13338,7 +13340,7 @@ impl PreparedTerminalOwnerFlight {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<PreparedTerminalOwnerInverse, TerminalTransferRefusal> {
-        let mut values = Vec::new();
+        let mut values = allocator_api2::vec::Vec::new_in(dreamvm_alloc::capture_allocator());
         values
             .try_reserve_exact(self.values.capacity())
             .map_err(|_| TerminalTransferRefusal::Allocation)?;
@@ -14096,7 +14098,10 @@ impl PreparedResidentTerminalRecord {
 impl PreparedResidentTerminalCleanupOwner {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { storage } = self;
-        let _: &Vec<PreparedResidentTerminalCleanup> = storage;
+        let _: &allocator_api2::vec::Vec<
+            PreparedResidentTerminalCleanup,
+            dreamvm_alloc::OriginAllocator,
+        > = storage;
         let _: fn(&PreparedResidentTerminalCleanup) =
             PreparedResidentTerminalCleanup::assert_detached_terminal_field_contract;
     }
