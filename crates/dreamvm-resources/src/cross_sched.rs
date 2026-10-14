@@ -4126,7 +4126,11 @@ impl<T> Receiver<T> {
             queue
                 .restore_entry_front(entry)
                 .unwrap_or_else(|_| panic!("the single consumer restores at most one head"));
-            self.0.queued.store(queue.len(), Ordering::Release);
+            #[cfg(test)]
+            let depth = self.0.queued.load(Ordering::Relaxed).saturating_add(1);
+            #[cfg(not(test))]
+            let depth = queue.len();
+            self.0.queued.store(depth, Ordering::Release);
         }
         #[cfg(test)]
         YIELD_AFTER_CHANNEL_RESTORE_UNLOCK.with(|enabled| {

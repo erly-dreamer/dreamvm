@@ -19,6 +19,7 @@ impl<T> ChannelQueue<T> {
     pub(super) fn commit_prepared(&mut self, batch: PreparedOwnedBatch<T>) {
         self.pending.commit_prepared(batch);
     }
+    #[inline]
     pub(super) fn take_front(&mut self) -> Option<T> {
         if let Some(prefix) = self.prefix.as_mut()
             && !prefix.is_empty()
@@ -56,12 +57,6 @@ impl<T> ChannelQueue<T> {
         } else {
             self.pending.restore_entry_front(entry)
         }
-    }
-    pub(super) fn len(&self) -> usize {
-        self.prefix
-            .as_ref()
-            .map_or(0, OwnedBatchDrain::len)
-            .saturating_add(self.pending.len())
     }
     pub(super) fn drain(&mut self) -> ChannelDrain<T> {
         ChannelDrain {
