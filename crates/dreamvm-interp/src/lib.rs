@@ -9157,7 +9157,7 @@ pub struct ResidentPortSettlementRequest {
     _retained_owner: ExecutionModuleDispatchBorrow,
     argument_count: usize,
     callee: (erly_symbols::Atom, erly_symbols::Atom),
-    recipe: Option<ResidentPortCallRecipe>,
+    recipe: Box<Option<ResidentPortCallRecipe>>,
     _thread_bound: core::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -9318,7 +9318,7 @@ impl ResidentPortSettlementRequest {
     #[doc(hidden)]
     pub fn restore_recipe(mut self, recipe: ResidentPortCallRecipe) -> Self {
         assert!(self.recipe.is_none());
-        self.recipe = Some(recipe);
+        *self.recipe = Some(recipe);
         self
     }
 
@@ -34791,7 +34791,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             _retained_owner: owner,
             argument_count,
             callee,
-            recipe: Some(recipe),
+            recipe: Box::new(Some(recipe)),
             _thread_bound: core::marker::PhantomData,
         })
     }
@@ -96332,7 +96332,7 @@ pub(crate) struct ResidentPortSettlementRequestOwnerFlight {
     _retained_owner: ExecutionModuleDispatchBorrow,
     argument_count: usize,
     callee: (erly_symbols::Atom, erly_symbols::Atom),
-    recipe: Option<ResidentPortCallRecipe>,
+    recipe: Box<Option<ResidentPortCallRecipe>>,
     _thread_bound: (),
 }
 impl crate::resident_owner_transfer::Custody for ResidentPortSettlementRequest {
