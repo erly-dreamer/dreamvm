@@ -258,7 +258,7 @@ impl CountersAllocation {
         };
         let homes = if homes > 1 { homes } else { 0 };
         let mut stripes = Vec::new();
-        let stripe_count = size.checked_mul(homes).unwrap_or(usize::MAX);
+        let stripe_count = size.saturating_mul(homes);
         stripes.try_reserve_exact(stripe_count)?;
         stripes.resize_with(stripe_count, || CounterStripe(AtomicI64::new(0)));
         let reference = recovery
