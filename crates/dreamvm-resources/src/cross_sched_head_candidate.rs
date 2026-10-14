@@ -20,19 +20,21 @@ impl<T> ChannelQueue<T> {
         self.pending.commit_prepared(batch);
     }
     pub(super) fn take_front(&mut self) -> Option<T> {
-        let mut prefix = match self.prefix.take() {
-            Some(prefix) if !prefix.is_empty() => prefix,
-            _ => self.pending.drain(),
-        };
+        if self.prefix.as_ref().is_none_or(OwnedBatchDrain::is_empty) {
+            self.prefix = Some(self.pending.drain());
+        }
+        let prefix = self.prefix.as_mut().expect("a channel head owns its drain");
         let front = prefix.next();
         if prefix.is_empty() {
             // Recycle exhausted ordinary backing when no newer publication
             // occupies the pending queue. A rejected empty drain owns no T.
+            let prefix = self
+                .prefix
+                .take()
+                .expect("the exhausted prefix remains owned");
             if let Err(prefix) = self.pending.restore_front(prefix) {
                 self.prefix = Some(prefix);
             }
-        } else {
-            self.prefix = Some(prefix);
         }
         front
     }

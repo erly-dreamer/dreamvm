@@ -166,4 +166,121 @@ fn layout_census() {
         std::mem::size_of::<OwnedBatchQueue<u64>>(),
         std::mem::size_of::<OwnedBatchDrain<u64>>()
     );
+    println!(
+        "signal_bytes={} signal_channel_bytes={} signal_channel_drain_bytes={}",
+        std::mem::size_of::<CrossSchedSignal>(),
+        std::mem::size_of::<ChannelInner<CrossSchedSignal>>(),
+        std::mem::size_of_val(&Channel::<CrossSchedSignal>::new().1.drain_owned())
+    );
+}
+
+#[test]
+#[ignore = "fixed-work release actual scheduler signal carriers"]
+fn signal_fixed_work() {
+    let depth: u64 = std::env::var("DREAM_CHANNEL_DEPTH")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let rounds: u64 = std::env::var("DREAM_CHANNEL_ROUNDS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let threads: usize = std::env::var("DREAM_CHANNEL_THREADS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let kind = std::env::var("DREAM_CHANNEL_KIND").unwrap();
+    let cpus: Vec<usize> = std::env::var("DREAM_CHANNEL_CPUS")
+        .unwrap()
+        .split(',')
+        .map(|s| s.parse().unwrap())
+        .collect();
+    assert!(depth > 0 && rounds > 0 && matches!(threads, 1 | 4));
+    assert_eq!(cpus.len(), threads);
+    assert!(
+        cpus.iter()
+            .enumerate()
+            .all(|(index, cpu)| !cpus[..index].contains(cpu))
+    );
+    assert!(matches!(
+        kind.as_str(),
+        "ordinary" | "prepared" | "refusal" | "drain"
+    ));
+    let entries = depth.checked_mul(rounds).unwrap();
+    let expected = entries.checked_mul(entries - 1).unwrap() / 2;
+    let total = expected.checked_mul(threads as u64).unwrap();
+    let start = Barrier::new(threads);
+    std::thread::scope(|scope| {
+        let mut owners = Vec::new();
+        for index in 0..threads {
+            let cpus = &cpus;
+            let kind = &kind;
+            let start = &start;
+            owners.push(scope.spawn(move || {
+                pin(cpus[index]);
+                let domain = dreamvm_term::VmIdentityDomain::new();
+                let target = domain.mint_pid(1, 0).unwrap();
+                let from = domain.mint_pid(2, 0).unwrap();
+                let (sender, receiver) = Channel::new();
+                let mut digest = 0;
+                start.wait();
+                for round in 0..rounds {
+                    for id in round * depth..(round + 1) * depth {
+                        let signal = CrossSchedSignal::Unlink {
+                            target: target.clone(),
+                            from: from.clone(),
+                            id,
+                        };
+                        if kind == "prepared" {
+                            let mut batch = PreparedOwnedBatch::try_with_capacity(1).unwrap();
+                            batch.push_prepared(signal);
+                            assert!(sender.commit_prepared(batch).is_ok());
+                        } else {
+                            sender.send(signal);
+                        }
+                    }
+                    let mut full = (kind == "drain").then(|| receiver.drain_owned());
+                    for expected in round * depth..(round + 1) * depth {
+                        let signal = if let Some(full) = full.as_mut() {
+                            full.next().unwrap()
+                        } else {
+                            black_box(&receiver).take_front().unwrap()
+                        };
+                        if kind == "refusal" {
+                            receiver.restore_front(signal);
+                            let signal = receiver.take_front().unwrap();
+                            assert_signal(signal, expected, &target, &from);
+                        } else {
+                            assert_signal(signal, expected, &target, &from);
+                        }
+                        digest += expected;
+                    }
+                    assert!(full.as_mut().is_none_or(|full| full.next().is_none()));
+                    assert!(receiver.is_empty());
+                }
+                assert_eq!(digest, expected);
+                digest
+            }));
+        }
+        let digest: u64 = owners.into_iter().map(|owner| owner.join().unwrap()).sum();
+        assert_eq!(digest, total);
+        println!(
+            "kind={kind} depth={depth} rounds={rounds} threads={threads} signal_bytes={} work_digest={digest}",
+            std::mem::size_of::<CrossSchedSignal>()
+        );
+    });
+}
+
+fn assert_signal(signal: CrossSchedSignal, expected: u64, target: &Pid, from: &Pid) {
+    let CrossSchedSignal::Unlink {
+        target: actual_target,
+        from: actual_from,
+        id,
+    } = signal
+    else {
+        panic!("original unlink carrier");
+    };
+    assert_eq!(id, expected);
+    assert_eq!(&actual_target, target);
+    assert_eq!(&actual_from, from);
 }
