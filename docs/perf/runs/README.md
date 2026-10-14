@@ -41,6 +41,7 @@ in [`../experiments/`](../experiments/README.md).
 - [Cold-slot headroom in a compiler rebuild, 2026-10-14](cold-slot-headroom-compiler-2026-10-14.md)
 
 - [Compiler construction refusals, 2026-10-14](compiler-construction-census-2026-10-14.md)
+- [Native VM clock reader and writer qualification: 2026-10-14](timer-native-clock-2026-10-14.md)
 
 - [Rooted semantic pairs: complete ETF comparison, 2026-10-14](rooted-semantic-slices-2026-10-14.md)
 

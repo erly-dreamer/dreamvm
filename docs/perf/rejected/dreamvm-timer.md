@@ -74,3 +74,31 @@ matched rows. Timer F3 remains genuine and open, not backlogged or dismissed.
 
 [Full comparison](../runs/timer-sparse-map-rebuild-2026-10-14.md) and its packet
 retain the three independently frozen comparisons and allocation evidence.
+
+
+## Split native sampling with the original exclusive reader mutex
+
+- **Idea:** Sample only monotonic time for observations/admission/deadline
+  reads and not-due polls, retaining the existing mutex for every reader.
+- **Verdict:** superseded by the combined shared-reader clock. Do not claim
+  unused-wall removal alone uniformly improves concurrent readers.
+- **Evidence:** 2026-10-14, default-feature release owning VmClock driver,
+  fixed one/four sibling readers, seven alternating A/A then seven A/B pairs.
+  The extended four-reader wait4 comparison uses1000000 iterations per worker,
+  pinned independently to CPUs2/3/4/5. Multi-mode deadline CPU +23.922%
+  (A/A +0.380%); single-mode observation CPU +19.846% (A/A +0.212%).
+  Other shared rows disagree between repetitions/providers; no universal
+  slowdown is inferred. User-cycle profiles attribute69.45% of baseline and
+  67.63% of candidate samples to mutex contention. The later current-code
+  three-way comparison isolates read locking and sampling separately; the
+  complete read-lock/split candidate removes the selected mutex bottleneck.
+  Single-reader sampling gains do not qualify the exclusive-reader peer.
+- **Source:** Historical labels `perf/timer-native-sampling/pinned-baseline`
+  and `pinned-unix-candidate` resolve through the frozen source inventory.
+  The source is retained in history; production has one RwLock owner.
+- **Reopen when:** A concrete exclusive-reader design avoids these contention
+  costs and wins matched reader/writer controls against then-current production.
+
+[Clock qualification](../runs/timer-native-clock-2026-10-14.md) retains the
+attribution and final decision. This rejection closes no separate finding;
+unused wall sampling is removed by the accepted combined clock.
