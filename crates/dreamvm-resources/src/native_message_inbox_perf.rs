@@ -227,7 +227,7 @@ fn allocation_census() {
     let pid = domain.mint_pid(1, 0).unwrap();
     let other = domain.mint_pid(2, 0).unwrap();
     for lane in ["pid", "registered"] {
-        for depth in [1, 64, 4096] {
+        for depth in [1_usize, 64, 4096] {
             for selected in [0, depth.div_ceil(2), depth] {
                 let inbox = NativeMessageInbox::new();
                 populate(&inbox, lane, depth, selected, &pid, &other);
