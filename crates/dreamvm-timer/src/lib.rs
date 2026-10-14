@@ -42,6 +42,10 @@ use dreamvm_term::{OwnedTerm, Pid};
 use dreamvm_term::{Ref, VmIdentityDomain};
 use erly_symbols::Atom;
 
+// The wheel keeps the standard randomized hash policy for canonical refs.
+type TimerEntries = HashMap<Ref, LiveTimer, std::collections::hash_map::RandomState>;
+type TimerMapReserveError = std::collections::TryReserveError;
+
 /// What the process runtime should do when a timer expires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryKind {
@@ -437,7 +441,7 @@ pub struct TimerWheel {
     /// Min-heap of `(deadline, seq, ref)`, soonest deadline on top.
     heap: BinaryHeap<Reverse<HeapSlot>>,
     /// Live timers keyed by ref. Absence from this map means cancelled/fired.
-    entries: HashMap<Ref, LiveTimer>,
+    entries: TimerEntries,
     /// Monotone insertion counter; FIFO tiebreak among equal deadlines.
     seq: u64,
     /// VM authority that mints every fresh Internal timer reference.
@@ -500,7 +504,7 @@ impl TimerWheel {
             retirement_owner,
         } = self;
         let _: &BinaryHeap<Reverse<HeapSlot>> = heap;
-        let _: &HashMap<Ref, LiveTimer> = entries;
+        let _: &TimerEntries = entries;
         let _: &u64 = seq;
         let _: &VmIdentityDomain = identity_domain;
         let _: &Option<u16> = arming_home;
@@ -515,7 +519,7 @@ impl TimerWheel {
     pub fn new_in_domain(identity_domain: VmIdentityDomain) -> Self {
         Self {
             heap: BinaryHeap::new(),
-            entries: HashMap::new(),
+            entries: TimerEntries::with_hasher(std::collections::hash_map::RandomState::new()),
             seq: 0,
             identity_domain,
             arming_home: None,
@@ -787,10 +791,7 @@ impl TimerWheel {
 
     fn compact_stale_slots_with(
         &mut self,
-        reserve_entries: impl FnOnce(
-            &mut HashMap<Ref, LiveTimer>,
-            usize,
-        ) -> Result<(), std::collections::TryReserveError>,
+        reserve_entries: impl FnOnce(&mut TimerEntries, usize) -> Result<(), TimerMapReserveError>,
         reserve_heap: impl FnOnce(
             &mut BinaryHeap<Reverse<HeapSlot>>,
             usize,
@@ -801,7 +802,7 @@ impl TimerWheel {
                 clippy::mutable_key_type,
                 reason = "Ref hashes immutable normalized IDs; VM lifecycle publication does not change timer keys"
             )]
-            let mut entries = HashMap::with_hasher(self.entries.hasher().clone());
+            let mut entries = TimerEntries::with_hasher(self.entries.hasher().clone());
             if reserve_entries(&mut entries, self.entries.len()).is_err() {
                 return;
             }

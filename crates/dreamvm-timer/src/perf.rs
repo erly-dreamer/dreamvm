@@ -349,3 +349,89 @@ fn sparse_rebuild_moves_resource_payload_without_retirement() {
     drop(carried.unwrap());
     assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+#[ignore = "fixed-work current whole timer expiry lifecycle"]
+fn expiry_fixed_work() {
+    let count = std::env::var("DREAM_TIMER_COUNT").map_or(32, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_TIMER_ITERS").map_or(1000, |v| v.parse::<usize>().unwrap());
+    let case = std::env::var("DREAM_TIMER_CASE").unwrap_or_else(|_| "live".into());
+    assert!(count > 0 && iterations > 0);
+    let mut wheel = TimerWheel::new_in_domain(VmIdentityDomain::new());
+    let resident = wheel.identity_domain.mint_pid(1, 0).unwrap();
+    let mut references = Vec::with_capacity(count);
+    let changed = count / 4;
+    let mut digest = 0;
+    for _ in 0..iterations {
+        references.clear();
+        for _ in 0..count {
+            references.push(wheel.start_selected_resident_deadline(
+                1000,
+                resident.clone(),
+                DeliveryKind::FiberWake,
+            ));
+        }
+        match case.as_str() {
+            "live" => {}
+            "cancelled" => {
+                for reference in &references[..changed] {
+                    assert_eq!(wheel.read(reference, 0), Some(1000));
+                    assert_eq!(wheel.cancel(reference, 0), Some(1000));
+                }
+            }
+            "replaced" => {
+                for reference in &references[..changed] {
+                    wheel.reserve_selected_insertion().unwrap();
+                    wheel
+                        .commit_selected_resident_deadline(
+                            reference.clone(),
+                            1000,
+                            resident.clone(),
+                            DeliveryKind::AwaitTimeout,
+                        )
+                        .unwrap();
+                }
+            }
+            _ => panic!("unknown expiry workload {case}"),
+        }
+        assert!(wheel.take_next_expired(999).is_none());
+        let mut check = |reference: &Ref, kind| {
+            let fired = wheel.take_next_expired(1000).unwrap();
+            assert_eq!(&fired.timer_ref, reference);
+            assert_eq!(
+                fired.destination,
+                SelectedTimerDestination::Pid(resident.clone())
+            );
+            assert_eq!(fired.kind, kind);
+            assert!(fired.payload.is_none());
+            drop(std::hint::black_box(fired));
+            digest += 1;
+        };
+        let start = if case == "live" { 0 } else { changed };
+        for reference in &references[start..] {
+            check(reference, DeliveryKind::FiberWake);
+        }
+        if case == "replaced" {
+            for reference in &references[..changed] {
+                check(reference, DeliveryKind::AwaitTimeout);
+            }
+        }
+        assert!(wheel.take_next_expired(1000).is_none());
+        assert!(wheel.entries.is_empty());
+    }
+    assert_eq!(
+        digest,
+        iterations
+            * if case == "cancelled" {
+                count - changed
+            } else {
+                count
+            }
+    );
+    println!(
+        "case={case} count={count} iterations={iterations} work_digest={digest} final_map_capacity={} final_heap_capacity={}",
+        wheel.entries.capacity(),
+        wheel.heap.capacity()
+    );
+}
