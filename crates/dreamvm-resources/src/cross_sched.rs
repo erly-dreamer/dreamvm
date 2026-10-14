@@ -4093,7 +4093,8 @@ impl<T> Receiver<T> {
         #[cfg(test)]
         let (front, remaining) = {
             let front = queue.take_front();
-            (front, queue.len())
+            let remaining = self.0.queued.load(Ordering::Relaxed) - usize::from(front.is_some());
+            (front, remaining)
         };
         #[cfg(not(test))]
         let (front, remaining) = {
