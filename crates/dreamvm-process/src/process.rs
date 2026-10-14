@@ -3753,6 +3753,8 @@ impl ResidentSignalFoldHolder {
     }
 }
 
+type NativeDictionaryStorage = Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>;
+
 /// The cold half of a process's state, allocated on first use.
 ///
 /// A `Process` is one of the most numerous objects in a running VM, so state
@@ -3774,7 +3776,7 @@ impl ResidentSignalFoldHolder {
 pub struct ProcessRareState {
     /// Original preadmitted cancellation controls for armed moved-owner refs.
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
-    parked_process_dictionary: Option<Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>>,
+    parked_process_dictionary: Option<NativeDictionaryStorage>,
     /// Process-local sequential-trace Lamport counter.
     ///
     /// The full unsigned counter survives token clearing. Token publication
@@ -4128,7 +4130,7 @@ impl ProcessRareState {
 
         let _: &Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>> =
             timer_cancellations;
-        let _: &Option<Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>> = parked_process_dictionary;
+        let _: &Option<NativeDictionaryStorage> = parked_process_dictionary;
         let _: fn(&crate::table::PreparedResidentTimerCancellation) =
             crate::table::PreparedResidentTimerCancellation::assert_detached_root_contract;
         let _: &u64 = seq_trace_clock;
@@ -5702,11 +5704,13 @@ impl Process {
         if rare.parked_process_dictionary.is_none() {
             let mut slot = Vec::new();
             slot.try_reserve_exact(1).map_err(|_| ())?;
+            if slot.capacity() != 1 {
+                return Err(());
+            }
             slot.push(Vec::new());
             rare.parked_process_dictionary = Some(
                 slot.into_boxed_slice()
                     .try_into()
-                    .ok()
                     .expect("one original dictionary slot"),
             );
         }
@@ -9916,7 +9920,7 @@ impl SelectedMailboxAwaitAdmissionTransfer {
 // root inventory and exact installed heap remain upper scheduler authorities.
 struct ProcessRareOwnerFlight {
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
-    parked_process_dictionary: Option<Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>>,
+    parked_process_dictionary: Option<NativeDictionaryStorage>,
     seq_trace_clock: u64,
     seq_trace_lastcnt: u64,
     seq_trace_counter_generation: Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,

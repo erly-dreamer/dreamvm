@@ -60,14 +60,13 @@ impl ProcessApplyAck {
     /// Publish a terminal after resident and heap loans have ended.
     #[doc(hidden)]
     pub fn complete(self, result: ProcessApplyResult) {
-        if let Err(result) = self.0.send(result) {
-            if let Err(incident) =
+        if let Err(result) = self.0.send(result)
+            && let Err(incident) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)))
-                && let Err(replacement) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
-            {
-                std::mem::forget(replacement);
-            }
+            && let Err(replacement) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+        {
+            std::mem::forget(replacement);
         }
     }
 }

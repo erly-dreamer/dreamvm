@@ -338,3 +338,194 @@ fn vm_shutdown_retires_original_host_while_same_pid_apply_is_waiting() {
         dreamvm_host_runtime::ShutdownOutcome::Drained
     );
 }
+
+#[test]
+fn beam_introspection_reads_dictionary_and_label_while_rust_owns_the_home() {
+    use dreamvm_nif::SelectedEncodeSource;
+    let runtime = runtime();
+    let node = runtime.node();
+    let value = node
+        .eval_selected_sources_blocking(
+            "lists",
+            "seq",
+            vec![
+                SelectedEncodeSource::from_owned(1_i64),
+                SelectedEncodeSource::from_owned(64_i64),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    let expected = dreamvm_etf::owned_to_etf(value.clone()).unwrap();
+    let (parked, parked_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let process = node
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let _ = context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("write"),
+                    vec![name("retained_key"), value],
+                )
+                .await
+                .unwrap();
+            let _ = context
+                .apply(
+                    atom("convergence_apply_pdict"),
+                    atom("write"),
+                    vec![name("$process_label"), name("native_label")],
+                )
+                .await
+                .unwrap();
+            let _ = context
+                .apply(
+                    atom("convergence_mixed_target"),
+                    atom("gc_then_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            parked.send(()).unwrap();
+            let _ = release_rx.await;
+            Ok(())
+        }))
+        .unwrap();
+    parked_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("Rust continuation owns the home again");
+    let pid = process.pid().clone();
+    let lookup = node
+        .eval_selected_sources_blocking(
+            "erlang",
+            "process_info",
+            vec![
+                SelectedEncodeSource::from_owned(pid.clone()),
+                SelectedEncodeSource::from_owned((atom("dictionary"), atom("retained_key"))),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(lookup).unwrap(),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(atom("dictionary")),
+                erly_etf::Term::Atom(atom("retained_key"))
+            ]),
+            expected
+        ])
+    );
+    let label = node
+        .eval_selected_sources_blocking(
+            "erlang",
+            "process_info",
+            vec![
+                SelectedEncodeSource::from_owned(pid),
+                SelectedEncodeSource::from_owned(atom("label")),
+            ],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(label).unwrap(),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(atom("label")),
+            erly_etf::Term::Atom(atom("native_label"))
+        ])
+    );
+    release.send(()).unwrap();
+}
+
+static LIVE_APPLY_OWNER_PROBES: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+struct ApplyOwnerProbe {
+    down: std::sync::mpsc::Sender<dreamvm_term::Pid>,
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl dreamvm_resources::NifResource for ApplyOwnerProbe {
+    const RESOURCE_NAME: &'static str = "async_apply_owner_probe";
+    fn live_count() -> &'static std::sync::atomic::AtomicUsize {
+        &LIVE_APPLY_OWNER_PROBES
+    }
+}
+
+impl dreamvm_resources::OnOwnerDown for ApplyOwnerProbe {
+    fn on_owner_down(&self, owner: &dreamvm_term::Pid) {
+        self.down.send(owner.clone()).unwrap();
+    }
+}
+
+impl Drop for ApplyOwnerProbe {
+    fn drop(&mut self) {
+        self.drops
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[test]
+fn active_apply_shutdown_revokes_resources_once_and_reclaims_original_host() {
+    use dreamvm_resources::{Resource, ResourceOwnerError};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = runtime();
+    let (created, created_rx) = std::sync::mpsc::channel();
+    let (down, down_rx) = std::sync::mpsc::channel();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let probe_drops = Arc::clone(&drops);
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let owner = context.resource_owner().clone();
+            let resource = Resource::new_owned(
+                ApplyOwnerProbe {
+                    down,
+                    drops: probe_drops,
+                },
+                &owner,
+            )
+            .unwrap();
+            context.ready();
+            created.send((resource, owner)).unwrap();
+            let _ = context
+                .apply(
+                    atom("convergence_mixed_target"),
+                    atom("recv_then_reply"),
+                    vec![small(60_000)],
+                )
+                .await;
+            Ok(())
+        }))
+        .unwrap();
+    let (resource, owner) = created_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if process.summary_blocking().unwrap().unwrap().status == "waiting" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "applied child never waited"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        runtime.shutdown(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
+    assert_eq!(
+        down_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        process.pid().clone()
+    );
+    assert!(
+        down_rx.try_recv().is_err(),
+        "original owner fires one down callback"
+    );
+    assert_eq!(
+        resource.track_owner(&owner),
+        Err(ResourceOwnerError::VmStopped)
+    );
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    drop(resource);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert_eq!(LIVE_APPLY_OWNER_PROBES.load(Ordering::Relaxed), 0);
+}

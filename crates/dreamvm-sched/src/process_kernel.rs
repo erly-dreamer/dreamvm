@@ -76511,6 +76511,8 @@ impl ProcessKernel {
         let mut parent_storage = Vec::new();
         if task_storage.try_reserve_exact(1).is_err()
             || parent_storage.try_reserve_exact(1).is_err()
+            || task_storage.capacity() != 1
+            || parent_storage.capacity() != 1
         {
             ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Resources));
             return Err(());
@@ -76541,8 +76543,7 @@ impl ProcessKernel {
         let boxed_parent: Box<[crate::task::RustApplyParent; 1]> = parent_storage
             .into_boxed_slice()
             .try_into()
-            .ok()
-            .expect("one preadmitted parent slot");
+            .unwrap_or_else(|_| panic!("one preadmitted parent slot"));
         task.rust_apply_parent = Some(boxed_parent);
         lease.enter_rust_apply(key, task, task_storage);
         assert!(lease.finish_queued(false));
@@ -91360,15 +91361,18 @@ impl ProcessKernel {
                     );
                     append_selected_introspect_port_links(&mut snapshot, &parsed, port_table)?;
                     let mut pins = std::mem::take(&mut parsed.pins);
+                    let dictionary = dreamvm_interp::prepare_process_dictionary_introspection(
+                        process.native_process_dictionary(), &mut heap_scope, &parsed, &mut pins, snapshot.sensitive,
+                    ).map_err(|_| SelectedIntrospectTargetBuildFailure::Retry)?;
                     let execution = dreamvm_interp::SelectedIntrospectExecutionSnapshot {
                         current: None,
                         frames: Vec::new(),
                         backtrace: Vec::new(),
                         stack_size: 0,
                         catch_level: 0,
-                        dictionary: Vec::new(),
-                        label_pin: None,
-                        lookup_value_pins: vec![None; parsed.keys.len()],
+                        dictionary: dictionary.dictionary,
+                        label_pin: dictionary.label_pin,
+                        lookup_value_pins: dictionary.lookup_value_pins,
                     };
                     let include_messages = !snapshot.sensitive
                         && parsed.keys.iter().any(|key| {

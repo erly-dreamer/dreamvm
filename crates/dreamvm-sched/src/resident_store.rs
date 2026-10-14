@@ -931,7 +931,10 @@ impl ResidentExecution {
             }
             ResidentExecutionView::Active(ActiveExecution::Taskless) => true,
             #[cfg(feature = "beam")]
-            ResidentExecutionView::Active(ActiveExecution::Beam(_)) => true,
+            ResidentExecutionView::Active(ActiveExecution::Beam(task)) => task
+                .rust_apply_parent
+                .as_ref()
+                .is_none_or(|parent| host(parent[0].home.key())),
         }
     }
 
