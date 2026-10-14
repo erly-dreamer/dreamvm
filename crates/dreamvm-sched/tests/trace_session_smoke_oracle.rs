@@ -391,31 +391,28 @@ fn trace_session_destroy_badarg_survives_destination_refusal() {
     assert_atom(&outcomes[13], "false");
 }
 
-/// Assert a `{Name, Index}` session identity tuple.
-fn assert_session_pair(t: &Term, name: &str, index: i64) {
+/// Read the opaque nonnegative integer in a `{Name, WeakId}` handle.
+fn session_pair_id(t: &Term, name: &str) -> i64 {
     let elems = tuple_elems(t);
     assert_eq!(
         elems.len(),
         2,
-        "session pair must be {{Name, Index}}: {t:?}"
+        "session pair must be {{Name, WeakId}}: {t:?}"
     );
     assert_atom(&elems[0], name);
-    assert!(
-        matches!(&elems[1], Term::SmallInteger(n) if i64::from(*n) == index)
-            || matches!(&elems[1], Term::Integer(n) if i64::from(*n) == index),
-        "session index for {name} must be {index}, got {:?}",
-        elems[1]
-    );
+    let id = match &elems[1] {
+        Term::SmallInteger(n) => i64::from(*n),
+        Term::Integer(n) => i64::from(*n),
+        other => panic!("session weak ID must be an integer, got {other:?}"),
+    };
+    assert!(id >= 0, "custom session weak IDs are nonnegative");
+    id
 }
 
-/// `trace:session_info/1` (-> `erts_internal:trace_info(any, _, session)`) must
-/// enumerate the sessions matching the target as `{Name, Index}`, matching OTP
-/// 29.0.5. This pins the session-name read-back (the name is preserved from
-/// `session_create`) and the three target forms:
-///   - by-pid:  `[{sess_a, 0}]`            (sessions tracing the worker)
-///   - by-MFA:  `[{sess_a, 0}]`            (sessions with that call pattern)
-///   - all:     `[{sess_a,0},{sess_b,1},{legacy,default}]`
-///   - untraced target: `[]`.
+/// Preserve session names and exact weak-handle identity across target forms.
+/// OTP's erl_bif_trace.c::erts_trace_session_init uses a monotonic next_weak_id;
+/// unrelated session creation may interleave. trace.erl declares this handle
+/// opaque, so parallel VMs must not require the literal values zero and one.
 #[test]
 fn trace_session_info_matches_otp_29() {
     let result = run_entry("session_info_probe");
@@ -425,33 +422,28 @@ fn trace_session_info_matches_otp_29() {
         4,
         "session_info_probe/0 must return {{ByPid, ByMfa, All, Untraced}}; got {result:?}"
     );
-
-    // ByPid = [{sess_a, 0}]
     let by_pid = term_list_to_vec(&top[0]);
     assert_eq!(by_pid.len(), 1, "exactly one session traces the worker");
-    assert_session_pair(&by_pid[0], "sess_a", 0);
-
-    // ByMfa = [{sess_a, 0}]
+    let a_id = session_pair_id(&by_pid[0], "sess_a");
     let by_mfa = term_list_to_vec(&top[1]);
     assert_eq!(by_mfa.len(), 1, "exactly one session patterns compute/1");
-    assert_session_pair(&by_mfa[0], "sess_a", 0);
-
-    // All = [{sess_a, 0}, {sess_b, 1}, {legacy, default}]
+    assert_eq!(session_pair_id(&by_mfa[0], "sess_a"), a_id);
     let all = term_list_to_vec(&top[2]);
     assert_eq!(
         all.len(),
         3,
         "two custom sessions + the legacy default; got {all:?}"
     );
-    assert_session_pair(&all[0], "sess_a", 0);
-    assert_session_pair(&all[1], "sess_b", 1);
-    // The default session is the distinguished {legacy, default} entry.
+    assert_eq!(session_pair_id(&all[0], "sess_a"), a_id);
+    let b_id = session_pair_id(&all[1], "sess_b");
+    assert!(
+        b_id > a_id,
+        "later session keeps a distinct monotonic weak ID"
+    );
     let legacy = tuple_elems(&all[2]);
     assert_eq!(legacy.len(), 2, "legacy entry arity");
     assert_atom(&legacy[0], "legacy");
     assert_atom(&legacy[1], "default");
-
-    // Untraced = [] (a process no session traces).
     assert!(
         matches!(top[3], Term::Nil),
         "an untraced target must list no sessions; got {:?}",
