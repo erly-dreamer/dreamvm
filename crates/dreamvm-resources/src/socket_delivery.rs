@@ -2436,7 +2436,7 @@ impl SelectedDeferredSocketPortDataBuilder {
             None
         };
         let started = self.started;
-        let socket = self.socket.clone();
+        let socket = &self.socket;
         let kind = self.kind;
         let emit_passive = self.emit_passive;
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
@@ -2461,7 +2461,7 @@ impl SelectedDeferredSocketPortDataBuilder {
             let data_tag = erly_symbols::Atom::from_utf8(b"data")
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = socket.build(builder)?;
+            let socket = socket.clone().build(builder)?;
             let data = builder.tuple(&[data_tag, payload])?;
             let port_data = builder.tuple(&[socket, data])?;
             let messages = if emit_passive {
@@ -2633,7 +2633,7 @@ impl SelectedDeferredSocketDatagramBuilder {
             None
         };
         let list = self.list;
-        let socket = self.socket.clone();
+        let socket = &self.socket;
         let emit_passive = self.emit_passive;
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
             let mut payload = if list {
@@ -2715,7 +2715,7 @@ impl SelectedDeferredSocketDatagramBuilder {
             let udp = erly_symbols::Atom::from_utf8(b"udp")
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let udp = builder.atom(udp)?;
-            let socket = socket.build(builder)?;
+            let socket = socket.clone().build(builder)?;
             let datagram = if ancillary.is_empty() {
                 builder.tuple(&[udp, socket, address, port, payload])?
             } else {
@@ -3707,7 +3707,7 @@ impl SelectedDeferredSocketFramedBuilder {
             None
         };
         let started = self.started;
-        let socket = self.socket.clone();
+        let socket = &self.socket;
         let kind = self.kind;
         let emit_passive = self.emit_passive;
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
@@ -3740,7 +3740,7 @@ impl SelectedDeferredSocketFramedBuilder {
             )
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = socket.build(builder)?;
+            let socket = socket.clone().build(builder)?;
             let data = builder.tuple(&[data_tag, socket, payload])?;
             let messages = if emit_passive {
                 let passive_tag = erly_symbols::Atom::from_utf8(
@@ -3858,7 +3858,7 @@ impl SelectedDeferredSocketListBuilder {
         let start = self.next_byte - count;
         let complete = start == 0;
         let bytes = &self.data[start..self.next_byte];
-        let socket = self.socket.clone();
+        let socket = &self.socket;
         let kind = self.kind;
         let emit_passive = self.emit_passive;
         let plan = PreparedTermBuildPlan::build(1, move |builder, roots| {
@@ -3885,7 +3885,7 @@ impl SelectedDeferredSocketListBuilder {
             )
             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             let data_tag = builder.atom(data_tag)?;
-            let socket = socket.build(builder)?;
+            let socket = socket.clone().build(builder)?;
             let data = builder.tuple(&[data_tag, socket, list])?;
             let messages = if emit_passive {
                 let passive_tag = erly_symbols::Atom::from_utf8(
