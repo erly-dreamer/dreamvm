@@ -1131,6 +1131,40 @@ must identify the actual build profile and workload.
   skips` per runner closes the last hole, an entry that ships with no
   `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
+### Trace routing allocation and link preparation follow-ups
+
+- **Eager fallback keys (high).** `selected_covering_call_pattern` in
+  `dreamvm-trace/src/registry.rs` eagerly builds four owned MFA keys per
+  local/global surface before its first probe (eight String copies even on
+  an exact hit). Borrow the exact key and construct wildcard keys lazily,
+  skipping empty surfaces. Preserve disable tombstones scoped to each surface
+  and exact/function/module/all precedence. Qualify the changed control flow
+  with populated exact/wildcard/miss maps, long names and multiple sessions.
+- **Duplicate link aggregate (medium).**
+  `prepare_selected_link_trace_source_clear` validates rows then computes a
+  hypothetical aggregate with a linear change search per participating
+  session. `commit_selected_link_trace_source` already computes the actual
+  aggregate, but the local scheduler link consumer discards it. Coordinate
+  a unit-returning preparation API with that consumer and use the committed
+  flags for PCB publication under the same guard. Retain identity/revision
+  refusal before enqueue, destroyed-session behavior and one-shot clearing.
+  This cross-crate publication change needs focused trace and scheduler
+  checks, including 1/8/64/256 sessions and lock contention.
+- **Message route overreservation (high).** `selected_message_routes`
+  reserves slots for every VM registry before checking membership or event
+  eligibility. Selected/native send callers can reach it for an untraced
+  sender when unrelated trace sessions exist. Count flag-and-event-eligible
+  memberships before reservation, preserving capacity admission before
+  destination retention. Measure the second scan against saved allocations
+  for S=0/1/8/64/256 registries and K=0/1/S eligible memberships, including
+  threaded reads, off events, expired/self destinations and refusal.
+
+Each candidate needs current-code release A/A and at least seven pinned
+interleaved A/B comparisons of median instructions, cycles, CPU, allocations
+and retained bytes. Allocation savings alone do not settle the scan/control
+flow tradeoffs. Existing real traced-call/message/link fixtures must preserve
+route order, emitted events and reductions.
+
 ### GC pin staging and exit fanout follow-ups
 
 - **Writable append pin staging (high).** `ProcessTermScope::try_active_writable_append`

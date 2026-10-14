@@ -120,6 +120,15 @@ pub enum SelectedTraceeAssociation {
 }
 
 impl SelectedTraceeAssociation {
+    fn has_destination(&self) -> bool {
+        match self {
+            Self::Direct(_) => true,
+            Self::Session(handle) => handle
+                .upgrade()
+                .is_some_and(|handle| !matches!(handle.tracer(), SelectedSessionTracer::Undefined)),
+        }
+    }
+
     /// Resolve a snapshot destination without extending session lifetime in
     /// the registry itself. A retired session or undefined tracer has no route.
     #[must_use]
@@ -1548,7 +1557,7 @@ impl SessionMap {
             } else {
                 (previous.map_or(0, |(flags, _, _)| *flags) | change.flags_on) & !change.flags_off
             };
-            let association = if replace_target || change.association.destination().is_some() {
+            let association = if replace_target || change.association.has_destination() {
                 change.association.clone()
             } else {
                 previous.map_or_else(
@@ -2411,33 +2420,32 @@ impl SessionMap {
         let mut routes = Vec::new();
         routes.try_reserve_exact(self.0.len())?;
         for (session_id, registry) in &self.0 {
-            let (flags, destination) = match registry.selected_tracees.get(tracee) {
-                Some((flags, association, _)) if flags & flag != 0 => {
-                    let Some(destination) = association.destination() else {
-                        continue;
-                    };
-                    (*flags, destination)
-                }
+            let (flags, association) = match registry.selected_tracees.get(tracee) {
+                Some((flags, association, _)) if flags & flag != 0 => (*flags, association),
                 Some(_) => continue,
                 None => continue,
+            };
+            let event = match class {
+                SelectedMessageTraceClass::Send => &registry.send_tracing,
+                SelectedMessageTraceClass::Receive => &registry.recv_tracing,
+            };
+            if !event.on {
+                continue;
+            }
+            let Some(destination) = association.destination() else {
+                continue;
             };
             if matches!(&destination, SelectedTraceDestination::Process(tracer) if tracer == tracee)
             {
                 continue;
             }
-            let event = match class {
-                SelectedMessageTraceClass::Send => &registry.send_tracing,
-                SelectedMessageTraceClass::Receive => &registry.recv_tracing,
-            };
-            if event.on {
-                routes.push(SelectedMessageTraceRoute {
-                    session_id: *session_id,
-                    generation: 0,
-                    destination,
-                    flags,
-                    program: event.match_spec.clone(),
-                });
-            }
+            routes.push(SelectedMessageTraceRoute {
+                session_id: *session_id,
+                generation: 0,
+                destination,
+                flags,
+                program: event.match_spec.clone(),
+            });
         }
         routes.sort_unstable_by_key(|route| {
             (
@@ -3203,7 +3211,8 @@ impl SessionMap {
             ));
             order += 1;
         }
-        routes.sort_unstable_by_key(|route| std::cmp::Reverse(route.registration_order));
+        // Routes are a filtered subsequence of increasing registration order.
+        routes.reverse();
         Ok(PreparedSelectedPortTraceBirth {
             identity,
             changes,
