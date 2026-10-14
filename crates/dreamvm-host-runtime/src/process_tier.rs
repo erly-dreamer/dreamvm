@@ -621,7 +621,7 @@ impl NativeMailbox {
                 request: dreamvm_node_substrate::ProcessApplyRequest {
                     generation,
                     target,
-                    arguments,
+                    arguments: dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                     caught,
                     ack,
                 },

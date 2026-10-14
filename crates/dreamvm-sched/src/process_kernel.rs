@@ -11,13 +11,13 @@ pub(crate) struct SelectedSendSideConsumers {
 }
 
 #[cfg(feature = "beam")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub(crate) enum ProcessApplyAdmissionFailure {
     Closed,
     Unavailable,
     Arguments,
     Resources,
-    Incident,
+    Incident(Option<crate::host_attachment::HostPanic>),
 }
 
 #[cfg(feature = "beam")]
@@ -29,7 +29,9 @@ impl ProcessApplyAdmissionFailure {
             Self::Unavailable => Error::Unavailable,
             Self::Arguments => Error::Arguments,
             Self::Resources => Error::Resources,
-            Self::Incident => unreachable!("a framework incident terminates its original process"),
+            Self::Incident(_) => {
+                unreachable!("a framework incident terminates its original process")
+            }
         }
     }
 }
@@ -74054,17 +74056,29 @@ impl ProcessKernel {
         &mut self,
         pid: &DreamPid,
         ack: dreamvm_node_substrate::ProcessApplyAck,
+        incident: Option<crate::host_attachment::HostPanic>,
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         // This guard outlives any loan below. When the original hook has
         // already run, or the resident has gone, Closed settles directly.
         let mut ack = TerminalApplyAckRetirement(Some(ack));
-        let mut terminal = self.select_resident_exit(pid, ExitReason::SystemLimit)?;
+        let contained = incident.is_some();
+        let mut terminal = self.select_resident_exit_with_mode(
+            pid,
+            ExitReason::SystemLimit,
+            ResidentExitMode::Ordinary,
+            incident,
+            None,
+        )?;
         match &mut terminal {
             ResidentTerminalStart::Ready(selected) => {
+                selected.prepared.absorb_holder_drop_panic |= contained;
                 assert!(selected.prepared.cleanup.native_apply_ack.is_none());
                 selected.prepared.cleanup.native_apply_ack = ack.0.take();
             }
-            ResidentTerminalStart::Prepared(_) | ResidentTerminalStart::Missing => {}
+            ResidentTerminalStart::Prepared(prepared) => {
+                prepared.prepared.absorb_holder_drop_panic |= contained;
+            }
+            ResidentTerminalStart::Missing => {}
             ResidentTerminalStart::Deferred => {
                 if let Some(mut lease) = self
                     .residents
@@ -74073,10 +74087,21 @@ impl ProcessKernel {
                 {
                     match lease.body_mut().pending_owner_exit.as_mut() {
                         Some(PendingSelectedResidentTerminal::Admission(admission)) => {
+                            admission.containment |= contained;
                             admission.install_apply_ack(ack.0.take().expect("original producer"));
                         }
-                        Some(PendingSelectedResidentTerminal::Prepare { prepared, .. })
-                        | Some(PendingSelectedResidentTerminal::LivePanic { prepared, .. }) => {
+                        Some(PendingSelectedResidentTerminal::Prepare {
+                            prepared,
+                            containment,
+                            ..
+                        }) => {
+                            prepared.absorb_holder_drop_panic |= contained;
+                            *containment |= contained;
+                            assert!(prepared.cleanup.native_apply_ack.is_none());
+                            prepared.cleanup.native_apply_ack = ack.0.take();
+                        }
+                        Some(PendingSelectedResidentTerminal::LivePanic { prepared, .. }) => {
+                            prepared.absorb_holder_drop_panic |= contained;
                             assert!(prepared.cleanup.native_apply_ack.is_none());
                             prepared.cleanup.native_apply_ack = ack.0.take();
                         }
@@ -77643,7 +77668,7 @@ impl ProcessKernel {
                                 )
                                 | ImportFailure::TermDomain(_)
                                 | ImportFailure::OutputArity { .. } => {
-                                    ProcessApplyAdmissionFailure::Incident
+                                    ProcessApplyAdmissionFailure::Incident(None)
                                 }
                                 ImportFailure::OwnedTerm(_) => {
                                     ProcessApplyAdmissionFailure::Arguments
@@ -77651,7 +77676,7 @@ impl ProcessKernel {
                             })?;
                         let commit = installer.install_import_batch().map_err(|failure| {
                             if failure.retirement_incident {
-                                ProcessApplyAdmissionFailure::Incident
+                                ProcessApplyAdmissionFailure::Incident(None)
                             } else {
                                 match failure.rejection {
                                     InstallFailure::Capacity
@@ -77664,7 +77689,7 @@ impl ProcessKernel {
                                     | InstallFailure::TermDomain(_)
                                     | InstallFailure::Root { .. }
                                     | InstallFailure::ExportedRootCountMismatch { .. } => {
-                                        ProcessApplyAdmissionFailure::Incident
+                                        ProcessApplyAdmissionFailure::Incident(None)
                                     }
                                     InstallFailure::DestinationVmMismatch
                                     | InstallFailure::SourceVmMismatch
@@ -77676,14 +77701,190 @@ impl ProcessKernel {
                         })?;
                         drop(retained_zero_roots);
                         if commit.retirement_incident {
-                            return Err(ProcessApplyAdmissionFailure::Incident);
+                            return Err(ProcessApplyAdmissionFailure::Incident(None));
                         }
                         Ok(())
                     })
-                    .ok_or(ProcessApplyAdmissionFailure::Incident)??;
+                    .ok_or(ProcessApplyAdmissionFailure::Incident(None))??;
             }
             Ok(interp)
         })
+    }
+
+    /// Admit one complete encoded MFA argument list into the original heap.
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_process_encoded_apply_interp(
+        &mut self,
+        pid: &DreamPid,
+        arity: usize,
+        source: dreamvm_nif::SelectedEncodeSource,
+        bridge: Option<(erly_symbols::Atom, erly_symbols::Atom)>,
+    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
+    {
+        use ProcessApplyAdmissionFailure as Failure;
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_nif::SelectedEncodeRejection as EncodeFailure;
+        use dreamvm_term::{
+            OwnedTermImportBatchPreparationRejection as OwnedFailure,
+            OwnedTermTermBuildPreparationRejection as BuildFailure,
+            RegionSetFragmentInstallRejection as InstallFailure,
+            RegionSetResidentListCell as ListCell,
+            TermBuildPlanPreparationRejection as PlanFailure,
+        };
+
+        // Borrow the source through encoding, keeping its destructor separate
+        // from every formed owner and from the original resident lease.
+        let encoding = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            source.prepare_in(self.state.identity_domain())
+        }));
+        let mut incident = None;
+        let (mut owned, mut recipe, rejection) = match encoding {
+            Ok(Ok(recipe)) => {
+                let (owned, recipe) = recipe.into_parts();
+                (Some(owned), Some(recipe), None)
+            }
+            Ok(Err(failure)) => {
+                let (owned, rejection, panic) = failure.into_parts();
+                incident = panic;
+                let rejection = rejection.map(|rejection| match rejection {
+                    EncodeFailure::Storage
+                    | EncodeFailure::Plan(
+                        dreamvm_term::RegionSetTermBuildRejection::Allocation
+                        | dreamvm_term::RegionSetTermBuildRejection::Capacity,
+                    ) => Failure::Resources,
+                    _ => Failure::Arguments,
+                });
+                (Some(owned), None, rejection)
+            }
+            Err(panic) => {
+                incident = Some(panic);
+                (None, None, None)
+            }
+        };
+        retain_first_panic(
+            retire_selected_send_values(source).map_or(Ok(()), Err),
+            &mut incident,
+        );
+        let transaction = if incident.is_some() {
+            Err(Failure::Incident(None))
+        } else if let Some(rejection) = rejection {
+            Err(rejection)
+        } else {
+            let atoms = Arc::clone(&self.atom_table);
+            let prefix = bridge
+                .map(|(module, function)| {
+                    Ok::<_, Failure>((
+                        atoms
+                            .intern(module.as_str())
+                            .map_err(|_| Failure::Resources)?,
+                        atoms
+                            .intern(function.as_str())
+                            .map_err(|_| Failure::Resources)?,
+                    ))
+                })
+                .transpose();
+            match prefix {
+                Err(failure) => Err(failure),
+                Ok(prefix) => self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
+                    let output_count = if prefix.is_some() { 3 } else { arity };
+                    let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
+                        pid.clone(), scope, output_count,
+                    ).ok_or(Failure::Resources)?;
+                    let mut zero_roots = None;
+                    let installer = scope.prepare_guarded_owned_term_term_build(
+                        term_lease, &mut owned, &mut recipe,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                        |admission| {
+                            let inventory = crate::root_inventory::RootInventory::admit(roots, plan, admission)?;
+                            let (roots, zero) = inventory.into_process_region_install_parts();
+                            zero_roots = Some(zero);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    ).map_err(|failure| match failure {
+                        PreparationFailure::Inventory(crate::root_inventory::RootInventoryAdmissionError::Allocation)
+                        | PreparationFailure::RootScratchAllocationFailure
+                        | PreparationFailure::Build(BuildFailure::OwnedTerm(OwnedFailure::Storage))
+                        | PreparationFailure::Build(BuildFailure::Plan(PlanFailure::Allocation)) => Failure::Resources,
+                        PreparationFailure::Build(BuildFailure::OwnedTerm(_)) => Failure::Arguments,
+                        _ => Failure::Incident(None),
+                    })?;
+                    let commit = match installer.install_retaining_recipe() {
+                        Ok((commit, source_owned, source_recipe)) => {
+                            owned = Some(source_owned);
+                            recipe = Some(source_recipe);
+                            commit
+                        }
+                        Err(failure) => {
+                            owned = Some(failure.owned);
+                            recipe = Some(failure.plan);
+                            return Err(if failure.failure.retirement_incident {
+                                Failure::Incident(None)
+                            } else {
+                                match failure.failure.rejection {
+                                    InstallFailure::Capacity | InstallFailure::YoungBinaryVHeapAccountingOverflow
+                                    | InstallFailure::AllocationFailure => Failure::Resources,
+                                    InstallFailure::DestinationVmMismatch | InstallFailure::SourceVmMismatch
+                                    | InstallFailure::InvalidSource => Failure::Arguments,
+                                    _ => Failure::Incident(None),
+                                }
+                            });
+                        }
+                    };
+                    let (built, _, _, retirement_incident) = commit.into_parts();
+                    if retirement_incident { return Err(Failure::Incident(None)); }
+                    let mut list = scope.nil();
+                    built.publish_into(&mut list);
+                    interp.with_selected_spawn_argument_slots(output_count, |outputs| {
+                        let mut tail = list;
+                        let mut head = scope.nil();
+                        {
+                            let mut argument_slots = outputs.iter_mut();
+                            for _ in 0..arity {
+                                if scope.project_list_cell_into(&mut tail, &mut head)
+                                    .map_err(|_| Failure::Incident(None))? != ListCell::Cons {
+                                    return Err(Failure::Arguments);
+                                }
+                                if prefix.is_none() {
+                                    *argument_slots.next().expect("admitted argument extent") = head;
+                                }
+                            }
+                        }
+                        if scope.project_list_cell_into(&mut tail, &mut head)
+                            .map_err(|_| Failure::Incident(None))? != ListCell::Nil {
+                            return Err(Failure::Arguments);
+                        }
+                        if let Some((module, function)) = &prefix {
+                            outputs[0] = scope.atom(module).map_err(|_| Failure::Incident(None))?;
+                            outputs[1] = scope.atom(function).map_err(|_| Failure::Incident(None))?;
+                            outputs[2] = list;
+                        }
+                        Ok(())
+                    }).ok_or(Failure::Incident(None))??;
+                    drop(zero_roots);
+                    Ok(interp)
+                }),
+            }
+        };
+        let transaction = match transaction {
+            Err(Failure::Incident(panic)) => {
+                retain_first_panic(panic.map_or(Ok(()), Err), &mut incident);
+                Err(Failure::Incident(None))
+            }
+            result => result,
+        };
+        retain_first_panic(
+            retire_selected_send_values(owned).map_or(Ok(()), Err),
+            &mut incident,
+        );
+        retain_first_panic(
+            retire_selected_send_values(recipe).map_or(Ok(()), Err),
+            &mut incident,
+        );
+        if let Some(incident) = incident {
+            Err(Failure::Incident(Some(incident)))
+        } else {
+            transaction
+        }
     }
 
     #[cfg(feature = "beam")]
@@ -77755,7 +77956,7 @@ impl ProcessKernel {
                     | dreamvm_term::RegionSetTermBuildRejection::Capacity => {
                         ProcessApplyAdmissionFailure::Resources
                     }
-                    _ => ProcessApplyAdmissionFailure::Incident,
+                    _ => ProcessApplyAdmissionFailure::Incident(None),
                 })?,
             );
             let atoms = Arc::clone(&self.atom_table);
@@ -77778,7 +77979,7 @@ impl ProcessKernel {
                     | PreparationFailure::Build(BuildFailure::OwnedTerm(OwnedFailure::Storage))
                     | PreparationFailure::Build(BuildFailure::Plan(PlanFailure::Allocation)) => ProcessApplyAdmissionFailure::Resources,
                     PreparationFailure::Build(BuildFailure::OwnedTerm(_)) => ProcessApplyAdmissionFailure::Arguments,
-                    _ => ProcessApplyAdmissionFailure::Incident,
+                    _ => ProcessApplyAdmissionFailure::Incident(None),
                 })?;
                 let commit = match installer.install_retaining_recipe() {
                     Ok((commit, source_owned, source_recipe)) => {
@@ -77790,31 +77991,31 @@ impl ProcessKernel {
                         owned = Some(failure.owned);
                         recipe = Some(failure.plan);
                         return Err(if failure.failure.retirement_incident {
-                            ProcessApplyAdmissionFailure::Incident
+                            ProcessApplyAdmissionFailure::Incident(None)
                         } else {
                             match failure.failure.rejection {
                                 InstallFailure::Capacity | InstallFailure::YoungBinaryVHeapAccountingOverflow
                                 | InstallFailure::AllocationFailure => ProcessApplyAdmissionFailure::Resources,
                                 InstallFailure::DestinationVmMismatch | InstallFailure::SourceVmMismatch
                                 | InstallFailure::InvalidSource => ProcessApplyAdmissionFailure::Arguments,
-                                _ => ProcessApplyAdmissionFailure::Incident,
+                                _ => ProcessApplyAdmissionFailure::Incident(None),
                             }
                         });
                     }
                 };
                 let (built, _, _, incident) = commit.into_parts();
-                if incident { return Err(ProcessApplyAdmissionFailure::Incident); }
+                if incident { return Err(ProcessApplyAdmissionFailure::Incident(None)); }
                 let mut entry_inputs = scope.nil();
                 built.publish_into(&mut entry_inputs);
                 interp.with_selected_spawn_argument_slots(entry_arity, |outputs| {
                     for (ordinal, output) in outputs.iter_mut().enumerate() {
                         if !scope.project_tuple_element_into(entry_inputs, ordinal, output)
-                            .map_err(|_| ProcessApplyAdmissionFailure::Incident)? {
-                            return Err(ProcessApplyAdmissionFailure::Incident);
+                            .map_err(|_| ProcessApplyAdmissionFailure::Incident(None))? {
+                            return Err(ProcessApplyAdmissionFailure::Incident(None));
                         }
                     }
                     Ok(())
-                }).ok_or(ProcessApplyAdmissionFailure::Incident)??;
+                }).ok_or(ProcessApplyAdmissionFailure::Incident(None))??;
                 drop(zero_roots);
                 Ok(interp)
             })
@@ -77822,11 +78023,10 @@ impl ProcessKernel {
         let recipe_incident = retire_selected_device_apply_attempt(&mut owned, &mut recipe);
         let target_incident = retire_selected_send_values(target);
         if let Some(incident) = target_incident {
-            crate::host_attachment::retire_panic_contained(incident);
-            return Err(ProcessApplyAdmissionFailure::Incident);
+            return Err(ProcessApplyAdmissionFailure::Incident(Some(incident)));
         }
         if recipe_incident {
-            return Err(ProcessApplyAdmissionFailure::Incident);
+            return Err(ProcessApplyAdmissionFailure::Incident(None));
         }
         transaction
     }
@@ -105335,6 +105535,192 @@ mod tests {
 
     #[cfg(feature = "beam")]
     #[test]
+    fn encoded_apply_validates_proper_list_arity_in_original_heap() {
+        let mut kernel = claimed_kernel();
+        let (probe, _, exits, drops) = root_admission_probe(false);
+        let pid = kernel
+            .admit_root_rust_host(
+                probe,
+                RootRustHostConfig::new(SpawnOpts::default(), "encoded_argument_shape"),
+            )
+            .unwrap();
+        for (arity, source) in [
+            (
+                2,
+                dreamvm_nif::SelectedEncodeSource::from_owned(vec![11_i64]),
+            ),
+            (
+                1,
+                dreamvm_nif::SelectedEncodeSource::from_owned(vec![11_i64, 22]),
+            ),
+            (1, dreamvm_nif::SelectedEncodeSource::from_owned(11_i64)),
+            (
+                2,
+                dreamvm_nif::SelectedEncodeSource::from_owned((11_i64, 22_i64)),
+            ),
+        ] {
+            assert!(matches!(
+                kernel.prepare_process_encoded_apply_interp(&pid, arity, source, None),
+                Err(ProcessApplyAdmissionFailure::Arguments)
+            ));
+            assert!(kernel.host_attachments.contains(&pid));
+        }
+        for bridge in [
+            None,
+            Some((
+                erly_symbols::Atom::known("gen_server"),
+                erly_symbols::Atom::known("call"),
+            )),
+        ] {
+            let mut interp = kernel
+                .prepare_process_encoded_apply_interp(
+                    &pid,
+                    2,
+                    dreamvm_nif::SelectedEncodeSource::from_owned(vec![11_i64, 22]),
+                    bridge.clone(),
+                )
+                .unwrap();
+            let mut lease = kernel.residents.lease_pid(&pid).unwrap().unwrap();
+            lease.with_exact_resident(|_, scope| {
+                interp
+                    .with_selected_spawn_argument_slots(
+                        if bridge.is_some() { 3 } else { 2 },
+                        |slots| {
+                            if bridge.is_some() {
+                                let mut list = slots[2];
+                                let mut head = scope.nil();
+                                for expected in [11, 22] {
+                                    assert_eq!(
+                                        scope.project_list_cell_into(&mut list, &mut head).unwrap(),
+                                        dreamvm_term::RegionSetResidentListCell::Cons
+                                    );
+                                    assert_eq!(
+                                        scope.owner_lexical_small(head).unwrap(),
+                                        Some(expected)
+                                    );
+                                }
+                                assert_eq!(
+                                    scope.project_list_cell_into(&mut list, &mut head).unwrap(),
+                                    dreamvm_term::RegionSetResidentListCell::Nil
+                                );
+                            } else {
+                                assert_eq!(scope.owner_lexical_small(slots[0]).unwrap(), Some(11));
+                                assert_eq!(scope.owner_lexical_small(slots[1]).unwrap(), Some(22));
+                            }
+                        },
+                    )
+                    .unwrap();
+            });
+            lease.finish_parked();
+        }
+        assert!(
+            kernel
+                .prepare_process_encoded_apply_interp(
+                    &pid,
+                    0,
+                    dreamvm_nif::SelectedEncodeSource::from_owned(Vec::<i64>::new()),
+                    None,
+                )
+                .is_ok()
+        );
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn encoded_apply_retires_source_and_formed_recipe_independently() {
+        struct FormedResource {
+            drops: Arc<AtomicUsize>,
+            dropped_while_panicking: Arc<std::sync::atomic::AtomicBool>,
+        }
+        impl Drop for FormedResource {
+            fn drop(&mut self) {
+                self.dropped_while_panicking
+                    .store(std::thread::panicking(), Ordering::SeqCst);
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        struct Source {
+            resource: dreamvm_nif::Resource<FormedResource>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl dreamvm_nif::Encode for Source {
+            fn encode_selected<'build>(
+                &self,
+                context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+            {
+                dreamvm_nif::Encode::encode_selected(&self.resource, context)
+            }
+        }
+        impl Drop for Source {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+                panic!("original encoded source retirement");
+            }
+        }
+        let mut kernel = claimed_kernel();
+        let (probe, _, exits, drops) = root_admission_probe(false);
+        let pid = kernel
+            .admit_root_rust_host(
+                probe,
+                RootRustHostConfig::new(SpawnOpts::default(), "encoded_source_retirement"),
+            )
+            .unwrap();
+        let source_drops = Arc::new(AtomicUsize::new(0));
+        let resource_drops = Arc::new(AtomicUsize::new(0));
+        let dropped_while_panicking = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let source = dreamvm_nif::SelectedEncodeSource::from_owned(Source {
+            resource: dreamvm_nif::Resource::new_unregistered(FormedResource {
+                drops: Arc::clone(&resource_drops),
+                dropped_while_panicking: Arc::clone(&dropped_while_panicking),
+            }),
+            drops: Arc::clone(&source_drops),
+        });
+        let incident = match kernel.prepare_process_encoded_apply_interp(&pid, 1, source, None) {
+            Err(ProcessApplyAdmissionFailure::Incident(Some(incident))) => incident,
+            _ => panic!("the original source retirement is the admission failure"),
+        };
+        assert_eq!(
+            incident.downcast_ref::<&str>(),
+            Some(&"original encoded source retirement")
+        );
+        assert_eq!(source_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(resource_drops.load(Ordering::SeqCst), 1);
+        assert!(
+            !dropped_while_panicking.load(Ordering::SeqCst),
+            "formed recipe retires after the source panic is caught"
+        );
+        assert_eq!(exits.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(
+            kernel.host_attachments.contains(&pid),
+            "no child is seated before original source retirement"
+        );
+        let (ack, mut completion) = dreamvm_node_substrate::ProcessApplyAck::channel();
+        let selected = match kernel
+            .select_process_apply_admission_incident(&pid, ack, Some(incident))
+            .unwrap()
+        {
+            ResidentTerminalStart::Ready(selected) => selected,
+            _ => panic!("the original source incident owns one admitted terminal"),
+        };
+        let prepared = kernel
+            .prepare_selected_resident_terminal(selected)
+            .unwrap_or_else(|_| panic!("the original incident remains admitted"))
+            .expect("the immediate adapter completes its original terminal");
+        kernel.finish_prepared_selected_resident_terminal(prepared);
+        assert!(matches!(
+            completion.try_recv().unwrap(),
+            Err(dreamvm_node_substrate::ProcessApplyError::Closed)
+        ));
+        assert_eq!(exits.load(Ordering::SeqCst), 1);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
     fn pre_seating_apply_incident_settles_original_producer_after_owner_exit() {
         struct DeferredProbe {
             owner: RootAdmissionProbe,
@@ -105379,7 +105765,7 @@ mod tests {
                 reject_next_terminal_cleanup_allocation_for_test();
             }
             match kernel
-                .select_process_apply_admission_incident(&pid, ack)
+                .select_process_apply_admission_incident(&pid, ack, None)
                 .unwrap()
             {
                 ResidentTerminalStart::Ready(selected) => {

@@ -61,7 +61,7 @@ pub struct ProcessApplyRequest {
     /// Target qualified by the ordinary interpreter under the original pid.
     pub target: ProcessApplyTarget,
     /// Independently owned arguments, never borrowed resident words.
-    pub arguments: Vec<OwnedTerm>,
+    pub arguments: ProcessApplyArguments,
     /// Whether an exception resumes the original Rust continuation.
     pub caught: bool,
     /// Original single-use completion.

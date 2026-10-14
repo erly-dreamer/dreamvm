@@ -8482,27 +8482,38 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         target: dreamvm_messaging::ProcessApplyTarget,
-        arguments: Vec<OwnedTerm>,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
     ) -> Result<
         crate::Task<crate::LatencyPolicy>,
         crate::process_kernel::ProcessApplyAdmissionFailure,
     > {
         use crate::process_kernel::ProcessApplyAdmissionFailure as Failure;
+        use dreamvm_node_substrate::ProcessApplyArguments as Arguments;
+        let arity = match &arguments {
+            Arguments::Owned(arguments) => arguments.len(),
+            Arguments::Encoded { arity, .. } => *arity,
+        };
+        if matches!(&target, dreamvm_messaging::ProcessApplyTarget::Fun(_))
+            && matches!(&arguments, Arguments::Encoded { .. }) {
+            if let Some(incident) = crate::process_kernel::retire_selected_send_values((target, arguments)) {
+                return Err(Failure::Incident(Some(incident)));
+            }
+            return Err(Failure::Arguments);
+        }
         if matches!(&target, dreamvm_messaging::ProcessApplyTarget::Mfa { .. })
-            && u32::try_from(arguments.len()).is_err()
+            && u32::try_from(arity).is_err()
         {
             if let Some(incident) =
                 crate::process_kernel::retire_selected_send_values((target, arguments))
             {
-                crate::host_attachment::retire_panic_contained(incident);
-                return Err(Failure::Incident);
+                return Err(Failure::Incident(Some(incident)));
             }
             return Err(Failure::Arguments);
         }
         let (direct, target) = match target {
             dreamvm_messaging::ProcessApplyTarget::Mfa { module, function } => {
                 let module = AtomIndex::pack(module, 0, 0);
-                let arity = u32::try_from(arguments.len()).expect("original MFA arity is admitted");
+                let arity = u32::try_from(arity).expect("original MFA arity is admitted");
                 // The canonical native entry re-enters ordinary dispatch;
                 // loaded OTP wrappers contain stubs, not BIF implementations.
                 let direct = self.env.native_entry(module.atom(), &function, arity).or_else(|| {
@@ -8549,8 +8560,7 @@ impl Scheduler {
                 if let Some(incident) =
                     crate::process_kernel::retire_selected_send_values((target, arguments))
                 {
-                    crate::host_attachment::retire_panic_contained(incident);
-                    return Err(Failure::Incident);
+                    return Err(Failure::Incident(Some(incident)));
                 }
                 return Err(Failure::Unavailable);
             };
@@ -8561,11 +8571,19 @@ impl Scheduler {
             let _scope = accounting
                 .as_ref()
                 .map(dreamvm_alloc::AccountingContext::enter);
-            let mut interp = match bridge_target {
-                Some(target) => self
-                    .kernel
-                    .prepare_process_bridge_apply_interp(pid, target, arguments),
-                None => self.kernel.prepare_process_apply_interp(pid, arguments),
+            let mut interp = match arguments {
+                Arguments::Owned(arguments) => match bridge_target {
+                    Some(target) => self.kernel.prepare_process_bridge_apply_interp(pid, target, arguments),
+                    None => self.kernel.prepare_process_apply_interp(pid, arguments),
+                },
+                Arguments::Encoded { arity, source } => {
+                    let bridge = match bridge_target {
+                        Some(dreamvm_messaging::ProcessApplyTarget::Mfa { module, function }) => Some((module, function)),
+                        None => None,
+                        Some(dreamvm_messaging::ProcessApplyTarget::Fun(_)) => unreachable!("encoded arguments enter MFA calls only"),
+                    };
+                    self.kernel.prepare_process_encoded_apply_interp(pid, arity, source, bridge)
+                }
             }?;
             interp.ip = entry;
             let mut task = crate::Task::new(pid.clone(), interp, activated);
@@ -8594,8 +8612,8 @@ impl Scheduler {
         }
         let task = match self.prepare_same_pid_apply_task(&pid, target, arguments) {
             Ok(task) => task,
-            Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident) => {
-                self.terminate_process_apply_admission_incident(&pid, ack);
+            Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
+                self.terminate_process_apply_admission_incident(&pid, ack, incident);
                 return;
             }
             Err(failure) => {
@@ -15507,10 +15525,16 @@ impl Scheduler {
                 arguments,
                 caught,
             } => {
-                let entered = match self.prepare_same_pid_apply_task(pid, target, arguments) {
+                let entered = match self.prepare_same_pid_apply_task(pid, target, dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments)) {
                     Ok(task) => self.kernel.enter_fiber_apply(pid, task, caught),
-                    Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident) => {
-                        self.terminate_process_immediately(pid, ExitReason::SystemLimit);
+                    Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident(incident)) => {
+                        if let Some(incident) = incident {
+                            self.terminate_process_immediately_with_incident(
+                                pid, ExitReason::SystemLimit, incident,
+                            );
+                        } else {
+                            self.terminate_process_immediately(pid, ExitReason::SystemLimit);
+                        }
                         return false;
                     }
                     Err(failure) => Err(failure.into_public_error()),

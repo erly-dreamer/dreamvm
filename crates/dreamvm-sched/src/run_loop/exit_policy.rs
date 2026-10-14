@@ -307,10 +307,11 @@ impl Scheduler {
         &mut self,
         pid: &DreamPid,
         ack: dreamvm_node_substrate::ProcessApplyAck,
+        incident: Option<crate::host_attachment::HostPanic>,
     ) {
         match self
             .kernel
-            .select_process_apply_admission_incident(pid, ack)
+            .select_process_apply_admission_incident(pid, ack, incident)
             .expect("a failed apply retains exact original terminal authority")
         {
             crate::process_kernel::ResidentTerminalStart::Ready(selected) => {
