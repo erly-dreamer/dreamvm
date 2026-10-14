@@ -1,5 +1,11 @@
 # dreamvm-process
 
+A native home parks its original process-dictionary Vec in a lazy cold slot.
+The complete process inventory counts and relocates every key and value while
+Rust runs. An interpreted apply moves the same Vec into the interpreter under
+the original heap lease and returns it before releasing that lease. Empty
+storage is preadmitted so return never allocates dictionary custody.
+
 A stopped owner-local alias payload may fill a borrowed, prevalidated Inbox
 signal credit through the existing graph-copy result. It queues the original
 AliasMsg with its copied root and reset token, without intermediate Fragment

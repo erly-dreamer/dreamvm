@@ -3774,6 +3774,7 @@ impl ResidentSignalFoldHolder {
 pub struct ProcessRareState {
     /// Original preadmitted cancellation controls for armed moved-owner refs.
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
+    parked_process_dictionary: Option<Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>>,
     /// Process-local sequential-trace Lamport counter.
     ///
     /// The full unsigned counter survives token clearing. Token publication
@@ -4060,6 +4061,7 @@ impl ProcessRareState {
     fn assert_gc_field_contract(&self) {
         let Self {
             timer_cancellations,
+            parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
 
@@ -4126,6 +4128,7 @@ impl ProcessRareState {
 
         let _: &Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>> =
             timer_cancellations;
+        let _: &Option<Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>> = parked_process_dictionary;
         let _: fn(&crate::table::PreparedResidentTimerCancellation) =
             crate::table::PreparedResidentTimerCancellation::assert_detached_root_contract;
         let _: &u64 = seq_trace_clock;
@@ -4243,6 +4246,7 @@ impl ProcessRareState {
     pub(crate) fn new(identity_domain: VmIdentityDomain) -> Self {
         Self {
             timer_cancellations: None,
+            parked_process_dictionary: None,
             seq_trace_clock: 0,
             seq_trace_lastcnt: 0,
 
@@ -4717,10 +4721,14 @@ pub enum ProcessExecutionRootKind {
     ResidentSignalFold,
     /// Sole message root retained by one selected native mailbox await.
     ResidentMailboxAwaitMessage,
+    /// Original dictionary key parked while a native home executes.
+    ProcessDictionaryKey,
+    /// Original dictionary value parked while a native home executes.
+    ProcessDictionaryValue,
 }
 
 impl ProcessExecutionRootKind {
-    const COUNT: usize = 20;
+    const COUNT: usize = 22;
 
     const fn ordinal(self) -> usize {
         match self {
@@ -4744,6 +4752,8 @@ impl ProcessExecutionRootKind {
             Self::ResidentNativeMailboxDetach => 17,
             Self::ResidentSignalFold => 18,
             Self::ResidentMailboxAwaitMessage => 19,
+            Self::ProcessDictionaryKey => 20,
+            Self::ProcessDictionaryValue => 21,
         }
     }
 }
@@ -5615,6 +5625,12 @@ impl Process {
         self.inbox
             .resident_signal_root_counts(|kind| counts.increment(process_inbox_root_kind(kind)));
         if let Some(rare) = self.rare_opt() {
+            let dictionary = rare
+                .parked_process_dictionary
+                .as_ref()
+                .map_or(0, |slot| slot[0].len());
+            counts.set(ProcessExecutionRootKind::ProcessDictionaryKey, dictionary);
+            counts.set(ProcessExecutionRootKind::ProcessDictionaryValue, dictionary);
             let deferred = rare
                 .deferred_message_builders
                 .values()
@@ -5669,6 +5685,59 @@ impl Process {
             ),
         );
         counts
+    }
+
+    /// Preadmit the original dictionary's native-home slot before execution.
+    #[doc(hidden)]
+    #[allow(
+        clippy::result_unit_err,
+        reason = "native-home seating uses an allocation-free refusal"
+    )]
+    pub fn prepare_native_process_dictionary(&mut self) -> Result<(), ()> {
+        if self.rare.is_none() {
+            self.rare =
+                Some(ProcessRareStateBox::try_new(self.identity_domain.clone()).map_err(|_| ())?);
+        }
+        let rare = self.rare_opt_mut().expect("the cold holder is admitted");
+        if rare.parked_process_dictionary.is_none() {
+            let mut slot = Vec::new();
+            slot.try_reserve_exact(1).map_err(|_| ())?;
+            slot.push(Vec::new());
+            rare.parked_process_dictionary = Some(
+                slot.into_boxed_slice()
+                    .try_into()
+                    .ok()
+                    .expect("one original dictionary slot"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Move the rooted dictionary into the same heap's interpreter.
+    #[doc(hidden)]
+    pub fn take_native_process_dictionary(&mut self) -> Vec<(ExecutionWord, ExecutionWord)> {
+        let slot = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.parked_process_dictionary.as_mut())
+            .expect("native dictionary storage is preadmitted");
+        std::mem::take(&mut slot[0])
+    }
+
+    /// Restore the dictionary before releasing the same heap's child lease.
+    #[doc(hidden)]
+    pub fn restore_native_process_dictionary(
+        &mut self,
+        dictionary: Vec<(ExecutionWord, ExecutionWord)>,
+    ) {
+        let slot = self
+            .rare_opt_mut()
+            .and_then(|rare| rare.parked_process_dictionary.as_mut())
+            .expect("native dictionary storage is preadmitted");
+        assert!(
+            slot[0].is_empty(),
+            "only the original interpreter owns the active dictionary"
+        );
+        slot[0] = dictionary;
     }
 
     /// Aggregate capacity derived from [`Self::execution_root_counts`].
@@ -6764,6 +6833,14 @@ impl Process {
             visited.increment(kind);
         });
         if let Some(rare) = rare.as_deref_mut() {
+            if let Some(dictionary) = rare.parked_process_dictionary.as_mut() {
+                for (key, value) in &mut dictionary[0] {
+                    visit(ProcessExecutionRootKind::ProcessDictionaryKey, key);
+                    visited.increment(ProcessExecutionRootKind::ProcessDictionaryKey);
+                    visit(ProcessExecutionRootKind::ProcessDictionaryValue, value);
+                    visited.increment(ProcessExecutionRootKind::ProcessDictionaryValue);
+                }
+            }
             for builder in rare.deferred_message_builders.values_mut() {
                 for slot in builder.execution_word_roots_mut() {
                     visit(ProcessExecutionRootKind::DeferredMessage, slot);
@@ -9831,6 +9908,7 @@ impl SelectedMailboxAwaitAdmissionTransfer {
 // root inventory and exact installed heap remain upper scheduler authorities.
 struct ProcessRareOwnerFlight {
     timer_cancellations: Option<Box<[Option<crate::table::PreparedResidentTimerCancellation>; 3]>>,
+    parked_process_dictionary: Option<Box<[Vec<(ExecutionWord, ExecutionWord)>; 1]>>,
     seq_trace_clock: u64,
     seq_trace_lastcnt: u64,
     seq_trace_counter_generation: Option<crate::seq_trace_generation::SeqTraceGenerationStamp>,
@@ -9950,6 +10028,7 @@ impl ProcessRareStateBox {
         inverse.original = original;
         let ProcessRareState {
             timer_cancellations,
+            parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
             seq_trace_counter_generation,
@@ -10015,6 +10094,7 @@ impl ProcessRareStateBox {
         };
         ProcessRareOwnerFlight {
             timer_cancellations,
+            parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
             seq_trace_counter_generation,
@@ -10111,6 +10191,7 @@ impl ProcessRareOwnerFlight {
     fn into_prepared_owner_restore(self, inverse: ProcessRareOwnerInverse) -> ProcessRareStateBox {
         let Self {
             timer_cancellations,
+            parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
             seq_trace_counter_generation,
@@ -10180,6 +10261,7 @@ impl ProcessRareOwnerFlight {
         };
         original.push(ProcessRareState {
             timer_cancellations,
+            parked_process_dictionary,
             seq_trace_clock,
             seq_trace_lastcnt,
             seq_trace_counter_generation,

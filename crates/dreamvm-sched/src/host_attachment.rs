@@ -533,6 +533,8 @@ impl HostAttachmentPhase {
 }
 
 struct HostAttachmentEntry {
+    #[cfg(feature = "beam")]
+    native_apply_generation: u64,
     key: HostAttachmentKey,
     pid: Pid,
     phase: HostAttachmentPhase,
@@ -596,6 +598,8 @@ impl RustHostAttachmentRootAuthority<'_> {
 
     pub(crate) fn retain(&self) {
         let HostAttachmentEntry {
+            #[cfg(feature = "beam")]
+                native_apply_generation: _,
             key: _,
             pid: _,
             phase,
@@ -927,6 +931,8 @@ impl HostAttachmentStore {
             "a prepared Rust host cannot replace a live attachment"
         );
         self.entries.push(HostAttachmentEntry {
+            #[cfg(feature = "beam")]
+            native_apply_generation: 0,
             key: prepared.key,
             pid: prepared.pid.clone(),
             phase: HostAttachmentPhase::Pending {
@@ -959,6 +965,8 @@ impl HostAttachmentStore {
             "a prepared Rust host cannot replace a live attachment"
         );
         self.entries.push(HostAttachmentEntry {
+            #[cfg(feature = "beam")]
+            native_apply_generation: 0,
             key: prepared.key,
             pid: prepared.pid.clone(),
             phase: HostAttachmentPhase::Active(
@@ -1009,6 +1017,27 @@ impl HostAttachmentStore {
             key,
             pid,
         }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn begin_process_apply(&mut self, pid: &Pid, generation: u64) -> bool {
+        let Some(entry) = self.entries.iter_mut().find(|entry| {
+            entry.pid == *pid && matches!(entry.phase, HostAttachmentPhase::Active(_))
+        }) else {
+            return false;
+        };
+        if generation <= entry.native_apply_generation {
+            return false;
+        }
+        entry.native_apply_generation = generation;
+        true
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn matches_process_apply(&self, pid: &Pid, generation: u64) -> bool {
+        self.entries
+            .iter()
+            .any(|entry| entry.pid == *pid && entry.native_apply_generation == generation)
     }
 
     #[cfg(feature = "beam")]

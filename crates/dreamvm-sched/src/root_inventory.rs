@@ -1858,6 +1858,8 @@ impl RootCountPlan {
                 .checked_add(counts.get(ProcessExecutionRootKind::InboxSeqTraceLabel))
                 .expect("selected inbox root count overflowed");
             for (kind, category) in [
+                (ProcessExecutionRootKind::ProcessDictionaryKey, RootCategory::ProcessDictionaryKey),
+                (ProcessExecutionRootKind::ProcessDictionaryValue, RootCategory::ProcessDictionaryValue),
                 (
                     ProcessExecutionRootKind::ActiveSeqTraceLabel,
                     RootCategory::ActiveSeqTraceLabel,
@@ -6112,6 +6114,8 @@ fn visit_process<'roots>(
 ) -> ProcessZeroRoots {
     let complete = process.process.visit_execution_roots_mut(|kind, slot| {
         let category = match kind {
+            ProcessExecutionRootKind::ProcessDictionaryKey => RootCategory::ProcessDictionaryKey,
+            ProcessExecutionRootKind::ProcessDictionaryValue => RootCategory::ProcessDictionaryValue,
             ProcessExecutionRootKind::ActiveSeqTraceLabel => RootCategory::ActiveSeqTraceLabel,
             ProcessExecutionRootKind::InboxMessage => RootCategory::InboxMessage,
             ProcessExecutionRootKind::InboxSeqTraceLabel => RootCategory::InboxSeqTraceLabel,

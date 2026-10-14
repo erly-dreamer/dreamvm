@@ -23,9 +23,20 @@ fn runtime() -> SchedulerRuntime {
         "convergence_apply_mailbox",
         "convergence_apply_pdict",
         "convergence_apply_exception",
+        "convergence_mixed_target",
     ] {
         let parsed =
             dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
+        let module = dreamvm_ir::lower(&parsed, &BifTable::new()).unwrap();
+        let activated = scheduler
+            .activate_portable_module(Arc::new(module))
+            .unwrap();
+        scheduler.register_module(activated);
+    }
+    for name in ["lists", "erlang"] {
+        let parsed =
+            dreamvm_loader::parse_beam(dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap())
+                .unwrap();
         let module = dreamvm_ir::lower(&parsed, &BifTable::new()).unwrap();
         let activated = scheduler
             .activate_portable_module(Arc::new(module))
@@ -65,4 +76,149 @@ fn async_apply_uses_the_original_pid_and_returns_to_its_rust_body() {
         .recv_timeout(Duration::from_secs(5))
         .expect("same-pid apply returns to its original body");
     let _ = process;
+}
+
+fn small(value: i64) -> dreamvm_nif::OwnedTerm {
+    dreamvm_nif::OwnedTerm::portable_small(value).unwrap()
+}
+fn name(value: &str) -> dreamvm_nif::OwnedTerm {
+    dreamvm_nif::OwnedTerm::portable_atom(atom(value))
+}
+
+#[test]
+fn async_apply_preserves_dictionary_group_leader_mailbox_and_parent_roots() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        let leader = context.apply(atom("convergence_apply_identity"), atom("target_gl"), vec![]).await.unwrap();
+        let leader = dreamvm_etf::owned_to_etf(leader).unwrap();
+        let previous = context.apply(atom("convergence_apply_pdict"), atom("write"), vec![name("retained_key"), name("retained_value")]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(previous).unwrap(), erly_etf::Term::Atom(atom("undefined")));
+        context.send(context.self_pid(), (atom("left"), 1_u64)).unwrap();
+        context.send(context.self_pid(), (atom("chosen"), 2_u64)).unwrap();
+        context.send(context.self_pid(), (atom("left"), 3_u64)).unwrap();
+        let queued = context.apply(atom("convergence_apply_mailbox"), atom("queue_len"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(queued).unwrap(), erly_etf::Term::SmallInteger(3));
+        let selected = context.apply(atom("convergence_apply_mailbox"), atom("take"), vec![name("chosen")]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(selected).unwrap(), erly_etf::Term::SmallInteger(2));
+        // The owned value retained on the Rust stack is independently rooted.
+        let retained = context.apply(atom("convergence_apply_pdict"), atom("read"), vec![name("retained_key")]).await.unwrap();
+        for function in ["yield_then_self", "gc_then_self"] {
+            let result = context.apply_caught(atom("convergence_mixed_target"), atom(function), vec![]).await.unwrap_or_else(|error| match error { dreamvm_host_runtime::ProcessApplyError::Exception { class, reason, stacktrace } => panic!("{function}: {class:?} {:?} {:?}", dreamvm_etf::owned_to_etf(reason), dreamvm_etf::owned_to_etf(stacktrace)), error => panic!("{function}: {error:?}") });
+            assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(context.self_pid().to_erly()));
+        }
+        assert_eq!(dreamvm_etf::owned_to_etf(retained).unwrap(), erly_etf::Term::Atom(atom("retained_value")));
+        let read = context.apply(atom("convergence_apply_pdict"), atom("read"), vec![name("retained_key")]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(read).unwrap(), erly_etf::Term::Atom(atom("retained_value")));
+        let after = context.apply(atom("convergence_apply_identity"), atom("target_gl"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(after).unwrap(), leader);
+        for expected in [1, 3] {
+            assert!(matches!(context.recv::<(Atom, u64)>().await, Some(dreamvm_messaging::Delivery::Info((tag, value))) if tag == atom("left") && value == expected));
+        }
+        let _ = context.apply(atom("convergence_apply_mailbox"), atom("post_send"), vec![]).await.unwrap();
+        assert!(matches!(context.recv::<(Atom, u64)>().await, Some(dreamvm_messaging::Delivery::Info((tag, 42))) if tag == atom("post")));
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mailbox and state survive same-pid transitions");
+}
+
+#[test]
+fn async_caught_apply_preserves_exception_class_reason_stack_and_live_parent() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            for (function, class_name, reason_name) in [
+                ("raise_error", "error", "boom"),
+                ("raise_throw", "throw", "thrown"),
+                ("raise_exit", "exit", "exited"),
+            ] {
+                let error = context
+                    .apply_caught(atom("convergence_apply_exception"), atom(function), vec![])
+                    .await
+                    .unwrap_err();
+                let dreamvm_host_runtime::ProcessApplyError::Exception {
+                    class,
+                    reason,
+                    stacktrace,
+                } = error
+                else {
+                    panic!("expected caught BEAM exception")
+                };
+                assert_eq!(class, atom(class_name));
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(reason).unwrap(),
+                    erly_etf::Term::Atom(atom(reason_name))
+                );
+                assert!(!stacktrace.is_portable_nil());
+                let result = context
+                    .apply(
+                        atom("convergence_apply_identity"),
+                        atom("target_self"),
+                        vec![],
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(result).unwrap(),
+                    erly_etf::Term::Pid(context.self_pid().to_erly())
+                );
+            }
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("caught exception resumes original Rust body");
+}
+
+#[test]
+fn canceling_an_active_apply_revokes_context_and_terminates_its_original_pid() {
+    let runtime = runtime();
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let (done, received) = std::sync::mpsc::channel();
+    let process = runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        context.ready();
+        started.send(()).unwrap();
+        tokio::select! {
+            _ = context.apply(atom("convergence_mixed_target"), atom("recv_then_reply"), vec![small(60_000)]) => panic!("receiving child cannot finish without mail"),
+            _ = release_rx => {}
+        }
+        assert!(matches!(context.send(context.self_pid(), 7_u64), Err(dreamvm_messaging::ProcessEffectError::ProcessGone)));
+        assert!(context.recv::<u64>().await.is_none());
+        assert!(matches!(context.link(context.self_pid()).await, Err(dreamvm_messaging::ProcessEffectError::ProcessGone)));
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let summary = process.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "child never entered receive: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+    release.send(()).unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("cancel revokes context before next effect");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while process.summary_blocking().unwrap().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "abandoned apply never retired its original resident"
+        );
+        std::thread::yield_now();
+    }
 }

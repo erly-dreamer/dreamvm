@@ -76435,6 +76435,16 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn begin_process_apply(&mut self, pid: &DreamPid, generation: u64) -> bool {
+        if let Some(directory_generation) =
+            self.state.pid_directory_handle().directory_generation(pid)
+        {
+            self.release_runtime_host_gate_for_effect(pid, directory_generation);
+        }
+        self.host_attachments.begin_process_apply(pid, generation)
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn prepare_rust_apply_interp(
         &mut self,
         pid: &DreamPid,
@@ -76456,6 +76466,7 @@ impl ProcessKernel {
         };
         let term_lease = state.term_domain_lease();
         let transaction = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+            process.prepare_native_process_dictionary()?;
             let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(pid.clone(), &heap_scope, argument_count).ok_or(())?;
             if argument_count != 0 {
                 let plan = RootCountPlan::rust_host(process);
@@ -76497,7 +76508,14 @@ impl ProcessKernel {
         ack: dreamvm_node_substrate::ProcessApplyAck,
     ) -> Result<(), ()> {
         let (_, key) = self.host_attachments.active_identity(pid).ok_or(())?;
-        let home = self.host_attachments.park_for_apply(pid, key).ok_or(())?;
+        let mut lease = self.residents.lease_pid(pid).map_err(|_| ())?.ok_or(())?;
+        let Some(home) = self.host_attachments.park_for_apply(pid, key) else {
+            lease.finish_parked();
+            return Err(());
+        };
+        task.interp.install_process_dictionary_for_home(
+            lease.process_mut().take_native_process_dictionary(),
+        );
         task.rust_apply_parent = Some(Box::new(crate::task::RustApplyParent {
             home,
             generation,
@@ -76505,7 +76523,6 @@ impl ProcessKernel {
             ack,
             result: None,
         }));
-        let mut lease = self.residents.lease_pid(pid).map_err(|_| ())?.ok_or(())?;
         lease.enter_rust_apply(key, task);
         assert!(lease.finish_queued(false));
         Ok(())
@@ -76522,6 +76539,10 @@ impl ProcessKernel {
             return false;
         }
         if !self.host_attachments.reserve_apply_restore() {
+            if let Ok(Some(mut lease)) = self.residents.lease_pid(pid) {
+                lease.process_mut().status = ProcessStatus::Runnable;
+                assert!(lease.finish_queued(false));
+            }
             return false;
         }
         let Some(mut lease) = self
@@ -76531,7 +76552,10 @@ impl ProcessKernel {
         else {
             return false;
         };
-        let (task, mut parent) = lease.leave_rust_apply();
+        let (mut task, mut parent) = lease.leave_rust_apply();
+        lease
+            .process_mut()
+            .restore_native_process_dictionary(task.interp.take_process_dictionary_for_home());
         self.host_attachments.restore_after_apply(parent.home);
         lease.finish_parked();
         let result = parent
@@ -76553,7 +76577,9 @@ impl ProcessKernel {
                 .as_ref()
                 .is_some_and(|parent| parent.generation == generation)
         });
-        if matches!(matches, Ok(Some(true))) || self.host_attachments.contains(pid) {
+        if matches!(matches, Ok(Some(true)))
+            || self.host_attachments.matches_process_apply(pid, generation)
+        {
             self.retain_selected_signal_exit_for_scheduler(pid, ExitReason::Kill);
         }
     }

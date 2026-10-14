@@ -1735,9 +1735,9 @@ impl AsyncCtx {
         };
         let result = receive
             .await
-            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed);
+            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         cancellation.armed = false;
-        result?
+        result
     }
 
     /// This process's pid.

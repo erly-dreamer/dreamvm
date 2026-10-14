@@ -1730,13 +1730,41 @@ impl BeamSlotDriver<'_> {
         first_incident: Option<crate::host_attachment::HostPanic>,
         post_effect: &mut PostBeamSlotEffect,
     ) {
-        if let Some(parent) = task.rust_apply_parent.as_mut().filter(|parent| parent.caught) {
+        let mut first_incident = first_incident;
+        let mut caught_reason = caught_reason;
+        if task
+            .rust_apply_parent
+            .as_ref()
+            .is_some_and(|parent| parent.caught)
+            && first_incident.is_none()
+        {
+            let retired = std::mem::replace(&mut caught_reason, OwnedTerm::portable_nil());
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(retired)))
+            {
+                first_incident = Some(incident);
+            }
+        }
+        if let Some(parent) = task
+            .rust_apply_parent
+            .as_mut()
+            .filter(|parent| parent.caught && first_incident.is_none())
+        {
             let class = erly_symbols::Atom::known(match class {
-                ExceptionClass::Error => "error", ExceptionClass::Exit => "exit", ExceptionClass::Throw => "throw",
+                ExceptionClass::Error => "error",
+                ExceptionClass::Exit => "exit",
+                ExceptionClass::Throw => "throw",
             });
-            parent.result = Some(Err(dreamvm_node_substrate::ProcessApplyError::Exception { class, reason: value, stacktrace }));
+            parent.result = Some(Err(dreamvm_node_substrate::ProcessApplyError::Exception {
+                class,
+                reason: value,
+                stacktrace,
+            }));
             active.process_mut().status = ProcessStatus::Waiting;
-            *post_effect = PostBeamSlotEffect::ApplyResult { pid: pid.clone(), result: OwnedTerm::portable_nil() };
+            *post_effect = PostBeamSlotEffect::ApplyResult {
+                pid: pid.clone(),
+                result: OwnedTerm::portable_nil(),
+            };
             return;
         }
         let log_if_undelivered = matches!(class, ExceptionClass::Error | ExceptionClass::Throw);
@@ -6340,6 +6368,20 @@ impl Scheduler {
                 // because BIFs reach this process through scoped resident operations.
                 // Its Drop still guarantees context-out on early return or unwind.
 
+                // Restoration capacity refusal requeues this exact completed
+                // child. Retry its parent publication without another opcode.
+                if task
+                    .rust_apply_parent
+                    .as_ref()
+                    .is_some_and(|parent| parent.result.is_some())
+                {
+                    active_kernel.process_mut().status = ProcessStatus::Waiting;
+                    post_effect = PostBeamSlotEffect::ApplyResult {
+                        pid: erl_pid.clone(),
+                        result: OwnedTerm::portable_nil(),
+                    };
+                    finish_slot!(RunResult::Waiting(erl_pid));
+                }
                 let _alloc_pressure_guard = {
                     let (young_limit, young_len) = heap_scope.young_allocation_pressure_base();
                     dreamvm_gc::arm_alloc_pressure_cap(young_limit, young_len);
@@ -10735,8 +10777,11 @@ impl Scheduler {
                             .take()
                             .expect("a selected terminal detaches X0 before publication");
                         if let Some(parent) = task.rust_apply_parent.as_mut() {
-                            parent.result = Some(Ok(return_value.clone()));
-                            post_effect = PostBeamSlotEffect::ApplyResult { pid: erl_pid.clone(), result: return_value };
+                            parent.result = Some(Ok(return_value));
+                            post_effect = PostBeamSlotEffect::ApplyResult {
+                                pid: erl_pid.clone(),
+                                result: OwnedTerm::portable_nil(),
+                            };
                             active_kernel.process_mut().status = ProcessStatus::Waiting;
                             finish_slot!(RunResult::Waiting(erl_pid));
                         }
