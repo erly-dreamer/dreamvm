@@ -20,7 +20,10 @@ then extend homes and native execution through the same handoff. The
 
 The accepted C1/C3 base provides inert execution words, explicit heap and
 Fragment ownership, complete roots, ArrivalIngress, ResidentStore, and
-RunLease. General same-pid apply and original benchmark recovery remain open.
+RunLease. Async Rust homes support interpreted same-pid calls to loaded,
+exported MFAs through the resident mailbox. Remaining homes, fun calls,
+autoload, integrated qualification, and original benchmark recovery remain
+open.
 Linked
 lexical Rust functions and supported Rustler normal/dirty callbacks execute
 through the existing provider and exact-generation module-load owners; general
