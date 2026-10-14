@@ -123,7 +123,9 @@ mod native_callback;
 mod process_apply;
 pub use process_apply::ProcessApplyError;
 #[doc(hidden)]
-pub use process_apply::{ProcessApplyAck, ProcessApplyRequest, ProcessApplyResult};
+pub use process_apply::{
+    ProcessApplyAck, ProcessApplyRequest, ProcessApplyResult, ProcessApplyTarget,
+};
 mod query;
 #[doc(hidden)]
 #[cfg(feature = "beam")]

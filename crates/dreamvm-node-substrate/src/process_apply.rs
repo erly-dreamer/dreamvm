@@ -75,13 +75,26 @@ impl ProcessApplyAck {
 /// through source-preserving admission refusal, then parks the original host.
 #[doc(hidden)]
 #[derive(Debug)]
+pub enum ProcessApplyTarget {
+    /// A loaded exported function.
+    Mfa {
+        /// Module containing the exported function.
+        module: Atom,
+        /// Exported function to enter.
+        function: Atom,
+    },
+    /// The original owned fun, interpreted by ordinary `erlang:apply/2`.
+    Fun(OwnedTerm),
+}
+
+/// One owned application and its original completion.
+#[doc(hidden)]
+#[derive(Debug)]
 pub struct ProcessApplyRequest {
     /// A nonwrapping context operation identity, including cancellation.
     pub generation: u64,
-    /// Module containing the exported function.
-    pub module: Atom,
-    /// Exported function to enter.
-    pub function: Atom,
+    /// Target qualified by the ordinary interpreter under the original pid.
+    pub target: ProcessApplyTarget,
     /// Independently owned arguments, never borrowed resident words.
     pub arguments: Vec<OwnedTerm>,
     /// Whether an exception resumes the original Rust continuation.
