@@ -33,24 +33,30 @@ Residency is fixed. The old owning-term runtime is removed. Bounded integer
 native execution and recovery prototypes do not establish broad generated
 execution or integrated performance acceptance.
 
-Async and Thread Rust homes receive through the resident mailbox and can
-enter a loaded, exported MFA or owned local or external fun under the
-original pid through the interpreter. Initial fun admission leaves absent
-targets unloaded. The parked parent preserves dictionary, roots, and
-lifecycle across return, caught exceptions, cancellation, and close.
-Broader fun qualification, code autoload, and the remaining homes are
-unfinished. Thread receive and probe park the original OS thread for the
-resident owner response, and apply preserves the pool permit and
-finalizer. Hosted Rust services still forward unread values to external
-channels. Linked lexical Rust functions and supported Rustler normal/dirty
-callbacks execute through the selected provider and module-load owners.
-General process-aware callback reentry is unfinished. General same-pid
-apply, parent publication across homes, and broader native statepoints
-remain unfinished. Existing source already provides bounded native-mailbox
-detachment and rooted progress; reuse it before adding another preparation
-owner. The [C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) and
-[performance status](../perf/status.md) own attribution and measured
-standing.
+Async, Thread and Fiber receive through the resident mailbox and enter an MFA
+or owned local/external fun under their original pid through the interpreter.
+Initial targets follow ordinary loading and error-handler rules; embedded
+runtimes admit code explicitly. Thread preserves its OS-thread permit and
+finalization. Fiber retains its actual boot task and coroutine under complete
+roots; its boot-bank storage cost remains open.
+
+Typed and raw services use the resident mailbox and serialize owned BEAM
+actions with their original callback state and reply capability. Async
+factories borrow an exclusive initialization context before returning state.
+Async, Thread, service actions and initialization also perform typed caller-
+owned service calls and registry lookup through ordinary `gen_server` code.
+Return, caught errors, aliases, reply timeouts and cancellation preserve the
+original process authority. The superseded service value-forwarding route is
+removed.
+
+Linked lexical Rust functions and supported Rustler normal/dirty callbacks
+execute through selected provider and exact-generation module-load owners.
+Process-aware callback reentry, reusable external scopes, broad generated
+execution and integrated release qualification remain unfinished. Existing
+bounded mailbox detachment, parent roots and terminal owners are the basis for
+those consumers. The [interop plan](rust-beam-process-convergence.md) owns the
+remaining boundaries; [C1/C3 lessons](../perf/c1-c3-recovery-lessons.md) and
+[performance status](../perf/status.md) own attribution and measured standing.
 
 ## Preserve semantics, reopen physical choices
 

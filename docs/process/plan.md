@@ -21,19 +21,27 @@ accepted authority cut does not establish performance recovery or general
 Rust-to-BEAM same-pid apply. Bounded native execution and retained prototypes
 still need integrated qualification.
 
-Async, Thread, and Fiber homes now use one resident mailbox and interpreter-
-based same-pid apply for exported MFAs and owned local or external
-funs. Initial targets share ordinary loading and error-handler rules.
-Embedded runtimes require explicit code admission. Thread receive and
-probe park the original OS thread until the resident owner settles the
-request, preserving its pool permit and finalizer. Fiber parks its actual
-coroutine and boot task under complete roots, then restores both on the
-original scheduler thread before delivering a result. Its existing boot-bank
-storage cost remains unfinished. Integrated
-qualification continues alongside attributed cost removal. Reuse current
-ingress, bounded detachment, roots, attachments, and ordinary interpreter
-dispatch to extend that operation to services and
-nested calls. Broader native execution consumes the same handoff.
+Async, Thread, and Fiber homes use one resident mailbox and interpreter-based
+same-pid apply for exported MFAs and owned local or external funs. Initial
+targets share ordinary loading and error-handler rules; embedded runtimes
+require explicit code admission. Thread preserves its OS thread, pool permit
+and finalizer. Fiber retains its actual coroutine and boot task under complete
+roots, then restores them on the original scheduler thread. Its boot-bank
+storage cost remains unfinished.
+
+Typed and raw services serialize owned BEAM actions in the original callback
+loop, preserving state and reply capabilities across suspension. Their async
+factories borrow an exclusive initialization context before returning state.
+Async, Thread, service actions and initialization can call a typed service and
+resolve its registry name under the original pid and dictionary. Existing
+aliases, monitors, reply timeouts, cancellation and terminal receipts remain
+in authority; no helper pid or second unread queue serves these operations.
+
+Extend the existing handoff to process-aware nested callbacks and reusable
+external process scopes. Qualify supported homes together with actual hosted
+supervision, process-local state and resource terminals. Broader native
+execution consumes the same handoff. Integrated release qualification and
+attributed cost removal continue together.
 
 Native application uses a real embedded tail-call support module for owned
 funs and unresolved MFAs. Minimal application-only runtimes need

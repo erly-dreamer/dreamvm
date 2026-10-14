@@ -21,51 +21,48 @@ Native-only processes allocate no placeholder BEAM task or full register bank.
 
 ## Starting point and reusable work
 
-Async, Thread, and Fiber homes use one resident mailbox and interpreter-based
-same-pid apply for exported MFAs and owned local or external funs.
-Initial targets use ordinary loading and error-handler rules; embedded
-runtimes require explicit code admission. The parent retains its dictionary
-and resumes only after
-lawful restoration; cancellation and close select the original process
-terminal. Thread receive and probe use the resident owner endpoint and
-park the original OS thread; apply retains its original pool permit and
-finalizer. Fiber retains the actual boot task and coroutine, includes the
-parked bank in root admission, and restores both before resuming on the
-original scheduler thread. Its retained boot-bank cost remains open. Hosted
-service homes still use value channels, and their same-pid operations remain
-unfinished. Broader fun generation, purge, service replay,
-cancellation and close qualification continues. Linked application-
-authored Rust functions and normal/dirty Rustler callbacks already execute
-through the selected provider and module-load owners. Their external
-consumer covers wrapper activation, exceptions, resource identity, reload
-rejection, and independent VM activation. Current C1/C3 owners already
-provide ingress, exact roots, resident leases, canonical detached values,
-and bounded mailbox-detach progress. Selected interpreter fun routes
-already have callable-generation rules. Reuse these consumers and their
-fixtures instead of restarting their proof as inactive packages.
+Async, Thread and Fiber homes use one resident mailbox and interpreter-based
+same-pid apply for MFAs and owned local or external funs. Initial targets use
+ordinary loading and error-handler rules; embedded runtimes require explicit
+code admission. Parents retain dictionary and roots through restoration;
+cancellation and close select the original process terminal. Thread retains
+its OS thread, pool permit and finalizer. Fiber retains its actual boot task
+and coroutine under complete roots and resumes on the original scheduler
+thread; its boot-bank storage cost remains open.
+
+Typed and raw service callbacks use the same resident mailbox and an owned
+action loop. State and the original reply capability survive suspension, and
+no second stateful callback runs while the child is active. Async factories
+borrow an exclusive initialization context before returning state. Async,
+Thread, service actions and initialization support typed caller-owned service
+calls and registry lookup through ordinary `gen_server` code, including aliases,
+reply timeout, late-reply refusal and cancellation.
+
+Linked application-authored Rust functions and normal/dirty Rustler callbacks
+execute through selected provider and module-load owners. Existing consumers
+cover wrapper activation, exceptions, resource identity, generation changes,
+VM isolation, GC and original-home terminals. Reuse their exact roots, resident
+leases, detached values and ordinary dispatch for process-aware nested
+callbacks, reusable external process scopes and remaining release evidence.
+Do not restart these boundaries as inactive packages.
 
 A receive endpoint owns requests and independent results, not mutable process
 state or code generation. A parked apply parent owns continuation and roots.
 Keep their roles clear while letting one process context serialize both.
 
-## First complete consumer
+## Integrated consumer
 
-Prefer async as the first external home. Build one small Rust process which:
+Keep the existing mixed-language consumer as the integration spine: a native
+process enters interpreted BEAM with queued mail, preserves pid and dictionary,
+receives, allocates, collects, yields and calls a linked Rust helper, then
+resumes with a result or caught exception. The concurrently runnable sibling
+remains its fairness control. Extend this consumer through remaining nested,
+resource and lifecycle boundaries with the same terminal and roots.
 
-1. has unread ordinary and priority mail visible to standard process-info;
-2. invokes a BEAM function as its own pid with preserved dictionary and group
-   leader;
-3. lets the child receive, allocate, collect, yield, and call a Rust helper;
-4. receives the result or caught exception in the original Rust continuation;
-5. retains unconsumed messages in order across the switch; and
-6. handles cancel, process exit, and VM shutdown with one terminal.
-
-Include a concurrently runnable sibling as the fairness control. Start with
-an interpreted child, with generated execution unavailable as an attribution
-control. A helper process may remain only for explicitly isolated eval.
-
-This consumer selects the physical context and parent storage. Do not finish
-a large receive-only framework before checking that it admits the mode switch.
+The interpreter remains an independent control when generated execution grows.
+A helper process belongs only to explicitly isolated eval. The selected parent
+and mailbox owners are the starting implementation, not a reason to recreate a
+receive framework before each new home.
 
 ## Work packages
 
@@ -119,18 +116,14 @@ callbacks, and generated BEAM-native execution are separate capabilities.
 Activate each supported surface with its real consumer and public docs rather
 than waiting for every generated opcode or labelling an old certification live.
 
-### Remaining homes and callbacks
+### Process-aware callbacks and external scopes
 
-Reuse that protocol for admitted threads, fibers, typed/raw services, and
-process-aware native callbacks. Preserve their distinct wait and finalization
-rules. A thread parks while the child runs; a fiber publishes owned values
-before park; a service does not invoke a second stateful callback while its
-child is active. Ordinary deferred reply work remains an explicitly separate
-service operation.
-
-Each home switches and deletes its superseded route once the complete consumer
-works. Do not retain a selector for the old helper or second queue. The shared
-implementation need not be activated in every home in one giant commit.
+Extend the established parent protocol to process-aware native callbacks and
+external scopes. Preserve the existing homes' distinct wait and finalization
+rules: Thread retains its OS thread, Fiber retains its coroutine, and services
+serialize stateful callbacks. Ordinary deferred replies remain a separate
+service operation. New consumers must retire their superseded route directly,
+without retaining a helper or second receive queue as a selector.
 
 Include reusable external Rust process scopes. A scope creates one real pid,
 lends one exclusive context, and owns normal return, panic, cancellation,
@@ -145,32 +138,22 @@ real hosted-service and application consumers.
 
 ### Caller-owned calls and registry resolution
 
-The next useful consumer is a typed service call from an active native home,
-including a `via` destination whose `whereis_name/1` observes the caller's pid
-and dictionary. Start with a serialized service callback and the same async or
-thread operation. Keep the public Node API's isolated evaluation distinct.
+Async, Thread, typed/raw service actions and borrowed initialization contexts
+run typed requests through ordinary `gen_server:call/3` under the original pid
+and dictionary. One encoded argument-list source enters the existing original-
+heap apply import; existing owned MFA and fun arguments retain their path.
+Ordinary BEAM code owns registry dispatch, monitor and reply alias, timeout and
+late-reply behavior. Homes retain exclusive waiting, service state and reply
+capability. The scheduler owns bounded preparation, complete roots and refusal.
 
-Seat typed request and registry-name recipes through the existing apply import
-under the original process scope. Reuse the ordinary loaded `gen` call path and
-registry MFA dispatch rather than a Rust resolver or helper pid. Existing
-owned-term MFA and fun arguments retain their current path. The scheduler owns
-bounded recipe preparation, root admission and refusal; homes own exclusive
-waiting and the service's one-shot state and reply continuation.
-
-The decisive consumer laws are:
-
-- registry callbacks report the original caller pid and retain its dictionary;
-- the original call uses its ordinary reply alias and monitor, with exact
-  `DOWN`, timeout and late-reply behavior;
-- queued service callbacks remain serialized while call or resolution waits;
-- moving GC preserves typed request values and complex registry names;
-- missing code, missing names and admission refusal preserve the live caller
-  when ordinary semantics allow it, while cancellation closes that caller;
-- native-only execution refuses the operation without inventing BEAM backing.
-
-Qualify one actual hosted call and resolver together before extending every
-home. Preserve ordinary initial-target loading and error-handler precedence.
-Reusable external process scopes remain a separate consumer cut.
+Preserve these controls as the remaining homes and external scopes activate:
+original registry caller and dictionary, moving GC, unread mail, serialized
+callbacks, exact `DOWN` and timeout behavior, late replies, source retirement,
+native-only refusal, cancellation and ordinary initial-target loading. Fiber's
+existing selected call and registry route remains a distinct consumer to
+reconcile with the common typed call API; sharing an enum alone does not
+qualify that cut. Reusable external process scopes need their own actual caller
+and terminal consumer.
 
 ### Funs, nesting, and generation lifetime
 
@@ -199,11 +182,11 @@ Update examples, guides, references, generated wrappers, and rustdoc together.
 Preserve native-only builds, external consumers, and scoped ownership. Remove
 stale pending-message counts and mode-specific cache truth at each cutover.
 
-Select and document caught versus uncaught apply names and defaults, cancellation
-policy, the service action for a suspended callback, and Rust-active status and
-current-function presentation. No home is complete because it shares an enum
-with another home. Typed and raw services, scheduler-native specialists, BIF
-callbacks, and external scopes each need their actual consumer activated.
+Preserve the public caught/uncaught, cancellation, serialized-action and
+Rust-active introspection contracts as new consumers activate. No home is
+complete because it shares an enum with another home. Scheduler-native
+specialists, process-aware callbacks and external scopes each need an actual
+consumer, complete roots and original-home terminal proof.
 
 ## What to measure while choosing the design
 

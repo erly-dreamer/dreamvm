@@ -13,28 +13,37 @@ must describe available behavior accurately.
 
 The [current work](plan.md) and
 [joint runtime delivery plan](../plans/runtime-architecture-ceiling-removal.md)
-give native Rust interop and performance equal shipping priority. Start with a
-small interpreted same-pid consumer while removing attributed existing costs;
-then extend homes and native execution through the same handoff. The
+give native Rust interop and performance equal shipping priority. Extend the
+interpreted same-pid consumers to process-aware callbacks and broader native
+execution while removing attributed existing costs. The
 [plan index](../plans/README.md) routes other active and conditional work.
 
 The accepted C1/C3 base provides inert execution words, explicit heap and
 Fragment ownership, complete roots, ArrivalIngress, ResidentStore, and
 RunLease. Async, Thread, and Fiber homes support interpreted same-pid calls
-to exported MFAs and owned local or external funs through the
-resident mailbox. Initial targets follow ordinary loading and error-handler
-rules; embedded runtimes require explicit admission. Thread receive and probe
-use owner roundtrips while retaining the original OS thread and pool
-permit. Fiber parks its actual coroutine and boot task, counts the parked bank
-in complete roots, and resumes on the original scheduler thread. Its existing
-boot-bank storage cost remains open. Remaining services, nested callbacks,
-integrated qualification, and original benchmark recovery remain open. Linked
-lexical
-Rust functions and supported Rustler normal/dirty callbacks execute
-through the existing provider and exact-generation module-load owners;
-general process-aware callback reentry remains unfinished. Bounded integer
-native execution and spike improvements are not complete native/lifecycle
-qualification. The old owning-value backend is removed.
+to exported MFAs and owned local or external funs through the resident mailbox. Initial
+targets follow ordinary loading and error-handler rules; embedded runtimes
+require explicit admission. Thread receive and probe retain the original OS
+thread and pool permit. Fiber parks its actual coroutine and boot task under
+complete roots, then resumes on the original scheduler thread; its boot-bank
+storage cost remains open.
+
+Typed and raw services use that mailbox and one serialized action loop for
+BEAM calls from call, cast, info and continuation callbacks. Async service
+factories borrow an exclusive initialization context before returning state.
+Async, Thread, service actions and initialization support typed caller-owned
+`gen_server` requests and registry resolution under the original pid and
+dictionary. Reply aliases, timeout and cancellation follow the ordinary call
+and process-terminal contracts. Public behavior lives in the
+[process-home reference](../reference/rust-sdk/process-homes.md).
+
+Linked lexical Rust functions and supported Rustler normal/dirty callbacks
+execute through existing provider and exact-generation module-load owners.
+Process-aware callback reentry, reusable external process scopes, broader
+native/lifecycle qualification, integrated release checks, and original
+benchmark recovery remain unfinished. Bounded integer native execution and
+spike improvements do not close those boundaries. The old owning-value
+backend is removed.
 
 Native application uses a real embedded tail-call support module for owned
 funs and unresolved MFAs. Minimal application-only runtimes need
