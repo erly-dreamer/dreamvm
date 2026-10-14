@@ -28393,7 +28393,9 @@ mod tests {
 
         let (equal, equality_work) = semantic_equal(&deep_left, &deep_right).unwrap();
         assert!(equal);
-        assert!(equality_work.equality_seen_peak_len >= 2_048);
+        // Scalar-headed cons tails use one pending pair without DAG memo rows.
+        assert_eq!(equality_work.equality_stack_peak_len, 1);
+        assert_eq!(equality_work.equality_seen_peak_len, 0);
         assert!(equality_work.equality_seen_capacity >= equality_work.equality_seen_peak_len);
         assert!(equality_work.scratch_peak_known_payload_bytes > 0);
 
@@ -28402,6 +28404,12 @@ mod tests {
         assert_eq!(dag_work.object_visits, 2);
         assert_eq!(dag_work.field_visits, 4);
         assert!(dag_work.memo_peak_len >= 2);
+        let (other_dag, _) = domains.dag_tuple(true);
+        let (equal, equality_work) = semantic_equal(&dag, &other_dag).unwrap();
+        assert!(equal);
+        assert_eq!(equality_work.equality_seen_peak_len, 2);
+        assert!(equality_work.equality_seen_capacity >= equality_work.equality_seen_peak_len);
+        assert!(equality_work.scratch_peak_known_payload_bytes > 0);
     }
 
     #[test]
