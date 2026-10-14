@@ -529,3 +529,65 @@ fn active_apply_shutdown_revokes_resources_once_and_reclaims_original_host() {
     assert_eq!(drops.load(Ordering::Relaxed), 1);
     assert_eq!(LIVE_APPLY_OWNER_PROBES.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn long_same_pid_apply_yields_to_a_sibling_native_process() {
+    let runtime = runtime();
+    let (finished, finished_rx) = std::sync::mpsc::channel();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let result = context
+                .apply(
+                    atom("convergence_mixed_target"),
+                    atom("work"),
+                    vec![small(3_000)],
+                )
+                .await
+                .unwrap();
+            finished
+                .send(dreamvm_etf::owned_to_etf(result).unwrap())
+                .unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let summary = process.summary_blocking().unwrap().unwrap();
+        if summary.reductions > 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "applied work never ran a slot"
+        );
+        std::thread::yield_now();
+    }
+    let (sibling, sibling_rx) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context.send(context.self_pid(), 31_u64).unwrap();
+            assert!(matches!(
+                context.recv::<u64>().await,
+                Some(dreamvm_messaging::Delivery::Info(31))
+            ));
+            sibling.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    sibling_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sibling progresses while original apply uses ordinary slots");
+    assert!(
+        matches!(
+            finished_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ),
+        "long applied work monopolized its scheduler"
+    );
+    assert_eq!(
+        finished_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+        erly_etf::Term::Integer(1_501_500_000)
+    );
+}

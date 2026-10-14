@@ -121,10 +121,11 @@ body then resumes and can receive the remaining mail.
 
 `apply` lets an uncaught BEAM exception terminate the process. `apply_caught`
 returns `ProcessApplyError::Exception` with the original exception class, reason
-and BEAM stacktrace. Both require an exported function in a loaded module. Admission errors leave
-the original context available; `Resources` reports that process storage could
+and BEAM stacktrace. Both require an exported function in a loaded module.
+Admission errors leave the original context available; `Resources` reports that process storage could
 not admit the call. The native home stays on its original scheduler while the
 applied function runs.
+
 Dropping a dispatched apply terminates the process and closes its execution
 context. Later sends, receives and lifecycle effects from that context refuse;
 a completed apply disarms this cancellation policy. Node-level eval remains an
