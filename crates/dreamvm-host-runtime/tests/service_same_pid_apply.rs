@@ -873,11 +873,19 @@ fn active_child_max_heap_kill_skips_service_terminate_and_resume() {
 
 fn initializing_child_terminal(close_vm: bool) {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    struct InitFutureDrop(Option<DropWitness>, std::sync::mpsc::Sender<()>);
+    impl Drop for InitFutureDrop {
+        fn drop(&mut self) {
+            drop(self.0.take());
+            let _ = self.1.send(());
+        }
+    }
     let runtime = runtime();
     let node = runtime.node().clone();
     let drops = Arc::new(AtomicUsize::new(0));
     let resumes = Arc::new(AtomicUsize::new(0));
     let (original, pid) = std::sync::mpsc::channel();
+    let (drop_complete, dropped) = std::sync::mpsc::channel();
     let spawning = std::thread::spawn({
         let drops = drops.clone();
         let resumes = resumes.clone();
@@ -888,8 +896,9 @@ fn initializing_child_terminal(close_vm: bool) {
                     let drops = drops.clone();
                     let resumes = resumes.clone();
                     let original = original.clone();
+                    let drop_complete = drop_complete.clone();
                     Box::pin(async move {
-                        let _local = DropWitness(drops);
+                        let _local = InitFutureDrop(Some(DropWitness(drops)), drop_complete);
                         original.send(context.self_pid().clone()).unwrap();
                         let fun = context
                             .apply(
@@ -939,6 +948,13 @@ fn initializing_child_terminal(close_vm: bool) {
         assert!(
             matches!(result, Err(dreamvm_host_runtime::SpawnError::InitTimeout { timeout }) if timeout == Duration::from_secs(2))
         );
+    }
+    // Directory retirement belongs to the VM owner. The initializer future
+    // retires on its Tokio executor, so join that actual local before counting.
+    dropped
+        .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .expect("original initializer local retires within the existing deadline");
+    if !close_vm {
         while original.summary_blocking().unwrap().is_some() {
             assert!(
                 std::time::Instant::now() < deadline,
