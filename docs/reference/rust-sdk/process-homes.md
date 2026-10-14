@@ -72,7 +72,7 @@ future remains part of the service: a panic exits the service, and service or
 VM shutdown cancels unfinished work.
 
 A call handler can return `TypedCallReply<Reply, Self>::apply(...)` to run a
-loaded BEAM function as the service. The action owns its arguments and a
+BEAM function as the service. The action owns its arguments and a
 one-shot continuation that receives `&mut Self`, an owned result, and a fresh
 `ServiceContext`. BEAM uses the same pid, mailbox, dictionary and group leader.
 Other service callbacks wait until the continuation returns its next action;
@@ -95,7 +95,7 @@ and continue callbacks return one `raw::Action<State>` with the same apply
 constructors. `Action::ContinueWith` invokes the next continue callback before
 receiving another mailbox message, including after suspended BEAM work.
 Synchronous state factories receive no process context. Async factories borrow
-`ServiceInitContext` and return a boxed future, so they can call loaded BEAM
+`ServiceInitContext` and return a boxed future, so they can call BEAM
 code or exchange ordinary mailbox messages as the reserved service pid before
 returning state. Returning state completes initialization. The context cannot be
 retained in that state. The typed `started` callback runs after initialization.

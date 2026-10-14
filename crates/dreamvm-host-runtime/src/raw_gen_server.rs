@@ -1038,13 +1038,15 @@ type RawActionContinuation<S> =
     dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Action<S> + Send;
 
 impl<S: 'static> Action<S> {
-    /// Call a loaded exported BEAM function as this service, then resume with
+    /// Call an exported BEAM function as this service, then resume with
     /// the original state and an independently owned result or admission error.
     ///
     /// The continuation owns the state until it returns its next action.
     /// No other service callback runs while BEAM is active. An uncaught
     /// exception terminates the service without invoking this continuation.
-    /// Without `beam`, the continuation receives `Unavailable`.
+    /// Initial targets use ordinary loading and error-handler rules; embedded
+    /// runtimes admit code explicitly. Without `beam`, the continuation
+    /// receives `Unavailable`.
     pub fn apply(
         state: S,
         module: Atom,
@@ -1063,7 +1065,7 @@ impl<S: 'static> Action<S> {
         )
     }
 
-    /// Call a loaded BEAM function and resume with exact caught exceptions
+    /// Call a BEAM function and resume with exact caught exceptions
     /// as well as normal results, preserving the original call capability.
     pub fn apply_caught(
         state: S,
@@ -1084,7 +1086,8 @@ impl<S: 'static> Action<S> {
     }
 
     /// Call an owned local or external fun as this service. The initial BEAM
-    /// target must be loaded; builtin funs need no loaded OTP wrapper. An
+    /// target follows ordinary loading rules; embedded runtimes admit code
+    /// explicitly. Builtin funs need no loaded OTP wrapper. An
     /// uncaught exception terminates the service without invoking `resume`.
     pub fn apply_fun(
         state: S,
@@ -1143,13 +1146,15 @@ impl<S: 'static> Action<S> {
 }
 
 impl<S: 'static> CallReply<S> {
-    /// Call a loaded exported BEAM function as this service, then resume with
+    /// Call an exported BEAM function as this service, then resume with
     /// the original state and an independently owned result or admission error.
     ///
     /// Capture the original [`Call`] or [`ReplyTo`] in `resume` to answer it.
     /// No other service callback runs while BEAM is active. An uncaught
     /// exception terminates the service without invoking this continuation.
-    /// Without `beam`, the continuation receives `Unavailable`.
+    /// Initial targets use ordinary loading and error-handler rules; embedded
+    /// runtimes admit code explicitly. Without `beam`, the continuation
+    /// receives `Unavailable`.
     pub fn apply(
         state: S,
         module: Atom,
@@ -1168,7 +1173,7 @@ impl<S: 'static> CallReply<S> {
         )
     }
 
-    /// Call a loaded BEAM function and resume with exact caught exceptions
+    /// Call a BEAM function and resume with exact caught exceptions
     /// as well as normal results, preserving the original call capability.
     pub fn apply_caught(
         state: S,
@@ -1189,7 +1194,8 @@ impl<S: 'static> CallReply<S> {
     }
 
     /// Call an owned local or external fun as this service. The initial BEAM
-    /// target must be loaded; builtin funs need no loaded OTP wrapper. An
+    /// target follows ordinary loading rules; embedded runtimes admit code
+    /// explicitly. Builtin funs need no loaded OTP wrapper. An
     /// uncaught exception terminates the service without invoking `resume`.
     pub fn apply_fun(
         state: S,

@@ -64,7 +64,7 @@ use crate::hibernate::Hibernate;
 /// The factory's borrow ends before state is installed, so state cannot retain
 /// this execution context. All effect methods refuse a closed process.
 ///
-/// Applying BEAM code follows the same loaded-target and cancellation contracts
+/// Applying BEAM code follows the same code-loading and cancellation contracts
 /// as [`crate::AsyncCtx::apply`]. Dropping an active apply, including on an init
 /// timeout, cancels the original process. Receiving uses its ordinary mailbox.
 pub struct ServiceInitContext {
@@ -138,10 +138,12 @@ impl ServiceInitContext {
         ))
     }
 
-    /// Call a loaded BEAM function under this service's pid.
+    /// Call a BEAM function under this service's pid.
     ///
-    /// Arguments and the result are owned DREAM terms. Uncaught exceptions exit
-    /// the original process; unavailable targets return `Unavailable`.
+    /// Arguments and the result are owned DREAM terms. Initial targets use
+    /// ordinary loading and error-handler rules; embedded runtimes admit code
+    /// explicitly. Uncaught exceptions exit the original process. A runtime
+    /// without BEAM execution returns `Unavailable`.
     ///
     /// # Errors
     ///
@@ -165,7 +167,7 @@ impl ServiceInitContext {
             .await
     }
 
-    /// Call a loaded function while retaining ordinary BEAM exceptions as values.
+    /// Call a function while retaining ordinary BEAM exceptions as values.
     ///
     /// # Errors
     ///
@@ -191,8 +193,9 @@ impl ServiceInitContext {
 
     /// Apply an owned local or external fun under this service's pid.
     ///
-    /// The initial BEAM target must be loaded. Builtin funs need no OTP wrapper
-    /// module. Invalid fun or arity exceptions retain the runtime bridge frame;
+    /// Initial BEAM targets follow ordinary code-loading rules; embedded runtimes
+    /// admit code explicitly. Builtin funs need no OTP wrapper module. Invalid
+    /// fun or arity exceptions retain the runtime bridge frame;
     /// accepted tail calls discard it. Typed admission errors have no BEAM
     /// stack. Uncaught exceptions exit the original process.
     ///
@@ -638,14 +641,16 @@ type TypedCallContinuation<R, S> = dyn FnOnce(
     + Send;
 
 impl<R: 'static, S: 'static> TypedCallReply<R, S> {
-    /// Call a loaded exported BEAM function as this service, then resume its
+    /// Call an exported BEAM function as this service, then resume its
     /// state with the independently owned result or an admission error.
     ///
     /// BEAM shares this service's pid, mailbox and dictionary. No second
     /// callback runs until the continuation returns its next action. An
     /// uncaught exception terminates the service without resuming this call;
     /// use [`Self::apply_caught`] to inspect a BEAM exception and continue.
-    /// Without the `beam` feature, the continuation receives `Unavailable`.
+    /// Initial targets use ordinary loading and error-handler rules; embedded
+    /// runtimes admit code explicitly. Without the `beam` feature, the
+    /// continuation receives `Unavailable`.
     pub fn apply(
         module: Atom,
         function: Atom,
@@ -666,7 +671,7 @@ impl<R: 'static, S: 'static> TypedCallReply<R, S> {
         )
     }
 
-    /// Call a loaded BEAM function and resume even when it raises, retaining
+    /// Call a BEAM function and resume even when it raises, retaining
     /// the exact exception class, reason and stacktrace in the result.
     pub fn apply_caught(
         module: Atom,
@@ -689,8 +694,9 @@ impl<R: 'static, S: 'static> TypedCallReply<R, S> {
     }
 
     /// Call an owned local or external fun as this service and resume its
-    /// state. The initial BEAM target must be loaded; VM-provided builtin
-    /// funs need no loaded OTP wrapper. Exceptions terminate the service.
+    /// state. Initial BEAM targets follow ordinary loading and error-handler
+    /// rules; embedded runtimes admit code explicitly. Builtin funs need no loaded
+    /// OTP wrapper. Exceptions terminate the service.
     pub fn apply_fun(
         fun: OwnedTerm,
         arguments: Vec<OwnedTerm>,
@@ -856,14 +862,16 @@ type TypedActionContinuation<S> = dyn FnOnce(&mut S, dreamvm_messaging::ProcessA
     + Send;
 
 impl<S: 'static> TypedAction<S> {
-    /// Call a loaded exported BEAM function as this service, then resume its
+    /// Call an exported BEAM function as this service, then resume its
     /// state with the independently owned result or an admission error.
     ///
     /// BEAM shares this service's pid, mailbox and dictionary. No second
     /// callback runs until the continuation returns its next action. An
     /// uncaught exception terminates the service without resuming this callback;
     /// use [`Self::apply_caught`] to inspect a BEAM exception and continue.
-    /// Without the `beam` feature, the continuation receives `Unavailable`.
+    /// Initial targets use ordinary loading and error-handler rules; embedded
+    /// runtimes admit code explicitly. Without the `beam` feature, the
+    /// continuation receives `Unavailable`.
     pub fn apply(
         module: Atom,
         function: Atom,
@@ -884,7 +892,7 @@ impl<S: 'static> TypedAction<S> {
         )
     }
 
-    /// Call a loaded BEAM function and resume even when it raises, retaining
+    /// Call a BEAM function and resume even when it raises, retaining
     /// the exact exception class, reason and stacktrace in the result.
     pub fn apply_caught(
         module: Atom,
@@ -907,8 +915,9 @@ impl<S: 'static> TypedAction<S> {
     }
 
     /// Call an owned local or external fun as this service and resume its
-    /// state. The initial BEAM target must be loaded; VM-provided builtin
-    /// funs need no loaded OTP wrapper. Exceptions terminate the service.
+    /// state. Initial BEAM targets follow ordinary loading and error-handler
+    /// rules; embedded runtimes admit code explicitly. Builtin funs need no loaded
+    /// OTP wrapper. Exceptions terminate the service.
     pub fn apply_fun(
         fun: OwnedTerm,
         arguments: Vec<OwnedTerm>,

@@ -882,7 +882,8 @@ capacity or storage refusal without reconstructing or reclassifying it. An
 internal ownership invariant fails through the body's contained panic terminal.
 
 Async and Thread `apply` and `apply_caught` lend the same exclusive context to an
-interpreted child in a loaded module. The original resident retains pid,
+interpreted child through ordinary callable and loading authority. The
+original resident retains pid,
 mailbox, dictionary, flags and group leader. The scheduler withdraws the
 quiescent host attachment, lazily seats ordinary interpreter execution and
 restores the exact original host before waking its Rust continuation.
