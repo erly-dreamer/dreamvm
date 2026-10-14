@@ -1,0 +1,55 @@
+//! Native services report BEAM availability through their call continuation.
+#![cfg(not(feature = "beam"))]
+
+use dreamvm_host_runtime::{
+    HandleCall, NoMessage, ProcessApplyError, SchedulerRuntime, ServiceContext, ServiceSpec,
+    TypedCallReply, TypedGenServer,
+};
+use dreamvm_messaging::Request;
+use dreamvm_nif::{Decode, Encode};
+use dreamvm_term::Pid;
+use erly_symbols::Atom;
+use std::time::Duration;
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Apply;
+impl Request for Apply {
+    type Reply = Pid;
+}
+struct NativeService;
+impl HandleCall<Apply> for NativeService {
+    fn handle_call(&mut self, _: Apply, _: &mut ServiceContext<'_>) -> TypedCallReply<Pid, Self> {
+        TypedCallReply::apply(
+            Atom::known("no_beam"),
+            Atom::known("target"),
+            vec![],
+            |_, result, context| {
+                assert!(matches!(result, Err(ProcessApplyError::Unavailable)));
+                TypedCallReply::Reply(context.self_pid().clone())
+            },
+        )
+    }
+}
+impl TypedGenServer for NativeService {
+    type Calls = Apply;
+    type Cast = NoMessage;
+    type Info = NoMessage;
+}
+#[test]
+fn native_only_service_keeps_its_pid_after_unavailable_beam_apply() {
+    let scheduler = dreamvm_sched::Scheduler::new();
+    let runtime = SchedulerRuntime::spawn(scheduler).unwrap();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(|| NativeService))
+        .unwrap();
+    for _ in 0..2 {
+        assert_eq!(
+            service
+                .call_blocking(Apply, Duration::from_secs(5))
+                .unwrap(),
+            *service.pid()
+        );
+    }
+}
