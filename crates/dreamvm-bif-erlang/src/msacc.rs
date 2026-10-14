@@ -189,6 +189,15 @@ std::thread_local! {
     static CURRENT_HOME_PHASE: std::cell::RefCell<Option<HomePhase>> = const { std::cell::RefCell::new(None) };
 }
 
+pub(crate) fn current_home_for(domain: &dreamvm_term::VmIdentityDomain) -> Option<usize> {
+    CURRENT_HOME_PHASE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .filter(|home| home.vm.belongs_to_vm(domain))
+            .map(|home| home.id as usize)
+    })
+}
+
 /// A thread-bound normal-home phase, restored across nested VM entry and unwind.
 ///
 /// Every phase is published while disabled as well, so a sibling enable starts

@@ -818,7 +818,15 @@ for `new/2`, `get/2`, `add/3`, `sub/3`, `put/3`, and `info/1`. Each returned
 tuple carries a canonical VM-minted MagicRef whose private payload retains the
 `CountersAllocation`; arguments borrow that payload without cloning its owner.
 Mutators validate every argument and install the prebuilt `ok` terminal before
-one infallible atomic update. Term-building and exception rows retain one
+one infallible atomic update. Multi-home `write_concurrency` keeps one separated
+cell per home and logical counter beside its original base. The existing
+VM-qualified home phase selects each write cell; a prepared capability retains
+that scalar selection only within its thread-bound invocation. Reads sum the
+cells with signed wrap, and put adjusts the base against that sum, following
+OTP's counter implementation. Atomics and single-home objects retain the base
+alone. The spike separates every home cell by a cache line, so its storage
+cost grows with logical size and total homes; `info/1` includes those bytes.
+Term-building and exception rows retain one
 callback-complete, zero-execution-root plan or exception decision across
 inventory retry, so cost, allocation construction, snapshots, and validation
 run once. The pinned-OTP Elixir differential exercises both backends, all six

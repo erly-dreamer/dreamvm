@@ -26,8 +26,10 @@
 //!
 //! OTP's two backends (`atomics` and `write_concurrency`) differ only in their
 //! concurrency and read-consistency tradeoffs; the value semantics are
-//! identical (a counters object is a counters object). DREAM backs both with a
-//! private `CountersAllocation` holding a `Vec<AtomicI64>`. The opaque tuple
+//! identical (a counters object is a counters object). DREAM retains base cells
+//! in a private `CountersAllocation`. A multi-home `write_concurrency` object
+//! also has cache-line-separated home cells, summed by reads. `put/3` adjusts
+//! the base against those cells, as in OTP `erl_bif_counters.c`. The opaque tuple
 //! contains a canonical VM-minted magic reference whose payload retains that
 //! allocation; its physical descriptor is not part of the public contract.
 //!
@@ -152,7 +154,12 @@ struct CountersAllocation {
     backend: Backend,
     /// One atomic per logical counter. `cells.len()` is the array size.
     cells: Vec<AtomicI64>,
+    stripes: Vec<CounterStripe>,
+    homes: usize,
 }
+
+#[repr(align(64))]
+struct CounterStripe(AtomicI64);
 
 /// Lifetime brand for one nonescaping prepared counters-add invocation.
 ///
@@ -204,13 +211,15 @@ pub struct PreparedCountersAddEffect<'scope> {
     backend: Backend,
     index: usize,
     delta: i64,
+    stripe: Option<usize>,
     _scope: std::marker::PhantomData<&'scope PreparedCountersAddScope<'scope>>,
     _thread_bound: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 impl PreparedCountersAddEffect<'_> {
     fn apply_one(&self) {
-        apply_counter_add(&self.allocation, self.index, self.delta, self.backend);
+        self.allocation
+            .add_at(self.index, self.delta, self.backend, self.stripe);
     }
 }
 
@@ -236,6 +245,18 @@ impl CountersAllocation {
         let mut cells = Vec::new();
         cells.try_reserve_exact(size)?;
         cells.resize_with(size, || AtomicI64::new(0));
+        let homes = if backend == Backend::WriteConcurrency {
+            crate::vm_registries::current_vm()
+                .filter(|vm| vm.belongs_to_vm(&recovery.identity_domain))
+                .map_or(0, |vm| vm.total_schedulers.load(Ordering::Relaxed))
+        } else {
+            0
+        };
+        let homes = if homes > 1 { homes } else { 0 };
+        let mut stripes = Vec::new();
+        let stripe_count = size.checked_mul(homes).unwrap_or(usize::MAX);
+        stripes.try_reserve_exact(stripe_count)?;
+        stripes.resize_with(stripe_count, || CounterStripe(AtomicI64::new(0)));
         let reference = recovery
             .identity_domain
             .mint_magic_ref(dreamvm_term::magic_ref_counter_words(
@@ -247,6 +268,8 @@ impl CountersAllocation {
             recovery,
             backend,
             cells,
+            stripes,
+            homes,
         }))
     }
 
@@ -683,6 +706,7 @@ pub fn prepare_counters_add_effect_for_scope<'scope>(
     let (backend, allocation) = selected_counters_add_owner(args).ok()?;
     let index = cell_index_arg(index, allocation.cells.len()).ok()?;
     Some(PreparedCountersAddEffect {
+        stripe: allocation.stripe_index(index),
         allocation,
         backend,
         index,
@@ -741,7 +765,35 @@ pub fn try_dispatch_prepared_counters_add_effect<'call, 'scope>(
 }
 
 fn apply_counter_add(allocation: &CountersAllocation, index: usize, delta: i64, backend: Backend) {
-    allocation.cells[index].fetch_add(delta, backend.ordering());
+    allocation.add_at(index, delta, backend, allocation.stripe_index(index));
+}
+
+impl CountersAllocation {
+    fn stripe_index(&self, index: usize) -> Option<usize> {
+        if self.homes == 0 {
+            return None;
+        }
+        let home = crate::msacc::current_home_for(&self.recovery.identity_domain)?;
+        (1..=self.homes)
+            .contains(&home)
+            .then_some(index * self.homes + home - 1)
+    }
+
+    fn add_at(&self, index: usize, delta: i64, backend: Backend, stripe: Option<usize>) {
+        if let Some(stripe) = stripe {
+            self.stripes[stripe].0.fetch_add(delta, Ordering::Relaxed);
+        } else {
+            self.cells[index].fetch_add(delta, backend.ordering());
+        }
+    }
+
+    fn stripe_sum(&self, index: usize) -> i64 {
+        self.stripes[index * self.homes..(index + 1) * self.homes]
+            .iter()
+            .fold(0i64, |sum, cell| {
+                sum.wrapping_add(cell.0.load(Ordering::Relaxed))
+            })
+    }
 }
 
 fn selected_exception<'call>(
@@ -846,7 +898,9 @@ pub fn bif_counters_get_selected<'call>(
     };
     let value = match with_selected_counters(args, |backend, counters| {
         let index = cell_index_arg(index, counters.cells.len())?;
-        Ok(counters.cells[index].load(backend.ordering()))
+        Ok(counters.cells[index]
+            .load(backend.ordering())
+            .wrapping_add(counters.stripe_sum(index)))
     }) {
         Ok(value) => value,
         Err(rejection) => return selected_exception(call, rejection),
@@ -927,7 +981,7 @@ pub fn bif_counters_sub_selected<'call>(
         let outcome = call
             .return_prepared_atom(args, ok_atom())
             .map_err(|_| ArgumentRejection::Invariant)?;
-        counters.cells[index].fetch_add(delta, backend.ordering());
+        apply_counter_add(counters, index, delta, backend);
         Ok(outcome)
     }) {
         Ok(outcome) => outcome,
@@ -961,7 +1015,8 @@ pub fn bif_counters_put_selected<'call>(
         let outcome = call
             .return_prepared_atom(args, ok_atom())
             .map_err(|_| ArgumentRejection::Invariant)?;
-        counters.cells[index].store(value, backend.ordering());
+        let base = value.wrapping_sub(counters.stripe_sum(index));
+        counters.cells[index].store(base, backend.ordering());
         Ok(outcome)
     }) {
         Ok(outcome) => outcome,
@@ -989,6 +1044,13 @@ pub fn bif_counters_info_selected<'call>(
             .cells
             .len()
             .checked_mul(std::mem::size_of::<AtomicI64>())
+            .and_then(|bytes| {
+                counters
+                    .stripes
+                    .len()
+                    .checked_mul(std::mem::size_of::<CounterStripe>())
+                    .and_then(|stripes| bytes.checked_add(stripes))
+            })
             .and_then(|bytes| i64::try_from(bytes).ok())
             .ok_or(ArgumentRejection::SystemLimit)?;
         Ok((backend, size, memory))
