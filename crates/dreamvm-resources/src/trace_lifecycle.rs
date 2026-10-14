@@ -299,6 +299,12 @@ impl TraceLifecycleControl {
     /// waker under a lifecycle, code, registry, or heap loan. Slot epilogues and
     /// native publication completions must call this before parking.
     pub fn flush_wake_after_restore(&self) {
+        // Private fixed-work candidate; ordinary library builds keep the
+        // current exchange until the active/empty controls are qualified.
+        #[cfg(test)]
+        if !self.wake_pending.load(Ordering::Acquire) {
+            return;
+        }
         if self.wake_pending.swap(false, Ordering::AcqRel) {
             self.changed.notify_waiters();
         }
