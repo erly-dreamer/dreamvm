@@ -45,12 +45,14 @@ paths fix the existing public termination contract rather than add an API.
 
 The original application parent distinguishes opaque Rust host custody from
 an actual Fiber boot task and its original trap future. The latter exposes
-its original interpreter bank through `TaskGcRootParts`. Running and hibernate
-count plans include that bank before capacity and work admission, using the
-same interpreter role categories and complete suspended extents. Mutable
-inventory visits retain the original words after child slots, preserving
-child-local category ordinals. The parked bootstrap carries no pending
-semantic postcollection operation. Every applied parent prevents migration
+its actual caller task through `TaskGcRootParts`. Running and hibernate
+count plans follow the retained task chain before capacity and work admission,
+using the same interpreter role categories and complete suspended extents.
+Mutable inventory follows that same chain iteratively and audits every task's
+detached fields and public-call zero authority. Original words follow child
+slots, preserving child-local category ordinals without copying banks or
+allocating a second root list. Parked callers carry no pending semantic
+postcollection operation. Every applied parent prevents migration
 before extraction, so its coroutine remains on the original scheduler thread.
 Fiber application seats the same original-heap child entry as Rust homes.
 Completion restores the actual boot task, dictionary and trap future before

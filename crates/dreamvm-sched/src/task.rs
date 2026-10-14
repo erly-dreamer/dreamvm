@@ -4411,8 +4411,8 @@ const _: [(); core::mem::size_of::<usize>()] =
 pub(crate) struct TaskGcRootParts<'roots, P: SchedulingPolicy> {
     /// Interpreter-owned execution roots.
     pub(crate) interp: &'roots mut ProcessImpl<P>,
-    /// Complete original interpreter bank parked by a fiber application.
-    pub(crate) parked_interp: Option<&'roots mut ProcessImpl<crate::LatencyPolicy>>,
+    /// Actual original task retained by process-owned application.
+    pub(crate) parked_task: Option<&'roots mut Task<crate::LatencyPolicy>>,
     /// Proof that the remaining task fields are identity or metadata only.
     pub(crate) detached: TaskDetachedRootAuthority,
 }
@@ -4471,12 +4471,12 @@ impl<P: SchedulingPolicy> Task<P> {
         }
     }
 
-    /// Original boot bank retained by an active fiber application.
-    pub(crate) fn parked_fiber_interpreter(&self) -> Option<&ProcessImpl<crate::LatencyPolicy>> {
+    /// Actual caller task retained by process-owned application.
+    pub(crate) fn parked_apply_task(&self) -> Option<&Task<crate::LatencyPolicy>> {
         self.process_apply_parent
             .as_ref()
             .and_then(|parent| match &parent[0].home {
-                ProcessApplyHome::Fiber { boot, .. } => Some(&boot.interp),
+                ProcessApplyHome::Fiber { boot, .. } => Some(&**boot),
                 ProcessApplyHome::Rust { .. } => None,
             })
     }
@@ -4525,18 +4525,12 @@ impl<P: SchedulingPolicy> Task<P> {
             let _: &Option<ProcessApplySettlement> = result;
             home
         });
-        let parked_interp = match parked_home {
+        let parked_task = match parked_home {
             Some(ProcessApplyHome::Fiber { boot, future }) => {
-                // The trap owns detached native values. The actual original
-                // bank is separately exposed to the complete root schema.
+                // The future owns detached values. The actual original task
+                // is separately walked by the complete root schema.
                 let _original_future: &dreamvm_error::TrapFuture = future;
-                let parts = boot.split_gc_roots();
-                assert!(
-                    parts.parked_interp.is_none(),
-                    "a boot continuation has no applied child"
-                );
-                parts.detached.retain();
-                Some(parts.interp)
+                Some(&mut **boot)
             }
             Some(ProcessApplyHome::Rust {
                 home,
@@ -4574,7 +4568,7 @@ impl<P: SchedulingPolicy> Task<P> {
         let _: &Option<Box<[PreparedLexicalSemanticWorkspace; 1]>> = lexical_semantic_workspace;
         TaskGcRootParts {
             interp,
-            parked_interp,
+            parked_task,
             detached: TaskDetachedRootAuthority { _private: () },
         }
     }
@@ -6783,7 +6777,7 @@ impl Task<crate::LatencyPolicy> {
                     process,
                     &self.interp,
                     continuation,
-                    self.parked_fiber_interpreter(),
+                    self.parked_apply_task(),
                 ),
             };
         }
@@ -6808,7 +6802,7 @@ impl Task<crate::LatencyPolicy> {
                 &self.interp,
                 x_extent,
                 y_extent,
-                self.parked_fiber_interpreter(),
+                self.parked_apply_task(),
             ),
         }
     }

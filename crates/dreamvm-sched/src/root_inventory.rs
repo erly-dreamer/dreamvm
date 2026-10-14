@@ -384,7 +384,6 @@ impl StoreZeroRoots<'_> {
 
 struct InterpreterZeroRoots<'roots> {
     public_call: PublicCallRootAuthority,
-    parked_public_call: Option<PublicCallRootAuthority>,
     task: &'roots TaskDetachedRootAuthority,
     native_owner: TaskNativeOwnerAuthority<'roots>,
 }
@@ -506,7 +505,6 @@ impl<'roots> InterpreterZeroRoots<'roots> {
         let public_call = authorities.into_public_call();
         Self {
             public_call,
-            parked_public_call: None,
             task,
             native_owner,
         }
@@ -600,7 +598,6 @@ impl RetainedZeroRoots<'_> {
             ExecutionZeroRoots::Interpreter(zero) => {
                 let InterpreterZeroRoots {
                     public_call,
-                    parked_public_call,
                     task,
                     native_owner,
                 } = zero;
@@ -608,9 +605,6 @@ impl RetainedZeroRoots<'_> {
                 let _: &&TaskDetachedRootAuthority = task;
                 let _: &TaskNativeOwnerAuthority<'_> = native_owner;
                 public_call.retain();
-                if let Some(parked) = parked_public_call {
-                    parked.retain();
-                }
                 task.retain();
                 native_owner.retain();
                 categories.insert(RootCategory::PublicCall);
@@ -647,20 +641,20 @@ impl RetainedZeroRoots<'_> {
 enum ExecutionRoots<'roots> {
     Running {
         interp: &'roots mut InterpreterProcess,
-        parked: Option<&'roots mut InterpreterProcess>,
+        parked: Option<&'roots mut crate::Task<LatencyPolicy>>,
         x_extent: usize,
         y_extent: usize,
         zero: InterpreterZeroRoots<'roots>,
     },
     Hibernate0 {
         interp: &'roots mut InterpreterProcess,
-        parked: Option<&'roots mut InterpreterProcess>,
+        parked: Option<&'roots mut crate::Task<LatencyPolicy>>,
         continuation: HibernateContinuation,
         zero: InterpreterZeroRoots<'roots>,
     },
     Hibernate3 {
         interp: &'roots mut InterpreterProcess,
-        parked: Option<&'roots mut InterpreterProcess>,
+        parked: Option<&'roots mut crate::Task<LatencyPolicy>>,
         continuation: HibernateContinuation,
         arity: usize,
         zero: InterpreterZeroRoots<'roots>,
@@ -690,16 +684,12 @@ impl<'roots> RootScope<'roots> {
         y_extent: usize,
         table: BeamResidentRootAuthorities<'roots>,
     ) -> Self {
-        let mut zero = InterpreterZeroRoots::new(
+        let zero = InterpreterZeroRoots::new(
             task.interp.gc_root_authorities(),
             &task.detached,
             native_owner,
         );
-        zero.parked_public_call = task
-            .parked_interp
-            .as_ref()
-            .map(|bank| bank.gc_root_authorities().into_public_call());
-        let parked = task.parked_interp.take();
+        let parked = task.parked_task.take();
         let interp = &mut *task.interp;
         Self {
             process: split_process(process),
@@ -721,16 +711,12 @@ impl<'roots> RootScope<'roots> {
         continuation: HibernateContinuation,
         table: BeamResidentRootAuthorities<'roots>,
     ) -> Self {
-        let mut zero = InterpreterZeroRoots::new(
+        let zero = InterpreterZeroRoots::new(
             task.interp.gc_root_authorities(),
             &task.detached,
             native_owner,
         );
-        zero.parked_public_call = task
-            .parked_interp
-            .as_ref()
-            .map(|bank| bank.gc_root_authorities().into_public_call());
-        let parked = task.parked_interp.take();
+        let parked = task.parked_task.take();
         let interp = &mut *task.interp;
         let execution = match continuation {
             HibernateContinuation::ResumeCaller { .. } => ExecutionRoots::Hibernate0 {
@@ -997,7 +983,7 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         x_extent: usize,
         y_extent: usize,
-        parked: Option<&InterpreterProcess>,
+        parked: Option<&crate::Task<LatencyPolicy>>,
     ) -> Self {
         Self::running_with_admission::<false>(process, interp, x_extent, y_extent, parked)
     }
@@ -1007,19 +993,21 @@ impl RootCountPlan {
         interp: &InterpreterProcess,
         x_extent: usize,
         y_extent: usize,
-        parked: Option<&InterpreterProcess>,
+        parked: Option<&crate::Task<LatencyPolicy>>,
     ) -> Self {
         let mut plan = Self::new(RootLifecycle::Running, x_extent, y_extent);
         plan.count_execution::<HEAP_BEARING_ONLY>(
             interp,
             ExecutionLifecycle::Running { x_extent, y_extent },
         );
-        if let Some(parked) = parked {
-            let (x_extent, y_extent) = parked.suspended_execution_root_extents();
+        let mut parked = parked;
+        while let Some(task) = parked {
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             plan.count_execution::<HEAP_BEARING_ONLY>(
-                parked,
+                &task.interp,
                 ExecutionLifecycle::Running { x_extent, y_extent },
             );
+            parked = task.parked_apply_task();
         }
         plan.count_process(process);
         plan
@@ -1029,7 +1017,7 @@ impl RootCountPlan {
         process: &Process,
         interp: &InterpreterProcess,
         continuation: HibernateContinuation,
-        parked: Option<&InterpreterProcess>,
+        parked: Option<&crate::Task<LatencyPolicy>>,
     ) -> Self {
         Self::hibernate_with_admission::<false>(process, interp, continuation, parked)
     }
@@ -1038,7 +1026,7 @@ impl RootCountPlan {
         process: &Process,
         interp: &InterpreterProcess,
         continuation: HibernateContinuation,
-        parked: Option<&InterpreterProcess>,
+        parked: Option<&crate::Task<LatencyPolicy>>,
     ) -> Self {
         let (lifecycle, execution, x_extent, y_extent) = match continuation {
             HibernateContinuation::ResumeCaller { .. } => (
@@ -1056,12 +1044,14 @@ impl RootCountPlan {
         };
         let mut plan = Self::new(lifecycle, x_extent, y_extent);
         plan.count_execution::<HEAP_BEARING_ONLY>(interp, execution);
-        if let Some(parked) = parked {
-            let (x_extent, y_extent) = parked.suspended_execution_root_extents();
+        let mut parked = parked;
+        while let Some(task) = parked {
+            let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             plan.count_execution::<HEAP_BEARING_ONLY>(
-                parked,
+                &task.interp,
                 ExecutionLifecycle::Running { x_extent, y_extent },
             );
+            parked = task.parked_apply_task();
         }
         plan.count_process(process);
         plan
@@ -5928,7 +5918,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                 yielding_semantic_pair_post_collection = retained.4;
             }
 
-            visit_parked_fiber_interpreter::<HEAP_BEARING_ONLY>(parked, sink);
+            visit_parked_apply_tasks::<HEAP_BEARING_ONLY>(parked, sink);
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate0 {
@@ -5948,7 +5938,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                     && retained.4.is_none(),
                 "hibernate cannot retain map semantic postcollection work"
             );
-            visit_parked_fiber_interpreter::<HEAP_BEARING_ONLY>(parked, sink);
+            visit_parked_apply_tasks::<HEAP_BEARING_ONLY>(parked, sink);
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Hibernate3 {
@@ -5972,7 +5962,7 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
                     && retained.4.is_none(),
                 "hibernate/3 cannot retain map semantic postcollection work"
             );
-            visit_parked_fiber_interpreter::<HEAP_BEARING_ONLY>(parked, sink);
+            visit_parked_apply_tasks::<HEAP_BEARING_ONLY>(parked, sink);
             ExecutionZeroRoots::Interpreter(zero)
         }
         ExecutionRoots::Taskless { native_owner } => ExecutionZeroRoots::Taskless(native_owner),
@@ -5998,7 +5988,20 @@ fn visit_scope<'roots, const HEAP_BEARING_ONLY: bool>(
     }
 }
 
-fn visit_parked_fiber_interpreter<'roots, const HEAP_BEARING_ONLY: bool>(
+fn visit_parked_apply_tasks<'roots, const HEAP_BEARING_ONLY: bool>(
+    mut parked: Option<&'roots mut crate::Task<LatencyPolicy>>,
+    sink: &mut impl RootSink<'roots, RootWord>,
+) {
+    while let Some(task) = parked {
+        let TaskGcRootParts { interp, parked_task, detached } = task.split_gc_roots();
+        detached.retain();
+        interp.gc_root_authorities().into_public_call().retain();
+        visit_parked_interpreter::<HEAP_BEARING_ONLY>(Some(interp), sink);
+        parked = parked_task;
+    }
+}
+
+fn visit_parked_interpreter<'roots, const HEAP_BEARING_ONLY: bool>(
     parked: Option<&'roots mut InterpreterProcess>,
     sink: &mut impl RootSink<'roots, RootWord>,
 ) {
@@ -6015,7 +6018,7 @@ fn visit_parked_fiber_interpreter<'roots, const HEAP_BEARING_ONLY: bool>(
                 && retained.2.is_none()
                 && retained.3.is_empty()
                 && retained.4.is_none(),
-            "a parked fiber boot bank has no pending semantic operation"
+            "a parked caller bank has no pending semantic operation"
         );
     }
 }
@@ -6404,7 +6407,7 @@ mod selected_tests {
                         error: None,
                     };
                     let _ = visit_execution::<false>(&mut child, lifecycle, &mut sink);
-                    visit_parked_fiber_interpreter::<false>(Some(&mut parked), &mut sink);
+                    visit_parked_interpreter::<false>(Some(&mut parked), &mut sink);
                     if let Some(error) = sink.error {
                         return Err(error);
                     }
@@ -6439,7 +6442,7 @@ mod selected_tests {
                     error: None,
                 };
                 let _ = visit_execution::<false>(&mut child, lifecycle, &mut sink);
-                visit_parked_fiber_interpreter::<false>(Some(&mut parked), &mut sink);
+                visit_parked_interpreter::<false>(Some(&mut parked), &mut sink);
                 if let Some(error) = sink.error {
                     return Err(error);
                 }

@@ -2825,7 +2825,7 @@ impl BeamSlotDriver<'_> {
             active.process(),
             &task.interp,
             continuation,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
 
         let stats = {
@@ -3109,7 +3109,7 @@ fn plan_running_gc_roots(
         &task.interp,
         x_root_extent,
         y_gc_extent,
-        task.parked_fiber_interpreter(),
+        task.parked_apply_task(),
     )
 }
 

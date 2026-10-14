@@ -18220,7 +18220,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let installed = self.with_running_root_inventory(
                 task,
@@ -18903,7 +18903,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let authorities = BeamResidentRootAuthorities {
                 state: context.state.gc_root_authorities(),
@@ -19008,7 +19008,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let progress =
             self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
@@ -19138,7 +19138,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let progress = self.with_running_root_inventory(
             task,
@@ -19994,7 +19994,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let atom_table = self.context.state.arc_atom_table();
         let attempt = self.with_running_root_inventory(
@@ -21195,7 +21195,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
                 let sources = self.with_running_root_inventory(
@@ -22750,7 +22750,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let identity_domain = self.identity_domain().clone();
             let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
@@ -23023,7 +23023,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
                 let progress = self.with_running_root_inventory(
@@ -23455,7 +23455,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let root_map = match root_plan.x_register_prefix_term_build_root_map(arity) {
             Ok(root_map) => root_map,
@@ -24520,7 +24520,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let result =
             self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
@@ -24656,7 +24656,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let result =
             self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
@@ -24772,7 +24772,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let root_map = match root_plan.x_register_prefix_term_build_root_map(arity) {
             Ok(root_map) => root_map,
@@ -26385,7 +26385,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
             let sources = self.with_running_root_inventory(
@@ -26587,7 +26587,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
             let rustler_nif = matches!(
@@ -30639,7 +30639,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
                 let identity_domain = self.identity_domain().clone();
@@ -30813,7 +30813,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &task.interp,
                         x_extent,
                         y_extent,
-                        task.parked_fiber_interpreter(),
+                        task.parked_apply_task(),
                     );
                     let identity_domain = self.identity_domain().clone();
                     let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
@@ -31443,7 +31443,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let root_map = root_plan
             .terminal_term_build_root_map()
@@ -31572,7 +31572,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let built = self
                 .with_running_root_inventory(
@@ -31669,7 +31669,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let built = self
                 .with_running_root_inventory(
@@ -31792,7 +31792,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let built = self
                 .with_running_root_inventory(
@@ -31968,7 +31968,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let root_map = match root_plan.map_take_term_build_root_map(local) {
                     Ok(root_map) => root_map,
@@ -32213,7 +32213,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         let mut pending_slot = Some(pending);
                         let installed = self.with_running_root_inventory(
@@ -32395,7 +32395,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         let mut pending_slot = Some(pending);
                         let result = self.with_running_root_inventory(
@@ -32568,7 +32568,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         self.with_running_root_inventory(
                             task,
@@ -32982,7 +32982,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let installed = self
                     .with_running_root_inventory(
@@ -33100,7 +33100,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let root_map = match root_plan.map_query_result_term_build_root_map(local) {
                     Ok(root_map) => root_map,
@@ -33227,7 +33227,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let atom_table = self.context.state.arc_atom_table();
             let capability = request.lexical_semantic_capability();
@@ -33472,7 +33472,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 match phase_one.leading_append {
                     LeadingAppend::Resident {
@@ -33971,7 +33971,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             self.with_running_root_inventory(
                 task,
@@ -34154,7 +34154,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let attempt = self.with_running_root_inventory(
             task,
@@ -34436,7 +34436,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let root_map = root_plan.update_record_term_build_root_map(
                 request.registers(),
@@ -34590,7 +34590,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let root_map = root_plan
             .process_dictionary_term_build_root_map(&roots)
@@ -34729,7 +34729,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let progress = self.with_running_root_inventory(
                     task,
@@ -35004,7 +35004,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let atom_table = self.context.state.arc_atom_table();
                 let attempt = self.with_running_root_inventory(
@@ -35173,7 +35173,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let root_map = if cons {
                     let local = match task.interp.ets_compiled_run_cons_root_ordinals(&request) {
@@ -35338,7 +35338,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let atom_table = self.context.state.arc_atom_table();
                 let attempt = self.with_running_root_inventory(
@@ -35750,7 +35750,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let progress = self.with_running_root_inventory(
                     task,
@@ -35815,7 +35815,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let atom_table = self.context.state.arc_atom_table();
                 let attempt = self.with_running_root_inventory(
@@ -35923,7 +35923,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let atom_table = self.context.state.arc_atom_table();
                 let attempt = self.with_running_root_inventory(
@@ -36129,7 +36129,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &task.interp,
                         x_extent,
                         y_extent,
-                        task.parked_fiber_interpreter(),
+                        task.parked_apply_task(),
                     );
                     let published = self.with_running_root_inventory(
                         task,
@@ -36411,7 +36411,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let atom_table = self.context.state.arc_atom_table();
                 let attempt = self.with_running_root_inventory(
@@ -36566,7 +36566,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let built = self
                 .with_running_root_inventory(
@@ -36670,7 +36670,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let root_map = root_plan
                 .put_record_input_term_build_root_map(input_count)
@@ -36791,7 +36791,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let built = self
                 .with_running_root_inventory(
@@ -36920,7 +36920,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             self.with_running_root_inventory(
                 task,
@@ -36994,7 +36994,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let atom_table = self.context.state.arc_atom_table();
         let attempt = self.with_running_root_inventory(
@@ -37086,7 +37086,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             return self
                 .with_running_root_inventory(
@@ -37159,7 +37159,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             // Some signal and deferred-build entries retain no roots. Their
             // physical extents still participate in immutable and mutable walks.
@@ -37314,7 +37314,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let mut pending = Some(pending);
         let outcome = self
@@ -37405,7 +37405,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let mut retained_plan = Some(plan);
         let attempt = self.with_running_root_inventory(
@@ -37508,7 +37508,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         self.with_running_root_inventory(
             task,
@@ -37584,7 +37584,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let source = task
             .interp
@@ -37764,7 +37764,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let data_source = task
             .interp
@@ -37835,7 +37835,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let source = task
             .interp
@@ -37897,7 +37897,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         self.with_running_root_inventory(
             task,
@@ -38121,13 +38121,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         let atoms = self.context.state.arc_atom_table();
         let (x, y) = task.interp.suspended_execution_root_extents();
-        let roots = RootCountPlan::running(
-            self.process(),
-            &task.interp,
-            x,
-            y,
-            task.parked_fiber_interpreter(),
-        );
+        let roots =
+            RootCountPlan::running(self.process(), &task.interp, x, y, task.parked_apply_task());
         self.with_running_root_inventory(task, x, y, roots, |lease, inventory| {
             let mut zero = None;
             let prepared = heap_scope.prepare_guarded_owned_term_term_build(lease, owned, plan,
@@ -38306,7 +38301,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x,
                     y,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let progress =
                     self.with_running_root_inventory(task, x, y, plan, |lease, inventory| {
@@ -38727,7 +38722,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let progress = self.with_running_root_inventory(
                     task,
@@ -38845,7 +38840,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let progress = self.with_running_root_inventory(
                     task,
@@ -38946,7 +38941,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                     &task.interp,
                                     x_extent,
                                     y_extent,
-                                    task.parked_fiber_interpreter(),
+                                    task.parked_apply_task(),
                                 );
                                 self.with_running_root_inventory(
                                     task,
@@ -40653,7 +40648,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let payload = self
             .with_running_root_inventory(
@@ -41186,13 +41181,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             .try_admit()
             .map_err(|_| Failure::HolderAllocation)?;
         let (x, y) = task.interp.suspended_execution_root_extents();
-        let roots = RootCountPlan::running(
-            self.process(),
-            &task.interp,
-            x,
-            y,
-            task.parked_fiber_interpreter(),
-        );
+        let roots =
+            RootCountPlan::running(self.process(), &task.interp, x, y, task.parked_apply_task());
         let arguments = self
             .with_running_root_inventory(task, x, y, roots, |lease, inventory| {
                 inventory.detach_direct_process_bif_argument(
@@ -41401,13 +41391,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             None
         };
         let (x, y) = task.interp.suspended_execution_root_extents();
-        let roots = RootCountPlan::running(
-            self.process(),
-            &task.interp,
-            x,
-            y,
-            task.parked_fiber_interpreter(),
-        );
+        let roots =
+            RootCountPlan::running(self.process(), &task.interp, x, y, task.parked_apply_task());
         let arguments = self
             .with_running_root_inventory(task, x, y, roots, |lease, inventory| {
                 inventory.detach_direct_process_bif_argument(
@@ -41426,7 +41411,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x,
                 y,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let options = self
                 .with_running_root_inventory(task, x, y, roots, |lease, inventory| {
@@ -41984,7 +41969,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             self.with_running_root_inventory(
                 task,
@@ -42023,7 +42008,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             Some(
                 self.with_running_root_inventory(
@@ -42050,7 +42035,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let options = self
                 .with_running_root_inventory(
@@ -42106,7 +42091,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let source = self
                 .with_running_root_inventory(
@@ -42801,7 +42786,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &task.interp,
                         x_extent,
                         y_extent,
-                        task.parked_fiber_interpreter(),
+                        task.parked_apply_task(),
                     );
                     let reason = self
                         .with_running_root_inventory(
@@ -42862,7 +42847,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let reason = self
             .with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
@@ -43041,7 +43026,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             Some(
                 self.with_running_root_inventory(
@@ -44738,7 +44723,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         &task.interp,
                         x_extent,
                         y_extent,
-                        task.parked_fiber_interpreter(),
+                        task.parked_apply_task(),
                     );
                     let (message, label) = self
                         .with_running_root_inventory(
@@ -47036,7 +47021,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let next = self
                 .with_running_root_inventory(task, x_extent, y_extent, roots, |lease, inventory| {
@@ -50145,7 +50130,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let progress = self.with_running_root_inventory(
                     task,
@@ -50416,7 +50401,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let name = task
                     .interp
@@ -54529,7 +54514,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let progress =
             self.with_running_root_inventory(task, x_extent, y_extent, plan, |lease, inventory| {
@@ -54606,7 +54591,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         Some(
                             self.with_running_root_inventory(
@@ -54664,7 +54649,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         Some(
                             self.with_running_root_inventory(
@@ -54915,7 +54900,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let request_id = self
                     .with_running_root_inventory(
@@ -55061,7 +55046,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         let tag = self
                             .with_running_root_inventory(
@@ -55172,7 +55157,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let tag = self
                     .with_running_root_inventory(
@@ -55329,7 +55314,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         let key = self
                             .with_running_root_inventory(
@@ -55357,7 +55342,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         let owned = self
                             .with_running_root_inventory(
@@ -55386,7 +55371,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         let owned = self
                             .with_running_root_inventory(
@@ -55931,7 +55916,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &task.interp,
             x_extent,
             y_extent,
-            task.parked_fiber_interpreter(),
+            task.parked_apply_task(),
         );
         let request_ids = self
             .with_running_root_inventory(
@@ -56042,7 +56027,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let built = self.with_running_root_inventory(
                 task,
@@ -56432,7 +56417,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let root_map = root_plan
                 .exception_term_build_root_map()
@@ -57410,7 +57395,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
                 &self.task.interp,
                 x_extent,
                 y_extent,
-                self.task.parked_fiber_interpreter(),
+                self.task.parked_apply_task(),
             );
             // Some signal and deferred-build entries retain no roots. Their
             // physical extents still participate in immutable and mutable walks.
@@ -57624,7 +57609,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
             &self.task.interp,
             x_extent,
             y_extent,
-            self.task.parked_fiber_interpreter(),
+            self.task.parked_apply_task(),
         );
         if bounded_precharge
             && self
@@ -57822,7 +57807,7 @@ impl RunningYieldingResumeDestination<'_, '_> {
             &self.task.interp,
             x_extent,
             y_extent,
-            self.task.parked_fiber_interpreter(),
+            self.task.parked_apply_task(),
         );
         if bounded_precharge
             && self
@@ -59518,7 +59503,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             &self.task.interp,
             x_extent,
             y_extent,
-            self.task.parked_fiber_interpreter(),
+            self.task.parked_apply_task(),
         );
         self.resident
             .with_running_root_inventory(
@@ -59561,7 +59546,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 &self.task.interp,
                 x_extent,
                 y_extent,
-                self.task.parked_fiber_interpreter(),
+                self.task.parked_apply_task(),
             );
             let map_ordinal = root_plan
                 .yielding_bif_complete_ordinal(local[0])
@@ -59922,7 +59907,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             &self.task.interp,
             x_extent,
             y_extent,
-            self.task.parked_fiber_interpreter(),
+            self.task.parked_apply_task(),
         );
         let map = root_plan
             .yielding_bif_complete_ordinal(local[0])
@@ -60204,7 +60189,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
                 &self.task.interp,
                 x_extent,
                 y_extent,
-                self.task.parked_fiber_interpreter(),
+                self.task.parked_apply_task(),
             );
             let atom_table = self.resident.context.state.arc_atom_table();
             let built = self
@@ -65113,7 +65098,7 @@ impl ProcessKernel {
                                     resident.process(),
                                     &task.interp,
                                     x_extent,
-                                    y_extent, task.parked_fiber_interpreter(), );
+                                    y_extent, task.parked_apply_task(), );
                                 let authorities = BeamResidentRootAuthorities {
                                     state: state.gc_root_authorities(),
                                     store: store_roots.reborrow(),
@@ -68992,7 +68977,7 @@ impl ProcessKernel {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         let authorities = BeamResidentRootAuthorities {
                             state: state_roots,
@@ -69672,7 +69657,7 @@ impl ProcessKernel {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let authorities = BeamResidentRootAuthorities {
                     state: state_roots,
@@ -70281,7 +70266,7 @@ impl ProcessKernel {
                             &task.interp,
                             x_extent,
                             y_extent,
-                            task.parked_fiber_interpreter(),
+                            task.parked_apply_task(),
                         );
                         let authorities = BeamResidentRootAuthorities {
                             state: state_roots,
@@ -70604,7 +70589,7 @@ impl ProcessKernel {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let authorities = BeamResidentRootAuthorities {
                     state: state_roots,
@@ -70747,7 +70732,7 @@ impl ProcessKernel {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let authorities = BeamResidentRootAuthorities {
                     state: state_roots,
@@ -71264,7 +71249,7 @@ impl ProcessKernel {
                 })?;
             let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
             let root_plan =
-                RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_fiber_interpreter());
+                RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_apply_task());
             let root_map = root_plan
                 .terminal_term_build_root_map()
                 .map_err(|_| ResumeFailure::new(ResumeFailureKind::RootInventory, false))?;
@@ -71513,7 +71498,7 @@ impl ProcessKernel {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let root_map = if let Some(arguments) = display_arguments {
                 let ordinals = task
@@ -71674,7 +71659,7 @@ impl ProcessKernel {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let authorities = BeamResidentRootAuthorities {
                 state: state_roots,
@@ -71802,7 +71787,7 @@ impl ProcessKernel {
                 &task.interp,
                 x_extent,
                 y_extent,
-                task.parked_fiber_interpreter(),
+                task.parked_apply_task(),
             );
             let authorities = BeamResidentRootAuthorities {
                 state: state_roots,
@@ -75972,7 +75957,7 @@ impl ProcessKernel {
                         &task.interp,
                         x_extent,
                         y_extent,
-                        task.parked_fiber_interpreter(),
+                        task.parked_apply_task(),
                     );
                     let root_map = root_plan.terminal_term_build_root_map().map_err(|_| ())?;
                     let authorities = BeamResidentRootAuthorities {
@@ -77533,7 +77518,7 @@ impl ProcessKernel {
                         &task.interp,
                         x_extent,
                         y_extent,
-                        task.parked_fiber_interpreter(),
+                        task.parked_apply_task(),
                     );
                     let mut task_roots = task.split_gc_roots();
                     let roots = RootScope::split_running(
@@ -82733,7 +82718,7 @@ impl ProcessKernel {
             assert_eq!(&resident.process().pid, caller);
             let (x, y) = task.interp.suspended_execution_root_extents();
             assert_eq!(task.interp.execution_root_counts(Lifecycle::Running { x_extent: x, y_extent: y }, false).get(Role::ResidentPortSource), 1);
-            let plan = RootCountPlan::running(resident.process(), &task.interp, x, y, task.parked_fiber_interpreter());
+            let plan = RootCountPlan::running(resident.process(), &task.interp, x, y, task.parked_apply_task());
             let minimum = resident.process().flags.min_heap_size;
             let reserve = task.interp.stack_words.saturating_add(dreamvm_gc::STACK_HEAP_RESERVED_WORDS);
             let lexical = task.interp.current_dispatch_literal_semantic_authority().expect("original activated caller");
@@ -88570,7 +88555,7 @@ impl ProcessKernel {
                                 &task.interp,
                                 x_extent,
                                 y_extent,
-                                task.parked_fiber_interpreter(),
+                                task.parked_apply_task(),
                             );
                             let authorities = BeamResidentRootAuthorities {
                                 state: state.gc_root_authorities(),
@@ -88717,7 +88702,7 @@ impl ProcessKernel {
                                 &task.interp,
                                 x_extent,
                                 y_extent,
-                                task.parked_fiber_interpreter(),
+                                task.parked_apply_task(),
                             );
                             let authorities = BeamResidentRootAuthorities {
                                 state: state.gc_root_authorities(),
@@ -93256,7 +93241,7 @@ impl ProcessKernel {
                             resident.process(),
                             &task.interp,
                             x_extent,
-                            y_extent, task.parked_fiber_interpreter(), );
+                            y_extent, task.parked_apply_task(), );
                         let authorities = BeamResidentRootAuthorities {
                             state: state.gc_root_authorities(),
                             store: store_roots.reborrow(),
@@ -93390,7 +93375,7 @@ impl ProcessKernel {
                         resident.process(),
                         &task.interp,
                         x_extent,
-                        y_extent, task.parked_fiber_interpreter(), );
+                        y_extent, task.parked_apply_task(), );
                     let authorities = BeamResidentRootAuthorities {
                         state: state.gc_root_authorities(),
                         store: store_roots.reborrow(),
@@ -93545,7 +93530,7 @@ impl ProcessKernel {
                 roots.extend(pending.iter().map(|request| request.request_id));
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
-                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_fiber_interpreter());
+                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_apply_task());
                 let root_authorities = BeamResidentRootAuthorities {
                     state: state.gc_root_authorities(),
                     store,
@@ -93657,7 +93642,7 @@ impl ProcessKernel {
                 roots.extend(pending.iter().map(|request| request.request_id));
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
-                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_fiber_interpreter());
+                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_apply_task());
                 let root_authorities = BeamResidentRootAuthorities {
                     state: state.gc_root_authorities(),
                     store,
@@ -93724,7 +93709,7 @@ impl ProcessKernel {
                     &task.interp,
                     x_extent,
                     y_extent,
-                    task.parked_fiber_interpreter(),
+                    task.parked_apply_task(),
                 );
                 let root_authorities = BeamResidentRootAuthorities {
                     state: state_roots,
@@ -94066,7 +94051,7 @@ impl ProcessKernel {
                 roots.extend(pending.iter().map(|request| request.request_id));
                 let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                 let root_plan =
-                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_fiber_interpreter());
+                    RootCountPlan::running(resident.process(), &task.interp, x_extent, y_extent, task.parked_apply_task());
                 let root_authorities = BeamResidentRootAuthorities {
                     state: state_roots,
                     store,
