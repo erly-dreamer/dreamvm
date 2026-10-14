@@ -256,7 +256,93 @@ fn sparse_rebuild_admits_both_stores_before_moving_live_payloads() {
         assert_eq!(wheel.take_next_expired(1000).unwrap().timer_ref, live[0]);
         let fired = wheel.take_next_expired(1000).unwrap();
         assert_eq!(fired.timer_ref, message);
-        assert!(fired.payload.is_some());
+        assert_eq!(
+            fired.payload.unwrap().into_inner().as_portable_small(),
+            Some(43)
+        );
         assert!(wheel.take_next_expired(2000).is_none());
     }
+}
+
+#[test]
+fn sparse_rebuild_moves_resource_payload_without_retirement() {
+    use dreamvm_term::{
+        ErasedResource, PreparedTermBuildPlan, RegionSetOwner, ResourceRef, TermBuildRootMap,
+        VmIdentityRuntimeOwner,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Counted(Arc<AtomicUsize>);
+    impl ErasedResource for Counted {
+        fn is_closed(&self) -> bool {
+            false
+        }
+        fn force_close(&self) {}
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+    impl Drop for Counted {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    let (mut wheel, _live, stale) = fixture(4096, 1);
+    let runtime = VmIdentityRuntimeOwner::new(wheel.identity_domain.clone());
+    let (_domain_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resource =
+        ResourceRef::from_erased(Arc::new(Counted(Arc::clone(&drops))), "timer_rebuild_test");
+    let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let resource = builder.resource(resource)?;
+        builder.select_result(resource)
+    })
+    .unwrap()
+    .prepare_same_vm_process_term_build(
+        |_| -> Result<dreamvm_term::AtomIndex, std::convert::Infallible> { unreachable!() },
+        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+    )
+    .unwrap();
+    let mut owner = RegionSetOwner::new_empty(&lease).unwrap();
+    let installed = owner
+        .install_prepared_term_build(&lease, Box::new([]), Default::default(), plan)
+        .unwrap();
+    let payload = owner
+        .detach_term(&lease, installed.exported_root)
+        .unwrap()
+        .into_owned()
+        .unwrap();
+    drop(owner);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    wheel.entries.try_reserve(4096).unwrap();
+    wheel.reserve_selected_insertion().unwrap();
+    let reference = wheel.reserve_selected_ref();
+    wheel
+        .commit_selected(
+            reference.clone(),
+            1000,
+            SelectedTimerDestination::Pid(wheel.identity_domain.mint_pid(1, 0).unwrap()),
+            payload,
+            DeliveryKind::Bare,
+        )
+        .unwrap();
+    wheel.heap.extend(stale);
+    for fail_map in [true, false] {
+        wheel.compact_stale_slots_rebuild_with(
+            |entries, count| entries.try_reserve(if fail_map { usize::MAX } else { count }),
+            |heap, _count| heap.try_reserve(usize::MAX),
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+    }
+    wheel.compact_stale_slots();
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    let mut carried = None;
+    while let Some(fired) = wheel.take_next_expired(1000) {
+        if fired.timer_ref == reference {
+            carried = fired.payload;
+        }
+    }
+    drop(wheel);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(carried.unwrap());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }

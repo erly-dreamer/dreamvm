@@ -797,7 +797,11 @@ impl TimerWheel {
         if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
             return;
         }
-        let mut sparse_entries = if self.entries.capacity() > self.heap.len() {
+        let sparse_entries = if self.entries.capacity() > self.heap.len() {
+            #[allow(
+                clippy::mutable_key_type,
+                reason = "Ref hashes immutable normalized IDs; VM lifecycle publication does not change timer keys"
+            )]
             let mut entries = HashMap::with_hasher(self.entries.hasher().clone());
             if reserve_entries(&mut entries, self.entries.len()).is_err() {
                 return;
@@ -812,7 +816,7 @@ impl TimerWheel {
         }
         // Admit both complete replacements before moving any live owner.
         // Canonical keys hash without callbacks; the old map retires empty.
-        if let Some(mut entries) = sparse_entries.take() {
+        if let Some(mut entries) = sparse_entries {
             for (timer_ref, live) in self.entries.drain() {
                 entries.insert(timer_ref, live);
             }
