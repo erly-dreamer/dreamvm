@@ -53,3 +53,34 @@ fn native_only_service_keeps_its_pid_after_unavailable_beam_apply() {
         );
     }
 }
+
+#[test]
+fn native_only_initializer_can_receive_without_publishing_early_ready() {
+    let runtime = SchedulerRuntime::spawn(dreamvm_sched::Scheduler::new()).unwrap();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed_async(|context| {
+            Box::pin(async move {
+                assert!(matches!(
+                    context
+                        .apply(Atom::known("no_beam"), Atom::known("target"), vec![])
+                        .await,
+                    Err(ProcessApplyError::Unavailable)
+                ));
+                context.send_self(73_u64).unwrap();
+                let dreamvm_messaging::Delivery::Info(value) = context.recv::<u64>().await.unwrap()
+                else {
+                    panic!("original initializing mailbox info");
+                };
+                assert_eq!(value, 73);
+                NativeService
+            })
+        }))
+        .unwrap();
+    assert_eq!(
+        service
+            .call_blocking(Apply, Duration::from_secs(5))
+            .unwrap(),
+        *service.pid()
+    );
+}

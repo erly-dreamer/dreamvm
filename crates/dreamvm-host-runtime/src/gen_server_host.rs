@@ -1082,7 +1082,7 @@ pub(crate) fn seat_gen_server_with_async_owned_init_driver<G, D, F, Fut>(
 where
     G: GenServer<State = D::State>,
     D: HostedDriver,
-    F: FnOnce(&ResidentRuntime) -> Fut + Send + 'static,
+    F: FnOnce(&ResidentRuntime, Arc<NativeMailbox>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<D::State, HostedOwnedInitReason>> + Send + 'static,
 {
     let prepared = prepare_child_gen_server::<G, HostedOwnedInitReason>(
@@ -1104,7 +1104,7 @@ where
             return;
         };
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
-        let init = init(&runtime_authority);
+        let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
         let Some(result) = await_async_owned_init(inbound.cancel_rx.clone(), init).await else {
             return;
         };
@@ -1448,7 +1448,7 @@ pub(crate) fn seat_hibernating_gen_server_with_async_owned_init_driver<G, D, F, 
 where
     G: Hibernate<State = D::State>,
     D: HostedHibernateDriver,
-    F: FnOnce(&ResidentRuntime) -> Fut + Send + 'static,
+    F: FnOnce(&ResidentRuntime, Arc<NativeMailbox>) -> Fut + Send + 'static,
     Fut: Future<Output = Result<D::State, HostedOwnedInitReason>> + Send + 'static,
 {
     let prepared = prepare_child_gen_server::<G, HostedOwnedInitReason>(
@@ -1470,7 +1470,7 @@ where
             return;
         };
         let wiring = GenServerWiring::from_runtime(&runtime_authority);
-        let init = init(&runtime_authority);
+        let init = init(&runtime_authority, Arc::clone(&inbound.mailbox));
         let Some(result) = await_async_owned_init(inbound.cancel_rx.clone(), init).await else {
             return;
         };

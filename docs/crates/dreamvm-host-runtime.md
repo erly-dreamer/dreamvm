@@ -752,7 +752,8 @@ reason exactly in `SpawnError::InitFailed`. If either selected construction or
 resident publication fails, `complete_selected_host_publication_failure`
 instead attempts the portable `system_limit` terminal through the same
 generation-bound authority.
-`ServiceSpec::typed_async` and `hibernating_typed_async` reserve the pid, name,
+`ServiceSpec::typed_async` and `hibernating_typed_async` lend an exclusive
+`ServiceInitContext` through a boxed borrowed factory future and reserve the pid, name,
 and pending-accounted mailbox first, then run their future on the VM-owned
 Tokio runtime. They wait without a deadline by default; the matching
 `*_with_init_timeout` constructors set a finite deadline. Calls that arrive

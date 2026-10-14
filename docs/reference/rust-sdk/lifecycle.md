@@ -327,14 +327,37 @@ Initialization failures from fallible `ServiceSpec::typed` and
 `ServiceSpec::typed_async` factories use `SpawnError::InitFailed { reason }`,
 retaining the exact initialization reason as an `OwnedTerm` after successful
 bounded construction. Use
-`typed_async` when construction needs to await I/O or other Tokio work. DREAM
-reserves the process identity and mailbox before polling the future, so other
+`typed_async` when construction needs to await I/O or call BEAM as the new
+service. Its factory borrows an exclusive `ServiceInitContext`; return a boxed
+future so that borrow can span awaits. DREAM reserves the process identity and
+mailbox before polling the future, so other
 scheduler work keeps moving and messages sent to a registered service wait in
 order until its state is ready. The default constructors wait without a
 deadline, while `typed_async_with_init_timeout` and
 `hibernating_typed_async_with_init_timeout` set a finite one. Dropping the
 start future, stopping its supervisor, or shutting down the VM drops the
 initialization future and removes the provisional process.
+
+The context uses the original pid, mailbox and dictionary. `apply` and
+`apply_fun` call loaded BEAM targets; their caught forms retain ordinary BEAM
+exceptions as values. Native-only runtimes return `Unavailable`. `send_self`
+and `recv` can exchange initialization mail without publishing readiness.
+Returning the service state is the sole ready acknowledgement. The returned
+state is static and cannot retain the borrowed initialization context.
+
+```rust,ignore
+let service = ServiceSpec::typed_async(|context| Box::pin(async move {
+    context.send_self(42_u64).expect("queue initialization mail");
+    let Delivery::Info(value) = context.recv::<u64>().await.expect("live process")
+        else { panic!("expected initialization info") };
+    Counter { value }
+}));
+```
+
+Dropping an active BEAM apply cancels the original process, including when an
+initialization deadline expires. Cancelling a receive before owner commit
+leaves its message unread; after commit it discards that delivery. No callback
+runs until initialization returns its state.
 
 Initialization errors implement `Encode`. In the selected term-owner
 composition they must also be `Send + 'static`, because DREAM transfers the
@@ -370,8 +393,8 @@ when a transient child should be restarted.
 
 Rust-authored trees use `Child::service` and `Node::spawn_supervisor`.
 `ServiceSpec::typed` owns an `Fn() -> Service`, while `typed_async` owns an
-`Fn() -> Future<Output = Service>`. In both cases the initial process and every
-replacement receive fresh state. The hibernating constructors have the same
+factory borrowing `&mut ServiceInitContext` and returning a boxed future.
+In both cases the initial process and every replacement receive fresh state. The hibernating constructors have the same
 sync and async split. Registration and hibernation policy stay on that same
 specification; a finite async initialization deadline is selected by its
 constructor. `Child::process` similarly asks for a fresh

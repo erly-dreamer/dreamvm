@@ -57,10 +57,188 @@ use crate::gen_server_host::{
 
 use crate::hibernate::Hibernate;
 
-// The cast / info reply enums are shared verbatim with the raw home -- a cast or
-// info callback answers no caller, so there is no reply term to type and nothing
-// the codec would add. Re-exported so a `TypedGenServer` author names them
-// without a direct `erly-genserver-core` dependency.
+/// Exclusive process context borrowed by an asynchronous service factory.
+///
+/// Initialization uses the service's reserved pid and resident mailbox. Returning
+/// the service state completes initialization; there is no separate ready call.
+/// The factory's borrow ends before state is installed, so state cannot retain
+/// this execution context. All effect methods refuse a closed process.
+///
+/// Applying BEAM code follows the same loaded-target and cancellation contracts
+/// as [`crate::AsyncCtx::apply`]. Dropping an active apply, including on an init
+/// timeout, cancels the original process. Receiving uses its ordinary mailbox.
+pub struct ServiceInitContext {
+    pid: DreamPid,
+    mailbox: Arc<crate::process_tier::NativeMailbox>,
+    effects: RuntimeHostEffects,
+}
+
+impl std::fmt::Debug for ServiceInitContext {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServiceInitContext")
+            .field("self_pid", &self.pid)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ServiceInitContext {
+    fn new(
+        resident: &dreamvm_sched::ResidentRuntime,
+        mailbox: Arc<crate::process_tier::NativeMailbox>,
+    ) -> Self {
+        let effects = resident.resident_effects();
+        Self {
+            pid: effects.pid().clone(),
+            mailbox,
+            effects: RuntimeHostEffects::resident(effects),
+        }
+    }
+
+    /// This initializing service's BEAM pid.
+    pub fn self_pid(&self) -> &DreamPid {
+        &self.pid
+    }
+
+    /// Queue a typed message to this service's ordinary mailbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns `ProcessGone` after process closure or `VmStopped` if the VM
+    /// cannot accept the ordered send.
+    pub fn send_self(
+        &mut self,
+        message: impl Encode + Send + 'static,
+    ) -> Result<(), ProcessEffectError> {
+        self.mailbox.ensure_live()?;
+        self.effects
+            .send_selected_host_source(
+                self.pid.clone(),
+                SendDest::LocalPid(self.pid.clone()),
+                SelectedHostSendSource::from_typed(message),
+            )
+            .map_err(|source| {
+                crate::process_tier::retire_native_home_value(source);
+                ProcessEffectError::VmStopped
+            })
+    }
+
+    /// Await the next ordinary mailbox message, or `None` after closure.
+    ///
+    /// Dropping before owner commit leaves mail unread; after commit it discards
+    /// that delivery. This does not publish initialization readiness.
+    pub async fn recv<T: Decode>(&mut self) -> Option<dreamvm_messaging::Delivery<T>> {
+        let source = self
+            .mailbox
+            .receive(&self.effects, None, false)
+            .await
+            .ok()?;
+        Some(crate::process_tier::decode_service_init_delivery(
+            source,
+            self.effects.reply_scope(),
+        ))
+    }
+
+    /// Call a loaded BEAM function under this service's pid.
+    ///
+    /// Arguments and the result are owned DREAM terms. Uncaught exceptions exit
+    /// the original process; unavailable targets return `Unavailable`.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unavailable` for unavailable execution, `Arguments` for an
+    /// invalid argument source, `Resources` for bounded admission refusal, or
+    /// `Closed` after process closure. Caught calls may return `Exception`.
+    pub async fn apply(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+    ) -> dreamvm_messaging::ProcessApplyResult {
+        self.mailbox
+            .apply(
+                &self.effects,
+                &self.pid,
+                dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+                arguments,
+                false,
+            )
+            .await
+    }
+
+    /// Call a loaded function while retaining ordinary BEAM exceptions as values.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unavailable` for unavailable execution, `Arguments` for an
+    /// invalid argument source, `Resources` for bounded admission refusal, or
+    /// `Closed` after process closure. Caught calls may return `Exception`.
+    pub async fn apply_caught(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+    ) -> dreamvm_messaging::ProcessApplyResult {
+        self.mailbox
+            .apply(
+                &self.effects,
+                &self.pid,
+                dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+                arguments,
+                true,
+            )
+            .await
+    }
+
+    /// Apply an owned local or external fun under this service's pid.
+    ///
+    /// The initial BEAM target must be loaded. Builtin funs need no OTP wrapper
+    /// module. Admission failures retain the runtime bridge frame; accepted tail
+    /// calls discard it. Uncaught exceptions exit the original process.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unavailable` for unavailable execution, `Arguments` for an
+    /// invalid argument source, `Resources` for bounded admission refusal, or
+    /// `Closed` after process closure. Caught calls may return `Exception`.
+    pub async fn apply_fun(
+        &mut self,
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+    ) -> dreamvm_messaging::ProcessApplyResult {
+        self.mailbox
+            .apply(
+                &self.effects,
+                &self.pid,
+                dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+                arguments,
+                false,
+            )
+            .await
+    }
+
+    /// Apply an owned fun while retaining ordinary BEAM exceptions as values.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Unavailable` for unavailable execution, `Arguments` for an
+    /// invalid argument source, `Resources` for bounded admission refusal, or
+    /// `Closed` after process closure. Caught calls may return `Exception`.
+    pub async fn apply_fun_caught(
+        &mut self,
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+    ) -> dreamvm_messaging::ProcessApplyResult {
+        self.mailbox
+            .apply(
+                &self.effects,
+                &self.pid,
+                dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+                arguments,
+                true,
+            )
+            .await
+    }
+}
 
 /// VM effects available while a typed service callback is running.
 ///
@@ -1523,7 +1701,7 @@ where
     )
 }
 
-pub(crate) fn seat_typed_gen_server_with_async_init<T, F, Fut>(
+pub(crate) fn seat_typed_gen_server_with_async_init<T, F>(
     admission: &mut ChildAdmission<'_>,
     runtime_receiver: ResidentRuntimeReceiver,
     registration: Option<Atom>,
@@ -1538,8 +1716,7 @@ pub(crate) fn seat_typed_gen_server_with_async_init<T, F, Fut>(
 >
 where
     T: TypedGenServer,
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, crate::gen_server_host::HostedOwnedInitReason>> + Send + 'static,
+    F: for<'ctx> FnOnce(&'ctx mut ServiceInitContext) -> Pin<Box<dyn Future<Output = Result<T, crate::gen_server_host::HostedOwnedInitReason>> + Send + 'ctx>> + Send + 'static,
 {
     let init_runtime = runtime.clone();
     crate::gen_server_host::seat_gen_server_with_async_owned_init_driver::<
@@ -1553,10 +1730,11 @@ where
         registration,
         runtime,
         init_timeout,
-        move |resident| {
+        move |resident, mailbox| {
             let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
+            let mut context = ServiceInitContext::new(resident, mailbox);
             async move {
-                init().await.map(|service| TypedState {
+                init(&mut context).await.map(|service| TypedState {
                     service,
                     reply_router,
                 })
@@ -1604,7 +1782,7 @@ where
     )
 }
 
-pub(crate) fn seat_hibernating_typed_gen_server_with_async_init<T, F, Fut>(
+pub(crate) fn seat_hibernating_typed_gen_server_with_async_init<T, F>(
     admission: &mut ChildAdmission<'_>,
     runtime_receiver: ResidentRuntimeReceiver,
     registration: Option<Atom>,
@@ -1620,8 +1798,7 @@ pub(crate) fn seat_hibernating_typed_gen_server_with_async_init<T, F, Fut>(
 >
 where
     T: TypedHibernate,
-    F: FnOnce() -> Fut + Send + 'static,
-    Fut: Future<Output = Result<T, crate::gen_server_host::HostedOwnedInitReason>> + Send + 'static,
+    F: for<'ctx> FnOnce(&'ctx mut ServiceInitContext) -> Pin<Box<dyn Future<Output = Result<T, crate::gen_server_host::HostedOwnedInitReason>> + Send + 'ctx>> + Send + 'static,
 {
     let init_runtime = runtime.clone();
     crate::gen_server_host::seat_hibernating_gen_server_with_async_owned_init_driver::<
@@ -1636,10 +1813,11 @@ where
         runtime,
         hibernate_after,
         init_timeout,
-        move |resident| {
+        move |resident, mailbox| {
             let reply_router = TypedReplyRouter::from_resident_runtime(resident, &init_runtime);
+            let mut context = ServiceInitContext::new(resident, mailbox);
             async move {
-                init().await.map(|service| TypedState {
+                init(&mut context).await.map(|service| TypedState {
                     service,
                     reply_router,
                 })
@@ -1648,12 +1826,7 @@ where
     )
 }
 
-/// Spawn a typed service from BEAM init arguments.
-///
-/// This is the implementation seam used by
-/// [`register_native_typed_gen_server!`](crate::register_native_typed_gen_server).
-/// Rust callers should construct `T` normally and use
-/// [`spawn_typed_gen_server`] instead.
+// Erase the reply type while retaining original state and reply authority.
 fn dispatch_call_reply<R: Encode + Send + 'static, S: Send + 'static>(
     reply: TypedCallReply<R, S>,
     state: S,

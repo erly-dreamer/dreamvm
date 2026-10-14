@@ -643,12 +643,12 @@ pub mod process {
         NodeDestError, PendingWorkLimit, PendingWorkLimitError, PendingWorkLimits,
         ProcessEffectError, ProcessHandle, ProcessHome, ProcessLimit, ProcessLimitError,
         ProcessMonitor, ProcessSpec, RecvTimeout, ReferenceMintError, RegisteredNameOwner,
-        ResolveError, RestartType, SendError, ServiceContext, ServiceSpec, ServiceStart, Shutdown,
-        SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
-        SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
-        SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
-        TypedActionApply, TypedCallApply, TypedCallReply, TypedDeferredReply, TypedGenServer,
-        TypedHibernate, WaitError, calls,
+        ResolveError, RestartType, SendError, ServiceContext, ServiceInitContext, ServiceSpec,
+        ServiceStart, Shutdown, SpawnError, SpecError, SupervisorChild, SupervisorChildCounts,
+        SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
+        SupervisorOperationError, SupervisorSpec, SupervisorStartError, SupervisorStrategy,
+        ThreadCtx, TryRecvError, TypedAction, TypedActionApply, TypedCallApply, TypedCallReply,
+        TypedDeferredReply, TypedGenServer, TypedHibernate, WaitError, calls,
     };
 
     /// A reusable specification for a process hosted on a Tokio task.
@@ -829,7 +829,7 @@ pub mod prelude {
     pub use crate::process::SelectedNativeExitSource;
     pub use crate::process::{
         Atom, HandleCall, NoMessage, Node, NodeName, PendingWorkLimits, Pid, ProcessHandle,
-        ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction, TypedActionApply,
-        TypedCallReply, TypedGenServer, atom, calls,
+        ProcessLimit, ProcessSpec, ServiceContext, ServiceInitContext, ServiceSpec, TypedAction,
+        TypedActionApply, TypedCallReply, TypedGenServer, atom, calls,
     };
 }

@@ -187,7 +187,7 @@ pub fn distributed_spawn_cleanup_budget() -> VmConfig {
 /// Async service initialization remains available through the curated facade.
 pub fn async_service_facade_contract() -> (ServiceSpec, Child) {
     let spec = ServiceSpec::typed_async_with_init_timeout(
-        || async { Counter { calls: 0 } },
+        |_| Box::pin(async { Counter { calls: 0 } }),
         std::time::Duration::from_secs(5),
     )
     .registered(atom("async_sdk_counter"));

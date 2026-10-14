@@ -1,6 +1,7 @@
 //! Reusable specifications for Rust services hosted by one DREAM VM.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -123,17 +124,22 @@ impl ServiceSpec {
 
     /// Build a typed service whose reusable factory initializes asynchronously.
     ///
-    /// The factory future runs on this VM's Tokio runtime after the pid, name,
-    /// and mailbox bridge exist. It runs fresh for the initial service and each
+    /// The factory borrows [`crate::ServiceInitContext`] after the pid, name,
+    /// and resident mailbox exist. Return `Box::pin(async move { ... })` to
+    /// borrow that exclusive context across awaits. It runs fresh for each
     /// supervised replacement. A fallible future may return `Result<T, E>` for
     /// `E: Encode + Send + 'static`; the exact encoded error becomes
     /// [`SpawnError::InitFailed`]. Initialization waits without a deadline;
     /// use [`Self::typed_async_with_init_timeout`] to set one.
-    pub fn typed_async<T, F, Fut, O>(factory: F) -> Self
+    pub fn typed_async<T, F, O>(factory: F) -> Self
     where
         T: TypedGenServer,
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = O> + Send + 'static,
+        F: for<'ctx> Fn(
+                &'ctx mut crate::ServiceInitContext,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'ctx>>
+            + Send
+            + Sync
+            + 'static,
         O: IntoServiceInit<T>,
     {
         Self::typed_async_configured(factory, None)
@@ -144,21 +150,29 @@ impl ServiceSpec {
     /// The timeout begins after DREAM reserves the pid, optional name, and
     /// mailbox. Expiry drops the factory future, reaps the provisional process,
     /// and returns [`SpawnError::InitTimeout`].
-    pub fn typed_async_with_init_timeout<T, F, Fut, O>(factory: F, timeout: Duration) -> Self
+    pub fn typed_async_with_init_timeout<T, F, O>(factory: F, timeout: Duration) -> Self
     where
         T: TypedGenServer,
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = O> + Send + 'static,
+        F: for<'ctx> Fn(
+                &'ctx mut crate::ServiceInitContext,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'ctx>>
+            + Send
+            + Sync
+            + 'static,
         O: IntoServiceInit<T>,
     {
         Self::typed_async_configured(factory, Some(timeout))
     }
 
-    fn typed_async_configured<T, F, Fut, O>(factory: F, init_timeout: Option<Duration>) -> Self
+    fn typed_async_configured<T, F, O>(factory: F, init_timeout: Option<Duration>) -> Self
     where
         T: TypedGenServer,
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = O> + Send + 'static,
+        F: for<'ctx> Fn(
+                &'ctx mut crate::ServiceInitContext,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'ctx>>
+            + Send
+            + Sync
+            + 'static,
         O: IntoServiceInit<T>,
     {
         let factory = Arc::new(factory);
@@ -166,17 +180,19 @@ impl ServiceSpec {
             let factory = Arc::clone(&factory);
             let runtime = runtime.clone();
             PlannedChild::build(spawn_opts(limits), move |admission, runtime_receiver| {
-                crate::typed_gen_server::seat_typed_gen_server_with_async_init::<T, _, _>(
+                crate::typed_gen_server::seat_typed_gen_server_with_async_init::<T, _>(
                     admission,
                     runtime_receiver,
                     registration,
                     &runtime,
                     init_timeout,
-                    move || async move {
-                        factory()
-                            .await
-                            .into_service_init()
-                            .map_err(hosted_owned_init_reason)
+                    move |context| {
+                        Box::pin(async move {
+                            factory(context)
+                                .await
+                                .into_service_init()
+                                .map_err(hosted_owned_init_reason)
+                        })
                     },
                 )
                 .map_err(map_typed_child_boot_error)
@@ -219,14 +235,15 @@ impl ServiceSpec {
     ///
     /// Initialization waits without a deadline; use
     /// [`Self::hibernating_typed_async_with_init_timeout`] to set one.
-    pub fn hibernating_typed_async<T, F, Fut, O>(
-        factory: F,
-        hibernate_after: HibernateAfter,
-    ) -> Self
+    pub fn hibernating_typed_async<T, F, O>(factory: F, hibernate_after: HibernateAfter) -> Self
     where
         T: TypedHibernate,
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = O> + Send + 'static,
+        F: for<'ctx> Fn(
+                &'ctx mut crate::ServiceInitContext,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'ctx>>
+            + Send
+            + Sync
+            + 'static,
         O: IntoServiceInit<T>,
     {
         Self::hibernating_typed_async_configured(factory, hibernate_after, None)
@@ -237,29 +254,37 @@ impl ServiceSpec {
     /// Pid and mailbox reservation, expiry, and provisional-process cleanup
     /// match [`Self::typed_async_with_init_timeout`]. The hibernation policy
     /// begins only after initialization is ready.
-    pub fn hibernating_typed_async_with_init_timeout<T, F, Fut, O>(
+    pub fn hibernating_typed_async_with_init_timeout<T, F, O>(
         factory: F,
         hibernate_after: HibernateAfter,
         timeout: Duration,
     ) -> Self
     where
         T: TypedHibernate,
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = O> + Send + 'static,
+        F: for<'ctx> Fn(
+                &'ctx mut crate::ServiceInitContext,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'ctx>>
+            + Send
+            + Sync
+            + 'static,
         O: IntoServiceInit<T>,
     {
         Self::hibernating_typed_async_configured(factory, hibernate_after, Some(timeout))
     }
 
-    fn hibernating_typed_async_configured<T, F, Fut, O>(
+    fn hibernating_typed_async_configured<T, F, O>(
         factory: F,
         hibernate_after: HibernateAfter,
         init_timeout: Option<Duration>,
     ) -> Self
     where
         T: TypedHibernate,
-        F: Fn() -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = O> + Send + 'static,
+        F: for<'ctx> Fn(
+                &'ctx mut crate::ServiceInitContext,
+            ) -> Pin<Box<dyn Future<Output = O> + Send + 'ctx>>
+            + Send
+            + Sync
+            + 'static,
         O: IntoServiceInit<T>,
     {
         let factory = Arc::new(factory);
@@ -267,22 +292,20 @@ impl ServiceSpec {
             let factory = Arc::clone(&factory);
             let runtime = runtime.clone();
             PlannedChild::build(spawn_opts(limits), move |admission, runtime_receiver| {
-                crate::typed_gen_server::seat_hibernating_typed_gen_server_with_async_init::<
-                    T,
-                    _,
-                    _,
-                >(
+                crate::typed_gen_server::seat_hibernating_typed_gen_server_with_async_init::<T, _>(
                     admission,
                     runtime_receiver,
                     registration,
                     &runtime,
                     hibernate_after,
                     init_timeout,
-                    move || async move {
-                        factory()
-                            .await
-                            .into_service_init()
-                            .map_err(hosted_owned_init_reason)
+                    move |context| {
+                        Box::pin(async move {
+                            factory(context)
+                                .await
+                                .into_service_init()
+                                .map_err(hosted_owned_init_reason)
+                        })
                     },
                 )
                 .map_err(map_typed_child_boot_error)

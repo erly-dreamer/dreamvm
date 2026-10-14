@@ -666,3 +666,70 @@ fn vm_close_retires_original_service_and_suspended_continuation_once() {
     assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
     assert_eq!(resumes.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn async_init_uses_original_pid_and_mailbox_before_ready() {
+    let runtime = runtime_with_modules(
+        &[
+            "convergence_apply_identity",
+            "convergence_apply_pdict",
+            "convergence_apply_exception",
+        ],
+        &[],
+    );
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed_async(|context| {
+            Box::pin(async move {
+                let original = context.self_pid().clone();
+                drop(
+                    context
+                        .apply(
+                            atom("convergence_apply_pdict"),
+                            atom("write"),
+                            vec![
+                                OwnedTerm::portable_atom(atom("service_init")),
+                                OwnedTerm::portable_small(73).unwrap(),
+                            ],
+                        )
+                        .await
+                        .unwrap(),
+                );
+                let stored: u64 = decode_owned(
+                    context
+                        .apply(
+                            atom("convergence_apply_pdict"),
+                            atom("read"),
+                            vec![OwnedTerm::portable_atom(atom("service_init"))],
+                        )
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(stored, 73);
+                context.send_self(73_u64).unwrap();
+                let applied: Pid = decode_owned(
+                    context
+                        .apply(
+                            atom("convergence_apply_identity"),
+                            atom("target_self"),
+                            vec![],
+                        )
+                        .await
+                        .unwrap(),
+                );
+                assert_eq!(applied, original);
+                let delivery = context.recv::<u64>().await.unwrap();
+                let dreamvm_messaging::Delivery::Info(value) = delivery else {
+                    panic!("initialization receives its own ordinary info message");
+                };
+                assert_eq!(value, 73);
+                TypedService { calls: value }
+            })
+        }))
+        .unwrap();
+    assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), 73);
+    assert_eq!(
+        service.call_blocking(ApplySelf, TIMEOUT).unwrap(),
+        *service.pid()
+    );
+}

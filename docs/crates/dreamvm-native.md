@@ -223,9 +223,12 @@ idle policy. Registration and pending-work limits live on the specification,
 and every supervised replacement receives fresh state. The supervisor child id
 is always explicit and independent of registration.
 
-Use `typed_async` when that fresh state needs async setup. Its future runs on
-the VM-owned Tokio runtime after DREAM reserves the pid, optional name, and
-mailbox, so the scheduler remains available and early messages wait in order.
+Use `typed_async` when that fresh state needs async setup. Its factory borrows
+an exclusive `ServiceInitContext` and returns a boxed borrowed future. The
+context uses the reserved service pid, resident mailbox and same-pid apply
+endpoint; it cannot escape into the returned static state. Returning state
+is the only readiness acknowledgement. Its future runs on the VM-owned Tokio
+runtime, so the scheduler remains available and early messages wait in order.
 `hibernating_typed_async` combines that setup with a hibernation policy.
 Both wait without a deadline by default. Use `typed_async_with_init_timeout`
 or `hibernating_typed_async_with_init_timeout` when startup needs a finite

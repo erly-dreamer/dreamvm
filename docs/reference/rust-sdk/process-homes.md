@@ -93,8 +93,13 @@ the original `Call` or `ReplyTo` to answer it after BEAM returns. Raw cast, info
 and continue callbacks return one `raw::Action<State>` with the same apply
 constructors. `Action::ContinueWith` invokes the next continue callback before
 receiving another mailbox message, including after suspended BEAM work.
-State factories remain separate from these callbacks; they receive no process
-context. The typed `started` callback runs after the service identity is bound.
+Synchronous state factories receive no process context. Async factories borrow
+`ServiceInitContext` and return a boxed future, so they can call loaded BEAM
+code or exchange ordinary mailbox messages as the reserved service pid before
+returning state. Returning state completes initialization. The context cannot be
+retained in that state. The typed `started` callback runs after initialization.
+See [Initialization and restarts](lifecycle.md) for an example and cancellation
+contracts.
 
 These actions keep one callback active; ordinary deferred replies
 continue to let other callbacks run. A caller timeout expires its reply alias

@@ -277,6 +277,13 @@ fn retire_selected_task_bridge_payload(source: OwnedTerm) {
     retire_native_home_value(source);
 }
 
+pub(crate) fn decode_service_init_delivery<T: Decode>(
+    source: OwnedTerm,
+    reply_scope: &dreamvm_messaging::ReplyScope,
+) -> Delivery<T> {
+    drive_selected_task_bridge_delivery(source, KernelMask::EMPTY, reply_scope)
+}
+
 fn drive_selected_task_bridge_delivery<T: Decode>(
     source: OwnedTerm,
     kernel_mask: KernelMask,

@@ -707,15 +707,19 @@ fn sync_and_async_factory_panics_use_the_same_structured_reason() {
     let async_invocation = vm
         .node()
         .spawn_service_blocking(ServiceSpec::typed_async(
-            || -> std::future::Ready<IdleService> { panic!("service factory panic") },
+            |_| -> std::pin::Pin<Box<dyn std::future::Future<Output = IdleService> + Send>> {
+                panic!("service factory panic")
+            },
         ))
         .expect_err("async factory invocation panic must reject startup");
     let async_poll = vm
         .node()
-        .spawn_service_blocking(ServiceSpec::typed_async(|| async {
-            panic!("service factory panic");
-            #[allow(unreachable_code)]
-            IdleService
+        .spawn_service_blocking(ServiceSpec::typed_async(|_| {
+            Box::pin(async {
+                panic!("service factory panic");
+                #[allow(unreachable_code)]
+                IdleService
+            })
         }))
         .expect_err("async factory panic must reject startup");
 
@@ -741,9 +745,11 @@ fn async_factory_errors_preserve_the_exact_encoded_reason() {
     let reason = expected.clone();
     let error = vm
         .node()
-        .spawn_service_blocking(ServiceSpec::typed_async(move || {
-            let reason = reason.clone();
-            async move { Err::<IdleService, _>(reason) }
+        .spawn_service_blocking(ServiceSpec::typed_async(move |_| {
+            Box::pin({
+                let reason = reason.clone();
+                async move { Err::<IdleService, _>(reason) }
+            })
         }))
         .expect_err("fallible async factory must reject startup");
     assert_init_reason(error, &expected);
@@ -763,9 +769,11 @@ fn async_name_collision_is_detected_before_factory_invocation() {
     let error = vm
         .node()
         .spawn_service_blocking(
-            ServiceSpec::typed_async(move || {
-                factory_calls.fetch_add(1, Ordering::SeqCst);
-                std::future::ready(IdleService)
+            ServiceSpec::typed_async(move |_| {
+                Box::pin({
+                    factory_calls.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(IdleService)
+                })
             })
             .registered(name),
         )
@@ -799,17 +807,19 @@ async fn scheduler_keeps_moving_and_calls_queue_during_async_initialization() {
     let spawn = tokio::spawn(async move {
         spawn_node
             .spawn_service(
-                ServiceSpec::typed_async(move || {
-                    let started = Arc::clone(&factory_started);
-                    let release = Arc::clone(&factory_release);
-                    async move {
-                        started.store(1, Ordering::SeqCst);
-                        release.notified().await;
-                        RestartingService {
-                            generation: 91,
-                            hibernations: Arc::new(AtomicUsize::new(0)),
+                ServiceSpec::typed_async(move |_| {
+                    Box::pin({
+                        let started = Arc::clone(&factory_started);
+                        let release = Arc::clone(&factory_release);
+                        async move {
+                            started.store(1, Ordering::SeqCst);
+                            release.notified().await;
+                            RestartingService {
+                                generation: 91,
+                                hibernations: Arc::new(AtomicUsize::new(0)),
+                            }
                         }
-                    }
+                    })
                 })
                 .registered(spawn_name),
             )
@@ -882,9 +892,11 @@ async fn cancelling_async_start_drops_the_factory_future_and_releases_the_name()
     let spawn = tokio::spawn(async move {
         spawn_node
             .spawn_service(
-                ServiceSpec::typed_async(move || PendingInit {
-                    started: Arc::clone(&future_started),
-                    dropped: Arc::clone(&future_dropped),
+                ServiceSpec::typed_async(move |_| {
+                    Box::pin(PendingInit {
+                        started: Arc::clone(&future_started),
+                        dropped: Arc::clone(&future_dropped),
+                    })
                 })
                 .registered(spawn_name),
             )
@@ -935,9 +947,11 @@ async fn cancelling_supervisor_start_cancels_its_async_child_initialization() {
             .spawn_supervisor(
                 SupervisorSpec::new().child(Child::service(
                     atom("pending_async_child"),
-                    ServiceSpec::typed_async(move || PendingInit {
-                        started: Arc::clone(&future_started),
-                        dropped: Arc::clone(&future_dropped),
+                    ServiceSpec::typed_async(move |_| {
+                        Box::pin(PendingInit {
+                            started: Arc::clone(&future_started),
+                            dropped: Arc::clone(&future_dropped),
+                        })
                     })
                     .registered(spawn_name),
                 )),
@@ -992,9 +1006,11 @@ async fn vm_shutdown_drops_an_async_service_factory_future() {
     let spawn_node = node.clone();
     let spawn = tokio::spawn(async move {
         spawn_node
-            .spawn_service(ServiceSpec::typed_async(move || PendingInit {
-                started: Arc::clone(&future_started),
-                dropped: Arc::clone(&future_dropped),
+            .spawn_service(ServiceSpec::typed_async(move |_| {
+                Box::pin(PendingInit {
+                    started: Arc::clone(&future_started),
+                    dropped: Arc::clone(&future_dropped),
+                })
             }))
             .await
     });
@@ -1034,9 +1050,11 @@ fn async_init_timeout_drops_the_future_and_releases_the_name() {
         .node()
         .spawn_service_blocking(
             ServiceSpec::typed_async_with_init_timeout(
-                move || PendingInit {
-                    started: Arc::clone(&future_started),
-                    dropped: Arc::clone(&future_dropped),
+                move |_| {
+                    Box::pin(PendingInit {
+                        started: Arc::clone(&future_started),
+                        dropped: Arc::clone(&future_dropped),
+                    })
                 },
                 timeout,
             )
@@ -1075,15 +1093,17 @@ fn supervised_hibernating_async_service_restarts_with_fresh_state() {
     let factory_hibernations = Arc::clone(&hibernations);
     let name = atom("async_restartable_service");
     let service = ServiceSpec::hibernating_typed_async_with_init_timeout(
-        move || {
-            let generation = factory_starts.fetch_add(1, Ordering::SeqCst) as u64 + 1;
-            let hibernations = Arc::clone(&factory_hibernations);
-            async move {
-                RestartingService {
-                    generation,
-                    hibernations,
+        move |_| {
+            Box::pin({
+                let generation = factory_starts.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+                let hibernations = Arc::clone(&factory_hibernations);
+                async move {
+                    RestartingService {
+                        generation,
+                        hibernations,
+                    }
                 }
-            }
+            })
         },
         HibernateAfter::After(Duration::from_millis(20)),
         TIMEOUT,
