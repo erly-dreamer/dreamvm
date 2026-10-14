@@ -30590,10 +30590,8 @@ impl RegionSetOwner {
         };
         let mut layout = Layout::from_size_align(record_end, source.allocation.align())
             .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
-        let mut record_plans = BuildVec::new_in(capture_allocator());
-        record_plans
-            .try_reserve_exact(plan.cold_descriptors)
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        let initial_layout = layout;
+        let mut record_count = 0;
         for node in &plan.nodes {
             let kind = match node {
                 TermBuildNode::Binary {
@@ -30627,19 +30625,17 @@ impl RegionSetOwner {
                 if source.allocation.align() < kind.layout().align() {
                     return Ok(None);
                 }
-                let (next, offset) = layout
+                let (next, _) = layout
                     .extend(kind.layout())
                     .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
                 layout = next;
-                record_plans.push(DescriptorRecordPlan { kind, offset });
+                record_count += 1;
             }
         }
         if layout.pad_to_align().size() > source.allocation.size() {
             return Ok(None);
         }
-        if record_plans.len() != plan.cold_descriptors
-            || plan.direct_starts.len() != plan.direct_words
-        {
+        if record_count != plan.cold_descriptors || plan.direct_starts.len() != plan.direct_words {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         // PreparedTermBuild seals the complete reachable node graph, binary
@@ -30685,6 +30681,10 @@ impl RegionSetOwner {
         pending_magic
             .try_reserve_exact(magic_count)
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+        // The complete layout fits before payload preparation starts. Rebuild
+        // each checked coordinate directly in the final staged record instead
+        // of allocating a second vector for the same kinds and offsets.
+        let mut record_layout = initial_layout;
         let mut work = B5RelocationWork::default();
         for (node_index, node) in plan.nodes.iter().enumerate() {
             let placement = plan
@@ -31200,12 +31200,11 @@ impl RegionSetOwner {
                 None => None,
             };
             if let Some(kind) = kind {
-                let typed_plan = *record_plans
-                    .get(records.len())
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                if typed_plan.kind != kind {
-                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
-                }
+                let (next, offset) = record_layout
+                    .extend(kind.layout())
+                    .map_err(|_| RegionSetTermBuildRejection::Capacity)?;
+                record_layout = next;
+                let typed_plan = DescriptorRecordPlan { kind, offset };
                 validate_record_extent(
                     typed_plan.offset,
                     typed_plan.kind.layout(),
@@ -31224,7 +31223,10 @@ impl RegionSetOwner {
                 ));
             }
         }
-        if words.len() != plan.direct_words || records.len() != plan.cold_descriptors {
+        if words.len() != plan.direct_words
+            || records.len() != plan.cold_descriptors
+            || record_layout != layout
+        {
             return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
         }
         let exported_root = resolve_term_build_value(
