@@ -973,7 +973,7 @@ pub enum CallReply<S> {
 pub struct CallApply<S> {
     pub(crate) state: S,
     pub(crate) target: dreamvm_messaging::ProcessApplyTarget,
-    pub(crate) arguments: Vec<dreamvm_nif::OwnedTerm>,
+    pub(crate) arguments: dreamvm_node_substrate::ProcessApplyArguments,
     pub(crate) caught: bool,
     pub(crate) resume: Box<RawCallContinuation<S>>,
 }
@@ -1029,7 +1029,7 @@ pub enum Action<S> {
 pub struct ActionApply<S> {
     pub(crate) state: S,
     pub(crate) target: dreamvm_messaging::ProcessApplyTarget,
-    pub(crate) arguments: Vec<dreamvm_nif::OwnedTerm>,
+    pub(crate) arguments: dreamvm_node_substrate::ProcessApplyArguments,
     pub(crate) caught: bool,
     pub(crate) resume: Box<RawActionContinuation<S>>,
 }
@@ -1038,6 +1038,43 @@ type RawActionContinuation<S> =
     dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Action<S> + Send;
 
 impl<S: 'static> Action<S> {
+    /// Call a typed service request under this service's original pid.
+    ///
+    /// The continuation owns state until ordinary `gen_server:call/3` returns
+    /// its decoded reply or caught error. Registry lookup, aliases and reply
+    /// timeouts follow BEAM behavior; unrelated mail stays unread. No other
+    /// callback runs while the call is active. Original process termination
+    /// suppresses the continuation. Without BEAM, it receives `Unavailable`.
+    pub fn call<Q, D>(
+        state: S,
+        destination: D,
+        request: Q,
+        timeout: std::time::Duration,
+        resume: impl FnOnce(S, Result<Q::Reply, crate::CallError>, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self
+    where
+        Q: dreamvm_messaging::Request + Send + 'static,
+        D: dreamvm_nif::Encode + Send + 'static,
+    {
+        Self::apply_arguments(
+            state,
+            crate::process_tier::process_call_target(),
+            crate::process_tier::process_call_arguments(destination, request, timeout),
+            true,
+            move |state, result, context| {
+                resume(
+                    state,
+                    result
+                        .map_err(crate::CallError::Apply)
+                        .and_then(crate::node::decode_process_call_reply),
+                    context,
+                )
+            },
+        )
+    }
+
     /// Call an exported BEAM function as this service, then resume with
     /// the original state and an independently owned result or admission error.
     ///
@@ -1135,6 +1172,24 @@ impl<S: 'static> Action<S> {
         + Send
         + 'static,
     ) -> Self {
+        Self::apply_arguments(
+            state,
+            target,
+            dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+            caught,
+            resume,
+        )
+    }
+
+    fn apply_arguments(
+        state: S,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
+        caught: bool,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
         Self::Apply(ActionApply {
             state,
             target,
@@ -1146,6 +1201,43 @@ impl<S: 'static> Action<S> {
 }
 
 impl<S: 'static> CallReply<S> {
+    /// Call a typed service request under this service's original pid.
+    ///
+    /// The continuation owns state until ordinary `gen_server:call/3` returns
+    /// its decoded reply or caught error. Registry lookup, aliases and reply
+    /// timeouts follow BEAM behavior; unrelated mail stays unread. No other
+    /// callback runs while the call is active. Original process termination
+    /// suppresses the continuation. Without BEAM, it receives `Unavailable`.
+    pub fn call<Q, D>(
+        state: S,
+        destination: D,
+        request: Q,
+        timeout: std::time::Duration,
+        resume: impl FnOnce(S, Result<Q::Reply, crate::CallError>, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self
+    where
+        Q: dreamvm_messaging::Request + Send + 'static,
+        D: dreamvm_nif::Encode + Send + 'static,
+    {
+        Self::apply_arguments(
+            state,
+            crate::process_tier::process_call_target(),
+            crate::process_tier::process_call_arguments(destination, request, timeout),
+            true,
+            move |state, result, context| {
+                resume(
+                    state,
+                    result
+                        .map_err(crate::CallError::Apply)
+                        .and_then(crate::node::decode_process_call_reply),
+                    context,
+                )
+            },
+        )
+    }
+
     /// Call an exported BEAM function as this service, then resume with
     /// the original state and an independently owned result or admission error.
     ///
@@ -1238,6 +1330,24 @@ impl<S: 'static> CallReply<S> {
         state: S,
         target: dreamvm_messaging::ProcessApplyTarget,
         arguments: Vec<dreamvm_nif::OwnedTerm>,
+        caught: bool,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_arguments(
+            state,
+            target,
+            dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+            caught,
+            resume,
+        )
+    }
+
+    fn apply_arguments(
+        state: S,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
         resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
         + Send
@@ -1471,7 +1581,7 @@ impl ReplyRouter {
     pub(crate) async fn apply(
         &self,
         target: dreamvm_messaging::ProcessApplyTarget,
-        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
     ) -> dreamvm_messaging::ProcessApplyResult {
         self.native_mailbox

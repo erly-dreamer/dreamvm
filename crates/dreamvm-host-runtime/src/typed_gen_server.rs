@@ -161,7 +161,7 @@ impl ServiceInitContext {
                 &self.effects,
                 &self.pid,
                 dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
-                arguments,
+                dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 false,
             )
             .await
@@ -185,7 +185,7 @@ impl ServiceInitContext {
                 &self.effects,
                 &self.pid,
                 dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
-                arguments,
+                dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 true,
             )
             .await
@@ -214,7 +214,7 @@ impl ServiceInitContext {
                 &self.effects,
                 &self.pid,
                 dreamvm_messaging::ProcessApplyTarget::Fun(fun),
-                arguments,
+                dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 false,
             )
             .await
@@ -237,10 +237,44 @@ impl ServiceInitContext {
                 &self.effects,
                 &self.pid,
                 dreamvm_messaging::ProcessApplyTarget::Fun(fun),
-                arguments,
+                dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
                 true,
             )
             .await
+    }
+    /// Send a typed service request under this initializer's reserved pid.
+    ///
+    /// This uses ordinary `gen_server:call/3`; registry callbacks observe the
+    /// original dictionary and unrelated mail remains unread. The millisecond
+    /// timeout bounds BEAM reply waiting. Returning state remains the sole
+    /// initialization acknowledgement. Dropping an active call cancels init.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CallError::Apply`] for admission errors and caught BEAM
+    /// exceptions, or a codec error when the request's reply cannot be decoded.
+    /// Without BEAM execution, returns `Unavailable`.
+    pub async fn call<R, D>(
+        &mut self,
+        destination: D,
+        request: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, crate::CallError>
+    where
+        R: Request + Send + 'static,
+        D: Encode + Send + 'static,
+    {
+        self.mailbox
+            .apply(
+                &self.effects,
+                &self.pid,
+                crate::process_tier::process_call_target(),
+                crate::process_tier::process_call_arguments(destination, request, timeout),
+                true,
+            )
+            .await
+            .map_err(crate::CallError::Apply)
+            .and_then(crate::node::decode_process_call_reply)
     }
 }
 
@@ -628,7 +662,7 @@ pub enum TypedCallReply<R, S> {
 /// receives a fresh borrowed context after BEAM returns to the original home.
 pub struct TypedCallApply<R, S> {
     target: dreamvm_messaging::ProcessApplyTarget,
-    arguments: Vec<OwnedTerm>,
+    arguments: dreamvm_node_substrate::ProcessApplyArguments,
     caught: bool,
     resume: Box<TypedCallContinuation<R, S>>,
 }
@@ -641,6 +675,45 @@ type TypedCallContinuation<R, S> = dyn FnOnce(
     + Send;
 
 impl<R: 'static, S: 'static> TypedCallReply<R, S> {
+    /// Call a typed service request while preserving this service's state.
+    ///
+    /// Ordinary `gen_server:call/3` owns registry lookup, alias replies and
+    /// timeout behavior under this pid and dictionary. Other callbacks wait
+    /// until this one-shot continuation returns its next action. The timeout
+    /// bounds BEAM reply waiting; registry lookup follows its own behavior.
+    ///
+    /// The continuation receives the decoded associated reply or
+    /// [`crate::CallError::Apply`] with the exact caught BEAM exception.
+    /// Original process termination suppresses the continuation. Without
+    /// BEAM execution, it receives `Unavailable`.
+    pub fn call<Q, D>(
+        destination: D,
+        request: Q,
+        timeout: Duration,
+        resume: impl FnOnce(&mut S, Result<Q::Reply, crate::CallError>, &mut ServiceContext<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self
+    where
+        Q: Request + Send + 'static,
+        D: Encode + Send + 'static,
+    {
+        Self::apply_arguments(
+            crate::process_tier::process_call_target(),
+            crate::process_tier::process_call_arguments(destination, request, timeout),
+            true,
+            move |state, result, context| {
+                resume(
+                    state,
+                    result
+                        .map_err(crate::CallError::Apply)
+                        .and_then(crate::node::decode_process_call_reply),
+                    context,
+                )
+            },
+        )
+    }
+
     /// Call an exported BEAM function as this service, then resume its
     /// state with the independently owned result or an admission error.
     ///
@@ -741,6 +814,26 @@ impl<R: 'static, S: 'static> TypedCallReply<R, S> {
     fn apply_target(
         target: dreamvm_messaging::ProcessApplyTarget,
         arguments: Vec<OwnedTerm>,
+        caught: bool,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_arguments(
+            target,
+            dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+            caught,
+            resume,
+        )
+    }
+
+    fn apply_arguments(
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
         resume: impl FnOnce(
             &mut S,
@@ -853,7 +946,7 @@ impl<S> TypedAction<S> {
 /// only after BEAM returns to the original service home.
 pub struct TypedActionApply<S> {
     target: dreamvm_messaging::ProcessApplyTarget,
-    arguments: Vec<OwnedTerm>,
+    arguments: dreamvm_node_substrate::ProcessApplyArguments,
     caught: bool,
     resume: Box<TypedActionContinuation<S>>,
 }
@@ -862,6 +955,45 @@ type TypedActionContinuation<S> = dyn FnOnce(&mut S, dreamvm_messaging::ProcessA
     + Send;
 
 impl<S: 'static> TypedAction<S> {
+    /// Call a typed service request while preserving this service's state.
+    ///
+    /// Ordinary `gen_server:call/3` owns registry lookup, alias replies and
+    /// timeout behavior under this pid and dictionary. Other callbacks wait
+    /// until this one-shot continuation returns its next action. The timeout
+    /// bounds BEAM reply waiting; registry lookup follows its own behavior.
+    ///
+    /// The continuation receives the decoded associated reply or
+    /// [`crate::CallError::Apply`] with the exact caught BEAM exception.
+    /// Original process termination suppresses the continuation. Without
+    /// BEAM execution, it receives `Unavailable`.
+    pub fn call<Q, D>(
+        destination: D,
+        request: Q,
+        timeout: Duration,
+        resume: impl FnOnce(&mut S, Result<Q::Reply, crate::CallError>, &mut ServiceContext<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self
+    where
+        Q: Request + Send + 'static,
+        D: Encode + Send + 'static,
+    {
+        Self::apply_arguments(
+            crate::process_tier::process_call_target(),
+            crate::process_tier::process_call_arguments(destination, request, timeout),
+            true,
+            move |state, result, context| {
+                resume(
+                    state,
+                    result
+                        .map_err(crate::CallError::Apply)
+                        .and_then(crate::node::decode_process_call_reply),
+                    context,
+                )
+            },
+        )
+    }
+
     /// Call an exported BEAM function as this service, then resume its
     /// state with the independently owned result or an admission error.
     ///
@@ -962,6 +1094,26 @@ impl<S: 'static> TypedAction<S> {
     fn apply_target(
         target: dreamvm_messaging::ProcessApplyTarget,
         arguments: Vec<OwnedTerm>,
+        caught: bool,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_arguments(
+            target,
+            dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+            caught,
+            resume,
+        )
+    }
+
+    fn apply_arguments(
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
         resume: impl FnOnce(
             &mut S,
@@ -1161,7 +1313,7 @@ pub enum TypedCallDispatch<S> {
     Apply {
         state: S,
         target: dreamvm_messaging::ProcessApplyTarget,
-        arguments: Vec<OwnedTerm>,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
         resume: Box<dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult) -> Self + Send>,
     },

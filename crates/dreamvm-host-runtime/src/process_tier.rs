@@ -310,16 +310,26 @@ impl<D: Encode, R: Encode> Encode for ProcessCallArguments<D, R> {
     }
 }
 
-fn process_call_source<D: Encode + Send + 'static, R: Encode + Send + 'static>(
+pub(crate) fn process_call_arguments<D: Encode + Send + 'static, R: Encode + Send + 'static>(
     destination: D,
     request: R,
     timeout: Duration,
-) -> dreamvm_nif::SelectedEncodeSource {
-    dreamvm_nif::SelectedEncodeSource::from_owned(ProcessCallArguments {
-        destination,
-        request,
-        timeout_millis: timeout.as_millis(),
-    })
+) -> dreamvm_node_substrate::ProcessApplyArguments {
+    dreamvm_node_substrate::ProcessApplyArguments::Encoded {
+        arity: 3,
+        source: dreamvm_nif::SelectedEncodeSource::from_owned(ProcessCallArguments {
+            destination,
+            request,
+            timeout_millis: timeout.as_millis(),
+        }),
+    }
+}
+
+pub(crate) fn process_call_target() -> dreamvm_messaging::ProcessApplyTarget {
+    dreamvm_messaging::ProcessApplyTarget::Mfa {
+        module: Atom::known("gen_server"),
+        function: Atom::known("call"),
+    }
 }
 
 pub(crate) fn decode_service_init_delivery<T: Decode>(
@@ -525,7 +535,7 @@ impl NativeMailbox {
         effects: &RuntimeHostEffects,
         pid: &DreamPid,
         target: dreamvm_messaging::ProcessApplyTarget,
-        arguments: Vec<OwnedTerm>,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
     ) -> dreamvm_messaging::ProcessApplyResult {
         #[cfg(feature = "beam")]
@@ -635,7 +645,7 @@ impl NativeMailbox {
         effects: &RuntimeHostEffects,
         pid: &DreamPid,
         target: dreamvm_node_substrate::ProcessApplyTarget,
-        arguments: Vec<OwnedTerm>,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
         caught: bool,
     ) -> Result<
         (
@@ -666,7 +676,7 @@ impl NativeMailbox {
                 request: dreamvm_node_substrate::ProcessApplyRequest {
                     generation,
                     target,
-                    arguments: dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+                    arguments,
                     caught,
                     ack,
                 },
@@ -1975,6 +1985,20 @@ impl AsyncCtx {
         arguments: Vec<OwnedTerm>,
         caught: bool,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_arguments(
+            target,
+            dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+            caught,
+        )
+        .await
+    }
+
+    async fn apply_arguments(
+        &mut self,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
+        caught: bool,
+    ) -> dreamvm_messaging::ProcessApplyResult {
         self.ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
@@ -1984,6 +2008,42 @@ impl AsyncCtx {
         self.mailbox
             .apply(&self.host_op_tx, &self.pid, target, arguments, caught)
             .await
+    }
+
+    /// Call a typed service request as this process through `gen_server:call/3`.
+    ///
+    /// Pass a BEAM destination such as a pid, registered atom, or a
+    /// `(via, module, name)` tuple. Registry callbacks run under this pid and
+    /// dictionary. Selective receive leaves unrelated mail unread. The timeout
+    /// is passed in milliseconds and bounds ordinary BEAM reply waiting;
+    /// registry resolution follows the registry's own behavior.
+    ///
+    /// Dropping an active call terminates this process.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CallError::Apply`] for admission errors or exact caught
+    /// BEAM exceptions, including timeout and calling self. A runtime without
+    /// BEAM execution reports `Unavailable`. Reply decoding uses the request's
+    /// associated reply type and reports ordinary codec errors.
+    pub async fn call<R, D>(
+        &mut self,
+        destination: D,
+        request: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, crate::CallError>
+    where
+        R: dreamvm_messaging::Request + Send + 'static,
+        D: Encode + Send + 'static,
+    {
+        self.apply_arguments(
+            process_call_target(),
+            process_call_arguments(destination, request, timeout),
+            true,
+        )
+        .await
+        .map_err(crate::CallError::Apply)
+        .and_then(crate::node::decode_process_call_reply)
     }
 
     /// This process's pid.
@@ -3329,6 +3389,19 @@ impl ThreadCtx {
         arguments: Vec<OwnedTerm>,
         caught: bool,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_arguments(
+            target,
+            dreamvm_node_substrate::ProcessApplyArguments::Owned(arguments),
+            caught,
+        )
+    }
+
+    fn apply_arguments(
+        &mut self,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: dreamvm_node_substrate::ProcessApplyArguments,
+        caught: bool,
+    ) -> dreamvm_messaging::ProcessApplyResult {
         self.mailbox
             .ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
@@ -3336,14 +3409,60 @@ impl ThreadCtx {
         if !self.ack.wait_startup_ready_blocking() {
             return Err(dreamvm_node_substrate::ProcessApplyError::Closed);
         }
-        let (receive, mut cancellation) =
-            self.mailbox
-                .dispatch_apply(&self.host_op_tx, &self.pid, target, arguments, caught)?;
-        let result = receive
-            .blocking_recv()
-            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
-        cancellation.armed = false;
-        result
+        #[cfg(feature = "beam")]
+        {
+            let (receive, mut cancellation) = self.mailbox.dispatch_apply(
+                &self.host_op_tx,
+                &self.pid,
+                target,
+                arguments,
+                caught,
+            )?;
+            let result = receive
+                .blocking_recv()
+                .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
+            cancellation.armed = false;
+            result
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let _ = caught;
+            retire_native_home_value(target);
+            retire_native_home_value(arguments);
+            Err(dreamvm_messaging::ProcessApplyError::Unavailable)
+        }
+    }
+
+    /// Call a typed service request as this process on the original OS thread.
+    ///
+    /// This uses `gen_server:call/3` with a pid, registered atom or ordinary
+    /// BEAM registry tuple. Registry callbacks observe this pid and dictionary;
+    /// unrelated resident mail remains unread. The millisecond timeout bounds
+    /// ordinary BEAM reply waiting, while registry resolution follows its own
+    /// behavior. The admitted thread and permit remain owned through the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::CallError::Apply`] for admission errors and exact caught
+    /// exceptions, including timeout and calling self. Without BEAM execution,
+    /// reports `Unavailable`. The request determines the decoded reply type.
+    pub fn call<R, D>(
+        &mut self,
+        destination: D,
+        request: R,
+        timeout: Duration,
+    ) -> Result<R::Reply, crate::CallError>
+    where
+        R: dreamvm_messaging::Request + Send + 'static,
+        D: Encode + Send + 'static,
+    {
+        self.apply_arguments(
+            process_call_target(),
+            process_call_arguments(destination, request, timeout),
+            true,
+        )
+        .map_err(crate::CallError::Apply)
+        .and_then(crate::node::decode_process_call_reply)
     }
 }
 
