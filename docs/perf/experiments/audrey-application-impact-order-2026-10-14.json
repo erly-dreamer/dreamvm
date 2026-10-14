@@ -1,0 +1,467 @@
+{
+  "classification": "Maintainer-only prospective execution ordering; priority is a current-code reachability/frequency hypothesis, not acceptance of auditor claims or a measured speedup",
+  "base_source": "15326ea9e71781ac9b2d0e852a75e7058a2b05e0",
+  "pending_findings": 93,
+  "reports": [
+    {
+      "report_rank": 1,
+      "crate": "dreamvm-resources",
+      "report": "performance-and-efficiency-dreamvm-resources-findings.md",
+      "input_sha256": "1cad9f5473e7415c058fab9260e7c20046d455fb2b72f2178a3d08c65a0be9e5",
+      "findings": [
+        {
+          "id": "F-0003",
+          "title": "Every scheduler slot exchanges the shared trace wake flag even without wake debt"
+        },
+        {
+          "id": "F-0010",
+          "title": "Disabled port profiling still acquires the journal mutex on scheduler dispatch"
+        },
+        {
+          "id": "F-0001",
+          "title": "Withdrawing one channel head repeatedly reverses the entire remaining backlog"
+        },
+        {
+          "id": "F-0004",
+          "title": "Selective native-message drains replace the inbox allocation on every scan"
+        },
+        {
+          "id": "F-0005",
+          "title": "Incremental list builders copy host slices into temporary vectors before synchronous construction"
+        },
+        {
+          "id": "F-0009",
+          "title": "Nonfinal socket list slices clone an identity they never use"
+        },
+        {
+          "id": "F-0011",
+          "title": "Native message recipes allocate their constant protocol atoms on each preparation"
+        },
+        {
+          "id": "F-0014",
+          "title": "Allocation-identity checks manufacture temporary Weak owners just to compare pointers"
+        },
+        {
+          "id": "F-0015",
+          "title": "Buffer flush preparation grows storage for bytes that commit clears before appending"
+        },
+        {
+          "id": "F-0006",
+          "title": "HTTP plan completion deep-clones parsed fields that are only borrowed synchronously"
+        },
+        {
+          "id": "F-0012",
+          "title": "HTTP payload assembly allocates a scratch vector for at most three field handles"
+        },
+        {
+          "id": "F-0013",
+          "title": "Reply-fence conversion clones and drops the producer's existing Arc"
+        },
+        {
+          "id": "F-0020",
+          "title": "Cancelling a queued dirty call wakes seat waiters without releasing a seat"
+        },
+        {
+          "id": "F-0016",
+          "title": "Native resource destruction locks the monitor table for types that cannot monitor"
+        },
+        {
+          "id": "F-0019",
+          "title": "Registered resource teardown locks the same owner registry twice"
+        },
+        {
+          "id": "F-0018",
+          "title": "Removing a cohort of resource monitors repeatedly rescans the same opposite index"
+        },
+        {
+          "id": "F-0002",
+          "title": "Socket ownership pause clones an identity that it already owns"
+        },
+        {
+          "id": "F-0008",
+          "title": "Weak registry publication clones strong handles solely for type erasure"
+        },
+        {
+          "id": "F-0007",
+          "title": "OS signal admission copies the name through an unnecessary String"
+        },
+        {
+          "id": "F-0017",
+          "title": "The owner-fire benchmark times resource destruction as part of hook dispatch"
+        }
+      ]
+    },
+    {
+      "report_rank": 2,
+      "crate": "dreamvm-process",
+      "report": "performance-and-efficiency-dreamvm-process-findings.md",
+      "input_sha256": "f76fe57e74cac8df0fe19b05b07364d648cb4a3c4921b1324ed66e376c1ccd8c",
+      "findings": [
+        {
+          "id": "F-0102",
+          "title": "Kill and system-task readiness scan message-only mailboxes"
+        },
+        {
+          "id": "F-0101",
+          "title": "Signal-fold terminals rescan the known signal-free mailbox prefix"
+        },
+        {
+          "id": "F-0301",
+          "title": "Already-owned native sends allocate a trace-label Vec even without a token"
+        },
+        {
+          "id": "F-0302",
+          "title": "Disabled ordinary tracing still clones and drops each owned send payload"
+        },
+        {
+          "id": "F-0002",
+          "title": "Every cold-state mutation needlessly retains and releases the shared VM domain"
+        },
+        {
+          "id": "F-0003",
+          "title": "Process construction clones its final-use VM domain instead of moving it"
+        },
+        {
+          "id": "F-0004",
+          "title": "Local link insertion clones an already-owned peer PID a second time"
+        },
+        {
+          "id": "F-0204",
+          "title": "Every process exit scans all aliases under the VM-wide write lock"
+        },
+        {
+          "id": "F-0208",
+          "title": "Each process exit scans unrelated inbound registered-name monitors"
+        },
+        {
+          "id": "F-0303",
+          "title": "Scalar process_info requests copy every relationship and saved-call collection"
+        },
+        {
+          "id": "F-0203",
+          "title": "Normal untraced process exit allocates an empty detach-root buffer"
+        },
+        {
+          "id": "F-0001",
+          "title": "Alias predicates clone owner PIDs only to discard them"
+        },
+        {
+          "id": "F-0206",
+          "title": "Mailbox-await cancellation clones the target PID only to compare it"
+        },
+        {
+          "id": "F-0103",
+          "title": "Sequential-trace projections clone metadata owners they discard"
+        },
+        {
+          "id": "F-0104",
+          "title": "Trace builders clone identities through unused intermediate snapshots"
+        },
+        {
+          "id": "F-0105",
+          "title": "Exit preflight clones queued signal owners merely to count them"
+        },
+        {
+          "id": "F-0305",
+          "title": "Registered-name host queries build and discard an intermediate AtomIndex snapshot"
+        },
+        {
+          "id": "F-0205",
+          "title": "Resident-map iteration clones PID owners even when every caller discards the PID"
+        },
+        {
+          "id": "F-0304",
+          "title": "Native diagnostic sorting builds owned wire PIDs for every comparison"
+        },
+        {
+          "id": "F-0207",
+          "title": "Halt cleanup materializes cold process state just to drain empty suspend sets"
+        },
+        {
+          "id": "F-0005",
+          "title": "Spawn-default cache refresh clones the Arc it can move"
+        },
+        {
+          "id": "F-0201",
+          "title": "Live PID snapshots allocate a temporary vector for a fixed array of shard guards"
+        },
+        {
+          "id": "F-0202",
+          "title": "The maintained liveness benchmark never calls the production LiveSet"
+        }
+      ]
+    },
+    {
+      "report_rank": 3,
+      "crate": "dreamvm-bif-traits",
+      "report": "performance-and-efficiency-dreamvm-bif-traits-findings.md",
+      "input_sha256": "d8c70682445a53b44e7f3aa0e153003d395c9496bfb85f09515edf774d8db96f",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "Container adaptation (medium)"
+        },
+        {
+          "id": "F-0003",
+          "title": "Return pin ordinals (medium)"
+        },
+        {
+          "id": "F-0004",
+          "title": "Atom return refusal ownership (medium)"
+        },
+        {
+          "id": "F-0009",
+          "title": "Scalar traversal stack (medium)"
+        },
+        {
+          "id": "F-0005",
+          "title": "Bounded sibling walks (medium)"
+        },
+        {
+          "id": "F-0007",
+          "title": "Binary comparison (medium)"
+        },
+        {
+          "id": "F-0006",
+          "title": "Bounded bignum construction (medium)"
+        }
+      ]
+    },
+    {
+      "report_rank": 4,
+      "crate": "dreamvm-bif-maps",
+      "report": "performance-and-efficiency-dreamvm-bif-maps-findings.md",
+      "input_sha256": "e84d775a5e25c3613b1a27bae6c6d00f6642b4f608f09ba281725346e134ce03",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "Ordered iteration restarts a linear association scan for every key"
+        },
+        {
+          "id": "F-0003",
+          "title": "Large default iteration sorts hybrid snapshots by exact key before sorting them again by hash route"
+        },
+        {
+          "id": "F-0002",
+          "title": "Small-map key and value enumeration builds and then discards association lists"
+        },
+        {
+          "id": "F-0006",
+          "title": "from_keys retains a second key seat and immediately releases the already-retained input seat"
+        },
+        {
+          "id": "F-0004",
+          "title": "Map construction reserves a row before discovering that the input list ended"
+        },
+        {
+          "id": "F-0005",
+          "title": "Map construction keeps both sorting buffers alive throughout destination publication"
+        }
+      ]
+    },
+    {
+      "report_rank": 5,
+      "crate": "dreamvm-bif-lists",
+      "report": "performance-and-efficiency-dreamvm-bif-lists-findings.md",
+      "input_sha256": "911226677bb0793792d7c9f2dbe7a89adac92d17e5236df78974a66cfdf4b683",
+      "findings": [
+        {
+          "id": "F-0002",
+          "title": "Small seq arguments allocate BigInts before selecting the existing small continuation"
+        },
+        {
+          "id": "F-0001",
+          "title": "suffix/2 builds two complete temporary list spines for a boolean result"
+        },
+        {
+          "id": "F-0003",
+          "title": "Subtraction reserves collision-bucket space even when only incrementing a duplicate count"
+        },
+        {
+          "id": "F-0004",
+          "title": "Subtraction keeps RHS seats after duplicate consolidation or count exhaustion"
+        }
+      ]
+    },
+    {
+      "report_rank": 6,
+      "crate": "dreamvm-persistent-term",
+      "report": "performance-and-efficiency-dreamvm-persistent-term-findings.md",
+      "input_sha256": "1cf6fefa286d3fce67cb02964d46527fb6b00ed7551a2c49611c80b0d51b7864",
+      "findings": [
+        {
+          "id": "F-0002",
+          "title": "Point lookups hold the table read lock during full key semantic work"
+        },
+        {
+          "id": "F-0001",
+          "title": "Table mutations retire owners while holding the publication write lock"
+        },
+        {
+          "id": "F-0003",
+          "title": "Insert-if-absent and changed writes hash and look up the key twice"
+        },
+        {
+          "id": "F-0004",
+          "title": "Snapshot and info scans rebuild an owning HAMT cursor for each row"
+        }
+      ]
+    },
+    {
+      "report_rank": 7,
+      "crate": "dreamvm-bif-jiffy",
+      "report": "performance-and-efficiency-dreamvm-bif-jiffy-findings.md",
+      "input_sha256": "3b0036e3e61fddbc999a322575a78496de2d4a18c3da280e8844533abfcb36c6",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "Decode materialization recursively clones every remaining subtree"
+        },
+        {
+          "id": "F-0002",
+          "title": "Encode copies binary strings and raw JSON through temporary scratch"
+        },
+        {
+          "id": "F-0007",
+          "title": "Map encoding constructs a complete temporary BEAM association list"
+        },
+        {
+          "id": "F-0006",
+          "title": "Numeric adaptation discards parsed machine integers and copies owned tokens"
+        },
+        {
+          "id": "F-0004",
+          "title": "Container assembly copies an already-contiguous root slice"
+        },
+        {
+          "id": "F-0005",
+          "title": "Successful decode retains the complete input during term materialization"
+        },
+        {
+          "id": "F-0003",
+          "title": "force_utf8 needlessly owns already-valid UTF-8"
+        },
+        {
+          "id": "F-0008",
+          "title": "dedupe_keys copies keys even when they are already in the seen set"
+        },
+        {
+          "id": "F-0009",
+          "title": "Decode error classification formats the same diagnostic up to three times"
+        }
+      ]
+    },
+    {
+      "report_rank": 8,
+      "crate": "dreamvm-bif-asn1",
+      "report": "performance-and-efficiency-dreamvm-bif-asn1-findings.md",
+      "input_sha256": "bc5eab613b4add3480424dee00770977e8783ab2d03c385e081ba8158dc6f6e5",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "Iolist flattening copies every binary through a disposable vector"
+        },
+        {
+          "id": "F-0004",
+          "title": "PER completion flattens single-binary inputs that can be consumed lexically"
+        },
+        {
+          "id": "F-0002",
+          "title": "Primitive BER decode allocates a frame stack that it immediately discards"
+        },
+        {
+          "id": "F-0003",
+          "title": "PER zero padding iterates once per bit instead of extending zero bytes"
+        }
+      ]
+    },
+    {
+      "report_rank": 9,
+      "crate": "dreamvm-ir",
+      "report": "performance-and-efficiency-dreamvm-ir-findings.md",
+      "input_sha256": "d9d330125a5fabc80e14adafb12432bea81fa550afe5bec2044a31710abcf558",
+      "findings": [
+        {
+          "id": "F-0018",
+          "title": "Repeated prepared decoding"
+        },
+        {
+          "id": "F-0008",
+          "title": "Function range scans"
+        },
+        {
+          "id": "F-0004",
+          "title": "Unused string-segment roots"
+        },
+        {
+          "id": "F-0016",
+          "title": "Discarded type facts"
+        },
+        {
+          "id": "F-0019",
+          "title": "ETF root staging"
+        },
+        {
+          "id": "F-0011",
+          "title": "Record-field duplicate keys"
+        }
+      ]
+    },
+    {
+      "report_rank": 10,
+      "crate": "dreamvm-native-statepoint",
+      "report": "performance-and-efficiency-dreamvm-native-statepoint-findings.md",
+      "input_sha256": "004ec5094aafb5094dd59e227b8ed2656e68995ef1a1e01ce23515fe86228abd",
+      "findings": [
+        {
+          "id": "F-0005",
+          "title": "Sorted tuple-read spans are linearly searched on every scoped operation"
+        },
+        {
+          "id": "F-0004",
+          "title": "Saved-parent reconstruction restarts the semantic action scan for every parent"
+        },
+        {
+          "id": "F-0001",
+          "title": "Term and prepared-effect plans analyze and own the same semantic function twice"
+        },
+        {
+          "id": "F-0003",
+          "title": "Initialization rescans the whole CFG edge table for every worklist node"
+        },
+        {
+          "id": "F-0007",
+          "title": "Term-control target translation restarts the reachable-instruction scan per edge"
+        },
+        {
+          "id": "F-0002",
+          "title": "Parent-schema construction scans all instructions for a same-function return continuation"
+        },
+        {
+          "id": "F-0006",
+          "title": "Prepared-effect validation scans for a resource already required by its root proof"
+        }
+      ]
+    },
+    {
+      "report_rank": 11,
+      "crate": "dreamvm-boot-image",
+      "report": "performance-and-efficiency-dreamvm-boot-image-findings.md",
+      "input_sha256": "46d903121ccb9e480cfa8059599be6d44ce14c5e1adf0d06f0c121a79fe78390",
+      "findings": [
+        {
+          "id": "F-0001",
+          "title": "Encoding recopies every section through unnecessary payload and body buffers"
+        },
+        {
+          "id": "F-0002",
+          "title": "Decoding each path allocates a temporary String before its retained Arc"
+        },
+        {
+          "id": "F-0003",
+          "title": "Encoder scratch indexes clone source keys that can be borrowed"
+        }
+      ]
+    }
+  ]
+}
