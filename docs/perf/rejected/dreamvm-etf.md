@@ -39,3 +39,37 @@
 
 Raw commands, samples, iteration counts, A/A ranges, source tags and digests:
 [cons comparison](../runs/etf-owned-cons-audit-2026-10-14.md).
+
+## Preserve default ETF segments through version framing
+
+- **Idea:** Skip the lower ordinary nonlocal/uncompressed flatten in
+  `SelectedEtfEncodeStream::finish`, retain the original chunk table and rotate
+  a version prefix into it in bounded resume steps. Charge original source
+  byte lengths without copying, then let the BIF perform the only byte flatten.
+- **Verdict:** slower.
+- **Evidence:** 2026-10-14, current lower default framing with buffered binary
+  payloads versus preserved segments. Default-feature release test executables,
+  CPU 2, seven interleaved A/A pairs then seven A/B pairs, `instructions:u`,
+  `cycles:u`, task CPU medians. Workflow tests were active; timings are
+  loaded-host comparisons rather than an application claim. The owning private
+  `terminal_sink` driver executes real semantic streams plus bounded consumer
+  flattening, asserts generic output before loops, and black-boxes full bytes.
+  Instruction/cycle/CPU deltas: small1 -20.222%/-9.963%/-9.722%; binary8
+  -11.772%/-1.410%/-0.989%; binary1MiB -0.017%/-26.874%/-32.941%; tuple4096
+  +12.602%/+4.653%/+3.820%; local4096 +0.023%/-0.677%/+0.098%; compressed4096
+  +0.008%/+0.461%/+0.742%; iovec4096 -0.826%/-1.226%/-0.691%. Work counts are
+  100000 small/short operations, 10 large binaries, 300 broad tuples and 1000
+  local/compressed/iovec operations per leg. Even after lower logical-byte
+  charges were restored, n+1 output chunks change BIF chunk-measurement and
+  bounded-flatten yields/reductions compared with the original two chunks.
+  The benchmark excludes that additional scheduler-dispatch cost. The full
+  reduction contract violation and broad-tuple regression reject this kernel.
+- **Source:** `perf-rejected/dreamvm-etf/preserved-default-chunks` retains the
+  full kernel and pointer/budget test; `perf/etf-default-framing/baseline` freezes
+  the matched current source. No forced inlining or representation unsafe.
+- **Reopen when:** A complete producer/consumer handoff removes one byte copy
+  while keeping contiguous output and existing logical reduction/slice charges.
+  Prefer a version-prefixed contiguous Vec moved directly into BIF custody.
+
+[Raw comparison](../runs/etf-default-segments-audit-2026-10-14.md) retains all
+samples, A/A ranges, inputs and command details. F2 remains open.
