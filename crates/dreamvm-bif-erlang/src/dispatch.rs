@@ -918,6 +918,7 @@ impl BifTable {
     /// Retrieve a [`BifEntryView`] for a resolved [`BifRef`].
     ///
     /// Covers both inventory (0..N) and ext (N..M) indices.
+    #[inline]
     pub fn entry_view(&self, bif: BifRef) -> Option<BifEntryView<'_>> {
         let idx = bif.index() as usize;
         if idx < self.entries.len() {
@@ -1142,6 +1143,7 @@ impl BifTable {
     ///
     /// Returns a typed boundary fault for a process sentinel, an invalid
     /// handle, or a panicking dynamic-cost callback.
+    #[inline]
     pub fn reduction_cost(
         &self,
         bif: BifRef,
