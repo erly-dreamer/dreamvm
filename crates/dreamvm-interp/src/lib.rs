@@ -65799,10 +65799,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             native_caller: None,
         });
         self.process.ip = target_ip;
-        if let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip) {
+        if *arity == 1
+            && let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip)
+        {
             return result;
         }
-        if let Some(result) = self.try_intercept_local_runtime_debugger(*arity, *label, target_ip) {
+        if *arity == 3
+            && let Some(result) =
+                self.try_intercept_local_runtime_debugger(*arity, *label, target_ip)
+        {
             return result;
         }
         if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {
@@ -65896,6 +65901,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     fn local_public_bif(&self, arity: u32, label: Label, target_ip: usize) -> Option<BifRef> {
         let module = self.cur_module.owner().dispatch_borrow();
+        if !self
+            .bif_table
+            .has_local_native_module(module.module().module_name().as_str())
+        {
+            return None;
+        }
         let function = module.function_at_ip(target_ip)?;
         if function.entry != label || function.arity != arity {
             return None;
@@ -66044,10 +66055,15 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         self.push_tail_trace_return_frame(mark);
         self.process.ip = target_ip;
-        if let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip) {
+        if *arity == 1
+            && let Some(result) = self.try_intercept_local_code_query(*arity, *label, target_ip)
+        {
             return result.map(NativeTermCallOnlyStep::Dispatch);
         }
-        if let Some(result) = self.try_intercept_local_runtime_debugger(*arity, *label, target_ip) {
+        if *arity == 3
+            && let Some(result) =
+                self.try_intercept_local_runtime_debugger(*arity, *label, target_ip)
+        {
             return result.map(NativeTermCallOnlyStep::Dispatch);
         }
         if let Some(bif) = self.local_public_bif(*arity, *label, target_ip) {

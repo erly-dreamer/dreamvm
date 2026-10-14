@@ -31,6 +31,11 @@ slots. This avoids reopening the heap/window solely for a cursor update.
 Mismatch, output refusal and ordinary non-scalar builds retain their original
 publication ordering and opcode debit.
 
+Ordinary local calls decline native BIF resolution when the current table has
+no public provider for that module. Code-query and runtime-debugger helpers
+are entered only at their admitted arities. Exact callee, trace, frame and
+provider checks remain in their existing consumers.
+
 Writable settlement and initialization requests keep their ordinary lexical
 markers. Their inert transfer custody retains only the original scalar
 generation, resume position and register extents, without projection or writer

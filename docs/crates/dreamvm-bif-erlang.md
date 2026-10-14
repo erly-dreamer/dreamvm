@@ -52,6 +52,12 @@ atomic, including updates through the existing scheduler setter.
 
 Layer: 6 (`crates/xtask/src/main.rs::layer_map`)
 
+Local native-entry absence is observed through the table's existing public
+static and process-resolver module indexes. The interpreter can decline an
+absent module before resolving its function and activated atom names. Present
+modules retain the exact MFA, wrapper and visibility checks; table extensions
+are observed directly without an additional cache.
+
 Selected trace-info readback admits session-pin storage before upgrading any
 custom handle. Every successful upgrade remains in the original stateless
 retirement cohort through the registry snapshot, then retires after its

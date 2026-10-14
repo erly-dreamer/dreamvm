@@ -897,6 +897,14 @@ impl BifTable {
         mfa_index_get(&self.process_resolver, module, function, arity)
     }
 
+    /// Observe whether this table can resolve any public local native entry.
+    #[doc(hidden)]
+    #[inline]
+    #[must_use]
+    pub fn has_local_native_module(&self, module: &str) -> bool {
+        self.by_mfa.contains_key(module) || self.process_resolver.contains_key(module)
+    }
+
     /// Retrieve the `BifEntry` for a resolved [`BifRef`].
     ///
     /// Returns `None` if the index is out of range. Only covers
