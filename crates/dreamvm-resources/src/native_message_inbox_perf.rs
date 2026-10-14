@@ -219,3 +219,43 @@ fn selective_drains_preserve_fifo_and_predicate_panic_custody() {
         }
     }
 }
+
+#[test]
+#[ignore = "owning allocation identity and retained-capacity diagnostic"]
+fn allocation_census() {
+    let domain = VmIdentityDomain::new();
+    let pid = domain.mint_pid(1, 0).unwrap();
+    let other = domain.mint_pid(2, 0).unwrap();
+    for lane in ["pid", "registered"] {
+        for depth in [1, 64, 4096] {
+            for selected in [0, depth.div_ceil(2), depth] {
+                let inbox = NativeMessageInbox::new();
+                populate(&inbox, lane, depth, selected, &pid, &other);
+                let storage = || {
+                    if lane == "pid" {
+                        let buf = inbox.buf.lock().unwrap();
+                        (
+                            buf.as_ptr() as usize,
+                            buf.capacity(),
+                            std::mem::size_of::<PidMessage>(),
+                        )
+                    } else {
+                        let buf = inbox.registered.lock().unwrap();
+                        (
+                            buf.as_ptr() as usize,
+                            buf.capacity(),
+                            std::mem::size_of::<RegisteredMessage>(),
+                        )
+                    }
+                };
+                let (before, capacity, item_bytes) = storage();
+                assert_eq!(scan(&inbox, lane, &pid, selected), selected);
+                let (after, retained, _) = storage();
+                println!(
+                    "lane={lane} depth={depth} selected={selected} reused={} capacity_before={capacity} capacity_after={retained} item_bytes={item_bytes}",
+                    before == after
+                );
+            }
+        }
+    }
+}
