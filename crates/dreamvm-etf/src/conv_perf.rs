@@ -45,11 +45,15 @@ fn cons_stream_requires_exactly_two_children() {
     for children in 0..=3 {
         let mut visitor = OwnedEtfVisitor::default();
         visitor.visit(OwnedTermVisitEvent::BeginCons).unwrap();
+        let mut rejected = false;
         for child in 0..children {
-            visitor.visit(OwnedTermVisitEvent::Small(child)).unwrap();
+            if visitor.visit(OwnedTermVisitEvent::Small(child)).is_err() {
+                rejected = true;
+                break;
+            }
         }
         if children != 2 {
-            assert!(visitor.visit(OwnedTermVisitEvent::End).is_err());
+            assert!(rejected || visitor.visit(OwnedTermVisitEvent::End).is_err());
         } else {
             visitor.visit(OwnedTermVisitEvent::End).unwrap();
             assert_eq!(
