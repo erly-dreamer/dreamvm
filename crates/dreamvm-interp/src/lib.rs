@@ -77049,6 +77049,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             },
             |_| {},
             None,
+            None,
         )
     }
 
@@ -77062,6 +77063,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         hints: MfaDispatchHints,
         before_body: impl FnOnce(&mut Self),
         original_lender: Option<&ExecutionModuleDispatchBorrow>,
+        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> MfaDispatchOutcome {
         let module_name = module.as_str();
         let func_name = function.as_str();
@@ -77326,6 +77328,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 site,
                 is_tail,
                 original_lender,
+                prepared_scope,
             ));
         }
 
@@ -77439,6 +77442,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 site,
                 is_tail,
                 original_lender,
+                prepared_scope,
             ));
         }
 
@@ -78304,7 +78308,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
     // Run the original fixed-result body without creating a rooted holder.
     // The result slot and canonical atom are admitted before any atomic effect.
-    fn try_inline_fixed_counter_add(&mut self, bif: BifRef) -> Result<bool, InterpError> {
+    fn try_inline_fixed_counter_add(
+        &mut self,
+        bif: BifRef,
+        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
+    ) -> Result<bool, InterpError> {
         let destination = self.process.reserve_operand_destination(Register::X(0))?;
         let Some(ctx) = self.proc_ctx.as_deref() else {
             return Ok(false);
@@ -78350,7 +78358,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 &backend,
                 self.bif_table,
                 Some(atom.clone()),
-                None,
+                prepared_scope,
             )
         })?;
         if let Some(incident) = retirement_incident {
@@ -78393,6 +78401,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         site: DispatchSite,
         is_tail: bool,
         original_lender: Option<&ExecutionModuleDispatchBorrow>,
+        mut prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
     ) -> Result<DispatchStep, InterpError> {
         debug_assert_eq!(dest_arity, arity);
         trace_dispatch(
@@ -78425,7 +78434,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             && !semantic.workspace.has_instruction_barrier()
                     })
             })
-            && self.try_inline_fixed_counter_add(bif_ref)?
+            && self.try_inline_fixed_counter_add(bif_ref, prepared_scope.as_deref_mut())?
         {
             return self.advance_after_intercept(false);
         }
@@ -78600,6 +78609,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         dest: &ExtFunc,
         module: &ExecutionModuleDispatchBorrow,
     ) -> Result<DispatchStep, InterpError> {
+        self.op_call_ext_with_prepared_scope(arity, dest, module, None)
+    }
+
+    fn op_call_ext_with_prepared_scope(
+        &mut self,
+        arity: &u32,
+        dest: &ExtFunc,
+        module: &ExecutionModuleDispatchBorrow,
+        prepared_scope: Option<&mut selected_native_entry::NativePreparedCountersAddScope<'_>>,
+    ) -> Result<DispatchStep, InterpError> {
         #[cfg(feature = "test-observability")]
         let native_boundary_scope = enter_external_callsite(module, self.process.ip, dest);
         #[cfg(feature = "test-observability")]
@@ -78667,13 +78686,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // ordered intercept chain + static BIF / process-BIF / HO tables /
         // ETS / runtime BIF. On `FallThrough` (none of those) run the
         // CallExt-specific user-module / autoload Fallback 3 below.
-        match self.dispatch_resolved_mfa(
+        match self.dispatch_resolved_mfa_after_preflight(
             target_module.atom(),
             target_function.atom(),
             dest.arity,
             DispatchSite::CallExt,
-            dest.bif_ref(),
-            dest.process_bif_index(),
+            MfaDispatchHints {
+                static_bif: dest.bif_ref(),
+                process_bif: dest.process_bif_index(),
+            },
+            |_| {},
+            None,
+            prepared_scope,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => self.op_call_ext_user_module_fallback(dest, module),
@@ -79038,6 +79062,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             },
             |_| {},
             Some(module),
+            None,
         ) {
             MfaDispatchOutcome::Handled(step) => step,
             MfaDispatchOutcome::FallThrough => {

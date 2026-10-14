@@ -3489,7 +3489,12 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
 
         let (success_ip, call_ext) =
             with_checked_call_ext_successor(source.offset.index(), success_ip, || {
-                self.op_call_ext(arity, dest, &module)
+                self.op_call_ext_with_prepared_scope(
+                    arity,
+                    dest,
+                    &module,
+                    prepared_scope.as_deref_mut(),
+                )
             })?;
         let step = match call_ext {
             Ok(step) => step,
