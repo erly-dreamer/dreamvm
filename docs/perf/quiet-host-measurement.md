@@ -1,65 +1,43 @@
-# Quiet-host measurement runbook: the v0.7 perf-parity batch
+# Quiet-host performance measurement
 
-> Companion (2026-07-10): for measurements that CANNOT wait for a quiet
-> host, `scripts/perf-counters.sh` reports hardware-counter ratios that
-> tolerate load (`instructions:u` is deterministic to ~0.02% under
-> load). Cross-VM counter rules (OTP pinning + per-VM boot subtraction)
-> are in `ideal/README.md`; wall-clock verdicts still follow THIS doc.
+Use this procedure for current runtime measurements. The commands below it
+preserve the historical v0.7 campaign; their feature choices, runtime policies,
+and recorded OTP version do not describe the current product.
 
+## Current procedure
 
-The **turnkey** command list for the deferred v0.7 perf measurements. The dev
-box runs concurrent agents (load) and cannot produce trustworthy numbers; this
-doc exists so that when a quiet box is free the measurement is copy-paste, and
-the results land in one known place (`status.md`).
+1. Freeze the source, ordinary release executables, features, toolchain, input,
+   and exact command before measuring. Use the mise-pinned OTP for the current
+   oracle. Keep diagnostic instrumentation separate from timed executables.
+2. Ask active agents to pause builds, tests, and other CPU work. Wait for their
+   acknowledgement and check for remaining Cargo, rustc, nextest, and workload
+   processes. A load-contended execution is a smoke check, not timing evidence.
+3. Inspect the host's CPU topology and governor. Pin both sides to the same
+   verified core set. A powersave governor is valid when held constant across
+   both products; affinity alone does not make a busy host quiet.
+4. Verify identical expected output, then use existing rigs. For frozen commands,
+   `scripts/perf-fixed-compare.py` records an A/A noise control and interleaved
+   A/B samples, task CPU, hardware counters, and optional peak RSS. Retain raw
+   samples and report uncertainty rather than selecting a favorable run.
+5. Distinguish whole-command startup and CPU from in-VM work, throughput, tails,
+   and footprint. Instructions help explain executed work; they do not measure
+   bytes copied or shared-ownership contention. Choose additional observations
+   for the suspected cost and report counter scope accurately.
+6. Save provenance and results in [dated runs](runs/README.md), with fresh review.
+   Update [performance status](status.md) when the result changes qualified
+   standing. Resume agents as soon as the serialized measurement ends.
 
-**Golden rules:**
+A narrow improvement does not close an original benchmark row on a different
+input or establish full-runtime recovery. The
+[performance plan](../plans/otp-performance-gap-closure.md) defines that boundary.
+Use matched products on the same host; historical absolute counter values from
+another host are not direct controls.
 
-1. **A quiet box, or it does not count.** No other agents, no builds in flight.
-   A load-contended run is a SMOKE (proves the harness runs), never a measurement.
-   **Governor:** this box is `powersave`-locked (no root to set `performance`) and
-   ALWAYS has been: so every measurement, past and present, is on the same governor.
-   The v0.7 metric is the **DREAM / C-BEAM ratio**, which is governor-consistent (both
-   sides run under the same governor on the same box); the ratios are directly comparable
-   across measurements. Only absolute wall-clock is not at performance-governor peak, and
-   that is a constant, not a confound. Do NOT discard powersave numbers as "not real":
-   the ratio is the real comparative signal.
-2. **Record numbers in `docs/perf/status.md`**: the compute-microbench table
-   (`## Compute microbenches`) for the DREAM-vs-OTP ratios, and the JIT-vs-interp
-   deltas alongside. `status.md` is EVIDENCE only; the levers/analysis live in the
-   owner crate docs and `experiments/`.
-3. **Commit numbers in their own commit**, separate from harness code, so a
-   re-measure is a clean diff. The harness (this doc, the benches, the rig rows)
-   is committed WITHOUT numbers.
-4. **Hybrid CPUs (separate P/E-core PMUs) change the counter rules.** On a
-   hybrid host, `perf stat` reports one row per PMU (`cpu_core/instructions/u`
-   and `cpu_atom/instructions/u`); the perf scripts sum the numeric rows, which
-   keeps `instructions:u` scheduling-independent. Cycles and wall time are NOT
-   core-type-independent: an unpinned workload may land on either core class
-   per run, so for a cycle or wall verdict pin both sides to one core class
-   (for example `taskset -c 0-7` for the P-cores) and say so in the run record.
-   The maintained cold-start commands use CPUs 0-7 because that is the
-   homogeneous performance-core set on the current measurement host. Inspect
-   `lscpu -e` and substitute a verified homogeneous set elsewhere; CPU affinity
-   does not turn a host with competing work into a quiet host. The cold-start
-   policy comparison deliberately observes a warm page cache and must not be
-   described as first-access latency or a cache-eviction experiment.
-   Counter baselines from different hosts are never directly comparable;
-   re-measure both sides of a ratio on the same host and core class.
-5. **`instructions:u` is blind to a copy-bound defect.** A wide `memcpy` moves
-   many bytes per retired instruction, so a change that removes bulk copying
-   barely moves the instruction count even when it removes most of the run
-   time. Removing two whole-accumulator copies per binary append cut wall time
-   at 131072 appends from 6391 ms to 63 ms while `instructions:u` fell only
-   2.0x; `cache-references:u` over the same pair fell from 2.3e9 above baseline
-   to nothing measurable, which is the observation that actually matched the
-   change. When the suspected work is data movement rather than executed logic,
-   state a memory-traffic counter as the work observation and keep
-   `instructions:u` as the corroborating row.
+## Historical v0.7 campaign
 
-The harness has three parts. A + B feed the compute-microbench table; C is the
-R6 serving scale-out gate.
-
----
+The remaining recipes retain the original campaign's workload rationale and
+commands. Consult the current runtime and dated evidence before reusing a
+feature flag, scheduler policy, or expected performance shape.
 
 ## Part A: JIT call-path A/B (criterion: JIT-on vs interpreter)
 
