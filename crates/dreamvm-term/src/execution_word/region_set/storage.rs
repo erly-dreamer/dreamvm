@@ -26265,6 +26265,9 @@ impl<'owner> LiveB5Source<'owner> {
     ) -> Result<(DirectSpace, usize, DirectKind), B5RelocationRejection> {
         let address = usize::try_from(reference.address())
             .map_err(|_| B5RelocationRejection::DirectOutsideOwner { location })?;
+        let offset = address
+            .checked_sub(self.base.as_ptr().addr())
+            .ok_or(B5RelocationRejection::DirectOutsideOwner { location })?;
         for (space, capacity, words_offset) in [
             (
                 DirectSpace::Young,
@@ -26280,28 +26283,16 @@ impl<'owner> LiveB5Source<'owner> {
             if capacity == 0 {
                 continue;
             }
-            let first = self
-                .base
-                .as_ptr()
-                .addr()
-                .checked_add(words_offset)
-                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
-            let bytes = capacity
-                .checked_mul(size_of::<ObjectStorageWord>())
-                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
-            let section_end = words_offset
-                .checked_add(bytes)
-                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
-            if section_end > self.allocation.size() {
-                return Err(B5ProjectionRejection::AllocationExtentMismatch.into());
-            }
-            let end = first
-                .checked_add(bytes)
-                .ok_or(B5ProjectionRejection::AllocationExtentMismatch)?;
-            if address < first || address >= end {
+            // Both source constructors already qualify this complete array
+            // layout against the live allocation. Offset subtraction and the
+            // word-capacity test retain exact membership without rebuilding
+            // that immutable section geometry for every graph reference.
+            let Some(delta) = offset.checked_sub(words_offset) else {
+                continue;
+            };
+            if delta / size_of::<ObjectStorageWord>() >= capacity {
                 continue;
             }
-            let delta = address - first;
             if !delta.is_multiple_of(size_of::<ObjectStorageWord>()) {
                 return Err(B5RelocationRejection::DirectNotExactStart { location });
             }

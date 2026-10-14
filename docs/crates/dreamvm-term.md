@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+Direct-coordinate qualification consumes the complete array geometry already
+checked when its immutable B5 source opens. It subtracts the original base
+and selected array offset, checks word capacity and alignment, then reads the
+same exact object-start tag. No source geometry, owner identity or locus
+certificate is retained beyond that borrow.
+
 Moving term-build preparation consumes Binary, Resource and MagicRef payloads
 directly from its exclusively owned plan at each original descriptor writer.
 Earlier presence and kind validation stays complete. Remaining payloads keep
