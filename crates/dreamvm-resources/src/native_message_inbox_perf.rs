@@ -360,3 +360,42 @@ fn sparse_capacity_census() {
         );
     }
 }
+
+#[test]
+#[ignore = "returned sparse-buffer custody diagnostic"]
+fn handoff_capacity_census() {
+    let domain = VmIdentityDomain::new();
+    let pid = domain.mint_pid(1, 0).unwrap();
+    let other = domain.mint_pid(2, 0).unwrap();
+    for lane in ["pid", "registered"] {
+        let inbox = NativeMessageInbox::new();
+        populate(&inbox, lane, 4096, 4095, &pid, &other);
+        if lane == "pid" {
+            drop(inbox.drain_where(|to| to == &pid));
+            let taken = inbox.drain_where(|_| true);
+            assert_eq!(taken.len(), 1);
+            assert_eq!(taken[0].message.payload().as_portable_small(), Some(4095));
+            println!(
+                "lane={lane} returned_len={} returned_capacity={} returned_payload_bytes={} queue_capacity={}",
+                taken.len(),
+                taken.capacity(),
+                taken.capacity() * std::mem::size_of::<PidMessage>(),
+                inbox.buf.lock().unwrap().capacity()
+            );
+            drop(taken);
+        } else {
+            drop(inbox.drain_registered_where(|to| to.as_str() == "server"));
+            let taken = inbox.drain_registered_where(|_| true);
+            assert_eq!(taken.len(), 1);
+            assert_eq!(taken[0].message.payload().as_portable_small(), Some(4095));
+            println!(
+                "lane={lane} returned_len={} returned_capacity={} returned_payload_bytes={} queue_capacity={}",
+                taken.len(),
+                taken.capacity(),
+                taken.capacity() * std::mem::size_of::<RegisteredMessage>(),
+                inbox.registered.lock().unwrap().capacity()
+            );
+            drop(taken);
+        }
+    }
+}
