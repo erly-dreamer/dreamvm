@@ -46,16 +46,11 @@ fn cons_stream_requires_exactly_two_children() {
         let mut visitor = OwnedEtfVisitor::default();
         visitor.visit(OwnedTermVisitEvent::BeginCons).unwrap();
         for child in 0..children {
-            let result = visitor.visit(OwnedTermVisitEvent::Small(child));
-            if child == 2 {
-                assert!(result.is_err());
-            } else {
-                result.unwrap();
-            }
+            visitor.visit(OwnedTermVisitEvent::Small(child)).unwrap();
         }
-        if children < 2 {
+        if children != 2 {
             assert!(visitor.visit(OwnedTermVisitEvent::End).is_err());
-        } else if children == 2 {
+        } else {
             visitor.visit(OwnedTermVisitEvent::End).unwrap();
             assert_eq!(
                 visitor.finish().unwrap(),

@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Owned ETF cons storage comparison: 2026-10-14](etf-owned-cons-audit-2026-10-14.md)
+
 - [Owned ETF bignum conversion smoke: 2026-10-14](etf-owned-bignum-audit-2026-10-14.md)
 
 - [ETF scalar audit measurement setup: 2026-10-14](etf-scalar-audit-2026-10-14.md)

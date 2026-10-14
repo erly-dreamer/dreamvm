@@ -41,8 +41,7 @@ enum OwnedEtfFrame {
         values: Vec<OwnedEtfValue>,
     },
     Cons {
-        head: Option<OwnedEtfValue>,
-        tail: Option<OwnedEtfValue>,
+        values: Vec<OwnedEtfValue>,
     },
     Map {
         pair_count: usize,
@@ -59,25 +58,14 @@ enum OwnedEtfFrame {
 }
 
 impl OwnedEtfFrame {
-    fn append(&mut self, value: OwnedEtfValue) -> Result<(), EtfError> {
+    fn values_mut(&mut self) -> &mut Vec<OwnedEtfValue> {
         match self {
-            Self::Cons { head, tail } => {
-                if head.is_none() {
-                    *head = Some(value);
-                } else if tail.is_none() {
-                    *tail = Some(value);
-                } else {
-                    return Err(OwnedEtfVisitor::invariant(
-                        "owned cons event produced excess children",
-                    ));
-                }
-            }
             Self::Tuple { values, .. }
+            | Self::Cons { values }
             | Self::Map { values, .. }
             | Self::Fun { values, .. }
-            | Self::NativeRecord { values, .. } => values.push(value),
+            | Self::NativeRecord { values, .. } => values,
         }
-        Ok(())
     }
 }
 
@@ -92,10 +80,10 @@ impl OwnedEtfVisitor {
         EtfError::OwnedTermProjection { reason }
     }
 
-    #[inline(always)]
     fn append(&mut self, value: OwnedEtfValue) -> Result<(), EtfError> {
         if let Some(frame) = self.frames.last_mut() {
-            frame.append(value)
+            frame.values_mut().push(value);
+            Ok(())
         } else if self.root.replace(value).is_none() {
             Ok(())
         } else {
@@ -195,13 +183,17 @@ impl OwnedEtfVisitor {
                     values.into_iter().map(OwnedEtfValue::into_term).collect(),
                 )))
             }
-            OwnedEtfFrame::Cons { head, tail } => {
-                let (Some(head), Some(tail)) = (head, tail) else {
+            OwnedEtfFrame::Cons { mut values } => {
+                if values.len() != 2 {
                     return Err(Self::invariant(
                         "owned cons event did not produce two children",
                     ));
-                };
-                let head = head.into_term();
+                }
+                let tail = values.pop().expect("the checked cons has a tail");
+                let head = values
+                    .pop()
+                    .expect("the checked cons has a head")
+                    .into_term();
                 Ok(match tail {
                     OwnedEtfValue::List { mut elements, tail } => {
                         elements.push_front(head);
@@ -326,8 +318,7 @@ impl OwnedTermVisitor for OwnedEtfVisitor {
             }
             OwnedTermVisitEvent::BeginCons => {
                 self.frames.push(OwnedEtfFrame::Cons {
-                    head: None,
-                    tail: None,
+                    values: Self::reserve_values(2)?,
                 });
             }
             OwnedTermVisitEvent::BeginMap { pair_count } => {
