@@ -1222,7 +1222,6 @@ impl JoinedFragmentBinarySemanticView<'_> {
             return None;
         }
         let width = u8::try_from((self.bit_len - start).min(64)).ok()?;
-        #[cfg(feature = "perf-normalized-binary-copy")]
         if width == 64 {
             match self.storage {
                 JoinedFragmentBinarySemanticStorage::Inline(words) if start.is_multiple_of(64) => {

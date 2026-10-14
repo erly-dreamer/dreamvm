@@ -2033,7 +2033,6 @@ pub(super) fn copy_semantic_binary(
         let (chunk, width) = binary
             .chunk_bits(start)
             .ok_or(PersistentMapRejection::InvalidFragmentProjection)?;
-        #[cfg(feature = "perf-normalized-binary-copy")]
         let byte_bits = if start.is_multiple_of(8) {
             let byte_len = usize::from(width) / 8;
             let first = usize::try_from(start / 8)
@@ -2049,8 +2048,6 @@ pub(super) fn copy_semantic_binary(
         } else {
             0
         };
-        #[cfg(not(feature = "perf-normalized-binary-copy"))]
-        let byte_bits = 0;
         for offset in byte_bits..u64::from(width) {
             let absolute = start
                 .checked_add(offset)

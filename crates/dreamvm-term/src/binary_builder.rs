@@ -239,7 +239,6 @@ impl BinaryBuilder {
             Some(_) => return Err(BuildError::Badarg(ValueFail::Short)),
         };
         self.check_capacity(take_bits as u64)?;
-        #[cfg(feature = "perf-normalized-binary-copy")]
         let byte_bits = if self.bit_len.is_multiple_of(8)
             && self
                 .bit_len
@@ -252,8 +251,6 @@ impl BinaryBuilder {
         } else {
             0
         };
-        #[cfg(not(feature = "perf-normalized-binary-copy"))]
-        let byte_bits = 0;
         for index in byte_bits..take_bits {
             let byte = value.bytes()[index / 8];
             self.push_bit((byte >> (7 - (index % 8))) & 1);

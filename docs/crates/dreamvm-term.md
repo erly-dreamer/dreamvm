@@ -14,11 +14,12 @@ boundaries, so shared sibling suffixes remain valid. Other compound graphs
 keep relation-qualified visit memoization. Valid list length has no arbitrary
 comparison cap; counters and configured scratch bounds remain checked.
 
-The direct default-off `perf-normalized-binary-copy` experiment replaces
-normalized aligned binary chunks with byte copies through the same private
-source and builder boundaries. Partial or unaligned chunks retain their
+Normalized complete binary bytes copy through the existing checked source
+and reserved builder boundaries. Joined inline words and aligned leased
+windows read full chunks directly. Partial or unaligned chunks retain their
 original bit loops; ownership, output padding and semantic charges stay fixed.
-It is not forwarded by facades and requires matched consumer measurement.
+Owned builder prefixes use the byte writer only when the complete append fits
+existing capacity, preserving general builder growth and refusal behavior.
 
 External manifests own concrete carriers from fallible acquisition through
 sealing, immutable borrowing and final Drop. They expose no attachment,
