@@ -483,11 +483,6 @@ impl OwnedTermBoundedVisitor for NifLoadTermDocumentBuilder {
                         }
                         self.nodes[frame.node.0].first_child = ordered.first().copied();
                         self.nodes[frame.node.0].last_child = ordered.last().copied();
-                        let indices = self
-                            .native_record_atom_indices
-                            .iter_mut()
-                            .find(|indices| indices.node == frame.node)
-                            .ok_or(NifLoadTermDocumentRejection::Unbalanced)?;
                         indices.values.copy_from_slice(&indices.fields);
                         let NifLoadTermNodeKind::NativeRecord { field_names, .. } =
                             &mut self.nodes[frame.node.0].kind

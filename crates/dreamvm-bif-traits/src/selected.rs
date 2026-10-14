@@ -959,7 +959,7 @@ impl<'view> TermRef<'view> {
         let Some(bit_len) = byte_len.checked_mul(8) else {
             return Ok(None);
         };
-        self.prepare_bitstring_range(relative_bit_start, bit_len)
+        self.prepare_range_with_bit_len(subject_bit_len, relative_bit_start, bit_len)
     }
 
     /// Prepare a checked bit range from a bitstring for one destination build.
@@ -976,6 +976,15 @@ impl<'view> TermRef<'view> {
         let Some(subject_bit_len) = self.joined.bitstring_bit_len()? else {
             return Ok(None);
         };
+        self.prepare_range_with_bit_len(subject_bit_len, relative_bit_start, bit_len)
+    }
+
+    fn prepare_range_with_bit_len(
+        self,
+        subject_bit_len: u64,
+        relative_bit_start: u64,
+        bit_len: u64,
+    ) -> Result<Option<NativeBinaryPartRange<'view>>, RegionSetTermProjectionRejection> {
         let Some(relative_end) = relative_bit_start.checked_add(bit_len) else {
             return Ok(None);
         };

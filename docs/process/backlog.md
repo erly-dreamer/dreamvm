@@ -1131,6 +1131,60 @@ must identify the actual build profile and workload.
   skips` per runner closes the last hole, an entry that ships with no
   `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
+### Native BIF and callback document efficiency follow-ups
+
+- **Container adaptation (medium).** `NativeBuild::tuple` and
+  `ordered_atom_map` in `dreamvm-bif-traits/src/selected.rs` allocate temporary
+  lower-handle vectors; maps also clone atoms that the lower builder clones
+  again. Add length-known iterator/borrowed-pair constructors to the canonical
+  term builder and keep one validation/storage implementation. Preserve exact
+  capacity, foreign handles and complete atom-key order validation before
+  mutation. This needs a coordinated term/facade API change and BIF consumer
+  compile checks; required output/recipe storage remains.
+- **Return pin ordinals (medium).** `return_built_with_pins` allocates scalar
+  ordinal storage; `ResidentStatelessBif` installation in `dreamvm-interp`
+  copies it into another retained buffer. Transfer the already admitted
+  buffer through `NativeCallBackend::install_return_build` and retain it
+  directly, preserving terminal latch, argument admission, pin ownership,
+  ordered roots, retry and refusal. Empty cohorts already allocate nothing.
+- **Atom return refusal ownership (medium).** `return_atom` clones its owned
+  atom because the consuming backend returns only bool. Change
+  `install_return_atom` to return the original atom on refusal, move it on
+  success and use the returned value for ordinary build fallback. Coordinate
+  all backend implementations and verify brands, duplicate terminals,
+  accepting/declining backends and fallback allocation refusal; preserve the
+  optional immediate route and shared-atom identity.
+- **Bounded sibling walks (medium).** `nif_load_term.rs` comparison/hash child
+  tasks and `canonical_map_pairs` call `child_at` for every increasing ordinal.
+  Bounded documents restart from first_child: n-child tuples traverse
+  n(n-1)/2 links, and p-pair maps traverse p(2p-1). Carry sequential sibling
+  cursors in tasks and expose sequential pairs to Rustler map iteration and
+  lookup. Preserve iterative stack safety, exact key sorting, last-duplicate
+  semantics and constructed-document controls; keep isolated random lookup.
+- **Bounded bignum construction (medium).** `integer_value` and semantic-kind
+  projection in `nif_load_term.rs` repeatedly shift the full growing BigInt
+  by 64 and add one limb; num-bigint's whole-digit shifts allocate/copy the
+  magnitude. Share a linear bulk signed-magnitude conversion, preserving
+  checked limb ranges, zero/sign normalization and cross-representation
+  equality/order/hash. Qualify 1/2/16/256/4096-limb positive/negative inputs.
+- **Binary comparison (medium).** `compare_binary_bits` compares common
+  prefixes bit by bit. Compare full common bytes with safe slice ordering,
+  mask the residual significant bits, then compare lengths. Qualify equal
+  and first/middle/last mismatch cases, short/large lengths, every partial
+  extent and ignored dirty padding before accepting this algorithm change.
+- **Scalar traversal stack (medium).** Comparison and hashing in
+  `nif_load_term.rs` seed a heap Vec with one root task then immediately pop
+  it. Process that task directly and allocate pending storage only for
+  descendants. Qualify the restructured loop on scalars, differing ranks,
+  nested/deep compounds and both representations, preserving order and hashes.
+
+These coordinated APIs and traversal changes need private crate-owned release
+A/A then seven pinned interleaved A/B comparisons against current code, reporting
+median instructions, cycles, CPU, allocations and copied digits/sibling links.
+Use real selected BIF/native document consumers and threaded atom-return controls;
+retain allocation/refusal and cross-representation semantic checks. No measured
+speedup is established by these source-verified mechanisms.
+
 ### Timer clock and wheel efficiency follow-ups
 
 - **Unused wall samples (high).** `VmClock::observe`, `time_until_update`
