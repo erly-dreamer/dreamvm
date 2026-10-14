@@ -1,8 +1,8 @@
 //! Private owning-wheel compaction qualification.
 use super::*;
 
-fn fixture(peak: usize, survivors: usize) -> (TimerWheel, Vec<Ref>, Vec<Reverse<HeapSlot>>) {
-    assert!(survivors > 0 && peak >= survivors);
+fn historical_fixture(peak: usize, survivors: usize) -> (TimerWheel, Vec<Ref>) {
+    assert!(peak >= survivors);
     let mut wheel = TimerWheel::new_in_domain(VmIdentityDomain::new());
     let resident = wheel.identity_domain.mint_pid(1, 0).unwrap();
     for _ in survivors..peak {
@@ -19,6 +19,12 @@ fn fixture(peak: usize, survivors: usize) -> (TimerWheel, Vec<Ref>, Vec<Reverse<
         .collect::<Vec<_>>();
     while wheel.take_next_expired(10).is_some() {}
     assert_eq!(wheel.entries.len(), survivors);
+    (wheel, live)
+}
+
+fn fixture(peak: usize, survivors: usize) -> (TimerWheel, Vec<Ref>, Vec<Reverse<HeapSlot>>) {
+    let (mut wheel, live) = historical_fixture(peak, survivors);
+    let resident = wheel.identity_domain.mint_pid(1, 0).unwrap();
     let stale = (0..survivors.max(COMPACTION_FLOOR))
         .map(|_| {
             let seq = wheel.seq;
@@ -111,5 +117,77 @@ fn compaction_fixed_work() {
         "peak={peak} live={survivors} iterations={iterations} work_digest={digest} final_heap_capacity={}",
         wheel.heap.capacity()
     );
+    check_survivors(wheel, &live);
+}
+
+#[test]
+fn compaction_replacement_keeps_current_sequence_and_zero_survivors() {
+    let (mut wheel, live, stale) = fixture(4096, 1);
+    let old_seq = wheel.entries.get(&live[0]).unwrap().seq;
+    wheel.reserve_selected_insertion().unwrap();
+    wheel
+        .commit_selected_resident_deadline(
+            live[0].clone(),
+            1000,
+            wheel.identity_domain.mint_pid(1, 0).unwrap(),
+            DeliveryKind::AwaitTimeout,
+        )
+        .unwrap();
+    assert_ne!(old_seq, wheel.entries.get(&live[0]).unwrap().seq);
+    wheel.heap.extend(stale);
+    wheel.compact_stale_slots();
+    assert_eq!(wheel.heap.len(), 1);
+    assert_eq!(
+        wheel.heap.peek().unwrap().0.seq,
+        wheel.entries.get(&live[0]).unwrap().seq
+    );
+    check_survivors(wheel, &live);
+
+    let (mut wheel, live, stale) = fixture(4096, 0);
+    wheel.heap.extend(stale);
+    wheel.compact_stale_slots();
+    check_survivors(wheel, &live);
+}
+
+#[test]
+#[ignore = "fixed-work complete owning timer arm/cancel churn"]
+fn churn_fixed_work() {
+    let peak = std::env::var("DREAM_TIMER_PEAK").map_or(4096, |v| v.parse::<usize>().unwrap());
+    let survivors = std::env::var("DREAM_TIMER_LIVE").map_or(1, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_TIMER_ITERS").map_or(20000, |v| v.parse::<usize>().unwrap());
+    assert!(iterations > 0);
+    let (mut wheel, live) = historical_fixture(peak, survivors);
+    let resident = wheel.identity_domain.mint_pid(1, 0).unwrap();
+    println!(
+        "initial_map_capacity={} initial_heap_capacity={} map_entry_bytes={} heap_slot_bytes={}",
+        wheel.entries.capacity(),
+        wheel.heap.capacity(),
+        core::mem::size_of::<(Ref, LiveTimer)>(),
+        core::mem::size_of::<HeapSlot>()
+    );
+    let mut digest = 0;
+    for _ in 0..iterations {
+        let reference =
+            wheel.start_selected_resident_deadline(2000, resident.clone(), DeliveryKind::FiberWake);
+        assert_eq!(wheel.read(&reference, 0), Some(2000));
+        assert_eq!(wheel.cancel(&reference, 0), Some(2000));
+        digest += 1;
+        std::hint::black_box(&wheel);
+    }
+    assert_eq!(wheel.entries.len(), survivors);
+    assert!(wheel.heap.len() < COMPACTION_FLOOR.max(2 * survivors));
+    println!(
+        "peak={peak} live={survivors} iterations={iterations} work_digest={digest} final_map_capacity={} final_heap_capacity={} final_heap_len={}",
+        wheel.entries.capacity(),
+        wheel.heap.capacity(),
+        wheel.heap.len()
+    );
+    wheel.heap.retain(|slot| {
+        wheel
+            .entries
+            .get(&slot.0.timer_ref)
+            .is_some_and(|entry| entry.seq == slot.0.seq)
+    });
     check_survivors(wheel, &live);
 }
