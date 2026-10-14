@@ -24,6 +24,9 @@
 -export([
     run/0,
     work/1,
+    work_with_sibling/2,
+    mixed_linked/0,
+    linked_identity/1,
     sum_to/1,
     collect/1,
     yield_then_self/0,
@@ -160,3 +163,35 @@ state_probe() ->
 served_probe(Self) ->
     {Payload, Server} = stamp(payload),
     {Payload, Server =/= Self}.
+
+%% A preregistered native sibling answers the start witness while work remains.
+%% The reply cutoff is checked inside the applied function, so host enrollment
+%% delay after the result cannot be confused with scheduler monopoly.
+work_with_sibling(Rounds, Sibling) ->
+    Sibling ! {apply_running, self()},
+    work_with_sibling(Rounds, 0, Sibling).
+
+work_with_sibling(0, Acc, _Sibling) ->
+    {no_sibling_progress, Acc};
+work_with_sibling(Rounds, Acc, Sibling) ->
+    receive
+        {sibling_progress, Sibling} ->
+            {sibling_progress, Acc + work(Rounds)}
+    after 0 ->
+        work_with_sibling(Rounds - 1, Acc + sum_to(1000), Sibling)
+    end.
+
+%% DREAM's application-linked Rust helper implements this same identity law.
+%% The containing module is loaded before the application provider can run.
+linked_identity(Value) -> Value.
+
+mixed_linked() ->
+    Pid = self(),
+    Pid = ?MODULE:linked_identity(Pid),
+    Retained = get(retained_key),
+    Chosen = receive {linked_selected, Value} -> Value end,
+    true = erlang:yield(),
+    _ = erlang:garbage_collect(),
+    Retained = get(retained_key),
+    Failure = try erlang:error(mixed_failure) catch error:Reason -> Reason end,
+    {Pid, ?MODULE:linked_identity(Chosen), Retained, Failure}.

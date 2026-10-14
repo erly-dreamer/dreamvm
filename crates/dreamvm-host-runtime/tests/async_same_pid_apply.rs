@@ -533,15 +533,43 @@ fn active_apply_shutdown_revokes_resources_once_and_reclaims_original_host() {
 #[test]
 fn long_same_pid_apply_yields_to_a_sibling_native_process() {
     let runtime = runtime();
+    let (identity, identity_rx) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let pid = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            identity.send(pid).unwrap();
+            let Some(dreamvm_messaging::Delivery::Info((tag, caller))) =
+                context.recv::<(Atom, dreamvm_term::Pid)>().await
+            else {
+                panic!("real applied start witness");
+            };
+            assert_eq!(tag, atom("apply_running"));
+            context
+                .send(caller, (atom("sibling_progress"), context.self_pid()))
+                .unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    let sibling = identity_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("sibling admitted before applied work");
     let (finished, finished_rx) = std::sync::mpsc::channel();
-    let process = runtime
+    runtime
         .node()
         .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
             let result = context
                 .apply(
                     atom("convergence_mixed_target"),
-                    atom("work"),
-                    vec![small(3_000)],
+                    atom("work_with_sibling"),
+                    vec![small(300), sibling],
                 )
                 .await
                 .unwrap();
@@ -551,43 +579,59 @@ fn long_same_pid_apply_yields_to_a_sibling_native_process() {
             Ok(())
         }))
         .unwrap();
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    loop {
-        let summary = process.summary_blocking().unwrap().unwrap();
-        if summary.reductions > 0 {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "applied work never ran a slot"
-        );
-        std::thread::yield_now();
-    }
-    let (sibling, sibling_rx) = std::sync::mpsc::channel();
-    runtime
-        .node()
-        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
-            context.send(context.self_pid(), 31_u64).unwrap();
-            assert!(matches!(
-                context.recv::<u64>().await,
-                Some(dreamvm_messaging::Delivery::Info(31))
-            ));
-            sibling.send(()).unwrap();
-            Ok(())
-        }))
-        .unwrap();
-    sibling_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("sibling progresses while original apply uses ordinary slots");
-    assert!(
-        matches!(
-            finished_rx.try_recv(),
-            Err(std::sync::mpsc::TryRecvError::Empty)
-        ),
-        "long applied work monopolized its scheduler"
-    );
     assert_eq!(
         finished_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
-        erly_etf::Term::Integer(1_501_500_000)
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(atom("sibling_progress")),
+            erly_etf::Term::Integer(150_150_000)
+        ])
+    );
+}
+
+static LINKED_IDENTITY_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[dreamvm_bif_macro::bif(
+    module = "convergence_mixed_target",
+    name = "linked_identity",
+    arity = 1,
+    cost = 1
+)]
+fn linked_identity<'call>(
+    call: &mut dreamvm_bif_traits::NativeCall<'call>,
+    args: dreamvm_bif_traits::BifArgs<'call>,
+) -> dreamvm_bif_traits::NativeOutcome<'call> {
+    LINKED_IDENTITY_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    call.return_argument(args, 0)
+        .expect("application helper returns its original lexical argument")
+}
+
+#[test]
+fn same_pid_apply_runs_an_application_linked_rust_helper_amid_beam_transitions() {
+    LINKED_IDENTITY_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        let _ = context.apply(atom("convergence_apply_pdict"), atom("write"), vec![name("retained_key"), name("rust_parent_value")]).await.unwrap();
+        context.send(context.self_pid(), (atom("left"), 1_u64)).unwrap();
+        context.send(context.self_pid(), (atom("linked_selected"), 2_u64)).unwrap();
+        context.send(context.self_pid(), (atom("left"), 3_u64)).unwrap();
+        let result = context.apply(atom("convergence_mixed_target"), atom("mixed_linked"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Pid(context.self_pid().to_erly()), erly_etf::Term::SmallInteger(2),
+            erly_etf::Term::Atom(atom("rust_parent_value")), erly_etf::Term::Atom(atom("mixed_failure")),
+        ]));
+        for expected in [1, 3] {
+            assert!(matches!(context.recv::<(Atom,u64)>().await, Some(dreamvm_messaging::Delivery::Info((tag,value))) if tag == atom("left") && value == expected));
+        }
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("mixed original-home call returns after linked Rust dispatch");
+    assert_eq!(
+        LINKED_IDENTITY_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+        2
     );
 }
