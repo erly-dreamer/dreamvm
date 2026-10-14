@@ -122,22 +122,30 @@ impl OwnedEtfVisitor {
                 })?)
             }
             OwnedTermVisitEvent::BigInt { sign, limbs } => {
+                let capacity = limbs
+                    .len()
+                    .checked_mul(8)
+                    .ok_or_else(|| Self::invariant("owned bignum conversion storage rejected"))?;
                 let mut digits = Vec::new();
                 digits
-                    .try_reserve_exact(limbs.len().saturating_mul(2))
+                    .try_reserve_exact(capacity.max(1))
                     .map_err(|_| Self::invariant("owned bignum conversion storage rejected"))?;
-                for limb in limbs.iter().copied() {
-                    digits.push(limb as u32);
-                    digits.push((limb >> 32) as u32);
+                for limb in limbs.iter() {
+                    digits.extend_from_slice(&limb.to_le_bytes());
                 }
                 while digits.last() == Some(&0) {
                     digits.pop();
                 }
-                let sign = match sign {
-                    FragmentBigIntSign::Positive => NumSign::Plus,
-                    FragmentBigIntSign::Negative => NumSign::Minus,
+                let sign = if digits.is_empty() {
+                    digits.push(0);
+                    EtfSign::Positive
+                } else {
+                    match sign {
+                        FragmentBigIntSign::Positive => EtfSign::Positive,
+                        FragmentBigIntSign::Negative => EtfSign::Negative,
+                    }
                 };
-                bigint_to_etf(&NumBigInt::new(sign, digits))
+                EtfTerm::BigInt(EtfBigInt { sign, digits })
             }
             OwnedTermVisitEvent::Reference(reference) => EtfTerm::Reference(reference.to_erly()),
             OwnedTermVisitEvent::Port(port) => EtfTerm::Port(port.to_erly()),
