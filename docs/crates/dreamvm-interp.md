@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+The immutable native reader may reuse one successfully qualified fixed counter
+result word and its borrowed canonical atom. A changed word requalifies through
+the original early word check and later atom validation. The observation ends
+with the reader before publication, suspension or collection. Provider,
+visibility, cost, budget, result staging and the atomic effect stay fresh.
+
 The uninterrupted native reader may reuse one successful canonical argument-
 forwarding shape for the same exact original word pair. Its immutable heap
 loan excludes movement and graph-edge mutation. Provider identity and reduction

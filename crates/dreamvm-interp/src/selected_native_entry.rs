@@ -2533,6 +2533,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                     request: self.request,
                     binary: std::cell::RefCell::new(None),
                     forwarding_shape: std::cell::Cell::new(None),
+                    fixed_counter_result: std::cell::Cell::new(None),
                     counter: std::cell::RefCell::new((
                         None,
                         NativePreparedCountersAddScope {
@@ -2941,6 +2942,7 @@ pub struct NativeLocalCallReader<'reader, 'owner, 'effect, P: SchedulingPolicy> 
     request: &'reader NativeLocalCallEntryRequest,
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
     forwarding_shape: std::cell::Cell<Option<([ProcessWord; 2], usize)>>,
+    fixed_counter_result: std::cell::Cell<Option<(ProcessWord, &'static erly_symbols::Atom)>>,
     counter: std::cell::RefCell<(
         Option<[ProcessWord; 3]>,
         NativePreparedCountersAddScope<'effect>,
@@ -3223,7 +3225,13 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
         {
             return Ok(None);
         }
-        self.word(NativeIntegerSlot::Resident(result))?;
+        let retained_result = self
+            .fixed_counter_result
+            .get()
+            .filter(|(word, _)| *word == result);
+        if retained_result.is_none() {
+            self.word(NativeIntegerSlot::Resident(result))?;
+        }
         let mut words = [dreamvm_term::execution_word_proof().nil(); 3];
         for (word, argument) in words.iter_mut().zip(arguments) {
             *word = match argument {
@@ -3252,18 +3260,24 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
         if reductions <= cost {
             return Ok(None);
         }
-        let proof = dreamvm_term::execution_word_proof();
-        let dreamvm_term::DecodedExecutionWord::Atom(index) = proof
-            .classify_raw(proof.execution_bits(result))
-            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
-        else {
-            return Err(NativeLocalCallEntryRefusal::Slot);
+        let atom = if let Some((_, atom)) = retained_result {
+            atom
+        } else {
+            let proof = dreamvm_term::execution_word_proof();
+            let dreamvm_term::DecodedExecutionWord::Atom(index) = proof
+                .classify_raw(proof.execution_bits(result))
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+            else {
+                return Err(NativeLocalCallEntryRefusal::Slot);
+            };
+            let atom = dreamvm_term::atom_registry::resolve(index)
+                .filter(|entry| entry.name() == "ok")
+                .ok_or(NativeLocalCallEntryRefusal::Slot)?
+                .atom_index()
+                .atom();
+            self.fixed_counter_result.set(Some((result, atom)));
+            atom
         };
-        let atom = dreamvm_term::atom_registry::resolve(index)
-            .filter(|entry| entry.name() == "ok")
-            .ok_or(NativeLocalCallEntryRefusal::Slot)?
-            .atom_index()
-            .atom();
         let mut counter = self.counter.borrow_mut();
         let (retained_words, prepared_scope) = &mut *counter;
         if *retained_words != Some(words) || prepared_scope.expected_bif != Some(bif) {
