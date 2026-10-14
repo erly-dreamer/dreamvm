@@ -1,5 +1,11 @@
 # dreamvm-process
 
+Successful interpreter instructions select one pending owner-local action
+through the original resident backend. The selection consumes self-GC before
+system-task yield before self-signal drain, leaving later requests pending.
+Nonpreemptible execution retains both yield requests. Ordinary and inline
+stateless completion use the same postlude; no shadow flag or queue is added.
+
 Owned signal batches attempt the same nonmoving inbox import as ordinary
 owned messages. A fit commits only vacant tail storage before the original
 signal publication credit is armed; aliases, output roles, construction

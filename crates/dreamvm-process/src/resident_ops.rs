@@ -124,6 +124,21 @@ pub enum SelectedInternalSystemTaskAdmission {
     Exiting,
 }
 
+/// Next owner-local action after one completed interpreter instruction.
+///
+/// Selection consumes only the highest-priority original request. Yield
+/// obligations remain pending when the interpreter is not preemptible.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResidentInstructionAction {
+    /// No owner-local action is requested.
+    Continue,
+    /// Yield for the original self-GC or system-task request.
+    Yield,
+    /// Drain the original self-directed signal request before another opcode.
+    DrainSignals,
+}
+
 macro_rules! declare_resident_semantic_callbacks {
     (
         shared { $($(#[$shared_meta:meta])* fn $shared:ident($($shared_arg:ident: $shared_ty:ty),*) -> $shared_ret:ty;)* }
@@ -291,9 +306,7 @@ declare_resident_semantic_callbacks! {
         fn access_native_timer(timer_ref: &DreamRef, cancel: bool) -> Option<u64>;
 
         fn cancel_receive_timer_ref(timer_ref: &DreamRef) -> ();
-        fn take_pending_self_gc() -> bool;
-        fn take_pending_self_system_task() -> bool;
-        fn take_pending_self_signal_drain() -> bool;
+        fn take_instruction_action(preemptible: bool) -> ResidentInstructionAction;
 
         fn clear_slot_entry_one_shots() -> ();
         fn arm_pending_self_gc() -> ();
@@ -1210,16 +1223,17 @@ impl ResidentSemanticBackend for ProcessTable {
         false
     }
 
-    fn take_pending_self_gc(&mut self) -> bool {
-        ProcessTable::take_pending_self_gc(self)
-    }
-
-    fn take_pending_self_system_task(&mut self) -> bool {
-        ProcessTable::take_pending_self_system_task(self)
-    }
-
-    fn take_pending_self_signal_drain(&mut self) -> bool {
-        ProcessTable::take_pending_self_signal_drain(self)
+    fn take_instruction_action(&mut self, preemptible: bool) -> ResidentInstructionAction {
+        if preemptible
+            && (ProcessTable::take_pending_self_gc(self)
+                || ProcessTable::take_pending_self_system_task(self))
+        {
+            ResidentInstructionAction::Yield
+        } else if ProcessTable::take_pending_self_signal_drain(self) {
+            ResidentInstructionAction::DrainSignals
+        } else {
+            ResidentInstructionAction::Continue
+        }
     }
 
     fn clear_slot_entry_one_shots(&mut self) {
@@ -9005,19 +9019,12 @@ impl<'a> ResidentOps<'a> {
         result.expect("resident backend lends one term-domain lease")
     }
 
-    /// Consume the immediate self-GC yield obligation.
-    pub fn take_pending_self_gc(&mut self) -> bool {
-        self.backend.take_pending_self_gc()
-    }
-
-    /// Consume the immediate self-system-task yield obligation.
-    pub fn take_pending_self_system_task(&mut self) -> bool {
-        self.backend.take_pending_self_system_task()
-    }
-
-    /// Consume the immediate self-signal-drain yield obligation.
-    pub fn take_pending_self_signal_drain(&mut self) -> bool {
-        self.backend.take_pending_self_signal_drain()
+    /// Consume the next original owner-local instruction action.
+    /// GC precedes system tasks, which precede signal drain. A yield consumes
+    /// neither a later system-task request nor a later signal request.
+    #[doc(hidden)]
+    pub fn take_instruction_action(&mut self, preemptible: bool) -> ResidentInstructionAction {
+        self.backend.take_instruction_action(preemptible)
     }
 
     /// Clear slot-local one-shot yield obligations before a resident runs.

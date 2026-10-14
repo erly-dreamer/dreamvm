@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+Successful interpreter instructions select one pending owner-local action
+through the original resident backend. The selection consumes self-GC before
+system-task yield before self-signal drain, leaving later requests pending.
+Nonpreemptible execution retains both yield requests. Ordinary and inline
+stateless completion use the same postlude; no shadow flag or queue is added.
+
 The native reader keeps one borrowed scalar match context/window for its exact
 inert word. Reusing that word avoids repeated directory and window validation;
 another word replaces the borrow. The term owner refreshes the original cursor

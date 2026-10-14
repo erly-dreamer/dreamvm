@@ -5659,9 +5659,7 @@ impl ResidentCallbackContext<'_, '_> {
                 access_native_timer: Self::access_native_timer,
 
                 cancel_receive_timer_ref: Self::cancel_receive_timer_ref,
-                take_pending_self_gc: Self::take_pending_self_gc,
-                take_pending_self_system_task: Self::take_pending_self_system_task,
-                take_pending_self_signal_drain: Self::take_pending_self_signal_drain,
+                take_instruction_action: Self::take_instruction_action,
 
                 clear_slot_entry_one_shots: Self::clear_slot_entry_one_shots,
                 arm_pending_self_gc: Self::arm_pending_self_gc,
@@ -7003,16 +7001,19 @@ impl ResidentCallbackContext<'_, '_> {
         }
     }
 
-    fn take_pending_self_gc(&mut self) -> bool {
-        self.residents.take_self_gc()
-    }
-
-    fn take_pending_self_system_task(&mut self) -> bool {
-        self.residents.take_self_system_task()
-    }
-
-    fn take_pending_self_signal_drain(&mut self) -> bool {
-        self.residents.take_self_signal_drain()
+    fn take_instruction_action(
+        &mut self,
+        preemptible: bool,
+    ) -> dreamvm_process::ResidentInstructionAction {
+        use dreamvm_process::ResidentInstructionAction;
+        if preemptible && (self.residents.take_self_gc() || self.residents.take_self_system_task())
+        {
+            ResidentInstructionAction::Yield
+        } else if self.residents.take_self_signal_drain() {
+            ResidentInstructionAction::DrainSignals
+        } else {
+            ResidentInstructionAction::Continue
+        }
     }
 
     fn arm_pending_self_gc(&mut self) {

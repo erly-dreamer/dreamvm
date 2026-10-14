@@ -60278,31 +60278,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             self.process.ip = ip;
                             self.process.fcalls = fcalls;
 
-                            let self_gc = self.preemptible
-                                && self
-                                    .proc_ctx
-                                    .as_deref_mut()
-                                    .is_some_and(|ctx| ctx.resident_ops.take_pending_self_gc());
-                            if self_gc {
-                                self.save_dispatch_module();
-                                return Err(InterpError::Yielded { resume_ip: ip });
-                            }
-                            let system_task = self.preemptible
-                                && self.proc_ctx.as_deref_mut().is_some_and(|ctx| {
-                                    ctx.resident_ops.take_pending_self_system_task()
-                                });
-                            if system_task {
-                                self.save_dispatch_module();
-                                return Err(InterpError::Yielded { resume_ip: ip });
-                            }
-                            let self_signal_drain =
-                                self.proc_ctx.as_deref_mut().is_some_and(|ctx| {
-                                    ctx.resident_ops.take_pending_self_signal_drain()
-                                });
-                            if self_signal_drain && let Some(ctx) = self.proc_ctx.as_deref_mut() {
-                                let caller_erl_pid = self.process.pid.clone();
-                                drain_signals(ctx, &caller_erl_pid)?;
-                            }
+                            self.finish_successful_instruction_postlude(&mut ip, &mut fcalls)?;
                             continue;
                         }
                         Ok(InlineStatelessBifSettlement::Replay) => {
@@ -60471,32 +60447,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         ip: &mut usize,
         fcalls: &mut i32,
     ) -> Result<bool, InterpError> {
-        let self_gc = self.preemptible
-            && self
-                .proc_ctx
-                .as_deref_mut()
-                .is_some_and(|ctx| ctx.resident_ops.take_pending_self_gc());
-        if self_gc {
+        let action = self.proc_ctx.as_deref_mut().map_or(
+            dreamvm_process::ResidentInstructionAction::Continue,
+            |ctx| ctx.resident_ops.take_instruction_action(self.preemptible),
+        );
+        if action == dreamvm_process::ResidentInstructionAction::Yield {
             self.process.ip = *ip;
             self.process.fcalls = *fcalls;
             self.save_dispatch_module();
             return Err(InterpError::Yielded { resume_ip: *ip });
         }
-        let system_task = self.preemptible
-            && self
-                .proc_ctx
-                .as_deref_mut()
-                .is_some_and(|ctx| ctx.resident_ops.take_pending_self_system_task());
-        if system_task {
-            self.process.ip = *ip;
-            self.process.fcalls = *fcalls;
-            self.save_dispatch_module();
-            return Err(InterpError::Yielded { resume_ip: *ip });
-        }
-        let self_signal_drain = self
-            .proc_ctx
-            .as_deref_mut()
-            .is_some_and(|ctx| ctx.resident_ops.take_pending_self_signal_drain());
+        let self_signal_drain = action == dreamvm_process::ResidentInstructionAction::DrainSignals;
         if self_signal_drain {
             self.process.ip = *ip;
             self.process.fcalls = *fcalls;

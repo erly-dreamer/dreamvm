@@ -357,7 +357,7 @@ pub use resident_ops::{
     ExportLookupCallback as ResidentExportLookupCallback,
     IdentityDomain as ResidentIdentityDomainCallback, NativeResidentSnapshot,
     ResidentCallbackBackend, ResidentCallbacks, ResidentExecutionSnapshot, ResidentExitWatch,
-    ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
+    ResidentInstructionAction, ResidentOps, ResidentSemanticCallbacks, SeqTraceFlag,
     TraceCodeBarrierCallback as ResidentTraceCodeBarrierCallback,
     VisitProcess as ResidentVisitProcess, VisitProcessByKey as ResidentVisitProcessByKey,
     VisitProcessByKeyMut as ResidentVisitProcessByKeyMut,
