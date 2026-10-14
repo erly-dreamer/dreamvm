@@ -414,7 +414,7 @@ impl VmClock {
     /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn observe(&self) -> Result<ClockObservation, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
-        observation(&state, host_sample()?.monotonic)
+        observation(&state, observation_host_monotonic()?)
     }
     #[cfg(test)]
     fn observe_at(&self, host: i64) -> Result<ClockObservation, ClockError> {
@@ -433,7 +433,7 @@ impl VmClock {
     /// Panics if the original clock lock is poisoned.
     pub fn time_until_update(&self) -> Result<std::time::Duration, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
-        let host = host_sample()?.monotonic;
+        let host = observation_host_monotonic()?;
         if host < state.host_anchor {
             return Err(ClockError::MonotonicBackwards);
         }
@@ -454,6 +454,22 @@ impl VmClock {
     /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn prepare_update(&self) -> Result<Option<ClockUpdate>, ClockError> {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
+        #[cfg(all(test, unix))]
+        {
+            let monotonic = host_monotonic()?;
+            if monotonic < state.next_check {
+                return Ok(None);
+            }
+            self.prepare_from(
+                &state,
+                HostSample {
+                    monotonic,
+                    system: host_system()?,
+                },
+                false,
+            )
+        }
+        #[cfg(not(all(test, unix)))]
         self.prepare_from(&state, host_sample()?, false)
     }
     /// Prepare single-mode finalization and its exact prior state.
@@ -625,7 +641,7 @@ impl VmClock {
         reason = "refusal preserves the exact original proposal without allocation"
     )]
     pub fn admit(&self, update: ClockUpdate) -> Result<ClockCommitGuard<'_>, ClockUpdateRejection> {
-        self.admit_with_host(update, || Ok(host_sample()?.monotonic))
+        self.admit_with_host(update, observation_host_monotonic)
     }
     #[cfg(test)]
     #[allow(
@@ -726,6 +742,31 @@ fn observation(state: &State, host: i64) -> Result<ClockObservation, ClockError>
         offset_ns: state.offset,
     })
 }
+// Private native sampling peer; normal library builds retain paired reads.
+fn observation_host_monotonic() -> Result<i64, ClockError> {
+    #[cfg(all(test, unix))]
+    {
+        host_monotonic()
+    }
+    #[cfg(not(all(test, unix)))]
+    {
+        Ok(host_sample()?.monotonic)
+    }
+}
+#[cfg(all(test, unix))]
+fn host_monotonic() -> Result<i64, ClockError> {
+    host_clock(rustix::time::ClockId::Monotonic)
+}
+#[cfg(all(test, unix))]
+fn host_system() -> Result<i64, ClockError> {
+    host_clock(rustix::time::ClockId::Realtime)
+}
+#[cfg(all(test, unix))]
+fn host_clock(id: rustix::time::ClockId) -> Result<i64, ClockError> {
+    let value = rustix::time::clock_gettime(id);
+    i64::try_from(i128::from(value.tv_sec) * i128::from(SECOND) + i128::from(value.tv_nsec))
+        .map_err(|_| ClockError::Range)
+}
 #[cfg(unix)]
 fn host_sample() -> Result<HostSample, ClockError> {
     use rustix::time::{ClockId, clock_gettime};
@@ -755,7 +796,21 @@ fn host_time_source(monotonic: bool) -> Result<HostTimeSource, ClockError> {
     }
     let frequency =
         u64::try_from((i128::from(SECOND) / ns).max(1)).map_err(|_| ClockError::Range)?;
-    let sample = host_sample()?;
+    #[cfg(test)]
+    let time_ns = if monotonic {
+        host_monotonic()?
+    } else {
+        host_system()?
+    };
+    #[cfg(not(test))]
+    let time_ns = {
+        let sample = host_sample()?;
+        if monotonic {
+            sample.monotonic
+        } else {
+            sample.system
+        }
+    };
     Ok(HostTimeSource {
         function: "clock_gettime",
         clock_id: Some(if monotonic {
@@ -765,11 +820,7 @@ fn host_time_source(monotonic: bool) -> Result<HostTimeSource, ClockError> {
         }),
         resolution: frequency,
         used_resolution: monotonic.then_some(frequency),
-        time_ns: if monotonic {
-            sample.monotonic
-        } else {
-            sample.system
-        },
+        time_ns,
     })
 }
 #[cfg(windows)]
