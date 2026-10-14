@@ -3113,6 +3113,20 @@ struct DrainOutcome {
     packet_error: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    static ACTIVE_FRAME_PUBLISHED: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn observe_active_frame_publication() {
+    let observer = ACTIVE_FRAME_PUBLISHED.with(|slot| slot.borrow_mut().take());
+    if let Some(observer) = observer {
+        observer();
+    }
+}
+
 /// Frame the socket's buffered stream (any `recv_buf` remainder plus
 /// `new_bytes`) under its *current* packet / mode options, pushing one
 /// [`SocketMessage`] per complete frame, but only up to the current
@@ -3353,6 +3367,8 @@ fn drain_active_frames(
                     alive = false;
                     break;
                 }
+                #[cfg(test)]
+                observe_active_frame_publication();
                 delivered = true;
                 remaining -= 1;
             }
@@ -3429,7 +3445,12 @@ fn send_active_message(
     {
         source.record_driver_input(data.len());
     }
-    tx.send(message)
+    let result = tx.send(message);
+    #[cfg(test)]
+    if result.is_ok() {
+        observe_active_frame_publication();
+    }
+    result
 }
 
 /// Build one classic inet port-protocol data event without allocating BEAM
@@ -6586,6 +6607,44 @@ mod tests {
         assert_eq!(client_source.io_snapshot().output, command_bytes as u64);
         assert_eq!(accounting.totals(), (expected, expected));
         assert_eq!(unrelated.totals(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn active_once_publication_preserves_the_consumers_rearm() {
+        use dreamvm_resources::socket_delivery::ActiveMode;
+        use std::sync::atomic::Ordering;
+
+        for packet in ["raw", "line", "http"] {
+            let inner = loopback_inner().await;
+            *inner.packet_mode.lock().expect("packet mode") =
+                PacketMode::Named(packet.to_string());
+            inner.arm_budget(ActiveMode::Once);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let original = inner.clone();
+            ACTIVE_FRAME_PUBLISHED.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    rx.try_recv().expect("the consumer receives the published frame");
+                    assert_eq!(
+                        original.active_budget.load(Ordering::SeqCst),
+                        0,
+                        "the spent credit precedes visible active-once mail"
+                    );
+                    original.arm_budget(ActiveMode::Once);
+                }));
+            });
+            let bytes: &[u8] = match packet {
+                "raw" => b"request",
+                "line" => b"request\nnext\n",
+                _ => b"GET / HTTP/1.1\r\nHost: localhost\r\n",
+            };
+            let outcome = drain_active_frames(&inner, bytes, &tx);
+            assert!(outcome.alive && outcome.delivered);
+            assert_eq!(
+                inner.active_budget.load(Ordering::SeqCst),
+                1,
+                "reader completion cannot overwrite the consumer's next credit"
+            );
+        }
     }
 
     /// Fast path: a passive socket with a complete `{packet, 4}` frame
