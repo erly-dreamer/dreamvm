@@ -149,6 +149,15 @@ enum SelectedEtfRuntime {
     ExternalSizeReady {
         size: usize,
     },
+    EncodeBufferReady {
+        bytes: Vec<u8>,
+        magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
+    },
+    EncodeBufferFlatten {
+        bytes: Vec<u8>,
+        magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
+        offset: usize,
+    },
     EncodeReady {
         chunks: VecDeque<dreamvm_etf::EncodedEtfChunk>,
         magic: Option<dreamvm_etf::SelectedEtfMagicSaveCursor>,
@@ -1678,13 +1687,23 @@ impl SelectedEtfContinuation {
                         encoded,
                         work_charged,
                     } => {
-                        let (chunks, magic, segments) = encoded.into_iovec_parts();
+                        let (bytes, magic, segments) = encoded.into_buffered_iovec_parts();
                         self.iovec_segments = segments;
-                        self.runtime = SelectedEtfRuntime::EncodeReady {
-                            chunks: chunks.into(),
-                            magic: Some(magic),
-                            next: 0,
-                            total: 0,
+                        self.runtime = match bytes {
+                            dreamvm_etf::SelectedEtfEncodedBytes::Buffer(bytes) => {
+                                SelectedEtfRuntime::EncodeBufferReady {
+                                    bytes,
+                                    magic: Some(magic),
+                                }
+                            }
+                            dreamvm_etf::SelectedEtfEncodedBytes::Chunks(chunks) => {
+                                SelectedEtfRuntime::EncodeReady {
+                                    chunks: chunks.into(),
+                                    magic: Some(magic),
+                                    next: 0,
+                                    total: 0,
+                                }
+                            }
                         };
                         Ok(YieldingBifStep::Yielded {
                             reductions: self.reductions_for(work_charged, 256, false),
@@ -1740,6 +1759,40 @@ impl SelectedEtfContinuation {
                     return Err(error);
                 }
                 Ok(YieldingBifStep::Complete { reductions: 1 })
+            }
+            SelectedEtfRuntime::EncodeBufferReady { bytes, magic } => {
+                // The lower stage has already admitted and filled this buffer.
+                // Preserve the former version/body measurement charge and yield.
+                self.runtime = SelectedEtfRuntime::EncodeBufferFlatten {
+                    bytes,
+                    magic,
+                    offset: 0,
+                };
+                Ok(YieldingBifStep::Yielded {
+                    reductions: self.reductions_for(2, 32, true).max(1),
+                })
+            }
+            SelectedEtfRuntime::EncodeBufferFlatten {
+                bytes,
+                magic,
+                mut offset,
+            } => {
+                // Account the same logical consumer slices without copying a
+                // complete version-prefixed buffer into another allocation.
+                let copied = (bytes.len() - offset).min(SELECTED_ETF_WORK_PER_SLICE as usize * 128);
+                offset += copied;
+                self.runtime = if offset == bytes.len() {
+                    SelectedEtfRuntime::EncodeTerminal { bytes, magic }
+                } else {
+                    SelectedEtfRuntime::EncodeBufferFlatten {
+                        bytes,
+                        magic,
+                        offset,
+                    }
+                };
+                Ok(YieldingBifStep::Yielded {
+                    reductions: self.reductions_for(copied, 256, false).max(1),
+                })
             }
             SelectedEtfRuntime::EncodeReady {
                 chunks,

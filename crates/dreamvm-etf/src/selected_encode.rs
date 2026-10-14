@@ -134,6 +134,14 @@ impl SelectedEtfEncodeOptions {
         })
     }
 
+    fn has_contiguous_output(&self) -> bool {
+        self.local_domain.is_none()
+            && matches!(
+                self.compression,
+                SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0)
+            )
+    }
+
     /// OTP defaults: minor version 2, no compression, deterministic, or local wrapper.
     #[must_use]
     pub fn otp_default() -> Self {
@@ -1893,6 +1901,10 @@ impl SelectedEtfEncodeStream {
             body.try_reserve_exact(5)
                 .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
             body.extend_from_slice(&[TAG_LOCAL_EXT, 0, 0, 0, 0]);
+        } else if self.options.has_contiguous_output() {
+            body.try_reserve_exact(1)
+                .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+            body.push(VERSION_BYTE);
         }
         Ok(SelectedEtfEncodeFinishSession {
             state: SelectedEtfEncodeFinishState::Flatten {
@@ -2047,9 +2059,20 @@ impl SelectedEtfEncodeFinishSession {
         chunks: Vec<EncodedEtfChunk>,
         work_charged: usize,
     ) -> SelectedEtfEncodeFinishProgress {
-        let wire_len = chunks
-            .iter()
-            .try_fold(0usize, |total, chunk| total.checked_add(chunk.len()));
+        self.ready_bytes(SelectedEtfEncodedBytes::Chunks(chunks), work_charged)
+    }
+
+    fn ready_bytes(
+        self,
+        bytes: SelectedEtfEncodedBytes,
+        work_charged: usize,
+    ) -> SelectedEtfEncodeFinishProgress {
+        let wire_len = match &bytes {
+            SelectedEtfEncodedBytes::Buffer(bytes) => Some(bytes.len()),
+            SelectedEtfEncodedBytes::Chunks(chunks) => chunks
+                .iter()
+                .try_fold(0usize, |total, chunk| total.checked_add(chunk.len())),
+        };
         if wire_len.is_none_or(|wire_len| wire_len > self.wire_limit) {
             return SelectedEtfEncodeFinishProgress::Failed {
                 error: SelectedEtfEncodeFailure::WireLimit,
@@ -2058,7 +2081,7 @@ impl SelectedEtfEncodeFinishSession {
         }
         SelectedEtfEncodeFinishProgress::Ready {
             encoded: SelectedEtfEncodedTerm {
-                bytes: SelectedEtfEncodedBytes::Chunks(chunks),
+                bytes,
                 deferred_magic: SelectedEtfMagicSaveCursor {
                     pending: self.deferred_magic.into(),
                 },
@@ -2158,6 +2181,12 @@ impl SelectedEtfEncodeFinishSession {
                     let _deterministic = self.options.deterministic;
                     match self.options.compression {
                         SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0) => {
+                            if self.options.has_contiguous_output() {
+                                return self.ready_bytes(
+                                    SelectedEtfEncodedBytes::Buffer(complete_body),
+                                    work_charged,
+                                );
+                            }
                             return self.ready_chunks(
                                 vec![
                                     EncodedEtfChunk::from(Box::<[u8]>::from([VERSION_BYTE])),

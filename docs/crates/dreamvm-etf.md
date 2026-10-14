@@ -27,6 +27,11 @@ passes between decode, callback completion, and mailbox publication.
   width without an encoded body, local hash, or MagicRef recovery publication.
   The aggregate count uses the host's unsigned width, as OTP's `Uint` size
   traversal does; individual ETF fields keep their wire limits.
+  Ordinary nonlocal, uncompressed output completes in one version-prefixed
+  buffer that the runtime consumes directly. Lower finalization retains its
+  body-byte work charges; the runtime preserves logical version/body admission
+  and consumer byte slices without copying that completed buffer again.
+  Local hashing and compression retain their framed chunk terminal.
 - `SelectedOwnedEtfEncodeSession` encodes detached immutable ownership.
   Fully byte-aligned binary occurrences retain their qualified immutable
   range as one shared `EncodedEtfChunk` payload after the ETF header. The

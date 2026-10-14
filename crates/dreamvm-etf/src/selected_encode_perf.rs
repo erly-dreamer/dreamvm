@@ -645,5 +645,64 @@ fn terminal_sink() {
         digest = digest.wrapping_add(result.len());
         black_box(result);
     }
-    println!("case={case} iterations={iterations} work_digest={digest}");
+    println!(
+        "case={case} iterations={iterations} wire_capacity={} wire_len={} work_digest={digest}",
+        expected.capacity(),
+        expected.len()
+    );
+}
+
+#[test]
+fn completed_default_buffer_moves_without_reallocation() {
+    use super::{
+        SelectedEtfEncodeEvent as Event, SelectedEtfEncodeFinishProgress as Progress,
+        SelectedEtfEncodeFinishState as State, SelectedEtfEncodeOptions, SelectedEtfEncodeStream,
+    };
+    let mut stream =
+        SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+    stream
+        .push(Event::BeginBinary {
+            bit_len: 16384 * 8,
+            iovec_scatter: false,
+        })
+        .unwrap();
+    for _ in 0..2048 {
+        stream
+            .push(Event::BinaryChunk {
+                bits: 0x5a5a5a5a5a5a5a5a,
+                width: 64,
+            })
+            .unwrap();
+    }
+    stream.push(Event::EndBinary).unwrap();
+    let Progress::Pending {
+        session,
+        work_charged,
+    } = stream.finish().unwrap().resume(16384 + 5)
+    else {
+        panic!("an exact body budget must yield before finalization");
+    };
+    assert_eq!(work_charged, 16384 + 5);
+    let State::Finalize { body } = &session.state else {
+        panic!("the body must be complete");
+    };
+    let pointer = body.as_ptr();
+    let capacity = body.capacity();
+    let Progress::Ready {
+        encoded,
+        work_charged,
+    } = session.resume(1)
+    else {
+        panic!("finalization requires no further body work");
+    };
+    assert_eq!(work_charged, 0);
+    assert_eq!(encoded.wire_len(), 16384 + 6);
+    let (super::SelectedEtfEncodedBytes::Buffer(bytes), _, _) = encoded.into_buffered_iovec_parts()
+    else {
+        panic!("ordinary output must retain its contiguous buffer");
+    };
+    assert_eq!(bytes.as_ptr(), pointer);
+    assert_eq!(bytes.capacity(), capacity);
+    assert_eq!(&bytes[..6], &[131, 109, 0, 0, 64, 0]);
+    assert!(bytes[6..].iter().all(|byte| *byte == 0x5a));
 }

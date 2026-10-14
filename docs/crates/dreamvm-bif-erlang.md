@@ -846,6 +846,12 @@ ordinary lexical stateless BIF entries that return a process-owned
 `YieldingBifStart`; they never enter the selected process-BIF registry.
 The selected `erlang:term_to_binary/{1,2}` callbacks are the sole BEAM
 encoder route; the old owning-term callbacks are retired.
+Ordinary nonlocal, uncompressed encoding consumes the lower stage's completed
+version-prefixed buffer directly. The continuation retains that allocation and
+its deferred MagicRef cursor while accounting the same two logical segment
+measurements and bounded consumer byte slices. Result allocation and MagicRef
+publication still begin only after those slices complete. Local/compressed
+output keeps the existing chunk admission and flattening path.
 Selected `erlang:external_size/{1,2}` uses that rooted encoder stream to
 measure the complete uncompressed ETF output without building a result
 binary or saving MagicRef state. Its two-argument form validates the same
