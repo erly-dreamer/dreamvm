@@ -462,3 +462,41 @@ fn binary_declaration_does_not_reserve_beyond_the_wire_cap() {
     assert_eq!(visitor.total_len, 5);
     assert!(visitor.end_binary().is_err());
 }
+
+#[test]
+fn buffered_binary_payload_counts_toward_its_enclosing_fun_header() {
+    let domain = dreamvm_term::VmIdentityDomain::new();
+    let mut visitor = SelectedEtfChunkVisitor::new(usize::MAX);
+    visitor
+        .begin_fun(dreamvm_term::OwnedTermFunHeader {
+            kind: dreamvm_term::FunKind::Local,
+            module: Atom::known("binary_fun"),
+            function: Atom::known("captured"),
+            arity: 1,
+            fun_label: 0,
+            index: 11,
+            old_index: 13,
+            old_uniq: 17,
+            new_uniq: Some([7; 16]),
+            creator: Some(domain.mint_pid(0, 0).unwrap()),
+            env_len: 1,
+        })
+        .unwrap();
+    visitor.begin_binary(72).unwrap();
+    visitor.binary_chunk(0x0102030405060708, 64).unwrap();
+    visitor.binary_chunk(0x0900000000000000, 8).unwrap();
+    visitor.end_binary().unwrap();
+    visitor.end_frame().unwrap();
+    let mut bytes = vec![131];
+    for chunk in visitor.finish().unwrap() {
+        bytes.extend_from_slice(chunk.as_ref());
+    }
+    let erly_etf::Term::NewFun(ref fun) = erly_etf::decode_with_prefix(&bytes).unwrap() else {
+        panic!("expected a local fun");
+    };
+    assert_eq!(fun.size as usize, bytes.len() - 2);
+    assert_eq!(
+        fun.free_vars,
+        vec![erly_etf::Term::Binary((1..=9).collect())]
+    );
+}

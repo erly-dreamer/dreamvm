@@ -16,6 +16,10 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [ETF scalar candidate control observations: 2026-10-14](etf-scalar-controls-2026-10-14.md)
+
+- [ETF bounded binary payload buffering: 2026-10-14](etf-binary-buffer-audit-2026-10-14.md)
+
 - [Owned ETF cons storage comparison: 2026-10-14](etf-owned-cons-audit-2026-10-14.md)
 
 - [Owned ETF bignum conversion smoke: 2026-10-14](etf-owned-bignum-audit-2026-10-14.md)
