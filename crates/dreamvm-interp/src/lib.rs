@@ -77593,12 +77593,14 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // OTP demonitor traps to this preloaded receive body. Resolve it before
         // reserving the call holder, so an autoload retry cannot repeat an effect.
         let demonitor = self.proc_ctx.as_ref().is_some_and(|ctx| {
-            ctx.process_bif_table.entry_view(bif.slot()).is_some_and(|entry| {
-                entry.module == "erlang"
-                    && entry.function == "demonitor"
-                    && entry.arity == 2
-                    && entry.visibility == dreamvm_bif_traits::BifVisibility::Public
-            })
+            ctx.process_bif_table
+                .entry_view(bif.slot())
+                .is_some_and(|entry| {
+                    entry.module == "erlang"
+                        && entry.function == "demonitor"
+                        && entry.arity == 2
+                        && entry.visibility == dreamvm_bif_traits::BifVisibility::Public
+                })
         });
         let needs_flush = demonitor
             && (|| {
