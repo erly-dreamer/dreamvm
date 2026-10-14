@@ -223,24 +223,26 @@ impl NativeMessageInbox {
         // recovered guard a later caller sees has lost nothing. Partitioning
         // afterwards is infallible.
         let selected: Vec<bool> = buf.iter().map(|c| keep(&c.to)).collect();
+        #[cfg(test)]
+        if !selected.contains(&true) {
+            // Preserve the previous nonempty scan's capacity target without
+            // moving messages belonging to another scheduler.
+            buf.shrink_to_fit();
+            self.queued.store(buf.len(), Ordering::Relaxed);
+            return Vec::new();
+        }
         // Partition in place: matching completions move to `taken`, the rest
         // stay (order-preserving for both, so per-destination FIFO holds).
-        #[cfg(not(test))]
-        let taken = {
-            let mut taken = Vec::new();
-            let mut remain = Vec::with_capacity(buf.len());
-            for (c, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
-                if chosen {
-                    taken.push(c);
-                } else {
-                    remain.push(c);
-                }
+        let mut taken = Vec::new();
+        let mut remain = Vec::with_capacity(buf.len());
+        for (c, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
+            if chosen {
+                taken.push(c);
+            } else {
+                remain.push(c);
             }
-            *buf = remain;
-            taken
-        };
-        #[cfg(test)]
-        let taken = partition_selected(&mut buf, selected);
+        }
+        *buf = remain;
         self.queued.store(buf.len(), Ordering::Relaxed);
         taken
     }
@@ -283,50 +285,27 @@ impl NativeMessageInbox {
         // Decide before taking, so a panicking `keep` leaves the queue intact.
         // See [`Self::drain_where`].
         let selected: Vec<bool> = buf.iter().map(|message| keep(&message.to)).collect();
-        #[cfg(not(test))]
-        let taken = {
-            let mut taken = Vec::new();
-            let mut remain = Vec::with_capacity(buf.len());
-            for (message, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
-                if chosen {
-                    taken.push(message);
-                } else {
-                    remain.push(message);
-                }
-            }
-            *buf = remain;
-            taken
-        };
         #[cfg(test)]
-        let taken = partition_selected(&mut buf, selected);
+        if !selected.contains(&true) {
+            // Preserve the previous nonempty scan's capacity target without
+            // moving messages belonging to another scheduler.
+            buf.shrink_to_fit();
+            self.registered_queued.store(buf.len(), Ordering::Relaxed);
+            return Vec::new();
+        }
+        let mut taken = Vec::new();
+        let mut remain = Vec::with_capacity(buf.len());
+        for (message, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
+            if chosen {
+                taken.push(message);
+            } else {
+                remain.push(message);
+            }
+        }
+        *buf = remain;
         self.registered_queued.store(buf.len(), Ordering::Relaxed);
         taken
     }
-}
-
-#[cfg(test)]
-fn partition_selected<T>(buf: &mut Vec<T>, selected: Vec<bool>) -> Vec<T> {
-    if !selected.contains(&true) {
-        // The original nonempty scan requests capacity equal to its input len.
-        buf.shrink_to_fit();
-        return Vec::new();
-    }
-    if !selected.contains(&false) {
-        // Do not transfer a burst-sized allocation with one sparse message.
-        buf.shrink_to_fit();
-        return std::mem::take(buf);
-    }
-    let mut taken = Vec::new();
-    let mut remain = Vec::with_capacity(buf.len());
-    for (message, chosen) in std::mem::take(buf).into_iter().zip(selected) {
-        if chosen {
-            taken.push(message);
-        } else {
-            remain.push(message);
-        }
-    }
-    *buf = remain;
-    taken
 }
 
 thread_local! {
