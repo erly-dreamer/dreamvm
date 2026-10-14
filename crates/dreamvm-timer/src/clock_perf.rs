@@ -16,6 +16,19 @@ fn native_fixed_work() {
         .parse()
         .unwrap();
     assert!(matches!(readers, 1 | 4));
+    let cpus: Option<Vec<usize>> = std::env::var("DREAM_CLOCK_CPUS")
+        .ok()
+        .map(|value| value.split(',').map(|cpu| cpu.parse().unwrap()).collect());
+    if let Some(cpus) = &cpus {
+        assert_eq!(cpus.len(), readers);
+        assert!(
+            cpus.iter()
+                .enumerate()
+                .all(|(index, cpu)| !cpus[..index].contains(cpu))
+        );
+        #[cfg(not(target_os = "linux"))]
+        panic!("worker affinity currently qualifies Linux only");
+    }
     let policy = std::env::var("DREAM_CLOCK_MODE").unwrap_or_else(|_| "multi".into());
     let mode = match policy.as_str() {
         "no" => TimeWarpMode::No,
@@ -43,11 +56,23 @@ fn native_fixed_work() {
     let barrier = Arc::new(Barrier::new(readers));
     std::thread::scope(|scope| {
         let mut threads = Vec::with_capacity(readers);
-        for _ in 0..readers {
+        for index in 0..readers {
             let clock = Arc::clone(&clock);
             let barrier = Arc::clone(&barrier);
             let case = &case;
+            let cpus = &cpus;
             threads.push(scope.spawn(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(cpus) = cpus {
+                    let cpu = cpus[index];
+                    assert!(cpu < rustix::thread::CpuSet::MAX_CPU);
+                    let mut mask = rustix::thread::CpuSet::new();
+                    mask.set(cpu);
+                    rustix::thread::sched_setaffinity(None, &mask).unwrap();
+                    assert!(rustix::thread::sched_getaffinity(None).unwrap().is_set(cpu));
+                }
+                #[cfg(not(target_os = "linux"))]
+                let _ = (index, cpus);
                 let mut previous = i64::MIN;
                 barrier.wait();
                 for _ in 0..iterations {
@@ -91,7 +116,7 @@ fn native_fixed_work() {
             .sum();
         assert_eq!(completed, iterations * readers as u64);
         println!(
-            "case={case} mode={policy} readers={readers} iterations={iterations} work_digest={completed}"
+            "case={case} mode={policy} readers={readers} worker_cpus={cpus:?} iterations={iterations} work_digest={completed}"
         );
     });
 }
