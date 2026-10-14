@@ -167,6 +167,12 @@ Three modules, all pure (no per-VM container, no I/O):
     Target membership and resulting event routes admit before signal removal.
     Call and message routes follow OTP's default-first, newest-custom-first
     session order.
+    Message snapshots admit the registry-count output bound before upgrading
+    weak destinations or retaining destination state and message programs.
+    Eligibility prepasses must preserve this admission order; the current
+    [measured alternatives](../perf/rejected/dreamvm-trace.md) trade sparse
+    capacity savings for higher populated snapshot costs.
+
 
 - `message`: the shared scalar snapshot values:
   - `snapshot_timestamp(ts_type)` samples OTP's NOW `{MS,S,US}`,

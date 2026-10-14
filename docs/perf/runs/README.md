@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Inline trace message eligibility, rejected, 2026-10-14](trace-message-inline-2026-10-14.md)
+
 - [Borrowed trace message eligibility, rejected, 2026-10-14](trace-message-borrowed-2026-10-14.md)
 
 - [Counted trace message-route reservation, rejected, 2026-10-14](trace-message-counted-2026-10-14.md)
