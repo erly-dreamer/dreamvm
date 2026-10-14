@@ -114,7 +114,8 @@ fn owned_conversion() {
                 expected = erly_etf::Term::SmallInteger(7);
                 for _ in 0..width {
                     value = builder.tuple(&[value])?;
-                    expected = erly_etf::Term::Tuple(vec![expected]);
+                    let child = std::mem::replace(&mut expected, erly_etf::Term::Nil);
+                    expected = erly_etf::Term::Tuple(vec![child]);
                 }
                 value
             }
