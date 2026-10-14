@@ -358,3 +358,111 @@ fn native_fixed_work() {
         );
     });
 }
+
+#[test]
+#[ignore = "fixed-work release scoped offset and virtual clock qualification"]
+fn scoped_fixed_work() {
+    let iterations: u64 = std::env::var("DREAM_CLOCK_ITERS").unwrap().parse().unwrap();
+    let readers: usize = std::env::var("DREAM_CLOCK_READERS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(iterations > 0 && matches!(readers, 1 | 4));
+    let policy = std::env::var("DREAM_CLOCK_MODE").unwrap();
+    let mode = match policy.as_str() {
+        "no" => TimeWarpMode::No,
+        "single" | "single-final" => TimeWarpMode::Single,
+        "multi" => TimeWarpMode::Multi,
+        _ => panic!("unknown clock policy"),
+    };
+    let case = std::env::var("DREAM_CLOCK_CASE").unwrap();
+    assert!(matches!(case.as_str(), "offset" | "frozen" | "real"));
+    let cpus: Vec<usize> = std::env::var("DREAM_CLOCK_CPUS")
+        .unwrap()
+        .split(',')
+        .map(|value| value.parse().unwrap())
+        .collect();
+    assert_eq!(cpus.len(), readers);
+    assert!(
+        cpus.iter()
+            .enumerate()
+            .all(|(index, cpu)| !cpus[..index].contains(cpu))
+    );
+    let clock = Arc::new(VmClock::new(mode).unwrap());
+    if policy == "single-final" {
+        clock
+            .admit(clock.prepare_finalize().unwrap())
+            .unwrap()
+            .commit();
+    }
+    let offset = clock.observe().unwrap().offset_ns;
+    let virtual_clock = Arc::new(crate::VirtualClock::for_vm_clock(Arc::clone(&clock)));
+    virtual_clock.freeze();
+    let frozen_mono = virtual_clock.mono_ns();
+    let barrier = Barrier::new(readers);
+    std::thread::scope(|scope| {
+        let mut threads = Vec::with_capacity(readers);
+        for index in 0..readers {
+            let clock = Arc::clone(&clock);
+            let virtual_clock = Arc::clone(&virtual_clock);
+            let barrier = &barrier;
+            let case = &case;
+            let cpus = &cpus;
+            threads.push(scope.spawn(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    let mut mask = rustix::thread::CpuSet::new();
+                    assert!(cpus[index] < rustix::thread::CpuSet::MAX_CPU);
+                    mask.set(cpus[index]);
+                    rustix::thread::sched_setaffinity(None, &mask).unwrap();
+                    assert!(
+                        rustix::thread::sched_getaffinity(None)
+                            .unwrap()
+                            .is_set(cpus[index])
+                    );
+                }
+                #[cfg(not(target_os = "linux"))]
+                panic!("worker affinity currently qualifies Linux only");
+                crate::set_vm_clock(clock);
+                if case == "frozen" {
+                    crate::set_virtual_clock(virtual_clock);
+                }
+                let mut previous = i64::MIN;
+                barrier.wait();
+                for _ in 0..iterations {
+                    if case == "offset" {
+                        let value = crate::current_vm_clock_observation()
+                            .unwrap()
+                            .unwrap()
+                            .offset_ns;
+                        assert_eq!(black_box(value), offset);
+                    } else {
+                        let observation = crate::current_vm_clock_observation().unwrap().unwrap();
+                        assert_eq!(observation.offset_ns, offset);
+                        assert_eq!(
+                            observation.system_ns,
+                            observation.monotonic_ns.checked_add(offset).unwrap()
+                        );
+                        assert!(observation.monotonic_ns >= previous);
+                        previous = observation.monotonic_ns;
+                        if case == "frozen" {
+                            assert_eq!(observation.monotonic_ns, frozen_mono);
+                        }
+                        black_box(observation);
+                    }
+                }
+                crate::clear_virtual_clock();
+                crate::restore_vm_clock(None);
+                iterations
+            }));
+        }
+        let completed: u64 = threads
+            .into_iter()
+            .map(|thread| thread.join().unwrap())
+            .sum();
+        assert_eq!(completed, iterations * readers as u64);
+        println!(
+            "case={case} mode={policy} readers={readers} iterations={iterations} work_digest={completed}"
+        );
+    });
+}
