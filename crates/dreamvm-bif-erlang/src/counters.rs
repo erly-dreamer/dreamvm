@@ -50,7 +50,7 @@
 use std::any::Any;
 use std::collections::{HashMap, TryReserveError};
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use dreamvm_bif_traits::{
     BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, NativeCallInstallRejection,
@@ -58,6 +58,13 @@ use dreamvm_bif_traits::{
 };
 use dreamvm_term::{LocalRefIdentityKey, MagicPayload, MagicReferenceRecovery, Ref};
 use erly_symbols::Atom;
+
+// Reuse the immutable fixed return identity instead of allocating its name
+// for every mutation. This contains no VM or counter resource state.
+fn ok_atom() -> Atom {
+    static OK: OnceLock<Atom> = OnceLock::new();
+    OK.get_or_init(|| Atom::known("ok")).clone()
+}
 
 #[cfg(feature = "test-observability")]
 thread_local! {
@@ -711,7 +718,7 @@ pub fn try_dispatch_prepared_counters_add_effect<'call, 'scope>(
         None
     };
 
-    let outcome = match call.return_prepared_atom(args, Atom::known("ok")) {
+    let outcome = match call.return_prepared_atom(args, ok_atom()) {
         Ok(outcome) => outcome,
         Err(_) => {
             return PreparedCountersAddAttempt::StagedFailure(selected_exception(
@@ -877,7 +884,7 @@ pub fn bif_counters_add_selected<'call>(
     match with_selected_counters(args, |backend, counters| {
         let index = cell_index_arg(index, counters.cells.len())?;
         let outcome = call
-            .return_prepared_atom(args, Atom::known("ok"))
+            .return_prepared_atom(args, ok_atom())
             .map_err(|_| ArgumentRejection::Invariant)?;
         apply_counter_add(counters, index, delta, backend);
         Ok(outcome)
@@ -918,7 +925,7 @@ pub fn bif_counters_sub_selected<'call>(
     match with_selected_counters(args, |backend, counters| {
         let index = cell_index_arg(index, counters.cells.len())?;
         let outcome = call
-            .return_prepared_atom(args, Atom::known("ok"))
+            .return_prepared_atom(args, ok_atom())
             .map_err(|_| ArgumentRejection::Invariant)?;
         counters.cells[index].fetch_add(delta, backend.ordering());
         Ok(outcome)
@@ -952,7 +959,7 @@ pub fn bif_counters_put_selected<'call>(
     match with_selected_counters(args, |backend, counters| {
         let index = cell_index_arg(index, counters.cells.len())?;
         let outcome = call
-            .return_prepared_atom(args, Atom::known("ok"))
+            .return_prepared_atom(args, ok_atom())
             .map_err(|_| ArgumentRejection::Invariant)?;
         counters.cells[index].store(value, backend.ordering());
         Ok(outcome)

@@ -3084,6 +3084,8 @@ operands use the existing validation and counter implementation; rejection
 keeps ordinary exception publication. It creates no independent resource
 owner, counter kernel or alternative process heap. Focused spike evidence
 does not qualify all trace, reload, collection or scheduler fairness cases.
+The prepared result must resolve to the canonical registry's `ok` atom; the
+loan clones that existing identity without allocating a new atom name.
 
 The integer loan keeps its direct ProcessTermScope path. Term control also has
 a context-backed carrier that accepts the slot's original ProcessBifCtx only

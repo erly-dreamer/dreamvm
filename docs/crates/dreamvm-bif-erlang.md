@@ -58,6 +58,11 @@ absent module before resolving its function and activated atom names. Present
 modules retain the exact MFA, wrapper and visibility checks; table extensions
 are observed directly without an additional cache.
 
+Counter mutations clone one immutable fixed `ok` identity after its first
+construction, rather than allocating an atom name for every update. That
+identity contains no VM, counter allocation or term ownership. Fixed-result
+admission, canonical argument validation and the update remain unchanged.
+
 Selected trace-info readback admits session-pin storage before upgrading any
 custom handle. Every successful upgrade remains in the original stateless
 retirement cohort through the registry snapshot, then retires after its

@@ -2605,7 +2605,19 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         if reductions <= cost {
             return Ok(None);
         }
-        let atom = erly_symbols::Atom::known("ok");
+        let proof = dreamvm_term::execution_word_proof();
+        let dreamvm_term::DecodedExecutionWord::Atom(index) = proof
+            .classify_raw(proof.execution_bits(result))
+            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+        else {
+            return Err(NativeLocalCallEntryRefusal::Slot);
+        };
+        let atom = dreamvm_term::atom_registry::resolve(index)
+            .filter(|entry| entry.name() == "ok")
+            .ok_or(NativeLocalCallEntryRefusal::Slot)?
+            .atom_index()
+            .atom()
+            .clone();
         let mut remaining = reductions;
         let mut incident = None;
         let mut retirement = Vec::new();
