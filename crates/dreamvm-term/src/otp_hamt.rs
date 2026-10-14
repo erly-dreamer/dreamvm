@@ -2564,13 +2564,21 @@ impl CollisionSequencePrepareControl for RemovePrepareControl {
 
 #[derive(Default)]
 struct BulkPrepareControl {
+    #[cfg(test)]
     next_reserve: usize,
+    #[cfg(test)]
     fail_reserve: Option<usize>,
+    #[cfg(test)]
     strict_sort_comparisons: usize,
+    #[cfg(test)]
     route_sort_comparisons: usize,
+    #[cfg(test)]
     strict_validation_visits: usize,
+    #[cfg(test)]
     hamt_validation_visits: usize,
+    #[cfg(test)]
     topology_visits: usize,
+    #[cfg(test)]
     topology_emission_visits: usize,
     #[cfg(test)]
     commit_visits: usize,
@@ -2598,13 +2606,16 @@ impl BulkPrepareControl {
         len: usize,
         stage: &'static str,
     ) -> Result<Vec<T>, OtpHamtError<E>> {
-        let ordinal = self.next_reserve;
-        self.next_reserve = self
-            .next_reserve
-            .checked_add(1)
-            .ok_or(OtpHamtError::Invariant("bulk reserve ordinal overflow"))?;
-        if self.fail_reserve == Some(ordinal) {
-            return Err(OtpHamtError::Storage(stage));
+        #[cfg(test)]
+        {
+            let ordinal = self.next_reserve;
+            self.next_reserve = self
+                .next_reserve
+                .checked_add(1)
+                .ok_or(OtpHamtError::Invariant("bulk reserve ordinal overflow"))?;
+            if self.fail_reserve == Some(ordinal) {
+                return Err(OtpHamtError::Storage(stage));
+            }
         }
         exact_vec(len, stage)
     }
@@ -5176,19 +5187,21 @@ fn validate_bulk_strict_rows<K, V, B>(
     strict_indices: &[usize],
     semantics: &B,
     workspace: &mut B::Workspace,
-    control: &mut BulkPrepareControl,
+    _control: &mut BulkPrepareControl,
 ) -> Result<(), OtpHamtError<B::Error>>
 where
     B: BulkKeySemantics<K>,
 {
     for pair in strict_indices.windows(2) {
-        control.strict_validation_visits =
-            control
+        #[cfg(test)]
+        {
+            _control.strict_validation_visits = _control
                 .strict_validation_visits
                 .checked_add(1)
                 .ok_or(OtpHamtError::Invariant(
                     "bulk strict-validation counter overflow",
                 ))?;
+        }
         let left = &rows[pair[0]];
         let right = &rows[pair[1]];
         let order = semantics
@@ -5232,7 +5245,7 @@ fn validate_bulk_hamt_rows<K, V, B>(
     route_indices: &[usize],
     semantics: &B,
     workspace: &mut B::Workspace,
-    control: &mut BulkPrepareControl,
+    _control: &mut BulkPrepareControl,
 ) -> Result<(), OtpHamtError<B::Error>>
 where
     B: BulkKeySemantics<K>,
@@ -5243,13 +5256,15 @@ where
         if left.hash() != right.hash() {
             continue;
         }
-        control.hamt_validation_visits =
-            control
+        #[cfg(test)]
+        {
+            _control.hamt_validation_visits = _control
                 .hamt_validation_visits
                 .checked_add(1)
                 .ok_or(OtpHamtError::Invariant(
                     "bulk HAMT-validation counter overflow",
                 ))?;
+        }
         let forward = semantics
             .compare(left.key(), right.key(), workspace)
             .map_err(OtpHamtError::Semantic)?;
@@ -5314,7 +5329,7 @@ struct PreparedBulkCollisionSequence<K, V> {
 }
 
 impl<K, V> PreparedBulkCollisionSequence<K, V> {
-    fn prepare<E>(len: usize, control: &mut BulkPrepareControl) -> Result<Self, OtpHamtError<E>> {
+    fn prepare<E>(len: usize, _control: &mut BulkPrepareControl) -> Result<Self, OtpHamtError<E>> {
         if len < 2 {
             return Err(OtpHamtError::Invariant(
                 "bulk collision sequence requires at least two entries",
@@ -5328,14 +5343,14 @@ impl<K, V> PreparedBulkCollisionSequence<K, V> {
                 "bulk collision leaf partition is underfull",
             ));
         }
-        let mut leaf_groups = control.reserve(leaf_count, "bulk collision leaf groups")?;
+        let mut leaf_groups = _control.reserve(leaf_count, "bulk collision leaf groups")?;
         for group in 0..leaf_count {
-            leaf_groups.push(control.reserve(
+            leaf_groups.push(_control.reserve(
                 leaf_base + usize::from(group < leaf_remainder),
                 "bulk collision leaf entries",
             )?);
         }
-        let leaf_nodes = control.reserve(leaf_count, "bulk collision leaf nodes")?;
+        let leaf_nodes = _control.reserve(leaf_count, "bulk collision leaf nodes")?;
 
         let mut level_counts = [0usize; COLLISION_SEQUENCE_STACK_CAPACITY];
         let mut level_count = 0;
@@ -5351,7 +5366,7 @@ impl<K, V> PreparedBulkCollisionSequence<K, V> {
             level_count += 1;
             child_count = parent_count;
         }
-        let mut branch_levels = control.reserve(level_count, "bulk collision branch levels")?;
+        let mut branch_levels = _control.reserve(level_count, "bulk collision branch levels")?;
         for child_count in level_counts.into_iter().take(level_count) {
             let group_count = child_count.div_ceil(COLLISION_SEQUENCE_FANOUT);
             let base = child_count / group_count;
@@ -5361,16 +5376,16 @@ impl<K, V> PreparedBulkCollisionSequence<K, V> {
                     "bulk collision branch partition is underfull",
                 ));
             }
-            let mut groups = control.reserve(group_count, "bulk collision branch groups")?;
+            let mut groups = _control.reserve(group_count, "bulk collision branch groups")?;
             for group in 0..group_count {
-                groups.push(control.reserve(
+                groups.push(_control.reserve(
                     base + usize::from(group < remainder),
                     "bulk collision branch children",
                 )?);
             }
             branch_levels.push(PreparedBulkCollisionSequenceLevel {
                 groups,
-                nodes: control.reserve(group_count, "bulk collision branch nodes")?,
+                nodes: _control.reserve(group_count, "bulk collision branch nodes")?,
             });
         }
         Ok(Self {
@@ -5472,15 +5487,18 @@ fn count_bulk_child_nodes<K, V, E>(
     start: usize,
     end: usize,
     depth: usize,
-    control: &mut BulkPrepareControl,
+    _control: &mut BulkPrepareControl,
 ) -> Result<usize, OtpHamtError<E>> {
-    control.topology_visits =
-        control
-            .topology_visits
-            .checked_add(end - start)
-            .ok_or(OtpHamtError::Invariant(
-                "bulk topology visit counter overflow",
-            ))?;
+    #[cfg(test)]
+    {
+        _control.topology_visits =
+            _control
+                .topology_visits
+                .checked_add(end - start)
+                .ok_or(OtpHamtError::Invariant(
+                    "bulk topology visit counter overflow",
+                ))?;
+    }
     if end - start == 1 {
         return Ok(0);
     }
@@ -5505,7 +5523,7 @@ fn count_bulk_child_nodes<K, V, E>(
                 cursor,
                 group_end,
                 depth + 1,
-                control,
+                _control,
             )?)
             .ok_or(OtpHamtError::Invariant("bulk plan node count overflow"))?;
         cursor = group_end;
@@ -5516,18 +5534,21 @@ fn count_bulk_child_nodes<K, V, E>(
 fn count_bulk_plan_nodes<K, V, E>(
     rows: &[PreplannedRow<K, V>],
     route_indices: &[usize],
-    control: &mut BulkPrepareControl,
+    _control: &mut BulkPrepareControl,
 ) -> Result<usize, OtpHamtError<E>> {
     if rows.is_empty() {
         return Ok(0);
     }
-    control.topology_visits =
-        control
-            .topology_visits
-            .checked_add(rows.len())
-            .ok_or(OtpHamtError::Invariant(
-                "bulk head topology visit counter overflow",
-            ))?;
+    #[cfg(test)]
+    {
+        _control.topology_visits =
+            _control
+                .topology_visits
+                .checked_add(rows.len())
+                .ok_or(OtpHamtError::Invariant(
+                    "bulk head topology visit counter overflow",
+                ))?;
+    }
     let mut count = 1_usize;
     let mut cursor = 0;
     while cursor < route_indices.len() {
@@ -5539,7 +5560,7 @@ fn count_bulk_plan_nodes<K, V, E>(
                 cursor,
                 end,
                 1,
-                control,
+                _control,
             )?)
             .ok_or(OtpHamtError::Invariant("bulk head plan count overflow"))?;
         cursor = end;
@@ -5556,12 +5577,15 @@ fn emit_bulk_child<K, V, E>(
     plans: &mut Vec<BulkPlanNode<K, V>>,
     control: &mut BulkPrepareControl,
 ) -> Result<BulkChildSource, OtpHamtError<E>> {
-    control.topology_emission_visits = control
-        .topology_emission_visits
-        .checked_add(end - start)
-        .ok_or(OtpHamtError::Invariant(
-            "bulk topology emission counter overflow",
-        ))?;
+    #[cfg(test)]
+    {
+        control.topology_emission_visits = control
+            .topology_emission_visits
+            .checked_add(end - start)
+            .ok_or(OtpHamtError::Invariant(
+                "bulk topology emission counter overflow",
+            ))?;
+    }
     if end - start == 1 {
         return Ok(BulkChildSource::Entry(route_indices[start]));
     }
@@ -5622,12 +5646,15 @@ fn emit_bulk_plan<K, V, E>(
     if rows.is_empty() {
         return Ok(());
     }
-    control.topology_emission_visits = control
-        .topology_emission_visits
-        .checked_add(route_indices.len())
-        .ok_or(OtpHamtError::Invariant(
-            "bulk head topology emission counter overflow",
-        ))?;
+    #[cfg(test)]
+    {
+        control.topology_emission_visits = control
+            .topology_emission_visits
+            .checked_add(route_indices.len())
+            .ok_or(OtpHamtError::Invariant(
+                "bulk head topology emission counter overflow",
+            ))?;
+    }
     let mut bitmap = 0_u16;
     let mut sources = BulkChildSources::new();
     let mut cursor = 0;
@@ -5841,13 +5868,15 @@ where
     let mut scratch = control.reserve(len, "bulk merge scratch")?;
     scratch.resize(len, 0);
     stable_merge_sort_indices(&mut indices, &mut scratch, |left, right| {
-        control.strict_sort_comparisons =
-            control
+        #[cfg(test)]
+        {
+            control.strict_sort_comparisons = control
                 .strict_sort_comparisons
                 .checked_add(1)
                 .ok_or(OtpHamtError::Invariant(
                     "bulk strict-sort comparison counter overflow",
                 ))?;
+        }
         semantics
             .strict_total_compare(rows[left].key(), rows[right].key(), workspace)
             .map_err(OtpHamtError::Semantic)
@@ -5860,13 +5889,16 @@ where
     }
     let mut route_scratch = indices;
     stable_merge_sort_indices(&mut route_indices, &mut route_scratch, |left, right| {
-        control.route_sort_comparisons =
-            control
-                .route_sort_comparisons
-                .checked_add(1)
-                .ok_or(OtpHamtError::Invariant(
-                    "bulk route-sort comparison counter overflow",
-                ))?;
+        #[cfg(test)]
+        {
+            control.route_sort_comparisons =
+                control
+                    .route_sort_comparisons
+                    .checked_add(1)
+                    .ok_or(OtpHamtError::Invariant(
+                        "bulk route-sort comparison counter overflow",
+                    ))?;
+        }
         Ok(nibble_reversed_route(rows[left].hash())
             .cmp(&nibble_reversed_route(rows[right].hash()))
             .then_with(|| left.cmp(&right)))

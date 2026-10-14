@@ -1,5 +1,10 @@
 # `dreamvm-term`
 
+Bulk HAMT preparation keeps work evidence and injected reservation ordinals
+only in tests. Ordinary preparation retains exact fallible reservations,
+semantic comparisons and checked node counts without evidence-counter overflow
+gates.
+
 Fragment manifest joining advances by each sealed object's checked span,
 including skipped families. Exact starts, boxed payload shape and cons bounds
 remain qualified in segment order; tuple fields and numeric payload interiors
