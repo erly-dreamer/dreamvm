@@ -146,8 +146,8 @@ let worker = node.spawn_process_blocking(spec)?;
 
 Mailbox receive is an ordinary await and does not occupy the VM scheduler.
 Use `AsyncCtx::call` for a typed service request under the original process;
-use `Node::call` for an externally initiated request. `AsyncCtx::recv_timeout` adds a
-deadline selected by the resident mailbox owner. `probe().await` inspects
+use `Node::call` for an externally initiated request. `AsyncCtx::recv_timeout`
+adds a deadline selected by the resident mailbox owner. `probe().await` inspects
 eligible queued work without waiting for another arrival. Both can take several
 bounded owner turns to detach a large message.
 

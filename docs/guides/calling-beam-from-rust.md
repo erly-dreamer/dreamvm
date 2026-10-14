@@ -189,12 +189,15 @@ action without a call reply.
 For raw services, cast, info and continue callbacks return `raw::Action<State>`.
 An apply continuation consumes and returns their state. `Action::ContinueWith`
 chains another continue callback before the next mailbox message; it keeps that
-ordering even when the current callback suspends for BEAM. State factories do
-not receive a process context. Use the typed `started` callback or a raw init
-continue instruction for work that requires the admitted service pid.
+ordering even when the current callback suspends for BEAM. Synchronous state
+factories receive no process context. A `typed_async` factory borrows an
+exclusive `ServiceInitContext`, so it can call BEAM or another service before
+returning state. Returning state completes initialization; the borrowed context
+cannot be retained in that state. The typed `started` callback and raw init
+continue instruction run after initialization.
 
-A service apply uses the ordinary target-loading and owned-result rules above. Caller
-timeout or cancellation closes the caller's reply alias without interrupting
+A service apply uses the ordinary target-loading and owned-result rules above.
+Caller timeout or cancellation closes the caller's reply alias without interrupting
 the service operation. Service exit or VM shutdown cancels it. Deferred reply
 work remains a separate choice that allows the service to handle more messages
 while the deferred future runs.
