@@ -6209,7 +6209,10 @@ impl<P: SchedulingPolicy> Task<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<TaskOwnerTransferStorage<P>, TaskHolderRefusal> {
-        assert!(self.rust_apply_parent.is_none(), "native apply custody stays in its original resident");
+        assert!(
+            self.rust_apply_parent.is_none(),
+            "native apply custody stays in its original resident"
+        );
         let interp = self.interp.prepare_owner_transfer_storage(scope, lease)?;
         let workspace = self
             .lexical_semantic_workspace
@@ -6246,7 +6249,10 @@ impl<P: SchedulingPolicy> Task<P> {
         self,
         storage: TaskOwnerTransferStorage<P>,
     ) -> (TaskOwnerTransfer<P>, TaskOwnerRollbackStorage<P>) {
-        assert!(self.rust_apply_parent.is_none(), "only a transferable ordinary Task enters the owner flight");
+        assert!(
+            self.rust_apply_parent.is_none(),
+            "only a transferable ordinary Task enters the owner flight"
+        );
         let Self {
             interp,
             lexical_semantic_workspace,
