@@ -5,7 +5,7 @@ use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 use std::path::Path;
 use std::time::Duration;
 
-use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
+use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, GenServer};
 use dreamvm_host_runtime::{ServiceSpec, ShutdownOutcome, VmConfig};
 use dreamvm_messaging::Request;
 use dreamvm_nif::{Decode, Encode};
@@ -86,12 +86,12 @@ impl GenServer for ProbeServer {
         }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 

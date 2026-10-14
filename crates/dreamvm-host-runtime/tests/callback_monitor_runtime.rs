@@ -8,7 +8,7 @@
 use std::time::Duration;
 
 use dreamvm_host_runtime::raw_gen_server::{
-    Call, CallReply, CastReply, Context, ContinueReply, EffectError, GenServer, InfoReply,
+    Action, Call, CallReply, Context, EffectError, GenServer,
 };
 use dreamvm_host_runtime::{
     CallError, HandleCall, NoMessage, ProcessHandle, ServiceContext, ServiceSpec, ShutdownOutcome,
@@ -150,7 +150,7 @@ impl TypedGenServer for TypedMonitorService {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn started(&mut self, context: &mut ServiceContext<'_>) -> TypedAction {
+    fn started(&mut self, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
         match context.monitor(self.target.clone()) {
             Ok(monitor) => {
                 if matches!(self.mode, MonitorMode::Demonitor) {
@@ -175,7 +175,7 @@ impl TypedGenServer for TypedMonitorService {
         &mut self,
         message: OwnedTerm,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedAction {
+    ) -> TypedAction<Self> {
         let tag = decode_owned::<Atom>(child(&message, 0).expect("callback info tag"));
         if tag.as_str() == "DOWN" {
             self.down = Some(decode_down(message).expect("exact DOWN shape"));
@@ -256,7 +256,7 @@ impl GenServer for RawMonitorService {
         mut state: Self::State,
         _message: EtfTerm,
         context: &mut Context<'_>,
-    ) -> ContinueReply<Self::State> {
+    ) -> Action<Self::State> {
         match context.monitor(state.target.clone()) {
             Ok(monitor) => {
                 if matches!(state.mode, MonitorMode::Demonitor) {
@@ -274,7 +274,7 @@ impl GenServer for RawMonitorService {
         context
             .send_self(EtfTerm::Atom(atom("callback_ready")))
             .expect("service VM accepts ordered ready message");
-        ContinueReply::NoReply { state }
+        Action::Continue { state }
     }
 
     fn handle_call(
@@ -307,15 +307,15 @@ impl GenServer for RawMonitorService {
         state: Self::State,
         _message: EtfTerm,
         _context: &mut Context<'_>,
-    ) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    ) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
     fn handle_info(
         mut state: Self::State,
         message: EtfTerm,
         _context: &mut Context<'_>,
-    ) -> InfoReply<Self::State> {
+    ) -> Action<Self::State> {
         if matches!(&message, EtfTerm::Atom(value) if value.as_str() == "callback_ready") {
             state.ready = true;
         } else if matches!(
@@ -326,7 +326,7 @@ impl GenServer for RawMonitorService {
         ) {
             state.down = Some(message);
         }
-        InfoReply::Continue { state }
+        Action::Continue { state }
     }
 }
 

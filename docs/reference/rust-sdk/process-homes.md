@@ -83,9 +83,20 @@ local or external fun; initial BEAM targets require loaded code, while builtin
 funs need no loaded OTP wrapper. A native-only build reports `Unavailable` to
 the continuation.
 
-Raw `CallReply<State>` provides the same actions with a consuming state
-continuation. Capture the original `Call` or `ReplyTo` to answer it after BEAM
-returns. These actions keep one callback active; ordinary deferred replies
+Startup, cast, info and foreign-message callbacks return
+`TypedAction<Self>`. Its apply constructors use the same state and fresh-context
+contract without promising a call reply. A continuation can return
+`TypedAction::Continue`, arm a timeout, hibernate, stop or apply again.
+
+Raw calls use `CallReply<State>` with a consuming state continuation. Capture
+the original `Call` or `ReplyTo` to answer it after BEAM returns. Raw cast, info
+and continue callbacks return one `raw::Action<State>` with the same apply
+constructors. `Action::ContinueWith` invokes the next continue callback before
+receiving another mailbox message, including after suspended BEAM work.
+State factories remain separate from these callbacks; they receive no process
+context. The typed `started` callback runs after the service identity is bound.
+
+These actions keep one callback active; ordinary deferred replies
 continue to let other callbacks run. A caller timeout expires its reply alias
 and leaves the service's operation running. Stopping the service cancels the
 active operation. See the [embedded rules](../../../examples/embedded-rules/)

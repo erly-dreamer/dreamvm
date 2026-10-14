@@ -16,9 +16,7 @@ use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
 use dreamvm_bif_erlang::BifTable;
 use dreamvm_host_runtime::CallError;
-use dreamvm_host_runtime::raw_gen_server::{
-    Call, CallReply, CastReply, GenServer, Hibernate, InfoReply,
-};
+use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, GenServer, Hibernate};
 use dreamvm_host_runtime::{
     Child, HandleCall, HibernateAfter, NoMessage, PendingWorkLimit, PendingWorkLimits, RestartType,
     SchedulerRuntime, ServiceSpec, ServiceStart, SpawnError, SpecError, SupervisorChildStartError,
@@ -125,20 +123,12 @@ impl GenServer for UnadmittedReply {
         call.reply(EtfTerm::Atom(atom("reply_atom_beyond_cap")), state)
     }
 
-    fn handle_cast(
-        state: Self::State,
-        _message: EtfTerm,
-        _: &mut Ctx<'_>,
-    ) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(
-        state: Self::State,
-        _message: EtfTerm,
-        _: &mut Ctx<'_>,
-    ) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -159,20 +149,12 @@ impl GenServer for RawService {
         )
     }
 
-    fn handle_cast(
-        state: Self::State,
-        _message: EtfTerm,
-        _: &mut Ctx<'_>,
-    ) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(
-        state: Self::State,
-        _message: EtfTerm,
-        _: &mut Ctx<'_>,
-    ) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 

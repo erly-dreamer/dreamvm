@@ -27,15 +27,9 @@ use dreamvm_sched::{
 
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef};
 use erly_etf::Term as EtfTerm;
-use erly_genserver_core::{
-    ApplyResult, ContinueApply, GenServer, GenServerError, Timeout, apply_outcome,
-    dispatch_continue, dispatch_event,
-};
+use erly_genserver_core::{GenServer, GenServerError, Timeout};
 
-use erly_node_substrate::GenCallTag;
-use erly_node_substrate::{
-    GenCallEnvelope, NodeSubstrate, SubstrateEvent, TimerError, classify_system_message,
-};
+use erly_node_substrate::{GenCallEnvelope, NodeSubstrate, TimerError, classify_system_message};
 use erly_symbols::Atom;
 use futures_util::FutureExt;
 use tokio::runtime::Handle;
@@ -650,7 +644,7 @@ pub(crate) trait HostedDriver: Send + 'static {
         pid: &DreamPid,
         state: Self::State,
         cont: EtfTerm,
-    ) -> ContinueControl<Self::State>;
+    ) -> impl Future<Output = ContinueControl<Self::State>> + Send;
 
     fn serve_one_owned(
         tx: &mut DreamSubstrateTx,
@@ -703,140 +697,6 @@ struct FacadeDormant<G: raw::Hibernate> {
 
 struct FacadeAdapter<G>(PhantomData<G>);
 
-fn map_continue_reply<G: RawGenServer>(
-    reply: raw::ContinueReply<G::State>,
-    reply_router: raw::ReplyRouter,
-) -> erly_genserver_core::ContinueReply<FacadeState<G>> {
-    use erly_genserver_core::ContinueReply;
-    match reply {
-        ContinueReply::NoReply { state } => ContinueReply::NoReply {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-        ContinueReply::NoReplyTimeout { state, after_ms } => ContinueReply::NoReplyTimeout {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-            after_ms,
-        },
-        ContinueReply::Hibernate { state } => ContinueReply::Hibernate {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-        ContinueReply::Continue { state, cont } => ContinueReply::Continue {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-            cont,
-        },
-        ContinueReply::Stop { reason, state } => ContinueReply::Stop {
-            reason,
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-    }
-}
-
-fn map_cast_reply<G: RawGenServer>(
-    reply: raw::CastReply<G::State>,
-    reply_router: raw::ReplyRouter,
-) -> erly_genserver_core::CastReply<FacadeState<G>> {
-    use erly_genserver_core::CastReply;
-    match reply {
-        CastReply::Continue { state } => CastReply::Continue {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-        CastReply::ContinueTimeout { state, after_ms } => CastReply::ContinueTimeout {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-            after_ms,
-        },
-        CastReply::Hibernate { state } => CastReply::Hibernate {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-        CastReply::Stop { reason, state } => CastReply::Stop {
-            reason,
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-    }
-}
-
-fn map_info_reply<G: RawGenServer>(
-    reply: raw::InfoReply<G::State>,
-    reply_router: raw::ReplyRouter,
-) -> erly_genserver_core::InfoReply<FacadeState<G>> {
-    use erly_genserver_core::InfoReply;
-    match reply {
-        InfoReply::Continue { state } => InfoReply::Continue {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-        InfoReply::ContinueTimeout { state, after_ms } => InfoReply::ContinueTimeout {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-            after_ms,
-        },
-        InfoReply::Hibernate { state } => InfoReply::Hibernate {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-        InfoReply::Stop { reason, state } => InfoReply::Stop {
-            reason,
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-    }
-}
-
-fn map_sys_reply<G: RawGenServer>(
-    reply: raw::SysReply<G::State>,
-    reply_router: raw::ReplyRouter,
-) -> erly_genserver_core::SysReply<FacadeState<G>> {
-    use erly_genserver_core::SysReply;
-    match reply {
-        SysReply::Reply { reply_term, state } => SysReply::Reply {
-            reply_term,
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-        SysReply::Ignore { state } => SysReply::Ignore {
-            state: FacadeState {
-                inner: state,
-                reply_router,
-            },
-        },
-    }
-}
-
 impl<G: RawGenServer> GenServer for FacadeAdapter<G> {
     type State = FacadeState<G>;
 
@@ -852,55 +712,25 @@ impl<G: RawGenServer> GenServer for FacadeAdapter<G> {
         G::init_continue(&state.inner)
     }
 
-    fn handle_continue(
-        state: Self::State,
-        msg: EtfTerm,
-    ) -> erly_genserver_core::ContinueReply<Self::State> {
-        let reply = {
-            let mut context = raw::Context::new(&state.reply_router);
-            G::handle_continue(state.inner, msg, &mut context)
-        };
-        map_continue_reply(reply, state.reply_router)
-    }
-
     fn handle_call(
         _state: Self::State,
         _envelope: GenCallEnvelope,
     ) -> erly_genserver_core::CallReply<Self::State> {
-        unreachable!("facade calls are decoded before the erly adapter")
+        unreachable!("raw callbacks run through the owned service driver")
     }
 
     fn handle_cast(
-        state: Self::State,
-        msg: EtfTerm,
+        _state: Self::State,
+        _msg: EtfTerm,
     ) -> erly_genserver_core::CastReply<Self::State> {
-        let reply = {
-            let mut context = raw::Context::new(&state.reply_router);
-            G::handle_cast(state.inner, msg, &mut context)
-        };
-        map_cast_reply(reply, state.reply_router)
+        unreachable!("raw callbacks run through the owned service driver")
     }
 
     fn handle_info(
-        state: Self::State,
-        msg: EtfTerm,
+        _state: Self::State,
+        _msg: EtfTerm,
     ) -> erly_genserver_core::InfoReply<Self::State> {
-        let reply = {
-            let mut context = raw::Context::new(&state.reply_router);
-            G::handle_info(state.inner, msg, &mut context)
-        };
-        map_info_reply(reply, state.reply_router)
-    }
-
-    fn handle_sys(
-        state: Self::State,
-        message: erly_genserver_core::SystemMessage,
-    ) -> erly_genserver_core::SysReply<Self::State> {
-        let reply = {
-            let mut context = raw::Context::new(&state.reply_router);
-            G::handle_sys(state.inner, message, &mut context)
-        };
-        map_sys_reply(reply, state.reply_router)
+        unreachable!("raw callbacks run through the owned service driver")
     }
 
     fn trap_exit() -> bool {
@@ -963,14 +793,24 @@ impl<G: RawGenServer> HostedDriver for FacadeDriver<G> {
         Served::Continue(state)
     }
 
-    fn run_continue(
+    async fn run_continue(
         tx: &mut DreamSubstrateTx,
         timer: &mut ReceiveTimeout,
         pid: &DreamPid,
         state: Self::State,
         cont: EtfTerm,
     ) -> ContinueControl<Self::State> {
-        run_continue_chain::<FacadeAdapter<G>>(tx, timer, pid, state, cont)
+        settle_facade_action::<G>(
+            tx,
+            timer,
+            pid,
+            state.reply_router,
+            raw::Action::ContinueWith {
+                state: state.inner,
+                cont,
+            },
+        )
+        .await
     }
 
     async fn serve_one_owned(
@@ -1811,43 +1651,9 @@ pub(crate) enum ContinueControl<S> {
     Stop { reason: EtfTerm, state: S },
 }
 
-/// Run a continue chain to a settled state, arming a receive-timeout if the
-/// final continue requested one -- OTP's handle_continue ordering: the whole
-/// chain runs before the next mailbox message.
-fn run_continue_chain<G: GenServer>(
-    tx: &mut DreamSubstrateTx,
-    timer: &mut ReceiveTimeout,
-    pid: &DreamPid,
-    mut state: G::State,
-    mut cont: EtfTerm,
-) -> ContinueControl<G::State> {
-    loop {
-        match dispatch_continue::<G>(state, cont) {
-            ContinueApply::Done { state } => return ContinueControl::Continue(state),
-            ContinueApply::Timeout { state, after_ms } => {
-                return match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
-                    ReceiveTimeoutArm::Armed => ContinueControl::Continue(state),
-                    ReceiveTimeoutArm::SubstrateClosed => ContinueControl::SubstrateClosed(state),
-                };
-            }
-            ContinueApply::Hibernate { state } => return ContinueControl::Hibernate(state),
-            ContinueApply::Chain {
-                state: next,
-                cont: next_cont,
-            } => {
-                state = next;
-                cont = next_cont;
-            }
-            ContinueApply::Stop { reason, state } => {
-                return ContinueControl::Stop { reason, state };
-            }
-        }
-    }
-}
-
 /// The tokio drive loop for a hosted gen_server: owns the substrate + callback
 /// state + receive-timeout tracker, and threads each inbound mailbox term
-/// through the substrate-neutral [`dispatch_event`] + [`apply_outcome`] from
+/// through the selected resident mailbox and owned callback actions from
 /// `erly-genserver-core` (the same surface `run_drive_loop` drives over a
 /// concrete `Node`; waiting uses the shared resident receive endpoint).
 ///
@@ -1950,7 +1756,7 @@ async fn drive_inner<D: HostedDriver>(
     // OTP `{ok, State, {continue, C}}`: run the init continue chain BEFORE
     // arming the init timeout and BEFORE the first mailbox message.
     if let Some(cont) = init_continue {
-        match D::run_continue(&mut tx, &mut timer, &pid, state, cont) {
+        match D::run_continue(&mut tx, &mut timer, &pid, state, cont).await {
             ContinueControl::Continue(next) => state = next,
             // The plain host has no dormant representation. Its task still
             // parks on the same resident receive as a hibernated server.
@@ -2061,7 +1867,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
         Served::Stopped => return,
     };
     if let Some(cont) = init_continue {
-        match D::run_continue(&mut tx, &mut timer, &pid, state, cont) {
+        match D::run_continue(&mut tx, &mut timer, &pid, state, cont).await {
             ContinueControl::Continue(next) => state = next,
             ContinueControl::Hibernate(next) => {
                 state = next;
@@ -2246,8 +2052,20 @@ async fn serve_one_facade_owned<G: RawGenServer>(
         OpenGenServerDelivery::Cast(msg) => {
             let msg = dreamvm_etf::owned_to_etf(msg)
                 .expect("a classified selected cast payload is valid ETF");
-            apply_selected_facade_event::<G>(tx, timer, pid, state, SubstrateEvent::Cast { msg })
-                .await
+            let action = {
+                let mut context = raw::Context::new(&state.reply_router);
+                G::handle_cast(state.inner, msg, &mut context)
+            };
+            apply_selected_facade_action::<G>(tx, timer, pid, state.reply_router, action).await
+        }
+        OpenGenServerDelivery::Info(msg) => {
+            let msg = dreamvm_etf::owned_to_etf(msg)
+                .expect("a classified selected info payload is valid ETF");
+            let action = {
+                let mut context = raw::Context::new(&state.reply_router);
+                G::handle_info(state.inner, msg, &mut context)
+            };
+            apply_selected_facade_action::<G>(tx, timer, pid, state.reply_router, action).await
         }
         OpenGenServerDelivery::System {
             request,
@@ -2258,37 +2076,40 @@ async fn serve_one_facade_owned<G: RawGenServer>(
                 .expect("a classified selected system payload is valid ETF");
             let message = classify_system_message(request);
             drop(source);
-            let (from_pid, reply_ref, reply_tag, alias) = from
-                .into_unscoped_wire_parts()
-                .expect("host-task reply capabilities are unscoped");
-            let tag = if alias {
-                GenCallTag::Alias {
-                    alias_ref: reply_ref.to_erly(),
-                    reply_tag: dreamvm_etf::owned_to_etf(reply_tag)
-                        .expect("a classified selected reply tag is valid ETF"),
-                }
-            } else {
-                drop(reply_tag);
-                GenCallTag::Mref(reply_ref.to_erly())
+            let reply = {
+                let mut context = raw::Context::new(&state.reply_router);
+                G::handle_sys(state.inner, message, &mut context)
             };
-            apply_selected_facade_event::<G>(
-                tx,
-                timer,
-                pid,
-                state,
-                SubstrateEvent::SysCall {
-                    from_pid: from_pid.to_erly(),
-                    tag,
-                    message,
-                },
-            )
-            .await
-        }
-        OpenGenServerDelivery::Info(msg) => {
-            let msg = dreamvm_etf::owned_to_etf(msg)
-                .expect("a classified selected info payload is valid ETF");
-            apply_selected_facade_event::<G>(tx, timer, pid, state, SubstrateEvent::Message(msg))
-                .await
+            match reply {
+                raw::SysReply::Reply {
+                    reply_term,
+                    state: inner,
+                } => {
+                    let reply_to = raw::ReplyTo::new(&state.reply_router, from);
+                    if let Err(error) = queue_facade_reply(tx, reply_to, reply_term, atom_table) {
+                        return stop_for_term_conversion::<G>(
+                            tx,
+                            pid,
+                            "raw_system_reply_conversion_error",
+                            error,
+                            inner,
+                            state.reply_router,
+                        )
+                        .await;
+                    }
+                    Served::Continue(FacadeState {
+                        inner,
+                        reply_router: state.reply_router,
+                    })
+                }
+                raw::SysReply::Ignore { state: inner } => {
+                    drop(from);
+                    Served::Continue(FacadeState {
+                        inner,
+                        reply_router: state.reply_router,
+                    })
+                }
+            }
         }
         OpenGenServerDelivery::Timeout { message, .. } => {
             drop(message);
@@ -2297,54 +2118,82 @@ async fn serve_one_facade_owned<G: RawGenServer>(
     }
 }
 
-async fn apply_selected_facade_event<G: RawGenServer>(
+async fn settle_facade_action<G: RawGenServer>(
     tx: &mut DreamSubstrateTx,
     timer: &mut ReceiveTimeout,
     pid: &DreamPid,
-    state: FacadeState<G>,
-    event: SubstrateEvent,
-) -> Served<FacadeState<G>> {
-    let outcome = dispatch_event::<FacadeAdapter<G>>(event, state);
-    match apply_outcome::<FacadeState<G>, DreamSubstrateTx>(tx, outcome) {
-        ApplyResult::Continue(next) => Served::Continue(next),
-        ApplyResult::ContinueTimeout {
-            state: next,
-            after_ms,
-        } => match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
-            ReceiveTimeoutArm::Armed => Served::Continue(next),
-            ReceiveTimeoutArm::SubstrateClosed => Served::SubstrateClosed(next),
-        },
-        ApplyResult::Hibernate(next) => Served::Hibernate(next),
-        ApplyResult::Stop { reason, state } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
-            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                <FacadeAdapter<G> as GenServer>::terminate(reason.clone(), state);
-            }));
-            if let Err(payload) = termination {
-                std::panic::resume_unwind(payload);
+    reply_router: raw::ReplyRouter,
+    mut action: raw::Action<G::State>,
+) -> ContinueControl<FacadeState<G>> {
+    loop {
+        match action {
+            raw::Action::Apply(apply) => {
+                let result = reply_router
+                    .apply(apply.target, apply.arguments, apply.caught)
+                    .await;
+                if matches!(result, Err(dreamvm_messaging::ProcessApplyError::Closed))
+                    || !reply_router.native_home_is_live()
+                {
+                    return ContinueControl::Continue(FacadeState {
+                        inner: apply.state,
+                        reply_router,
+                    });
+                }
+                let mut context = raw::Context::new(&reply_router);
+                action = (apply.resume)(apply.state, result, &mut context);
             }
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
+            raw::Action::ContinueWith { state, cont } => {
+                let mut context = raw::Context::new(&reply_router);
+                action = G::handle_continue(state, cont, &mut context);
             }
-            Served::Stopped
+            raw::Action::Continue { state } => {
+                return ContinueControl::Continue(FacadeState {
+                    inner: state,
+                    reply_router,
+                });
+            }
+            raw::Action::ContinueTimeout { state, after_ms } => {
+                let state = FacadeState {
+                    inner: state,
+                    reply_router,
+                };
+                return match timer.arm(tx, pid, Duration::from_millis(after_ms)) {
+                    ReceiveTimeoutArm::Armed => ContinueControl::Continue(state),
+                    ReceiveTimeoutArm::SubstrateClosed => ContinueControl::SubstrateClosed(state),
+                };
+            }
+            raw::Action::Hibernate { state } => {
+                return ContinueControl::Hibernate(FacadeState {
+                    inner: state,
+                    reply_router,
+                });
+            }
+            raw::Action::Stop { reason, state } => {
+                return ContinueControl::Stop {
+                    reason,
+                    state: FacadeState {
+                        inner: state,
+                        reply_router,
+                    },
+                };
+            }
         }
-        ApplyResult::StopWithReply {
-            envelope,
-            reply_term,
-            reason,
-            state,
-        } => {
-            let fenced = begin_hosted_exit_etf(tx, pid, reason.clone()).await;
-            let termination = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                <FacadeAdapter<G> as GenServer>::terminate(reason.clone(), state);
-            }));
-            let _ = tx.reply_gen_call(&envelope, reply_term);
-            if let Err(payload) = termination {
-                std::panic::resume_unwind(payload);
-            }
-            if fenced {
-                complete_hosted_exit_etf(tx, pid, reason);
-            }
+    }
+}
+
+async fn apply_selected_facade_action<G: RawGenServer>(
+    tx: &mut DreamSubstrateTx,
+    timer: &mut ReceiveTimeout,
+    pid: &DreamPid,
+    reply_router: raw::ReplyRouter,
+    action: raw::Action<G::State>,
+) -> Served<FacadeState<G>> {
+    match settle_facade_action::<G>(tx, timer, pid, reply_router, action).await {
+        ContinueControl::Continue(state) => Served::Continue(state),
+        ContinueControl::Hibernate(state) => Served::Hibernate(state),
+        ContinueControl::SubstrateClosed(state) => Served::SubstrateClosed(state),
+        ContinueControl::Stop { reason, state } => {
+            FacadeDriver::<G>::stop_continue(tx, pid, reason, state).await;
             Served::Stopped
         }
     }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use crate::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply, ReplyTo};
+use crate::raw_gen_server::{Action, Call, CallReply, GenServer, ReplyTo};
 #[cfg(feature = "beam")]
 use dreamvm_atom_table::AtomTable;
 #[cfg(feature = "beam")]
@@ -104,12 +104,12 @@ impl GenServer for DeferredServer {
         CallReply::Defer { state }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -148,12 +148,12 @@ impl GenServer for BlockingDeferredServer {
         CallReply::Defer { state }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -178,12 +178,12 @@ impl GenServer for ShutdownDeferredServer {
         CallReply::Defer { state }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -208,12 +208,12 @@ impl GenServer for OrderedDeferredServer {
         CallReply::Defer { state }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -238,12 +238,12 @@ impl GenServer for OrderedImmediateServer {
         call.reply(EtfTerm::Integer(7), state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -268,12 +268,12 @@ impl GenServer for ShutdownMultiCallServer {
         CallReply::Defer { state }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -290,12 +290,12 @@ impl GenServer for ImmediateServer {
         call.reply(EtfTerm::Integer(7), state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -318,12 +318,12 @@ impl GenServer for ExitWithoutReply {
         }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -340,12 +340,12 @@ impl GenServer for ReplyThenExit {
         call.stop(EtfTerm::Integer(7), EtfTerm::Atom(atom("normal")), state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 

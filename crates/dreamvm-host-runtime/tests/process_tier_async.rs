@@ -1222,9 +1222,7 @@ fn a_tier_name_collision_fails_the_spawn_loudly() {
 mod native_terminal_reply {
     use super::*;
     use dreamvm_host_runtime::ServiceSpec;
-    use dreamvm_host_runtime::raw_gen_server::{
-        Call, CallReply, CastReply, Context, GenServer, InfoReply,
-    };
+    use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, Context, GenServer};
     use erly_etf::Term;
 
     struct PanickingTerminate;
@@ -1244,12 +1242,12 @@ mod native_terminal_reply {
             call.stop(Term::Integer(42), Term::Atom(atom("requested_stop")), state)
         }
 
-        fn handle_cast(state: Self::State, _: Term, _: &mut Context<'_>) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        fn handle_cast(state: Self::State, _: Term, _: &mut Context<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
 
-        fn handle_info(state: Self::State, _: Term, _: &mut Context<'_>) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        fn handle_info(state: Self::State, _: Term, _: &mut Context<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
 
         fn terminate(_: Term, _: Self::State, _: &mut Context<'_>) {

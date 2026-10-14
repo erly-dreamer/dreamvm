@@ -647,8 +647,8 @@ pub mod process {
         SpawnError, SpecError, SupervisorChild, SupervisorChildCounts, SupervisorChildStartError,
         SupervisorChildStatus, SupervisorHandle, SupervisorOperationError, SupervisorSpec,
         SupervisorStartError, SupervisorStrategy, ThreadCtx, TryRecvError, TypedAction,
-        TypedCallApply, TypedCallReply, TypedDeferredReply, TypedGenServer, TypedHibernate,
-        WaitError, calls,
+        TypedActionApply, TypedCallApply, TypedCallReply, TypedDeferredReply, TypedGenServer,
+        TypedHibernate, WaitError, calls,
     };
 
     /// A reusable specification for a process hosted on a Tokio task.
@@ -690,8 +690,8 @@ pub mod process {
     /// representation.
     pub mod raw {
         pub use dreamvm_host_runtime::raw_gen_server::{
-            Call, CallReply, CastReply, Context, ContinueReply, EffectError, GenServer, Hibernate,
-            InfoReply, ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
+            Action, ActionApply, Call, CallApply, CallReply, Context, EffectError, GenServer,
+            Hibernate, ReplyError, ReplyTo, SysReply, SystemMessage, TermConversionError, Timeout,
         };
         pub use erly_etf::Term as EtfTerm;
     }
@@ -829,7 +829,7 @@ pub mod prelude {
     pub use crate::process::SelectedNativeExitSource;
     pub use crate::process::{
         Atom, HandleCall, NoMessage, Node, NodeName, PendingWorkLimits, Pid, ProcessHandle,
-        ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction, TypedCallReply,
-        TypedGenServer, atom, calls,
+        ProcessLimit, ProcessSpec, ServiceContext, ServiceSpec, TypedAction, TypedActionApply,
+        TypedCallReply, TypedGenServer, atom, calls,
     };
 }

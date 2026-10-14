@@ -30,7 +30,7 @@ use sdk::imports::{ImportError, beam_module};
 use sdk::introspection::{IntrospectionError, MemoryStats, ProcessSummary};
 use sdk::messaging::{Dest, NodeDownReason, NodeInfo, ReplyError, ReplyScopeError, ReplyTo, Sig};
 use sdk::prelude::*;
-use sdk::process::raw::{Call, CallReply, CastReply, EffectError, EtfTerm, GenServer, InfoReply};
+use sdk::process::raw::{Action, Call, CallReply, EffectError, EtfTerm, GenServer};
 use sdk::process::{
     AsyncCtx, AtomError, AtomInternError, AtomTableError, CallError, Child, CompileError,
     DetachedReplyError, ErlPid, EvalError, Fiber, FiberCallError, FiberEvalError,
@@ -1372,7 +1372,7 @@ pub fn timed_pong<S>(sequence: u64, after: std::time::Duration) -> TypedCallRepl
 }
 
 /// Typed stop reasons stay owned and can cross callback boundaries unchanged.
-pub fn stop_with_reason(reason: OwnedTerm) -> TypedAction {
+pub fn stop_with_reason<S>(reason: OwnedTerm) -> TypedAction<S> {
     TypedAction::Stop { reason }
 }
 
@@ -1423,20 +1423,12 @@ impl GenServer for RawPlanner {
         call.reply(EtfTerm::Integer(reply), next)
     }
 
-    fn handle_cast(
-        state: Self::State,
-        _message: EtfTerm,
-        _: &mut Ctx<'_>,
-    ) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(
-        state: Self::State,
-        _message: EtfTerm,
-        _: &mut Ctx<'_>,
-    ) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _message: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 

@@ -209,12 +209,12 @@ impl TypedGenServer for Calc {
         TypedCallReply::Reply(self.unsupported_reply.clone())
     }
 
-    fn handle_foreign_cast(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_foreign_cast(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction<Self> {
         self.foreign_count += 1;
         TypedAction::Continue
     }
 
-    fn handle_foreign_info(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_foreign_info(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction<Self> {
         self.foreign_count += 1;
         TypedAction::Continue
     }
@@ -386,7 +386,7 @@ impl TypedGenServer for StartedEffects {
     type Cast = NoMessage;
     type Info = i64;
 
-    fn started(&mut self, context: &mut SvcCtx<'_>) -> TypedAction {
+    fn started(&mut self, context: &mut SvcCtx<'_>) -> TypedAction<Self> {
         assert_eq!(self.deliveries, -1, "started runs exactly once");
         self.deliveries = 0;
         let destination = context.self_pid().clone();
@@ -403,7 +403,7 @@ impl TypedGenServer for StartedEffects {
         TypedAction::Continue
     }
 
-    fn handle_info(&mut self, message: i64, _context: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_info(&mut self, message: i64, _context: &mut SvcCtx<'_>) -> TypedAction<Self> {
         self.deliveries = self.deliveries * 10 + message;
         TypedAction::Continue
     }
@@ -432,7 +432,7 @@ impl TypedGenServer for TerminationEffects {
     type Cast = NoMessage;
     type Info = NoMessage;
 
-    fn started(&mut self, context: &mut SvcCtx<'_>) -> TypedAction {
+    fn started(&mut self, context: &mut SvcCtx<'_>) -> TypedAction<Self> {
         let timer = context
             .send_after(self.observer.clone(), Duration::from_secs(60), 99_i64)
             .expect("termination probe timer queues");
@@ -536,11 +536,11 @@ impl TypedGenServer for Session {
     type Cast = Add;
     type Info = Add;
 
-    fn handle_cast(&mut self, _msg: Add, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_cast(&mut self, _msg: Add, _: &mut SvcCtx<'_>) -> TypedAction<Self> {
         TypedAction::Continue
     }
 
-    fn handle_info(&mut self, _msg: Add, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_info(&mut self, _msg: Add, _: &mut SvcCtx<'_>) -> TypedAction<Self> {
         TypedAction::Continue
     }
 

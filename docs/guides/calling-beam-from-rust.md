@@ -134,7 +134,7 @@ TypedCallReply::<_, Self>::apply(
 The runnable [embedded rules](../../examples/embedded-rules/) consumer contains
 the result decoder and complete handler. Erlang receives that request from the
 service's original mailbox, calls the linked Rust fee helper, retains its
-dictionary across collection, and returns the service pid with the discount.
+discount in its dictionary, and returns the service pid with the discount.
 The Rust continuation checks that pid before replying.
 
 The callback's return type is `TypedCallReply<Reply, Self>`; the second type
@@ -143,6 +143,17 @@ fresh borrowed `ServiceContext`, so it never holds a context across an await.
 Other service callbacks remain queued while BEAM runs. Use `apply_caught` when
 the continuation should inspect a BEAM exception. Raw `CallReply<State>` has
 the same actions; capture the original `Call` to retain its reply capability.
+
+Startup, cast, info and foreign-message handlers use `TypedAction<Self>` for
+the same operation. Their continuation updates the state and returns its next
+action without a call reply.
+
+For raw services, cast, info and continue callbacks return `raw::Action<State>`.
+An apply continuation consumes and returns their state. `Action::ContinueWith`
+chains another continue callback before the next mailbox message; it keeps that
+ordering even when the current callback suspends for BEAM. State factories do
+not receive a process context. Use the typed `started` callback or a raw init
+continue instruction for work that requires the admitted service pid.
 
 A service apply uses the loaded-target and owned-result rules above. Caller
 timeout or cancellation closes the caller's reply alias without interrupting

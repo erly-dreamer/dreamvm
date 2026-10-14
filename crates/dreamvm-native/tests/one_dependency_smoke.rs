@@ -16,7 +16,7 @@ mod end_to_end {
     // lower-level process vocabulary explicitly.
     use dreamvm_native::prelude::*;
     use dreamvm_native::process::raw::{
-        Call, CallReply, CastReply, Context as Ctx, EtfTerm, GenServer, InfoReply,
+        Action, Call, CallReply, Context as Ctx, EtfTerm, GenServer,
     };
     use dreamvm_native::process::{CallError, IntoNodeDest, NodeDest, NodeDestError};
 
@@ -62,20 +62,12 @@ mod end_to_end {
             }
         }
 
-        fn handle_cast(
-            state: Self::State,
-            _msg: EtfTerm,
-            _: &mut Ctx<'_>,
-        ) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
 
-        fn handle_info(
-            state: Self::State,
-            _msg: EtfTerm,
-            _: &mut Ctx<'_>,
-        ) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
     }
 

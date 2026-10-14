@@ -373,8 +373,13 @@ runs with a fresh callback-scoped context. Typed reply state is explicit in
 `TypedCallReply<Reply, State>`; existing CallSet dispatch erases only the reply
 type. Both drivers settle action chains iteratively, suppress continuation
 entry after endpoint closure, and dispatch no second stateful callback during
-the child operation. Cast/info/start/continue suspension remains separate from
-this first complete call consumer. Native-only apply settles `Unavailable`
+the child operation. Typed started, cast, info and foreign callbacks use
+`TypedAction<Service>`. Raw cast, info and continue callbacks share one owned
+`Action<State>` loop, preserving before-next-message continue ordering across
+apply. The superseded erly callback mapping/dispatch route is deleted; its
+adapter supplies boot/hibernate metadata only. System replies retain their
+original reply capability. Factory initialization still has no process context
+and remains a separate API contract. Native-only apply settles `Unavailable`
 without seating BEAM. Ordinary deferred replies retain their existing
 independent callback-loop behavior.
 

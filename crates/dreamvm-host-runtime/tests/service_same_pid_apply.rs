@@ -166,16 +166,16 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawService {
         state: Self::State,
         _: Term,
         _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
-    ) -> dreamvm_host_runtime::raw_gen_server::CastReply<Self::State> {
-        dreamvm_host_runtime::raw_gen_server::CastReply::Continue { state }
+    ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
+        dreamvm_host_runtime::raw_gen_server::Action::Continue { state }
     }
 
     fn handle_info(
         state: Self::State,
         _: Term,
         _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
-    ) -> dreamvm_host_runtime::raw_gen_server::InfoReply<Self::State> {
-        dreamvm_host_runtime::raw_gen_server::InfoReply::Continue { state }
+    ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
+        dreamvm_host_runtime::raw_gen_server::Action::Continue { state }
     }
 }
 
@@ -276,7 +276,7 @@ impl TypedGenServer for SerializedService {
         &mut self,
         value: Atom,
         _: &mut ServiceContext<'_>,
-    ) -> dreamvm_host_runtime::TypedAction {
+    ) -> dreamvm_host_runtime::TypedAction<Self> {
         self.seen.push(value);
         dreamvm_host_runtime::TypedAction::Continue
     }

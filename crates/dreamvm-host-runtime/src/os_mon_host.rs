@@ -17,9 +17,7 @@ use dreamvm_term::Ref as DreamRef;
 use erly_etf::Term as EtfTerm;
 use erly_symbols::{Atom, Pid, Ref as ErlRef};
 
-use crate::raw_gen_server::{
-    Call, CallReply, CastReply, Context, ContinueReply, GenServer, InfoReply, ReplyTo,
-};
+use crate::raw_gen_server::{Action, Call, CallReply, Context, GenServer, ReplyTo};
 
 fn prepare_worker<G: GenServer>(
     arguments: dreamvm_term::OwnedTerm,
@@ -316,15 +314,15 @@ impl GenServer for CpuSup {
         state: Self::State,
         _msg: EtfTerm,
         _context: &mut Context<'_>,
-    ) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    ) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
     fn handle_info(
         mut state: Self::State,
         msg: EtfTerm,
         _context: &mut Context<'_>,
-    ) -> InfoReply<Self::State> {
+    ) -> Action<Self::State> {
         if let Some((reference, pid)) = down_process(&msg)
             && state
                 .clients
@@ -333,7 +331,7 @@ impl GenServer for CpuSup {
         {
             state.clients.remove(pid);
         }
-        InfoReply::Continue { state }
+        Action::Continue { state }
     }
 }
 
@@ -519,8 +517,8 @@ impl GenServer for DiskSup {
         state: Self::State,
         _msg: EtfTerm,
         context: &mut Context<'_>,
-    ) -> ContinueReply<Self::State> {
-        ContinueReply::NoReply {
+    ) -> Action<Self::State> {
+        Action::Continue {
             state: state.start_collection(context),
         }
     }
@@ -635,25 +633,25 @@ impl GenServer for DiskSup {
         state: Self::State,
         _msg: EtfTerm,
         _context: &mut Context<'_>,
-    ) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    ) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
     fn handle_info(
         state: Self::State,
         msg: EtfTerm,
         context: &mut Context<'_>,
-    ) -> InfoReply<Self::State> {
+    ) -> Action<Self::State> {
         if matches!(msg, EtfTerm::Atom(ref value) if value.as_str() == "timeout") {
-            InfoReply::Continue {
+            Action::Continue {
                 state: state.start_collection(context),
             }
         } else if let Some((cached, usages)) = disk_collection_result(&msg) {
-            InfoReply::Continue {
+            Action::Continue {
                 state: state.finish_collection(cached, usages, context),
             }
         } else {
-            InfoReply::Continue { state }
+            Action::Continue { state }
         }
     }
 
@@ -817,10 +815,10 @@ impl GenServer for MemSup {
         state: Self::State,
         _msg: EtfTerm,
         context: &mut Context<'_>,
-    ) -> ContinueReply<Self::State> {
+    ) -> Action<Self::State> {
         match state.start_collection(context) {
-            Ok(state) => ContinueReply::NoReply { state },
-            Err((reason, state)) => ContinueReply::Stop { reason, state },
+            Ok(state) => Action::Continue { state },
+            Err((reason, state)) => Action::Stop { reason, state },
         }
     }
 
@@ -920,23 +918,23 @@ impl GenServer for MemSup {
         state: Self::State,
         _msg: EtfTerm,
         _context: &mut Context<'_>,
-    ) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    ) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
     fn handle_info(
         state: Self::State,
         msg: EtfTerm,
         context: &mut Context<'_>,
-    ) -> InfoReply<Self::State> {
+    ) -> Action<Self::State> {
         if matches!(msg, EtfTerm::Atom(ref value) if value.as_str() == "time_to_collect") {
             return match state.start_collection(context) {
-                Ok(state) => InfoReply::Continue { state },
-                Err((reason, state)) => InfoReply::Stop { reason, state },
+                Ok(state) => Action::Continue { state },
+                Err((reason, state)) => Action::Stop { reason, state },
             };
         }
         let EtfTerm::Tuple(parts) = &msg else {
-            return InfoReply::Continue { state };
+            return Action::Continue { state };
         };
         if parts.len() == 2
             && matches!(&parts[0], EtfTerm::Atom(value) if value.as_str() == "$dreamvm_os_mon_largest_process")
@@ -944,16 +942,16 @@ impl GenServer for MemSup {
             if let EtfTerm::Tuple(failure) = &parts[1]
                 && matches!(failure.as_slice(), [EtfTerm::Atom(tag), EtfTerm::Atom(_)] if tag.as_str() == "error")
             {
-                return InfoReply::Stop {
+                return Action::Stop {
                     reason: parts[1].clone(),
                     state,
                 };
             }
-            return InfoReply::Continue {
+            return Action::Continue {
                 state: state.finish_collection(parts[1].clone(), context),
             };
         }
-        InfoReply::Continue { state }
+        Action::Continue { state }
     }
 
     fn terminate(_reason: EtfTerm, state: Self::State, context: &mut Context<'_>) {

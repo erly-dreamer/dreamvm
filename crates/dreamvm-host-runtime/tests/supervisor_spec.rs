@@ -20,7 +20,7 @@ use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
 #[cfg(not(feature = "beam"))]
 use dreamvm_host_runtime::ProcessLimit;
-use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
+use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, GenServer};
 use dreamvm_host_runtime::{
     AutoShutdown, Child, PendingWorkLimit, PendingWorkLimits, ProcessSpec, RestartType,
     SchedulerRuntime, ServiceSpec, Shutdown, SpawnError, SpecError, SupervisorChildCounts,
@@ -96,12 +96,12 @@ impl GenServer for Worker {
         call.reply(EtfTerm::Atom(atom("alive")), state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -122,12 +122,12 @@ impl GenServer for FailingWorker {
         call.reply(EtfTerm::Nil, state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -164,12 +164,12 @@ impl GenServer for RestartWorker {
         }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 

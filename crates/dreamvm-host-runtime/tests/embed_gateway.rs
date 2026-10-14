@@ -18,7 +18,7 @@ use dreamvm_host_runtime::raw_gen_server::Context as Ctx;
 
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::AtomLimit;
-use dreamvm_host_runtime::raw_gen_server::{Call, CallReply, CastReply, GenServer, InfoReply};
+use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, GenServer};
 #[cfg(feature = "beam")]
 use dreamvm_host_runtime::{
     ApplicationBundle, EmbeddedApplication, RuntimeBundle, SchedulerRuntimeService,
@@ -90,12 +90,12 @@ impl GenServer for Sum {
         }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 

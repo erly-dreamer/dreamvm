@@ -28,9 +28,7 @@ use tokio::runtime::Handle;
 
 use crate::RuntimeHostEffects;
 
-pub use erly_genserver_core::{
-    CastReply, ContinueReply, InfoReply, SysReply, SystemMessage, Timeout,
-};
+pub use erly_genserver_core::{SysReply, SystemMessage, Timeout};
 
 #[derive(Clone, Copy)]
 enum CallbackPurpose {
@@ -983,6 +981,167 @@ pub struct CallApply<S> {
 type RawCallContinuation<S> =
     dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> CallReply<S> + Send;
 
+/// The next action of a raw cast, info or continue callback.
+///
+/// State remains owned by this service. BEAM suspension serializes callbacks;
+/// a continue instruction runs before the next mailbox message.
+pub enum Action<S> {
+    /// Keep serving messages with this state.
+    Continue {
+        /// State for the next callback.
+        state: S,
+    },
+    /// Continue serving and arm the receive timeout.
+    ContinueTimeout {
+        /// State for the next callback.
+        state: S,
+        /// Timeout in milliseconds.
+        after_ms: u64,
+    },
+    /// Hibernate until the next message.
+    Hibernate {
+        /// State retained across hibernation.
+        state: S,
+    },
+    /// Run another continue callback before receiving mail.
+    ContinueWith {
+        /// State for the continue callback.
+        state: S,
+        /// Owned continue instruction.
+        cont: EtfTerm,
+    },
+    /// Stop and pass the state and reason to termination.
+    Stop {
+        /// Exact process exit reason.
+        reason: EtfTerm,
+        /// State passed to termination.
+        state: S,
+    },
+    /// Suspend for same-pid BEAM work, then resume the original state.
+    /// Construct through [`Self::apply`] or its caught and owned-fun forms.
+    Apply(ActionApply<S>),
+}
+
+/// Owned state, inputs and one-shot continuation of a raw callback.
+///
+/// Construct through [`Action::apply`] or its caught and owned-fun forms.
+/// The continuation borrows a fresh context after the original home returns.
+pub struct ActionApply<S> {
+    pub(crate) state: S,
+    pub(crate) target: dreamvm_messaging::ProcessApplyTarget,
+    pub(crate) arguments: Vec<dreamvm_nif::OwnedTerm>,
+    pub(crate) caught: bool,
+    pub(crate) resume: Box<RawActionContinuation<S>>,
+}
+
+type RawActionContinuation<S> =
+    dyn FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Action<S> + Send;
+
+impl<S: 'static> Action<S> {
+    /// Call a loaded exported BEAM function as this service, then resume with
+    /// the original state and an independently owned result or admission error.
+    ///
+    /// The continuation owns the state until it returns its next action.
+    /// No other service callback runs while BEAM is active. An uncaught
+    /// exception terminates the service without invoking this continuation.
+    /// Without `beam`, the continuation receives `Unavailable`.
+    pub fn apply(
+        state: S,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            state,
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            false,
+            resume,
+        )
+    }
+
+    /// Call a loaded BEAM function and resume with exact caught exceptions
+    /// as well as normal results, preserving the original call capability.
+    pub fn apply_caught(
+        state: S,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            state,
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            true,
+            resume,
+        )
+    }
+
+    /// Call an owned local or external fun as this service. The initial BEAM
+    /// target must be loaded; builtin funs need no loaded OTP wrapper. An
+    /// uncaught exception terminates the service without invoking `resume`.
+    pub fn apply_fun(
+        state: S,
+        fun: dreamvm_nif::OwnedTerm,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            state,
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            false,
+            resume,
+        )
+    }
+
+    /// Call an owned BEAM fun and resume with normal results or exact caught
+    /// exceptions. Invalid fun and arity errors include the runtime's real
+    /// `dreamvm_native_apply:apply/2` entry frame; accepted tails discard it.
+    pub fn apply_fun_caught(
+        state: S,
+        fun: dreamvm_nif::OwnedTerm,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            state,
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            true,
+            resume,
+        )
+    }
+
+    fn apply_target(
+        state: S,
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<dreamvm_nif::OwnedTerm>,
+        caught: bool,
+        resume: impl FnOnce(S, dreamvm_messaging::ProcessApplyResult, &mut Context<'_>) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::Apply(ActionApply {
+            state,
+            target,
+            arguments,
+            caught,
+            resume: Box::new(resume),
+        })
+    }
+}
+
 impl<S: 'static> CallReply<S> {
     /// Call a loaded exported BEAM function as this service, then resume with
     /// the original state and an independently owned result or admission error.
@@ -1143,8 +1302,8 @@ pub trait GenServer: Send + 'static {
         state: Self::State,
         msg: EtfTerm,
         _context: &mut Context<'_>,
-    ) -> ContinueReply<Self::State> {
-        ContinueReply::Stop {
+    ) -> Action<Self::State> {
+        Action::Stop {
             reason: EtfTerm::Tuple(vec![
                 EtfTerm::Atom(erly_symbols::Atom::known("bad_continue")),
                 msg,
@@ -1165,14 +1324,14 @@ pub trait GenServer: Send + 'static {
         state: Self::State,
         msg: EtfTerm,
         context: &mut Context<'_>,
-    ) -> CastReply<Self::State>;
+    ) -> Action<Self::State>;
 
     /// Handle any other mailbox message.
     fn handle_info(
         state: Self::State,
         msg: EtfTerm,
         context: &mut Context<'_>,
-    ) -> InfoReply<Self::State>;
+    ) -> Action<Self::State>;
 
     /// Handle an OTP `sys` request. The default ignores it.
     fn handle_sys(

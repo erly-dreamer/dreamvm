@@ -782,7 +782,7 @@ fn default_child_spec(id: Atom, child_type: ChildType) -> AuthoredChildSpec {
 
 #[cfg(test)]
 mod tests {
-    use crate::raw_gen_server::{Call, CallReply, CastReply, Context as Ctx, GenServer, InfoReply};
+    use crate::raw_gen_server::{Action, Call, CallReply, Context as Ctx, GenServer};
     use erly_etf::Term as EtfTerm;
 
     use super::*;
@@ -807,16 +807,16 @@ mod tests {
             state: Self::State,
             _message: EtfTerm,
             _: &mut Ctx<'_>,
-        ) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        ) -> Action<Self::State> {
+            Action::Continue { state }
         }
 
         fn handle_info(
             state: Self::State,
             _message: EtfTerm,
             _: &mut Ctx<'_>,
-        ) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        ) -> Action<Self::State> {
+            Action::Continue { state }
         }
     }
 

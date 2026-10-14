@@ -61,7 +61,6 @@ use crate::hibernate::Hibernate;
 // info callback answers no caller, so there is no reply term to type and nothing
 // the codec would add. Re-exported so a `TypedGenServer` author names them
 // without a direct `erly-genserver-core` dependency.
-pub use erly_genserver_core::{CastReply, InfoReply};
 
 /// VM effects available while a typed service callback is running.
 ///
@@ -632,7 +631,10 @@ impl<R, S> TypedCallReply<R, S> {
 
 /// What a typed cast, info message, or foreign term does after the callback
 /// has updated the service.
-pub enum TypedAction {
+pub enum TypedAction<S> {
+    /// Suspend this callback for same-pid BEAM work, then resume its state.
+    /// Construct with [`Self::apply`] or its caught and owned-fun forms.
+    Apply(TypedActionApply<S>),
     /// Keep serving messages.
     Continue,
     /// Keep serving messages and arm a receive timeout.
@@ -652,10 +654,141 @@ pub enum TypedAction {
     },
 }
 
-impl TypedAction {
+impl<S> TypedAction<S> {
     /// Stop the selected service with an exact canonical reason owner.
     pub fn stop(reason: OwnedTerm) -> Self {
         Self::Stop { reason }
+    }
+}
+
+/// Owned BEAM inputs and one-shot state continuation for a typed callback.
+///
+/// Construct through [`TypedAction::apply`], [`TypedAction::apply_caught`],
+/// or their owned-fun forms. The continuation receives a fresh callback context
+/// only after BEAM returns to the original service home.
+pub struct TypedActionApply<S> {
+    target: dreamvm_messaging::ProcessApplyTarget,
+    arguments: Vec<OwnedTerm>,
+    caught: bool,
+    resume: Box<TypedActionContinuation<S>>,
+}
+
+type TypedActionContinuation<S> = dyn FnOnce(&mut S, dreamvm_messaging::ProcessApplyResult, &mut ServiceContext<'_>) -> TypedAction<S>
+    + Send;
+
+impl<S: 'static> TypedAction<S> {
+    /// Call a loaded exported BEAM function as this service, then resume its
+    /// state with the independently owned result or an admission error.
+    ///
+    /// BEAM shares this service's pid, mailbox and dictionary. No second
+    /// callback runs until the continuation returns its next action. An
+    /// uncaught exception terminates the service without resuming this callback;
+    /// use [`Self::apply_caught`] to inspect a BEAM exception and continue.
+    /// Without the `beam` feature, the continuation receives `Unavailable`.
+    pub fn apply(
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            false,
+            resume,
+        )
+    }
+
+    /// Call a loaded BEAM function and resume even when it raises, retaining
+    /// the exact exception class, reason and stacktrace in the result.
+    pub fn apply_caught(
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function },
+            arguments,
+            true,
+            resume,
+        )
+    }
+
+    /// Call an owned local or external fun as this service and resume its
+    /// state. The initial BEAM target must be loaded; VM-provided builtin
+    /// funs need no loaded OTP wrapper. Exceptions terminate the service.
+    pub fn apply_fun(
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            false,
+            resume,
+        )
+    }
+
+    /// Call an owned BEAM fun and resume with its result or exact caught
+    /// exception. Invalid fun and arity errors include the runtime's real
+    /// `dreamvm_native_apply:apply/2` entry frame; accepted tails discard it.
+    pub fn apply_fun_caught(
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::apply_target(
+            dreamvm_messaging::ProcessApplyTarget::Fun(fun),
+            arguments,
+            true,
+            resume,
+        )
+    }
+
+    fn apply_target(
+        target: dreamvm_messaging::ProcessApplyTarget,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+        resume: impl FnOnce(
+            &mut S,
+            dreamvm_messaging::ProcessApplyResult,
+            &mut ServiceContext<'_>,
+        ) -> Self
+        + Send
+        + 'static,
+    ) -> Self {
+        Self::Apply(TypedActionApply {
+            target,
+            arguments,
+            caught,
+            resume: Box::new(resume),
+        })
     }
 }
 
@@ -1038,7 +1171,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
     /// Use this callback to arm an initial timer or announce the service to
     /// another process. Construction remains state-only, so a service cannot
     /// retain scheduler ownership while it is being built.
-    fn started(&mut self, _context: &mut ServiceContext<'_>) -> TypedAction {
+    fn started(&mut self, _context: &mut ServiceContext<'_>) -> TypedAction<Self> {
         TypedAction::Continue
     }
 
@@ -1046,7 +1179,11 @@ pub trait TypedGenServer: Send + Sized + 'static {
     ///
     /// The default drops the cast. Call-only services can pair it with
     /// [`NoMessage`] so this method is never reached.
-    fn handle_cast(&mut self, _msg: Self::Cast, _context: &mut ServiceContext<'_>) -> TypedAction {
+    fn handle_cast(
+        &mut self,
+        _msg: Self::Cast,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
         TypedAction::Continue
     }
 
@@ -1054,7 +1191,11 @@ pub trait TypedGenServer: Send + Sized + 'static {
     ///
     /// The default drops the message. Call-only services can pair it with
     /// [`NoMessage`] so this method is never reached.
-    fn handle_info(&mut self, _msg: Self::Info, _context: &mut ServiceContext<'_>) -> TypedAction {
+    fn handle_info(
+        &mut self,
+        _msg: Self::Info,
+        _context: &mut ServiceContext<'_>,
+    ) -> TypedAction<Self> {
         TypedAction::Continue
     }
 
@@ -1076,7 +1217,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
         &mut self,
         _message: OwnedTerm,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedAction {
+    ) -> TypedAction<Self> {
         TypedAction::Continue
     }
 
@@ -1085,7 +1226,7 @@ pub trait TypedGenServer: Send + Sized + 'static {
         &mut self,
         _message: OwnedTerm,
         _context: &mut ServiceContext<'_>,
-    ) -> TypedAction {
+    ) -> TypedAction<Self> {
         TypedAction::Continue
     }
 
@@ -1175,11 +1316,17 @@ impl<T: TypedGenServer> GenServer for TypedAdapter<T> {
         unreachable!("typed calls are dispatched by the direct DREAM-term driver")
     }
 
-    fn handle_cast(_state: Self::State, _msg: EtfTerm) -> CastReply<Self::State> {
+    fn handle_cast(
+        _state: Self::State,
+        _msg: EtfTerm,
+    ) -> erly_genserver_core::CastReply<Self::State> {
         unreachable!("typed casts are dispatched by the direct DREAM-term driver")
     }
 
-    fn handle_info(_state: Self::State, _msg: EtfTerm) -> InfoReply<Self::State> {
+    fn handle_info(
+        _state: Self::State,
+        _msg: EtfTerm,
+    ) -> erly_genserver_core::InfoReply<Self::State> {
         unreachable!("typed info is dispatched by the direct DREAM-term driver")
     }
 
@@ -1246,7 +1393,7 @@ impl<T: TypedGenServer> HostedDriver for TypedDriver<T> {
         apply_action(tx, timer, pid, reply_router, service, action).await
     }
 
-    fn run_continue(
+    async fn run_continue(
         _tx: &mut DreamSubstrateTx,
         _timer: &mut ReceiveTimeout,
         _pid: &DreamPid,
@@ -1892,9 +2039,46 @@ async fn apply_action<T: TypedGenServer>(
     pid: &DreamPid,
     reply_router: TypedReplyRouter,
     service: T,
-    action: TypedAction,
+    action: TypedAction<T>,
 ) -> Served<TypedState<T>> {
+    let mut service = service;
+    let mut action = action;
+    loop {
+        let TypedAction::Apply(apply) = action else {
+            break;
+        };
+        let result = reply_router
+            .native_mailbox
+            .as_ref()
+            .expect("service driver binds its resident endpoint before callbacks")
+            .apply(
+                &reply_router.host_op_tx,
+                pid,
+                apply.target,
+                apply.arguments,
+                apply.caught,
+            )
+            .await;
+        if matches!(result, Err(dreamvm_messaging::ProcessApplyError::Closed))
+            || reply_router
+                .native_mailbox
+                .as_ref()
+                .unwrap()
+                .ensure_live()
+                .is_err()
+        {
+            return Served::Continue(TypedState {
+                service,
+                reply_router,
+            });
+        }
+        let mut context = ServiceContext::new(&reply_router);
+        action = (apply.resume)(&mut service, result, &mut context);
+    }
     match action {
+        TypedAction::Apply(_) => {
+            unreachable!("suspended actions settle before their final disposition")
+        }
         TypedAction::Continue => Served::Continue(TypedState {
             service,
             reply_router,

@@ -231,7 +231,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use sdk::process::raw::{Call, CallReply, CastReply, EtfTerm, GenServer, Hibernate, InfoReply};
+    use sdk::process::raw::{Action, Call, CallReply, EtfTerm, GenServer, Hibernate};
     use sdk::process::{
         AtomTableError, CallError, Child, HibernateAfter, NodeDestError, RegisteredNameOwner,
         SpawnError, SpecError, SupervisorChildStartError, SupervisorChildStatus, SupervisorHandle,
@@ -349,13 +349,21 @@ mod tests {
     }
 
     impl HandleCall<Generation> for RestartingEcho {
-        fn handle_call(&mut self, _call: Generation, _: &mut SvcCtx<'_>) -> TypedCallReply<u64, Self> {
+        fn handle_call(
+            &mut self,
+            _call: Generation,
+            _: &mut SvcCtx<'_>,
+        ) -> TypedCallReply<u64, Self> {
             TypedCallReply::Reply(self.generation)
         }
     }
 
     impl HandleCall<Restart> for RestartingEcho {
-        fn handle_call(&mut self, _call: Restart, _: &mut SvcCtx<'_>) -> TypedCallReply<bool, Self> {
+        fn handle_call(
+            &mut self,
+            _call: Restart,
+            _: &mut SvcCtx<'_>,
+        ) -> TypedCallReply<bool, Self> {
             TypedCallReply::stop(true, OwnedTerm::portable_atom(atom("restart_requested")))
         }
     }
@@ -432,16 +440,16 @@ mod tests {
             state: Self::State,
             _message: EtfTerm,
             _: &mut Ctx<'_>,
-        ) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        ) -> Action<Self::State> {
+            Action::Continue { state }
         }
 
         fn handle_info(
             state: Self::State,
             _message: EtfTerm,
             _: &mut Ctx<'_>,
-        ) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        ) -> Action<Self::State> {
+            Action::Continue { state }
         }
     }
 

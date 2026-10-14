@@ -15,9 +15,7 @@ use std::time::{Duration, Instant};
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::raw_gen_server::{
-    Call, CallReply, CastReply, Context, ContinueReply, GenServer, InfoReply, Timeout,
-};
+use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, Context, GenServer, Timeout};
 use dreamvm_host_runtime::spawn_gen_server;
 use dreamvm_process::{ProcessStatus, RegName, SpawnOpts};
 use dreamvm_sched::Scheduler;
@@ -82,7 +80,7 @@ impl GenServer for Counter {
         }
     }
 
-    fn handle_cast(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
         let next = match &msg {
             EtfTerm::Atom(a) if a.as_str() == "reset" => 0,
             EtfTerm::Tuple(els)
@@ -92,11 +90,11 @@ impl GenServer for Counter {
             }
             _ => state,
         };
-        CastReply::Continue { state: next }
+        Action::Continue { state: next }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -114,11 +112,11 @@ impl GenServer for PortCollisionMustNotInit {
         unreachable!("a rejected root host cannot receive a call with state {state:?}")
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
         unreachable!("a rejected root host cannot receive a cast with state {state:?}")
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
         unreachable!("a rejected root host cannot receive info with state {state:?}")
     }
 }
@@ -138,16 +136,10 @@ impl GenServer for WarmUp {
         Some(EtfTerm::Atom(atom("warmup")))
     }
 
-    fn handle_continue(
-        state: Self::State,
-        msg: EtfTerm,
-        _: &mut Ctx<'_>,
-    ) -> ContinueReply<Self::State> {
+    fn handle_continue(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
         match &msg {
-            EtfTerm::Atom(a) if a.as_str() == "warmup" => {
-                ContinueReply::NoReply { state: state + 100 }
-            }
-            _ => ContinueReply::NoReply { state },
+            EtfTerm::Atom(a) if a.as_str() == "warmup" => Action::Continue { state: state + 100 },
+            _ => Action::Continue { state },
         }
     }
 
@@ -155,12 +147,12 @@ impl GenServer for WarmUp {
         call.reply(EtfTerm::Integer(state as i32), state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 
@@ -180,22 +172,22 @@ impl GenServer for Ticker {
         call.reply(EtfTerm::Integer(state as i32), state)
     }
 
-    fn handle_cast(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
+    fn handle_cast(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
         match &msg {
             // Arm a 20ms receive-timeout: `{noreply, State, 20}`.
-            EtfTerm::Atom(a) if a.as_str() == "start" => CastReply::ContinueTimeout {
+            EtfTerm::Atom(a) if a.as_str() == "start" => Action::ContinueTimeout {
                 state,
                 after_ms: 20,
             },
-            _ => CastReply::Continue { state },
+            _ => Action::Continue { state },
         }
     }
 
-    fn handle_info(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
         // The receive-timeout fire is delivered as the bare atom `timeout`.
         match &msg {
-            EtfTerm::Atom(a) if a.as_str() == "timeout" => InfoReply::Continue { state: state + 1 },
-            _ => InfoReply::Continue { state },
+            EtfTerm::Atom(a) if a.as_str() == "timeout" => Action::Continue { state: state + 1 },
+            _ => Action::Continue { state },
         }
     }
 }
@@ -223,7 +215,7 @@ impl GenServer for CallbackEffects {
         state: Self::State,
         message: EtfTerm,
         context: &mut Context<'_>,
-    ) -> CastReply<Self::State> {
+    ) -> Action<Self::State> {
         if message == EtfTerm::Atom(atom("arm")) {
             let self_dest = EtfTerm::Pid(context.self_pid().clone());
             context
@@ -239,14 +231,14 @@ impl GenServer for CallbackEffects {
                 .send_after(self_dest, 0, EtfTerm::Atom(atom("bare")))
                 .expect("service VM accepts the bare timer");
         }
-        CastReply::Continue { state }
+        Action::Continue { state }
     }
 
     fn handle_info(
         state: Self::State,
         message: EtfTerm,
         _context: &mut Context<'_>,
-    ) -> InfoReply<Self::State> {
+    ) -> Action<Self::State> {
         let digit = match &message {
             EtfTerm::Atom(name) if name.as_str() == "sent" => 1,
             EtfTerm::Atom(name) if name.as_str() == "bare" => 2,
@@ -258,7 +250,7 @@ impl GenServer for CallbackEffects {
             }
             _ => 0,
         };
-        InfoReply::Continue {
+        Action::Continue {
             state: state * 10 + digit,
         }
     }
@@ -282,12 +274,12 @@ impl GenServer for ExitReasonProbe {
         call.reply(EtfTerm::Nil, state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
     fn terminate(reason: EtfTerm, _state: Self::State, _: &mut Ctx<'_>) {
@@ -316,18 +308,18 @@ impl GenServer for TrappingExitProbe {
         call.reply(EtfTerm::Integer(state as i32), state)
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
+    fn handle_info(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
         let saw_exit = matches!(
             msg,
             EtfTerm::Tuple(ref els)
                 if els.len() == 3
                     && matches!(&els[0], EtfTerm::Atom(a) if a.as_str() == "EXIT")
         );
-        InfoReply::Continue {
+        Action::Continue {
             state: state + i64::from(saw_exit),
         }
     }
@@ -767,11 +759,11 @@ fn init_failure_tears_down_and_frees_the_name() {
         fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
             call.reply(EtfTerm::Nil, state)
         }
-        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
-        fn handle_info(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        fn handle_info(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
     }
 
@@ -813,12 +805,12 @@ fn trap_exit_panic_does_not_allocate_a_process_slot() {
             call.reply(EtfTerm::Nil, state)
         }
 
-        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
 
-        fn handle_info(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        fn handle_info(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
     }
 
@@ -874,12 +866,12 @@ fn init_timeout_panic_cleans_up_and_the_name_can_be_reused() {
             call.reply(EtfTerm::Nil, state)
         }
 
-        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
 
-        fn handle_info(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        fn handle_info(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
     }
 
@@ -945,12 +937,12 @@ fn init_continue_panic_cleans_up_and_the_name_can_be_reused() {
             call.reply(EtfTerm::Nil, state)
         }
 
-        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
 
-        fn handle_info(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-            InfoReply::Continue { state }
+        fn handle_info(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
     }
 
@@ -1019,19 +1011,15 @@ fn init_timeout_fires_without_any_message() {
         fn handle_call(state: Self::State, call: Call, _: &mut Ctx<'_>) -> CallReply<Self::State> {
             call.reply(EtfTerm::Integer(state as i32), state)
         }
-        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-            CastReply::Continue { state }
+        fn handle_cast(state: Self::State, _m: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+            Action::Continue { state }
         }
-        fn handle_info(
-            state: Self::State,
-            msg: EtfTerm,
-            _: &mut Ctx<'_>,
-        ) -> InfoReply<Self::State> {
+        fn handle_info(state: Self::State, msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
             match &msg {
                 EtfTerm::Atom(a) if a.as_str() == "timeout" => {
-                    InfoReply::Continue { state: state + 1 }
+                    Action::Continue { state: state + 1 }
                 }
-                _ => InfoReply::Continue { state },
+                _ => Action::Continue { state },
             }
         }
     }

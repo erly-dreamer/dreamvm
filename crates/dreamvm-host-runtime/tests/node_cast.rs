@@ -54,17 +54,17 @@ impl TypedGenServer for ChannelCounter {
     type Cast = Bump;
     type Info = Bump;
 
-    fn handle_cast(&mut self, message: Bump, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_cast(&mut self, message: Bump, _: &mut SvcCtx<'_>) -> TypedAction<Self> {
         self.casts += message.0;
         TypedAction::Continue
     }
 
-    fn handle_info(&mut self, message: Bump, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_info(&mut self, message: Bump, _: &mut SvcCtx<'_>) -> TypedAction<Self> {
         self.infos += message.0;
         TypedAction::Continue
     }
 
-    fn handle_foreign_cast(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction {
+    fn handle_foreign_cast(&mut self, _term: OwnedTerm, _: &mut SvcCtx<'_>) -> TypedAction<Self> {
         self.foreign_casts += 1;
         TypedAction::Continue
     }

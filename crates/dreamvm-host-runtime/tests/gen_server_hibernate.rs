@@ -28,9 +28,7 @@ use std::time::Duration;
 
 use dreamvm_atom_table::AtomTable;
 use dreamvm_bif_erlang::BifTable;
-use dreamvm_host_runtime::raw_gen_server::{
-    Call, CallReply, CastReply, GenServer, Hibernate, InfoReply,
-};
+use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, GenServer, Hibernate};
 use dreamvm_host_runtime::{
     CallError, HandleCall, HibernateAfter, NoMessage, SchedulerRuntime, ServiceSpec,
     TypedCallReply, TypedGenServer, TypedHibernate, spawn_hibernating_gen_server,
@@ -128,12 +126,12 @@ impl GenServer for Cached {
         }
     }
 
-    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> CastReply<Self::State> {
-        CastReply::Continue { state }
+    fn handle_cast(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 
-    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> InfoReply<Self::State> {
-        InfoReply::Continue { state }
+    fn handle_info(state: Self::State, _msg: EtfTerm, _: &mut Ctx<'_>) -> Action<Self::State> {
+        Action::Continue { state }
     }
 }
 

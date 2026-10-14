@@ -123,7 +123,7 @@ impl TypedGenServer for Counter {
     type Cast = Add;
     type Info = NoMessage;
 
-    fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction {
+    fn handle_cast(&mut self, message: Add, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
         self.value += message.by;
         TypedAction::Continue
     }

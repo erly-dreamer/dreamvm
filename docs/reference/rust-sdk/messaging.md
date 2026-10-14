@@ -583,7 +583,7 @@ Typed gen-server callbacks receive a borrowed `ServiceContext`. Use it for a
 send or timer that belongs to the service process:
 
 ```rust,ignore
-fn started(&mut self, context: &mut ServiceContext<'_>) -> TypedAction {
+fn started(&mut self, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
     let service = context.self_pid().clone();
     if let Err(error) = context.send_after(
         service,
