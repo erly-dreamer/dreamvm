@@ -1005,10 +1005,40 @@ mod same_pid_apply {
                     assert!(!stacktrace.is_portable_nil());
                     assert_eq!(std::thread::current().id(), thread);
                 }
-                assert!(matches!(
-                    ctx.apply(atom("missing_thread_target"), atom("run"), vec![]),
-                    Err(dreamvm_host_runtime::ProcessApplyError::Unavailable)
-                ));
+                let failure = ctx
+                    .apply_caught(atom("missing_thread_target"), atom("run"), vec![])
+                    .unwrap_err();
+                let dreamvm_host_runtime::ProcessApplyError::Exception {
+                    class,
+                    reason,
+                    stacktrace,
+                } = failure
+                else {
+                    panic!("missing target follows ordinary caught undef");
+                };
+                assert_eq!(class, atom("error"));
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(reason).unwrap(),
+                    erly_etf::Term::Atom(atom("undef"))
+                );
+                let stack = dreamvm_etf::owned_to_etf(stacktrace).unwrap();
+                let erly_etf::Term::List { elements, tail } = &stack else {
+                    panic!("undef stack list");
+                };
+                assert_eq!(tail.as_ref(), &erly_etf::Term::Nil);
+                let erly_etf::Term::Tuple(frame) = &elements[0] else {
+                    panic!("undef frame tuple");
+                };
+                assert_eq!(
+                    frame.as_slice(),
+                    &[
+                        erly_etf::Term::Atom(atom("missing_thread_target")),
+                        erly_etf::Term::Atom(atom("run")),
+                        erly_etf::Term::Nil,
+                        erly_etf::Term::Nil,
+                    ]
+                );
+                assert_eq!(std::thread::current().id(), thread);
                 ctx.send(ctx.self_pid(), 43_u64).unwrap();
                 assert!(matches!(ctx.recv::<u64>(), Some(Delivery::Info(43))));
                 done.send(()).unwrap();
@@ -1017,7 +1047,7 @@ mod same_pid_apply {
             .unwrap();
         done_rx
             .recv_timeout(Duration::from_secs(5))
-            .expect("caught and unavailable targets preserve original thread");
+            .expect("caught and missing targets preserve original thread");
     }
     #[test]
     fn thread_uncaught_apply_closes_its_original_context() {
