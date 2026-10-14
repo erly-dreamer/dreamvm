@@ -31,6 +31,11 @@ ingress, bounded detachment, roots, attachments, and ordinary interpreter
 dispatch to extend that operation to the remaining homes, services, and
 nested calls. Broader native execution consumes the same handoff.
 
+The current fun entry also requires a loaded `erlang:apply/2` home. A minimal
+application-only runtime does not guarantee that entry and reports
+`Unavailable` without it. Removing this unrelated bootstrap requirement needs
+a proper callerless entry, preserving actual root and code ownership.
+
 The [interop plan](../plans/rust-beam-process-convergence.md) and
 [ProcessHome design](../design/process/process-home-mailbox.md) own that
 consumer. Public imports and process-home references continue to describe
