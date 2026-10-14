@@ -50,8 +50,8 @@ def main():
     parser.add_argument("--cpu", required=True)
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--peak-rss", action="store_true", help="measure wait4 process maximum RSS alongside CPU counters")
-    parser.add_argument("--task-cpu", choices=("user", "total"), default="user",
-                        help="count user task CPU, or total task CPU including kernel work")
+    parser.add_argument("--task-cpu", choices=("perf-task-clock", "wait4-total"), default="perf-task-clock",
+                        help="use scheduled perf task-clock, or wait4 child user-plus-system CPU")
     parser.add_argument("--reps", type=int, default=7)
     parser.add_argument("--env", action="append", default=[])
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -72,7 +72,7 @@ def main():
         nonlocal digest
         command = ["taskset", "-c", args.cpu, "perf", "stat", "-x", ";",
                    "-e", "instructions:u,cycles:u,task-clock:u", "--",
-                   *([sys.executable, str(Path(__file__).with_name("perf-peak-rss.py").resolve())] if args.peak_rss or args.task_cpu == "total" else []),
+                   *([sys.executable, str(Path(__file__).with_name("perf-peak-rss.py").resolve())] if args.peak_rss or args.task_cpu == "wait4-total" else []),
                    str(binary.resolve()), *arguments]
         cpu_before = cpu_snapshot()
         result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
@@ -105,9 +105,9 @@ def main():
             metrics[key] = metrics.get(key, 0.0) + value
         if set(metrics) != {"instructions", "cycles", "task-clock"}:
             raise RuntimeError(f"missing usable counters: {result.stderr}")
-        if args.task_cpu == "total":
-            # Unprivileged perf can silently force even bare task-clock to :u.
-            # wait4 accounts for the actual workload's user and kernel CPU.
+        if args.task_cpu == "wait4-total":
+            # task-clock counts scheduled context time even with :u; wait4
+            # independently accounts for the actual child's user+system CPU.
             child_cpu = re.search(r"child_task_cpu_msec=([\d.]+)", result.stderr)
             if child_cpu is None:
                 raise RuntimeError("wait4 wrapper did not report child task CPU")
@@ -137,7 +137,7 @@ def main():
     summary = {}
     for phase in ("AA", "AB"):
         summary[phase] = {}
-        for metric in ("instructions", "cycles", "task-clock", *(["perf-task-clock"] if args.task_cpu == "total" else []), *(["peak-rss-kib"] if args.peak_rss else [])):
+        for metric in ("instructions", "cycles", "task-clock", *(["perf-task-clock"] if args.task_cpu == "wait4-total" else []), *(["peak-rss-kib"] if args.peak_rss else [])):
             samples = {leg: [row["metrics"][metric] for row in records
                              if row["phase"] == phase and row["leg"] == leg]
                        for leg in ("A", "B")}
