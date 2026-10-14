@@ -62,9 +62,9 @@ supplied at construction mints refs from the shared reference counter.
 The wheel combines a binary min-heap ordered by deadline and insertion
 sequence with a ref-keyed map of live entries. Insert is `O(log n)`; read and
 cancel are expected `O(1)`; expiry is amortized `O(log n)` per removed slot.
-Cancellation and replacement use lazy heap deletion. When stale slots reach
-at least sixty-four and outnumber live entries, the wheel rebuilds from the
-live map to bound retained tombstones while preserving order.
+Cancellation and replacement use lazy heap deletion. When total heap slots
+reach at least sixty-four and at least twice the live-entry count, the wheel
+rebuilds from the live map to bound retained tombstones while preserving order.
 If the live map's historical capacity exceeds current heap length, compaction
 first admits a dense replacement map with the same hasher state. Both map and
 heap capacity admit fallibly before any live entry moves. Original ref keys and

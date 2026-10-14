@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Fallible sparse timer-map rebuilding, 2026-10-14](timer-sparse-map-rebuild-2026-10-14.md)
+
 - [Historical timer heap-scan compaction, rejected, 2026-10-14](timer-compaction-scan-2026-10-14.md)
 
 - [Inline trace message eligibility, rejected, 2026-10-14](trace-message-inline-2026-10-14.md)

@@ -36,3 +36,36 @@
 
 [Raw comparison](../runs/timer-compaction-scan-2026-10-14.md) retains all nine
 matched rows. Timer F3 remains genuine and open, not backlogged or dismissed.
+
+
+## Sparse-map rebuild through an unguarded cancellation helper
+
+- **Idea:** Admit and move historically sparse timer maps into fresh storage
+  before heap reconstruction, calling the larger helper on every cancellation.
+- **Verdict:** superseded by the small owning-entry guard; the map rebuild
+  itself is accepted. Do not reintroduce the unconditional helper call.
+- **Evidence:** 2026-10-14, current map enumeration versus the private safe
+  default-feature release candidate. Twenty-one rows each have seven
+  alternating A/A then seven A/B pairs on CPU2, complete actual arm/read/cancel
+  churn with setup/expiry included. Dense64/4096/65536 CPU
+  +1.222%/+2.035%/+2.614%, cycles +0.107%/+0.259%/+1.838%, instructions
+  +0.296%/+0.037%/+0.026%. A/A CPU -0.215%/+1.749%/+0.038%, with overlapping
+  ranges; this does not prove a universal dense regression. Keeping the small
+  trigger ahead of the larger helper avoids the extra ordinary-cancellation
+  call. Guarded and final production comparisons were rebuilt and rerun from
+  new frozen sources, not pooled with those figures. Final dense CPU
+  +0.072%/+0.261%/-0.327%, instructions -0.055%/+0.057%/+0.011%.
+  Final peak4096/live1 CPU -4.023%; peak65536/live1/32 -16.730%/-25.940%.
+  Sparse source profile pairs add one allocation once and retain map capacity
+  3/56 for live1/32; dense allocations are unchanged. Both reserves precede
+  owner movement and all resource/refusal/FIFO tests pass. No Rust compilation
+  ran during these windows; no whole-VM or isolated rebuild-latency claim.
+- **Source:** `perf-rejected/dreamvm-timer/unguarded-sparse-map-rebuild` retains
+  the private unguarded variant, `perf/timer-rebuild/baseline` the current peer.
+  The sole production compactor uses the small guard and no old helper/selector.
+- **Reopen when:** A new compiler/layout qualifies cancellation and dense
+  controls against then-current guarded production. There is no reason to
+  reopen the accepted ownership transfer merely to reintroduce this call.
+
+[Full comparison](../runs/timer-sparse-map-rebuild-2026-10-14.md) and its packet
+retain the three independently frozen comparisons and allocation evidence.
