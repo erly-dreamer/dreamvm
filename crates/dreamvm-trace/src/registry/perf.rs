@@ -161,6 +161,10 @@ fn check_calls(
         count
     };
     assert_eq!(routes.len(), expected);
+    println!(
+        "retained_route_capacity_bytes={}",
+        routes.capacity() * core::mem::size_of::<SelectedCallTraceRoute>()
+    );
     let local = !matches!(case, "global-exact" | "local-disabled");
     for (index, route) in routes.iter().enumerate() {
         assert_eq!(
