@@ -4638,8 +4638,9 @@ impl ProcessTermScope<'_> {
             .map_err(ProcessOwnedTermCohortDetachFailure::Cohort)
     }
 
-    /// Detach ordered source roles once and clone their immutable owners into
-    /// preallocated destination cohorts.
+    /// Detach ordered source roles once into preallocated destination cohorts.
+    /// Earlier destinations clone their immutable owners; the final destination
+    /// consumes its selected original roles.
     ///
     /// Each destination arity selects the prefix `roots[..arity]`. This makes
     /// `[reason, trace_label]` serve reason-only and reason-plus-trace exit
@@ -4706,21 +4707,30 @@ impl ProcessTermScope<'_> {
             .detach_owned_term_cohort(lease, roots)
             .map_err(ProcessOwnedTermFanoutDetachFailure::Detach)?
             .into_exact_terms();
-        for (destination, (arity, mut storage)) in destination_arities
-            .iter()
-            .copied()
-            .zip(destinations)
-            .enumerate()
-        {
-            storage.extend(source[..arity.get()].iter().cloned());
-            let cohort = OwnedTermCohort::from_preallocated(storage).map_err(|rejection| {
+        let seal = |destination, storage| {
+            OwnedTermCohort::from_preallocated(storage).map_err(|rejection| {
                 ProcessOwnedTermFanoutDetachFailure::Cohort {
                     destination,
                     rejection,
                 }
-            })?;
-            cohorts.push(cohort);
+            })
+        };
+        let mut destinations = destination_arities
+            .iter()
+            .copied()
+            .zip(destinations)
+            .enumerate();
+        let (last_destination, (last_arity, mut last_storage)) = destinations
+            .next_back()
+            .expect("nonempty destination census was admitted");
+        for (destination, (arity, mut storage)) in destinations {
+            storage.extend(source[..arity.get()].iter().cloned());
+            cohorts.push(seal(destination, storage)?);
         }
+        // Keep any unused suffix until the operation retires its source roles.
+        let mut source = source.into_vec().into_iter();
+        last_storage.extend(source.by_ref().take(last_arity.get()));
+        cohorts.push(seal(last_destination, last_storage)?);
         debug_assert_eq!(cohorts.len(), destination_arities.len());
         Ok(OwnedTermFanout {
             cohorts: cohorts.into_boxed_slice(),
