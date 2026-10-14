@@ -422,3 +422,7 @@ fn bigint_to_etf(n: &NumBigInt) -> EtfTerm {
         digits: bytes,
     })
 }
+
+#[cfg(test)]
+#[path = "conv_perf.rs"]
+mod perf;

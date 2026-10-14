@@ -1,0 +1,149 @@
+//! Real immutable-owner conversion workloads, with source building outside loops.
+use std::{convert::Infallible, hint::black_box};
+
+use dreamvm_gc::ProcessHeap;
+use dreamvm_term::{
+    FragmentBigIntSign, OwnedTermVisitEvent, PreparedTermBuildPlan, VmIdentityDomain,
+    VmIdentityRuntimeOwner,
+};
+use num_bigint::{BigInt, Sign};
+
+use super::{OwnedEtfFrame, OwnedEtfValue, OwnedEtfVisitor, owned_to_etf};
+
+#[test]
+fn magnitude_conversion_preserves_zero_sign_and_partial_high_limbs() {
+    for limbs in [
+        vec![],
+        vec![0],
+        vec![0, 0],
+        vec![1],
+        vec![u64::MAX],
+        vec![0, 1],
+        vec![1, 0],
+    ] {
+        for (sign, arithmetic_sign) in [
+            (FragmentBigIntSign::Positive, Sign::Plus),
+            (FragmentBigIntSign::Negative, Sign::Minus),
+        ] {
+            let digits: Vec<u32> = limbs
+                .iter()
+                .flat_map(|limb: &u64| [*limb as u32, (*limb >> 32) as u32])
+                .collect();
+            let expected = super::bigint_to_etf(&BigInt::new(arithmetic_sign, digits));
+            let actual = OwnedEtfVisitor::leaf(OwnedTermVisitEvent::BigInt {
+                sign,
+                limbs: limbs.clone().into_boxed_slice(),
+            })
+            .unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "fixed-work conversion driver; run explicitly under pinned perf stat"]
+fn owned_conversion() {
+    let case = std::env::var("DREAM_ETF_CONV_CASE").expect("name a conversion workload");
+    let iterations: usize = std::env::var("DREAM_ETF_PERF_ITERS")
+        .unwrap_or_else(|_| "10000".to_owned())
+        .parse()
+        .unwrap();
+    assert!(iterations > 0);
+    let mut parts = case.split('-');
+    let shape = parts.next().unwrap();
+    let width: usize = parts.next().unwrap().parse().unwrap();
+    assert!(width > 0 && width <= 4096);
+    let negative_or_improper = parts.next() == Some("negative");
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut expected = erly_etf::Term::Nil;
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = match shape {
+            "bigint" => {
+                let mut limbs = vec![0x8123456789abcdefu64; width];
+                *limbs.last_mut().unwrap() = 0x8000000000000001;
+                let digits = limbs
+                    .iter()
+                    .flat_map(|limb| [*limb as u32, (*limb >> 32) as u32])
+                    .collect();
+                expected = super::bigint_to_etf(&BigInt::new(
+                    if negative_or_improper {
+                        Sign::Minus
+                    } else {
+                        Sign::Plus
+                    },
+                    digits,
+                ));
+                builder.integer_from_magnitude(negative_or_improper, &limbs)?
+            }
+            "list" => {
+                let mut tail = if negative_or_improper {
+                    builder.small(7)?
+                } else {
+                    builder.nil()?
+                };
+                for index in (0..width).rev() {
+                    let head = builder.small((index % 31) as i64)?;
+                    tail = builder.cons(head, tail)?;
+                }
+                expected = erly_etf::Term::List {
+                    elements: (0..width)
+                        .map(|index| erly_etf::Term::SmallInteger((index % 31) as u8))
+                        .collect(),
+                    tail: Box::new(if negative_or_improper {
+                        erly_etf::Term::SmallInteger(7)
+                    } else {
+                        erly_etf::Term::Nil
+                    }),
+                };
+                tail
+            }
+            "tuple" => {
+                let fields = (0..width)
+                    .map(|index| builder.small((index % 31) as i64))
+                    .collect::<Result<Vec<_>, _>>()?;
+                expected = erly_etf::Term::Tuple(
+                    (0..width)
+                        .map(|index| erly_etf::Term::SmallInteger((index % 31) as u8))
+                        .collect(),
+                );
+                builder.tuple(&fields)?
+            }
+            "deep" => {
+                let mut value = builder.small(7)?;
+                expected = erly_etf::Term::SmallInteger(7);
+                for _ in 0..width {
+                    value = builder.tuple(&[value])?;
+                    expected = erly_etf::Term::Tuple(vec![expected]);
+                }
+                value
+            }
+            "small" => {
+                expected = erly_etf::Term::SmallInteger(7);
+                builder.small(7)?
+            }
+            _ => panic!("unknown conversion workload"),
+        };
+        builder.select_result(value)
+    })
+    .unwrap();
+    let (source, incident) =
+        ProcessHeap::build_off_vm_owned_plan(&lease, plan, |_| -> Result<_, Infallible> {
+            unreachable!("numeric workloads admit no atoms")
+        })
+        .unwrap();
+    assert!(!incident);
+    assert_eq!(owned_to_etf(source.clone()).unwrap(), expected);
+    let expected_width = erly_etf::encode_with_prefix(&expected).len();
+    let mut digest = 0usize;
+    for _ in 0..iterations {
+        let result = owned_to_etf(black_box(source.clone())).unwrap();
+        black_box(result);
+        digest = digest.wrapping_add(expected_width);
+    }
+    println!(
+        "case={case} iterations={iterations} frame_bytes={} value_bytes={} work_digest={digest}",
+        std::mem::size_of::<OwnedEtfFrame>(),
+        std::mem::size_of::<OwnedEtfValue>()
+    );
+}

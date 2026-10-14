@@ -1791,6 +1791,7 @@ name = "dreamvm-etf"
 version = "0.8.0-dev"
 dependencies = [
  "dreamvm-alloc",
+ "dreamvm-gc",
  "dreamvm-term",
  "erly-etf",
  "erly-symbols",
