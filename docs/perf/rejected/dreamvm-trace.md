@@ -37,3 +37,45 @@
 [Raw comparison](../runs/trace-message-counted-2026-10-14.md) retains every
 sample and profiling pair. Trace F6 is still genuine and open; this rejected
 implementation does not defer or dismiss it.
+
+
+## Cache borrowed eligible message rows before output reservation
+
+- **Idea:** Scan memberships once, keep the first borrowed eligible row inline,
+  then reserve S-1 borrowed tuple seats when another qualifies. Reserve exact K
+  owned output seats only after eligibility is complete; retain destinations
+  afterwards. Avoid the counted candidate's repeated map lookups.
+- **Verdict:** slower.
+- **Evidence:** 2026-10-14, current all-registry reservation compared with this
+  private cfg(test) candidate, same default-feature release owning harness.
+  Thirty rows each have seven alternating A/A followed by seven alternating
+  A/B pairs on CPU 2 or fixed reader CPUs 2/3; matched digests and fully retired
+  outputs. Full S=K=8 instructions/cycles/CPU +13.831%/+28.152%/+24.000%;
+  full64 +10.180%/+23.499%/+20.741%; full256 +7.314%/+22.731%/+21.983%.
+  Their A/A CPU drift is +0.581%/-0.744%/+0.564%. Two-reader full64
+  +7.597%/+9.752%/+10.166%; full256 +7.777%/+17.597%/+17.728%, with A/A
+  CPU +0.467%/-4.953%. S=K=1 costs +8.500%/+7.426%/+7.008% with A/A
+  +0.271%. Partial K=32 of S=64 costs +6.191%/+12.115%/+10.801%; K=128
+  of S=256 costs +5.899%/+13.111%/+11.589%, A/A -0.702%/-0.130%.
+  Each worker performs max(1000,100000/max(S,1)) snapshots per leg.
+  Fourteen heaptrack pairs at 100 operations plus one correctness snapshot
+  show 101 fewer allocations for nonempty S with K=0, unchanged for K=1,
+  and 101 more for K>1. Retained output at S=256,K=1 shrinks 24576->96 bytes,
+  K=2 to192 and K=128 to12288, but K>1 also requests a transient borrowed
+  scratch of 32*(S-1) bytes (8160 at S=256). Dense output stays24576.
+  No concurrent Rust builds ran during timing. Off/absent/expired/self/module
+  and two-reader controls are retained in the linked packet; no profiler peak,
+  short-row throughput or transitive memory census claim is made.
+- **Source:** `perf-rejected/dreamvm-trace/borrowed-message-eligibility` retains
+  the full private candidate. `perf/trace-message-routes/baseline` freezes
+  current production. Production had no runtime consumer or selector; the
+  rejected kernel is absent from accepted source. Fresh-eyes source review,
+  owning tests, formatter and all-target clippy passed.
+- **Reopen when:** A single eligibility pass avoids the dense scratch/control
+  costs while reducing sparse output reservation, without retaining destinations
+  before all fallible capacity admission. Qualify exact program identity,
+  refusal, Port destinations and the complete sparse/partial/dense/readers grid.
+
+[Raw comparison](../runs/trace-message-borrowed-2026-10-14.md) retains every
+sample and allocation pair. Trace F6 remains genuine and open; rejecting this
+kernel does not defer or dismiss the finding.
