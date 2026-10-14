@@ -1,5 +1,10 @@
 # `dreamvm-term`
 
+Fragment manifest joining advances by each sealed object's checked span,
+including skipped families. Exact starts, boxed payload shape and cons bounds
+remain qualified in segment order; tuple fields and numeric payload interiors
+do not require separate start-index probes.
+
 Direct-coordinate qualification consumes the complete array geometry already
 checked when its immutable B5 source opens. It subtracts the original base
 and selected array offset, checks word capacity and alignment, then reads the

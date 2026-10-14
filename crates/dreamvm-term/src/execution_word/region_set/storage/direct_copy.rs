@@ -361,7 +361,10 @@ impl RegionSetOwner {
             source: std::cell::OnceCell::from(source),
             _thread_bound: PhantomData,
         };
-        let source = reader.source.get().expect("the graph source is already open");
+        let source = reader
+            .source
+            .get()
+            .expect("the graph source is already open");
         let allocator = capture_allocator();
         let mut values = BuildVec::new_in(allocator.clone());
         let mut nodes = BuildVec::new_in(allocator.clone());

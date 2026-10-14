@@ -1069,17 +1069,25 @@ impl SealedFragmentSegment {
         reason = "C1 retains exact-start validation before RegionSet projection"
     )]
     fn exact_start_shape(&self, offset: WordOffset) -> Option<FragmentObjectShape> {
+        self.exact_start_shape_and_span(offset)
+            .map(|(shape, _)| shape)
+    }
+
+    fn exact_start_shape_and_span(
+        &self,
+        offset: WordOffset,
+    ) -> Option<(FragmentObjectShape, usize)> {
         let extent = usize::try_from(self._extent.get()).ok()?;
         let offset = usize::try_from(offset.get()).ok()?;
         match self.start_index.kind(extent, offset) {
             PackedFragmentStartKind::None | PackedFragmentStartKind::Reserved => None,
             PackedFragmentStartKind::Boxed => {
-                exact_boxed_shape_and_span(&self.words, offset, extent).map(|(shape, _)| shape)
+                exact_boxed_shape_and_span(&self.words, offset, extent)
             }
             PackedFragmentStartKind::Cons => offset
                 .checked_add(2)
                 .filter(|end| *end <= extent && *end <= self.words.len())
-                .map(|_| FragmentObjectShape::Cons),
+                .map(|_| (FragmentObjectShape::Cons, 2)),
         }
     }
 }
@@ -1666,25 +1674,35 @@ impl FragmentBackingV1 {
         for segment in &self.segments {
             let extent = usize::try_from(segment._extent.get())
                 .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-            for offset in 0..extent {
+            let mut offset = 0;
+            while offset < extent {
                 let offset_word = WordOffset::new(
                     u64::try_from(offset)
                         .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?,
                 )
                 .map_err(|_| FragmentProjectionRejection::CoordinateOutsideBacking)?;
-                let Some(
-                    shape @ (FragmentObjectShape::Binary
-                    | FragmentObjectShape::BitBinary
-                    | FragmentObjectShape::Resource
-                    | FragmentObjectShape::MagicRef
-                    | FragmentObjectShape::Ref
-                    | FragmentObjectShape::Port
-                    | FragmentObjectShape::Pid
-                    | FragmentObjectShape::HamtMap),
-                ) = segment.exact_start_shape(offset_word)
-                else {
+                let (shape, span) = segment
+                    .exact_start_shape_and_span(offset_word)
+                    .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
+                // Sealing proves complete object coverage. Advance before family
+                // skips so interiors are never mistaken for independent starts.
+                offset = offset
+                    .checked_add(span)
+                    .filter(|end| *end <= extent)
+                    .ok_or(FragmentProjectionRejection::CoordinateOutsideBacking)?;
+                if !matches!(
+                    shape,
+                    FragmentObjectShape::Binary
+                        | FragmentObjectShape::BitBinary
+                        | FragmentObjectShape::Resource
+                        | FragmentObjectShape::MagicRef
+                        | FragmentObjectShape::Ref
+                        | FragmentObjectShape::Port
+                        | FragmentObjectShape::Pid
+                        | FragmentObjectShape::HamtMap
+                ) {
                     continue;
-                };
+                }
                 let resolved = ResolvedFragmentRoot {
                     location: FragmentRootLocation::new(
                         FragmentRootShape::Boxed,
@@ -4146,6 +4164,96 @@ mod tests {
                 StructuralFragmentSealRejection::MalformedWord
             );
         }
+    }
+
+    #[test]
+    fn manifest_projection_order_skips_complete_tuple_cons_and_bigint_spans() {
+        let proof = super::super::execution_word_proof();
+        let lease = NonZeroU32::new(1).unwrap();
+        let mut first_words = vec![proof.fragment_header(ObjectKind::Tuple, 1024).unwrap()];
+        first_words.resize(1025, proof.fragment_nil());
+        first_words.extend([
+            proof.fragment_header(ObjectKind::Resource, 1).unwrap(),
+            proof.fragment_resource_lease_id(lease).unwrap(),
+        ]);
+        let second_words = vec![
+            proof.fragment_nil(),
+            proof.fragment_nil(),
+            proof.fragment_header(ObjectKind::BigInt, 3).unwrap(),
+            proof.fragment_bigint_sign(FragmentBigIntSign::Positive),
+            proof.fragment_bigint_limb(0),
+            proof.fragment_bigint_limb(1),
+            proof.fragment_header(ObjectKind::MagicRef, 1).unwrap(),
+            proof.fragment_magic_lease_id(lease).unwrap(),
+        ];
+        let backing = candidate(
+            &proof,
+            vec![
+                segment(
+                    &proof,
+                    1,
+                    first_words,
+                    vec![
+                        object(&proof, 0, FragmentObjectShape::Tuple),
+                        object(&proof, 1025, FragmentObjectShape::Resource),
+                    ],
+                    0,
+                ),
+                segment(
+                    &proof,
+                    2,
+                    second_words,
+                    vec![
+                        object(&proof, 0, FragmentObjectShape::Cons),
+                        object(&proof, 2, FragmentObjectShape::BigInt),
+                        object(&proof, 6, FragmentObjectShape::MagicRef),
+                    ],
+                    0,
+                ),
+            ],
+            vec![
+                root(&proof, 1, 0, FragmentRootShape::Boxed),
+                root(&proof, 1, 1025, FragmentRootShape::Boxed),
+                root(&proof, 2, 0, FragmentRootShape::Cons),
+                root(&proof, 2, 2, FragmentRootShape::Boxed),
+                root(&proof, 2, 6, FragmentRootShape::Boxed),
+            ],
+        )
+        .seal()
+        .unwrap()
+        .into_parts()
+        .0
+        .into_fragment_backing()
+        .unwrap()
+        .into_parts()
+        .0;
+        let mut visited = Vec::new();
+        backing
+            .visit_manifest_projections(|resolved, projection| {
+                assert!(matches!(
+                    projection,
+                    FragmentManifestProjection::Resource(_) | FragmentManifestProjection::Magic(_)
+                ));
+                visited.push(resolved.root_location());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            visited,
+            [
+                root(&proof, 1, 1025, FragmentRootShape::Boxed),
+                root(&proof, 2, 6, FragmentRootShape::Boxed),
+            ]
+        );
+        let mut calls = 0;
+        assert_eq!(
+            backing.visit_manifest_projections(|_, _| {
+                calls += 1;
+                Err(FragmentProjectionRejection::CoordinateOutsideBacking)
+            }),
+            Err(FragmentProjectionRejection::CoordinateOutsideBacking)
+        );
+        assert_eq!(calls, 1);
     }
 
     #[test]

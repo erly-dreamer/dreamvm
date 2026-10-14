@@ -12,6 +12,7 @@ standing and evidence limits.
 | [Runtime delivery](runtime-architecture-ceiling-removal.md) | Deliver the joint interop/performance path and qualify the integrated product |
 | [Rust and BEAM process convergence](rust-beam-process-convergence.md) | One mailbox, interpreted same-pid apply, application callbacks, remaining homes, and public activation |
 | [Performance recovery and OTP gaps](otp-performance-gap-closure.md) | Recover every original pre-C1/C3 benchmark and remove attributed complete-operation costs |
+| [Term preparation and ownership](term-preparation-and-ownership.md) | Remove redundant preparation and unused ownership machinery while preserving term contracts |
 | [Rustler compatibility](rustler-compatibility.md) | Restore linked application registration, settle the upstream-version choice, and qualify current ownership |
 | [OTP parity closure](otp-parity-closure.md) | Close observable gaps against pinned OTP |
 | [Conformance coverage](conformance-corpus-breadth.md) | Refresh and classify evidence, resolve incomplete runs, add missing upstream paths and cross-engine coverage |
