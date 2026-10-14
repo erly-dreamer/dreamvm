@@ -496,6 +496,17 @@ result. This follows pinned OTP `utils.c::eq` and `erts_cmp_compound`, which
 skip identical terms before descendant comparison. Activated, Store, Hybrid
 and candidate namespaces retain their ordinary comparison path.
 
+The private default-off `perf-rooted-semantic-slices` experiment lends one
+immutable source pair across charged bookkeeping and already qualified scalar
+work. It returns to the existing admission loop before each distinct resident
+or Hybrid child locus. The loan ends within the API invocation, and the
+ordinary work quantum, root inventory, refusal, publication and collection
+contracts remain unchanged. The complete ETF roundtrip is the measurement
+consumer; this is an unmeasured comparison-preparation candidate, not a codec
+or GC speed claim. Retain it only after complete-operation evidence and the
+existing yielding/collection controls; delete it if they require weaker laws
+or the consumer shows no supported reduction.
+
 Detached flat-map import copies pairs in its already prepared runtime key
 order before publishing a canonical resident descriptor. Direct atom keys use
 VM registry order, as in OTP `erts_cmp_flatmap_keys`; other keys use the

@@ -44392,7 +44392,7 @@ impl RegionSetOwner {
                     right_source.value(PreparedLexicalSemanticValueLocus::Root),
                     Ok(SemanticValue::Scalar(_))
                 );
-            let slice_budget = if scalar_quantum {
+            let slice_budget = if scalar_quantum || cfg!(feature = "perf-rooted-semantic-slices") {
                 work_budget - work_charged
             } else {
                 1
@@ -55998,9 +55998,40 @@ impl RegionSetOwner {
                     relation,
                 });
         }
+        #[cfg(feature = "perf-rooted-semantic-slices")]
+        let preflighted_children = workspace.pending_rooted_resident_children();
+        #[cfg(feature = "perf-rooted-semantic-slices")]
+        let preflighted_hybrid_children = [
+            workspace
+                .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairLeft),
+            workspace
+                .pending_hybrid_base_child(PreparedMapUpdateResidentSemanticTaskSide::PairRight),
+        ];
         let mut work_charged = 0usize;
 
         while work_charged < work_budget {
+            #[cfg(feature = "perf-rooted-semantic-slices")]
+            if work_charged != 0 {
+                let children = workspace.pending_rooted_resident_children();
+                let hybrid_children = [
+                    workspace.pending_hybrid_base_child(
+                        PreparedMapUpdateResidentSemanticTaskSide::PairLeft,
+                    ),
+                    workspace.pending_hybrid_base_child(
+                        PreparedMapUpdateResidentSemanticTaskSide::PairRight,
+                    ),
+                ];
+                // The pair loan can cover bookkeeping and the already
+                // preflighted scalar. A new descendant must return to the
+                // outer admission loop before borrowing or binding its owner.
+                if children != preflighted_children && children.iter().any(Option::is_some)
+                    || hybrid_children != preflighted_hybrid_children
+                        && hybrid_children.iter().any(Option::is_some)
+                {
+                    return Ok(PreparedLexicalSemanticWorkspaceProgress::Pending { work_charged });
+                }
+            }
+
             match workspace.scalar_cursor {
                 Some(PreparedLexicalSemanticScalarCursor::Pair {
                     left,
