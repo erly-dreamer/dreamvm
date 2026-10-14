@@ -49,6 +49,10 @@ to read a process heap outside its destination scope.
 `SelectedEncodeSource` owns one Rust value and has no destination-local plan.
 The scheduler turns it into canonical roles only after bounded admission.
 Preparation failure returns the source and all roles already formed.
+The same-pid argument producer can prepare through a borrowed source seam,
+retaining the original Rust value while catching encoding. It retires that
+source independently from formed recipe roles outside resident loans; this
+does not change the existing consuming seal contracts.
 Destination-aware sealing preserves local PID, reference, and port authority
 only in the receiving VM. Foreign typed identities become external canonical
 values retained by that VM. This conversion does not import foreign owned

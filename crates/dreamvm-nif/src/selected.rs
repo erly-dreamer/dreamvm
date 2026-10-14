@@ -1450,6 +1450,11 @@ pub struct SelectedEncodeSource {
 }
 
 trait SelectedEncodeSourceValue: Send {
+    fn prepare(
+        &self,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<SelectedEncodeRecipe, SelectedEncodeBorrowFailure>;
+
     fn seal(
         self: Box<Self>,
         identity_domain: Option<&VmIdentityDomain>,
@@ -1462,6 +1467,13 @@ impl<T> SelectedEncodeSourceValue for TypedSelectedEncodeSource<T>
 where
     T: Encode + Send + 'static,
 {
+    fn prepare(
+        &self,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<SelectedEncodeRecipe, SelectedEncodeBorrowFailure> {
+        SelectedEncodeRecipe::try_from_borrowed_in(&self.0, identity_domain)
+    }
+
     fn seal(
         self: Box<Self>,
         identity_domain: Option<&VmIdentityDomain>,
@@ -1497,6 +1509,21 @@ impl SelectedEncodeSource {
         Self {
             source: Box::new(TypedSelectedEncodeSource(source)),
         }
+    }
+
+    /// Prepare a receiving-VM recipe while retaining the original Rust source.
+    ///
+    /// The same-pid argument consumer uses this borrowed seam to catch encoding
+    /// and retire the source independently from formed recipe owners, outside
+    /// resident loans. The caller must handle arbitrary encoder panics and
+    /// retire both owners on rejection. Foreign local identities become
+    /// external values, as with [`Self::seal_in`].
+    #[doc(hidden)]
+    pub fn prepare_in(
+        &self,
+        identity_domain: &VmIdentityDomain,
+    ) -> Result<SelectedEncodeRecipe, SelectedEncodeBorrowFailure> {
+        self.source.prepare(identity_domain)
     }
 
     /// Seal this source into the scheduler-local semantic build recipe.
