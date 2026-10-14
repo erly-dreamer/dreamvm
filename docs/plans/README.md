@@ -13,7 +13,7 @@ standing and evidence limits.
 | [Rust and BEAM process convergence](rust-beam-process-convergence.md) | One mailbox, interpreted same-pid apply, application callbacks, remaining homes, and public activation |
 | [Performance recovery and OTP gaps](otp-performance-gap-closure.md) | Recover every original pre-C1/C3 benchmark and remove attributed complete-operation costs |
 | [Term preparation and ownership](term-preparation-and-ownership.md) | Remove redundant preparation and unused ownership machinery while preserving term contracts |
-| [Rustler compatibility](rustler-compatibility.md) | Qualify linked application ownership and lifecycle, and settle the upstream-version choice |
+| [Rustler compatibility](rustler-compatibility.md) | Qualify linked application ownership and lifecycle under the retained 0.37.4 source profile |
 | [OTP parity closure](otp-parity-closure.md) | Close observable gaps against pinned OTP |
 | [Conformance coverage](conformance-corpus-breadth.md) | Refresh and classify evidence, resolve incomplete runs, add missing upstream paths and cross-engine coverage |
 

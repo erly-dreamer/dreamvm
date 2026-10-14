@@ -31,11 +31,10 @@ the stock OTP oracle to qualify the changed C1 ownership and scheduler boundary.
 qualify that activation.
 
 Linked Rust callbacks do not require broad JIT/AOT coverage. General callback
-reentry uses the same process-owned parent as interpreted apply. Evaluate the
-upstream-version choice early enough to avoid restoring one generated API only
-to replace it immediately. Common callback/ownership work can proceed while
-that comparison runs. If an upgrade is selected, qualify it in the same public
-activation; the old certification does not certify the newer source surface.
+reentry uses the same process-owned parent as interpreted apply. The source
+profile remains 0.37.4 under the decision below. A future upgrade must qualify
+its concrete consumer through the same public activation; the old
+certification does not certify the newer source surface.
 
 ## Contracts to preserve
 
