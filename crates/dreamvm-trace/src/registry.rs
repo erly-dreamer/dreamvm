@@ -2465,33 +2465,40 @@ fn selected_covering_call_pattern<'registry>(
         (&registry.local_patterns, true),
         (&registry.patterns, false),
     ] {
-        for candidate in [
-            key.clone(),
-            MfaKey {
-                module: key.module.clone(),
-                function: key.function.clone(),
-                arity: u32::MAX,
-            },
-            MfaKey {
-                module: key.module.clone(),
-                function: "$all$".to_string(),
-                arity: u32::MAX,
-            },
-            MfaKey {
-                module: "$all$".to_string(),
-                function: "$all$".to_string(),
-                arity: u32::MAX,
-            },
-        ] {
-            if let Some(value) = surface.get(&candidate) {
-                // A disable shadows broader wildcards on this surface only.
-                // Global publication clears the local breakpoint surface, and
-                // that tombstone must not suppress its global export route.
-                if matches!(value, MatchSpecValue::Disable) {
-                    break;
-                }
-                return Some((value, local));
+        if surface.is_empty() {
+            continue;
+        }
+        let value = surface
+            .get(key)
+            .or_else(|| {
+                surface.get(&MfaKey {
+                    module: key.module.clone(),
+                    function: key.function.clone(),
+                    arity: u32::MAX,
+                })
+            })
+            .or_else(|| {
+                surface.get(&MfaKey {
+                    module: key.module.clone(),
+                    function: "$all$".to_string(),
+                    arity: u32::MAX,
+                })
+            })
+            .or_else(|| {
+                surface.get(&MfaKey {
+                    module: "$all$".to_string(),
+                    function: "$all$".to_string(),
+                    arity: u32::MAX,
+                })
+            });
+        if let Some(value) = value {
+            // A disable shadows broader wildcards on this surface only.
+            // Global publication clears the local breakpoint surface, and
+            // that tombstone must not suppress its global export route.
+            if matches!(value, MatchSpecValue::Disable) {
+                continue;
             }
+            return Some((value, local));
         }
     }
     None
