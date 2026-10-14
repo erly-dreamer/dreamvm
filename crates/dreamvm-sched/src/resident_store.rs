@@ -13546,6 +13546,15 @@ mod tests {
             size_of::<ResidentExecution>(),
             slot + body,
         );
+        eprintln!(
+            "density components: heap={} startup={} pending_terminal={} deferred_terminal={} cleanup_owner={} origin_allocator={}",
+            size_of::<ProcessHeap>(),
+            size_of::<Option<ExactChildCleanup>>(),
+            size_of::<Option<crate::process_kernel::PendingSelectedResidentTerminal>>(),
+            size_of::<Option<crate::process_kernel::PreparedSelectedResidentTerminal>>(),
+            size_of::<crate::process_kernel::PreparedResidentTerminalCleanupOwner>(),
+            size_of::<dreamvm_alloc::OriginAllocator>()
+        );
         assert!(
             slot + body <= RECORDED_LIVE_RESIDENT_BYTES,
             "a live resident costs {} bytes of store structure, over the \

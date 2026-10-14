@@ -112,9 +112,12 @@ the same owner, while independent constructors create independent accounts.
 Supplied atom storage retains its allocation origin. These joins neither certify
 complete allocation coverage nor activate a supported memory query.
 
-Terminal cleanup backing retains its original allocation handle through
-preparation, containment and source inverse storage. Restoration admits new
-backing under the destination context. The existing allocator provider charges
+Terminal cleanup owns one exact allocator-aware boxed element, retaining its
+original allocation handle through preparation, containment and source inverse
+storage. The fixed singleton avoids a Vec length and capacity in each hot
+resident terminal header; admission remains one fallible cold allocation.
+Its allocation-free flight conversion retains the empty original storage for
+rollback. Restoration admits new backing under the destination context. The existing allocator provider charges
 and releases the same requested bytes directly when globally qualified;
 uninstalled embedders keep its ordinary global allocation path. Cleanup
 reservation, ownership, retry and retirement semantics are unchanged.

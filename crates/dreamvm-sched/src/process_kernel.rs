@@ -8307,8 +8307,10 @@ pub(crate) struct PreparedResidentTerminalRecord {
 
 /// One fallibly admitted cleanup cohort, moved unchanged through terminal retries.
 pub(crate) struct PreparedResidentTerminalCleanupOwner {
-    storage:
-        allocator_api2::vec::Vec<PreparedResidentTerminalCleanup, dreamvm_alloc::OriginAllocator>,
+    storage: allocator_api2::boxed::Box<
+        [PreparedResidentTerminalCleanup; 1],
+        dreamvm_alloc::OriginAllocator,
+    >,
 }
 
 /// Preadmitted empty cleanup storage, before any terminal owns its fields.
@@ -8374,10 +8376,8 @@ pub(crate) fn reject_next_terminal_cleanup_allocation_for_test() {
 
 impl PreparedResidentTerminalCleanupOwner {
     fn into_cleanup(self) -> PreparedResidentTerminalCleanup {
-        let mut storage = self.storage;
-        storage
-            .pop()
-            .expect("ordinary terminal cleanup retains its admitted cohort")
+        let [cleanup] = allocator_api2::boxed::Box::into_inner(self.storage);
+        cleanup
     }
 
     pub(crate) fn try_new() -> Result<Self, ResidentTerminalPrepareError> {
@@ -8385,11 +8385,11 @@ impl PreparedResidentTerminalCleanupOwner {
         if REJECT_NEXT_TERMINAL_CLEANUP_ALLOCATION.with(|reject| reject.replace(false)) {
             return Err(ResidentTerminalPrepareError::CleanupAllocation);
         }
-        let mut storage = allocator_api2::vec::Vec::new_in(dreamvm_alloc::capture_allocator());
-        storage
-            .try_reserve_exact(1)
-            .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
-        storage.push(PreparedResidentTerminalCleanup::empty());
+        let storage = allocator_api2::boxed::Box::try_new_in(
+            [PreparedResidentTerminalCleanup::empty()],
+            dreamvm_alloc::capture_allocator(),
+        )
+        .map_err(|_| ResidentTerminalPrepareError::CleanupAllocation)?;
         Ok(Self { storage })
     }
 }
@@ -13077,7 +13077,7 @@ impl PreparedResidentTerminalCleanupOwner {
     ) -> Result<PreparedTerminalOwnerForward, TerminalTransferRefusal> {
         let mut values = Vec::new();
         values
-            .try_reserve_exact(self.storage.capacity())
+            .try_reserve_exact(self.storage.len())
             .map_err(|_| TerminalTransferRefusal::Allocation)?;
         let mut forward = Vec::new();
         forward
@@ -13087,7 +13087,7 @@ impl PreparedResidentTerminalCleanupOwner {
         inverse
             .try_reserve_exact(self.storage.len())
             .map_err(|_| TerminalTransferRefusal::Allocation)?;
-        for value in &self.storage {
+        for value in self.storage.iter() {
             let code = value
                 .nif_init_retirement
                 .as_ref()
@@ -13133,9 +13133,9 @@ impl PreparedResidentTerminalCleanupOwner {
         self,
         storage: PreparedTerminalOwnerForward,
     ) -> (PreparedTerminalOwnerFlight, PreparedTerminalOwnerInverse) {
-        let Self {
-            storage: mut original,
-        } = self;
+        // The flight retains this exact allocation empty for rollback.
+        // A fixed-array box converts to its one-element Vec without allocation.
+        let mut original = self.storage.into_vec();
         let PreparedTerminalOwnerForward {
             mut values,
             forward,
@@ -13385,7 +13385,11 @@ impl PreparedTerminalOwnerFlight {
         for (value, inverse) in self.values.into_iter().zip(inverse) {
             values.push(value.into_terminal_owner_restore(inverse));
         }
-        PreparedResidentTerminalCleanupOwner { storage: values }
+        let storage = values
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| panic!("terminal restoration retains exactly one cleanup"));
+        PreparedResidentTerminalCleanupOwner { storage }
     }
 }
 
@@ -14107,8 +14111,8 @@ impl PreparedResidentTerminalRecord {
 impl PreparedResidentTerminalCleanupOwner {
     fn assert_detached_terminal_field_contract(&self) {
         let Self { storage } = self;
-        let _: &allocator_api2::vec::Vec<
-            PreparedResidentTerminalCleanup,
+        let _: &allocator_api2::boxed::Box<
+            [PreparedResidentTerminalCleanup; 1],
             dreamvm_alloc::OriginAllocator,
         > = storage;
         let _: fn(&PreparedResidentTerminalCleanup) =
@@ -108001,7 +108005,7 @@ fn apply_terminal_owner_pending_reservations(
     owner: &mut PreparedResidentTerminalCleanupOwner,
     visitor: &mut impl FnMut(&mut PreparedPendingResident),
 ) {
-    for value in &mut owner.storage {
+    for value in owner.storage.iter_mut() {
         if let Some(seat) = &mut value.trace_callback_retirement {
             seat.apply_pending_reservations(visitor);
             seat.apply_nested_terminal_reservations(visitor);
