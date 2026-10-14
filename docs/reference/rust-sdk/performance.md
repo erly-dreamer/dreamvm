@@ -140,9 +140,30 @@ test for those questions. Do not use debug-build timings or turn these rows
 into universal home rankings. The [performance notebook](../../perf/README.md)
 owns measurement runs and their environment details.
 
+The `native_boundary_same_pid_apply` group measures loaded BEAM calls from
+`AsyncCtx` and `ThreadCtx`. Each result is returned as an `OwnedTerm`, decoded,
+and checked against the original process pid. The thread row also checks that
+Rust resumes on its original OS thread. `first_in_process_mfa` measures the
+first apply in a newly spawned native process; it is not a VM-cold measurement.
+`warm_mfa` reuses one native process after an untimed apply. The
+`warm_send_receive` operation sends one compound message to self, consumes it
+through a loaded BEAM selective receive, and decodes and checks the owned
+result. Only one message is outstanding, and each sample checks for an empty
+mailbox afterwards.
+
+All three rows include complete apply, result decoding, and result checks in
+the reported duration. The queued row includes send and BEAM receive as well.
+VM boot, fixture loading, native process spawn, sample-command handoff,
+post-sample empty-mailbox checks, and process shutdown are outside timing.
+The bounded Rust control channel carries sample sizes only; logical messages
+use the ordinary resident mailbox. Setup uses isolated `Node::eval` to preload
+and check the committed fixtures, and does not count that helper process as a
+same-pid call. These rows measure a small local boundary, not substantial BEAM
+or linked Rust handler work, garbage collection, tail latency, or scaling.
+
 `just gate` runs Criterion's one-iteration test mode to verify every row's
-codec shape, service lifecycle, and concurrent call path. It does not use those
-debug-build smoke timings as measurements.
+codec shape, service lifecycle, call path, and same-pid observations. It does
+not use those debug-build smoke timings as measurements.
 
 ## Calls from Rust into BEAM
 
@@ -156,6 +177,13 @@ thread or Tokio blocking-pool thread. A direct multi-thread Tokio call enters
 `block_in_place`; a current-thread runtime or DREAM scheduler/fiber rejects it.
 Prefer the async or fiber wrapper in those execution contexts so the calling
 task or process can make progress independently.
+
+An async or thread native process can instead use `AsyncCtx::apply` or
+`ThreadCtx::apply` to enter an already loaded BEAM function as its own pid.
+The applied function shares its mailbox and dictionary, and returns an
+`OwnedTerm` to the original Rust body. This has different state and failure
+semantics from isolated eval; the same-pid benchmark above measures that
+resident transition separately.
 
 For performance work:
 

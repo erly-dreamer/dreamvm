@@ -62,6 +62,8 @@ dreamvm-gc = { path = "../dreamvm-gc" }
 # paths as external consumers.
 dreamvm-test = { path = "../dreamvm-test" }
 criterion = { workspace = true }
+dreamvm-test-fixtures = { path = "../dreamvm-test-fixtures" }
+tempfile = { workspace = true }
 stats_alloc = "0.1"
 trybuild = { workspace = true }
 

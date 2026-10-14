@@ -2099,10 +2099,12 @@ dependencies = [
  "dreamvm-resources",
  "dreamvm-term",
  "dreamvm-test",
+ "dreamvm-test-fixtures",
  "erly-etf",
  "erly-symbols",
  "inventory",
  "stats_alloc",
+ "tempfile",
  "tokio",
  "trybuild",
 ]

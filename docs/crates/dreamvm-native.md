@@ -450,3 +450,18 @@ The workload and excluded costs are documented in the
 examples and feature choices start at the
 [Rust interop guide](../reference/rust-sdk/README.md); current constraints live in
 [Known limitations](../reference/known-limitations.md).
+
+## Same-pid apply measurement boundary
+
+The existing `native_boundary` benchmark covers loaded MFA apply from the
+async and thread homes using committed pinned-OTP identity and mailbox
+fixtures. First-in-process and warm operations time the public apply through
+owned-result decoding and exact pid checks. A bounded queued operation also
+times self-send and the real BEAM receive. Host sample commands carry no
+logical mailbox messages. Fixture staging/loading, VM boot, process spawn,
+empty-mailbox checks and final process shutdown stay outside timing.
+
+These are boundary measurements. Mixed linked-Rust work, collection, tails,
+scaling and the fiber apply consumer require their own qualification. The
+[public performance reference](../reference/rust-sdk/performance.md) explains
+what each row includes; measured runs belong under `docs/perf/runs/`.

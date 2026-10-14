@@ -23,24 +23,38 @@
 //! the timed section, so the result isolates ingress and redundant term
 //! traversal rather than unbounded mailbox growth.
 //!
-//! Each Criterion sample creates and joins the eight caller tasks once; that
+//! Full round-trip samples create and join the eight caller tasks once; that
 //! setup is included and amortized across the sample's calls. The VM uses one
 //! scheduler and a four-worker Tokio runtime.
 //!
+//! The same-pid apply group uses loaded, committed BEAM fixtures from async and
+//! thread homes. The first-in-process row starts a fresh native process per
+//! operation; VM, module loading and process setup are outside its duration.
+//! Warm rows reuse one process after an untimed identity apply. All apply rows
+//! time the complete public ctx.apply and owned-result decoding and checks.
+//! The queued row also includes sending one compound message to self and its
+//! consumption by the applied BEAM receive. The original pid and thread are
+//! checked, and each sample checks that no unread mail remains outside timing.
+//! A bounded Rust control channel carries sample sizes only, never BEAM mail.
+//! Isolated Node eval loads the fixture modules during setup and is not timed
+//! as same-pid work.
+//!
 //! VM boot, service spawn, and shutdown are outside the timed sections. The
-//! benchmark does not measure tail latency, memory, startup, useful handler
+//! benchmark does not measure tail latency, memory, VM startup, substantial handler
 //! work, blocking-library work, distribution, or an equivalent C BEAM service.
 //!
 //! Run with `just native-boundary-bench`. `cargo bench` uses the optimized
 //! bench profile; debug-build timings are not performance evidence.
 
 #![allow(missing_docs)]
+#![recursion_limit = "256"]
 
 use dreamvm_native::process::ServiceContext as SvcCtx;
 
 use dreamvm_native::process::raw::Context as Ctx;
 
 use std::hint::black_box;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use criterion::{BenchmarkId, Criterion, Throughput};
@@ -565,6 +579,308 @@ fn bench_retained_sends(c: &mut Criterion, runtime: &Runtime) {
     assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
 }
 
+// The host channel carries only Criterion sample sizes and elapsed results.
+// Logical mail goes through the resident process and the real BEAM receive.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ApplyCase {
+    FirstMfa,
+    WarmMfa,
+    WarmQueuedReceive,
+}
+
+impl ApplyCase {
+    const ALL: [Self; 3] = [Self::FirstMfa, Self::WarmMfa, Self::WarmQueuedReceive];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::FirstMfa => "first_in_process_mfa",
+            Self::WarmMfa => "warm_mfa",
+            Self::WarmQueuedReceive => "warm_send_receive",
+        }
+    }
+
+    fn target(self) -> (Atom, Atom) {
+        match self {
+            Self::FirstMfa | Self::WarmMfa => {
+                (atom("convergence_apply_identity"), atom("target_self"))
+            }
+            Self::WarmQueuedReceive => (atom("convergence_apply_mailbox"), atom("take")),
+        }
+    }
+
+    fn arguments(self, tag: &Atom) -> Vec<OwnedTerm> {
+        match self {
+            Self::FirstMfa | Self::WarmMfa => vec![],
+            Self::WarmQueuedReceive => vec![OwnedTerm::portable_atom(tag.clone())],
+        }
+    }
+
+    fn check(self, value: OwnedTerm, pid: &Pid, sequence: u64) {
+        match self {
+            Self::FirstMfa | Self::WarmMfa => {
+                assert_eq!(black_box(decode_owned::<Pid>(value)), *pid);
+            }
+            Self::WarmQueuedReceive => {
+                assert_eq!(
+                    black_box(decode_owned::<(Pid, u64)>(value)),
+                    (pid.clone(), sequence)
+                );
+            }
+        }
+    }
+}
+
+struct ApplySample {
+    pid: Pid,
+    elapsed: Duration,
+}
+
+struct ApplyProcess {
+    handle: ProcessHandle,
+    commands: tokio::sync::mpsc::Sender<u64>,
+    samples: mpsc::Receiver<ApplySample>,
+}
+
+impl ApplyProcess {
+    fn sample(&self) -> Duration {
+        let sample = self
+            .samples
+            .recv_timeout(Duration::from_secs(30))
+            .expect("bounded same-pid sample completes");
+        assert_eq!(&sample.pid, self.handle.pid());
+        sample.elapsed
+    }
+
+    fn finish(self) {
+        drop(self.commands);
+        let reason = self
+            .handle
+            .wait_timeout_blocking(CALL_TIMEOUT)
+            .expect("original native process exits after sample commands close");
+        // This scoped address is not a join handle: registration after the
+        // native body's normal exit reports noproc, as documented by wait.
+        let reason = decode_owned::<Atom>(reason);
+        assert!(matches!(reason.as_str(), "normal" | "noproc"));
+    }
+}
+
+fn start_apply_process(node: &Node, home: Home, case: ApplyCase) -> ApplyProcess {
+    let (commands, mut requests) = tokio::sync::mpsc::channel(1);
+    let (completed, samples) = mpsc::sync_channel(1);
+    let (module, function) = case.target();
+    let tag = atom("boundary_sample");
+    let handle = match home {
+        Home::AsyncTask => node
+            .spawn_process_blocking(ProcessSpec::async_task(move |mut ctx| async move {
+                let pid = ctx.self_pid();
+                if case != ApplyCase::FirstMfa {
+                    let identity = ctx
+                        .apply(
+                            atom("convergence_apply_identity"),
+                            atom("target_self"),
+                            vec![],
+                        )
+                        .await
+                        .expect("warm process enters loaded BEAM as itself");
+                    ApplyCase::WarmMfa.check(identity, &pid, 0);
+                    completed
+                        .send(ApplySample {
+                            pid: pid.clone(),
+                            elapsed: Duration::ZERO,
+                        })
+                        .expect("host observes warm process readiness");
+                }
+                loop {
+                    let iterations = if case == ApplyCase::FirstMfa {
+                        1
+                    } else {
+                        let Some(iterations) = requests.recv().await else {
+                            return Ok(());
+                        };
+                        iterations
+                    };
+                    let started = Instant::now();
+                    for sequence in 0..iterations {
+                        if case == ApplyCase::WarmQueuedReceive {
+                            ctx.send(pid.clone(), (tag.clone(), (pid.clone(), sequence)))
+                                .expect("bounded self message is accepted");
+                        }
+                        let value = ctx
+                            .apply(module.clone(), function.clone(), case.arguments(&tag))
+                            .await
+                            .expect("original async process applies loaded MFA");
+                        case.check(value, &pid, sequence);
+                    }
+                    let elapsed = started.elapsed();
+                    assert!(
+                        matches!(
+                            ctx.recv_timeout::<()>(Duration::ZERO).await,
+                            Err(dreamvm_native::process::RecvTimeout::Timeout)
+                        ),
+                        "sample leaves no unread logical mail"
+                    );
+                    completed
+                        .send(ApplySample {
+                            pid: pid.clone(),
+                            elapsed,
+                        })
+                        .expect("host receives timed async sample");
+                    if case == ApplyCase::FirstMfa {
+                        return Ok(());
+                    }
+                }
+            }))
+            .expect("apply benchmark async process starts"),
+        Home::Thread => node
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                let pid = ctx.self_pid();
+                let thread = std::thread::current().id();
+                if case != ApplyCase::FirstMfa {
+                    let identity = ctx
+                        .apply(
+                            atom("convergence_apply_identity"),
+                            atom("target_self"),
+                            vec![],
+                        )
+                        .expect("warm thread enters loaded BEAM as itself");
+                    ApplyCase::WarmMfa.check(identity, &pid, 0);
+                    assert_eq!(std::thread::current().id(), thread);
+                    completed
+                        .send(ApplySample {
+                            pid: pid.clone(),
+                            elapsed: Duration::ZERO,
+                        })
+                        .expect("host observes warm thread readiness");
+                }
+                loop {
+                    let iterations = if case == ApplyCase::FirstMfa {
+                        1
+                    } else {
+                        let Some(iterations) = requests.blocking_recv() else {
+                            return Ok(());
+                        };
+                        iterations
+                    };
+                    let started = Instant::now();
+                    for sequence in 0..iterations {
+                        if case == ApplyCase::WarmQueuedReceive {
+                            ctx.send(pid.clone(), (tag.clone(), (pid.clone(), sequence)))
+                                .expect("bounded self message is accepted");
+                        }
+                        let value = ctx
+                            .apply(module.clone(), function.clone(), case.arguments(&tag))
+                            .expect("original thread applies loaded MFA");
+                        case.check(value, &pid, sequence);
+                        assert_eq!(std::thread::current().id(), thread);
+                    }
+                    let elapsed = started.elapsed();
+                    assert!(
+                        matches!(
+                            ctx.recv_timeout::<()>(Duration::ZERO),
+                            Err(dreamvm_native::process::RecvTimeout::Timeout)
+                        ),
+                        "sample leaves no unread logical mail"
+                    );
+                    completed
+                        .send(ApplySample {
+                            pid: pid.clone(),
+                            elapsed,
+                        })
+                        .expect("host receives timed thread sample");
+                    if case == ApplyCase::FirstMfa {
+                        return Ok(());
+                    }
+                }
+            }))
+            .expect("apply benchmark thread starts"),
+        _ => unreachable!("same-pid apply rows cover async and thread homes"),
+    };
+    let process = ApplyProcess {
+        handle,
+        commands,
+        samples,
+    };
+    if case != ApplyCase::FirstMfa {
+        assert_eq!(process.sample(), Duration::ZERO);
+    }
+    process
+}
+
+fn bench_same_pid_apply(c: &mut Criterion, runtime: &Runtime) {
+    let fixture_root = tempfile::tempdir().expect("on-disk fixture staging");
+    let ebin = fixture_root.path().join("boundary/ebin");
+    std::fs::create_dir_all(&ebin).expect("fixture library layout");
+    for name in ["convergence_apply_identity", "convergence_apply_mailbox"] {
+        std::fs::write(
+            ebin.join(format!("{name}.beam")),
+            dreamvm_test_fixtures::fixture_bytes(name),
+        )
+        .expect("stage unchanged pinned BEAM bytes");
+    }
+    let mut group = c.benchmark_group("native_boundary_same_pid_apply");
+    group.throughput(Throughput::Elements(1));
+    for home in [Home::AsyncTask, Home::Thread] {
+        let vm = Vm::start_blocking(
+            VmConfig::new()
+                .tokio_handle(runtime.handle().clone())
+                .thread_ceiling(1)
+                .library_dir(fixture_root.path()),
+        )
+        .expect("apply benchmark VM starts");
+        // Isolated eval loads and checks modules only during untimed setup.
+        // It is never substituted for the resident ctx.apply being measured.
+        let _: Pid = vm
+            .node()
+            .eval_blocking(
+                "convergence_apply_identity",
+                "target_self",
+                &[] as &[u64],
+                CALL_TIMEOUT,
+            )
+            .expect("identity module preloads");
+        let queue: u64 = vm
+            .node()
+            .eval_blocking(
+                "convergence_apply_mailbox",
+                "queue_len",
+                &[] as &[u64],
+                CALL_TIMEOUT,
+            )
+            .expect("mailbox module preloads");
+        assert_eq!(queue, 0);
+        for case in ApplyCase::ALL {
+            let id = BenchmarkId::new(home.id(), case.id());
+            if case == ApplyCase::FirstMfa {
+                group.bench_function(id, |bench| {
+                    bench.iter_custom(|iterations| {
+                        let mut elapsed = Duration::ZERO;
+                        for _ in 0..iterations {
+                            let process = start_apply_process(vm.node(), home, case);
+                            elapsed += process.sample();
+                            process.finish();
+                        }
+                        elapsed
+                    })
+                });
+            } else {
+                let process = start_apply_process(vm.node(), home, case);
+                group.bench_function(id, |bench| {
+                    bench.iter_custom(|iterations| {
+                        process
+                            .commands
+                            .blocking_send(iterations)
+                            .expect("bounded sample command");
+                        process.sample()
+                    })
+                });
+                process.finish();
+            }
+        }
+        assert_eq!(vm.stop_blocking(), ShutdownOutcome::Drained);
+    }
+    group.finish();
+}
+
 fn main() {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(4)
@@ -576,5 +892,6 @@ fn main() {
     bench_codec(&mut criterion);
     bench_round_trips(&mut criterion, &runtime);
     bench_retained_sends(&mut criterion, &runtime);
+    bench_same_pid_apply(&mut criterion, &runtime);
     criterion.final_summary();
 }
