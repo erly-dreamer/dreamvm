@@ -75,7 +75,10 @@ before it returns the body is `FactoryPanicked`. Once a body is seated, a panic
 before ready is `InitFailed` carrying the exact `rust_panic` reason. Both wait
 for the scheduler owner to complete PID, registration, resource, and `+P`
 cleanup before the result becomes observable. A post-ready panic follows the
-ordinary resident exit path.
+ordinary resident exit path. Async and Thread apply wrappers wait for the
+existing caller-consumed ready claim before dispatch, so an immediate BEAM
+exception cannot overtake process acceptance. Service factory initialization
+uses the lower endpoint before ready and retains its factory-owned terminal.
 
 Application authors should depend on [`dreamvm-native`](dreamvm-native.md).
 That facade curates this crate's author-facing API and hides most runtime

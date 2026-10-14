@@ -1102,3 +1102,102 @@ fn native_fun_apply_rejects_foreign_owned_source_and_preserves_its_caller() {
         .recv_timeout(Duration::from_secs(5))
         .expect("foreign direct owner refuses without closing caller");
 }
+
+// Keep the actual caller receipt unconsumed after Ready. An interpreted exit
+// must not overtake the caller's acceptance of that same startup terminal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_apply_waits_for_original_ready_claim_before_uncaught_exit() {
+    let runtime = runtime();
+    let (attempted, attempt) = tokio::sync::oneshot::channel();
+    let (finished, mut finish) = tokio::sync::oneshot::channel();
+    let spec = ProcessSpec::async_task(move |mut context| async move {
+        use std::future::Future;
+        context.ready();
+        let mut call = Box::pin(context.apply(
+            atom("convergence_apply_exception"),
+            atom("raise_error"),
+            vec![],
+        ));
+        let mut attempted = Some(attempted);
+        let result = std::future::poll_fn(|cx| {
+            let result = call.as_mut().poll(cx);
+            if let Some(attempted) = attempted.take() {
+                let _ = attempted.send(());
+            }
+            result
+        })
+        .await;
+        let _ = finished.send(result.is_ok());
+        Ok(())
+    });
+    let receipt =
+        <dreamvm_host_runtime::home::AsyncTask as dreamvm_host_runtime::ProcessHome>::spawn_leased(
+            runtime.node(),
+            spec,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut finish)
+            .await
+            .is_err(),
+        "uncaught apply finishes while its caller still owns unaccepted Ready"
+    );
+    let claim = receipt.finish_ready_claim().await.unwrap();
+    claim.consume().unwrap();
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(5), finish)
+            .await
+            .unwrap()
+            .unwrap(),
+        "uncaught application does not return a normal result"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn thread_apply_waits_for_original_ready_claim_before_uncaught_exit() {
+    let runtime = runtime();
+    let (attempted, attempt) = tokio::sync::oneshot::channel();
+    let (finished, mut finish) = tokio::sync::oneshot::channel();
+    let spec = ProcessSpec::thread(move |mut context| {
+        context.ready();
+        let _ = attempted.send(());
+        let result = context.apply(
+            atom("convergence_apply_exception"),
+            atom("raise_error"),
+            vec![],
+        );
+        let _ = finished.send(result.is_ok());
+        Ok(())
+    });
+    let receipt =
+        <dreamvm_host_runtime::home::Thread as dreamvm_host_runtime::ProcessHome>::spawn_leased(
+            runtime.node(),
+            spec,
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), attempt)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut finish)
+            .await
+            .is_err(),
+        "uncaught apply finishes while its caller still owns unaccepted Ready"
+    );
+    let claim = receipt.finish_ready_claim().await.unwrap();
+    claim.consume().unwrap();
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(5), finish)
+            .await
+            .unwrap()
+            .unwrap(),
+        "uncaught application does not return a normal result"
+    );
+}

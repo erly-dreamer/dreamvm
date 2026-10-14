@@ -1930,6 +1930,9 @@ impl AsyncCtx {
         self.ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
+        if !self.ack.wait_startup_ready().await {
+            return Err(dreamvm_node_substrate::ProcessApplyError::Closed);
+        }
         self.mailbox
             .apply(&self.host_op_tx, &self.pid, target, arguments, caught)
             .await
@@ -3278,6 +3281,9 @@ impl ThreadCtx {
             .ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
+        if !self.ack.wait_startup_ready_blocking() {
+            return Err(dreamvm_node_substrate::ProcessApplyError::Closed);
+        }
         let (receive, mut cancellation) =
             self.mailbox
                 .dispatch_apply(&self.host_op_tx, &self.pid, target, arguments, caught)?;
