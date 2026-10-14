@@ -74,7 +74,8 @@ bytes: S=256,K=1 gives96 rather than24576; K=8 gives768; K=9 gives864; dense
 K=S stays24576. Expired K=1 emits zero but retains the conservative96-byte bound.
 
 Each borrowed entry has three references (24 bytes on this target); the inline
-array requests 192 stack bytes. K>8 adds source-requested transient scratch of
+array has a 192-byte Rust layout; generated stack usage was not measured.
+K>8 adds source-requested transient scratch of
 24*(S-8) bytes alongside owned output (5952 bytes at S=256, including K=9).
 These are source/layout backing calculations, not measured whole-process peak
 or transitive owner memory. Profiler timing/RSS is not codec performance.
