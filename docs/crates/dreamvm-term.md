@@ -1,5 +1,13 @@
 # `dreamvm-term`
 
+A lexical one-root tuple copy can use the original shallow tuple writer when
+every field is an immediate Small, Atom or Nil. Source identity, published
+extent, object starts, scalar words, literal provenance and destination
+capacity qualify before the copy loan exists. Compound fields retain the
+general graph path; decline and refusal leave both original owners unchanged.
+The staged copy still commits under guarded mailbox admission with the
+ordinary publication recheck and binary accounting.
+
 Fragment append preparation borrows the caller's complete existing-root
 inventory. A nonmoving commit returns that original allocation unchanged;
 replacement returns the candidate's relocated inventory. Neither path copies

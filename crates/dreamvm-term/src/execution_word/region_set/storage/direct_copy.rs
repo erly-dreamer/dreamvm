@@ -8,9 +8,30 @@ pub struct RegionSetGraphCopyCommitLoan<'a> {
     destination: &'a mut RegionSetOwner,
     _source: &'a RegionSetOwner,
     lease: &'a SchedulerTermLease,
-    plan: PreparedTermBuild,
-    stage: PreparedTermBuildTailStage,
+    prepared: PreparedResidentGraphCopy,
     binary_base: RegionSetFragmentInstallVHeapBase,
+}
+
+enum PreparedResidentGraphCopy {
+    Graph {
+        plan: PreparedTermBuild,
+        stage: PreparedTermBuildTailStage,
+    },
+    ScalarTuple {
+        stage: PreparedSingleTupleTail,
+        words: BuildVec<ObjectStorageWord>,
+        outputs: Box<[ExecutionWord]>,
+    },
+}
+
+enum ScalarTupleCopyPreparation {
+    OtherGraph,
+    Miss,
+    Ready {
+        stage: PreparedSingleTupleTail,
+        words: BuildVec<ObjectStorageWord>,
+        outputs: Box<[ExecutionWord]>,
+    },
 }
 
 impl RegionSetGraphCopyCommitLoan<'_> {
@@ -19,15 +40,26 @@ impl RegionSetGraphCopyCommitLoan<'_> {
     /// # Errors
     /// Returns a closed-domain or publication refusal before any write.
     #[doc(hidden)]
-    pub fn commit(mut self) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
+    pub fn commit(self) -> Result<RegionSetTermBuildCommit, RegionSetTermBuildRejection> {
         self.destination
             .validate_term_publication(self.lease)
             .map_err(RegionSetTermBuildRejection::TermDomain)?;
-        Ok(self.destination.finish_prepared_term_tail_stage(
-            &mut self.plan,
-            self.binary_base,
-            self.stage,
-        ))
+        Ok(match self.prepared {
+            PreparedResidentGraphCopy::Graph { mut plan, stage } => self
+                .destination
+                .finish_prepared_term_tail_stage(&mut plan, self.binary_base, stage),
+            PreparedResidentGraphCopy::ScalarTuple {
+                stage,
+                words,
+                outputs,
+            } => {
+                let mut commit =
+                    self.destination
+                        .commit_single_tuple_tail(stage, words, self.binary_base);
+                commit.cohort_outputs = Some(outputs);
+                commit
+            }
+        })
     }
 }
 
@@ -80,6 +112,110 @@ fn graph_value(
 }
 
 impl RegionSetOwner {
+    // Immediate tuples have no graph edges or identity records to schedule.
+    // Keep this preparation independent of the caller callback so every send
+    // site shares one implementation and the original shallow tuple writer.
+    fn prepare_scalar_tuple_copy(
+        &self,
+        source: &LiveB5Source<'_>,
+        roots: &[ExecutionWord],
+    ) -> Result<ScalarTupleCopyPreparation, RegionSetTermBuildRejection> {
+        if let [root] = roots
+            && let DecodedExecutionWord::Direct(reference) = root
+                .decode()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
+            && reference.kind() == DirectKind::Boxed
+        {
+            let (space, start, _) = source
+                .direct_coordinate(reference, RelocationWordLocation::Root(0))
+                .map_err(map_term_build_relocation_rejection)?;
+            let header = source
+                .word(space, start)
+                .map_err(map_term_build_relocation_rejection)?
+                .decode_control()
+                .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+            if matches!(header, ObjectStorageControl::Header(header) if header.kind() == ObjectKind::Tuple)
+            {
+                let direct = detach_direct_plan(&source, space, start)
+                    .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                let end = start
+                    .checked_add(direct.source_span)
+                    .ok_or(RegionSetTermBuildRejection::Capacity)?;
+                let live_len = match space {
+                    DirectSpace::Young => source.descriptor.young_len,
+                    DirectSpace::Old => source.descriptor.old_len,
+                };
+                if end > live_len {
+                    return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                }
+                let mut scalar = true;
+                for index in start + 1..end {
+                    if source
+                        .start(space, index)
+                        .map_err(map_term_build_relocation_rejection)?
+                        != DirectStartShape::Interior
+                    {
+                        return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
+                    }
+                    let field = source
+                        .word(space, index)
+                        .map_err(map_term_build_relocation_rejection)?
+                        .decode_execution()
+                        .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
+                    if !matches!(
+                        field.decode(),
+                        Ok(DecodedExecutionWord::Small(_)
+                            | DecodedExecutionWord::Atom(_)
+                            | DecodedExecutionWord::Nil)
+                    ) {
+                        scalar = false;
+                        break;
+                    }
+                }
+                if scalar {
+                    if source
+                        .literal_origins
+                        .iter()
+                        .any(|origin| origin.word == *root)
+                    {
+                        return Ok(ScalarTupleCopyPreparation::Miss);
+                    }
+                    let target = LiveB5Source::open_region_set_detach(self)
+                        .map_err(map_term_build_relocation_rejection)?;
+                    let Some(stage) =
+                        Self::prepare_single_tuple_tail_in_source(&target, direct.source_span)?
+                    else {
+                        return Ok(ScalarTupleCopyPreparation::Miss);
+                    };
+                    let mut words = BuildVec::new_in(capture_allocator());
+                    words
+                        .try_reserve_exact(direct.source_span)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    for index in start..end {
+                        words.push(
+                            source
+                                .word(space, index)
+                                .map_err(map_term_build_relocation_rejection)?,
+                        );
+                    }
+                    let mut outputs = Vec::new();
+                    outputs
+                        .try_reserve_exact(1)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    outputs.push(stage.result);
+                    let outputs = finish_exact_box(outputs, 1)
+                        .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
+                    return Ok(ScalarTupleCopyPreparation::Ready {
+                        stage,
+                        words,
+                        outputs,
+                    });
+                }
+            }
+        }
+        Ok(ScalarTupleCopyPreparation::OtherGraph)
+    }
+
     /// Copy one complete lexical source cohort into this owner's vacant tail.
     /// Unsupported graphs and capacity misses leave both owners unchanged.
     /// The caller must retain each output in its original receiver root holder
@@ -115,6 +251,28 @@ impl RegionSetOwner {
         }
         let source = LiveB5Source::open_region_set_detach(source_owner)
             .map_err(map_term_build_relocation_rejection)?;
+        match self.prepare_scalar_tuple_copy(&source, roots)? {
+            ScalarTupleCopyPreparation::OtherGraph => {}
+            ScalarTupleCopyPreparation::Miss => return Ok(callback(None)),
+            ScalarTupleCopyPreparation::Ready {
+                stage,
+                words,
+                outputs,
+            } => {
+                drop(source);
+                return Ok(callback(Some(RegionSetGraphCopyCommitLoan {
+                    destination: self,
+                    _source: source_owner,
+                    lease,
+                    prepared: PreparedResidentGraphCopy::ScalarTuple {
+                        stage,
+                        words,
+                        outputs,
+                    },
+                    binary_base,
+                })));
+            }
+        }
         let traversal = match trace_region_set_detach_cohort(
             &source,
             roots,
@@ -373,8 +531,7 @@ impl RegionSetOwner {
             destination: self,
             _source: source_owner,
             lease,
-            plan,
-            stage,
+            prepared: PreparedResidentGraphCopy::Graph { plan, stage },
             binary_base,
         })))
     }
