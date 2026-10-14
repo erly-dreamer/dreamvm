@@ -102,21 +102,21 @@ is independently owned. It does not grant continued process execution.
 
 ## Cancellation and public API
 
-The current channel receive contract promises that dropping a pending wait
-leaves unread mail. Preserve the published cancellation-safe contract while
-choosing the new transport. A different contract requires a deliberate public
-API decision, not an incidental implementation change. The first
-consumer must resolve and verify when a new owner-mediated receive becomes
-irreversible, including a traced receive whose completion spans service turns.
-Do not advertise cancellation safety while consuming a message behind a future
-which still appears pending.
+Async receive commits under the resident owner before delivering an owned
+completion. Cancel and commit arbitrate under the endpoint lock. Dropping before
+commit preserves unread mail and cancels resident detachment on the next owner
+turn. Dropping after commit discards the independently owned delivery; this can
+happen when another `select!` branch wins while receive still appears pending.
+Trace settlement remains mandatory and completes before user delivery.
 
-Before commit, cancel leaves the source intact. After an irreversible commit,
-an abandoned delivery is retired exactly once. Any change which makes that
-commit precede observable completion must be explicit in the public contract
-and justified through select-style use; it is not an incidental consequence
-of the chosen request slot. Never requeue an already traced or committed take
-as an ad hoc cancellation repair.
+This deliberately replaces the former Tokio channel cancellation contract.
+Preserving poll-time acceptance would require retaining a prepared candidate
+across threads, then coupling acceptance with deferred source retirement and
+introspection. Owner commit keeps one resident mailbox authority and a small
+intent/result endpoint. Applications that require every selected message to be
+handled should use mailbox control messages rather than race receive against
+unrelated work. Async exact inspection is `probe().await`, since a synchronous
+`try_recv` cannot reconcile arrival and signal state off the resident owner.
 
 Exact empty, timeout, close, and preparation refusal are distinct. Do not map
 allocation or stale-authority failure to Empty or Timeout. API spelling is

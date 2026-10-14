@@ -1129,6 +1129,14 @@ impl HostOpSender {
         self.live_node.domain()
     }
 
+    /// Prompt scheduler service without carrying a message or mutation authority.
+    #[doc(hidden)]
+    pub fn wake_scheduler(&self) {
+        if let Some(notify) = &self.notify {
+            notify.notify_one();
+        }
+    }
+
     /// Queue one effect and wake the scheduler when the queue accepted it.
     ///
     /// # Errors
@@ -3235,6 +3243,12 @@ impl core::fmt::Debug for ResidentHostOpRejected {
 }
 
 impl ResidentHostEffects {
+    /// Prompt service of the resident's existing request endpoint.
+    #[doc(hidden)]
+    pub fn wake_scheduler(&self) {
+        self.sender.wake_scheduler();
+    }
+
     /// Retains the admitted effect lane's original allocation context.
     #[must_use]
     pub fn allocation_context(&self) -> Option<dreamvm_alloc::AccountingContext> {

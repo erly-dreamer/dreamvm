@@ -1,7 +1,7 @@
 //! Native processes backed by Tokio tasks, OS threads, or stackful fibers.
 //!
-//! Each process has an ordinary pid and mailbox. The scheduler forwards
-//! messages to the selected execution home over a channel. The process answers
+//! Each process has an ordinary pid and mailbox. Async receive consumes resident
+//! mail on demand; thread homes currently receive through a value channel. The process answers
 //! calls through its context, which retains its pid and scheduler-owned effect
 //! lane.
 //!
@@ -60,7 +60,6 @@ use dreamvm_term::OwnedTermRoleSelectionRejection;
 use dreamvm_term::{Pid as DreamPid, Ref as DreamRef, next_ref_counter, ref_counter_words};
 
 use erly_symbols::{Atom, NodeName};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::gen_supervisor_host::{ChildFactory, PlannedChild, StartedChild};
@@ -348,16 +347,149 @@ fn drive_selected_task_bridge_delivery<T: Decode>(
     }
 }
 
-/// The `RustProcess` whose pid represents the tier process. It holds one channel sender
-/// to the tier's task/thread and forwards each inbound mailbox term verbatim.
-/// On exit `Drop` closes the channel, ending the body's receive loop.
-///
-/// The async tier's tokio sender is `Send + Sync`; the thread tier's
-/// `std::sync::mpsc::Sender` is only `Send`, so it rides a `Mutex` to
-/// satisfy the `RustProcess: Sync` bound (the send is a low-frequency mailbox
-/// forward, not a hot path).
+/// One receive intent and one independently owned completion. Unread values
+/// never enter this endpoint; they remain in the resident inbox.
+#[derive(Default)]
+struct AsyncMailbox {
+    state: Mutex<AsyncMailboxState>,
+}
+
+#[derive(Default)]
+struct AsyncMailboxState {
+    generation: u64,
+    request: Option<AsyncReceiveRequest>,
+    closed: bool,
+}
+
+struct AsyncReceiveRequest {
+    generation: u64,
+    deadline: Option<std::time::Instant>,
+    probe: bool,
+    claimed: bool,
+    result: Option<Result<OwnedTerm, RecvTimeout>>,
+    waker: Option<std::task::Waker>,
+}
+
+struct AsyncReceiveGuard {
+    mailbox: Arc<AsyncMailbox>,
+    effects: RuntimeHostEffects,
+    generation: u64,
+}
+
+impl Drop for AsyncReceiveGuard {
+    fn drop(&mut self) {
+        let retired = {
+            let mut state = self
+                .mailbox
+                .state
+                .lock()
+                .expect("async receive endpoint poisoned");
+            if state
+                .request
+                .as_ref()
+                .is_some_and(|request| request.generation == self.generation)
+            {
+                state.request.take()
+            } else {
+                None
+            }
+        };
+        // Owned delivery retirement and arbitrary resource destructors run
+        // outside the endpoint lock. Owner service cancels source preparation.
+        drop_selected_task_bridge_value_contained(retired);
+        self.effects.wake_scheduler();
+    }
+}
+
+impl AsyncMailbox {
+    async fn receive(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        timeout: Option<Duration>,
+        probe: bool,
+    ) -> Result<OwnedTerm, RecvTimeout> {
+        let generation = {
+            let mut state = self.state.lock().expect("async receive endpoint poisoned");
+            if state.closed {
+                return Err(RecvTimeout::Closed);
+            }
+            assert!(
+                state.request.is_none(),
+                "a process context owns one receive intent"
+            );
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .expect("async receive generation exhausted");
+            let generation = state.generation;
+            state.request = Some(AsyncReceiveRequest {
+                generation,
+                deadline: timeout
+                    .and_then(|duration| std::time::Instant::now().checked_add(duration)),
+                probe,
+                claimed: false,
+                result: None,
+                waker: None,
+            });
+            generation
+        };
+        let _guard = AsyncReceiveGuard {
+            mailbox: Arc::clone(self),
+            effects: effects.clone(),
+            generation,
+        };
+        effects.wake_scheduler();
+        // The timer only prompts the resident owner. It cannot select timeout
+        // against mail or a candidate already undergoing bounded detachment.
+        let mut timer = timeout.map(|duration| Box::pin(tokio::time::sleep(duration)));
+        std::future::poll_fn(|context| {
+            if let Some(sleep) = timer.as_mut() {
+                if sleep.as_mut().poll(context).is_ready() {
+                    effects.wake_scheduler();
+                    timer = None;
+                }
+            }
+            let mut state = self.state.lock().expect("async receive endpoint poisoned");
+            let closed = state.closed;
+            let request = state
+                .request
+                .as_mut()
+                .expect("an active receive retains its intent");
+            if let Some(result) = request.result.take() {
+                return std::task::Poll::Ready(result);
+            }
+            if closed {
+                return std::task::Poll::Ready(Err(RecvTimeout::Closed));
+            }
+            request.waker = Some(context.waker().clone());
+            std::task::Poll::Pending
+        })
+        .await
+    }
+
+    fn close(&self) {
+        let waker = {
+            let mut state = self.state.lock().expect("async receive endpoint poisoned");
+            state.closed = true;
+            state
+                .request
+                .as_mut()
+                .and_then(|request| request.waker.take())
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+/// Scheduler bridge for an external Rust home. Async receive is demand-driven
+/// through an intent and independent completion; unread mail stays resident.
+/// Threads retain their channel transport until that home adopts the endpoint.
 enum TaskBridgeHome {
-    Async(UnboundedSender<PendingMessage<TaskBridgePayload>>),
+    Async {
+        mailbox: Arc<AsyncMailbox>,
+        selected: Option<u64>,
+    },
     Thread(Mutex<StdSender<PendingMessage<TaskBridgePayload>>>),
 }
 
@@ -371,10 +503,86 @@ impl RustProcess for TaskBridge {
         Some(self.pending.clone())
     }
 
+    fn take_message_owned(
+        &mut self,
+        residents: &mut dreamvm_process::ResidentOps<'_>,
+        pid: &DreamPid,
+    ) -> Result<
+        Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
+        dreamvm_process::ResidentNativeMailboxTakeFailure,
+    > {
+        let TaskBridgeHome::Async { mailbox, selected } = &mut self.home else {
+            return dreamvm_rust_process::take_native_message_with_residents(residents, pid);
+        };
+        let mut state = mailbox
+            .state
+            .lock()
+            .expect("async receive endpoint poisoned");
+        let Some(request) = state.request.as_mut() else {
+            drop(state);
+            residents.cancel_native_mailbox_receive(pid);
+            return Ok(None);
+        };
+        if request.result.is_some() || selected.is_some() {
+            return Ok(None);
+        }
+        let taken = dreamvm_rust_process::take_native_message_with_residents(residents, pid);
+        match &taken {
+            Ok(Some(_)) => *selected = Some(request.generation),
+            Err(dreamvm_process::ResidentNativeMailboxTakeFailure::Pending { .. }) => {
+                request.claimed = true
+            }
+            Ok(None)
+                if !request.claimed
+                    && (request.probe
+                        || request
+                            .deadline
+                            .is_some_and(|deadline| std::time::Instant::now() >= deadline)) =>
+            {
+                request.result = Some(Err(RecvTimeout::Timeout));
+                let waker = request.waker.take();
+                drop(state);
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                return Ok(None);
+            }
+            _ => {}
+        }
+        taken
+    }
+
     fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
         let pending = self.pending.track(msg);
         let (rejected, poisoned) = match &mut self.home {
-            TaskBridgeHome::Async(tx) => (tx.send(pending).err().map(|error| error.0), false),
+            TaskBridgeHome::Async { mailbox, selected } => {
+                let source = pending.into_inner();
+                let (retired, waker) = {
+                    let mut state = mailbox
+                        .state
+                        .lock()
+                        .expect("async receive endpoint poisoned");
+                    let selected = selected.take();
+                    match state
+                        .request
+                        .as_mut()
+                        .filter(|request| Some(request.generation) == selected)
+                    {
+                        Some(request) => {
+                            request.result = Some(Ok(source));
+                            (None, request.waker.take())
+                        }
+                        None => (Some(source), None),
+                    }
+                };
+                if let Some(source) = retired {
+                    retire_selected_task_bridge_payload(source);
+                }
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+                (None, false)
+            }
             TaskBridgeHome::Thread(tx) => match tx.get_mut() {
                 Ok(tx) => (tx.send(pending).err().map(|error| error.0), false),
                 Err(_) => (Some(pending), true),
@@ -385,6 +593,14 @@ impl RustProcess for TaskBridge {
         }
         assert!(!poisoned, "thread bridge poisoned");
         Vec::new()
+    }
+}
+
+impl Drop for TaskBridge {
+    fn drop(&mut self) {
+        if let TaskBridgeHome::Async { mailbox, .. } = &self.home {
+            mailbox.close();
+        }
     }
 }
 
@@ -504,6 +720,94 @@ mod async_effect_cancellation_tests {
     use std::task::{Context, Poll, Waker};
 
     #[test]
+    fn select_cancellation_before_owner_service_preserves_the_intent_boundary() {
+        let mut test = test_context("async-cancel@host");
+        let mailbox = Arc::clone(&test.ctx.mailbox);
+        let mut receive = Box::pin(test.ctx.recv::<u64>());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(receive.as_mut().poll(&mut context).is_pending());
+        assert!(mailbox.state.lock().unwrap().request.is_some());
+        drop(receive);
+        assert!(mailbox.state.lock().unwrap().request.is_none());
+    }
+
+    #[tokio::test]
+    async fn select_cancellation_after_commit_retires_one_delivery() {
+        let mut test = test_context("async-commit@host");
+        let mailbox = Arc::clone(&test.ctx.mailbox);
+        let mut receive = Box::pin(test.ctx.recv::<u64>());
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(receive.as_mut().poll(&mut context).is_pending());
+        let generation = mailbox.state.lock().unwrap().generation;
+        let mut bridge = TaskBridge {
+            home: TaskBridgeHome::Async {
+                mailbox: Arc::clone(&mailbox),
+                selected: Some(generation),
+            },
+            pending: PendingMessageTracker::new(),
+        };
+        // Ordinary owner dispatch publishes only after receive-trace settlement.
+        bridge.handle_message_owned(OwnedTerm::portable_small(7).unwrap());
+        assert!(
+            mailbox
+                .state
+                .lock()
+                .unwrap()
+                .request
+                .as_ref()
+                .unwrap()
+                .result
+                .is_some()
+        );
+        tokio::select! {
+            biased;
+            () = std::future::ready(()) => {}
+            _ = &mut receive => panic!("the control branch wins"),
+        }
+        drop(receive);
+        assert!(mailbox.state.lock().unwrap().request.is_none());
+        assert!(matches!(
+            bridge.home,
+            TaskBridgeHome::Async { selected: None, .. }
+        ));
+        // The completion is gone, never requeued, and close is independent of
+        // a user's future being polled again.
+        let mut next = Box::pin(test.ctx.recv::<u64>());
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        drop(bridge);
+        assert!(matches!(
+            next.as_mut().poll(&mut context),
+            Poll::Ready(None)
+        ));
+    }
+
+    #[test]
+    fn canceled_traced_completion_cannot_satisfy_a_new_receive() {
+        let mut test = test_context("async-generation@host");
+        let mailbox = Arc::clone(&test.ctx.mailbox);
+        let mut context = Context::from_waker(Waker::noop());
+        let mut first = Box::pin(test.ctx.recv::<u64>());
+        assert!(first.as_mut().poll(&mut context).is_pending());
+        let generation = mailbox.state.lock().unwrap().generation;
+        drop(first);
+        let mut next = Box::pin(test.ctx.recv::<u64>());
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        let mut bridge = TaskBridge {
+            home: TaskBridgeHome::Async {
+                mailbox: Arc::clone(&mailbox),
+                selected: Some(generation),
+            },
+            pending: PendingMessageTracker::new(),
+        };
+        bridge.handle_message_owned(OwnedTerm::portable_small(7).unwrap());
+        assert!(next.as_mut().poll(&mut context).is_pending());
+        assert!(matches!(
+            bridge.home,
+            TaskBridgeHome::Async { selected: None, .. }
+        ));
+    }
+
+    #[test]
     fn timer_handle_retains_local_authority_across_distribution_activation() {
         let domain = dreamvm_term::VmIdentityDomain::new();
         let timer = fresh_process_ref(&domain);
@@ -529,7 +833,7 @@ mod async_effect_cancellation_tests {
     struct TestContext {
         ctx: AsyncCtx,
         // Keep receive open while exercising host effects without a mailbox producer.
-        _inbound: UnboundedSender<PendingMessage<TaskBridgePayload>>,
+        _mailbox: Arc<AsyncMailbox>,
         host_ops: StdReceiver<HostOp>,
         _registry: Arc<ResourceOwnerRegistry>,
         // Retain the domain owner while selected effects resolve the published process.
@@ -538,7 +842,7 @@ mod async_effect_cancellation_tests {
 
     fn test_context(node: &str) -> TestContext {
         let node_name = NodeName::parse(node).expect("valid node name");
-        let (inbound_tx, inbound) = unbounded_channel();
+        let mailbox = Arc::new(AsyncMailbox::default());
         let (init_tx, _init_rx) = std::sync::mpsc::channel();
         let (host_op_tx, host_ops) = std::sync::mpsc::channel();
         let identity_domain = dreamvm_term::VmIdentityDomain::new();
@@ -569,13 +873,13 @@ mod async_effect_cancellation_tests {
         TestContext {
             ctx: AsyncCtx {
                 pid: exact_pid,
-                inbound,
+                mailbox: Arc::clone(&mailbox),
                 ack: AckLatch::new(init_tx),
                 host_op_tx: RuntimeHostEffects::trusted(host_op_tx),
                 kernel_mask: KernelMask::EMPTY,
                 resource_owner,
             },
-            _inbound: inbound_tx,
+            _mailbox: mailbox,
             host_ops,
             _registry: registry,
             _table: table,
@@ -1182,10 +1486,10 @@ where
 /// The pid, mailbox, messaging, and lifecycle effects available to an async
 /// process body.
 ///
-/// Receiving awaits a Tokio channel rather than suspending through a VM `Env`.
+/// Receive awaits the resident mailbox owner without occupying a VM scheduler.
 pub struct AsyncCtx {
     pid: DreamPid,
-    inbound: UnboundedReceiver<PendingMessage<TaskBridgePayload>>,
+    mailbox: Arc<AsyncMailbox>,
     ack: AckLatch,
     host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
@@ -1736,93 +2040,82 @@ impl AsyncCtx {
         }
     }
 
-    /// Await the next message, classified into a typed [`Delivery`]. The first
-    /// call acknowledges successful initialization. Returns `None` when the mailbox channel
-    /// closes -- the pid was torn down VM-side (a non-trapping exit, or VM
-    /// shutdown); the body must return promptly.
+    /// Await the next message from this process's resident mailbox.
+    ///
+    /// The first call acknowledges initialization. Returns `None` after
+    /// process exit or VM shutdown. Unread mail stays visible to BEAM and
+    /// standard process introspection until the scheduler commits the receive.
     ///
     /// # Cancellation
     ///
-    /// Dropping this future abandons the wait and leaves the mailbox
-    /// unchanged; a later receive can still consume the next message.
+    /// Dropping before scheduler commit leaves the message unread. Dropping
+    /// after commit discards the delivery, including when a `select!` branch
+    /// wins concurrently. Receive-trace settlement still completes exactly
+    /// once. Use one exclusive context for receive and BEAM apply.
     pub async fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
-
-        {
-            let source = self.inbound.recv().await?.into_inner();
-            Some(drive_selected_task_bridge_delivery::<T>(
-                source,
-                self.kernel_mask,
-                self.host_op_tx.reply_scope(),
-            ))
-        }
+        let source = self
+            .mailbox
+            .receive(&self.host_op_tx, None, false)
+            .await
+            .ok()?;
+        Some(drive_selected_task_bridge_delivery::<T>(
+            source,
+            self.kernel_mask,
+            self.host_op_tx.reply_scope(),
+        ))
     }
 
-    /// Wait for at most `timeout` for the next message.
+    /// Receive with a deadline selected by the resident mailbox owner.
     ///
-    /// The first call acknowledges successful initialization. A timeout leaves
-    /// the mailbox unchanged; a later receive can consume the next message.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`RecvTimeout::Timeout`] if `timeout` elapses with the mailbox
-    /// empty. Returns [`RecvTimeout::Closed`] if the mailbox channel closes
-    /// while waiting -- the pid was torn down VM-side.
+    /// Mail available at the owner cutoff is considered before timeout. Once
+    /// a candidate is claimed, its bounded detachment may finish after the
+    /// deadline. Returns `Closed` after process exit or VM shutdown.
     ///
     /// # Cancellation
     ///
-    /// Dropping this future abandons the wait and leaves the mailbox
-    /// unchanged, matching a timeout.
+    /// Dropping before commit preserves unread mail. Dropping after commit
+    /// discards the owned delivery, just as for [`Self::recv`].
     pub async fn recv_timeout<T: Decode>(
         &mut self,
         timeout: Duration,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
-
-        {
-            let source = match tokio::time::timeout(timeout, self.inbound.recv()).await {
-                Ok(Some(source)) => source.into_inner(),
-                Ok(None) => return Err(RecvTimeout::Closed),
-                Err(_) => return Err(RecvTimeout::Timeout),
-            };
-            Ok(drive_selected_task_bridge_delivery::<T>(
-                source,
-                self.kernel_mask,
-                self.host_op_tx.reply_scope(),
-            ))
-        }
+        let source = self
+            .mailbox
+            .receive(&self.host_op_tx, Some(timeout), false)
+            .await?;
+        Ok(drive_selected_task_bridge_delivery::<T>(
+            source,
+            self.kernel_mask,
+            self.host_op_tx.reply_scope(),
+        ))
     }
 
-    /// Take the next queued message without waiting for a new one.
+    /// Ask the resident owner to inspect currently eligible mail.
     ///
-    /// The first call acknowledges successful initialization, even when the
-    /// mailbox is empty. [`TryRecvError::Empty`] means no message is queued
-    /// now; [`TryRecvError::Closed`] means the VM-side process was torn down
-    /// and the body should return promptly.
+    /// This probe awaits an owner turn; it does not wait for a new arrival.
+    /// A selected large message may need several bounded detach turns.
+    /// Cancellation has the same commit boundary as [`Self::recv`].
     ///
     /// # Errors
     ///
-    /// Returns [`TryRecvError::Empty`] if no message is queued right now.
-    /// Returns [`TryRecvError::Closed`] if the mailbox channel has closed.
-    pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
+    /// Returns `Empty` at the owner's empty cutoff, or `Closed` after exit.
+    pub async fn probe<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
-
-        {
-            let source = match self.inbound.try_recv() {
-                Ok(source) => source.into_inner(),
-                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
-                    return Err(TryRecvError::Empty);
-                }
-                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
-                    return Err(TryRecvError::Closed);
-                }
-            };
-            Ok(drive_selected_task_bridge_delivery::<T>(
-                source,
-                self.kernel_mask,
-                self.host_op_tx.reply_scope(),
-            ))
-        }
+        let source = self
+            .mailbox
+            .receive(&self.host_op_tx, None, true)
+            .await
+            .map_err(|error| match error {
+                RecvTimeout::Timeout => TryRecvError::Empty,
+                RecvTimeout::Closed => TryRecvError::Closed,
+            })?;
+        Ok(drive_selected_task_bridge_delivery::<T>(
+            source,
+            self.kernel_mask,
+            self.host_op_tx.reply_scope(),
+        ))
     }
 }
 
@@ -2844,11 +3137,14 @@ pub(crate) fn async_spawn_factory(
         opts,
         Box::new(move |admission, runtime_receiver| {
             let pending = PendingMessageTracker::new();
-            let (inbound_tx, inbound_rx) = unbounded_channel::<PendingMessage<TaskBridgePayload>>();
+            let mailbox = Arc::new(AsyncMailbox::default());
             let seat = seat_tier_bridge(
                 admission,
                 TaskBridge {
-                    home: TaskBridgeHome::Async(inbound_tx),
+                    home: TaskBridgeHome::Async {
+                        mailbox: Arc::clone(&mailbox),
+                        selected: None,
+                    },
                     pending,
                 },
                 &registration,
@@ -2879,7 +3175,7 @@ pub(crate) fn async_spawn_factory(
                         .expect("an activated async process retains its resource owner");
                     let ctx = AsyncCtx {
                         pid: task_pid.clone(),
-                        inbound: inbound_rx,
+                        mailbox,
                         ack: task_latch.clone(),
                         host_op_tx: host_op_tx.clone(),
                         kernel_mask: KernelMask::EMPTY,

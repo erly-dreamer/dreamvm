@@ -327,7 +327,13 @@ impl<T: RustProcess> RustProcessHost<T> {
                 ),
             };
         }
-        let (message, token) = match take_native_message_with_residents(residents, &self.pid) {
+        let taken = self
+            .resource
+            .with_value_mut(|implementation: &mut T| {
+                implementation.take_message_owned(residents, &self.pid)
+            })
+            .expect("an open host retains its receive implementation");
+        let (message, token) = match taken {
             Ok(Some(message)) => message,
             Ok(None) => {
                 return (

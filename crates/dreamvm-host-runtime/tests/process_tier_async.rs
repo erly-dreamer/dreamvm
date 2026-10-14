@@ -121,7 +121,7 @@ fn process_limit_rejects_native_spawn_then_recovers_after_exit() {
 }
 
 #[test]
-fn process_summary_keeps_forwarded_async_messages_pending_until_receive() {
+fn process_summary_keeps_unread_async_messages_in_resident_mailbox() {
     let vm = booted_vm();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let process = vm
@@ -144,12 +144,12 @@ fn process_summary_keeps_forwarded_async_messages_pending_until_receive() {
             .summary_blocking()
             .expect("scheduler answers")
             .expect("process remains alive");
-        if summary.pending_message_count == 2 && summary.message_queue_len == 0 {
+        if summary.pending_message_count == 0 && summary.message_queue_len == 2 {
             break;
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "forwarded messages never became visible as pending: {summary:?}"
+            "unread messages never became visible in resident mailbox: {summary:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -239,12 +239,12 @@ fn async_process_pending_limit_exits_owner_with_typed_reason() {
             .summary_blocking()
             .expect("scheduler answers")
             .expect("target remains live below the cap");
-        if summary.pending_message_count == 1 && summary.message_queue_len == 0 {
+        if summary.pending_message_count == 0 && summary.message_queue_len == 1 {
             break;
         }
         assert!(
             std::time::Instant::now() < forwarded_deadline,
-            "first message was not forwarded below the cap: {summary:?}"
+            "first message was not resident below the cap: {summary:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -445,7 +445,7 @@ fn async_context_reports_the_runtime_signal_capability() {
 }
 
 #[test]
-fn async_context_try_recv_distinguishes_empty_and_queued_messages() {
+fn async_context_probe_distinguishes_empty_and_queued_messages() {
     let vm = booted_vm();
     let node = vm.node().clone();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
@@ -454,17 +454,17 @@ fn async_context_try_recv_distinguishes_empty_and_queued_messages() {
     let process = node
         .spawn_process_blocking(
             ProcessSpec::async_task(move |mut ctx| async move {
-                assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
+                assert!(matches!(ctx.probe::<u64>().await, Err(TryRecvError::Empty)));
                 seen_tx.send("empty").expect("report empty mailbox");
                 release_rx.await.expect("release receive poll");
                 let delivery = loop {
-                    match ctx.try_recv::<u64>() {
+                    match ctx.probe::<u64>().await {
                         Err(TryRecvError::Empty) => tokio::task::yield_now().await,
                         result => break result,
                     }
                 };
                 assert!(matches!(delivery, Ok(Delivery::Info(42))));
-                assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
+                assert!(matches!(ctx.probe::<u64>().await, Err(TryRecvError::Empty)));
                 seen_tx.send("drained").expect("report drained mailbox");
                 Ok(())
             })

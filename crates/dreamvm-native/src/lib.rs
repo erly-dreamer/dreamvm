@@ -533,8 +533,9 @@ pub mod process {
     //! ```
     //!
     //! Async and thread bodies receive [`Delivery`](crate::messaging::Delivery)
-    //! values through [`AsyncCtx`] or [`ThreadCtx`]. Both provide `try_recv`
-    //! for draining queued work without waiting, and both provide
+    //! values through [`AsyncCtx`] or [`ThreadCtx`]. Async bodies use
+    //! [`probe`](AsyncCtx::probe) to inspect resident queued work; thread bodies
+    //! use [`try_recv`](ThreadCtx::try_recv). Both provide
     //! [`recv_timeout`](AsyncCtx::recv_timeout) with [`RecvTimeout`].
     //! A fiber body receives a [`Fiber`] with straight-line `recv`,
     //! [`recv_timeout`](Fiber::recv_timeout), `recv_refs`, and `sleep` operations. Use

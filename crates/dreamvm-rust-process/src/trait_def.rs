@@ -58,6 +58,23 @@ pub trait RustProcess: Send + Sync + 'static {
         None
     }
 
+    /// Perform one bounded receive under the resident owner.
+    ///
+    /// Demand-driven homes may arbitrate cancellation around this operation.
+    /// Unrequested mail stays in the resident inbox. The returned message
+    /// still follows the host's ordinary receive-trace settlement.
+    #[doc(hidden)]
+    fn take_message_owned(
+        &mut self,
+        residents: &mut dreamvm_process::ResidentOps<'_>,
+        pid: &dreamvm_term::Pid,
+    ) -> Result<
+        Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
+        dreamvm_process::ResidentNativeMailboxTakeFailure,
+    > {
+        crate::take_native_message_with_residents(residents, pid)
+    }
+
     /// Consume one mailbox owner and return independently owned
     /// replies.
     ///

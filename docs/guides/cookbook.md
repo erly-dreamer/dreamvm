@@ -58,15 +58,15 @@ it owns the reply reference, monitor, deadline, and cleanup.
 
 ## Drain messages that are already queued
 
-`AsyncCtx::try_recv` and `ThreadCtx::try_recv` return immediately. This is
-useful after an explicit stop command when the service promises to finish work
+`AsyncCtx::probe().await` asks the resident owner to inspect eligible mail.
+`ThreadCtx::try_recv` returns immediately. These are useful after an explicit stop command when the service promises to finish work
 that has already reached its mailbox:
 
 ```rust,ignore
 use dreamvm_native::process::TryRecvError;
 
 loop {
-    match ctx.try_recv::<Command>() {
+    match ctx.probe::<Command>().await {
         Ok(delivery) => finish_queued(delivery),
         Err(TryRecvError::Empty) => break,
         Err(TryRecvError::Closed) => return Ok(()),
@@ -76,7 +76,7 @@ loop {
 
 An empty result is only a snapshot. A sender can enqueue another message after
 the drain finishes. Define the cutoff in the protocol, for example by stopping
-new producers before sending the stop command. Do not poll `try_recv` in a busy
+new producers before sending the stop command. Do not poll a probe or `try_recv` in a busy
 loop while waiting for future work; return to `recv` instead.
 
 Fibers expose the same nonblocking idea without a closed state:

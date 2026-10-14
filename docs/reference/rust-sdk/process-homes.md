@@ -102,7 +102,16 @@ let worker = node.spawn_process_blocking(spec)?;
 
 Mailbox receive is an ordinary await and does not occupy the VM scheduler.
 Use the async `Node` methods from this home. `AsyncCtx::recv_timeout` adds a
-deadline, and `try_recv` inspects queued work without waiting.
+deadline selected by the resident mailbox owner. `probe().await` inspects
+eligible queued work without waiting for another arrival. Both can take several
+bounded owner turns to detach a large message.
+
+Unread mail stays in the process mailbox and is visible to BEAM introspection.
+Dropping a receive before the owner commits preserves mail. Dropping after
+commit discards the owned delivery, including when another `select!` branch
+wins concurrently. Receive tracing still settles once. If losing a selected
+message would break your protocol, keep one receive active and send control
+messages through the same mailbox instead of racing it against unrelated work.
 
 If the body performs initialization before its first receive, call
 `ctx.ready()` when initialization succeeds. Otherwise the first receive

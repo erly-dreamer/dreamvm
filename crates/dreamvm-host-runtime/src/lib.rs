@@ -267,6 +267,13 @@ fn retire_selected_node_reply_source(source: dreamvm_messaging::SelectedNodeRepl
 }
 
 impl RuntimeHostEffects {
+    pub(crate) fn wake_scheduler(&self) {
+        match self {
+            Self::Trusted(sender) => sender.wake_scheduler(),
+            Self::Resident(effects) => effects.wake_scheduler(),
+        }
+    }
+
     pub(crate) fn trusted(sender: dreamvm_node_substrate::HostOpSender) -> Self {
         Self::Trusted(sender)
     }

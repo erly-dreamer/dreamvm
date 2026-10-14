@@ -7197,6 +7197,18 @@ impl<'a> ResidentOps<'a> {
         }
     }
 
+    /// Retire canceled native receive preparation while leaving its source unread.
+    #[doc(hidden)]
+    pub fn cancel_native_mailbox_receive(&mut self, pid: &Pid) {
+        self.write_process(pid, |process| {
+            if let Some(process) = process {
+                if let Some(request) = process.resident_native_mailbox_detach_request() {
+                    process.cancel_resident_native_mailbox_detach(request);
+                }
+            }
+        });
+    }
+
     #[inline]
     fn addresses_current(&self, pid: &Pid) -> bool {
         let Some(current) = self.current else {
