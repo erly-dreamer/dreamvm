@@ -8559,7 +8559,7 @@ impl Scheduler {
         let task = match self.prepare_same_pid_apply_task(&pid, target, arguments) {
             Ok(task) => task,
             Err(crate::process_kernel::ProcessApplyAdmissionFailure::Incident) => {
-                self.terminate_process_immediately(&pid, ExitReason::SystemLimit);
+                self.terminate_process_apply_admission_incident(&pid, ack);
                 return;
             }
             Err(failure) => {

@@ -10562,6 +10562,10 @@ pub(crate) struct TerminalCleanupAdmission {
 #[cfg(feature = "beam")]
 enum TerminalCleanupAdmissionCold {
     Incident(crate::host_attachment::HostPanic),
+    ApplyAck {
+        ack: dreamvm_node_substrate::ProcessApplyAck,
+        incident: Option<crate::host_attachment::HostPanic>,
+    },
     Cleanup(
         PreparedResidentTerminalCleanupOwner,
         crate::host_attachment::HostTerminalExitPolicy,
@@ -10572,6 +10576,8 @@ impl TerminalCleanupAdmission {
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
         #[cfg(feature = "beam")]
         let incident = self.take_incident();
+        #[cfg(feature = "beam")]
+        let _ack = TerminalApplyAckRetirement(self.take_apply_ack());
         #[cfg(not(feature = "beam"))]
         let incident = self.incident.take();
         incident.map_or(Ok(()), Err)
@@ -10583,6 +10589,7 @@ impl TerminalCleanupAdmission {
             Some(TerminalCleanupAdmissionCold::Cleanup(cleanup, _)) => {
                 cleanup.native_apply_incident.take()
             }
+            Some(TerminalCleanupAdmissionCold::ApplyAck { incident, .. }) => incident.take(),
             Some(TerminalCleanupAdmissionCold::Incident(_)) => {
                 let Some(TerminalCleanupAdmissionCold::Incident(incident)) = self.cold.take()
                 else {
@@ -10591,6 +10598,44 @@ impl TerminalCleanupAdmission {
                 Some(incident)
             }
             None => None,
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn take_apply_ack(&mut self) -> Option<dreamvm_node_substrate::ProcessApplyAck> {
+        if matches!(
+            self.cold,
+            Some(TerminalCleanupAdmissionCold::ApplyAck { .. })
+        ) {
+            let Some(TerminalCleanupAdmissionCold::ApplyAck { ack, incident }) = self.cold.take()
+            else {
+                unreachable!()
+            };
+            self.cold = incident.map(TerminalCleanupAdmissionCold::Incident);
+            Some(ack)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn install_apply_ack(&mut self, ack: dreamvm_node_substrate::ProcessApplyAck) {
+        if let Some(TerminalCleanupAdmissionCold::Cleanup(cleanup, _)) = self.cold.as_mut() {
+            assert!(
+                cleanup.native_apply_ack.is_none(),
+                "one apply completion producer"
+            );
+            cleanup.native_apply_ack = Some(ack);
+        } else {
+            assert!(
+                !matches!(
+                    self.cold,
+                    Some(TerminalCleanupAdmissionCold::ApplyAck { .. })
+                ),
+                "one apply completion producer"
+            );
+            let incident = self.take_incident();
+            self.cold = Some(TerminalCleanupAdmissionCold::ApplyAck { ack, incident });
         }
     }
 
@@ -10622,6 +10667,13 @@ impl TerminalCleanupAdmission {
         let mut first = self.take_incident();
         if let Some(incident) = incident {
             retain_first_panic(Err(incident), &mut first);
+        }
+        if let Some(ack) = self.take_apply_ack() {
+            assert!(
+                cleanup.native_apply_ack.is_none(),
+                "one apply completion producer"
+            );
+            cleanup.native_apply_ack = Some(ack);
         }
         assert!(
             self.cold.is_none(),
@@ -12061,6 +12113,14 @@ fn admit_pending_terminal_cleanup(
         unreachable!("accepted admission consumes one retained purpose")
     };
     prepared.force_immediate = admission.force_immediate;
+    #[cfg(feature = "beam")]
+    if let Some(ack) = admission.take_apply_ack() {
+        assert!(
+            prepared.cleanup.native_apply_ack.is_none(),
+            "one apply completion producer"
+        );
+        prepared.cleanup.native_apply_ack = Some(ack);
+    }
     prepared.absorb_holder_drop_panic = admission.containment;
     #[cfg(feature = "beam")]
     {
@@ -13703,7 +13763,10 @@ impl PendingSelectedResidentTerminal {
             Self::Admission(admission) => {
                 if matches!(
                     admission.cold,
-                    Some(TerminalCleanupAdmissionCold::Cleanup(..))
+                    Some(
+                        TerminalCleanupAdmissionCold::Cleanup(..)
+                            | TerminalCleanupAdmissionCold::ApplyAck { .. }
+                    )
                 ) {
                     return Err(TerminalTransferRefusal::Root(
                         dreamvm_term::RegionRootValidationRejection::OwnerStorageMalformed,
@@ -73983,6 +74046,56 @@ impl ProcessKernel {
         self.select_resident_exit_with_mode(pid, reason, ResidentExitMode::Ordinary, None, None)
     }
 
+    /// Keep a failed pre-seating apply's producer through original-owner exit.
+    /// Dropping its transport would leave cancellation armed and could turn
+    /// an orderly deferred terminal into an untrappable kill.
+    #[cfg(feature = "beam")]
+    pub(crate) fn select_process_apply_admission_incident(
+        &mut self,
+        pid: &DreamPid,
+        ack: dreamvm_node_substrate::ProcessApplyAck,
+    ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
+        // This guard outlives any loan below. When the original hook has
+        // already run, or the resident has gone, Closed settles directly.
+        let mut ack = TerminalApplyAckRetirement(Some(ack));
+        let mut terminal = self.select_resident_exit(pid, ExitReason::SystemLimit)?;
+        match &mut terminal {
+            ResidentTerminalStart::Ready(selected) => {
+                assert!(selected.prepared.cleanup.native_apply_ack.is_none());
+                selected.prepared.cleanup.native_apply_ack = ack.0.take();
+            }
+            ResidentTerminalStart::Prepared(_) | ResidentTerminalStart::Missing => {}
+            ResidentTerminalStart::Deferred => {
+                if let Some(mut lease) = self
+                    .residents
+                    .lease_pid(pid)
+                    .map_err(ResidentTerminalPrepareError::Resident)?
+                {
+                    match lease.body_mut().pending_owner_exit.as_mut() {
+                        Some(PendingSelectedResidentTerminal::Admission(admission)) => {
+                            admission.install_apply_ack(ack.0.take().expect("original producer"));
+                        }
+                        Some(PendingSelectedResidentTerminal::Prepare { prepared, .. })
+                        | Some(PendingSelectedResidentTerminal::LivePanic { prepared, .. }) => {
+                            assert!(prepared.cleanup.native_apply_ack.is_none());
+                            prepared.cleanup.native_apply_ack = ack.0.take();
+                        }
+                        Some(PendingSelectedResidentTerminal::DeferredOverride { .. })
+                        | Some(PendingSelectedResidentTerminal::PreparedContainment { .. }) => {}
+                        None => {
+                            assert!(
+                                !lease.process().has_pending_owner_exit_reason(),
+                                "an unnotified retained terminal reason owns its paired pending purpose"
+                            );
+                        }
+                    }
+                    lease.finish_parked();
+                }
+            }
+        }
+        Ok(terminal)
+    }
+
     /// Select one queue-cap terminal and retain its rootless reason recipe
     /// until the exact process heap is available to build it.
     pub(crate) fn select_pending_work_overflow_exit(
@@ -105200,6 +105313,115 @@ mod tests {
 
         fn as_any(&self) -> &dyn Any {
             self
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    #[test]
+    fn pre_seating_apply_incident_settles_original_producer_after_owner_exit() {
+        struct DeferredProbe {
+            owner: RootAdmissionProbe,
+            kills: Arc<AtomicUsize>,
+        }
+        impl dreamvm_rust_process::RustProcess for DeferredProbe {
+            fn handle_message_owned(&mut self, _message: OwnedTerm) -> Vec<OwnedTerm> {
+                Vec::new()
+            }
+
+            fn handle_kill(&mut self) {
+                self.kills.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn handle_exit_owned(
+                &mut self,
+                reason: OwnedTerm,
+            ) -> dreamvm_rust_process::ExitDisposition {
+                assert_eq!(
+                    reason.as_portable_atom(),
+                    Some(&erly_symbols::Atom::known("system_limit"))
+                );
+                self.owner.exits.fetch_add(1, Ordering::SeqCst);
+                dreamvm_rust_process::ExitDisposition::Deferred
+            }
+        }
+        for refuse_cleanup in [false, true] {
+            let mut kernel = claimed_kernel();
+            let (probe, _, exits, drops) = root_admission_probe(false);
+            let kills = Arc::new(AtomicUsize::new(0));
+            let pid = kernel
+                .admit_root_rust_host(
+                    DeferredProbe {
+                        owner: probe,
+                        kills: Arc::clone(&kills),
+                    },
+                    RootRustHostConfig::new(SpawnOpts::default(), "apply_admission_incident"),
+                )
+                .unwrap();
+            let (ack, mut completion) = dreamvm_node_substrate::ProcessApplyAck::channel();
+            if refuse_cleanup {
+                reject_next_terminal_cleanup_allocation_for_test();
+            }
+            match kernel
+                .select_process_apply_admission_incident(&pid, ack)
+                .unwrap()
+            {
+                ResidentTerminalStart::Ready(selected) => {
+                    assert!(!refuse_cleanup);
+                    assert_eq!(exits.load(Ordering::SeqCst), 0);
+                    assert!(matches!(
+                        completion.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ));
+                    if let Some(prepared) = kernel
+                        .prepare_selected_resident_terminal(selected)
+                        .unwrap_or_else(|_| panic!("the original terminal remains admitted"))
+                    {
+                        kernel.finish_prepared_selected_resident_terminal(prepared);
+                    }
+                }
+                ResidentTerminalStart::Deferred => {
+                    assert!(refuse_cleanup);
+                    assert_eq!(exits.load(Ordering::SeqCst), 0);
+                    assert_eq!(drops.load(Ordering::SeqCst), 0);
+                    assert!(matches!(
+                        completion.try_recv(),
+                        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+                    ));
+                }
+                _ => panic!("the original host retains its terminal purpose"),
+            }
+            for _ in 0..64 {
+                if exits.load(Ordering::SeqCst) != 0 {
+                    break;
+                }
+                let due = kernel.pending_owner_exit_retry_deadline().unwrap();
+                match kernel.drive_due_pending_owner_exit(due) {
+                    Some(PendingSelectedOwnerExitDrive::Prepared(terminal))
+                    | Some(PendingSelectedOwnerExitDrive::Contained(terminal)) => {
+                        kernel.finish_prepared_selected_resident_terminal(terminal);
+                    }
+                    Some(PendingSelectedOwnerExitDrive::Reparked) => {}
+                    _ => panic!("original incident remains driveable"),
+                }
+            }
+            assert!(matches!(
+                completion.try_recv().unwrap(),
+                Err(dreamvm_node_substrate::ProcessApplyError::Closed)
+            ));
+            assert_eq!(exits.load(Ordering::SeqCst), 1);
+            assert_eq!(kills.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                drops.load(Ordering::SeqCst),
+                0,
+                "original deferred termination still owns the home"
+            );
+            match kernel.select_hosted_exit_owned_completion(&pid).unwrap() {
+                ResidentTerminalStart::Prepared(terminal) => {
+                    kernel.finish_prepared_selected_resident_terminal(terminal);
+                }
+                _ => panic!("the original deferred cleanup completes without reselection"),
+            }
+            assert_eq!(drops.load(Ordering::SeqCst), 1);
         }
     }
 

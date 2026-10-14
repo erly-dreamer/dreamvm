@@ -302,6 +302,28 @@ impl Scheduler {
         self.finish_selected_process_immediately(selected, 0);
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn terminate_process_apply_admission_incident(
+        &mut self,
+        pid: &DreamPid,
+        ack: dreamvm_node_substrate::ProcessApplyAck,
+    ) {
+        match self
+            .kernel
+            .select_process_apply_admission_incident(pid, ack)
+            .expect("a failed apply retains exact original terminal authority")
+        {
+            crate::process_kernel::ResidentTerminalStart::Ready(selected) => {
+                self.finish_selected_process_immediately(selected, 0);
+            }
+            crate::process_kernel::ResidentTerminalStart::Prepared(prepared) => {
+                let _ = self.finish_prepared_selected_process_immediately(prepared);
+            }
+            crate::process_kernel::ResidentTerminalStart::Missing
+            | crate::process_kernel::ResidentTerminalStart::Deferred => {}
+        }
+    }
+
     /// Close one published child whose builder failed before acceptance.
     ///
     /// Admission prepares the selected reason before resident publication.

@@ -880,6 +880,14 @@ restoration reseats the original host and wakes the Rust continuation. There
 is no companion resident or second unread mailbox. Uncaught exceptions and
 abandoned applies use ordinary process-terminal cleanup.
 
+A framework incident before apply seating retains the original completion
+producer in the same selected terminal, including cleanup admission refusal.
+The original owner receives its exit hook before `Closed` settles outside
+resident loans. An orderly deferred service still owns its termination fence;
+losing the apply transport must not leave cancellation armed and upgrade that
+terminal to kill. The producer fits the existing cold admission owner and is
+excluded from cross-thread terminal transfer until settlement.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler
