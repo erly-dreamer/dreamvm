@@ -62,5 +62,5 @@ fn scalar_encoding() {
             black_box(visitor.finish().unwrap());
         }
     }
-    println!("case={case} iterations={iterations} checksum={checksum}");
+    println!("case={case} iterations={iterations} work_digest={checksum}");
 }

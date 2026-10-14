@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Compare fixed-work release executables with pinned A/A and interleaved A/B.
+
+Workloads must print work_digest=<value> and enforce their own correctness checks.
+Hardware counters, task CPU time and raw output are retained in the JSON artifact.
+This runner does not decide acceptance or certify that the host is quiet.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import statistics
+import subprocess
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--baseline", required=True, type=Path)
+    parser.add_argument("--candidate", required=True, type=Path)
+    parser.add_argument("--cpu", required=True)
+    parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument("--reps", type=int, default=7)
+    parser.add_argument("--env", action="append", default=[])
+    parser.add_argument("arguments", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.reps < 7:
+        parser.error("use at least seven repetitions")
+    env = dict(os.environ, LC_ALL="C")
+    for assignment in args.env:
+        key, value = assignment.split("=", 1)
+        env[key] = value
+    arguments = args.arguments
+    if arguments[:1] == ["--"]:
+        arguments = arguments[1:]
+    records = []
+    digest = None
+
+    def run(binary, phase, leg, repetition):
+        nonlocal digest
+        command = ["taskset", "-c", args.cpu, "perf", "stat", "-x", ";",
+                   "-e", "instructions:u,cycles:u,task-clock:u", "--",
+                   str(binary.resolve()), *arguments]
+        result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+        observed = re.search(r"work_digest=([^\s]+)", result.stdout)
+        if observed is None:
+            raise RuntimeError("workload did not supply a correctness digest")
+        if digest is not None and observed[1] != digest:
+            raise RuntimeError("work differs between comparison legs")
+        digest = observed[1]
+        metrics = {}
+        for line in result.stderr.splitlines():
+            fields = line.split(";")
+            if len(fields) < 3:
+                continue
+            event = fields[2]
+            key = next((name for name in ("instructions", "cycles", "task-clock")
+                        if name in event), None)
+            if key is None:
+                continue
+            try:
+                value = float(fields[0].replace(",", ""))
+            except ValueError:
+                continue  # The unused PMU on a hybrid host has no counted row.
+            metrics[key] = metrics.get(key, 0.0) + value
+        if set(metrics) != {"instructions", "cycles", "task-clock"}:
+            raise RuntimeError(f"missing usable counters: {result.stderr}")
+        records.append(dict(phase=phase, leg=leg, repetition=repetition,
+                            metrics=metrics, stdout=result.stdout, stderr=result.stderr))
+
+    # Warm page/cache and initialization paths symmetrically; keep these raw too.
+    run(args.baseline, "warm", "A", 0)
+    run(args.candidate, "warm", "B", 0)
+    for phase in ("AA", "AB"):
+        for repetition in range(args.reps):
+            legs = [("A", args.baseline),
+                    ("B", args.baseline if phase == "AA" else args.candidate)]
+            if repetition % 2:
+                legs.reverse()
+            for leg, binary in legs:
+                run(binary, phase, leg, repetition)
+    summary = {}
+    for phase in ("AA", "AB"):
+        summary[phase] = {}
+        for metric in ("instructions", "cycles", "task-clock"):
+            samples = {leg: [row["metrics"][metric] for row in records
+                             if row["phase"] == phase and row["leg"] == leg]
+                       for leg in ("A", "B")}
+            medians = {leg: statistics.median(values) for leg, values in samples.items()}
+            summary[phase][metric] = dict(medians, delta_pct=100 * (medians["B"] / medians["A"] - 1),
+                                          ranges={leg: [min(v), max(v)] for leg, v in samples.items()})
+    artifact = dict(cpu=args.cpu, env=args.env, arguments=arguments, work_digest=digest,
+                    binaries={leg: dict(path=str(path.resolve()),
+                                        sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+                              for leg, path in (("A", args.baseline), ("B", args.candidate))},
+                    summary=summary, records=records)
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    args.output.write_text(json.dumps(artifact, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    main()
