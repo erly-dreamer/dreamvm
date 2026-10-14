@@ -1559,7 +1559,9 @@ The doc-hidden `decode_nif_external_term` helper adapts `dreamvm-etf` to
 Rustler 0.37.4's two `Env` decoders. It accepts one version-prefixed portable
 ETF term, returns the exact consumed prefix, and ignores trailing bytes. Its
 bounded format parse retains the tree through selected admission and reuses it
-for document construction, avoiding a second generic parse. Unlike
+for document construction, avoiding a second generic parse. A plain
+`BINARY_EXT` root needs no atom/export/identity admission and uses the bounded
+format validation directly; other wire tags keep the selected admission pass. Unlike
 `erlang:binary_to_term`, the NIF path rejects `COMPRESSED_EXT` wherever it is
 nested. Safe mode performs existing-atom checks and structurally requires every
 `EXPORT_EXT` to name a builtin or an entry in the VM's active export table.

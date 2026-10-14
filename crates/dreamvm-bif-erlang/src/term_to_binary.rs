@@ -3250,7 +3250,12 @@ pub fn decode_nif_external_term_selected(
         dreamvm_etf::DecodeLimits::default().max_size_bytes,
     )?;
     let prefix = &data[..prefix_len];
-    admit_selected_nif_etf_prefix(prefix, safe, atom_table, export_lookup, identity_domain)?;
+    // A plain binary root has no selected admission effects or identity
+    // validation. The bounded format parse already checked its complete
+    // payload; replaying admission would only clone it into a discarded plan.
+    if prefix.get(1) != Some(&109) || !matches!(decoded, erly_etf::Term::Binary(_)) {
+        admit_selected_nif_etf_prefix(prefix, safe, atom_table, export_lookup, identity_domain)?;
+    }
     let document = build_nif_call_document(&decoded, identity_domain, atom_table)?;
     Some((document, prefix_len))
 }
@@ -3269,6 +3274,50 @@ mod selected_tests {
         }
         bytes.extend_from_slice(leaf);
         bytes
+    }
+
+    #[test]
+    fn selected_nif_binary_roots_preserve_prefix_and_nested_admission() {
+        let domain = VmIdentityDomain::new();
+        for safe in [false, true] {
+            let atoms = AtomTable::default();
+            for payload in [vec![], vec![0, 131, 109, 255]] {
+                let mut bytes =
+                    erly_etf::encode_with_prefix(&erly_etf::Term::Binary(payload.clone()));
+                let used = bytes.len();
+                bytes.extend([255; 4096]);
+                let (document, actual_used) =
+                    decode_nif_external_term_selected(&bytes, safe, &atoms, None, &domain).unwrap();
+                assert_eq!(actual_used, used);
+                assert_eq!(document.binary_bytes(), Some(payload.as_slice()));
+            }
+            for bytes in [&[131, 109, 0, 0, 0, 1][..], &[131, 109, 2, 0, 0, 0][..]] {
+                assert!(
+                    decode_nif_external_term_selected(bytes, safe, &atoms, None, &domain).is_none()
+                );
+            }
+        }
+        let atoms = AtomTable::default();
+        let name = "nif_binary_root_nested_admission";
+        let bytes = erly_etf::encode_with_prefix(&erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Binary(vec![7]),
+            erly_etf::Term::Atom(Atom::known(name)),
+        ]));
+        assert!(decode_nif_external_term_selected(&bytes, true, &atoms, None, &domain).is_none());
+        assert!(atoms.existing(name).is_none());
+        assert!(
+            decode_nif_external_term_selected(
+                &bytes[..bytes.len() - 1],
+                false,
+                &atoms,
+                None,
+                &domain
+            )
+            .is_none()
+        );
+        assert!(atoms.existing(name).is_none());
+        assert!(decode_nif_external_term_selected(&bytes, false, &atoms, None, &domain).is_some());
+        assert!(atoms.existing(name).is_some());
     }
 
     #[test]
