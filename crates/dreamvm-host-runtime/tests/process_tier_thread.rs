@@ -875,6 +875,105 @@ mod same_pid_apply {
     }
 
     #[test]
+    fn thread_fun_apply_preserves_original_home_and_captured_roots() {
+        let runtime = runtime(1);
+        let (done, received) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        runtime
+            .node()
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                let thread = std::thread::current().id();
+                let pid = ctx.self_pid();
+                let small = |value| OwnedTerm::portable_small(value).unwrap();
+                let _ = ctx
+                    .apply(
+                        atom("convergence_apply_pdict"),
+                        atom("write"),
+                        vec![name("retained_key"), name("thread_dictionary")],
+                    )
+                    .unwrap();
+                ctx.send(pid.clone(), 99_u64).unwrap();
+                let capture = ctx
+                    .apply(atom("lists"), atom("seq"), vec![small(300), small(302)])
+                    .unwrap();
+                let fun = ctx
+                    .apply(
+                        atom("convergence_apply_identity"),
+                        atom("captured_fun"),
+                        vec![capture],
+                    )
+                    .unwrap();
+                let _ = ctx
+                    .apply(
+                        atom("convergence_mixed_target"),
+                        atom("gc_then_self"),
+                        vec![],
+                    )
+                    .unwrap();
+                let result = ctx.apply_fun(fun, vec![small(37)]).unwrap();
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(result).unwrap(),
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Pid(pid.to_erly()),
+                        erly_etf::Term::List {
+                            elements: (300..=302).map(erly_etf::Term::Integer).collect(),
+                            tail: Box::new(erly_etf::Term::Nil),
+                        },
+                        erly_etf::Term::SmallInteger(37),
+                        erly_etf::Term::Atom(atom("thread_dictionary")),
+                    ])
+                );
+                assert_eq!(std::thread::current().id(), thread);
+                let error = ctx.apply_fun_caught(small(7), vec![]).unwrap_err();
+                let dreamvm_host_runtime::ProcessApplyError::Exception {
+                    class,
+                    reason,
+                    stacktrace,
+                } = error
+                else {
+                    panic!("ordinary caught badfun");
+                };
+                assert_eq!(class, atom("error"));
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(reason).unwrap(),
+                    erly_etf::Term::Tuple(vec![
+                        erly_etf::Term::Atom(atom("badfun")),
+                        erly_etf::Term::SmallInteger(7),
+                    ])
+                );
+                assert!(!stacktrace.is_portable_nil());
+                let external = ctx
+                    .apply(
+                        atom("convergence_apply_identity"),
+                        atom("external_fun"),
+                        vec![],
+                    )
+                    .unwrap();
+                let result = ctx.apply_fun(external, vec![]).unwrap();
+                assert_eq!(
+                    dreamvm_etf::owned_to_etf(result).unwrap(),
+                    erly_etf::Term::Pid(pid.to_erly())
+                );
+                assert_eq!(std::thread::current().id(), thread);
+                assert!(matches!(ctx.recv::<u64>(), Some(Delivery::Info(99))));
+                done.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(())
+            }))
+            .unwrap();
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("real fun returns to original thread");
+        assert!(matches!(
+            runtime
+                .node()
+                .spawn_process_blocking(ProcessSpec::thread(|_| Ok(()))),
+            Err(SpawnError::ThreadPoolSaturated { ceiling: 1 })
+        ));
+        release.send(()).unwrap();
+    }
+
+    #[test]
     fn thread_caught_apply_preserves_errors_and_reuses_its_context() {
         let runtime = runtime(1);
         let (done, done_rx) = std::sync::mpsc::channel();
