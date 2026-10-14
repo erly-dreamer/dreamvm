@@ -17332,9 +17332,6 @@ impl<'owner> RegionSetTermRef<'owner> {
                         _ => None,
                     };
                     if let Some((left_offset, right_offset, count)) = shape {
-                        if left == right {
-                            continue;
-                        }
                         let key = (left.raw(), right.raw());
                         match seen.get(&key) {
                             Some(PreparedLexicalSemanticPairVisit::Done) => continue,

@@ -1,5 +1,13 @@
 # `dreamvm-term`
 
+Equivalent equality carries its relation with each graph task and memo pair.
+Map keys compare exactly through all descendants; map values inherit the
+outer relation. An equivalent completion cannot certify a later exact key.
+This follows OTP's `erts_cmp_compound` map-key exact mode and value-mode
+restoration in `erts/emulator/beam/utils.c`. Same-owner compound identity
+still traverses descendants and rejects cycles. Integer/float equality uses
+the canonical significand/exponent comparison rather than a rounded cast.
+
 External manifests own concrete carriers from fallible acquisition through
 sealing, immutable borrowing and final Drop. They expose no attachment,
 partition or reacquisition protocol. Conservation snapshots and their

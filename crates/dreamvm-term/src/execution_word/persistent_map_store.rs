@@ -6632,8 +6632,9 @@ enum EqualityTask<'left, 'right, LeftObject, RightObject> {
     Values(
         SemanticValue<'left, LeftObject>,
         SemanticValue<'right, RightObject>,
+        SemanticEquality,
     ),
-    Finish(LeftObject, RightObject),
+    Finish(LeftObject, RightObject, SemanticEquality),
 }
 
 #[derive(Clone, Copy)]
@@ -6646,7 +6647,7 @@ fn record_equality_scratch<LeftObject, RightObject>(
     work: &mut SemanticWork,
     stack: &Vec<EqualityTask<'_, '_, LeftObject, RightObject>>,
     stack_peak_len: usize,
-    seen: &HashMap<(LeftObject, RightObject), EqualityVisit>,
+    seen: &HashMap<(LeftObject, RightObject, SemanticEquality), EqualityVisit>,
     seen_peak_len: usize,
 ) -> Result<(), PersistentMapRejection> {
     work.equality_stack_peak_len = usize_u64(stack_peak_len)?;
@@ -6659,7 +6660,7 @@ fn record_equality_scratch<LeftObject, RightObject>(
     )?
     .checked_add(payload_bytes(
         seen.capacity(),
-        size_of::<((LeftObject, RightObject), EqualityVisit)>(),
+        size_of::<((LeftObject, RightObject, SemanticEquality), EqualityVisit)>(),
     )?)
     .ok_or(PersistentMapRejection::CounterOverflow)?;
     work.hash_table_bucket_layout_unavailable = true;

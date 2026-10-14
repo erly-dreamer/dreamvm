@@ -7,7 +7,7 @@
 
 use super::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(in crate::execution_word) enum SemanticEquality {
     Exact,
     Equivalent,
@@ -136,7 +136,7 @@ pub(in crate::execution_word) fn scalar_equal_with(
 
 struct SemanticEqualityScratch<'budget, 'left, 'right, LeftObject, RightObject> {
     stack: Vec<EqualityTask<'left, 'right, LeftObject, RightObject>>,
-    seen: HashMap<(LeftObject, RightObject), EqualityVisit>,
+    seen: HashMap<(LeftObject, RightObject, SemanticEquality), EqualityVisit>,
     budget: SemanticWorkspaceScratchBudget<'budget>,
 }
 
@@ -222,19 +222,20 @@ where
     scratch.stack.push(EqualityTask::Values(
         left_source.root_value()?,
         right_source.root_value()?,
+        relation,
     ));
     let mut stack_peak_len = scratch.stack.len();
     let mut seen_peak_len = 0;
     let mut equal = true;
 
     while let Some(task) = scratch.stack.pop() {
-        let EqualityTask::Values(left_value, right_value) = task else {
-            let EqualityTask::Finish(left_object, right_object) = task else {
+        let EqualityTask::Values(left_value, right_value, relation) = task else {
+            let EqualityTask::Finish(left_object, right_object, relation) = task else {
                 unreachable!()
             };
             scratch
                 .seen
-                .insert((left_object, right_object), EqualityVisit::Done);
+                .insert((left_object, right_object, relation), EqualityVisit::Done);
             continue;
         };
         work.exact_comparisons = work
@@ -292,11 +293,12 @@ where
                         scratch.stack.push(EqualityTask::Values(
                             left_source.object_field_value(left_object, 1)?,
                             right_source.object_field_value(right_object, 1)?,
+                            relation,
                         ));
                         continue;
                     }
                 }
-                let pair = (left_object, right_object);
+                let pair = (left_object, right_object, relation);
                 match scratch.seen.get(&pair).copied() {
                     Some(EqualityVisit::Visiting) => {
                         return Err(PersistentMapRejection::CyclicFragmentGraph);
@@ -332,11 +334,16 @@ where
                 )?;
                 scratch
                     .stack
-                    .push(EqualityTask::Finish(left_object, right_object));
+                    .push(EqualityTask::Finish(left_object, right_object, relation));
                 for index in (0..arity).rev() {
                     scratch.stack.push(EqualityTask::Values(
                         left_source.object_field_value(left_object, index)?,
                         right_source.object_field_value(right_object, index)?,
+                        if matches!(left_header, SemanticObjectHeader::Map { pair_count, .. } if index < pair_count) {
+                            SemanticEquality::Exact
+                        } else {
+                            relation
+                        },
                     ));
                 }
             }
