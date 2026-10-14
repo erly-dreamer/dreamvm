@@ -7201,10 +7201,10 @@ impl<'a> ResidentOps<'a> {
     #[doc(hidden)]
     pub fn cancel_native_mailbox_receive(&mut self, pid: &Pid) {
         self.write_process(pid, |process| {
-            if let Some(process) = process {
-                if let Some(request) = process.resident_native_mailbox_detach_request() {
-                    process.cancel_resident_native_mailbox_detach(request);
-                }
+            if let Some(process) = process
+                && let Some(request) = process.resident_native_mailbox_detach_request()
+            {
+                process.cancel_resident_native_mailbox_detach(request);
             }
         });
     }
