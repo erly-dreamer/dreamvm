@@ -28407,7 +28407,8 @@ mod tests {
         let (other_dag, _) = domains.dag_tuple(true);
         let (equal, equality_work) = semantic_equal(&dag, &other_dag).unwrap();
         assert!(equal);
-        assert_eq!(equality_work.equality_seen_peak_len, 2);
+        // The tuple uses a memo row; its shared scalar-headed cons streams.
+        assert_eq!(equality_work.equality_seen_peak_len, 1);
         assert!(equality_work.equality_seen_capacity >= equality_work.equality_seen_peak_len);
         assert!(equality_work.scratch_peak_known_payload_bytes > 0);
     }
