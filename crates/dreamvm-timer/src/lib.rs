@@ -34,8 +34,12 @@
 //! monotonic epoch used by timer BIFs; [`VirtualClock`] supplies deterministic
 //! time to test VMs.
 
+#[cfg(test)]
+use hashbrown::HashMap;
 use std::cmp::{Ordering as CmpOrdering, Reverse};
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::BinaryHeap;
+#[cfg(not(test))]
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, Weak};
 
 use dreamvm_term::{OwnedTerm, Pid};
@@ -44,7 +48,10 @@ use erly_symbols::Atom;
 
 // The wheel keeps the standard randomized hash policy for canonical refs.
 type TimerEntries = HashMap<Ref, LiveTimer, std::collections::hash_map::RandomState>;
+#[cfg(not(test))]
 type TimerMapReserveError = std::collections::TryReserveError;
+#[cfg(test)]
+type TimerMapReserveError = hashbrown::TryReserveError;
 
 /// What the process runtime should do when a timer expires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
