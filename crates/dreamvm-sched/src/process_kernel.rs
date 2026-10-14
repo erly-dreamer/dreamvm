@@ -76507,23 +76507,44 @@ impl ProcessKernel {
         caught: bool,
         ack: dreamvm_node_substrate::ProcessApplyAck,
     ) -> Result<(), ()> {
-        let (_, key) = self.host_attachments.active_identity(pid).ok_or(())?;
-        let mut lease = self.residents.lease_pid(pid).map_err(|_| ())?.ok_or(())?;
+        let mut task_storage = Vec::new();
+        let mut parent_storage = Vec::new();
+        if task_storage.try_reserve_exact(1).is_err()
+            || parent_storage.try_reserve_exact(1).is_err()
+        {
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Resources));
+            return Err(());
+        }
+        let Some((_, key)) = self.host_attachments.active_identity(pid) else {
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Closed));
+            return Err(());
+        };
+        let Ok(Some(mut lease)) = self.residents.lease_pid(pid) else {
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Resources));
+            return Err(());
+        };
         let Some(home) = self.host_attachments.park_for_apply(pid, key) else {
             lease.finish_parked();
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Resources));
             return Err(());
         };
         task.interp.install_process_dictionary_for_home(
             lease.process_mut().take_native_process_dictionary(),
         );
-        task.rust_apply_parent = Some(Box::new(crate::task::RustApplyParent {
+        parent_storage.push(crate::task::RustApplyParent {
             home,
             generation,
             caught,
             ack,
             result: None,
-        }));
-        lease.enter_rust_apply(key, task);
+        });
+        let boxed_parent: Box<[crate::task::RustApplyParent; 1]> = parent_storage
+            .into_boxed_slice()
+            .try_into()
+            .ok()
+            .expect("one preadmitted parent slot");
+        task.rust_apply_parent = Some(boxed_parent);
+        lease.enter_rust_apply(key, task, task_storage);
         assert!(lease.finish_queued(false));
         Ok(())
     }
@@ -76533,6 +76554,7 @@ impl ProcessKernel {
         let ready = self.residents.with_beam_task(pid, |task| {
             task.rust_apply_parent
                 .as_ref()
+                .map(|parent| &parent[0])
                 .is_some_and(|parent| parent.result.is_some())
         });
         if !matches!(ready, Ok(Some(true))) {
@@ -76575,6 +76597,7 @@ impl ProcessKernel {
         let matches = self.residents.with_beam_task(pid, |task| {
             task.rust_apply_parent
                 .as_ref()
+                .map(|parent| &parent[0])
                 .is_some_and(|parent| parent.generation == generation)
         });
         if matches!(matches, Ok(Some(true)))

@@ -651,9 +651,9 @@ impl ResidentExecution {
     fn matches_migration_route(&self, route: &ResolvedPidRoute, home: usize) -> bool {
         match (self, route.state()) {
             (
-                Self::Active(ActiveExecution::Beam(_)),
+                Self::Active(ActiveExecution::Beam(task)),
                 ResolvedPidRouteState::Active { home: actual },
-            ) => actual == home,
+            ) => actual == home && task.rust_apply_parent.is_none(),
             (Self::PendingSpawn(plan), ResolvedPidRouteState::PendingSpawn { home: actual }) => {
                 actual == home && matches!(plan.plan(), PendingPlan::Beam(..))
             }
@@ -663,7 +663,7 @@ impl ResidentExecution {
 
     #[cfg(feature = "beam")]
     fn is_migratable_beam(&self) -> bool {
-        matches!(self, Self::Active(ActiveExecution::Beam(_)))
+        matches!(self, Self::Active(ActiveExecution::Beam(task)) if task.rust_apply_parent.is_none())
             || matches!(self, Self::PendingSpawn(plan) if matches!(plan.plan(), PendingPlan::Beam(..)))
     }
 
@@ -794,6 +794,7 @@ impl ResidentExecution {
                 Some(crate::spawn_child::ChildExecutionKind::RustHost(
                     task.rust_apply_parent
                         .as_ref()
+                        .map(|parent| &parent[0])
                         .expect("the active child retains its original native home")
                         .home
                         .key(),
@@ -8527,6 +8528,7 @@ impl<'store> RunLease<'store> {
         &mut self,
         key: HostAttachmentKey,
         task: Task<crate::LatencyPolicy>,
+        storage: Vec<Task<crate::LatencyPolicy>>,
     ) {
         assert!(
             matches!(self.body().execution, ResidentExecution::Active(ActiveExecution::RustHost(current)) if current == key)
@@ -8535,13 +8537,14 @@ impl<'store> RunLease<'store> {
         assert_eq!(
             task.rust_apply_parent
                 .as_ref()
+                .map(|parent| &parent[0])
                 .expect("same-pid child retains its parent")
                 .home
                 .key(),
             key
         );
         self.body_mut().execution =
-            ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::new(task)));
+            ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::refill(storage, task)));
         self.process_mut().status = ProcessStatus::Runnable;
     }
 
@@ -8554,6 +8557,7 @@ impl<'store> RunLease<'store> {
             ResidentExecution::Active(ActiveExecution::Beam(task)) => task
                 .rust_apply_parent
                 .as_ref()
+                .map(|parent| &parent[0])
                 .expect("same-pid child retains its parent")
                 .home
                 .key(),
@@ -8567,7 +8571,7 @@ impl<'store> RunLease<'store> {
             unreachable!()
         };
         let (mut task, _storage) = task.into_original_storage();
-        let parent = *task
+        let [parent] = *task
             .rust_apply_parent
             .take()
             .expect("one original parent restores once");

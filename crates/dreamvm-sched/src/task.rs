@@ -4374,7 +4374,7 @@ pub struct Task<P: SchedulingPolicy> {
     pub(crate) pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     pub(crate) parked_native_callers:
         Vec<crate::selected_native_execution::NativeExternalCallerControl>,
-    pub(crate) rust_apply_parent: Option<Box<RustApplyParent>>,
+    pub(crate) rust_apply_parent: Option<Box<[RustApplyParent; 1]>>,
 }
 
 const _: [(); core::mem::size_of::<usize>()] =
@@ -4479,7 +4479,7 @@ impl<P: SchedulingPolicy> Task<P> {
             parked_native_callers;
         // Native parent custody and completion retain independent owned
         // values. No parent field addresses this resident heap.
-        let _: &Option<Box<RustApplyParent>> = rust_apply_parent;
+        let _: &Option<Box<[RustApplyParent; 1]>> = rust_apply_parent;
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
@@ -6142,7 +6142,7 @@ pub(crate) struct TaskOwnerMetadata {
     pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
     pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     parked_native_callers: Vec<crate::selected_native_execution::NativeExternalCallerControl>,
-    rust_apply_parent: Option<Box<RustApplyParent>>,
+    rust_apply_parent: Option<Box<[RustApplyParent; 1]>>,
 }
 
 pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {

@@ -5713,6 +5713,14 @@ impl Process {
         Ok(())
     }
 
+    /// Borrow the dictionary parked under this process's original heap roots.
+    #[doc(hidden)]
+    pub fn native_process_dictionary(&self) -> &[(ExecutionWord, ExecutionWord)] {
+        self.rare_opt()
+            .and_then(|rare| rare.parked_process_dictionary.as_ref())
+            .map_or(&[], |slot| slot[0].as_slice())
+    }
+
     /// Move the rooted dictionary into the same heap's interpreter.
     #[doc(hidden)]
     pub fn take_native_process_dictionary(&mut self) -> Vec<(ExecutionWord, ExecutionWord)> {
@@ -11427,6 +11435,61 @@ mod migration_tests {
             process.execution_root_counts().total(),
             0,
             "the armed status is a classified rootless scalar"
+        );
+    }
+
+    #[test]
+    fn parked_native_dictionary_moves_original_storage_and_relocates_both_roles() {
+        let mut fixture = process_admission();
+        let proof = dreamvm_term::execution_word_proof();
+        let process = fixture.0.process_mut();
+        process.prepare_native_process_dictionary().unwrap();
+        let mut dictionary = Vec::with_capacity(3);
+        dictionary.push((proof.small(41).unwrap(), proof.small(42).unwrap()));
+        let original = dictionary.as_ptr();
+        let capacity = dictionary.capacity();
+        process.restore_native_process_dictionary(dictionary);
+        let counts = process.execution_root_counts();
+        assert_eq!(
+            counts.get(ProcessExecutionRootKind::ProcessDictionaryKey),
+            1
+        );
+        assert_eq!(
+            counts.get(ProcessExecutionRootKind::ProcessDictionaryValue),
+            1
+        );
+        let mut visited = Vec::new();
+        process
+            .visit_execution_roots_mut(|role, slot| {
+                visited.push(role);
+                if role == ProcessExecutionRootKind::ProcessDictionaryValue {
+                    *slot = proof.small(43).unwrap();
+                }
+            })
+            .retain_selected();
+        assert_eq!(
+            visited,
+            vec![
+                ProcessExecutionRootKind::ProcessDictionaryKey,
+                ProcessExecutionRootKind::ProcessDictionaryValue
+            ]
+        );
+        let dictionary = process.take_native_process_dictionary();
+        assert_eq!(dictionary.as_ptr(), original);
+        assert_eq!(dictionary.capacity(), capacity);
+        assert_eq!(dictionary[0].1, proof.small(43).unwrap());
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::ProcessDictionaryKey),
+            0
+        );
+        process.restore_native_process_dictionary(dictionary);
+        assert_eq!(
+            process
+                .execution_root_counts()
+                .get(ProcessExecutionRootKind::ProcessDictionaryValue),
+            1
         );
     }
 

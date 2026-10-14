@@ -1651,8 +1651,8 @@ impl AsyncCtx {
     ///
     /// # Errors
     ///
-    /// Reports unavailable targets, rejected argument installation, or a closed
-    /// process. No companion process is created.
+    /// Reports unavailable targets, rejected argument installation or storage
+    /// admission, and a closed process. No companion process is created.
     ///
     /// # Cancellation
     ///

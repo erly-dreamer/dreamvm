@@ -1735,6 +1735,7 @@ impl BeamSlotDriver<'_> {
         if task
             .rust_apply_parent
             .as_ref()
+            .map(|parent| &parent[0])
             .is_some_and(|parent| parent.caught)
             && first_incident.is_none()
         {
@@ -1748,6 +1749,7 @@ impl BeamSlotDriver<'_> {
         if let Some(parent) = task
             .rust_apply_parent
             .as_mut()
+            .map(|parent| &mut parent[0])
             .filter(|parent| parent.caught && first_incident.is_none())
         {
             let class = erly_symbols::Atom::known(match class {
@@ -6373,6 +6375,7 @@ impl Scheduler {
                 if task
                     .rust_apply_parent
                     .as_ref()
+                    .map(|parent| &parent[0])
                     .is_some_and(|parent| parent.result.is_some())
                 {
                     active_kernel.process_mut().status = ProcessStatus::Waiting;
@@ -10776,7 +10779,9 @@ impl Scheduler {
                         let return_value = owned_return_value
                             .take()
                             .expect("a selected terminal detaches X0 before publication");
-                        if let Some(parent) = task.rust_apply_parent.as_mut() {
+                        if let Some(parent) =
+                            task.rust_apply_parent.as_mut().map(|parent| &mut parent[0])
+                        {
                             parent.result = Some(Ok(return_value));
                             post_effect = PostBeamSlotEffect::ApplyResult {
                                 pid: erl_pid.clone(),

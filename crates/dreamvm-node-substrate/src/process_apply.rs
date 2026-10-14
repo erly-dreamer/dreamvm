@@ -13,6 +13,8 @@ pub enum ProcessApplyError {
     Unavailable,
     /// Arguments cannot be installed into the applying VM.
     Arguments,
+    /// Original process storage could not admit this operation.
+    Resources,
     /// A caught BEAM exception preserves its exact class, reason and stack.
     Exception {
         /// The BEAM exception class.
@@ -30,6 +32,7 @@ impl std::fmt::Display for ProcessApplyError {
             Self::Closed => formatter.write_str("applying process closed"),
             Self::Unavailable => formatter.write_str("BEAM target unavailable"),
             Self::Arguments => formatter.write_str("BEAM arguments rejected"),
+            Self::Resources => formatter.write_str("process apply storage unavailable"),
             Self::Exception { class, .. } => write!(formatter, "BEAM {class:?} exception"),
         }
     }
@@ -58,7 +61,13 @@ impl ProcessApplyAck {
     #[doc(hidden)]
     pub fn complete(self, result: ProcessApplyResult) {
         if let Err(result) = self.0.send(result) {
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)));
+            if let Err(incident) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)))
+                && let Err(replacement) =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(incident)))
+            {
+                std::mem::forget(replacement);
+            }
         }
     }
 }

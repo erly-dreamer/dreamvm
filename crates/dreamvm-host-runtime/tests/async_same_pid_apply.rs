@@ -222,3 +222,119 @@ fn canceling_an_active_apply_revokes_context_and_terminates_its_original_pid() {
         std::thread::yield_now();
     }
 }
+
+#[test]
+fn rejected_targets_preserve_original_context_and_only_exported_mfas_enter() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            for (module, function, arguments) in [
+                ("convergence_missing", "missing", vec![]),
+                ("convergence_apply_exception", "caught", vec![small(1)]),
+            ] {
+                assert!(matches!(
+                    context.apply(atom(module), atom(function), arguments).await,
+                    Err(dreamvm_host_runtime::ProcessApplyError::Unavailable)
+                ));
+            }
+            let result = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Pid(context.self_pid().to_erly())
+            );
+            context.send(context.self_pid(), 23_u64).unwrap();
+            assert!(matches!(
+                context.recv::<u64>().await,
+                Some(dreamvm_messaging::Delivery::Info(23))
+            ));
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("admission refusal retains native context");
+}
+
+#[test]
+fn uncaught_apply_exception_retires_original_pid_without_normal_return() {
+    let runtime = runtime();
+    let (started, started_rx) = std::sync::mpsc::channel();
+    let (returned, returned_rx) = std::sync::mpsc::channel();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context.ready();
+            started.send(()).unwrap();
+            if context
+                .apply(
+                    atom("convergence_apply_exception"),
+                    atom("raise_error"),
+                    vec![],
+                )
+                .await
+                .is_ok()
+            {
+                returned.send(()).unwrap();
+            }
+            Ok(())
+        }))
+        .unwrap();
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while process.summary_blocking().unwrap().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "uncaught exception did not retire original pid"
+        );
+        std::thread::yield_now();
+    }
+    assert!(
+        returned_rx.try_recv().is_err(),
+        "uncaught call returned normally"
+    );
+}
+
+#[test]
+fn vm_shutdown_retires_original_host_while_same_pid_apply_is_waiting() {
+    let runtime = runtime();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            context.ready();
+            let _ = context
+                .apply(
+                    atom("convergence_mixed_target"),
+                    atom("recv_then_reply"),
+                    vec![small(60_000)],
+                )
+                .await;
+            Ok(())
+        }))
+        .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let summary = process.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "applied child never waited"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(
+        runtime.shutdown(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
+}
