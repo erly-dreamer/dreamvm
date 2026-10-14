@@ -28376,6 +28376,15 @@ mod tests {
     }
 
     #[test]
+    fn semantic_equality_accepts_valid_lists_beyond_the_audit_work_cap() {
+        let domains = TestDomains::new();
+        let values = vec![1; 500_001];
+        let (list, _) = domains.proper_list(&values);
+        let (equal, _) = semantic_equal(&list, &list).unwrap();
+        assert!(equal);
+    }
+
+    #[test]
     fn semantic_scratch_reports_deep_and_dag_capacity_without_rss_claims() {
         let domains = TestDomains::new();
         let values: Vec<i64> = (0..2_048).collect();
