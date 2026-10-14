@@ -226,33 +226,15 @@ impl NativeMessageInbox {
         // Partition in place: matching completions move to `taken`, the rest
         // stay (order-preserving for both, so per-destination FIFO holds).
         let mut taken = Vec::new();
-        #[cfg(not(test))]
-        {
-            let mut remain = Vec::with_capacity(buf.len());
-            for (c, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
-                if chosen {
-                    taken.push(c);
-                } else {
-                    remain.push(c);
-                }
+        let mut remain = Vec::with_capacity(buf.len());
+        for (c, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
+            if chosen {
+                taken.push(c);
+            } else {
+                remain.push(c);
             }
-            *buf = remain;
         }
-        #[cfg(test)]
-        {
-            *buf = std::mem::take(&mut *buf)
-                .into_iter()
-                .zip(selected)
-                .filter_map(|(message, chosen)| {
-                    if chosen {
-                        taken.push(message);
-                        None
-                    } else {
-                        Some(message)
-                    }
-                })
-                .collect();
-        }
+        *buf = remain;
         self.queued.store(buf.len(), Ordering::Relaxed);
         taken
     }
@@ -296,33 +278,15 @@ impl NativeMessageInbox {
         // See [`Self::drain_where`].
         let selected: Vec<bool> = buf.iter().map(|message| keep(&message.to)).collect();
         let mut taken = Vec::new();
-        #[cfg(not(test))]
-        {
-            let mut remain = Vec::with_capacity(buf.len());
-            for (message, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
-                if chosen {
-                    taken.push(message);
-                } else {
-                    remain.push(message);
-                }
+        let mut remain = Vec::with_capacity(buf.len());
+        for (message, chosen) in std::mem::take(&mut *buf).into_iter().zip(selected) {
+            if chosen {
+                taken.push(message);
+            } else {
+                remain.push(message);
             }
-            *buf = remain;
         }
-        #[cfg(test)]
-        {
-            *buf = std::mem::take(&mut *buf)
-                .into_iter()
-                .zip(selected)
-                .filter_map(|(message, chosen)| {
-                    if chosen {
-                        taken.push(message);
-                        None
-                    } else {
-                        Some(message)
-                    }
-                })
-                .collect();
-        }
+        *buf = remain;
         self.registered_queued.store(buf.len(), Ordering::Relaxed);
         taken
     }

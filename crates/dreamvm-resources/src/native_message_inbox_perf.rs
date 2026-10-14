@@ -214,6 +214,9 @@ fn selective_drains_preserve_fifo_and_predicate_panic_custody() {
                 assert_eq!(entry.payload().as_portable_small(), Some(index as i64));
                 assert!(matches!(entry.token(), StagedToken::Preserve));
                 assert!(!entry.priority());
+                assert!(
+                    matches!(entry.from(), SelectedMessageFrom::Atom(atom) if atom.as_str() == "system")
+                );
             }
             assert_eq!(ids(&inbox, lane), (selected as i64..8).collect::<Vec<_>>());
         }
@@ -257,5 +260,103 @@ fn allocation_census() {
                 );
             }
         }
+    }
+}
+
+#[test]
+fn noncontiguous_selection_keeps_both_fifos() {
+    let domain = VmIdentityDomain::new();
+    let pid = domain.mint_pid(1, 0).unwrap();
+    let other = domain.mint_pid(2, 0).unwrap();
+    for lane in ["pid", "registered"] {
+        let inbox = NativeMessageInbox::new();
+        for index in 0..8 {
+            if lane == "pid" {
+                inbox.push(
+                    if index % 2 == 0 {
+                        pid.clone()
+                    } else {
+                        other.clone()
+                    },
+                    message(index),
+                );
+            } else {
+                inbox.push_registered(
+                    Atom::known(if index % 2 == 0 { "server" } else { "other" }),
+                    message(index),
+                );
+            }
+        }
+        let taken: Vec<_> = if lane == "pid" {
+            inbox
+                .drain_where(|to| to == &pid)
+                .into_iter()
+                .map(|entry| entry.message)
+                .collect()
+        } else {
+            inbox
+                .drain_registered_where(|to| to.as_str() == "server")
+                .into_iter()
+                .map(|entry| entry.message)
+                .collect()
+        };
+        assert_eq!(
+            taken
+                .iter()
+                .map(|entry| entry.payload().as_portable_small().unwrap())
+                .collect::<Vec<_>>(),
+            [0, 2, 4, 6]
+        );
+        assert_eq!(ids(&inbox, lane), [1, 3, 5, 7]);
+        for entry in taken {
+            assert!(matches!(entry.token(), StagedToken::Preserve));
+            assert!(!entry.priority());
+            assert!(
+                matches!(entry.from(), SelectedMessageFrom::Atom(atom) if atom.as_str() == "system")
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "burst-to-sparse retained backing diagnostic"]
+fn sparse_capacity_census() {
+    let domain = VmIdentityDomain::new();
+    let pid = domain.mint_pid(1, 0).unwrap();
+    let other = domain.mint_pid(2, 0).unwrap();
+    for lane in ["pid", "registered"] {
+        let inbox = NativeMessageInbox::new();
+        populate(&inbox, lane, 4096, 4095, &pid, &other);
+        let capacity = || {
+            if lane == "pid" {
+                inbox.buf.lock().unwrap().capacity()
+            } else {
+                inbox.registered.lock().unwrap().capacity()
+            }
+        };
+        let burst = capacity();
+        if lane == "pid" {
+            drop(inbox.drain_where(|to| to == &pid));
+        } else {
+            drop(inbox.drain_registered_where(|to| to.as_str() == "server"));
+        }
+        assert_eq!(ids(&inbox, lane), [4095]);
+        let sparse = capacity();
+        if lane == "pid" {
+            assert!(inbox.drain_where(|_| false).is_empty());
+        } else {
+            assert!(inbox.drain_registered_where(|_| false).is_empty());
+        }
+        let rescanned = capacity();
+        if lane == "pid" {
+            drop(inbox.drain_where(|_| true));
+        } else {
+            drop(inbox.drain_registered_where(|_| true));
+        }
+        assert!(ids(&inbox, lane).is_empty());
+        println!(
+            "lane={lane} burst_capacity={burst} sparse_capacity={sparse} rescanned_capacity={rescanned} empty_capacity={}",
+            capacity()
+        );
     }
 }
