@@ -121,32 +121,7 @@ impl OwnedEtfVisitor {
                     }
                 })?)
             }
-            OwnedTermVisitEvent::BigInt { sign, limbs } => {
-                let capacity = limbs
-                    .len()
-                    .checked_mul(8)
-                    .ok_or_else(|| Self::invariant("owned bignum conversion storage rejected"))?;
-                let mut digits = Vec::new();
-                digits
-                    .try_reserve_exact(capacity.max(1))
-                    .map_err(|_| Self::invariant("owned bignum conversion storage rejected"))?;
-                for limb in limbs.iter() {
-                    digits.extend_from_slice(&limb.to_le_bytes());
-                }
-                while digits.last() == Some(&0) {
-                    digits.pop();
-                }
-                let sign = if digits.is_empty() {
-                    digits.push(0);
-                    EtfSign::Positive
-                } else {
-                    match sign {
-                        FragmentBigIntSign::Positive => EtfSign::Positive,
-                        FragmentBigIntSign::Negative => EtfSign::Negative,
-                    }
-                };
-                EtfTerm::BigInt(EtfBigInt { sign, digits })
-            }
+            OwnedTermVisitEvent::BigInt { sign, limbs } => Self::magnitude_to_etf(sign, &limbs)?,
             OwnedTermVisitEvent::Reference(reference) => EtfTerm::Reference(reference.to_erly()),
             OwnedTermVisitEvent::Port(port) => EtfTerm::Port(port.to_erly()),
             OwnedTermVisitEvent::Pid(pid) => EtfTerm::Pid(pid.to_erly()),
@@ -169,6 +144,33 @@ impl OwnedEtfVisitor {
                 ));
             }
         })
+    }
+
+    fn magnitude_to_etf(sign: FragmentBigIntSign, limbs: &[u64]) -> Result<EtfTerm, EtfError> {
+        let capacity = limbs
+            .len()
+            .checked_mul(8)
+            .ok_or_else(|| Self::invariant("owned bignum conversion storage rejected"))?;
+        let mut digits = Vec::new();
+        digits
+            .try_reserve_exact(capacity.max(1))
+            .map_err(|_| Self::invariant("owned bignum conversion storage rejected"))?;
+        for limb in limbs.iter() {
+            digits.extend_from_slice(&limb.to_le_bytes());
+        }
+        while digits.last() == Some(&0) {
+            digits.pop();
+        }
+        let sign = if digits.is_empty() {
+            digits.push(0);
+            EtfSign::Positive
+        } else {
+            match sign {
+                FragmentBigIntSign::Positive => EtfSign::Positive,
+                FragmentBigIntSign::Negative => EtfSign::Negative,
+            }
+        };
+        Ok(EtfTerm::BigInt(EtfBigInt { sign, digits }))
     }
 
     fn finish_frame(frame: OwnedEtfFrame) -> Result<OwnedEtfValue, EtfError> {
