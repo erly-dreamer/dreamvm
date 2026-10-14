@@ -11200,21 +11200,13 @@ impl Scheduler {
                         //   `DREAM_LOG=dreamvm_interp=trace` run surfaces "load
                         //   failed: UnknownBif erlang:band/2" directly.
                         task.interp.ip = resume_ip;
-                        if task.interp.native_fun_entry_pending() {
-                            // Native fun entry admits loaded targets only. Reuse
-                            // ordinary failed-load replay to produce the exact
-                            // fun undef disposition without initiating a loader.
-                            task.interp.failed_autoload = Some(module);
-                            RunResult::Yielded(erl_pid)
-                        } else {
-                            dreamvm_interp::trace_autoload_entry(module.atom().as_str());
-                            active_kernel.process_mut().status = ProcessStatus::Waiting;
-                            post_effect = PostBeamSlotEffect::Autoload {
-                                pid: erl_pid.clone(),
-                                module,
-                            };
-                            RunResult::Waiting(erl_pid)
-                        }
+                        dreamvm_interp::trace_autoload_entry(module.atom().as_str());
+                        active_kernel.process_mut().status = ProcessStatus::Waiting;
+                        post_effect = PostBeamSlotEffect::Autoload {
+                            pid: erl_pid.clone(),
+                            module,
+                        };
+                        RunResult::Waiting(erl_pid)
                     }
 
                     Err(InterpError::HaltCalled) => {

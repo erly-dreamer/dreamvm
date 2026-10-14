@@ -773,7 +773,7 @@ fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
 }
 
 #[test]
-fn async_fun_apply_does_not_autoload_its_initial_callable_target() {
+fn async_fun_apply_autoloads_its_initial_callable_target() {
     let directory = tempfile::tempdir().unwrap();
     std::fs::write(
         directory.path().join("convergence_fun_identity.beam"),
@@ -793,27 +793,14 @@ fn async_fun_apply_does_not_autoload_its_initial_callable_target() {
                 )
                 .await
                 .unwrap();
-            let failure = context.apply_fun_caught(fun, vec![]).await.unwrap_err();
-            let dreamvm_host_runtime::ProcessApplyError::Exception {
-                class,
-                reason,
-                stacktrace,
-            } = failure
-            else {
-                panic!("ordinary missing external-fun exception");
-            };
-            assert_eq!(class, atom("error"));
-            assert_eq!(
-                dreamvm_etf::owned_to_etf(reason).unwrap(),
-                erly_etf::Term::Atom(atom("undef"))
-            );
-            assert!(!stacktrace.is_portable_nil());
-            assert!(matches!(
-                context
-                    .apply(atom("convergence_fun_identity"), atom("run"), vec![])
-                    .await,
-                Err(dreamvm_host_runtime::ProcessApplyError::Unavailable)
-            ));
+            let result = context.apply_fun_caught(fun, vec![]).await.unwrap();
+            assert!(matches!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Tuple(_)));
+            let exported = context
+                .apply(atom("convergence_fun_identity"), atom("exported"), vec![small(13)])
+                .await.unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(exported).unwrap(), erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Atom(atom("external_result")), erly_etf::Term::SmallInteger(13),
+            ]));
             let result = context
                 .apply(
                     atom("convergence_apply_identity"),
@@ -832,7 +819,34 @@ fn async_fun_apply_does_not_autoload_its_initial_callable_target() {
         .unwrap();
     received
         .recv_timeout(Duration::from_secs(5))
-        .expect("missing target stays unloaded and preserves caller");
+        .expect("initial fun target loads and preserves caller");
+}
+
+#[test]
+fn async_initial_mfa_autoload_preserves_original_pid_and_queued_mail() {
+    let directory = tempfile::tempdir().unwrap();
+    for module in ["convergence_apply_identity", "convergence_apply_mailbox"] {
+        std::fs::write(directory.path().join(format!("{module}.beam")),
+            dreamvm_test_fixtures::fixture_bytes(module)).unwrap();
+    }
+    let runtime = runtime_with_loaded_modules(&[], &["erlang"], Some(directory.path().to_path_buf()));
+    let (done, received) = std::sync::mpsc::channel();
+    runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        context.send(context.self_pid(), (atom("chosen"), 73_u64)).unwrap();
+        let result = context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(context.self_pid().to_erly()));
+        let mail = context.apply(atom("convergence_apply_mailbox"), atom("take"), vec![name("chosen")]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(mail).unwrap(), erly_etf::Term::SmallInteger(73));
+        let failure = context.apply_caught(atom("no_such_initial_target"), atom("missing"), vec![small(19)]).await.unwrap_err();
+        let dreamvm_host_runtime::ProcessApplyError::Exception {class, reason, ..} = failure else {panic!("ordinary initial-target undef")};
+        assert_eq!(class, atom("error"));
+        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Atom(atom("undef")));
+        let result = context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(context.self_pid().to_erly()));
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    received.recv_timeout(Duration::from_secs(5)).expect("initial targets load under original caller");
 }
 
 fn wait_until_applied_fun_receives(process: &dreamvm_host_runtime::ProcessHandle) {

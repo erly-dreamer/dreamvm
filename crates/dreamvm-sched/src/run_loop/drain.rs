@@ -8488,47 +8488,56 @@ impl Scheduler {
         crate::process_kernel::ProcessApplyAdmissionFailure,
     > {
         use crate::process_kernel::ProcessApplyAdmissionFailure as Failure;
-        let (module, function, fun) = match target {
-            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function } => {
-                (module, function, None)
-            }
-            dreamvm_messaging::ProcessApplyTarget::Fun(fun) => (
-                erly_symbols::Atom::known("dreamvm_native_apply"),
-                erly_symbols::Atom::known("apply"),
-                Some(fun),
-            ),
-        };
-        let arity = if fun.is_some() {
-            Some(2)
-        } else {
-            u32::try_from(arguments.len()).ok()
-        };
-        let activated = self.acquire_current_dispatch_module(&AtomIndex::pack(module, 0, 0));
-        let entry = activated.as_ref().and_then(|owner| {
-            arity.and_then(|arity| owner.module().resolve_exported_function(&function, arity))
-        });
-        let (Some(activated), Some(entry)) = (activated, entry) else {
-            if let Some(incident) =
-                crate::process_kernel::retire_selected_send_values((fun, arguments))
-            {
+        if matches!(&target, dreamvm_messaging::ProcessApplyTarget::Mfa { .. })
+            && u32::try_from(arguments.len()).is_err()
+        {
+            if let Some(incident) = crate::process_kernel::retire_selected_send_values((target, arguments)) {
                 crate::host_attachment::retire_panic_contained(incident);
                 return Err(Failure::Incident);
             }
-            return Err(if arity.is_none() {
-                Failure::Arguments
-            } else {
-                Failure::Unavailable
-            });
+            return Err(Failure::Arguments);
+        }
+        let direct = match &target {
+            dreamvm_messaging::ProcessApplyTarget::Mfa { module, function } => {
+                u32::try_from(arguments.len()).ok().and_then(|arity| {
+                    let activated = self.acquire_current_dispatch_module(&AtomIndex::pack(*module, 0, 0))?;
+                    let entry = activated.module().resolve_exported_function(function, arity)?;
+                    Some((activated, entry))
+                })
+            }
+            dreamvm_messaging::ProcessApplyTarget::Fun(_) => None,
+        };
+        let (activated, entry, bridge_target) = if let Some((activated, entry)) = direct {
+            (activated, entry, None)
+        } else {
+            // The real support caller seats original arguments before ordinary
+            // apply dispatch selects an error handler or starts code loading.
+            let arity = match &target {
+                dreamvm_messaging::ProcessApplyTarget::Mfa { .. } => 3,
+                dreamvm_messaging::ProcessApplyTarget::Fun(_) => 2,
+            };
+            let activated = self.acquire_current_dispatch_module(&AtomIndex::pack(
+                erly_symbols::Atom::known("dreamvm_native_apply"), 0, 0));
+            let entry = activated.as_ref().and_then(|owner|
+                owner.module().resolve_exported_function(&erly_symbols::Atom::known("apply"), arity));
+            let (Some(activated), Some(entry)) = (activated, entry) else {
+                if let Some(incident) = crate::process_kernel::retire_selected_send_values((target, arguments)) {
+                    crate::host_attachment::retire_panic_contained(incident);
+                    return Err(Failure::Incident);
+                }
+                return Err(Failure::Unavailable);
+            };
+            (activated, entry, Some(target))
         };
         dreamvm_alloc::with_current_category(dreamvm_alloc::AllocationCategory::Processes, || {
             let accounting = self.kernel.process_accounting_context();
             let _scope = accounting
                 .as_ref()
                 .map(dreamvm_alloc::AccountingContext::enter);
-            let mut interp = match fun {
-                Some(fun) => self
+            let mut interp = match bridge_target {
+                Some(target) => self
                     .kernel
-                    .prepare_process_fun_apply_interp(pid, fun, arguments),
+                    .prepare_process_bridge_apply_interp(pid, target, arguments),
                 None => self.kernel.prepare_process_apply_interp(pid, arguments),
             }?;
             interp.ip = entry;

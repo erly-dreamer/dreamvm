@@ -1,8 +1,10 @@
-%% Native fun entry needs a real caller code location without loading OTP
-%% wrappers. This tail call runs under the original applying process and
-%% delegates fun semantics to the ordinary interpreter apply/2 authority.
+%% The native entry supplies real caller coordinates under the original
+%% process. Ordinary apply owns callable resolution, loading and exceptions.
 -module(dreamvm_native_apply).
--export([apply/2]).
+-export([apply/2, apply/3]).
 
 apply(Fun, Arguments) ->
     erlang:apply(Fun, Arguments).
+
+apply(Module, Function, Arguments) ->
+    erlang:apply(Module, Function, Arguments).

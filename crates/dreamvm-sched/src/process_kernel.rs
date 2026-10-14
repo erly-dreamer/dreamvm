@@ -77687,10 +77687,10 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
-    pub(crate) fn prepare_process_fun_apply_interp(
+    pub(crate) fn prepare_process_bridge_apply_interp(
         &mut self,
         pid: &DreamPid,
-        fun: OwnedTerm,
+        target: dreamvm_messaging::ProcessApplyTarget,
         arguments: Vec<OwnedTerm>,
     ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ProcessApplyAdmissionFailure>
     {
@@ -77702,34 +77702,52 @@ impl ProcessKernel {
             TermBuildPlanPreparationRejection as PlanFailure,
         };
         let mut owned = Some(arguments);
-        let mut fun = Some(fun);
+        let prefix_count = match &target {
+            dreamvm_messaging::ProcessApplyTarget::Mfa { .. } => 2,
+            dreamvm_messaging::ProcessApplyTarget::Fun(_) => 1,
+        };
+        let entry_arity = prefix_count + 1;
+        let mut target = Some(target);
         let mut recipe = None;
         let transaction = (|| {
             let arguments = owned
                 .as_mut()
-                .expect("original fun argument source remains owned");
+                .expect("original bridge argument source remains owned");
             let role_count = arguments
                 .len()
-                .checked_add(1)
+                .checked_add(prefix_count)
                 .ok_or(ProcessApplyAdmissionFailure::Resources)?;
             arguments
-                .try_reserve(1)
+                .try_reserve(prefix_count)
                 .map_err(|_| ProcessApplyAdmissionFailure::Resources)?;
-            arguments.insert(0, fun.take().expect("original fun source remains owned"));
+            match target.take().expect("original bridge target remains owned") {
+                dreamvm_messaging::ProcessApplyTarget::Mfa { module, function } => {
+                    arguments.insert(0, OwnedTerm::portable_atom(function));
+                    arguments.insert(0, OwnedTerm::portable_atom(module));
+                }
+                dreamvm_messaging::ProcessApplyTarget::Fun(fun) => arguments.insert(0, fun),
+            }
             recipe = Some(
                 PreparedTermBuildPlan::build(role_count, |builder, roots| {
-                    let fun =
+                    let first =
                         builder.existing(roots.first().ok_or(
                             dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                         )?)?;
                     let mut list = builder.nil()?;
-                    for ordinal in (1..role_count).rev() {
+                    for ordinal in (prefix_count..role_count).rev() {
                         let argument = builder.existing(roots.get(ordinal).ok_or(
                             dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
                         )?)?;
                         list = builder.cons(argument, list)?;
                     }
-                    let pair = builder.tuple(&[fun, list])?;
+                    let pair = if prefix_count == 2 {
+                        let function = builder.existing(roots.get(1).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                        builder.tuple(&[first, function, list])?
+                    } else {
+                        builder.tuple(&[first, list])?
+                    };
                     builder.select_result(pair)
                 })
                 .map_err(|failure| match failure {
@@ -77743,7 +77761,7 @@ impl ProcessKernel {
             let atoms = Arc::clone(&self.atom_table);
             self.with_process_apply_scope(pid, |scope, term_lease, roots, plan| {
             let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
-                pid.clone(), scope, 2).ok_or(ProcessApplyAdmissionFailure::Resources)?;
+                pid.clone(), scope, entry_arity).ok_or(ProcessApplyAdmissionFailure::Resources)?;
             let mut zero_roots = None;
             let installer = scope.prepare_guarded_owned_term_term_build(
                 term_lease, &mut owned, &mut recipe,
@@ -77788,7 +77806,7 @@ impl ProcessKernel {
             if incident { return Err(ProcessApplyAdmissionFailure::Incident); }
             let mut pair = scope.nil();
             built.publish_into(&mut pair);
-            interp.with_selected_spawn_argument_slots(2, |outputs| {
+            interp.with_selected_spawn_argument_slots(entry_arity, |outputs| {
                 for (ordinal, output) in outputs.iter_mut().enumerate() {
                     if !scope.project_tuple_element_into(pair, ordinal, output)
                         .map_err(|_| ProcessApplyAdmissionFailure::Incident)? {
@@ -77798,13 +77816,12 @@ impl ProcessKernel {
                 Ok(())
             }).ok_or(ProcessApplyAdmissionFailure::Incident)??;
             drop(zero_roots);
-            interp.prepare_native_fun_apply_entry();
             Ok(interp)
         })
         })();
         let recipe_incident = retire_selected_device_apply_attempt(&mut owned, &mut recipe);
-        let fun_incident = retire_selected_send_values(fun);
-        if let Some(incident) = fun_incident {
+        let target_incident = retire_selected_send_values(target);
+        if let Some(incident) = target_incident {
             crate::host_attachment::retire_panic_contained(incident);
             return Err(ProcessApplyAdmissionFailure::Incident);
         }
