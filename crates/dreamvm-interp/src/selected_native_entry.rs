@@ -2529,6 +2529,7 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
                 terms,
                 request: self.request,
                 binary: std::cell::RefCell::new(None),
+                forwarding_shape: std::cell::Cell::new(None),
             })
         })
     }
@@ -2925,6 +2926,7 @@ pub struct NativeLocalCallReader<'reader, 'owner, P: SchedulingPolicy> {
     terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
     request: &'reader NativeLocalCallEntryRequest,
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
+    forwarding_shape: std::cell::Cell<Option<([ProcessWord; 2], usize)>>,
 }
 
 /// Prepared rootless register writes and exact successor of a scalar match.
@@ -3150,16 +3152,34 @@ impl<'reader, 'owner, P: SchedulingPolicy> NativeLocalCallReader<'reader, 'owner
             };
             let brand = NativeCallBrand::new();
             let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
-            Ok(table
-                .probe_argument_forwarding(bif, args)
-                .map(|(ordinal, cost)| {
-                    let cost = cost
-                        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                        .unwrap_or(0)
-                        .min(i32::MAX as u32) as i32;
-                    (ordinal, cost)
-                }))
+            // This heap loan excludes movement and graph-edge mutation. Reuse
+            // only the successful bounded shape for the same original words;
+            // the current provider and cost still qualify every invocation.
+            let cached = self
+                .forwarding_shape
+                .get()
+                .filter(|(retained, _)| *retained == words);
+            let projected = if let Some((_, ordinal)) = cached
+                && table.is_selected_argument_forwarding(bif)
+            {
+                table
+                    .reduction_cost(bif, args)
+                    .ok()
+                    .map(|cost| (ordinal, cost))
+            } else {
+                let projected = table.probe_argument_forwarding(bif, args);
+                self.forwarding_shape
+                    .set(projected.map(|(ordinal, _)| (words, ordinal)));
+                projected
+            };
+            Ok(projected.map(|(ordinal, cost)| {
+                let cost = cost
+                    .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                    .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                    .unwrap_or(0)
+                    .min(i32::MAX as u32) as i32;
+                (ordinal, cost)
+            }))
         }
     }
 

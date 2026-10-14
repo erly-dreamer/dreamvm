@@ -1,5 +1,12 @@
 # dreamvm-interp
 
+The uninterrupted native reader may reuse one successful canonical argument-
+forwarding shape for the same exact original word pair. Its immutable heap
+loan excludes movement and graph-edge mutation. Provider identity and reduction
+cost qualify every call, including reuse; another pair replaces the observation.
+The scalar observation retires with the reader before publication, suspension
+or collection. Failed probes retain ordinary canonical execution.
+
 Successful interpreter instructions select one pending owner-local action
 through the original resident backend. The selection consumes self-GC before
 system-task yield before self-signal drain, leaving later requests pending.
