@@ -158,7 +158,16 @@ let worker = node.spawn_process_blocking(spec)?;
 ```
 
 `ThreadCtx::recv` blocks only that process's thread.
-`ThreadCtx::recv_timeout` adds a deadline, and `try_recv` polls queued work.
+`ThreadCtx::recv_timeout` adds an owner-selected deadline. `ThreadCtx::probe`
+blocks for an owner roundtrip and returns queued mail or `TryRecvError::Empty`
+without waiting for a later arrival. Unread messages stay in the same resident
+mailbox used by BEAM and async processes.
+
+`ThreadCtx::apply` and `apply_caught` enter an already loaded exported BEAM
+function under this pid, then return on this exact OS thread. Mailbox,
+dictionary and group leader persist across the call. The admitted thread and
+its ceiling permit remain owned until its body finishes. An uncaught exception
+closes the process; `apply_caught` returns its class, reason and stacktrace.
 Blocking `Node` calls and sends run directly on this thread home. From an async
 host, prefer their async siblings or move synchronous composition to
 `tokio::task::spawn_blocking`.

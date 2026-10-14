@@ -59,7 +59,9 @@ it owns the reply reference, monitor, deadline, and cleanup.
 ## Drain messages that are already queued
 
 `AsyncCtx::probe().await` asks the resident owner to inspect eligible mail.
-`ThreadCtx::try_recv` returns immediately. These are useful after an explicit stop command when the service promises to finish work
+`ThreadCtx::probe` blocks its admitted thread for the same owner roundtrip.
+Neither waits for a later arrival. These are useful after an explicit stop
+command when the service promises to finish work
 that has already reached its mailbox:
 
 ```rust,ignore

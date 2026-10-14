@@ -1,7 +1,7 @@
 //! Native processes backed by Tokio tasks, OS threads, or stackful fibers.
 //!
 //! Each process has an ordinary pid and mailbox. Async receive consumes resident
-//! mail on demand; thread homes currently receive through a value channel. The process answers
+//! mail on demand; thread receive waits for that same resident owner. The process answers
 //! calls through its context, which retains its pid and scheduler-owned effect
 //! lane.
 //!
@@ -15,13 +15,15 @@
 //! `Ok(())` exits normally, `Err(reason)` uses that reason, and a panic exits
 //! with `{rust_panic, Message}`. A process trapping exits receives
 //! [`Delivery::Exit`](dreamvm_messaging::Delivery::Exit). Otherwise the VM
-//! closes its channel and the body should return promptly. `trap_exit` defaults
+//! closes its receive endpoint and the body should return promptly. `trap_exit` defaults
 //! to `false`.
 
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::mpsc::{Receiver as StdReceiver, RecvTimeoutError, Sender as StdSender};
+#[cfg(test)]
+use std::sync::mpsc::Receiver as StdReceiver;
+use std::sync::mpsc::Sender as StdSender;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -49,7 +51,7 @@ use dreamvm_node_substrate::{
     SelectedHostSendPreparation, SelectedHostSendSource, SelectedNativeExitSource,
 };
 
-use dreamvm_process::{PendingMessage, PendingMessageTracker, PendingWorkLimits, SpawnOpts};
+use dreamvm_process::{PendingWorkLimits, SpawnOpts};
 use dreamvm_resources::ResourceOwner;
 use dreamvm_rust_process::RustProcess;
 use dreamvm_sched::{
@@ -260,8 +262,6 @@ impl AckLatch {
 // The task-is-pid bridge
 // ---------------------------------------------------------------------------
 
-type TaskBridgePayload = OwnedTerm;
-
 const TASK_BRIDGE_DELIVERY_WORK_BUDGET: usize = 64;
 
 fn drop_selected_task_bridge_value_contained<T>(value: T) {
@@ -349,7 +349,7 @@ fn drive_selected_task_bridge_delivery<T: Decode>(
 
 #[cfg(feature = "beam")]
 struct ProcessApplyCancellation {
-    mailbox: Arc<AsyncMailbox>,
+    mailbox: Arc<NativeMailbox>,
     effects: RuntimeHostEffects,
     pid: DreamPid,
     generation: u64,
@@ -372,18 +372,18 @@ impl Drop for ProcessApplyCancellation {
 /// One receive intent and one independently owned completion. Unread values
 /// never enter this endpoint; they remain in the resident inbox.
 #[derive(Default)]
-struct AsyncMailbox {
-    state: Mutex<AsyncMailboxState>,
+struct NativeMailbox {
+    state: Mutex<NativeMailboxState>,
 }
 
 #[derive(Default)]
-struct AsyncMailboxState {
+struct NativeMailboxState {
     generation: u64,
-    request: Option<AsyncReceiveRequest>,
+    request: Option<NativeReceiveRequest>,
     closed: bool,
 }
 
-struct AsyncReceiveRequest {
+struct NativeReceiveRequest {
     generation: u64,
     deadline: Option<std::time::Instant>,
     probe: bool,
@@ -392,20 +392,20 @@ struct AsyncReceiveRequest {
     waker: Option<std::task::Waker>,
 }
 
-struct AsyncReceiveGuard {
-    mailbox: Arc<AsyncMailbox>,
+struct NativeReceiveGuard {
+    mailbox: Arc<NativeMailbox>,
     effects: RuntimeHostEffects,
     generation: u64,
 }
 
-impl Drop for AsyncReceiveGuard {
+impl Drop for NativeReceiveGuard {
     fn drop(&mut self) {
         let retired = {
             let mut state = self
                 .mailbox
                 .state
                 .lock()
-                .expect("async receive endpoint poisoned");
+                .expect("native receive endpoint poisoned");
             if state
                 .request
                 .as_ref()
@@ -423,47 +423,19 @@ impl Drop for AsyncReceiveGuard {
     }
 }
 
-impl AsyncMailbox {
+impl NativeMailbox {
     async fn receive(
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
         timeout: Option<Duration>,
         probe: bool,
     ) -> Result<OwnedTerm, RecvTimeout> {
-        let generation = {
-            let mut state = self.state.lock().expect("async receive endpoint poisoned");
-            if state.closed {
-                return Err(RecvTimeout::Closed);
-            }
-            assert!(
-                state.request.is_none(),
-                "a process context owns one receive intent"
-            );
-            state.generation = state
-                .generation
-                .checked_add(1)
-                .expect("async receive generation exhausted");
-            let generation = state.generation;
-            state.request = Some(AsyncReceiveRequest {
-                generation,
-                deadline: timeout
-                    .and_then(|duration| std::time::Instant::now().checked_add(duration)),
-                probe,
-                claimed: false,
-                result: None,
-                waker: None,
-            });
-            generation
-        };
-        let _guard = AsyncReceiveGuard {
-            mailbox: Arc::clone(self),
-            effects: effects.clone(),
-            generation,
-        };
+        let (_guard, deadline) = self.begin_receive(effects, timeout, probe)?;
         effects.wake_scheduler();
         // The timer only prompts the resident owner. It cannot select timeout
         // against mail or a candidate already undergoing bounded detachment.
-        let mut timer = timeout.map(|duration| Box::pin(tokio::time::sleep(duration)));
+        let mut timer =
+            deadline.map(|deadline| Box::pin(tokio::time::sleep_until(deadline.into())));
         std::future::poll_fn(|context| {
             if let Some(sleep) = timer.as_mut()
                 && sleep.as_mut().poll(context).is_ready()
@@ -471,7 +443,7 @@ impl AsyncMailbox {
                 effects.wake_scheduler();
                 timer = None;
             }
-            let mut state = self.state.lock().expect("async receive endpoint poisoned");
+            let mut state = self.state.lock().expect("native receive endpoint poisoned");
             let closed = state.closed;
             let request = state
                 .request
@@ -489,9 +461,145 @@ impl AsyncMailbox {
         .await
     }
 
+    fn begin_receive(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        timeout: Option<Duration>,
+        probe: bool,
+    ) -> Result<(NativeReceiveGuard, Option<std::time::Instant>), RecvTimeout> {
+        let (generation, deadline) = {
+            let mut state = self.state.lock().expect("native receive endpoint poisoned");
+            if state.closed {
+                return Err(RecvTimeout::Closed);
+            }
+            assert!(
+                state.request.is_none(),
+                "a process context owns one receive intent"
+            );
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .expect("native receive generation exhausted");
+            let generation = state.generation;
+            let deadline =
+                timeout.and_then(|duration| std::time::Instant::now().checked_add(duration));
+            state.request = Some(NativeReceiveRequest {
+                generation,
+                deadline,
+                probe,
+                claimed: false,
+                result: None,
+                waker: None,
+            });
+            (generation, deadline)
+        };
+        let guard = NativeReceiveGuard {
+            mailbox: Arc::clone(self),
+            effects: effects.clone(),
+            generation,
+        };
+        Ok((guard, deadline))
+    }
+
+    fn receive_blocking(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        timeout: Option<Duration>,
+        probe: bool,
+    ) -> Result<OwnedTerm, RecvTimeout> {
+        let (_guard, mut deadline) = self.begin_receive(effects, timeout, probe)?;
+        let waker =
+            std::task::Waker::from(Arc::new(crate::node::ThreadWake(std::thread::current())));
+        effects.wake_scheduler();
+        loop {
+            {
+                let mut state = self.state.lock().expect("native receive endpoint poisoned");
+                let closed = state.closed;
+                let request = state
+                    .request
+                    .as_mut()
+                    .expect("an active receive retains its intent");
+                if let Some(result) = request.result.take() {
+                    return result;
+                }
+                if closed {
+                    return Err(RecvTimeout::Closed);
+                }
+                request.waker = Some(waker.clone());
+            }
+            if let Some(cutoff) = deadline {
+                let remaining = cutoff.saturating_duration_since(std::time::Instant::now());
+                if !remaining.is_zero() {
+                    std::thread::park_timeout(remaining);
+                    continue;
+                }
+                // Only the resident owner chooses timeout. Prompt it once,
+                // then wait for its answer or closure without polling.
+                effects.wake_scheduler();
+                deadline = None;
+            }
+            std::thread::park();
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn dispatch_apply(
+        self: &Arc<Self>,
+        effects: &RuntimeHostEffects,
+        pid: &DreamPid,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+    ) -> Result<
+        (
+            tokio::sync::oneshot::Receiver<dreamvm_node_substrate::ProcessApplyResult>,
+            ProcessApplyCancellation,
+        ),
+        dreamvm_node_substrate::ProcessApplyError,
+    > {
+        let generation = {
+            let mut state = self.state.lock().expect("native context poisoned");
+            if state.closed {
+                return Err(dreamvm_node_substrate::ProcessApplyError::Closed);
+            }
+            assert!(
+                state.request.is_none(),
+                "apply borrows one exclusive process context"
+            );
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .expect("process operation generation exhausted");
+            state.generation
+        };
+        let (ack, receive) = dreamvm_node_substrate::ProcessApplyAck::channel();
+        effects
+            .send(HostOp::ApplyInProcess {
+                pid: pid.clone(),
+                request: dreamvm_node_substrate::ProcessApplyRequest {
+                    generation,
+                    module,
+                    function,
+                    arguments,
+                    caught,
+                    ack,
+                },
+            })
+            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
+        let cancellation = ProcessApplyCancellation {
+            mailbox: Arc::clone(self),
+            effects: effects.clone(),
+            pid: pid.clone(),
+            generation,
+            armed: true,
+        };
+        Ok((receive, cancellation))
+    }
+
     fn close(&self) {
         let waker = {
-            let mut state = self.state.lock().expect("async receive endpoint poisoned");
+            let mut state = self.state.lock().expect("native receive endpoint poisoned");
             state.closed = true;
             state
                 .request
@@ -504,33 +612,14 @@ impl AsyncMailbox {
     }
 }
 
-/// Scheduler bridge for an external Rust home. Async receive is demand-driven
-/// through an intent and independent completion; unread mail stays resident.
-/// Threads retain their channel transport until that home adopts the endpoint.
-enum TaskBridgeHome {
-    Async {
-        mailbox: Arc<AsyncMailbox>,
-        selected: Option<u64>,
-        preparing: Option<u64>,
-    },
-    Thread {
-        sender: Mutex<StdSender<PendingMessage<TaskBridgePayload>>>,
-        pending: PendingMessageTracker,
-    },
-}
-
+/// One resident receive owner for asynchronous and thread Rust homes.
 struct TaskBridge {
-    home: TaskBridgeHome,
+    mailbox: Arc<NativeMailbox>,
+    selected: Option<u64>,
+    preparing: Option<u64>,
 }
 
 impl RustProcess for TaskBridge {
-    fn pending_message_tracker(&self) -> Option<PendingMessageTracker> {
-        match &self.home {
-            TaskBridgeHome::Async { .. } => None,
-            TaskBridgeHome::Thread { pending, .. } => Some(pending.clone()),
-        }
-    }
-
     fn take_message_owned(
         &mut self,
         residents: &mut dreamvm_process::ResidentOps<'_>,
@@ -539,18 +628,15 @@ impl RustProcess for TaskBridge {
         Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
         dreamvm_process::ResidentNativeMailboxTakeFailure,
     > {
-        let TaskBridgeHome::Async {
+        let Self {
             mailbox,
             selected,
             preparing,
-        } = &mut self.home
-        else {
-            return dreamvm_rust_process::take_native_message_with_residents(residents, pid);
-        };
+        } = self;
         let mut state = mailbox
             .state
             .lock()
-            .expect("async receive endpoint poisoned");
+            .expect("native receive endpoint poisoned");
         let generation = state.request.as_ref().map(|request| request.generation);
         if preparing.is_some() && *preparing != generation {
             drop(state);
@@ -562,7 +648,7 @@ impl RustProcess for TaskBridge {
             state = mailbox
                 .state
                 .lock()
-                .expect("async receive endpoint poisoned");
+                .expect("native receive endpoint poisoned");
         }
         let Some(request) = state.request.as_mut() else {
             return Ok(None);
@@ -600,59 +686,39 @@ impl RustProcess for TaskBridge {
         taken
     }
 
-    fn handle_message_owned(&mut self, msg: OwnedTerm) -> Vec<OwnedTerm> {
-        let (rejected, poisoned) = match &mut self.home {
-            TaskBridgeHome::Async {
-                mailbox, selected, ..
-            } => {
-                let source = msg;
-                let (retired, waker) = {
-                    let mut state = mailbox
-                        .state
-                        .lock()
-                        .expect("async receive endpoint poisoned");
-                    let selected = selected.take();
-                    match state
-                        .request
-                        .as_mut()
-                        .filter(|request| Some(request.generation) == selected)
-                    {
-                        Some(request) => {
-                            request.result = Some(Ok(source));
-                            (None, request.waker.take())
-                        }
-                        None => (Some(source), None),
-                    }
-                };
-                if let Some(source) = retired {
-                    retire_selected_task_bridge_payload(source);
+    fn handle_message_owned(&mut self, source: OwnedTerm) -> Vec<OwnedTerm> {
+        let (retired, waker) = {
+            let mut state = self
+                .mailbox
+                .state
+                .lock()
+                .expect("native receive endpoint poisoned");
+            let selected = self.selected.take();
+            match state
+                .request
+                .as_mut()
+                .filter(|request| Some(request.generation) == selected)
+            {
+                Some(request) => {
+                    request.result = Some(Ok(source));
+                    (None, request.waker.take())
                 }
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-                (None, false)
-            }
-            TaskBridgeHome::Thread { sender, pending } => {
-                let message = pending.track(msg);
-                match sender.get_mut() {
-                    Ok(sender) => (sender.send(message).err().map(|error| error.0), false),
-                    Err(_) => (Some(message), true),
-                }
+                None => (Some(source), None),
             }
         };
-        if let Some(rejected) = rejected {
-            retire_selected_task_bridge_payload(rejected.into_inner());
+        if let Some(source) = retired {
+            retire_selected_task_bridge_payload(source);
         }
-        assert!(!poisoned, "thread bridge poisoned");
+        if let Some(waker) = waker {
+            waker.wake();
+        }
         Vec::new()
     }
 }
 
 impl Drop for TaskBridge {
     fn drop(&mut self) {
-        if let TaskBridgeHome::Async { mailbox, .. } = &self.home {
-            mailbox.close();
-        }
+        self.mailbox.close();
     }
 }
 
@@ -792,11 +858,9 @@ mod async_effect_cancellation_tests {
         assert!(receive.as_mut().poll(&mut context).is_pending());
         let generation = mailbox.state.lock().unwrap().generation;
         let mut bridge = TaskBridge {
-            home: TaskBridgeHome::Async {
-                mailbox: Arc::clone(&mailbox),
-                selected: Some(generation),
-                preparing: None,
-            },
+            mailbox: Arc::clone(&mailbox),
+            selected: Some(generation),
+            preparing: None,
         };
         // Ordinary owner dispatch publishes only after receive-trace settlement.
         bridge.handle_message_owned(OwnedTerm::portable_small(7).unwrap());
@@ -818,10 +882,7 @@ mod async_effect_cancellation_tests {
         }
         drop(receive);
         assert!(mailbox.state.lock().unwrap().request.is_none());
-        assert!(matches!(
-            bridge.home,
-            TaskBridgeHome::Async { selected: None, .. }
-        ));
+        assert!(bridge.selected.is_none());
         // The completion is gone, never requeued, and close is independent of
         // a user's future being polled again.
         let mut next = Box::pin(test.ctx.recv::<u64>());
@@ -845,18 +906,13 @@ mod async_effect_cancellation_tests {
         let mut next = Box::pin(test.ctx.recv::<u64>());
         assert!(next.as_mut().poll(&mut context).is_pending());
         let mut bridge = TaskBridge {
-            home: TaskBridgeHome::Async {
-                mailbox: Arc::clone(&mailbox),
-                selected: Some(generation),
-                preparing: None,
-            },
+            mailbox: Arc::clone(&mailbox),
+            selected: Some(generation),
+            preparing: None,
         };
         bridge.handle_message_owned(OwnedTerm::portable_small(7).unwrap());
         assert!(next.as_mut().poll(&mut context).is_pending());
-        assert!(matches!(
-            bridge.home,
-            TaskBridgeHome::Async { selected: None, .. }
-        ));
+        assert!(bridge.selected.is_none());
     }
 
     #[cfg(feature = "beam")]
@@ -870,16 +926,14 @@ mod async_effect_cancellation_tests {
                     dreamvm_bif_erlang::BifTable::new(),
                 )
                 .expect("test scheduler");
-                let mailbox = Arc::new(AsyncMailbox::default());
+                let mailbox = Arc::new(NativeMailbox::default());
                 let effects = RuntimeHostEffects::trusted(scheduler.host_op_sender());
                 let pid = scheduler
                     .admit_root_rust_host(
                         TaskBridge {
-                            home: TaskBridgeHome::Async {
-                                mailbox: Arc::clone(&mailbox),
-                                selected: None,
-                                preparing: None,
-                            },
+                            mailbox: Arc::clone(&mailbox),
+                            selected: None,
+                            preparing: None,
                         },
                         dreamvm_sched::RootRustHostConfig::new(SpawnOpts::default(), "test-async"),
                     )
@@ -966,7 +1020,7 @@ mod async_effect_cancellation_tests {
     struct TestContext {
         ctx: AsyncCtx,
         // Keep receive open while exercising host effects without a mailbox producer.
-        _mailbox: Arc<AsyncMailbox>,
+        _mailbox: Arc<NativeMailbox>,
         host_ops: StdReceiver<HostOp>,
         _registry: Arc<ResourceOwnerRegistry>,
         // Retain the domain owner while selected effects resolve the published process.
@@ -975,7 +1029,7 @@ mod async_effect_cancellation_tests {
 
     fn test_context(node: &str) -> TestContext {
         let node_name = NodeName::parse(node).expect("valid node name");
-        let mailbox = Arc::new(AsyncMailbox::default());
+        let mailbox = Arc::new(NativeMailbox::default());
         let (init_tx, _init_rx) = std::sync::mpsc::channel();
         let (host_op_tx, host_ops) = std::sync::mpsc::channel();
         let identity_domain = dreamvm_term::VmIdentityDomain::new();
@@ -1622,7 +1676,7 @@ where
 /// Receive awaits the resident mailbox owner without occupying a VM scheduler.
 pub struct AsyncCtx {
     pid: DreamPid,
-    mailbox: Arc<AsyncMailbox>,
+    mailbox: Arc<NativeMailbox>,
     ack: AckLatch,
     host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
@@ -1701,39 +1755,14 @@ impl AsyncCtx {
         self.ensure_live()
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
-        let generation = {
-            let mut state = self.mailbox.state.lock().expect("async context poisoned");
-            assert!(
-                state.request.is_none(),
-                "apply borrows one exclusive process context"
-            );
-            state.generation = state
-                .generation
-                .checked_add(1)
-                .expect("process operation generation exhausted");
-            state.generation
-        };
-        let (ack, receive) = dreamvm_node_substrate::ProcessApplyAck::channel();
-        self.host_op_tx
-            .send(HostOp::ApplyInProcess {
-                pid: self.pid.clone(),
-                request: dreamvm_node_substrate::ProcessApplyRequest {
-                    generation,
-                    module,
-                    function,
-                    arguments,
-                    caught,
-                    ack,
-                },
-            })
-            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
-        let mut cancellation = ProcessApplyCancellation {
-            mailbox: Arc::clone(&self.mailbox),
-            effects: self.host_op_tx.clone(),
-            pid: self.pid.clone(),
-            generation,
-            armed: true,
-        };
+        let (receive, mut cancellation) = self.mailbox.dispatch_apply(
+            &self.host_op_tx,
+            &self.pid,
+            module,
+            function,
+            arguments,
+            caught,
+        )?;
         let result = receive
             .await
             .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
@@ -2434,7 +2463,7 @@ impl std::error::Error for TryRecvError {}
 /// through a VM `Env`.
 pub struct ThreadCtx {
     pid: DreamPid,
-    inbound: StdReceiver<PendingMessage<TaskBridgePayload>>,
+    mailbox: Arc<NativeMailbox>,
     ack: AckLatch,
     host_op_tx: RuntimeHostEffects,
     kernel_mask: KernelMask,
@@ -2899,79 +2928,129 @@ impl ThreadCtx {
         }
     }
 
-    /// Block until the next message, classified into a typed [`Delivery`]. The
-    /// first call acknowledges successful initialization. Returns `None` when the mailbox
-    /// channel closes -- the pid was torn down VM-side; the body must return
-    /// promptly.
+    /// Block this admitted thread until the resident owner takes a message.
+    ///
+    /// The first receive acknowledges readiness. Unread messages stay in this
+    /// process's ordinary mailbox. Returns `None` after process or VM closure.
     pub fn recv<T: Decode>(&mut self) -> Option<Delivery<T>> {
         self.ack.fire(InitAck::Ready);
-
-        {
-            let source = self.inbound.recv().ok()?.into_inner();
-            Some(drive_selected_task_bridge_delivery::<T>(
-                source,
-                self.kernel_mask,
-                self.host_op_tx.reply_scope(),
-            ))
-        }
+        let source = self
+            .mailbox
+            .receive_blocking(&self.host_op_tx, None, false)
+            .ok()?;
+        Some(drive_selected_task_bridge_delivery::<T>(
+            source,
+            self.kernel_mask,
+            self.host_op_tx.reply_scope(),
+        ))
     }
 
-    /// Take the next queued message without waiting for a new one.
+    /// Ask the resident owner for its next message or an empty observation.
     ///
-    /// The first call acknowledges successful initialization, even when the
-    /// mailbox is empty. [`TryRecvError::Empty`] means no message is queued
-    /// now; [`TryRecvError::Closed`] means the VM-side process was torn down
-    /// and the body should return promptly.
+    /// This blocks the admitted thread for the owner roundtrip, including
+    /// bounded message detachment. It does not wait for a later arrival. The
+    /// first probe acknowledges readiness.
     ///
     /// # Errors
-    ///
-    /// Returns [`TryRecvError::Empty`] if no message is queued right now.
-    /// Returns [`TryRecvError::Closed`] if the mailbox channel has closed.
-    pub fn try_recv<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
+    /// Returns [`TryRecvError::Empty`] when no message exists at the owner
+    /// cutoff, or [`TryRecvError::Closed`] after process or VM closure.
+    pub fn probe<T: Decode>(&mut self) -> Result<Delivery<T>, TryRecvError> {
         self.ack.fire(InitAck::Ready);
-
-        {
-            let source = match self.inbound.try_recv() {
-                Ok(source) => source.into_inner(),
-                Err(std::sync::mpsc::TryRecvError::Empty) => return Err(TryRecvError::Empty),
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err(TryRecvError::Closed);
-                }
-            };
-            Ok(drive_selected_task_bridge_delivery::<T>(
-                source,
-                self.kernel_mask,
-                self.host_op_tx.reply_scope(),
-            ))
-        }
+        let source = self
+            .mailbox
+            .receive_blocking(&self.host_op_tx, None, true)
+            .map_err(|error| match error {
+                RecvTimeout::Timeout => TryRecvError::Empty,
+                RecvTimeout::Closed => TryRecvError::Closed,
+            })?;
+        Ok(drive_selected_task_bridge_delivery::<T>(
+            source,
+            self.kernel_mask,
+            self.host_op_tx.reply_scope(),
+        ))
     }
 
-    /// Block for at most `timeout` for the next message. The first call
-    /// acknowledges successful initialization.
+    /// Block this thread until mail or the resident owner's deadline cutoff.
+    ///
+    /// A local timer prompts the owner; it never chooses timeout ahead of an
+    /// already claimed message. The first receive acknowledges readiness.
     ///
     /// # Errors
-    ///
-    /// Returns [`RecvTimeout::Timeout`] if `timeout` elapses with the mailbox
-    /// empty. Returns [`RecvTimeout::Closed`] if the mailbox channel closes
-    /// while waiting -- the pid was torn down VM-side.
+    /// Returns [`RecvTimeout::Timeout`] when the owner deadline expires without
+    /// mail, or [`RecvTimeout::Closed`] after process or VM closure.
     pub fn recv_timeout<T: Decode>(
         &mut self,
         timeout: Duration,
     ) -> Result<Delivery<T>, RecvTimeout> {
         self.ack.fire(InitAck::Ready);
+        let source = self
+            .mailbox
+            .receive_blocking(&self.host_op_tx, Some(timeout), false)?;
+        Ok(drive_selected_task_bridge_delivery::<T>(
+            source,
+            self.kernel_mask,
+            self.host_op_tx.reply_scope(),
+        ))
+    }
 
-        {
-            let source = match self.inbound.recv_timeout(timeout) {
-                Ok(source) => source.into_inner(),
-                Err(RecvTimeoutError::Timeout) => return Err(RecvTimeout::Timeout),
-                Err(RecvTimeoutError::Disconnected) => return Err(RecvTimeout::Closed),
-            };
-            Ok(drive_selected_task_bridge_delivery::<T>(
-                source,
-                self.kernel_mask,
-                self.host_op_tx.reply_scope(),
-            ))
-        }
+    /// Enter a loaded exported BEAM function as this process.
+    ///
+    /// This admitted thread parks while the ordinary scheduler runs BEAM under
+    /// the same pid, mailbox, dictionary and group leader. Return resumes this
+    /// exact thread. An uncaught exception terminates this process; use
+    /// [`Self::apply_caught`] to inspect exceptions and continue.
+    ///
+    /// # Errors
+    /// Returns unavailable-target, argument, storage or closed-process errors.
+    #[cfg(feature = "beam")]
+    pub fn apply(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_owned(module, function, arguments, false)
+    }
+
+    /// Enter BEAM as this process and resume this thread with a caught exception.
+    ///
+    /// The exception retains its exact class, reason and BEAM stacktrace. The
+    /// target must already be loaded. The first apply acknowledges readiness.
+    ///
+    /// # Errors
+    /// Returns a caught exception or the admission errors from [`Self::apply`].
+    #[cfg(feature = "beam")]
+    pub fn apply_caught(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_owned(module, function, arguments, true)
+    }
+
+    #[cfg(feature = "beam")]
+    fn apply_owned(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.ack.fire(InitAck::Ready);
+        let (receive, mut cancellation) = self.mailbox.dispatch_apply(
+            &self.host_op_tx,
+            &self.pid,
+            module,
+            function,
+            arguments,
+            caught,
+        )?;
+        let result = receive
+            .blocking_recv()
+            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
+        cancellation.armed = false;
+        result
     }
 }
 
@@ -3395,15 +3474,13 @@ pub(crate) fn async_spawn_factory(
     let plan = ChildPlan::new(
         opts,
         Box::new(move |admission, runtime_receiver| {
-            let mailbox = Arc::new(AsyncMailbox::default());
+            let mailbox = Arc::new(NativeMailbox::default());
             let seat = seat_tier_bridge(
                 admission,
                 TaskBridge {
-                    home: TaskBridgeHome::Async {
-                        mailbox: Arc::clone(&mailbox),
-                        selected: None,
-                        preparing: None,
-                    },
+                    mailbox: Arc::clone(&mailbox),
+                    selected: None,
+                    preparing: None,
                 },
                 &registration,
                 trap_exit,
@@ -3533,16 +3610,13 @@ pub(crate) fn thread_spawn_factory(
     let plan = ChildPlan::new(
         opts,
         Box::new(move |admission, runtime_receiver| {
-            let pending = PendingMessageTracker::new();
-            let (inbound_tx, inbound_rx) =
-                std::sync::mpsc::channel::<PendingMessage<TaskBridgePayload>>();
+            let mailbox = Arc::new(NativeMailbox::default());
             let seat = seat_tier_bridge(
                 admission,
                 TaskBridge {
-                    home: TaskBridgeHome::Thread {
-                        sender: Mutex::new(inbound_tx),
-                        pending,
-                    },
+                    mailbox: Arc::clone(&mailbox),
+                    selected: None,
+                    preparing: None,
                 },
                 &registration,
                 trap_exit,
@@ -3583,7 +3657,7 @@ pub(crate) fn thread_spawn_factory(
                         .expect("an activated thread process retains its resource owner");
                     let ctx = ThreadCtx {
                         pid: thread_pid.clone(),
-                        inbound: inbound_rx,
+                        mailbox,
                         ack: thread_latch.clone(),
                         host_op_tx: host_op_tx.clone(),
                         kernel_mask: KernelMask::EMPTY,

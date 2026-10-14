@@ -144,6 +144,18 @@ struct BlockingDeadline {
     timeout: Duration,
 }
 
+pub(crate) struct ThreadWake(pub(crate) std::thread::Thread);
+
+impl Wake for ThreadWake {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
 impl BlockingDeadline {
     fn new(timeout: Duration) -> Self {
         Self {
@@ -164,18 +176,6 @@ impl BlockingDeadline {
     /// deadline expires. The future's waker unparks this thread, so this does
     /// not need a Tokio runtime and does not poll on a fixed interval.
     fn run<F: Future>(self, future: F) -> Option<F::Output> {
-        struct ThreadWake(std::thread::Thread);
-
-        impl Wake for ThreadWake {
-            fn wake(self: Arc<Self>) {
-                self.0.unpark();
-            }
-
-            fn wake_by_ref(self: &Arc<Self>) {
-                self.0.unpark();
-            }
-        }
-
         let waker = Waker::from(Arc::new(ThreadWake(std::thread::current())));
         let mut context = Context::from_waker(&waker);
         let mut future = std::pin::pin!(future);

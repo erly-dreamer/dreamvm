@@ -409,7 +409,7 @@ fn thread_context_sends_a_typed_message() {
 }
 
 #[test]
-fn thread_context_try_recv_distinguishes_empty_and_queued_messages() {
+fn thread_context_probe_distinguishes_empty_and_queued_messages() {
     let vm = vm_with_ceiling(4);
     let node = vm.node().clone();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
@@ -418,21 +418,21 @@ fn thread_context_try_recv_distinguishes_empty_and_queued_messages() {
     let process = node
         .spawn_process_blocking(
             ProcessSpec::thread(move |mut ctx| {
-                assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
+                assert!(matches!(ctx.probe::<u64>(), Err(TryRecvError::Empty)));
                 seen_tx.send("empty").expect("report empty mailbox");
                 release_rx.recv().expect("release receive poll");
                 let delivery = loop {
-                    match ctx.try_recv::<u64>() {
+                    match ctx.probe::<u64>() {
                         Err(TryRecvError::Empty) => std::thread::yield_now(),
                         result => break result,
                     }
                 };
                 assert!(matches!(delivery, Ok(Delivery::Info(42))));
-                assert!(matches!(ctx.try_recv::<u64>(), Err(TryRecvError::Empty)));
+                assert!(matches!(ctx.probe::<u64>(), Err(TryRecvError::Empty)));
                 seen_tx.send("drained").expect("report drained mailbox");
                 Ok(())
             })
-            .registered(atom("thread_try_recv")),
+            .registered(atom("thread_probe")),
         )
         .expect("spawn thread mailbox poller");
 
@@ -791,4 +791,133 @@ fn thread_creation_failure_preserves_io_source_and_releases_the_name() {
     node.spawn_process_blocking(ProcessSpec::async_task(|_| async { Ok(()) }).registered(name))
         .expect("failed thread creation releases its provisional process and name");
     drop(vm);
+}
+
+#[cfg(feature = "beam")]
+mod same_pid_apply {
+    use super::*;
+
+    fn runtime(ceiling: usize) -> SchedulerRuntime {
+        let mut scheduler = common::scheduler_on_node(
+            AtomTable::default(),
+            BifTable::new(),
+            Some("thread-apply@host"),
+        );
+        for fixture in [
+            "convergence_apply_identity",
+            "convergence_apply_mailbox",
+            "convergence_apply_pdict",
+            "convergence_apply_exception",
+            "convergence_mixed_target",
+            "otp/lists",
+            "otp/erlang",
+        ] {
+            let parsed =
+                dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(fixture)).unwrap();
+            let module = dreamvm_ir::lower(&parsed, &BifTable::new()).unwrap();
+            let activated = scheduler
+                .activate_portable_module(Arc::new(module))
+                .unwrap();
+            scheduler.register_module(activated);
+        }
+        SchedulerRuntime::spawn_with_thread_ceiling(scheduler, ceiling).unwrap()
+    }
+
+    fn name(value: &str) -> OwnedTerm {
+        OwnedTerm::portable_atom(atom(value))
+    }
+
+    #[test]
+    fn thread_apply_preserves_original_thread_pid_mailbox_and_dictionary() {
+        let runtime = runtime(1);
+        let (done, done_rx) = std::sync::mpsc::channel();
+        let (release, release_rx) = std::sync::mpsc::channel();
+        let process = runtime.node().spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+            let thread = std::thread::current().id();
+            let pid = ctx.self_pid();
+            let result = ctx.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(pid.to_erly()));
+            let _ = ctx.apply(atom("convergence_apply_pdict"), atom("write"), vec![name("shared"), name("kept")]).unwrap();
+            ctx.send(pid.clone(), (atom("left"), 1_u64)).unwrap();
+            ctx.send(pid.clone(), (atom("chosen"), 2_u64)).unwrap();
+            ctx.send(pid.clone(), (atom("left"), 3_u64)).unwrap();
+            let taken = ctx.apply(atom("convergence_apply_mailbox"), atom("take"), vec![name("chosen")]).unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(taken).unwrap(), erly_etf::Term::SmallInteger(2));
+            let retained = ctx.apply(atom("convergence_apply_pdict"), atom("read"), vec![name("shared")]).unwrap();
+            for function in ["yield_then_self", "gc_then_self"] {
+                let result = ctx.apply(atom("convergence_mixed_target"), atom(function), vec![]).unwrap();
+                assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(pid.to_erly()));
+                assert_eq!(std::thread::current().id(), thread, "apply returns to original OS thread");
+            }
+            assert_eq!(dreamvm_etf::owned_to_etf(retained).unwrap(), erly_etf::Term::Atom(atom("kept")));
+            for expected in [1, 3] {
+                assert!(matches!(ctx.recv::<(Atom, u64)>(), Some(Delivery::Info((tag, value))) if tag == atom("left") && value == expected));
+            }
+            let _ = ctx.apply(atom("convergence_apply_mailbox"), atom("post_send"), vec![]).unwrap();
+            assert!(matches!(ctx.recv::<(Atom, u64)>(), Some(Delivery::Info((tag, 42))) if tag == atom("post")));
+            let read = ctx.apply(atom("convergence_apply_pdict"), atom("read"), vec![name("shared")]).unwrap();
+            assert_eq!(dreamvm_etf::owned_to_etf(read).unwrap(), erly_etf::Term::Atom(atom("kept")));
+            done.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(())
+        })).unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("same-pid thread returns through real BEAM and native mail");
+        assert!(matches!(
+            runtime
+                .node()
+                .spawn_process_blocking(ProcessSpec::thread(|_| Ok(()))),
+            Err(SpawnError::ThreadPoolSaturated { ceiling: 1 })
+        ));
+        assert!(process.summary_blocking().unwrap().is_some());
+        release.send(()).unwrap();
+    }
+
+    #[test]
+    fn thread_caught_apply_preserves_errors_and_reuses_its_context() {
+        let runtime = runtime(1);
+        let (done, done_rx) = std::sync::mpsc::channel();
+        runtime
+            .node()
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                let thread = std::thread::current().id();
+                for (function, class, reason) in [
+                    ("raise_error", "error", "boom"),
+                    ("raise_throw", "throw", "thrown"),
+                    ("raise_exit", "exit", "exited"),
+                ] {
+                    let error = ctx
+                        .apply_caught(atom("convergence_apply_exception"), atom(function), vec![])
+                        .unwrap_err();
+                    let dreamvm_host_runtime::ProcessApplyError::Exception {
+                        class: observed_class,
+                        reason: observed_reason,
+                        stacktrace,
+                    } = error
+                    else {
+                        panic!("expected caught BEAM exception");
+                    };
+                    assert_eq!(observed_class, atom(class));
+                    assert_eq!(
+                        dreamvm_etf::owned_to_etf(observed_reason).unwrap(),
+                        erly_etf::Term::Atom(atom(reason))
+                    );
+                    assert!(!stacktrace.is_portable_nil());
+                    assert_eq!(std::thread::current().id(), thread);
+                }
+                assert!(matches!(
+                    ctx.apply(atom("missing_thread_target"), atom("run"), vec![]),
+                    Err(dreamvm_host_runtime::ProcessApplyError::Unavailable)
+                ));
+                ctx.send(ctx.self_pid(), 43_u64).unwrap();
+                assert!(matches!(ctx.recv::<u64>(), Some(Delivery::Info(43))));
+                done.send(()).unwrap();
+                Ok(())
+            }))
+            .unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("caught and unavailable targets preserve original thread");
+    }
 }

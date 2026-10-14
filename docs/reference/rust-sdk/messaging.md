@@ -427,7 +427,8 @@ deadline from a closed process mailbox through `RecvTimeout`.
 
 Async contexts provide `probe().await` for inspection at the resident owner's
 mailbox cutoff. It awaits owner service but does not wait for another arrival.
-Thread contexts retain immediate `try_recv`. Both return `TryRecvError::Empty`
+Thread contexts provide synchronous `probe`, which blocks that admitted thread
+for the same owner roundtrip. Both return `TryRecvError::Empty`
 when no eligible mail is queued and `TryRecvError::Closed` after process teardown.
 Dropping an async receive before owner commit preserves unread mail; dropping
 after commit discards the delivery, including a concurrent `select!` winner. Fibers use
@@ -437,13 +438,12 @@ queued, not to busy-poll for future messages. The [process
 recipes](../../guides/cookbook.md#drain-messages-that-are-already-queued) show the complete
 shutdown pattern.
 
-An async or thread home receives the exact
-owned mailbox value. After a receive removes that value from its bridge
-channel, DREAM completes typed delivery classification synchronously in
-bounded work slices before returning to the body. A cancelled async receive or
-a receive deadline leaves a message untouched only while it is still waiting
-in the channel. `try_recv` keeps the same `Empty` and `Closed` results, and all
-three forms preserve mailbox FIFO order and pending-message accounting.
+Async and thread homes receive the exact owned mailbox value. Unread messages
+stay in the resident inbox. The owner commits one value through bounded
+detachment; typed delivery classification then completes before the body
+resumes. A deadline prompts the owner and cannot overtake a claimed value.
+Probes retain the same `Empty` and `Closed` results, FIFO ordering, receive
+tracing and pending-message accounting.
 
 ## Links and monitors
 

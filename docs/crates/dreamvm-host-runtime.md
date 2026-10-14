@@ -1,5 +1,13 @@
 # dreamvm-host-runtime
 
+Async and admitted thread homes share one receive intent/completion endpoint.
+Unread mail stays under the resident inbox authority. Thread receive registers
+the original thread waker and parks; deadlines prompt the owner without
+selecting timeout or draining a value channel. Loaded interpreted apply parks
+the same thread while the original resident executes BEAM, then returns there.
+The thread ceiling permit, allocation account and original finalizer remain
+owned until the body ends. `probe` explicitly names its blocking owner roundtrip.
+
 Supervised host futures retain their allocation context across Tokio polling
 and cancellation retirement. BEAM-admitted gen_server wiring supplies the
 original resident runtime's System context explicitly, including off-slot
