@@ -120,7 +120,7 @@ impl PreparedEffectLoopRegisterState {
     }
 
     fn resource_is_present(&self, resource: PreparedEffectLoopValue) -> bool {
-        self.values.iter().any(|value| *value == Some(resource))
+        self.values.contains(&Some(resource))
     }
 }
 
@@ -783,7 +783,7 @@ fn find_shape(
             (PreparedEffectLoopOperation::CallOnly, Instruction::CallOnly { arity, label }) => {
                 let target = module
                     .label_offsets
-                    .get(&label)
+                    .get(label)
                     .copied()
                     .ok_or(PreparedEffectLoopRejection::Semantic)?;
                 if target != entry_ip
@@ -820,19 +820,12 @@ fn find_shape(
                 PreparedEffectLoopOperation::Guard(PreparedEffectLoopGuard::IsEqExact),
                 Instruction::IsEqExact { a, b, .. },
             ) => {
-                let zero_guard = match (a, b) {
+                let zero_guard = matches!((a, b),
                     (Operand::Register(_), Operand::Literal(value))
                     | (Operand::Literal(value), Operand::Register(_))
-                        if **value == ModuleValue::Small(0) =>
-                    {
-                        true
-                    }
-                    _ => false,
-                };
-                if zero_guard {
-                    if entry_guard.replace(site.ordinal).is_some() {
-                        return Err(PreparedEffectLoopRejection::Unsupported);
-                    }
+                    if **value == ModuleValue::Small(0));
+                if zero_guard && entry_guard.replace(site.ordinal).is_some() {
+                    return Err(PreparedEffectLoopRejection::Unsupported);
                 }
             }
             (_, Instruction::Move { .. })
@@ -953,6 +946,18 @@ fn reaches(
     false
 }
 
+// Site register states, tail arguments, resource argument, and count argument.
+type DerivedRegisterRoles = (
+    Vec<Option<PreparedEffectLoopRegisterState>>,
+    Vec<PreparedEffectLoopValue>,
+    u16,
+    u16,
+);
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "exact function IR and opcode sites retain their separate source coordinates"
+)]
 fn derive_register_roles(
     execution: &CompilerExecutionIr,
     function: &FunctionIr,
@@ -962,15 +967,7 @@ fn derive_register_roles(
     source_start: usize,
     entry_ordinal: u32,
     shape: PreparedEffectLoopShape,
-) -> Result<
-    (
-        Vec<Option<PreparedEffectLoopRegisterState>>,
-        Vec<PreparedEffectLoopValue>,
-        u16,
-        u16,
-    ),
-    PreparedEffectLoopRejection,
-> {
+) -> Result<DerivedRegisterRoles, PreparedEffectLoopRejection> {
     let mut states = vec![None; sites.len()];
     let mut entry = PreparedEffectLoopRegisterState {
         values: [None; REGISTER_COUNT],
@@ -1195,10 +1192,10 @@ fn transfer_register_roles(
     }
     match instruction {
         Instruction::Move { src, dst } => {
-            if action.transfer.term_definitions().contains(dst) {
-                if !after.set(*dst, Some(role_for_operand(before, src)?)) {
-                    return Err(PreparedEffectLoopRejection::Unsupported);
-                }
+            if action.transfer.term_definitions().contains(dst)
+                && !after.set(*dst, Some(role_for_operand(before, src)?))
+            {
+                return Err(PreparedEffectLoopRejection::Unsupported);
             }
         }
         Instruction::CallExt { .. } => {
