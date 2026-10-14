@@ -1109,17 +1109,20 @@ pub fn exchange_current_vm_clock(clock: Option<Arc<VmClock>>) -> Option<Arc<VmCl
 /// Panics if the installed clock's lock is poisoned.
 #[doc(hidden)]
 pub fn current_vm_clock_observation() -> Result<Option<ClockObservation>, ClockError> {
-    let Some(clock) = current_vm_clock() else {
-        return Ok(None);
-    };
-    let mut observation = clock.observe()?;
-    if let Some(monotonic_ns) = virtual_mono_ns() {
-        observation.monotonic_ns = monotonic_ns;
-        observation.system_ns = monotonic_ns
-            .checked_add(observation.offset_ns)
-            .ok_or(ClockError::Range)?;
-    }
-    Ok(Some(observation))
+    VM_CLOCK.with(|slot| {
+        let slot = slot.borrow();
+        let Some(clock) = slot.as_ref() else {
+            return Ok(None);
+        };
+        let mut observation = clock.observe()?;
+        if let Some(monotonic_ns) = virtual_mono_ns() {
+            observation.monotonic_ns = monotonic_ns;
+            observation.system_ns = monotonic_ns
+                .checked_add(observation.offset_ns)
+                .ok_or(ClockError::Range)?;
+        }
+        Ok(Some(observation))
+    })
 }
 
 /// Install the original VM clock for this scheduler scope.

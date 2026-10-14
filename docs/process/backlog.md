@@ -1131,6 +1131,58 @@ must identify the actual build profile and workload.
   skips` per runner closes the last hole, an entry that ships with no
   `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
+### Timer clock and wheel efficiency follow-ups
+
+- **Unused wall samples (high).** `VmClock::observe`, `time_until_update`
+  and `admit` in `dreamvm-timer/src/clock.rs` use only the monotonic part of
+  `host_sample`; every scheduler correction poll also samples wall time
+  before checking `next_check`. Split native monotonic/wall adapters and keep
+  paired sampling for construction, due correction and finalization.
+  Poll monotonic first, then wall only when due, preserving sample order,
+  lock/commit boundaries and offset-monitor admission. Source-info queries
+  should sample only their requested provider. Qualify all warp modes,
+  due/not-due checks and one/four sibling readers on Unix and native Windows;
+  Windows must retain QPC masking and GetSystemTime/FILETIME qualification.
+- **Historical-capacity compaction (high).** `TimerWheel::compact_stale_slots`
+  in `lib.rs` iterates a live-entry HashMap whose capacity never shrinks.
+  After a large expired batch, retain one late-bucket timer and repeat
+  arm/cancel pairs: every 63 cancellations can scan the historical map to
+  rebuild only one live slot. Enumerate current dense heap slots and select
+  entries with matching sequences, or rebuild the map fallibly when sparse.
+  Compare historical peaks 64/4,096/65,536 with 1/32 survivors and dense
+  controls; preserve FIFO, surviving refs and optional scratch refusal.
+- **Repeated expiry lookup (high).** `take_next_expired` gets the ref-keyed
+  entry to validate sequence then hashes/probes again to remove it. Evaluate
+  hashbrown borrowed `entry_ref` with the current RandomState hasher so
+  sequence qualification and removal share one lookup. Standard owned entry
+  can allocate on a vacant probe and is not an equivalent fix. Qualify the
+  whole map swap across arm/read/cancel/expiry, replacements, stale slots,
+  returned heap-slot reference identity and payload-free delivery.
+- **Offset-only/frozen observations (medium).** `time_offset` BIFs in
+  `dreamvm-bif-erlang/src/stdlib.rs` read full paired observations solely for
+  the committed offset. `current_vm_clock_observation` also samples real
+  clocks before overwriting frozen monotonic/system values. Add a borrowed
+  committed-offset reader on the same mutex-protected owner and coordinate
+  the BIF API; form virtual paired observations from that offset directly.
+  Preserve missing-VM refusal, checked addition, unit conversion and admitted
+  offset-monitor publication. OTP `erl_time_sup.c::get_time_offset` reads
+  the published offset without a native clock sample. Qualify preliminary
+  and finalized single mode, all warp modes and a change between reads.
+- **Unused Linux drift storage (low).** `State` in `clock.rs` embeds
+  `Option<DriftWindow>` with fifty four-i64 intervals (at least 1,600 payload
+  bytes), although Linux creates only None and never installs a window.
+  Compile the field/update/dirty checks only for non-Linux hosts; retain
+  standalone drift unit tests on Linux. Qualify State/owner/proposal/guard
+  sizes, Linux correction/finalization, and non-Linux Unix/Windows compile
+  and native replay before accepting the platform-specific layout change.
+  This is per VM/proposal, not per process; no CPU-copy gain is established.
+
+Keep these as private crate-owned fixed-work candidates. Compare current release
+code using A/A and seven pinned interleaved A/B runs with median instructions,
+cycles and CPU, provider/hash/probe counts, allocation bytes and peak storage.
+Include threaded clock readers and dense wheel controls. The host-load-dependent
+300 ms churn fixture is secondary evidence, not the decision workload.
+
 ### Trace routing allocation and link preparation follow-ups
 
 - **Eager fallback keys (high).** `selected_covering_call_pattern` in
