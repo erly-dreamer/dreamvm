@@ -763,7 +763,13 @@ native build recipe, a typed preserve/reset/install sequence-token action, and
 the scalar EEP-76 priority intent. Native recipes cover socket-registry
 lifecycle, socket select or abort, classic inet async accept, and `prim_tty`
 readiness messages. They retain only `Ref`, `ResourceRef`, atom, and scalar
-DTOs. Recipe clones share one publication identity so cancellation removes
+DTOs. Preparing a recipe reuses its constant protocol names from private
+per-thread canonical erly Atom owners. These contain no VM-local atom index,
+identity domain, or resource; destination atom admission still happens during
+materialization. Only used names initialize, and their owners retire with the
+thread. A preparation during later thread-local destruction constructs its
+source name directly if that cache has already retired.
+Recipe clones share one publication identity so cancellation removes
 exactly the queued notification, not a value-equal sibling. An install token
 retains its label as a separate `OwnedTerm` plus only scalar metadata and typed
 sender identity. `CrossSchedSignal::Send`, inbound distribution `Send`, `RegSend`, and `AliasSend`, and native pid or registered

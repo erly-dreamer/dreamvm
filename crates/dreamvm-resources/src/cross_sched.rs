@@ -480,27 +480,21 @@ pub enum OwnedMessageBuildRecipe {
     },
 }
 
-// Private experiment: normal builds still construct each source atom.
+// Source protocol names contain no VM-local indices or destination authority.
+// Keep backing local to each preparing thread to avoid a shared clone counter.
 mod native_recipe_atoms {
     macro_rules! define_atom {
         ($name:ident, $bytes:literal) => {
             pub(super) fn $name() -> erly_symbols::Atom {
-                #[cfg(test)]
-                {
-                    std::thread_local! {
-                        static VALUE: erly_symbols::Atom =
-                            super::OwnedMessageBuildRecipe::atom($bytes);
-                    }
-                    VALUE.try_with(Clone::clone).unwrap_or_else(|_| {
-                        // A caller's earlier TLS destructor may prepare after
-                        // this cache has already been retired.
-                        super::OwnedMessageBuildRecipe::atom($bytes)
-                    })
+                std::thread_local! {
+                    static VALUE: erly_symbols::Atom =
+                        super::OwnedMessageBuildRecipe::atom($bytes);
                 }
-                #[cfg(not(test))]
-                {
+                VALUE.try_with(Clone::clone).unwrap_or_else(|_| {
+                    // A caller's earlier TLS destructor may prepare after
+                    // this cache has already been retired.
                     super::OwnedMessageBuildRecipe::atom($bytes)
-                }
+                })
             }
         };
     }

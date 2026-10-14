@@ -1,4 +1,4 @@
-//! Actual populated native-message recipe preparation, without destination admission.
+//! Populated native recipe preparation and canonical heap-publication controls.
 use super::*;
 use crate::Resource;
 use dreamvm_term::VmIdentityDomain;
