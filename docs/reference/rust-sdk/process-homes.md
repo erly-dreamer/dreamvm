@@ -126,14 +126,15 @@ Admission errors leave the original context available; `Resources` reports that 
 not admit the call. The native home stays on its original scheduler while the
 applied function runs.
 
-Dropping a dispatched apply terminates the process and closes its execution
-context. Later sends, receives and lifecycle effects from that context refuse;
-a completed apply disarms this cancellation policy. Node-level eval remains an
+After dispatch, dropping the apply future before it returns terminates the
+process and closes its execution context, including when a result was published
+concurrently. Later sends, receives and lifecycle effects from that context
+refuse. Returning a result disarms cancellation. Node-level eval remains an
 explicit isolated operation with a separate process.
 
 If the body performs initialization before its first receive, call
-`ctx.ready()` when initialization succeeds. Otherwise the first receive
-acknowledges readiness.
+`ctx.ready()` when initialization succeeds. Otherwise the first receive or
+apply acknowledges readiness.
 
 By default each `Vm` owns a Tokio runtime. A Tokio application can lend its
 current runtime with `VmConfig::tokio_handle`; the application must keep

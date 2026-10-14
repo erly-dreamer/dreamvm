@@ -87,7 +87,7 @@ pub(crate) type FiberBody =
 
 /// The initialization acknowledgement a tier body sends its spawner.
 pub(crate) enum InitAck {
-    /// Init succeeded: the body reached its first `recv` / called `ready` /
+    /// Init succeeded: the body reached its first receive or apply, called `ready`, or
     /// completed. The spawner returns the pid.
     Ready,
     /// The body raised (or panicked) BEFORE acking init: a typed init failure,
@@ -1656,9 +1656,10 @@ impl AsyncCtx {
     ///
     /// # Cancellation
     ///
-    /// Dropping a dispatched apply terminates this process and closes its
-    /// context. Later context operations cannot resume another native receive
-    /// while the BEAM child is active. A completed operation disarms cancellation.
+    /// After dispatch, dropping this future before it returns terminates the
+    /// process and closes its context, including when a result was published
+    /// concurrently. Later context operations refuse. Returning a result
+    /// disarms cancellation.
     #[cfg(feature = "beam")]
     pub async fn apply(
         &mut self,
