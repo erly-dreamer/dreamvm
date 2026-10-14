@@ -27,6 +27,10 @@ const CONTINUE: u32 = 0;
 const TERMINAL: u32 = 1;
 const PROTOCOL_FAILURE: u32 = u32::MAX;
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep the selected invocation outcome inline without allocating during owner handoff"
+)]
 pub(crate) enum PreparedEffectLoopEntry {
     Refused,
     Entered(PreparedEffectLoopInvocationResult),

@@ -290,9 +290,9 @@ impl PreparedEffectLoopDraft {
                     || target.function() != "add"
                     || target.arity() != 3
                     || !bifs.is_selected_counters_add(bif)
-                    || !bifs
+                    || bifs
                         .selected_nonreplayable_fixed_return_atom(bif)
-                        .is_some_and(|atom| atom.as_str() == "ok")
+                        .is_none_or(|atom| atom.as_str() != "ok")
                 {
                     return Err(PreparedEffectLoopError::SelectedBif);
                 }

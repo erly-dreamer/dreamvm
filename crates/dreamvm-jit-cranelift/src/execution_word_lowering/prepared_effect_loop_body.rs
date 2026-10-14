@@ -641,6 +641,10 @@ fn emit_source_charge(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the source receipt fields explicit beside the generated generation guard"
+)]
 fn emit_generation_guard(
     builder: &mut FunctionBuilder<'_>,
     runtime: Value,
@@ -705,6 +709,10 @@ fn emit_generation_guard(
     builder.switch_to_block(continue_block);
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep source allocation operands and control-flow targets explicit during lowering"
+)]
 fn emit_allocate(
     builder: &mut FunctionBuilder<'_>,
     frame: Value,
@@ -792,6 +800,10 @@ fn emit_allocate(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep validated IR operands, source receipt and generated control-flow targets separate"
+)]
 fn emit_small_decrement(
     builder: &mut FunctionBuilder<'_>,
     frame: Value,
@@ -860,6 +872,10 @@ fn emit_small_decrement(
     )
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep both guard targets and the paid source receipt explicit during lowering"
+)]
 fn branch_guard(
     builder: &mut FunctionBuilder<'_>,
     succeeds: Value,
@@ -921,6 +937,10 @@ fn target_or_exit_block(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep successor binding and retirement receipt fields explicit during lowering"
+)]
 fn emit_target_or_retire(
     builder: &mut FunctionBuilder<'_>,
     target: Option<PreparedEffectLoopTarget>,
@@ -953,6 +973,10 @@ fn emit_target_or_retire(
     Ok(())
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "publish the explicit ABI receipt fields before entering the shared callout gateway"
+)]
 fn request_callout(
     builder: &mut FunctionBuilder<'_>,
     frame: Value,

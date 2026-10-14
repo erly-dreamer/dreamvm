@@ -88688,80 +88688,81 @@ mod tests {
         );
         let mut reservation_requests = Vec::new();
         let mut rejected_pair = false;
-        let mut allow_root_reservation = |slots| {
-            reservation_requests.push(slots);
-            if slots == 2 && !rejected_pair {
-                rejected_pair = true;
-                false
-            } else {
-                true
-            }
-        };
         let mut equal = false;
-        heap.with_term_scope(|mut scope| {
-            let mut calls = 0_usize;
-            loop {
-                calls += 1;
-                assert!(
-                    calls <= 128,
-                    "root-bank comparison did not make bounded progress"
-                );
-                let step = start_pair(
-                    &mut scope,
-                    lease,
-                    &mut process,
-                    left_id,
-                    right_id,
-                    &mut allow_root_reservation,
-                )
-                .unwrap();
-                match step.progress {
-                    Progress::Pending { .. } => {}
-                    Progress::NeedPairCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair(
-                            super::YieldingSemanticPairReservation::Pair,
-                        )
-                        .unwrap(),
-                    Progress::NeedHashCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair(
-                            super::YieldingSemanticPairReservation::Hash,
-                        )
-                        .unwrap(),
-                    Progress::NeedBindingCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair(
-                            super::YieldingSemanticPairReservation::Binding,
-                        )
-                        .unwrap(),
-                    Progress::NeedResidentIdentityCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair(
-                            super::YieldingSemanticPairReservation::ResidentIdentity,
-                        )
-                        .unwrap(),
-                    Progress::NeedHybridScheduleCapacity { .. } => process
-                        .reserve_resident_yielding_semantic_pair(
-                            super::YieldingSemanticPairReservation::Schedule,
-                        )
-                        .unwrap(),
-                    Progress::RetireDuplicateResidentRoot {
-                        duplicate_role,
-                        canonical_role,
-                        ..
-                    } => process
-                        .retire_resident_yielding_semantic_pair_duplicate_root(
+        {
+            let mut allow_root_reservation = |slots| {
+                reservation_requests.push(slots);
+                if slots == 2 && !rejected_pair {
+                    rejected_pair = true;
+                    false
+                } else {
+                    true
+                }
+            };
+            heap.with_term_scope(|mut scope| {
+                let mut calls = 0_usize;
+                loop {
+                    calls += 1;
+                    assert!(
+                        calls <= 128,
+                        "root-bank comparison did not make bounded progress"
+                    );
+                    let step = start_pair(
+                        &mut scope,
+                        lease,
+                        &mut process,
+                        left_id,
+                        right_id,
+                        &mut allow_root_reservation,
+                    )
+                    .unwrap();
+                    match step.progress {
+                        Progress::Pending { .. } => {}
+                        Progress::NeedPairCapacity { .. } => process
+                            .reserve_resident_yielding_semantic_pair(
+                                super::YieldingSemanticPairReservation::Pair,
+                            )
+                            .unwrap(),
+                        Progress::NeedHashCapacity { .. } => process
+                            .reserve_resident_yielding_semantic_pair(
+                                super::YieldingSemanticPairReservation::Hash,
+                            )
+                            .unwrap(),
+                        Progress::NeedBindingCapacity { .. } => process
+                            .reserve_resident_yielding_semantic_pair(
+                                super::YieldingSemanticPairReservation::Binding,
+                            )
+                            .unwrap(),
+                        Progress::NeedResidentIdentityCapacity { .. } => process
+                            .reserve_resident_yielding_semantic_pair(
+                                super::YieldingSemanticPairReservation::ResidentIdentity,
+                            )
+                            .unwrap(),
+                        Progress::NeedHybridScheduleCapacity { .. } => process
+                            .reserve_resident_yielding_semantic_pair(
+                                super::YieldingSemanticPairReservation::Schedule,
+                            )
+                            .unwrap(),
+                        Progress::RetireDuplicateResidentRoot {
                             duplicate_role,
                             canonical_role,
-                        )
-                        .unwrap(),
-                    Progress::Ready { equal: result, .. } => {
-                        equal = result;
-                        break;
+                            ..
+                        } => process
+                            .retire_resident_yielding_semantic_pair_duplicate_root(
+                                duplicate_role,
+                                canonical_role,
+                            )
+                            .unwrap(),
+                        Progress::Ready { equal: result, .. } => {
+                            equal = result;
+                            break;
+                        }
+                        other => panic!("root bank handles descendant needs internally: {other:?}"),
                     }
-                    other => panic!("root bank handles descendant needs internally: {other:?}"),
                 }
-            }
-            process.finish_resident_yielding_semantic_pair().unwrap();
-        });
-        drop(allow_root_reservation);
+                process.finish_resident_yielding_semantic_pair().unwrap();
+            });
+        }
         assert!(equal, "the complete root-bank comparison is equal");
         assert!(rejected_pair, "the pair capacity refusal was injected");
         assert!(

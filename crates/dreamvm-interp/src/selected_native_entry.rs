@@ -576,6 +576,10 @@ fn prepared_effect_loop_immediate_word<P: SchedulingPolicy>(
 }
 
 #[cfg(feature = "prepared-effect-loop-jit")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "validate the current and target source against the original slot and paid receipt"
+)]
 fn prepare_prepared_effect_loop_materialization<P: SchedulingPolicy>(
     process: &mut ProcessImpl<P>,
     terms: &dreamvm_process::ProcessTermContext<'_>,
@@ -966,11 +970,11 @@ impl<'loan, 'dispatch, 'heap, P: SchedulingPolicy>
                 .dispatcher
                 .bif_table
                 .is_selected_counters_add(expected_bif)
-            || !self
+            || self
                 .dispatcher
                 .bif_table
                 .selected_nonreplayable_fixed_return_atom(expected_bif)
-                .is_some_and(|atom| atom.as_str() == "ok")
+                .is_none_or(|atom| atom.as_str() != "ok")
         {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
@@ -1527,6 +1531,11 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     }
 
     /// Capture the original scalar entry, frame, and capacity facts.
+    ///
+    /// # Errors
+    ///
+    /// Refuse stale owner or source state, a missing scalar argument, or
+    /// incompatible frame and capacity facts.
     pub fn entry_receipt(
         &mut self,
     ) -> Result<NativePreparedEffectLoopEntryReceipt, NativeLocalCallEntryRefusal> {
@@ -1607,6 +1616,11 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     }
 
     /// Capture immutable young-capacity facts from the original slot.
+    ///
+    /// # Errors
+    ///
+    /// Refuse stale invocation state, incompatible source or frame facts,
+    /// or unavailable young-capacity accounting.
     pub fn capacity_snapshot(
         &mut self,
     ) -> Result<dreamvm_term::YoungCapacitySnapshot, NativeLocalCallEntryRefusal> {
@@ -1661,6 +1675,15 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
     }
 
     /// Publish one exact paid source into the original Dispatcher.
+    ///
+    /// # Errors
+    ///
+    /// Refuse a stale invocation, an invalid source receipt, or mismatched
+    /// instruction cost, owner, frame, or reduction state.
+    ///
+    /// # Panics
+    ///
+    /// Panic if the validated active owner disappears during publication.
     pub fn publish_source(
         &mut self,
         receipt: NativePreparedEffectLoopSourceReceipt,

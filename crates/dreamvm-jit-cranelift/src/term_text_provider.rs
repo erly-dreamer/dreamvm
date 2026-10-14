@@ -38,6 +38,7 @@ pub(crate) struct EmittedTermTextArtifact {
     pub(crate) packet: TermControlPlan,
 }
 impl PreparedTermTextArtifactBuild {
+    #[cfg(feature = "scoped-term-control-jit")]
     pub(crate) fn entry_shape(&self) -> (usize, u32) {
         let plan = self.draft.plan();
         (
