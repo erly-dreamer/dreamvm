@@ -15,6 +15,40 @@ fn publish(sender: &Sender<u64>, first: u64, depth: u64, prepared: bool) {
     }
 }
 
+fn consume(
+    receiver: &Receiver<u64>,
+    first: u64,
+    depth: u64,
+    refusal: bool,
+    concurrent: bool,
+) -> u64 {
+    let mut digest = 0;
+    for expected in first..first + depth {
+        let value = loop {
+            if let Some(value) = black_box(receiver).take_front() {
+                break value;
+            }
+            assert!(concurrent, "preloaded work retains the next head");
+            std::hint::spin_loop();
+        };
+        assert_eq!(value, expected);
+        if refusal {
+            receiver.restore_front(value);
+            assert_eq!(receiver.take_front(), Some(expected));
+        }
+        digest += value;
+    }
+    digest
+}
+
+fn pin(cpu: usize) {
+    assert!(cpu < rustix::thread::CpuSet::MAX_CPU);
+    let mut set = rustix::thread::CpuSet::new();
+    set.set(cpu);
+    rustix::thread::sched_setaffinity(None, &set).unwrap();
+    assert!(rustix::thread::sched_getaffinity(None).unwrap().is_set(cpu));
+}
+
 #[test]
 #[ignore = "fixed-work release channel head withdrawal"]
 fn fixed_work() {
@@ -36,12 +70,21 @@ fn fixed_work() {
         .split(',')
         .map(|s| s.parse().unwrap())
         .collect();
+    let concurrent = matches!(kind.as_str(), "worker" | "worker-refusal");
     assert!(depth > 0 && rounds > 0 && matches!(threads, 1 | 4));
-    assert_eq!(cpus.len(), threads);
+    assert_eq!(cpus.len(), if concurrent { 2 * threads } else { threads });
+    assert!(
+        cpus.iter()
+            .enumerate()
+            .all(|(index, cpu)| !cpus[..index].contains(cpu))
+    );
     assert!(matches!(
         kind.as_str(),
-        "ordinary" | "prepared" | "refusal" | "drain"
+        "ordinary" | "prepared" | "refusal" | "drain" | "worker" | "worker-refusal"
     ));
+    let entries = depth.checked_mul(rounds).unwrap();
+    let expected_digest = entries.checked_mul(entries - 1).unwrap() / 2;
+    let total_digest = expected_digest.checked_mul(threads as u64).unwrap();
     let start = Barrier::new(threads);
     std::thread::scope(|scope| {
         let mut workers = Vec::new();
@@ -50,43 +93,63 @@ fn fixed_work() {
             let kind = &kind;
             let cpus = &cpus;
             workers.push(scope.spawn(move || {
-                let mut set = rustix::thread::CpuSet::new();
-                set.set(cpus[index]);
-                rustix::thread::sched_setaffinity(None, &set).unwrap();
+                pin(cpus[index]);
                 let (sender, receiver) = Channel::new();
                 start.wait();
-                let mut digest = 0u64;
-                for round in 0..rounds {
-                    let first = round * depth;
-                    publish(&sender, first, depth, kind == "prepared");
-                    if kind == "drain" {
-                        let mut drain = receiver.drain_owned();
-                        for expected in first..first + depth {
-                            let value = drain.next().unwrap();
-                            assert_eq!(value, expected);
-                            digest = digest.wrapping_add(value);
-                        }
-                        assert!(drain.next().is_none());
-                    } else {
-                        for expected in first..first + depth {
-                            let value = black_box(&receiver).take_front().unwrap();
-                            assert_eq!(value, expected);
-                            if kind == "refusal" {
-                                receiver.restore_front(value);
-                                assert_eq!(receiver.take_front(), Some(expected));
+                let mut digest = 0;
+                if concurrent {
+                    let ready = Barrier::new(2);
+                    let done = Barrier::new(2);
+                    std::thread::scope(|publishers| {
+                        let ready = &ready;
+                        let done = &done;
+                        let sender = &sender;
+                        publishers.spawn(move || {
+                            pin(cpus[threads + index]);
+                            for round in 0..rounds {
+                                ready.wait();
+                                publish(sender, round * depth, depth, kind == "worker-refusal");
+                                done.wait();
                             }
-                            digest = digest.wrapping_add(value);
+                        });
+                        for round in 0..rounds {
+                            ready.wait();
+                            digest += consume(
+                                &receiver,
+                                round * depth,
+                                depth,
+                                kind == "worker-refusal",
+                                true,
+                            );
+                            done.wait();
+                            assert!(receiver.is_empty());
                         }
+                    });
+                } else {
+                    for round in 0..rounds {
+                        let first = round * depth;
+                        publish(&sender, first, depth, kind == "prepared");
+                        if kind == "drain" {
+                            let mut drain = receiver.drain_owned();
+                            for expected in first..first + depth {
+                                let value = drain.next().unwrap();
+                                assert_eq!(value, expected);
+                                digest += value;
+                            }
+                            assert!(drain.next().is_none());
+                        } else {
+                            digest += consume(&receiver, first, depth, kind == "refusal", false);
+                        }
+                        assert!(receiver.is_empty());
+                        assert!(receiver.take_front().is_none());
                     }
-                    assert!(receiver.is_empty());
-                    assert!(receiver.take_front().is_none());
                 }
-                let entries = depth * rounds;
-                assert_eq!(digest, entries.wrapping_mul(entries - 1) / 2);
+                assert_eq!(digest, expected_digest);
                 digest
             }));
         }
         let digest: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+        assert_eq!(digest, total_digest);
         println!(
             "kind={kind} depth={depth} rounds={rounds} threads={threads} work_digest={digest}"
         );
