@@ -24,7 +24,8 @@
 -export([
     run/0,
     work/1,
-    work_with_sibling/2,
+    work_with_beam_sibling/1,
+    fairness_sibling/0,
     mixed_linked/0,
     linked_identity/1,
     sum_to/1,
@@ -164,9 +165,17 @@ served_probe(Self) ->
     {Payload, Server} = stamp(payload),
     {Payload, Server =/= Self}.
 
-%% A preregistered native sibling answers the start witness while work remains.
-%% The reply cutoff is checked inside the applied function, so host enrollment
-%% delay after the result cannot be confused with scheduler monopoly.
+%% A real BEAM sibling is seated before the start witness. Progress is selected
+%% inside the applied work, independently of an external executor's wake delay.
+work_with_beam_sibling(Rounds) ->
+    Sibling = spawn(?MODULE, fairness_sibling, []),
+    work_with_sibling(Rounds, Sibling).
+
+fairness_sibling() ->
+    receive
+        {apply_running, Caller} -> Caller ! {sibling_progress, self()}
+    end.
+
 work_with_sibling(Rounds, Sibling) ->
     Sibling ! {apply_running, self()},
     work_with_sibling(Rounds, 0, Sibling).

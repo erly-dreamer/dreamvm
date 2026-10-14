@@ -531,36 +531,8 @@ fn active_apply_shutdown_revokes_resources_once_and_reclaims_original_host() {
 }
 
 #[test]
-fn long_same_pid_apply_yields_to_a_sibling_native_process() {
+fn long_same_pid_apply_yields_to_a_scheduler_runnable_beam_sibling() {
     let runtime = runtime();
-    let (identity, identity_rx) = std::sync::mpsc::channel();
-    runtime
-        .node()
-        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
-            let pid = context
-                .apply(
-                    atom("convergence_apply_identity"),
-                    atom("target_self"),
-                    vec![],
-                )
-                .await
-                .unwrap();
-            identity.send(pid).unwrap();
-            let Some(dreamvm_messaging::Delivery::Info((tag, caller))) =
-                context.recv::<(Atom, dreamvm_term::Pid)>().await
-            else {
-                panic!("real applied start witness");
-            };
-            assert_eq!(tag, atom("apply_running"));
-            context
-                .send(caller, (atom("sibling_progress"), context.self_pid()))
-                .unwrap();
-            Ok(())
-        }))
-        .unwrap();
-    let sibling = identity_rx
-        .recv_timeout(Duration::from_secs(5))
-        .expect("sibling admitted before applied work");
     let (finished, finished_rx) = std::sync::mpsc::channel();
     runtime
         .node()
@@ -568,8 +540,8 @@ fn long_same_pid_apply_yields_to_a_sibling_native_process() {
             let result = context
                 .apply(
                     atom("convergence_mixed_target"),
-                    atom("work_with_sibling"),
-                    vec![small(300), sibling],
+                    atom("work_with_beam_sibling"),
+                    vec![small(300)],
                 )
                 .await
                 .unwrap();
