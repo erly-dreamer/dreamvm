@@ -59,6 +59,7 @@ enum OwnedEtfFrame {
 }
 
 impl OwnedEtfFrame {
+    #[inline]
     fn append(&mut self, value: OwnedEtfValue) -> Result<(), EtfError> {
         match self {
             Self::Cons { head, tail } => {
@@ -92,6 +93,7 @@ impl OwnedEtfVisitor {
         EtfError::OwnedTermProjection { reason }
     }
 
+    #[inline]
     fn append(&mut self, value: OwnedEtfValue) -> Result<(), EtfError> {
         if let Some(frame) = self.frames.last_mut() {
             frame.append(value)
