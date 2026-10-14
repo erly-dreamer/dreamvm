@@ -587,10 +587,11 @@ pub struct NativeDiagnosticArtifactKey {
 impl NativeDiagnosticArtifactKey {
     /// Capture one validated persistent key in canonical form.
     pub fn new(key: &PersistentArtifactKey) -> Self {
+        let canonical_bytes = key.canonical_bytes();
         Self {
-            canonical_bytes: key.canonical_bytes(),
+            digest: ArtifactKeyDigest::new(Sha256::digest(&canonical_bytes).into()),
+            canonical_bytes,
             raw_beam: key.beam(),
-            digest: key.digest(),
         }
     }
 
@@ -625,10 +626,11 @@ impl NativeDiagnosticArtifactKey {
     fn decode(bytes: Vec<u8>) -> Result<Self, NativeDiagnosticError> {
         let key = PersistentArtifactKey::decode_canonical(&bytes)
             .map_err(|_| NativeDiagnosticError::InvalidArtifactKey)?;
-        if key.canonical_bytes() != bytes {
-            return Err(noncanonical("artifact key encoding"));
-        }
-        Ok(Self::new(&key))
+        Ok(Self {
+            digest: ArtifactKeyDigest::new(Sha256::digest(&bytes).into()),
+            canonical_bytes: bytes,
+            raw_beam: key.beam(),
+        })
     }
 }
 
@@ -692,16 +694,12 @@ impl NativeDiagnosticProducerIdentity {
     pub fn dimensions(&self) -> ArtifactDimensions {
         PersistentArtifactKey::decode_canonical(&self.canonical_contract)
             .expect("diagnostic producer contract is validated at construction")
-            .dimensions()
-            .clone()
+            .into_dimensions()
     }
 
     fn decode(bytes: Vec<u8>) -> Result<Self, NativeDiagnosticError> {
         let key = PersistentArtifactKey::decode_canonical(&bytes)
             .map_err(|_| NativeDiagnosticError::InvalidProducerIdentity)?;
-        if key.canonical_bytes() != bytes {
-            return Err(noncanonical("producer identity encoding"));
-        }
         Ok(Self {
             fingerprint: Fingerprint::new(Sha256::digest(&bytes).into()),
             canonical_contract: bytes,

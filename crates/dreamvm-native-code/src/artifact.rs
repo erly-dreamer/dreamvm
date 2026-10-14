@@ -699,6 +699,11 @@ impl PersistentArtifactKey {
         &self.dimensions
     }
 
+    /// Consume the key and recover its owned dimensions.
+    pub(crate) fn into_dimensions(self) -> ArtifactDimensions {
+        self.dimensions
+    }
+
     /// Encode the key in its canonical binary form.
     ///
     /// Integers use little-endian encoding. Strings and ordered collections use
@@ -1225,11 +1230,15 @@ impl<'a> Decoder<'a> {
     }
 
     fn string(&mut self, what: &'static str) -> Result<String, ArtifactKeyDecodeError> {
+        self.borrowed_string(what).map(str::to_owned)
+    }
+
+    fn borrowed_string(&mut self, what: &'static str) -> Result<&'a str, ArtifactKeyDecodeError> {
         let len = self.bounded_len(what, MAX_ARTIFACT_KEY_STRING_BYTES)?;
         let bytes = self.take(len)?;
         let value =
             std::str::from_utf8(bytes).map_err(|_| ArtifactKeyDecodeError::InvalidUtf8(what))?;
-        Ok(value.to_owned())
+        Ok(value)
     }
 
     fn string_map(
@@ -1238,15 +1247,15 @@ impl<'a> Decoder<'a> {
     ) -> Result<BTreeMap<String, String>, ArtifactKeyDecodeError> {
         let count = self.bounded_len(what, MAX_ARTIFACT_KEY_COLLECTION_ENTRIES)?;
         let mut values = BTreeMap::new();
-        let mut previous: Option<String> = None;
+        let mut previous: Option<&'a str> = None;
         for _ in 0..count {
-            let key = self.string(what)?;
-            if previous.as_ref().is_some_and(|value| value >= &key) {
+            let key = self.borrowed_string(what)?;
+            if previous.is_some_and(|value| value >= key) {
                 return Err(ArtifactKeyDecodeError::NonCanonicalOrder(what));
             }
             let value = self.string(what)?;
-            previous = Some(key.clone());
-            values.insert(key, value);
+            previous = Some(key);
+            values.insert(key.to_owned(), value);
         }
         Ok(values)
     }
@@ -1257,14 +1266,14 @@ impl<'a> Decoder<'a> {
     ) -> Result<BTreeSet<String>, ArtifactKeyDecodeError> {
         let count = self.bounded_len(what, MAX_ARTIFACT_KEY_COLLECTION_ENTRIES)?;
         let mut values = BTreeSet::new();
-        let mut previous: Option<String> = None;
+        let mut previous: Option<&'a str> = None;
         for _ in 0..count {
-            let value = self.string(what)?;
-            if previous.as_ref().is_some_and(|previous| previous >= &value) {
+            let value = self.borrowed_string(what)?;
+            if previous.is_some_and(|previous| previous >= value) {
                 return Err(ArtifactKeyDecodeError::NonCanonicalOrder(what));
             }
-            previous = Some(value.clone());
-            values.insert(value);
+            previous = Some(value);
+            values.insert(value.to_owned());
         }
         Ok(values)
     }
@@ -1275,15 +1284,15 @@ impl<'a> Decoder<'a> {
     ) -> Result<BTreeMap<String, Fingerprint>, ArtifactKeyDecodeError> {
         let count = self.bounded_len(what, MAX_ARTIFACT_KEY_COLLECTION_ENTRIES)?;
         let mut values = BTreeMap::new();
-        let mut previous: Option<String> = None;
+        let mut previous: Option<&'a str> = None;
         for _ in 0..count {
-            let key = self.string(what)?;
-            if previous.as_ref().is_some_and(|value| value >= &key) {
+            let key = self.borrowed_string(what)?;
+            if previous.is_some_and(|value| value >= key) {
                 return Err(ArtifactKeyDecodeError::NonCanonicalOrder(what));
             }
             let value = Fingerprint::new(self.array()?);
-            previous = Some(key.clone());
-            values.insert(key, value);
+            previous = Some(key);
+            values.insert(key.to_owned(), value);
         }
         Ok(values)
     }

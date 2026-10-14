@@ -1,7 +1,7 @@
 //! Deterministic manifest for one exact per-module native object.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::fmt::{self, Write};
 
 use sha2::{Digest, Sha256};
 
@@ -247,11 +247,11 @@ impl ArtifactMaterial {
             push_hex_byte(&mut name, byte);
         }
         name.push_str("_e");
-        name.push_str(&format!("{:08x}", owner.entry_label()));
+        write!(name, "{:08x}", owner.entry_label()).expect("writing to String cannot fail");
         name.push_str("_r");
         push_hex_byte(&mut name, owner.role().code());
         name.push_str("_o");
-        name.push_str(&format!("{ordinal:08x}"));
+        write!(name, "{ordinal:08x}").expect("writing to String cannot fail");
         name.push_str("_k");
         push_hex_byte(&mut name, self.kind as u8);
         name
@@ -843,11 +843,13 @@ impl ArtifactManifest {
             }
         }
 
-        let mut rejected = BTreeSet::new();
+        // Construction sorts these labels; decoding checks their strict order.
+        let mut previous_rejected = None;
         for &entry in &self.rejected_entries {
-            if !rejected.insert(entry) {
+            if previous_rejected == Some(entry) {
                 return Err(ArtifactManifestError::DuplicateRejectedEntry { entry });
             }
+            previous_rejected = Some(entry);
             if self
                 .definitions
                 .iter()
