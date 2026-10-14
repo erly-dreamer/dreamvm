@@ -4742,3 +4742,7 @@ mod poisoning_tests {
         assert_eq!(overrides.get(&pid), None);
     }
 }
+
+#[cfg(all(test, target_os = "linux", not(loom)))]
+#[path = "cross_sched_head_perf.rs"]
+mod head_perf;
