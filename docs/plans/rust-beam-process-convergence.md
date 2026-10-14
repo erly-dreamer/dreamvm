@@ -142,6 +142,35 @@ and failures under the actual calling pid. Close group-leader inheritance,
 supervision ancestry, init acknowledgement, crash reports, and restart through
 real hosted-service and application consumers.
 
+### Caller-owned calls and registry resolution
+
+The next useful consumer is a typed service call from an active native home,
+including a `via` destination whose `whereis_name/1` observes the caller's pid
+and dictionary. Start with a serialized service callback and the same async or
+thread operation. Keep the public Node API's isolated evaluation distinct.
+
+Seat typed request and registry-name recipes through the existing apply import
+under the original process scope. Reuse the ordinary loaded `gen` call path and
+registry MFA dispatch rather than a Rust resolver or helper pid. Existing
+owned-term MFA and fun arguments retain their current path. The scheduler owns
+bounded recipe preparation, root admission and refusal; homes own exclusive
+waiting and the service's one-shot state and reply continuation.
+
+The decisive consumer laws are:
+
+- registry callbacks report the original caller pid and retain its dictionary;
+- the original call uses its ordinary reply alias and monitor, with exact
+  `DOWN`, timeout and late-reply behavior;
+- queued service callbacks remain serialized while call or resolution waits;
+- moving GC preserves typed request values and complex registry names;
+- missing code, missing names and admission refusal preserve the live caller
+  when ordinary semantics allow it, while cancellation closes that caller;
+- native-only execution refuses the operation without inventing BEAM backing.
+
+Qualify one actual hosted call and resolver together before extending every
+home. Keep initial loaded-target policy explicit; code autoload and reusable
+external process scopes remain separate consumer cuts.
+
 ### Funs, nesting, and generation lifetime
 
 Extend existing local/external fun semantics to native apply. Exercise captured
