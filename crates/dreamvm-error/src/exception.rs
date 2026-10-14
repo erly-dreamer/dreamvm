@@ -660,6 +660,10 @@ impl ResidentExceptionInstallMetadata {
     /// `EXF_ARGLIST` flag for both `error/2` and `error/3`. A valid `error/3`
     /// option adds the map as a separate top-frame extended-info role.
     ///
+    /// A validated dynamic tail-call entry omits its discarded caller frame.
+    /// Direct raise BIF calls retain that frame. The caller supplies this
+    /// distinction from the original instruction, before role publication.
+    ///
     /// # Panics
     ///
     /// Panics if argument or error-info roles are requested without an argument list,
@@ -670,6 +674,7 @@ impl ResidentExceptionInstallMetadata {
         has_arglist: bool,
         top_frame_args: bool,
         error_info: bool,
+        omit_raise_site_frame: bool,
     ) -> Self {
         assert!(has_arglist || !top_frame_args && !error_info);
         assert!(class == Class::Error || !has_arglist && !error_info);
@@ -683,6 +688,7 @@ impl ResidentExceptionInstallMetadata {
         metadata.layout =
             OwnedExceptionTermLayout::new(top_frame_args, false, false, false, error_info, false)
                 .expect("a caller-frame exception layout cannot conflict");
+        metadata.omit_raise_site_frame = omit_raise_site_frame;
         metadata
     }
 

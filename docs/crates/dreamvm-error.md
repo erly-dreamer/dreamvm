@@ -41,6 +41,9 @@ single `Value` role is checked before installation, so `error/1`, `throw/1`,
 `exit/1`, and value-only `error/2,3` retain their OTP class and flag metadata
 without a fallible one-element tuple build. Raises with displayed Args or
 EEP-54 information still use the multi-role installation transaction.
+Accepted dynamic tail calls omit the discarded raise-site frame; direct
+raise BIF calls retain it. The original retained instruction supplies this
+distinction before metadata installation, independent of the frame name.
 
 The crypto private-NIF schema retains the structured raw reason and exact
 original argument frame. The same four-role installation serves stateless

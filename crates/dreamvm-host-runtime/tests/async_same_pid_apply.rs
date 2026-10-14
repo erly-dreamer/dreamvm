@@ -173,7 +173,7 @@ fn async_caught_apply_preserves_exception_class_reason_stack_and_live_parent() {
                     dreamvm_etf::owned_to_etf(reason).unwrap(),
                     erly_etf::Term::Atom(atom(reason_name))
                 );
-                assert!(!stacktrace.is_portable_nil());
+                assert_stack_top(stacktrace, "convergence_apply_exception", function, 0);
                 let result = context
                     .apply(
                         atom("convergence_apply_identity"),
@@ -704,17 +704,17 @@ fn async_fun_apply_preserves_captured_roots_after_original_heap_collection() {
         .expect("captured and external funs resume original Rust body");
 }
 
-fn assert_native_fun_entry_frame(stacktrace: dreamvm_term::OwnedTerm) {
+fn assert_stack_top(stacktrace: dreamvm_term::OwnedTerm, module: &str, function: &str, arity: u8) {
     let stack = dreamvm_etf::owned_to_etf(stacktrace).unwrap();
-    let erly_etf::Term::List { elements, .. } = stack else {
+    let erly_etf::Term::List { elements, .. } = &stack else {
         panic!("stack list")
     };
     let erly_etf::Term::Tuple(frame) = &elements[0] else {
         panic!("frame tuple")
     };
-    assert_eq!(frame[0], erly_etf::Term::Atom(atom("dreamvm_native_apply")));
-    assert_eq!(frame[1], erly_etf::Term::Atom(atom("apply")));
-    assert_eq!(frame[2], erly_etf::Term::SmallInteger(2));
+    assert_eq!(frame[0], erly_etf::Term::Atom(atom(module)));
+    assert_eq!(frame[1], erly_etf::Term::Atom(atom(function)));
+    assert_eq!(frame[2], erly_etf::Term::SmallInteger(arity));
 }
 
 #[test]
@@ -729,7 +729,7 @@ fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
         assert_eq!(class, atom("error"));
         assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Tuple(vec![
             erly_etf::Term::Atom(atom("badfun")), erly_etf::Term::Atom(atom("not_a_fun"))]));
-        assert_native_fun_entry_frame(stacktrace);
+        assert_stack_top(stacktrace, "dreamvm_native_apply", "apply", 2);
         let fun = context.apply(atom("convergence_apply_identity"), atom("external_fun"), vec![]).await.unwrap();
         let failure = context.apply_fun_caught(fun, vec![small(17)]).await.unwrap_err();
         let dreamvm_host_runtime::ProcessApplyError::Exception {class, reason, stacktrace} = failure else {
@@ -743,13 +743,13 @@ fn async_fun_apply_catches_badfun_and_badarity_without_retiring_its_caller() {
         assert!(matches!(&details[0], erly_etf::Term::Export(export)
             if export.module == atom("convergence_apply_identity") && export.function == atom("target_self") && export.arity == 0));
         assert_eq!(details[1], erly_etf::Term::List { elements: vec![erly_etf::Term::SmallInteger(17)], tail: Box::new(erly_etf::Term::Nil) });
-        assert_native_fun_entry_frame(stacktrace);
+        assert_stack_top(stacktrace, "dreamvm_native_apply", "apply", 2);
         let fun = context.apply(atom("convergence_apply_identity"), atom("error_fun"), vec![]).await.unwrap();
         let failure = context.apply_fun_caught(fun, vec![name("bridge_boom")]).await.unwrap_err();
         let dreamvm_host_runtime::ProcessApplyError::Exception {reason, stacktrace, ..} = failure else {panic!("accepted callee error")};
         assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Atom(atom("bridge_boom")));
         let stack = dreamvm_etf::owned_to_etf(stacktrace).unwrap();
-        if let erly_etf::Term::List {elements, ..} = stack {
+        if let erly_etf::Term::List {elements, ..} = &stack {
             assert!(elements.iter().all(|frame| !matches!(frame, erly_etf::Term::Tuple(fields)
                 if fields[0] == erly_etf::Term::Atom(atom("dreamvm_native_apply")))));
         } else {assert_eq!(stack, erly_etf::Term::Nil);}

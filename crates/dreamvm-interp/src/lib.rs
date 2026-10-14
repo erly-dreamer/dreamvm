@@ -7738,6 +7738,31 @@ impl ResidentStatelessBifRequest {
         self.site
     }
 
+    /// Whether an accepted user raise follows a dynamic tail-call entry.
+    ///
+    /// The retained real opcode owns this distinction. Direct error/1 calls
+    /// retain their raise-site frame, while apply and call_fun tail entries
+    /// have discarded the caller before the selected function executes.
+    #[must_use]
+    pub fn user_raise_omits_caller(&self) -> bool {
+        if !self.tail {
+            return false;
+        }
+        match self.owner.module().instructions.get(self.resume_ip) {
+            Some(
+                Instruction::ApplyLast { .. }
+                | Instruction::CallFunLast { .. }
+                | Instruction::CallFun2Last { .. },
+            ) => true,
+            Some(Instruction::CallExtOnly { dest, .. }) => {
+                self.owner.atom(dest.module).atom().as_str() == "erlang"
+                    && self.owner.atom(dest.function).atom().as_str() == "apply"
+                    && matches!(dest.arity, 2 | 3)
+            }
+            _ => false,
+        }
+    }
+
     /// Exact stateless target selected by the interpreter route.
     #[must_use]
     pub const fn target(&self) -> ResidentBifTarget {

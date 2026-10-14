@@ -38944,6 +38944,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             has_arglist,
                             has_top_args,
                             has_error_info,
+                            request.user_raise_omits_caller(),
                         );
                         if !has_top_args && !has_error_info {
                             return task.interp.finish_resident_stateless_bif_user_raise_value(
