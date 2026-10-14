@@ -83483,6 +83483,115 @@ mod tests {
     }
 
     #[test]
+    fn live_equivalent_equality_keeps_map_keys_exact_across_shared_roles() {
+        let domain = Domain::new();
+        let small = ExecutionWord::small(1).unwrap();
+        let flat = |key, value| {
+            Some(ResidentDescriptorInput::FlatMap(
+                ResidentFlatMapDescriptor::new(
+                    1,
+                    FlatMapPhysicalOrder::CanonicalAtBuild,
+                    vec![key, value].into_boxed_slice(),
+                )
+                .unwrap(),
+            ))
+        };
+        let mut young = FreshDirectInput::empty();
+        let left_tuple = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(external_word(2)),
+                ObjectStorageWord::execution(external_word(5)),
+            ],
+        );
+        let right_tuple = append_direct_object(
+            &mut young,
+            [
+                ObjectStorageWord::header(ObjectKind::Tuple, 2).unwrap(),
+                ObjectStorageWord::execution(external_word(4)),
+                ObjectStorageWord::execution(external_word(6)),
+            ],
+        );
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young,
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![
+                    Some(float(1.0)),
+                    flat(small, small),
+                    flat(external_word(1), external_word(1)),
+                    flat(small, external_word(1)),
+                    flat(external_word(2), small),
+                    flat(external_word(4), small),
+                ]
+                .into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 6,
+            },
+        )
+        .unwrap();
+        for (left, right, expected) in [(2, 3, false), (2, 4, true), (5, 6, false)] {
+            owner
+                .with_owner_term_ref_pair(
+                    external_word(left),
+                    external_word(right),
+                    |left, right| {
+                        assert_eq!(left.equivalent_equal(&right).unwrap(), expected);
+                    },
+                )
+                .unwrap();
+        }
+        // The same map pair is first compared as a loose value, then an exact key.
+        let left = owner
+            .direct_execution_word_for_test(DirectSpace::Young, left_tuple, DirectKind::Boxed)
+            .unwrap();
+        let right = owner
+            .direct_execution_word_for_test(DirectSpace::Young, right_tuple, DirectKind::Boxed)
+            .unwrap();
+        owner
+            .with_owner_term_ref_pair(left, right, |left, right| {
+                assert!(!left.equivalent_equal(&right).unwrap());
+            })
+            .unwrap();
+        owner.close();
+    }
+
+    #[test]
+    fn live_equivalent_equality_does_not_round_small_integers_to_float() {
+        let domain = Domain::new();
+        let owner = RegionSetOwner::build(
+            &domain.lease,
+            FreshB5Input {
+                young: FreshDirectInput::empty(),
+                old: FreshDirectInput::empty(),
+                resident_descriptors: vec![Some(float(9_007_199_254_740_992.0))].into_boxed_slice(),
+                hamt_descriptors: Box::new([]),
+                descriptor_capacity: 1,
+            },
+        )
+        .unwrap();
+        for (integer, expected) in [
+            (9_007_199_254_740_992, true),
+            (9_007_199_254_740_993, false),
+        ] {
+            owner
+                .with_owner_term_ref_pair(
+                    ExecutionWord::small(integer).unwrap(),
+                    external_word(1),
+                    |left, right| {
+                        assert_eq!(left.equivalent_equal(&right).unwrap(), expected);
+                        assert_eq!(right.equivalent_equal(&left).unwrap(), expected);
+                        assert!(!left.exact_equal(&right).unwrap());
+                    },
+                )
+                .unwrap();
+        }
+        owner.close();
+    }
+
+    #[test]
     fn live_semantic_source_preserves_numeric_relations_and_hamt_hash_parity() {
         let domain = Domain::new();
         let build_owner = RegionSetOwner::build;
