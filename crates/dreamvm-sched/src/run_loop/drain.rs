@@ -8485,8 +8485,7 @@ impl Scheduler {
     ) {
         let dreamvm_node_substrate::ProcessApplyRequest {
             generation,
-            module,
-            function,
+            target,
             arguments,
             caught,
             ack,
@@ -8495,9 +8494,20 @@ impl Scheduler {
             ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Closed));
             return;
         }
-        let Some(arity) = u32::try_from(arguments.len()).ok() else {
-            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Arguments));
-            return;
+        let (module, function, arity, fun) = match target {
+            dreamvm_node_substrate::ProcessApplyTarget::Mfa { module, function } => {
+                let Some(arity) = u32::try_from(arguments.len()).ok() else {
+                    ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Arguments));
+                    return;
+                };
+                (module, function, arity, None)
+            }
+            dreamvm_node_substrate::ProcessApplyTarget::Fun(fun) => (
+                erly_symbols::Atom::known("erlang"),
+                erly_symbols::Atom::known("apply"),
+                2,
+                Some(fun),
+            ),
         };
         let module_index = AtomIndex::pack(module, 0, 0);
         let Some(activated) = self.acquire_current_dispatch_module(&module_index) else {
@@ -8516,7 +8526,13 @@ impl Scheduler {
             let _scope = accounting
                 .as_ref()
                 .map(dreamvm_alloc::AccountingContext::enter);
-            let mut interp = match self.kernel.prepare_rust_apply_interp(&pid, arguments) {
+            let prepared = match fun {
+                Some(fun) => self
+                    .kernel
+                    .prepare_rust_fun_apply_interp(&pid, fun, arguments),
+                None => self.kernel.prepare_rust_apply_interp(&pid, arguments),
+            };
+            let mut interp = match prepared {
                 Ok(interp) => interp,
                 Err(crate::process_kernel::RustApplyAdmissionFailure::Incident) => {
                     self.terminate_process_immediately(&pid, ExitReason::SystemLimit);

@@ -6,6 +6,16 @@ Compound values use the selected resumable operation with original root
 custody, work budget and per-slice receipts. No whole-graph immutable reader
 bypasses that operation, including equal packed words from distinct sources.
 
+Native fun application has one cold entry producer for ordinary `apply/2`.
+The unpublished original-heap X0 and X1 contain the fun and proper argument
+list, and the loaded `erlang:apply/2` home supplies current-function and
+exception coordinates. The producer executes no synthetic instruction and
+uses the existing dispatcher result handling for service, callable admission,
+exception, native callback, and return. A source-preserving same-entry service
+retains the root-free entry marker; accepted call or exception disposition
+consumes it. Interpreter owner flights preserve this marker with the bank.
+No second fun resolver or dormant callable-generation lease is introduced.
+
 Selected dictionary introspection shares one preparation helper between BEAM
 and native execution homes. It pins original dictionary words under the same
 heap scope and returns ordinals into the original transient pin vector. The

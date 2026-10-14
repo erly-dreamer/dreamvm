@@ -5,6 +5,15 @@ The wrapper's bytecode remains callable; native callback admission separately
 requires the exact loaded generation. A link-time declaration cannot turn a
 successful ordinary code load into a post-commit framework error.
 
+Original native fun application imports the owned fun and arguments in one
+guarded semantic build under the original RustHost root inventory. A temporary
+heap pair encloses the fun and constructed proper argument list. Both children
+project into the unpublished interpreter bank under the same exclusive lease
+before seating; no separate owner retains the pair. Original input and recipe
+retirement follows lease release under containment, and a retirement incident
+selects the original process terminal. The loaded erlang apply home is only a
+coordinate for the interpreter's existing cold apply/2 entry authority.
+
 System-monitor events borrow the current-home host-effect sender already
 captured by the original active resident drive. Emission activates the
 original ingress flag before enqueue. Ordinary slots construct no second

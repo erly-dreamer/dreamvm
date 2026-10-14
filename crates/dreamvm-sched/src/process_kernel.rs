@@ -76566,6 +76566,159 @@ impl ProcessKernel {
     }
 
     #[cfg(feature = "beam")]
+    pub(crate) fn prepare_rust_fun_apply_interp(
+        &mut self,
+        pid: &DreamPid,
+        fun: OwnedTerm,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, RustApplyAdmissionFailure> {
+        use dreamvm_gc::ProcessRegionOwnedTermTermBuildPreparationFailure as PreparationFailure;
+        use dreamvm_term::{
+            OwnedTermImportBatchPreparationRejection as OwnedFailure,
+            OwnedTermTermBuildPreparationRejection as BuildFailure,
+            RegionSetFragmentInstallRejection as InstallFailure,
+            TermBuildPlanPreparationRejection as PlanFailure,
+        };
+        let mut owned = Some(arguments);
+        let mut fun = Some(fun);
+        let mut recipe = None;
+        let transaction = (|| {
+            let arguments = owned
+                .as_mut()
+                .expect("original fun argument source remains owned");
+            let role_count = arguments
+                .len()
+                .checked_add(1)
+                .ok_or(RustApplyAdmissionFailure::Resources)?;
+            arguments
+                .try_reserve(1)
+                .map_err(|_| RustApplyAdmissionFailure::Resources)?;
+            arguments.insert(0, fun.take().expect("original fun source remains owned"));
+            recipe = Some(
+                PreparedTermBuildPlan::build(role_count, |builder, roots| {
+                    let fun =
+                        builder.existing(roots.first().ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                    let mut list = builder.nil()?;
+                    for ordinal in (1..role_count).rev() {
+                        let argument = builder.existing(roots.get(ordinal).ok_or(
+                            dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm,
+                        )?)?;
+                        list = builder.cons(argument, list)?;
+                    }
+                    let pair = builder.tuple(&[fun, list])?;
+                    builder.select_result(pair)
+                })
+                .map_err(|failure| match failure {
+                    dreamvm_term::RegionSetTermBuildRejection::Allocation
+                    | dreamvm_term::RegionSetTermBuildRejection::Capacity => {
+                        RustApplyAdmissionFailure::Resources
+                    }
+                    _ => RustApplyAdmissionFailure::Incident,
+                })?,
+            );
+            if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
+                self.release_runtime_host_gate_for_effect(pid, generation);
+            }
+            let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+                return Err(RustApplyAdmissionFailure::Closed);
+            };
+            let atoms = Arc::clone(&self.atom_table);
+            let (state, residents, native_owner) = self
+                .split_rust_host_gc_owner(pid, directory, RustHostEffectPurpose::Live)
+                .map_err(|_| RustApplyAdmissionFailure::Closed)?;
+            let Some(mut lease) = residents
+                .lease_pid(pid)
+                .map_err(|_| RustApplyAdmissionFailure::Closed)?
+            else {
+                return Err(RustApplyAdmissionFailure::Closed);
+            };
+            let term_lease = state.term_domain_lease();
+            let transaction = lease.with_rust_host_gc_scope(key, |process, mut scope, mut store_roots| {
+            process.prepare_native_process_dictionary()
+                .map_err(|_| RustApplyAdmissionFailure::Resources)?;
+            let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(
+                pid.clone(), &scope, 2).ok_or(RustApplyAdmissionFailure::Resources)?;
+            let plan = RootCountPlan::rust_host(process);
+            let authorities = RustHostResidentRootAuthorities {
+                state: state.gc_root_authorities(), store: store_roots.reborrow(),
+            };
+            let roots = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+            let inventory = RustHostRootInventory::new(roots, plan);
+            let mut zero_roots = None;
+            let installer = scope.prepare_guarded_owned_term_term_build(
+                term_lease, &mut owned, &mut recipe,
+                |atom: erly_symbols::Atom| atoms.intern(atom.as_str()),
+                |admission| {
+                    let inventory = inventory.admit(admission)?;
+                    let (roots, zero) = inventory.into_process_region_install_parts();
+                    zero_roots = Some(zero);
+                    Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                },
+            ).map_err(|failure| match failure {
+                PreparationFailure::Inventory(crate::root_inventory::RootInventoryAdmissionError::Allocation)
+                | PreparationFailure::RootScratchAllocationFailure
+                | PreparationFailure::Build(BuildFailure::OwnedTerm(OwnedFailure::Storage))
+                | PreparationFailure::Build(BuildFailure::Plan(PlanFailure::Allocation)) => RustApplyAdmissionFailure::Resources,
+                PreparationFailure::Build(BuildFailure::OwnedTerm(_)) => RustApplyAdmissionFailure::Arguments,
+                _ => RustApplyAdmissionFailure::Incident,
+            })?;
+            let commit = match installer.install_retaining_recipe() {
+                Ok((commit, source_owned, source_recipe)) => {
+                    owned = Some(source_owned);
+                    recipe = Some(source_recipe);
+                    commit
+                }
+                Err(failure) => {
+                    owned = Some(failure.owned);
+                    recipe = Some(failure.plan);
+                    return Err(if failure.failure.retirement_incident {
+                        RustApplyAdmissionFailure::Incident
+                    } else {
+                        match failure.failure.rejection {
+                            InstallFailure::Capacity | InstallFailure::YoungBinaryVHeapAccountingOverflow
+                            | InstallFailure::AllocationFailure => RustApplyAdmissionFailure::Resources,
+                            InstallFailure::DestinationVmMismatch | InstallFailure::SourceVmMismatch
+                            | InstallFailure::InvalidSource => RustApplyAdmissionFailure::Arguments,
+                            _ => RustApplyAdmissionFailure::Incident,
+                        }
+                    });
+                }
+            };
+            let (built, _, _, incident) = commit.into_parts();
+            if incident { return Err(RustApplyAdmissionFailure::Incident); }
+            let mut pair = scope.nil();
+            built.publish_into(&mut pair);
+            interp.with_selected_spawn_argument_slots(2, |outputs| {
+                for (ordinal, output) in outputs.iter_mut().enumerate() {
+                    if !scope.project_tuple_element_into(pair, ordinal, output)
+                        .map_err(|_| RustApplyAdmissionFailure::Incident)? {
+                        return Err(RustApplyAdmissionFailure::Incident);
+                    }
+                }
+                Ok(())
+            }).ok_or(RustApplyAdmissionFailure::Incident)??;
+            drop(zero_roots);
+            interp.prepare_native_fun_apply_entry();
+            Ok(interp)
+        }).map_err(|_| RustApplyAdmissionFailure::Closed)?;
+            lease.finish_parked();
+            transaction
+        })();
+        let recipe_incident = retire_selected_device_apply_attempt(&mut owned, &mut recipe);
+        let fun_incident = retire_selected_send_values(fun);
+        if let Some(incident) = fun_incident {
+            crate::host_attachment::retire_panic_contained(incident);
+            return Err(RustApplyAdmissionFailure::Incident);
+        }
+        if recipe_incident {
+            return Err(RustApplyAdmissionFailure::Incident);
+        }
+        transaction
+    }
+
+    #[cfg(feature = "beam")]
     pub(crate) fn enter_rust_apply(
         &mut self,
         pid: &DreamPid,
