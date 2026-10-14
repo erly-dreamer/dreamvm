@@ -31,8 +31,10 @@ boundary. An atom literal move exits before its instruction for ordinary
 literal activation.
 
 Integer source preparation shares the consumer's existing short scalar leaf
-nomination policy. A leaf that ordinary execution always declines cannot
-prevent a later eligible loop from receiving native text. Ordinary integer
+nomination policy and certain-handoff exclusion. Passthrough entries and
+leading atom-literal handoffs cannot perform native computation before
+returning to bytecode. Those entries and declined short leaves cannot prevent
+a later eligible loop from receiving native text. Ordinary integer
 requests qualify the exact function entry and arity in the existing bounded
 store. Each selected artifact keeps its own packet and exact generation
 binding; the same VM owner accounts for all entries. An unsupported head's

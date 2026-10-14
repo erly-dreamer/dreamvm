@@ -174,43 +174,7 @@ impl NativeLocalCallEntryProbe for Executor {
                 return false;
             };
             let instructions = &module.instructions[range];
-            let passthrough = instructions.iter().all(|instruction| {
-                matches!(
-                    instruction,
-                    Instruction::Label { .. }
-                        | Instruction::Line { .. }
-                        | Instruction::DebugLine { .. }
-                        | Instruction::CallExtOnly { .. }
-                )
-            });
-            let literal_handoff = instructions
-                .iter()
-                .take_while(|instruction| {
-                    matches!(
-                        instruction,
-                        Instruction::Label { .. }
-                            | Instruction::Line { .. }
-                            | Instruction::DebugLine { .. }
-                            | Instruction::Move { .. }
-                            | Instruction::Swap { .. }
-                            | Instruction::Allocate { .. }
-                            | Instruction::AllocateHeap { .. }
-                            | Instruction::Deallocate { .. }
-                    )
-                })
-                .any(|instruction| {
-                    matches!(instruction,
-                        Instruction::Move { src: dreamvm_ir::Operand::Literal(value), .. }
-                            if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_))
-                    )
-                });
-            if passthrough
-                || literal_handoff
-                || instructions.iter().any(|instruction| {
-                    crate::execution_word_lowering::validate_integer_instruction(instruction, bifs)
-                        .is_err()
-                })
-            {
+            if integer_entry_is_certain_handoff(instructions, bifs) {
                 // A leading atom move deopts before any computation or projected
                 // call. Other wrappers can do native work in projected callees.
                 // Reuse the original entry skip bitmap for this certain handoff.
@@ -954,7 +918,11 @@ fn execute(
                 }
             };
             #[cfg(test)]
-            observation::record(module.metadata.source_identity, initial.resume != 0, status);
+            observation::record(
+                module.metadata.source_identity,
+                original_metadata[2] != 0,
+                status,
+            );
             let (x, _, parents, metadata) = inputs.banks_mut();
             let reductions = i32::try_from(metadata[0] as i64).map_err(|_| ())?;
             if reductions > initial.reductions || metadata[1] != initial.observed_epoch {

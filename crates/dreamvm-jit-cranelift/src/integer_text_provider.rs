@@ -323,18 +323,14 @@ mod tests {
                     .is_some_and(|atom| atom.as_str() == "run")
             })
             .expect("actual external-call recurrence");
-        assert!(
-            matches!(
-                PreparedIntegerTextArtifactBuild::prepare(
-                    &caller,
-                    caller_head,
-                    &bif_table,
-                    runtime.clone()
-                ),
-                Err(IntegerTextProviderError::Unsupported)
-            ),
-            "reachable external calls remain outside leaf admission"
-        );
+        let caller_prepared = PreparedIntegerTextArtifactBuild::prepare(
+            &caller,
+            caller_head,
+            &bif_table,
+            runtime.clone(),
+        )
+        .expect("external-call loop prepares its own packet");
+        assert!(caller_prepared.statepoints().has_external_calls());
         let prepared =
             PreparedIntegerTextArtifactBuild::prepare(&module, head, &bif_table, runtime)
                 .expect("actual integer provider prepares");

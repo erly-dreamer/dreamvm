@@ -3280,6 +3280,50 @@ fn execute_build(mut command: BuildCommand, inner: &Weak<ServiceInner>) {
     let _ = guard.insert();
 }
 
+// Source preparation and live word transport share the selected exclusion:
+// these entries hand off before performing any supported native computation.
+fn integer_entry_is_certain_handoff(
+    instructions: &[dreamvm_ir::Instruction],
+    bifs: &BifTable,
+) -> bool {
+    use dreamvm_ir::Instruction;
+    let passthrough = instructions.iter().all(|instruction| {
+        matches!(
+            instruction,
+            Instruction::Label { .. }
+                | Instruction::Line { .. }
+                | Instruction::DebugLine { .. }
+                | Instruction::CallExtOnly { .. }
+        )
+    });
+    let literal_handoff = instructions
+        .iter()
+        .take_while(|instruction| {
+            matches!(
+                instruction,
+                Instruction::Label { .. }
+                    | Instruction::Line { .. }
+                    | Instruction::DebugLine { .. }
+                    | Instruction::Move { .. }
+                    | Instruction::Swap { .. }
+                    | Instruction::Allocate { .. }
+                    | Instruction::AllocateHeap { .. }
+                    | Instruction::Deallocate { .. }
+            )
+        })
+        .any(|instruction| {
+            matches!(instruction,
+                Instruction::Move { src: dreamvm_ir::Operand::Literal(value), .. }
+                    if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_))
+            )
+        });
+    passthrough
+        || literal_handoff
+        || instructions.iter().any(|instruction| {
+            crate::execution_word_lowering::validate_integer_instruction(instruction, bifs).is_err()
+        })
+}
+
 // Share the existing nomination policy with production selection so an entry
 // that this runtime always declines cannot occupy the source's sole artifact.
 fn integer_member_is_short_scalar_leaf(
@@ -3328,6 +3372,12 @@ fn canonical_integer_build(
         after = Some(head.entry.0);
         match PreparedIntegerTextArtifactBuild::prepare(module, head, bif_table, runtime.clone()) {
             Ok(prepared) => {
+                let Some(range) = module.function_instruction_range(head) else {
+                    continue;
+                };
+                if integer_entry_is_certain_handoff(&module.instructions[range], bif_table) {
+                    continue;
+                }
                 if prepared
                     .statepoints()
                     .execution()
@@ -4175,7 +4225,7 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
-    fn real_scheduler_external_scalar_leaf_preserves_normal_tail_and_deopt() {
+    fn real_scheduler_short_external_leaf_preserves_normal_tail_and_deopt() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         let big = |value: i64| {
             erly_etf::Term::BigInt(erly_etf::BigInt {
@@ -4183,7 +4233,7 @@ mod tests {
                 digits: (value as u64).to_le_bytes().to_vec(),
             })
         };
-        for (caller_name, function_name, args, expected, overflow) in [
+        for (caller_name, function_name, args, expected, _overflow) in [
             (
                 "jit_callext_a",
                 "run",
@@ -4227,10 +4277,10 @@ mod tests {
             let (construction, provider) =
                 execution_word_invocation::build_selected((*plan).clone());
             let service = provider.upgrade().expect("original service owner");
-            let waiter =
-                pending(service.request_module(&callee, &bifs, declaration(plan.limits())));
-            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-            drop(waiter);
+            assert!(matches!(
+                service.request_module(&callee, &bifs, declaration(plan.limits())),
+                NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+            ));
             drop(service);
             let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
                 std::iter::empty::<(String, String)>(),
@@ -4270,12 +4320,12 @@ mod tests {
                                 *expected
                             );
                             let counts = execution_word_invocation::observation::snapshot();
-                            assert!(counts.calls > 0, "actual leaf invocation: {counts:?}");
-                            assert!(counts.exits[0] > 0, "actual leaf Return: {counts:?}");
-                            assert_eq!(counts.exits[4], 0, "no invalid generated refusal");
-                            if overflow {
-                                assert!(counts.exits[3] > 0, "actual overflow deopt: {counts:?}");
-                            }
+                            // The selected nomination policy declines this tiny
+                            // leaf; caller projection or bytecode preserves the
+                            // same normal, tail and overflow results.
+                            assert_eq!(counts.calls, 0, "short leaf stays portable: {counts:?}");
+                            assert_eq!(counts.resumes, 0);
+                            assert_eq!(counts.exits, [0; 5]);
                         } else {
                             let SchedulerExitReason::Abnormal(reason) = reason else {
                                 panic!("noninteger guard must fail");
@@ -4932,10 +4982,10 @@ mod tests {
             let (construction, provider) =
                 execution_word_invocation::build_selected((*plan).clone());
             let service = provider.upgrade().expect("original service owner");
-            let waiter =
-                pending(service.request_module(&callee, &bifs, declaration(plan.limits())));
-            assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
-            drop(waiter);
+            assert!(matches!(
+                service.request_module(&callee, &bifs, declaration(plan.limits())),
+                NativeTextRequest::Bypass(NativeTextTerminal::NoDefinitions)
+            ));
             let caller_waiter =
                 pending(service.request_module(&caller, &bifs, declaration(plan.limits())));
             assert_eq!(await_terminal(&caller_waiter), NativeTextTerminal::Owned);
@@ -4984,7 +5034,10 @@ mod tests {
                                 *expected
                             );
                             let counts = execution_word_invocation::observation::snapshot();
-                            assert!(counts.calls > 0, "actual leaf invocation: {counts:?}");
+                            assert!(
+                                counts.calls > 0,
+                                "actual generated caller invocation: {counts:?}"
+                            );
                             assert!(
                                 counts.resumes >= if overflow { 1 } else { 3 },
                                 "actual generated caller return resumes: {counts:?}"
@@ -5093,14 +5146,16 @@ mod tests {
                     "actual selected binding admission"
                 );
             } else {
-                assert!(
-                    binding_witnesses.is_empty(),
-                    "non-Small entry must decline before binding"
-                );
+                // Atoms are valid rooted execution words. The generated guard
+                // must hand this input back to bytecode before arithmetic;
+                // source binding admission precedes that operand check.
                 let counts = execution_word_invocation::observation::snapshot();
+                assert_eq!(counts.calls, 1, "actual guard invocation: {counts:?}");
+                assert_eq!(counts.resumes, 0, "guard refusal cannot resume: {counts:?}");
                 assert_eq!(
-                    counts.calls, 0,
-                    "non-Small entry must decline before invocation"
+                    counts.exits,
+                    [0, 0, 0, 1, 0],
+                    "ordinary guard deopt: {counts:?}"
                 );
             }
             service.close();
