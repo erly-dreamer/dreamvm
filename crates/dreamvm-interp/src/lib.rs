@@ -45472,6 +45472,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         clippy::too_many_arguments,
         reason = "the shared body keeps disjoint original cohort fields and the exact term lender borrowed"
     )]
+    #[inline(always)]
     fn invoke_resident_stateless_body(
         target: ResidentBifTarget,
         site: ResidentStatelessBifSite,
