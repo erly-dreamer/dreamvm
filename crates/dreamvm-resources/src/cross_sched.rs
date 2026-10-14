@@ -3807,6 +3807,11 @@ mod owned_batch_tests {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static YIELD_AFTER_CHANNEL_RESTORE_UNLOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 // Channel<T> - the MPSC transport for each scheduler inbox.
 
 struct ChannelInner<T> {
@@ -4100,6 +4105,10 @@ impl<T> Receiver<T> {
                 .unwrap_or_else(|_| panic!("the single consumer restores at most one head"));
             queue.len()
         };
+        #[cfg(test)]
+        YIELD_AFTER_CHANNEL_RESTORE_UNLOCK.with(|enabled| {
+            if enabled.get() { std::thread::yield_now(); }
+        });
         self.0.queued.store(depth, Ordering::Release);
     }
 
@@ -4119,6 +4128,42 @@ impl<T> Drop for Receiver<T> {
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restoring_head_conserves_concurrent_append_count() {
+        let (sender, receiver) = Channel::<u64>::new();
+        YIELD_AFTER_CHANNEL_RESTORE_UNLOCK.with(|enabled| enabled.set(true));
+        let start = std::sync::Barrier::new(2);
+        let finished = std::sync::Barrier::new(2);
+        let mut valid = true;
+        std::thread::scope(|scope| {
+            let sender = &sender;
+            let start = &start;
+            let finished = &finished;
+            scope.spawn(move || {
+                for round in 0..20000 {
+                    start.wait();
+                    sender.send(round * 2 + 1);
+                    finished.wait();
+                }
+            });
+            for round in 0..20000 {
+                sender.send(round * 2);
+                let head = receiver.take_front().unwrap();
+                start.wait();
+                receiver.restore_front(head);
+                finished.wait();
+                valid &= receiver.0.queued.load(Ordering::Acquire) == 2;
+                valid &= receiver.take_front() == Some(round * 2);
+                valid &= receiver.take_front() == Some(round * 2 + 1);
+                // A lost count must not leave custody behind for the next leg.
+                let leftover = receiver.0.queue.lock().unwrap().drain();
+                receiver.0.queued.store(0, Ordering::Release);
+                drop(leftover);
+            }
+        });
+        assert!(valid, "restoration must conserve FIFO custody and pending count");
+    }
 
     #[test]
     fn closing_receiver_contains_abandoned_port_down_reason_retirement() {
