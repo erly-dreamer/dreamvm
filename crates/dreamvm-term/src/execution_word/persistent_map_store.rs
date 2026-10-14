@@ -7219,9 +7219,7 @@ where
     Left: ExactMapKeySemanticSource,
     Right: ExactMapKeySemanticSource,
 {
-    #[cfg(feature = "perf-scalar-root-preparation")]
     let roots = (left_source.root_value()?, right_source.root_value()?);
-    #[cfg(feature = "perf-scalar-root-preparation")]
     if let (SemanticValue::Scalar(left), SemanticValue::Scalar(right)) = &roots {
         return Ok((
             compare_scalars(left, right),
@@ -7249,13 +7247,8 @@ where
         }
         None => reserve_semantic_vec(&mut stack, 1, true, "exact semantic compare tasks")?,
     }
-    #[cfg(feature = "perf-scalar-root-preparation")]
     stack.push(CompareTask::Values(roots.0, roots.1));
-    #[cfg(not(feature = "perf-scalar-root-preparation"))]
-    stack.push(CompareTask::Values(
-        left_source.root_value()?,
-        right_source.root_value()?,
-    ));
+
     let mut seen = HashMap::<(Left::Object, Right::Object), EqualityVisit>::new();
     let mut stack_peak = stack.len();
     let mut seen_peak = 0_usize;
@@ -27432,7 +27425,6 @@ mod tests {
         assert!(value_probe.upgrade().is_none());
     }
 
-    #[cfg(feature = "perf-scalar-root-preparation")]
     #[test]
     fn scalar_root_preparation_uses_no_traversal_scratch_or_extra_work() {
         let source = |node| IndependentSemanticSource {
