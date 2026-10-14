@@ -65,10 +65,14 @@ cancel are expected `O(1)`; expiry is amortized `O(log n)` per removed slot.
 Cancellation and replacement use lazy heap deletion. When stale slots reach
 at least sixty-four and outnumber live entries, the wheel rebuilds from the
 live map to bound retained tombstones while preserving order.
-That rebuild first reserves its scratch heap fallibly. Ref identities clone
-without allocation, so a scratch refusal leaves the stale slots for a later
-pass and cannot turn an already committed cancellation into a failed or
-panicking BIF terminal.
+If the live map's historical capacity exceeds current heap length, compaction
+first admits a dense replacement map with the same hasher state. Both map and
+heap capacity admit fallibly before any live entry moves. Original ref keys and
+payloads move intact; the old map retires empty. This bounds later scans after
+large expired batches. Ref identities clone without allocation, so refusal of
+either optional scratch leaves the original entries and slots for a later pass
+and cannot turn an already committed cancellation into a failed or panicking
+BIF terminal.
 
 The insertion sequence is a nonwrapping `u64` correctness guard. Exhaustion
 is an invariant failure because reusing a sequence could make an old slot

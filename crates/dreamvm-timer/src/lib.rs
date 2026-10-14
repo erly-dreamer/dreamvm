@@ -763,31 +763,29 @@ impl TimerWheel {
     /// `O(log n_total)` instead of `O(log n_live)`, and the tombstones hold
     /// their `Ref` allocations alive.
     ///
-    /// Rebuilding costs `O(n_live)` and only runs once the heap has at least
+    /// Rebuilding scans the live map and only runs once the heap has at least
     /// [`COMPACTION_FLOOR`] slots AND at least twice as many slots as live
     /// timers, so each rebuild follows at least `n_live` tombstone-creating
-    /// operations: the amortized cost per cancel or supersede stays `O(1)` and
-    /// the heap stays within a constant factor of the live set.
+    /// operations. If historical map capacity exceeds the current heap length,
+    /// the map is first rebuilt fallibly, moving original keys and payloads.
+    /// This pays one historical-capacity scan rather than repeating it on
+    /// later compactions. Both replacement stores admit before any live owner
+    /// moves; optional maintenance refusal preserves the original wheel.
     ///
     /// OTP has no equivalent because it does not use lazy deletion: `access_btm`
     /// unlinks a cancelled timer from its service tree immediately
     /// (`erl_hl_timer.c`, `hlt_delete_timer` / `cancel_tw_timer`).
     fn compact_stale_slots(&mut self) {
-        #[cfg(test)]
         if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
             return;
         }
-        #[cfg(test)]
-        self.compact_stale_slots_rebuild_with(
+        self.compact_stale_slots_with(
             |entries, count| entries.try_reserve(count),
             |heap, count| heap.try_reserve(count),
         );
-        #[cfg(not(test))]
-        self.compact_stale_slots_with(|heap, count| heap.try_reserve(count));
     }
 
-    #[cfg(test)]
-    fn compact_stale_slots_rebuild_with(
+    fn compact_stale_slots_with(
         &mut self,
         reserve_entries: impl FnOnce(
             &mut HashMap<Ref, LiveTimer>,
@@ -822,35 +820,6 @@ impl TimerWheel {
                 entries.insert(timer_ref, live);
             }
             self.entries = entries;
-        }
-        for (timer_ref, live) in &self.entries {
-            compacted.push(Reverse(HeapSlot {
-                deadline: live.deadline,
-                seq: live.seq,
-                timer_ref: timer_ref.clone(),
-            }));
-        }
-        self.heap = compacted;
-    }
-
-    fn compact_stale_slots_with(
-        &mut self,
-        reserve: impl FnOnce(
-            &mut BinaryHeap<Reverse<HeapSlot>>,
-            usize,
-        ) -> Result<(), std::collections::TryReserveError>,
-    ) {
-        if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
-            return;
-        }
-        // Compaction is optional storage maintenance. A cancellation has
-        // already removed its live entry and must still return its exact
-        // remaining time if a scratch allocation is refused. Canonical refs
-        // clone without allocation; after this reserve, each heap push is
-        // allocation-free.
-        let mut compacted = BinaryHeap::new();
-        if reserve(&mut compacted, self.entries.len()).is_err() {
-            return;
         }
         for (timer_ref, live) in &self.entries {
             compacted.push(Reverse(HeapSlot {

@@ -78,10 +78,13 @@ fn compaction_keeps_live_order_after_historical_peak_and_scratch_refusal() {
         wheel.heap.extend(stale);
         let before = wheel.heap.clone();
         let seq = wheel.seq;
-        wheel.compact_stale_slots_with(|heap, count| {
-            assert_eq!(count, survivors);
-            heap.try_reserve(usize::MAX)
-        });
+        wheel.compact_stale_slots_with(
+            |entries, count| entries.try_reserve(count),
+            |heap, count| {
+                assert_eq!(count, survivors);
+                heap.try_reserve(usize::MAX)
+            },
+        );
         assert_eq!(wheel.heap.as_slice(), before.as_slice());
         assert_eq!(wheel.seq, seq);
         assert_eq!(wheel.len(), survivors);
@@ -225,7 +228,7 @@ fn sparse_rebuild_admits_both_stores_before_moving_live_payloads() {
             .as_ref()
             .unwrap() as *const OwnedTerm;
         let mut heap_admitted = false;
-        wheel.compact_stale_slots_rebuild_with(
+        wheel.compact_stale_slots_with(
             |entries, count| entries.try_reserve(if fail_map { usize::MAX } else { count }),
             |heap, _count| {
                 heap_admitted = true;
@@ -327,7 +330,7 @@ fn sparse_rebuild_moves_resource_payload_without_retirement() {
         .unwrap();
     wheel.heap.extend(stale);
     for fail_map in [true, false] {
-        wheel.compact_stale_slots_rebuild_with(
+        wheel.compact_stale_slots_with(
             |entries, count| entries.try_reserve(if fail_map { usize::MAX } else { count }),
             |heap, _count| heap.try_reserve(usize::MAX),
         );
