@@ -1887,20 +1887,46 @@ impl SelectedEtfEncodeStream {
                 });
             }
         }
-        let chunks = self.visitor.finish()?;
+        let body_len = self.visitor.total_len;
+        let mut chunks = self.visitor.finish()?;
         let mut body = Vec::new();
         if self.options.local_domain.is_some() {
             body.try_reserve_exact(5)
                 .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
             body.extend_from_slice(&[TAG_LOCAL_EXT, 0, 0, 0, 0]);
         }
-        Ok(SelectedEtfEncodeFinishSession {
-            state: SelectedEtfEncodeFinishState::Flatten {
+        let state = if self.options.local_domain.is_none()
+            && matches!(
+                self.options.compression,
+                SelectedEtfCompression::Disabled | SelectedEtfCompression::Level(0)
+            ) {
+            if body_len
+                .checked_add(1)
+                .is_none_or(|len| len > self.wire_limit)
+            {
+                return Err(SelectedEtfEncodeFailure::WireLimit);
+            }
+            chunks
+                .try_reserve(1)
+                .map_err(|_| SelectedEtfEncodeFailure::Capacity)?;
+            // Rotate the version byte into the existing segment table in
+            // bounded steps. The consumer performs the sole byte flatten.
+            SelectedEtfEncodeFinishState::FrameChunks {
+                chunks,
+                next: 0,
+                offset: 0,
+                carry: Some(EncodedEtfChunk::from(Box::<[u8]>::from([VERSION_BYTE]))),
+            }
+        } else {
+            SelectedEtfEncodeFinishState::Flatten {
                 chunks,
                 chunk_index: 0,
                 chunk_offset: 0,
                 body,
-            },
+            }
+        };
+        Ok(SelectedEtfEncodeFinishSession {
+            state,
             last_iov_segment_len,
             iovec_segments: self.iovec_segments,
             options: self.options,
@@ -1911,6 +1937,15 @@ impl SelectedEtfEncodeStream {
 }
 
 enum SelectedEtfEncodeFinishState {
+    FrameChunks {
+        chunks: Vec<EncodedEtfChunk>,
+        next: usize,
+        offset: usize,
+        carry: Option<EncodedEtfChunk>,
+    },
+    Framed {
+        chunks: Vec<EncodedEtfChunk>,
+    },
     Flatten {
         chunks: Vec<EncodedEtfChunk>,
         chunk_index: usize,
@@ -1951,21 +1986,21 @@ pub enum SelectedEtfEncodeFinishProgress {
     Pending {
         /// Exact continuation.
         session: SelectedEtfEncodeFinishSession,
-        /// Input bytes charged during this slice.
+        /// Logical source bytes charged during this slice.
         work_charged: usize,
     },
     /// Complete versioned bytes and deferred publications.
     Ready {
         /// Complete terminal.
         encoded: SelectedEtfEncodedTerm,
-        /// Input bytes charged during this slice.
+        /// Logical source bytes charged during this slice.
         work_charged: usize,
     },
     /// Terminal failure before any recovery publication.
     Failed {
         /// Typed failure.
         error: SelectedEtfEncodeFailure,
-        /// Input bytes charged during this slice.
+        /// Logical source bytes charged during this slice.
         work_charged: usize,
     },
 }
@@ -2019,6 +2054,14 @@ impl SelectedEtfEncodeFinishSession {
                 work_charged,
             };
         }
+        self.complete_chunks(chunks, work_charged)
+    }
+
+    fn complete_chunks(
+        self,
+        chunks: Vec<EncodedEtfChunk>,
+        work_charged: usize,
+    ) -> SelectedEtfEncodeFinishProgress {
         SelectedEtfEncodeFinishProgress::Ready {
             encoded: SelectedEtfEncodedTerm {
                 chunks,
@@ -2031,12 +2074,63 @@ impl SelectedEtfEncodeFinishSession {
         }
     }
 
-    /// Advance at most `byte_budget` source bytes.
+    /// Advance at most `byte_budget` logical source bytes.
+    /// Ordinary framing accounts bytes without copying their payloads.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the private framing continuation loses its carried segment.
     #[must_use]
     pub fn resume(mut self, byte_budget: usize) -> SelectedEtfEncodeFinishProgress {
         let mut work_charged = 0;
         loop {
             match &mut self.state {
+                SelectedEtfEncodeFinishState::FrameChunks {
+                    chunks,
+                    next,
+                    offset,
+                    carry,
+                } => {
+                    let mut visited = 0;
+                    while work_charged < byte_budget
+                        && *next < chunks.len()
+                        && visited < byte_budget
+                    {
+                        let take = (chunks[*next].len() - *offset).min(byte_budget - work_charged);
+                        *offset += take;
+                        work_charged += take;
+                        if *offset == chunks[*next].len() {
+                            std::mem::swap(
+                                &mut chunks[*next],
+                                carry.as_mut().expect("framing retains one carried chunk"),
+                            );
+                            *next += 1;
+                            *offset = 0;
+                            visited += 1;
+                        }
+                    }
+                    if *next < chunks.len() {
+                        return SelectedEtfEncodeFinishProgress::Pending {
+                            session: self,
+                            work_charged,
+                        };
+                    }
+                    chunks.push(carry.take().expect("framing retains its final body chunk"));
+                    self.state = SelectedEtfEncodeFinishState::Framed {
+                        chunks: std::mem::take(chunks),
+                    };
+                    if work_charged == byte_budget {
+                        return SelectedEtfEncodeFinishProgress::Pending {
+                            session: self,
+                            work_charged,
+                        };
+                    }
+                }
+                SelectedEtfEncodeFinishState::Framed { chunks } => {
+                    let chunks = std::mem::take(chunks);
+                    // The complete width was admitted before any rotation.
+                    return self.complete_chunks(chunks, work_charged);
+                }
                 SelectedEtfEncodeFinishState::Flatten {
                     chunks,
                     chunk_index,
