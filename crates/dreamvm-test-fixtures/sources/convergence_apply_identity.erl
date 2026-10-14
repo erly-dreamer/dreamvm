@@ -20,7 +20,8 @@
 -module(convergence_apply_identity).
 -export([run/0, same_pid_through_apply/0, target_self/0, target_self/1, target_gl/0,
     echo_self/1, captured_fun/1, external_fun/0, unloaded_external_fun/0,
-    receiving_fun/0, mixed_fun/0]).
+    receiving_fun/0, mixed_fun/0, binary_from_mail/0, load_fun_generation/1,
+    soft_purge_fun_generation/0, purge_fun_generation/0, delete_fun_generation/0]).
 
 %% Native callers retain these actual closures outside an interpreter bank,
 %% then import and invoke them as the original process after collection.
@@ -38,6 +39,18 @@ receiving_fun() ->
         self() ! fun_started,
         receive fun_release -> self() end
     end.
+
+binary_from_mail() ->
+    receive Bin when is_binary(Bin) -> Bin end.
+
+%% These real call sites exercise the ordinary loader and purge owners while
+%% Rust retains dormant funs, rather than modifying module tables in a test.
+load_fun_generation(Bin) ->
+    code:load_binary(convergence_fun_gen, "convergence_fun_gen.beam", Bin).
+
+soft_purge_fun_generation() -> code:soft_purge(convergence_fun_gen).
+purge_fun_generation() -> code:purge(convergence_fun_gen).
+delete_fun_generation() -> code:delete(convergence_fun_gen).
 
 mixed_fun() ->
     fun() -> convergence_mixed_target:mixed_linked() end.

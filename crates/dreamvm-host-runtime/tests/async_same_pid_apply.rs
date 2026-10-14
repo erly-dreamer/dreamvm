@@ -17,18 +17,30 @@ fn runtime() -> SchedulerRuntime {
 }
 
 fn runtime_with_code_path(path: Option<std::path::PathBuf>) -> SchedulerRuntime {
+    runtime_with_loaded_modules(
+        &[
+            "convergence_apply_identity",
+            "convergence_apply_mailbox",
+            "convergence_apply_pdict",
+            "convergence_apply_exception",
+            "convergence_mixed_target",
+        ],
+        &["lists", "erlang"],
+        path,
+    )
+}
+
+fn runtime_with_loaded_modules(
+    local: &[&str],
+    otp: &[&str],
+    path: Option<std::path::PathBuf>,
+) -> SchedulerRuntime {
     let mut scheduler = common::scheduler_on_node(
         AtomTable::default(),
         BifTable::new(),
         Some("async-apply@host"),
     );
-    for name in [
-        "convergence_apply_identity",
-        "convergence_apply_mailbox",
-        "convergence_apply_pdict",
-        "convergence_apply_exception",
-        "convergence_mixed_target",
-    ] {
+    for name in local {
         let parsed =
             dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name)).unwrap();
         let module = dreamvm_ir::lower(&parsed, &BifTable::new()).unwrap();
@@ -37,7 +49,7 @@ fn runtime_with_code_path(path: Option<std::path::PathBuf>) -> SchedulerRuntime 
             .unwrap();
         scheduler.register_module(activated);
     }
-    for name in ["lists", "erlang"] {
+    for name in otp {
         let parsed =
             dreamvm_loader::parse_beam(dreamvm_test_fixtures::otp_fixture_bytes(name).unwrap())
                 .unwrap();
@@ -588,14 +600,20 @@ fn linked_identity<'call>(
 #[test]
 fn same_pid_apply_runs_an_application_linked_rust_helper_amid_beam_transitions() {
     LINKED_IDENTITY_CALLS.store(0, std::sync::atomic::Ordering::Relaxed);
-    let runtime = runtime();
-    let (done, received) = std::sync::mpsc::channel();
-    runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+    for use_fun in [false, true] {
+        let runtime = runtime();
+        let (done, received) = std::sync::mpsc::channel();
+        runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
         let _ = context.apply(atom("convergence_apply_pdict"), atom("write"), vec![name("retained_key"), name("rust_parent_value")]).await.unwrap();
         context.send(context.self_pid(), (atom("left"), 1_u64)).unwrap();
         context.send(context.self_pid(), (atom("linked_selected"), 2_u64)).unwrap();
         context.send(context.self_pid(), (atom("left"), 3_u64)).unwrap();
-        let result = context.apply(atom("convergence_mixed_target"), atom("mixed_linked"), vec![]).await.unwrap();
+        let result = if use_fun {
+            let fun = context.apply(atom("convergence_apply_identity"), atom("mixed_fun"), vec![]).await.unwrap();
+            context.apply_fun(fun, vec![]).await.unwrap()
+        } else {
+            context.apply(atom("convergence_mixed_target"), atom("mixed_linked"), vec![]).await.unwrap()
+        };
         assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Tuple(vec![
             erly_etf::Term::Pid(context.self_pid().to_erly()), erly_etf::Term::SmallInteger(2),
             erly_etf::Term::Atom(atom("rust_parent_value")), erly_etf::Term::Atom(atom("mixed_failure")),
@@ -606,13 +624,14 @@ fn same_pid_apply_runs_an_application_linked_rust_helper_amid_beam_transitions()
         done.send(()).unwrap();
         Ok(())
     })).unwrap();
-    received
-        .recv_timeout(Duration::from_secs(5))
-        .expect("mixed original-home call returns after linked Rust dispatch");
-    assert_eq!(
-        LINKED_IDENTITY_CALLS.load(std::sync::atomic::Ordering::Relaxed),
-        2
-    );
+        received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("mixed original-home call returns after linked Rust dispatch");
+        assert_eq!(
+            LINKED_IDENTITY_CALLS.load(std::sync::atomic::Ordering::Relaxed),
+            if use_fun { 4 } else { 2 }
+        );
+    }
 }
 
 #[test]
@@ -858,4 +877,182 @@ fn vm_shutdown_retires_original_host_while_applied_fun_is_receiving() {
         runtime.shutdown(),
         dreamvm_host_runtime::ShutdownOutcome::Drained
     );
+}
+
+async fn load_fun_generation(context: &mut dreamvm_host_runtime::AsyncCtx, fixture: &str) {
+    context
+        .send(
+            context.self_pid(),
+            dreamvm_nif::Bytes::copy_from_slice(dreamvm_test_fixtures::fixture_bytes(fixture)),
+        )
+        .unwrap();
+    let binary = context
+        .apply(
+            atom("convergence_apply_identity"),
+            atom("binary_from_mail"),
+            vec![],
+        )
+        .await
+        .unwrap();
+    let result = context
+        .apply(
+            atom("convergence_apply_identity"),
+            atom("load_fun_generation"),
+            vec![binary],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        dreamvm_etf::owned_to_etf(result).unwrap(),
+        erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(atom("module")),
+            erly_etf::Term::Atom(atom("convergence_fun_gen"))
+        ])
+    );
+}
+
+#[test]
+fn native_fun_apply_follows_reload_and_purge_without_a_dormant_binding() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        load_fun_generation(&mut context, "convergence_fun_gen_v1").await;
+        let local = context.apply(atom("convergence_fun_gen"), atom("make_local"), vec![]).await.unwrap();
+        let external = context.apply(atom("convergence_fun_gen"), atom("make_external"), vec![]).await.unwrap();
+        // Repeated byte-identical loading must not invalidate the dormant fun.
+        load_fun_generation(&mut context, "convergence_fun_gen_v1").await;
+        let result = context.apply_fun(local, vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(atom("local_from_generation")), erly_etf::Term::SmallInteger(1)]));
+        let _ = context.apply(atom("convergence_apply_identity"), atom("purge_fun_generation"), vec![]).await.unwrap();
+        // Obtain a fresh generation-1 local fun, then replace its current code.
+        let local = context.apply(atom("convergence_fun_gen"), atom("make_local"), vec![]).await.unwrap();
+        let old_call = context.apply(atom("convergence_fun_gen"), atom("make_local"), vec![]).await.unwrap();
+        load_fun_generation(&mut context, "convergence_fun_gen_v2").await;
+        let result = context.apply_fun(old_call, vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(atom("local_from_generation")), erly_etf::Term::SmallInteger(1)]));
+        let result = context.apply_fun(external, vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::SmallInteger(2));
+        // A dormant Rust-owned fun is not execution inside the old generation.
+        let result = context.apply(atom("convergence_apply_identity"), atom("soft_purge_fun_generation"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Atom(atom("true")));
+        let failure = context.apply_fun_caught(local, vec![]).await.unwrap_err();
+        let dreamvm_host_runtime::ProcessApplyError::Exception {class, reason, ..} = failure else {
+            panic!("purged local fun exception");
+        };
+        assert_eq!(class, atom("error"));
+        let reason = dreamvm_etf::owned_to_etf(reason).unwrap();
+        assert!(matches!(&reason, erly_etf::Term::Tuple(parts) if parts[0] == erly_etf::Term::Atom(atom("badfun"))));
+        let current_local = context.apply(atom("convergence_fun_gen"), atom("make_local"), vec![]).await.unwrap();
+        let current_external = context.apply(atom("convergence_fun_gen"), atom("make_external"), vec![]).await.unwrap();
+        let result = context.apply(atom("convergence_apply_identity"), atom("delete_fun_generation"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Atom(atom("true")));
+        let result = context.apply_fun(current_local, vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Tuple(vec![
+            erly_etf::Term::Atom(atom("local_from_generation")), erly_etf::Term::SmallInteger(2)]));
+        let failure = context.apply_fun_caught(current_external, vec![]).await.unwrap_err();
+        let dreamvm_host_runtime::ProcessApplyError::Exception {class, reason, ..} = failure else {
+            panic!("external fun after code deletion");
+        };
+        assert_eq!(class, atom("error"));
+        assert_eq!(dreamvm_etf::owned_to_etf(reason).unwrap(), erly_etf::Term::Atom(atom("undef")));
+        let result = context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await.unwrap();
+        assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), erly_etf::Term::Pid(context.self_pid().to_erly()));
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("actual loaded fun generation and purge routes finish");
+}
+
+#[test]
+fn native_fun_entry_reports_its_erlang_home_prerequisite_in_a_minimal_runtime() {
+    let runtime = runtime_with_loaded_modules(&["convergence_apply_identity"], &[], None);
+    let (done, received) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let fun = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("captured_fun"),
+                    vec![small(17)],
+                )
+                .await
+                .unwrap();
+            assert!(matches!(
+                context.apply_fun_caught(fun, vec![small(37)]).await,
+                Err(dreamvm_host_runtime::ProcessApplyError::Unavailable)
+            ));
+            let result = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Pid(context.self_pid().to_erly())
+            );
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("minimal runtime demonstrates missing actual entry home");
+}
+
+#[test]
+fn native_fun_apply_rejects_foreign_owned_source_and_preserves_its_caller() {
+    let source_runtime = runtime();
+    let (source, source_rx) = std::sync::mpsc::channel();
+    source_runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let fun = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("captured_fun"),
+                    vec![small(17)],
+                )
+                .await
+                .unwrap();
+            source.send(fun).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    let fun = source_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let target_runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    target_runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            assert!(matches!(
+                context.apply_fun_caught(fun, vec![small(37)]).await,
+                Err(dreamvm_host_runtime::ProcessApplyError::Arguments)
+            ));
+            let result = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Pid(context.self_pid().to_erly())
+            );
+            done.send(()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("foreign direct owner refuses without closing caller");
 }
