@@ -75,6 +75,7 @@ fn fixed_work() {
                         let journal = &journal;
                         let port = &port;
                         let active = &active;
+                        let _close_on_unwind = CloseOnUnwind(journal);
                         workers.spawn(move || {
                             pin(cpus[threads + index]);
                             if case == "parked" {
@@ -100,6 +101,14 @@ fn fixed_work() {
                                         journal.reserve(port.clone(), Arc::clone(active))
                                     {
                                         break token;
+                                    }
+                                    if journal
+                                        .state
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .closed
+                                    {
+                                        return;
                                     }
                                     std::thread::yield_now();
                                 };
@@ -362,4 +371,50 @@ fn layout_census() {
         std::mem::size_of::<PortProfileJournal>(),
         std::mem::size_of::<JournalState>()
     );
+}
+
+struct CloseOnUnwind<'a>(&'a PortProfileJournal);
+impl Drop for CloseOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.close_and_cancel();
+        }
+    }
+}
+
+#[test]
+fn owner_unwind_releases_capacity_waiting_reader() {
+    let (journal, port, active) = journal();
+    for _ in 0..PortProfileJournal::MAX_EDGES / 2 {
+        let token = journal.reserve(port.clone(), Arc::clone(&active)).unwrap();
+        assert!(token.activate());
+        drop(token);
+    }
+    let (started, waiting) = std::sync::mpsc::sync_channel(0);
+    std::thread::scope(|scope| {
+        let journal = &journal;
+        let port = &port;
+        let active = &active;
+        let reader = scope.spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap();
+            started.send(()).unwrap();
+            runtime
+                .block_on(journal.reserve_reader(port, active))
+                .is_none()
+        });
+        waiting.recv().unwrap();
+        let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _close_on_unwind = CloseOnUnwind(journal);
+            panic!("injected owner unwind");
+        }));
+        assert!(failed.is_err());
+        assert!(
+            reader.join().unwrap(),
+            "closed journal releases capacity admission"
+        );
+    });
+    assert!(journal.front().is_none());
+    assert!(journal.state.lock().unwrap().closed);
 }
