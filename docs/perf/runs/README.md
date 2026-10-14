@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Normalized binary copy through UDP sendmmsg, 2026-10-14](normalized-binary-copy-2026-10-14.md)
+
 - [Bulk HAMT evidence gating: module activation control, 2026-10-14](bulk-hamt-evidence-gating-2026-10-14.md)
 
 
