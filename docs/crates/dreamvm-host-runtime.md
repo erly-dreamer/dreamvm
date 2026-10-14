@@ -381,10 +381,31 @@ the child operation. Typed started, cast, info and foreign callbacks use
 `Action<State>` loop, preserving before-next-message continue ordering across
 apply. The superseded erly callback mapping/dispatch route is deleted; its
 adapter supplies boot/hibernate metadata only. System replies retain their
-original reply capability. Factory initialization still has no process context
-and remains a separate API contract. Native-only apply settles `Unavailable`
+original reply capability. Synchronous factories have no process context;
+async factories borrow the original `ServiceInitContext` until state returns.
+Native-only apply settles `Unavailable`
 without seating BEAM. Ordinary deferred replies retain their existing
 independent callback-loop behavior.
+
+Process-owned typed `call` uses the same apply packet and owner restoration.
+The upper argument source encodes one proper `[Destination, Request, Timeout]`
+list under the receiving VM identity domain; it is not an independently
+imported cohort. Ordinary `gen_server:call/3` owns via lookup, monitoring,
+alias replies and reply timeout. Async and Thread share their existing startup
+acceptance fence; init-context calls intentionally precede Ready. Service
+call actions retain state and reply capability through the existing action
+loop. Direct associated reply decoding shares Node's bounded decoder while
+Node alone validates its external reply envelope.
+
+Real public controls retain the original caller PID, dictionary across moving
+GC, via resolver mailbox effects, original Thread execution, expired alias
+late-reply refusal, caught self-call, caller abandonment, and typed/raw/init
+state and reply custody. A formed request source destructor panic exercises
+the original orderly terminal fence before seating: dropping its completion
+sender early changes `system_limit` to fallback `shutdown`. The corrected
+route preserves exact termination, suppresses the call continuation and target
+callback, and independently retires source and service state. Native-only
+calls refuse with `Unavailable` and keep the process context live.
 
 Raw and typed gen-server callbacks receive a borrowed effect context after the
 service pid is live, including during orderly termination. It exposes that pid,

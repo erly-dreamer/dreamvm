@@ -3,7 +3,7 @@
 mod common;
 
 use dreamvm_atom_table::AtomTable;
-use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, Context, GenServer};
+use dreamvm_host_runtime::raw_gen_server::{Action, Call, CallReply, Context, GenServer, ReplyTo};
 use dreamvm_host_runtime::{ProcessSpec, SchedulerRuntime, ServiceSpec};
 use dreamvm_messaging::{Delivery, Request};
 use dreamvm_nif::{
@@ -91,28 +91,76 @@ struct Inspect {
 impl Request for Inspect {
     type Reply = (Pid, u64);
 }
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Release;
+impl Request for Release {
+    type Reply = u64;
+}
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct TargetCalls;
+impl Request for TargetCalls {
+    type Reply = u64;
+}
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct TargetPending;
+impl Request for TargetPending {
+    type Reply = u64;
+}
+#[derive(Default)]
+struct EchoState {
+    pending: Vec<ReplyTo>,
+    calls: u64,
+}
 struct Echo;
 impl GenServer for Echo {
-    type State = ();
-    fn init(_: Term) -> Result<(), Term> {
-        Ok(())
+    type State = EchoState;
+    fn init(_: Term) -> Result<Self::State, Term> {
+        Ok(EchoState::default())
     }
-    fn handle_cast(state: (), _: Term, _: &mut Context<'_>) -> Action<()> {
+    fn handle_cast(state: Self::State, _: Term, _: &mut Context<'_>) -> Action<Self::State> {
         Action::Continue { state }
     }
-    fn handle_info(state: (), _: Term, _: &mut Context<'_>) -> Action<()> {
+    fn handle_info(state: Self::State, _: Term, _: &mut Context<'_>) -> Action<Self::State> {
         Action::Continue { state }
     }
-    fn handle_call(state: (), call: Call, _: &mut Context<'_>) -> CallReply<()> {
+    fn handle_call(
+        mut state: Self::State,
+        call: Call,
+        _: &mut Context<'_>,
+    ) -> CallReply<Self::State> {
         let Term::Tuple(fields) = &call.request else {
             panic!("typed request tuple");
         };
+        if fields == &[Term::Atom(atom("target_pending"))] {
+            return call.reply(
+                Term::Integer(i32::try_from(state.pending.len()).unwrap()),
+                state,
+            );
+        }
+        if fields == &[Term::Atom(atom("target_calls"))] {
+            return call.reply(Term::Integer(i32::try_from(state.calls).unwrap()), state);
+        }
+        if fields == &[Term::Atom(atom("release"))] {
+            let count = state.pending.len();
+            for reply in state.pending.drain(..) {
+                reply.reply(Term::SmallInteger(99)).unwrap();
+            }
+            return call.reply(Term::Integer(i32::try_from(count).unwrap()), state);
+        }
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0], Term::Atom(atom("inspect")));
+        if fields[1] == Term::Nil {
+            state.pending.push(call.reply_to);
+            return CallReply::Defer { state };
+        }
         let Term::List { elements, tail } = &fields[1] else {
             panic!("typed values list");
         };
         assert_eq!(tail.as_ref(), &Term::Nil);
+        state.calls += 1;
         let sum: i64 = elements
             .iter()
             .map(|value| erly_etf::term_to_i64(value).unwrap())
@@ -226,4 +274,345 @@ fn thread_call_uses_original_pid_registry_and_os_thread() {
         }))
         .unwrap();
     assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+}
+
+#[test]
+fn call_timeout_removes_alias_and_self_call_is_caught_without_losing_context() {
+    let runtime = runtime();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil))
+        .unwrap();
+    let target_pid = target.pid().clone();
+    let (done, completed) = std::sync::mpsc::channel();
+    let process = runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        let original = context.self_pid();
+        let error = context.call(original.clone(), Inspect { values: vec![1] }, TIMEOUT).await.unwrap_err();
+        let dreamvm_host_runtime::CallError::Apply(dreamvm_messaging::ProcessApplyError::Exception { class, reason, .. }) = error else { panic!("ordinary self-call exception"); };
+        assert_eq!(class, atom("exit"));
+        let reason = dreamvm_etf::owned_to_etf(reason).unwrap();
+        assert!(matches!(&reason, Term::Tuple(fields) if fields[0] == Term::Atom(atom("calling_self"))), "{reason:?}");
+        let error = context.call(target_pid.clone(), Inspect { values: vec![] }, Duration::from_millis(20)).await.unwrap_err();
+        let dreamvm_host_runtime::CallError::Apply(dreamvm_messaging::ProcessApplyError::Exception { class, reason, .. }) = error else { panic!("ordinary reply timeout"); };
+        assert_eq!(class, atom("exit"));
+        let reason = dreamvm_etf::owned_to_etf(reason).unwrap();
+        assert!(matches!(&reason, Term::Tuple(fields) if fields[0] == Term::Atom(atom("timeout"))), "{reason:?}");
+        assert_eq!(context.call(target_pid.clone(), Release, TIMEOUT).await.unwrap(), 1);
+        assert!(matches!(context.probe::<u64>().await, Err(dreamvm_host_runtime::TryRecvError::Empty)), "expired alias cannot publish late reply");
+        assert_eq!(context.call(target_pid, Inspect { values: vec![42] }, TIMEOUT).await.unwrap(), (original.clone(),42));
+        done.send(original).unwrap();
+        Ok(())
+    })).unwrap();
+    assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Forward;
+impl Request for Forward {
+    type Reply = (Pid, u64);
+}
+struct Relay {
+    target: Pid,
+    resumed: u64,
+}
+impl dreamvm_host_runtime::HandleCall<Forward> for Relay {
+    fn handle_call(
+        &mut self,
+        _: Forward,
+        context: &mut dreamvm_host_runtime::ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedCallReply<(Pid, u64), Self> {
+        let original = context.self_pid().clone();
+        dreamvm_host_runtime::TypedCallReply::<_, Self>::call(
+            self.target.clone(),
+            Inspect {
+                values: vec![40, 2],
+            },
+            TIMEOUT,
+            move |state, result, context| {
+                assert_eq!(context.self_pid(), &original);
+                let reply = call_result(result);
+                assert_eq!(reply, (original, 42));
+                state.resumed += 1;
+                assert_eq!(state.resumed, 1);
+                dreamvm_host_runtime::TypedCallReply::Reply(reply)
+            },
+        )
+    }
+}
+impl dreamvm_host_runtime::TypedGenServer for Relay {
+    type Calls = dreamvm_host_runtime::calls![Forward];
+    type Cast = dreamvm_host_runtime::NoMessage;
+    type Info = dreamvm_host_runtime::NoMessage;
+}
+#[test]
+fn service_call_restores_original_state_and_reply_capability() {
+    let runtime = runtime();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil))
+        .unwrap();
+    let target = target.pid().clone();
+    let relay = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed(move || Relay {
+            target: target.clone(),
+            resumed: 0,
+        }))
+        .unwrap();
+    assert_eq!(
+        relay.call_blocking(Forward, TIMEOUT).unwrap(),
+        (relay.pid().clone(), 42)
+    );
+}
+
+struct PanicAfterEncoding {
+    drops: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl Encode for PanicAfterEncoding {
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        Inspect { values: vec![42] }.encode_selected(context)
+    }
+}
+impl Request for PanicAfterEncoding {
+    type Reply = (Pid, u64);
+}
+impl Drop for PanicAfterEncoding {
+    fn drop(&mut self) {
+        self.drops.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("formed request source retirement");
+    }
+}
+struct PoisonRelay {
+    target: Pid,
+    source_drops: Arc<std::sync::atomic::AtomicUsize>,
+    state_drops: Arc<std::sync::atomic::AtomicUsize>,
+    resumed: Arc<std::sync::atomic::AtomicUsize>,
+    terminated: std::sync::mpsc::Sender<Term>,
+}
+impl Drop for PoisonRelay {
+    fn drop(&mut self) {
+        self.state_drops
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+impl dreamvm_host_runtime::HandleCall<Forward> for PoisonRelay {
+    fn handle_call(
+        &mut self,
+        _: Forward,
+        _: &mut dreamvm_host_runtime::ServiceContext<'_>,
+    ) -> dreamvm_host_runtime::TypedCallReply<(Pid, u64), Self> {
+        dreamvm_host_runtime::TypedCallReply::<_, Self>::call(
+            self.target.clone(),
+            PanicAfterEncoding {
+                drops: self.source_drops.clone(),
+            },
+            TIMEOUT,
+            |state, result, _| {
+                state
+                    .resumed
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                dreamvm_host_runtime::TypedCallReply::Reply(call_result(result))
+            },
+        )
+    }
+}
+impl dreamvm_host_runtime::TypedGenServer for PoisonRelay {
+    type Calls = dreamvm_host_runtime::calls![Forward];
+    type Cast = dreamvm_host_runtime::NoMessage;
+    type Info = dreamvm_host_runtime::NoMessage;
+    fn terminate(self, reason: OwnedTerm, _: &mut dreamvm_host_runtime::ServiceContext<'_>) {
+        self.terminated
+            .send(dreamvm_etf::owned_to_etf(reason).unwrap())
+            .unwrap();
+    }
+}
+#[test]
+fn formed_request_drop_panic_selects_original_orderly_exit_without_call_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = runtime();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil))
+        .unwrap();
+    let target_pid = target.pid().clone();
+    let source_drops = Arc::new(AtomicUsize::new(0));
+    let state_drops = Arc::new(AtomicUsize::new(0));
+    let resumed = Arc::new(AtomicUsize::new(0));
+    let (terminated, reason) = std::sync::mpsc::channel();
+    let relay = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed({
+            let source_drops = source_drops.clone();
+            let state_drops = state_drops.clone();
+            let resumed = resumed.clone();
+            move || PoisonRelay {
+                target: target_pid.clone(),
+                source_drops: source_drops.clone(),
+                state_drops: state_drops.clone(),
+                resumed: resumed.clone(),
+                terminated: terminated.clone(),
+            }
+        }))
+        .unwrap();
+    assert!(relay.call_blocking(Forward, TIMEOUT).is_err());
+    assert_eq!(
+        reason.recv_timeout(TIMEOUT).unwrap(),
+        Term::Atom(atom("system_limit"))
+    );
+    assert_eq!(source_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(resumed.load(Ordering::SeqCst), 0);
+    // A subsequent target call proves the failed source never ran its callback.
+    assert_eq!(target.call_blocking(TargetCalls, TIMEOUT).unwrap(), 0);
+    let _ = runtime.shutdown();
+    assert_eq!(state_drops.load(Ordering::SeqCst), 1);
+    assert!(reason.try_recv().is_err());
+}
+
+struct RawRelay;
+impl GenServer for RawRelay {
+    type State = (Atom, u64);
+    fn init(args: Term) -> Result<Self::State, Term> {
+        match &args {
+            Term::Atom(target) => Ok((target.clone(), 0)),
+            _ => Err(args),
+        }
+    }
+    fn handle_cast(state: Self::State, _: Term, _: &mut Context<'_>) -> Action<Self::State> {
+        Action::Continue { state }
+    }
+    fn handle_info(state: Self::State, _: Term, _: &mut Context<'_>) -> Action<Self::State> {
+        Action::Continue { state }
+    }
+    fn handle_call(
+        state: Self::State,
+        call: Call,
+        context: &mut Context<'_>,
+    ) -> CallReply<Self::State> {
+        let original = context.self_pid();
+        CallReply::call(
+            state.clone(),
+            state.0,
+            Inspect {
+                values: vec![40, 2],
+            },
+            TIMEOUT,
+            move |mut state, result, context| {
+                assert_eq!(context.self_pid(), original);
+                let (caller, value) = call_result(result);
+                assert_eq!(caller.to_erly(), original);
+                assert_eq!(value, 42);
+                state.1 += 1;
+                assert_eq!(state.1, 1);
+                call.reply(
+                    Term::Tuple(vec![Term::Pid(original), Term::SmallInteger(42)]),
+                    state,
+                )
+            },
+        )
+    }
+}
+#[test]
+fn raw_call_retains_consuming_state_and_original_reply_capability() {
+    let runtime = runtime();
+    let _target = runtime
+        .node()
+        .spawn_service_blocking(
+            ServiceSpec::gen_server::<Echo>(Term::Nil).registered(atom("echo_target")),
+        )
+        .unwrap();
+    let relay = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<RawRelay>(Term::Atom(atom(
+            "echo_target",
+        ))))
+        .unwrap();
+    assert_eq!(
+        relay.call_blocking(Forward, TIMEOUT).unwrap(),
+        (relay.pid().clone(), 42)
+    );
+}
+#[test]
+fn initialization_call_uses_reserved_service_pid_before_returning_state() {
+    let runtime = runtime();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil))
+        .unwrap();
+    let target = target.pid().clone();
+    let (done, completed) = std::sync::mpsc::channel();
+    let relay = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed_async(move |context| {
+            let target = target.clone();
+            let done = done.clone();
+            Box::pin(async move {
+                let original = context.self_pid().clone();
+                assert_eq!(
+                    context
+                        .call(
+                            target.clone(),
+                            Inspect {
+                                values: vec![40, 2]
+                            },
+                            TIMEOUT
+                        )
+                        .await
+                        .unwrap(),
+                    (original.clone(), 42)
+                );
+                done.send(original).unwrap();
+                Ok::<_, String>(Relay { target, resumed: 0 })
+            })
+        }))
+        .unwrap();
+    assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *relay.pid());
+    assert_eq!(
+        relay.call_blocking(Forward, TIMEOUT).unwrap(),
+        (relay.pid().clone(), 42)
+    );
+}
+
+#[test]
+fn abandoning_a_waiting_call_closes_the_original_caller_without_stopping_target() {
+    let runtime = runtime();
+    let target = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<Echo>(Term::Nil))
+        .unwrap();
+    let target_pid = target.pid().clone();
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let (done, completed) = std::sync::mpsc::channel();
+    let _process=runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        let original=context.self_pid();
+        context.ready();
+        {
+            let call=context.call(target_pid,Inspect {values:vec![]},TIMEOUT);
+            tokio::pin!(call);
+            tokio::select! {
+                result=&mut call => panic!("waiting call returned before abandonment: {result:?}"),
+                _=stopped => {}
+            }
+        }
+        assert!(context.send(original,42_u64).is_err());
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        if target.call_blocking(TargetPending, TIMEOUT).unwrap() == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "actual target never retained original call capability"
+        );
+    }
+    stop.send(()).unwrap();
+    completed.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(target.call_blocking(Release, TIMEOUT).unwrap(), 1);
+    assert_eq!(target.call_blocking(TargetPending, TIMEOUT).unwrap(), 0);
 }
