@@ -7,7 +7,7 @@
 //!
 //! Spawning uses a separate initialization acknowledgement so the scheduler
 //! never waits for code which it must itself drive. The body acknowledges by
-//! calling `ready`, receiving its first message, or returning. Errors and
+//! calling `ready`, reaching its first receive, probe or apply, or returning. Errors and
 //! panics before that point are reported as initialization failures.
 //!
 //! # Exit behavior
@@ -424,6 +424,13 @@ impl Drop for NativeReceiveGuard {
 }
 
 impl NativeMailbox {
+    fn ensure_live(&self) -> Result<(), ProcessEffectError> {
+        if self.state.lock().expect("native context poisoned").closed {
+            return Err(ProcessEffectError::ProcessGone);
+        }
+        Ok(())
+    }
+
     async fn receive(
         self: &Arc<Self>,
         effects: &RuntimeHostEffects,
@@ -1073,6 +1080,75 @@ mod async_effect_cancellation_tests {
         }
     }
 
+    #[cfg(feature = "beam")]
+    #[test]
+    fn lost_thread_apply_completion_refuses_effects_before_pid_teardown() {
+        let TestContext {
+            ctx,
+            host_ops,
+            _registry: registry,
+            _table,
+            ..
+        } = test_context("thread-lost-apply@host");
+        let pid = ctx.pid.clone();
+        let caller = std::thread::spawn(move || {
+            let mut ctx = ThreadCtx {
+                pid: ctx.pid,
+                mailbox: ctx.mailbox,
+                ack: ctx.ack,
+                host_op_tx: ctx.host_op_tx,
+                kernel_mask: ctx.kernel_mask,
+                resource_owner: ctx.resource_owner,
+            };
+            assert!(matches!(
+                ctx.apply(Atom::known("erlang"), Atom::known("self"), vec![]),
+                Err(dreamvm_node_substrate::ProcessApplyError::Closed)
+            ));
+            assert_eq!(
+                ctx.send(ctx.self_pid(), 1_u64),
+                Err(ProcessEffectError::ProcessGone)
+            );
+            assert_eq!(
+                ctx.link(ctx.self_pid()),
+                Err(ProcessEffectError::ProcessGone)
+            );
+            assert_eq!(
+                ctx.monitor(ctx.self_pid()),
+                Err(ProcessEffectError::ProcessGone)
+            );
+            assert_eq!(
+                ctx.send_after(ctx.self_pid(), Duration::ZERO, 1_u64),
+                Err(ProcessEffectError::ProcessGone)
+            );
+            assert_eq!(
+                ctx.trap_signal(Sig::Winch),
+                Err(ProcessEffectError::ProcessGone)
+            );
+            assert!(matches!(ctx.probe::<u64>(), Err(TryRecvError::Closed)));
+        });
+        let HostOp::ApplyInProcess { request, .. } = host_ops
+            .recv_timeout(Duration::from_secs(5))
+            .expect("original apply dispatched")
+        else {
+            panic!("expected original apply request");
+        };
+        let generation = request.generation;
+        drop(request.ack);
+        caller.join().unwrap();
+        // Cancellation is still queued. The original published PID remains
+        // live, so these refusals cannot rely on eventual scheduler teardown.
+        assert!(registry.capture_live_process(pid.clone()).is_ok());
+        assert!(
+            matches!(host_ops.recv_timeout(Duration::from_secs(5)).unwrap(),
+            HostOp::CancelProcessApply { pid: canceled, generation: canceled_generation }
+            if canceled == pid && canceled_generation == generation)
+        );
+        assert!(matches!(
+            host_ops.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty | std::sync::mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
     fn dead_target(ctx: &AsyncCtx) -> DreamPid {
         ctx.host_op_tx
             .identity_domain()
@@ -1685,16 +1761,7 @@ pub struct AsyncCtx {
 
 impl AsyncCtx {
     fn ensure_live(&self) -> Result<(), ProcessEffectError> {
-        if self
-            .mailbox
-            .state
-            .lock()
-            .expect("async context poisoned")
-            .closed
-        {
-            return Err(ProcessEffectError::ProcessGone);
-        }
-        Ok(())
+        self.mailbox.ensure_live()
     }
 
     /// Enter a loaded BEAM function as this process and resume with its result.
@@ -2416,7 +2483,7 @@ impl AsyncCtx {
 pub enum RecvTimeout {
     /// The deadline elapsed with the mailbox empty.
     Timeout,
-    /// The mailbox channel closed -- the pid was torn down VM-side. The body
+    /// The process or its execution context closed. The body
     /// must return promptly (the same signal as an unbounded receive returning
     /// `None`).
     Closed,
@@ -2433,15 +2500,15 @@ impl std::fmt::Display for RecvTimeout {
 
 impl std::error::Error for RecvTimeout {}
 
-/// Why a nonblocking mailbox receive returned no message.
+/// Why the resident owner's mailbox probe returned no delivery.
 ///
-/// This follows the same shape as Rust's channel `try_recv` errors while
-/// keeping the channel implementation private to the process home.
+/// Async probes await the owner; thread probes block their admitted thread
+/// for that roundtrip. Neither waits for a later arrival.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
     /// No message is eligible at the owner cutoff. A later send may add one.
     Empty,
-    /// The VM-side process was torn down. The body should return promptly.
+    /// The process or its execution context closed. Return promptly.
     Closed,
 }
 
@@ -2460,7 +2527,9 @@ impl std::error::Error for TryRecvError {}
 /// process body.
 ///
 /// Receiving blocks this process's admitted OS thread. It does not suspend
-/// through a VM `Env`.
+/// through a VM `Env`. After this execution context closes, all messaging,
+/// timer and lifecycle effects refuse with [`ProcessEffectError::ProcessGone`]
+/// before enqueue, even while PID teardown is pending. Apply reports `Closed`.
 pub struct ThreadCtx {
     pid: DreamPid,
     mailbox: Arc<NativeMailbox>,
@@ -2515,6 +2584,7 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
+        self.mailbox.ensure_live()?;
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
 
@@ -2540,6 +2610,7 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
+        self.mailbox.ensure_live()?;
         reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
     }
 
@@ -2595,6 +2666,7 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
+        self.mailbox.ensure_live()?;
         let destination = timer_dest_to_selected(
             self.host_op_tx.identity_domain(),
             &self.host_op_tx.live_node(),
@@ -2655,6 +2727,7 @@ impl ThreadCtx {
         timer: &DreamRef,
         cancel: bool,
     ) -> Result<Option<Duration>, ProcessEffectError> {
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send_selected_native_timer_access(self.pid.clone(), timer.clone(), cancel, Some(ack))
@@ -2683,6 +2756,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the link can
     /// be applied or acknowledged.
     pub fn link(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Link {
@@ -2715,6 +2789,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the unlink can
     /// be applied or acknowledged.
     pub fn unlink(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Unlink {
@@ -2767,6 +2842,7 @@ impl ThreadCtx {
     where
         T: Encode + Send + 'static,
     {
+        self.mailbox.ensure_live()?;
         {
             let source = SelectedHostSendSource::from_typed(reason);
             let (ack, rx) = ProcessEffectAck::channel();
@@ -2803,6 +2879,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the monitor
     /// can be applied or acknowledged.
     pub fn monitor(&mut self, target: DreamPid) -> Result<ProcessMonitor, ProcessEffectError> {
+        self.mailbox.ensure_live()?;
         let reference = fresh_process_ref(self.host_op_tx.identity_domain());
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
@@ -2833,6 +2910,7 @@ impl ThreadCtx {
     /// can be applied or acknowledged. A `monitor` this process is not (or no
     /// longer) watching through is not an error: it resolves to `Ok(false)`.
     pub fn demonitor(&mut self, monitor: &ProcessMonitor) -> Result<bool, ProcessEffectError> {
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Demonitor {
@@ -2863,6 +2941,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the
     /// subscription can be applied or acknowledged.
     pub fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
+        self.mailbox.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::MonitorNodes {
@@ -2891,7 +2970,8 @@ impl ThreadCtx {
     ///
     /// # Errors
     ///
-    /// Without the `beam` feature, always returns
+    /// A closed execution context returns [`ProcessEffectError::ProcessGone`].
+    /// For a live context without the `beam` feature, returns
     /// [`ProcessEffectError::SignalUnsupported`]: this runtime has no OS-signal
     /// delivery path. With the `beam` feature, returns
     /// [`ProcessEffectError::ProcessGone`] if this process no longer exists
@@ -2899,6 +2979,7 @@ impl ThreadCtx {
     /// [`ProcessEffectError::VmStopped`] if the VM stops before the
     /// subscription can be applied or acknowledged.
     pub fn trap_signal(&mut self, signal: Sig) -> Result<(), ProcessEffectError> {
+        self.mailbox.ensure_live()?;
         #[cfg(not(feature = "beam"))]
         {
             let _ = signal;
@@ -3037,6 +3118,9 @@ impl ThreadCtx {
         arguments: Vec<OwnedTerm>,
         caught: bool,
     ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.mailbox
+            .ensure_live()
+            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
         self.ack.fire(InitAck::Ready);
         let (receive, mut cancellation) = self.mailbox.dispatch_apply(
             &self.host_op_tx,

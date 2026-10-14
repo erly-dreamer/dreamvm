@@ -168,6 +168,8 @@ function under this pid, then return on this exact OS thread. Mailbox,
 dictionary and group leader persist across the call. The admitted thread and
 its ceiling permit remain owned until its body finishes. An uncaught exception
 closes the process; `apply_caught` returns its class, reason and stacktrace.
+A lost apply completion closes the execution context immediately, so later
+sends, timers and lifecycle effects refuse while owner teardown proceeds.
 Blocking `Node` calls and sends run directly on this thread home. From an async
 host, prefer their async siblings or move synchronous composition to
 `tokio::task::spawn_blocking`.
