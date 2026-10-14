@@ -223,7 +223,6 @@ impl NativeMessageInbox {
         // recovered guard a later caller sees has lost nothing. Partitioning
         // afterwards is infallible.
         let selected: Vec<bool> = buf.iter().map(|c| keep(&c.to)).collect();
-        #[cfg(test)]
         if !selected.contains(&true) {
             // Preserve the previous nonempty scan's capacity target without
             // moving messages belonging to another scheduler.
@@ -231,7 +230,7 @@ impl NativeMessageInbox {
             self.queued.store(buf.len(), Ordering::Relaxed);
             return Vec::new();
         }
-        // Partition in place: matching completions move to `taken`, the rest
+        // Partition matching completions into `taken`; the rest
         // stay (order-preserving for both, so per-destination FIFO holds).
         let mut taken = Vec::new();
         let mut remain = Vec::with_capacity(buf.len());
@@ -285,7 +284,6 @@ impl NativeMessageInbox {
         // Decide before taking, so a panicking `keep` leaves the queue intact.
         // See [`Self::drain_where`].
         let selected: Vec<bool> = buf.iter().map(|message| keep(&message.to)).collect();
-        #[cfg(test)]
         if !selected.contains(&true) {
             // Preserve the previous nonempty scan's capacity target without
             // moving messages belonging to another scheduler.

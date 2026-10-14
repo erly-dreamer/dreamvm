@@ -665,7 +665,10 @@ unrelated contained panic cannot silently disable future dialing; replies still
 run only after the queue lock is released. Where a critical section must
 consult a caller predicate, as the native-message and socket-delivery drains
 do, it decides against the intact queue before taking the queue apart, so a
-panicking predicate leaves every queued item for the next drain.
+panicking predicate leaves every queued item for the next drain. Native-message
+selective drains skip partitioning when no recipient matches,
+shrinking excess capacity to the existing scan target. Matched and mixed
+scans retain their original stable partition and returned-vector custody.
 
 Production code reaches these stores through an explicitly installed current-VM
 context or a captured `Arc`. Some stores retain thread-local fallbacks for
