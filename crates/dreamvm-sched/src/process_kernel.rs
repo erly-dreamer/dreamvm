@@ -10562,7 +10562,10 @@ pub(crate) struct TerminalCleanupAdmission {
 #[cfg(feature = "beam")]
 enum TerminalCleanupAdmissionCold {
     Incident(crate::host_attachment::HostPanic),
-    Cleanup(PreparedResidentTerminalCleanupOwner),
+    Cleanup(
+        PreparedResidentTerminalCleanupOwner,
+        crate::host_attachment::HostTerminalExitPolicy,
+    ),
 }
 
 impl TerminalCleanupAdmission {
@@ -10577,7 +10580,7 @@ impl TerminalCleanupAdmission {
     #[cfg(feature = "beam")]
     fn take_incident(&mut self) -> Option<crate::host_attachment::HostPanic> {
         match self.cold.as_mut() {
-            Some(TerminalCleanupAdmissionCold::Cleanup(cleanup)) => {
+            Some(TerminalCleanupAdmissionCold::Cleanup(cleanup, _)) => {
                 cleanup.native_apply_incident.take()
             }
             Some(TerminalCleanupAdmissionCold::Incident(_)) => {
@@ -10592,12 +10595,18 @@ impl TerminalCleanupAdmission {
     }
 
     #[cfg(feature = "beam")]
-    fn take_cleanup(&mut self) -> Option<PreparedResidentTerminalCleanupOwner> {
-        if matches!(self.cold, Some(TerminalCleanupAdmissionCold::Cleanup(_))) {
-            let Some(TerminalCleanupAdmissionCold::Cleanup(cleanup)) = self.cold.take() else {
+    fn take_cleanup(
+        &mut self,
+    ) -> Option<(
+        PreparedResidentTerminalCleanupOwner,
+        crate::host_attachment::HostTerminalExitPolicy,
+    )> {
+        if matches!(self.cold, Some(TerminalCleanupAdmissionCold::Cleanup(..))) {
+            let Some(TerminalCleanupAdmissionCold::Cleanup(cleanup, policy)) = self.cold.take()
+            else {
                 unreachable!()
             };
-            Some(cleanup)
+            Some((cleanup, policy))
         } else {
             None
         }
@@ -10608,6 +10617,7 @@ impl TerminalCleanupAdmission {
         &mut self,
         mut cleanup: PreparedResidentTerminalCleanupOwner,
         incident: Option<crate::host_attachment::HostPanic>,
+        policy: crate::host_attachment::HostTerminalExitPolicy,
     ) {
         let mut first = self.take_incident();
         if let Some(incident) = incident {
@@ -10618,7 +10628,7 @@ impl TerminalCleanupAdmission {
             "one terminal restores its cleanup once"
         );
         cleanup.native_apply_incident = first;
-        self.cold = Some(TerminalCleanupAdmissionCold::Cleanup(cleanup));
+        self.cold = Some(TerminalCleanupAdmissionCold::Cleanup(cleanup, policy));
     }
 }
 
@@ -12026,9 +12036,12 @@ fn admit_pending_terminal_cleanup(
     };
     assert_eq!(lease.address().directory_generation(), admission.directory);
     #[cfg(feature = "beam")]
-    let preparation = match admission.take_cleanup() {
-        Some(cleanup) => prepare_resident_terminal_with_cleanup(lease, hosts, fibers, cleanup),
-        None => prepare_resident_terminal(lease, hosts, fibers),
+    let (preparation, native_policy) = match admission.take_cleanup() {
+        Some((cleanup, policy)) => (
+            prepare_resident_terminal_with_cleanup(lease, hosts, fibers, cleanup),
+            Some(policy),
+        ),
+        None => (prepare_resident_terminal(lease, hosts, fibers), None),
     };
     #[cfg(not(feature = "beam"))]
     let preparation = prepare_resident_terminal(lease, hosts, fibers);
@@ -12084,7 +12097,16 @@ fn admit_pending_terminal_cleanup(
         prepared.host_exit_policy = if reason.is_kill() {
             crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
         } else {
-            crate::host_attachment::HostTerminalExitPolicy::Orderly
+            #[cfg(feature = "beam")]
+            if let Some(policy) = native_policy {
+                policy
+            } else {
+                crate::host_attachment::HostTerminalExitPolicy::Orderly
+            }
+            #[cfg(not(feature = "beam"))]
+            {
+                crate::host_attachment::HostTerminalExitPolicy::Orderly
+            }
         };
         if matches!(
             &prepared.attachment,
@@ -13681,7 +13703,7 @@ impl PendingSelectedResidentTerminal {
             Self::Admission(admission) => {
                 if matches!(
                     admission.cold,
-                    Some(TerminalCleanupAdmissionCold::Cleanup(_))
+                    Some(TerminalCleanupAdmissionCold::Cleanup(..))
                 ) {
                     return Err(TerminalTransferRefusal::Root(
                         dreamvm_term::RegionRootValidationRejection::OwnerStorageMalformed,
@@ -56792,8 +56814,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         if task.interp.has_parked_direct_process_bif_trap() {
             let _ = task.interp.abort_parked_direct_process_bif_trap();
         }
-        let pending_trap_retirement = pending_trap
-            .map(|future| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(future))));
         task.interp.cancel_direct_process_bif_tail_return();
         if let Some(parent) = task
             .process_apply_parent
@@ -56808,13 +56828,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             parent.result = Some(crate::task::ProcessApplySettlement::Terminal {
                 reason: OwnedTerm::portable_atom(erly_symbols::Atom::known("system_limit")),
                 force_immediate: false,
-                containment_retirement: Some(containment),
+                containment_retirement: Some(crate::task::ProcessApplyPostpublicationRetirement {
+                    containment,
+                    trap: pending_trap,
+                }),
                 completion,
-                incident: pending_trap_retirement.and_then(Result::err),
+                incident: None,
             });
             self.process_mut().status = ProcessStatus::Waiting;
             return;
         }
+        let pending_trap_retirement = pending_trap
+            .map(|future| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(future))));
         let PreparedRunningProcessBifContainment {
             retry,
             mut terminal,
@@ -74207,16 +74232,21 @@ impl ProcessKernel {
     ) -> Result<ResidentTerminalStart, ResidentTerminalPrepareError> {
         let mut preclose_panic = preclose_panic;
         #[cfg(feature = "beam")]
+        let mut reason = reason;
+        #[cfg(feature = "beam")]
         if cleanup_hint.is_none()
             && let Ok(Some(restored)) = self.restore_rust_apply_for_terminal(pid)
         {
             let RestoredRustApplyTerminal {
                 mut cleanup,
-                reason,
-                force_immediate: _,
+                reason: child_reason,
+                force_immediate,
                 incident,
             } = restored;
-            cleanup.active_reason_retirement = reason;
+            if force_immediate {
+                reason = ExitReason::Kill;
+            }
+            cleanup.active_reason_retirement = child_reason;
             if let Some(incident) = incident {
                 retain_first_panic(Err(incident), &mut preclose_panic);
             }
@@ -76129,10 +76159,16 @@ impl ProcessKernel {
                     let RestoredRustApplyTerminal {
                         mut cleanup,
                         reason,
-                        force_immediate: _,
+                        force_immediate,
                         incident,
                     } = restored;
-                    cleanup.active_reason_retirement = reason;
+                    if force_immediate {
+                        cleanup.active_reason_replacement = reason;
+                        cleanup.active_status_replacement =
+                            Some(ExitStatusReason { is_normal: false });
+                    } else {
+                        cleanup.active_reason_retirement = reason;
+                    }
                     let Some(mut lease) = self
                         .residents
                         .lease_pid(&due_pid)
@@ -76145,7 +76181,16 @@ impl ProcessKernel {
                     else {
                         unreachable!("original restoration retains its terminal admission")
                     };
-                    admission.install_cleanup(cleanup, incident);
+                    admission.force_immediate |= force_immediate;
+                    admission.install_cleanup(
+                        cleanup,
+                        incident,
+                        if force_immediate {
+                            crate::host_attachment::HostTerminalExitPolicy::UntrappableKill
+                        } else {
+                            crate::host_attachment::HostTerminalExitPolicy::Orderly
+                        },
+                    );
                     lease.finish_parked();
                 }
                 Ok(None) | Err(()) => {}
@@ -77804,7 +77849,20 @@ impl ProcessKernel {
                 }
                 None => (None, false, None, None, None),
             };
-        if let Some(later) = retire_selected_send_values((task, returned, containment_retirement)) {
+        if let Some(retirement) = containment_retirement {
+            let crate::task::ProcessApplyPostpublicationRetirement { containment, trap } =
+                retirement;
+            if let Some(later) = retire_selected_send_values(trap) {
+                retain_first_panic(Err(later), &mut incident);
+            }
+            if let Some(later) = retire_selected_send_values(containment) {
+                retain_first_panic(Err(later), &mut incident);
+            }
+        }
+        if let Some(later) = retire_selected_send_values(task) {
+            retain_first_panic(Err(later), &mut incident);
+        }
+        if let Some(later) = retire_selected_send_values(returned) {
             retain_first_panic(Err(later), &mut incident);
         }
         Ok(Some(RestoredRustApplyTerminal {
@@ -105144,7 +105202,7 @@ mod tests {
     #[cfg(feature = "beam")]
     #[test]
     fn parked_rust_terminal_restore_refusal_keeps_original_owner_and_cause() {
-        for uncaught in [true, false] {
+        for (uncaught, force_immediate) in [(true, false), (false, false), (true, true)] {
             let mut scheduler =
                 crate::Scheduler::new(AtomTable::default(), dreamvm_bif_erlang::BifTable::new())
                     .unwrap();
@@ -105181,14 +105239,18 @@ mod tests {
             task.try_prepare_terminal_cleanup().unwrap();
             let (ack, mut completion) = dreamvm_node_substrate::ProcessApplyAck::channel();
             kernel.enter_rust_apply(&pid, task, 1, false, ack).unwrap();
-            let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
+            let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known(if force_immediate {
+                "killed"
+            } else {
+                "boom"
+            }));
             if uncaught {
                 kernel
                     .residents
                     .with_beam_task_mut(&pid, |task| {
                         task.process_apply_parent.as_mut().unwrap()[0].result =
                             Some(crate::task::ProcessApplySettlement::Terminal {
-                                force_immediate: false,
+                                force_immediate,
                                 containment_retirement: None,
                                 reason: reason.clone(),
                                 completion:
@@ -105203,11 +105265,18 @@ mod tests {
                     .unwrap();
             }
             kernel.host_attachments.reject_next_apply_restore_for_test();
-            if uncaught {
+            if uncaught && !force_immediate {
                 assert!(!kernel.restore_process_apply_parent(&pid));
             } else {
                 assert!(matches!(
-                    kernel.select_resident_exit(&pid, ExitReason::Kill),
+                    kernel.select_resident_exit(
+                        &pid,
+                        if force_immediate {
+                            ExitReason::Normal
+                        } else {
+                            ExitReason::Kill
+                        }
+                    ),
                     Ok(ResidentTerminalStart::Deferred)
                 ));
             }
@@ -105243,7 +105312,7 @@ mod tests {
                     .unwrap(),
                 uncaught
             );
-            if uncaught {
+            if uncaught && !force_immediate {
                 assert!(kernel.restore_process_apply_parent(&pid));
             }
             for _ in 0..64 {
@@ -105265,7 +105334,10 @@ mod tests {
                 completion.try_recv().unwrap(),
                 Err(dreamvm_node_substrate::ProcessApplyError::Closed)
             ));
-            assert_eq!(exits.load(Ordering::SeqCst), usize::from(uncaught));
+            assert_eq!(
+                exits.load(Ordering::SeqCst),
+                usize::from(uncaught && !force_immediate)
+            );
             assert_eq!(drops.load(Ordering::SeqCst), 1);
         }
     }

@@ -4295,12 +4295,18 @@ pub(crate) enum ProcessApplyHome {
     },
 }
 
+/// Move-only published-effect custody retired after original-home restoration.
+pub(crate) struct ProcessApplyPostpublicationRetirement {
+    pub(crate) containment: crate::process_kernel::PreparedRunningProcessBifContainment,
+    pub(crate) trap: Option<dreamvm_process::TrapFuture>,
+}
+
 /// Detached settlement awaiting original-home restoration.
 pub(crate) enum ProcessApplySettlement {
     Returned(dreamvm_node_substrate::ProcessApplyResult),
     Terminal {
         force_immediate: bool,
-        containment_retirement: Option<crate::process_kernel::PreparedRunningProcessBifContainment>,
+        containment_retirement: Option<ProcessApplyPostpublicationRetirement>,
         reason: dreamvm_term::OwnedTerm,
         completion: crate::run_loop::PendingActiveBeamCompletion,
         incident: Option<crate::host_attachment::HostPanic>,
