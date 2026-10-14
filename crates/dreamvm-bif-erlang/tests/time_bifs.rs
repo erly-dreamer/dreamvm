@@ -212,3 +212,33 @@ fn universaltime_to_posixtime_rejects_year_below_1600() {
     .expect("u2p year 1600 ok");
     assert_eq!(as_int(&got), -11676096000, "u2p year 1600");
 }
+
+#[test]
+fn published_time_offset_getters_preserve_units_in_one_vm() {
+    let harness = new_harness();
+    let offset = as_int(&call(&harness, "time_offset", &[]).unwrap());
+    for (unit, divisor) in [
+        ("native", 1),
+        ("nanosecond", 1),
+        ("microsecond", 1000),
+        ("millisecond", 1_000_000),
+        ("second", 1_000_000_000),
+    ] {
+        let value = call(
+            &harness,
+            "time_offset",
+            &[Term::Atom(unit.parse().unwrap())],
+        )
+        .unwrap();
+        assert_eq!(as_int(&value), offset.div_euclid(divisor));
+    }
+    assert!(
+        call(
+            &harness,
+            "time_offset",
+            &[Term::Atom("invalid".parse().unwrap())]
+        )
+        .is_err()
+    );
+    assert_eq!(as_int(&call(&harness, "time_offset", &[]).unwrap()), offset);
+}

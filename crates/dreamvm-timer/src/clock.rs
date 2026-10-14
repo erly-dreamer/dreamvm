@@ -410,6 +410,17 @@ impl VmClock {
     fn write_state(&self) -> std::sync::LockResult<RwLockWriteGuard<'_, State>> {
         self.state.write()
     }
+    /// Read the published offset without sampling either native clock.
+    /// A prepared or canceled proposal does not change this value.
+    ///
+    /// # Panics
+    /// Panics if an invariant failure while holding the write guard poisoned the clock.
+    #[must_use]
+    pub fn committed_offset_ns(&self) -> i64 {
+        self.read_state()
+            .expect("VM clock lock is not poisoned")
+            .offset
+    }
     /// Extrapolate the committed correction anchor without consuming updates.
     ///
     /// # Errors

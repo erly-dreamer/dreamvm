@@ -111,7 +111,11 @@ publication. Preliminary single mode retains an unpublished shadow offset;
 finalization publishes one admitted change and returns its prior state.
 
 `VirtualClock::for_vm_clock` binds the existing virtual override to this same
-owner. Its first freeze seeds the owner's committed monotonic observation;
+owner. Frozen observations pair the virtual monotonic value with the owner's
+published offset without sampling native clocks; checked addition preserves
+representability refusal. Offset-only readers borrow that same committed
+value without cloning the VM owner. Its first freeze seeds the owner's
+committed monotonic observation;
 the original override and test capability retain their existing identity.
 
 VM construction qualifies the clock before publishing runtime state. Registry

@@ -419,9 +419,10 @@ providers return the nanosecond frequency of DREAM's native clock through
 lexical scalar terminals. They replace the owning-term callbacks while
 preserving the values used by OTP's `erlang.erl` time conversions.
 Selected zero-argument `erlang` and `os` clock getters install exact signed
-clock values in the caller's destination. `erlang:system_time` and
-`time_offset` observe the original paired VM clock, including the same virtual
-override used by timer deadlines. The process-global initial offset is removed.
+clock values in the caller's destination. `erlang:system_time` observes the
+original paired VM clock, including the same virtual override used by timer
+deadlines. `time_offset` borrows its published offset without a host sample;
+frozen paired observations use that offset directly. The process-global initial offset is removed.
 `os:system_time` continues to sample the host wall clock in production. Unit-converting `/1` getters retain
 one native tick sample and the unit root through a bounded yielding
 conversion. They admit positive arbitrary-size frequencies, floor signed
