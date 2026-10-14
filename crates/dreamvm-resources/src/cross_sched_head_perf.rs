@@ -155,3 +155,15 @@ fn fixed_work() {
         );
     });
 }
+
+#[test]
+#[ignore = "shallow channel queue and owned drain layout census"]
+fn layout_census() {
+    println!(
+        "channel_inner_bytes={} channel_drain_bytes={} batch_queue_bytes={} batch_drain_bytes={}",
+        std::mem::size_of::<ChannelInner<u64>>(),
+        std::mem::size_of::<ChannelDrain<u64>>(),
+        std::mem::size_of::<OwnedBatchQueue<u64>>(),
+        std::mem::size_of::<OwnedBatchDrain<u64>>()
+    );
+}
