@@ -465,11 +465,11 @@ impl AsyncMailbox {
         // against mail or a candidate already undergoing bounded detachment.
         let mut timer = timeout.map(|duration| Box::pin(tokio::time::sleep(duration)));
         std::future::poll_fn(|context| {
-            if let Some(sleep) = timer.as_mut() {
-                if sleep.as_mut().poll(context).is_ready() {
-                    effects.wake_scheduler();
-                    timer = None;
-                }
+            if let Some(sleep) = timer.as_mut()
+                && sleep.as_mut().poll(context).is_ready()
+            {
+                effects.wake_scheduler();
+                timer = None;
             }
             let mut state = self.state.lock().expect("async receive endpoint poisoned");
             let closed = state.closed;
@@ -2330,6 +2330,10 @@ impl AsyncCtx {
     ///
     /// Dropping before commit preserves unread mail. Dropping after commit
     /// discards the owned delivery, just as for [`Self::recv`].
+    /// # Errors
+    ///
+    /// Returns [`RecvTimeout::Timeout`] if the owner cutoff reaches the deadline
+    /// before taking mail, or [`RecvTimeout::Closed`] if the process closes.
     pub async fn recv_timeout<T: Decode>(
         &mut self,
         timeout: Duration,
