@@ -86,6 +86,24 @@ mod tests {
     }
 
     #[test]
+    fn retained_local_calls_and_external_current_calls_use_distinct_generations() {
+        let vm = vm();
+        let replacement = include_bytes!(
+            "../../../../crates/dreamvm-test-fixtures/fixtures/linked_rustler_probe_unloaded.beam"
+        );
+        let result: bool = vm
+            .node()
+            .eval_blocking(
+                "linked_rustler_loader",
+                "generation",
+                &[replacement.to_vec()],
+                Duration::from_secs(5),
+            )
+            .expect("old local callback and current wrapper fallback retain their own authority");
+        assert!(result);
+    }
+
+    #[test]
     fn linked_callbacks_load_and_dispatch_in_each_vm() {
         let first = vm();
         let second = vm();

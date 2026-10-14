@@ -57421,15 +57421,6 @@ fn process_bif_target_requires_wrapper(
         .is_some_and(|interception| entry.native_impl == interception.native_impl)
 }
 
-/// Whether dispatch-table presence is sufficient for a native wrapper call.
-///
-/// Only an explicitly unready module-keyed interception overrides ordinary
-/// dispatch presence. Built-in/static wrapper surfaces have no such entry and
-/// retain their existing fast path.
-fn native_wrapper_dispatch_ready(module_present: bool, interception_ready: Option<bool>) -> bool {
-    module_present && interception_ready != Some(false)
-}
-
 /// Resolve one exact pending/current/old `DreamModule` generation while the
 /// code-server lock is held, then return only owned state.
 fn exact_loaded_resource_call_route(
@@ -77468,6 +77459,20 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 .map(|idx| idx as usize)
                 .or_else(|| ctx.process_bif_table.lookup(module_name, func_name, arity));
             if let Some(idx) = process_bif_idx {
+                if ctx.process_bif_table.rustler_call(idx).is_some()
+                    && current_loaded_resource_call_route(
+                        ctx.process_bif_table,
+                        idx,
+                        module_name,
+                        ctx,
+                    )
+                    .is_none()
+                {
+                    // An external call uses current code even when retained
+                    // old code in the same module initiated it. An unactivated
+                    // current generation keeps its original BEAM fallback.
+                    return FallThrough;
+                }
                 {
                     let selected = ctx
                         .process_bif_table
@@ -77576,22 +77581,16 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             return None;
         }
 
-        let interception_ready = if let Some(server) = ctx.code_server.as_ref() {
+        // Loaded bytecode is callable even before its native library loads.
+        // Callback admission checks binding separately; a present wrapper must
+        // retain its own fallback instead of being autoloaded repeatedly.
+        let module_present = if let Some(server) = ctx.code_server.as_ref() {
             let server = server.lock().unwrap();
-            if server.is_preloaded(module.atom()) {
-                return None;
-            }
-            // Wrapper bytecode can be pre-registered for dispatch before its
-            // `on_load` transaction has established the exact current native
-            // binding. Presence alone is therefore insufficient authority.
-            server.module_nif_interception_ready(module.atom())
+            server.is_preloaded(module.atom()) || server.current_module(module.atom()).is_some()
         } else {
-            // Standalone/unit dispatch contexts have no module-keyed load
-            // authority to consult. Preserve the historical module-table
-            // readiness rule rather than inventing an unresolvable autoload.
-            None
+            modules.contains_key(&module)
         };
-        if native_wrapper_dispatch_ready(modules.contains_key(&module), interception_ready) {
+        if module_present {
             return None;
         }
 

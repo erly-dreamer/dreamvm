@@ -2671,18 +2671,6 @@ impl Scheduler {
                     return Err(error.to_string());
                 }
             };
-        if let Some(module) = activated.iter().find(|module| {
-            matches!(
-                server.module_nif_interception_ready(module.module().module_name()),
-                Some(false)
-            )
-        }) {
-            let module = module.module().module_name().clone();
-            drop(generation_receipt);
-            return Err(format!(
-                "module {module} committed without a committed native binding"
-            ));
-        }
         if let Some(notice) = boot_notice {
             server
                 .commit_boot_loaded_notification(notice)
