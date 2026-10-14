@@ -306,7 +306,7 @@ fn selected_scheduler_pair() -> (Scheduler, Scheduler) {
 }
 
 #[test]
-fn embedded_drop_closes_an_open_pending_child_with_normal() {
+fn embedded_drop_interrupts_an_open_pending_child() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _runtime_context = runtime.enter();
     let (mut owner, mut sibling) = selected_scheduler_pair();
@@ -336,18 +336,15 @@ fn embedded_drop_closes_an_open_pending_child_with_normal() {
         Some(dreamvm_process::RegName::Pid(pid.clone()))
     );
 
-    // Keep every external startup owner live. Embedded scheduler shutdown must
-    // select portable normal through the resident's exact startup cleanup,
-    // then finish the same physical close before Scheduler::drop returns.
+    // Keep every external startup owner live. The VM's synthetic normal halt
+    // interrupts startup and closes the original resident before Drop returns.
+    // Committed halt suppresses ordinary link and monitor fanout.
     drop(owner);
 
     assert!(completion.is_completed());
-    assert_eq!(
-        completion
-            .selected_reason_atom()
-            .expect("open VM halt publishes one selected reason")
-            .as_str(),
-        "normal"
+    assert!(
+        completion.is_interrupted(),
+        "VM halt interrupts the original initializer receipt"
     );
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     assert_eq!(sibling.test_resident_generation(&pid), None);
@@ -421,7 +418,7 @@ fn embedded_drop_preserves_a_preclosed_pending_child_kill() {
 }
 
 #[test]
-fn embedded_drop_closes_an_open_pending_fiber_with_normal() {
+fn embedded_drop_interrupts_an_open_pending_fiber() {
     let runtime = tokio::runtime::Runtime::new().expect("test runtime");
     let _runtime_context = runtime.enter();
     let mut scheduler = selected_scheduler();
@@ -432,12 +429,9 @@ fn embedded_drop_closes_an_open_pending_fiber_with_normal() {
     drop(scheduler);
 
     assert!(completion.is_completed());
-    assert_eq!(
-        completion
-            .selected_reason_atom()
-            .expect("open fiber halt publishes one selected reason")
-            .as_str(),
-        "normal"
+    assert!(
+        completion.is_interrupted(),
+        "VM halt interrupts the original initializer receipt"
     );
     assert_eq!(drops.load(Ordering::SeqCst), 1);
     drop(receipt);

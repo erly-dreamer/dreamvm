@@ -3005,6 +3005,22 @@ impl TestStartupCompletionObservation {
         self.ticket.is_completed()
     }
 
+    /// Whether the completed startup outcome is typed interruption.
+    ///
+    /// This observes the initializer receipt, not a process-exit fanout reason.
+    #[cfg(feature = "test-observability")]
+    #[must_use]
+    pub fn is_interrupted(&self) -> bool {
+        self.ticket.is_completed()
+            && self
+                .ticket
+                .selected_result
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .is_some_and(Result::is_err)
+    }
+
     /// Portable atom carried by the completed selected startup close.
     #[cfg(feature = "test-observability")]
     #[must_use]
