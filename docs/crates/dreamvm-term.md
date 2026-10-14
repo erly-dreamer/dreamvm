@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+Fragment lifecycle events and their snapshots compile only for tests or
+`test-observability`. Ordinary owners retain the live registration, backing,
+manifest and binary-charge totals needed for resource accounting. Root
+publication keeps its checked roots and ownership without event-counter
+overflow or rollback gates.
+
 Bulk HAMT preparation keeps work evidence and injected reservation ordinals
 only in tests. Ordinary preparation retains exact fallible reservations,
 semantic comparisons and checked node counts without evidence-counter overflow

@@ -2136,6 +2136,7 @@ where
 /// so conservation equations across several fields require quiescence. The
 /// live backing rows observe the same physical allocations owned by a
 /// RegionSet payload; they are never additive to that owner's physical total.
+#[cfg(any(test, feature = "test-observability"))]
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FragmentLifecycleSnapshot {
@@ -2200,17 +2201,29 @@ struct FragmentDomainState {
 
 #[derive(Default)]
 struct FragmentDomainCounters {
+    #[cfg(any(test, feature = "test-observability"))]
     builds: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     seals: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     seal_vm_terminal_rejections: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     shares: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     share_vm_terminal_rejections: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     shared_root_publications: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     shared_root_capabilities: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     transfers: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     admission_attempts: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     admitted_candidates: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     transfer_vm_rejections: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     transfer_vm_terminal_rejections: AtomicU64,
     #[cfg(test)]
     heap_copy_admission_attempts: AtomicU64,
@@ -2226,6 +2239,7 @@ struct FragmentDomainCounters {
     heap_copy_destination_terminal_rejections: AtomicU64,
     #[cfg(test)]
     heap_copy_accounting_panics: AtomicU64,
+    #[cfg(any(test, feature = "test-observability"))]
     retirements: AtomicU64,
     live_registrations: AtomicU64,
     live_backing_requested_bytes: AtomicU64,
@@ -2234,6 +2248,11 @@ struct FragmentDomainCounters {
     live_manifest_requested_allocations: AtomicU64,
     live_manifest_retained_binary_bytes: AtomicU64,
 }
+
+#[cfg(not(any(test, feature = "test-observability")))]
+const _: () = assert!(
+    core::mem::size_of::<FragmentDomainCounters>() == 6 * core::mem::size_of::<AtomicU64>()
+);
 
 /// Cloneable handle to one VM's minimum Fragment protocol domain.
 #[doc(hidden)]
@@ -2859,6 +2878,7 @@ impl FragmentVmDomain {
             return Err(FragmentBuildRejection::AccountingOverflow);
         }
         increment(&self.0.counters.live_registrations, "Fragment registration");
+        #[cfg(any(test, feature = "test-observability"))]
         increment(&self.0.counters.builds, "Fragment build");
         drop(admission_open);
 
@@ -2886,6 +2906,7 @@ impl FragmentVmDomain {
         Ok(building)
     }
 
+    #[cfg(any(test, feature = "test-observability"))]
     /// Snapshot exact cold-path lifecycle accounting.
     #[must_use]
     pub fn lifecycle_snapshot(&self) -> FragmentLifecycleSnapshot {
@@ -3127,6 +3148,7 @@ impl FragmentRegistration {
             "Fragment manifest binary charge accounting",
         );
         subtract(&counters.live_registrations, 1, "Fragment registration");
+        #[cfg(any(test, feature = "test-observability"))]
         increment(&counters.retirements, "Fragment retirement");
     }
 }
@@ -3151,6 +3173,7 @@ impl fmt::Debug for SealedFragmentBacking {
 }
 
 impl SealedFragmentBacking {
+    #[cfg(any(test, feature = "test-observability"))]
     fn domain(&self) -> &FragmentVmDomain {
         &self.registration.domain
     }
@@ -3711,12 +3734,14 @@ impl LocalFragmentBuilding {
             _thread_bound: _,
         } = self;
         if !backing.vm().accepts_fragment_publication() {
+            #[cfg(any(test, feature = "test-observability"))]
             increment(
                 &backing.domain().0.counters.seal_vm_terminal_rejections,
                 "terminal Fragment seal rejection",
             );
             return Err(FragmentBuildRejection::VmTerminal);
         }
+        #[cfg(any(test, feature = "test-observability"))]
         increment(&backing.domain().0.counters.seals, "Fragment seal");
         Ok(SealedUniqueFragment { backing })
     }
@@ -3729,6 +3754,7 @@ impl LocalFragmentBuilding {
             backing,
             _thread_bound: _,
         } = self;
+        #[cfg(any(test, feature = "test-observability"))]
         increment(
             &backing.domain().0.counters.seal_vm_terminal_rejections,
             "injected terminal Fragment seal rejection",
@@ -5415,6 +5441,7 @@ impl SealedUniqueFragment {
                 }
             });
             if !transit.destination.belongs_to_vm(backing.vm()) {
+                #[cfg(any(test, feature = "test-observability"))]
                 increment(
                     &backing.domain().0.counters.transfer_vm_rejections,
                     "Fragment heap-copy transfer rejection",
@@ -5422,12 +5449,14 @@ impl SealedUniqueFragment {
                 return Err(UniqueFragmentTransferRejection::DestinationVmMismatch);
             }
             if !backing.vm().accepts_fragment_publication() {
+                #[cfg(any(test, feature = "test-observability"))]
                 increment(
                     &backing.domain().0.counters.transfer_vm_terminal_rejections,
                     "terminal Fragment transfer rejection",
                 );
                 return Err(UniqueFragmentTransferRejection::DestinationVmTerminal);
             }
+            #[cfg(any(test, feature = "test-observability"))]
             increment(&backing.domain().0.counters.transfers, "Fragment transfer");
             Ok(())
         }));
@@ -5467,12 +5496,14 @@ impl SealedUniqueFragment {
     pub fn into_shared(self) -> Result<SharedImmutableFragment, FragmentShareRejection> {
         let Self { backing } = self;
         if !backing.vm().accepts_fragment_publication() {
+            #[cfg(any(test, feature = "test-observability"))]
             increment(
                 &backing.domain().0.counters.share_vm_terminal_rejections,
                 "terminal Fragment share rejection",
             );
             return Err(FragmentShareRejection::VmTerminal);
         }
+        #[cfg(any(test, feature = "test-observability"))]
         increment(
             &backing.domain().0.counters.shares,
             "Fragment shared publication",
@@ -5577,6 +5608,7 @@ impl SharedImmutableFragment {
         if root_count == 0 || root_count > declared_root_count {
             return Err(SharedRootPublicationRejection::InvalidRoot);
         }
+        #[cfg(any(test, feature = "test-observability"))]
         let root_count_u64 = u64::try_from(root_count)
             .map_err(|_| SharedRootPublicationRejection::AccountingOverflow)?;
         let mut roots = Vec::new();
@@ -5602,17 +5634,20 @@ impl SharedImmutableFragment {
             }
         }
 
-        let counters = &self.backing.domain().0.counters;
-        if !try_add(&counters.shared_root_capabilities, root_count_u64) {
-            return Err(SharedRootPublicationRejection::AccountingOverflow);
-        }
-        if !try_add(&counters.shared_root_publications, 1) {
-            subtract(
-                &counters.shared_root_capabilities,
-                root_count_u64,
-                "shared Fragment root-capability accounting rollback",
-            );
-            return Err(SharedRootPublicationRejection::AccountingOverflow);
+        #[cfg(any(test, feature = "test-observability"))]
+        {
+            let counters = &self.backing.domain().0.counters;
+            if !try_add(&counters.shared_root_capabilities, root_count_u64) {
+                return Err(SharedRootPublicationRejection::AccountingOverflow);
+            }
+            if !try_add(&counters.shared_root_publications, 1) {
+                subtract(
+                    &counters.shared_root_capabilities,
+                    root_count_u64,
+                    "shared Fragment root-capability accounting rollback",
+                );
+                return Err(SharedRootPublicationRejection::AccountingOverflow);
+            }
         }
 
         Ok(SharedFragmentRootGroup { roots })
@@ -6122,6 +6157,7 @@ impl FragmentHeapCopyTerminal {
         }
     }
 
+    #[cfg(any(test, feature = "test-observability"))]
     fn backing(&self) -> &SealedFragmentBacking {
         self.backing
             .as_ref()
@@ -6137,7 +6173,9 @@ impl FragmentHeapCopyTerminal {
                     panic!("injected Fragment heap-copy admission panic");
                 }
             });
+            #[cfg(any(test, feature = "test-observability"))]
             let backing = self.backing();
+            #[cfg(any(test, feature = "test-observability"))]
             increment(
                 &backing.domain().0.counters.admission_attempts,
                 "Fragment heap-copy admission",
@@ -6549,7 +6587,9 @@ impl FragmentHeapCopyTransit {
             .as_ref()
             .map(FragmentHeapCopyBacking::backing)
             .expect("a live heap-copy transit owns one backing");
+        #[cfg(any(test, feature = "test-observability"))]
         let counters = &backing.domain().0.counters;
+        #[cfg(any(test, feature = "test-observability"))]
         increment(&counters.admission_attempts, "Fragment heap-copy admission");
         #[cfg(test)]
         increment(
@@ -6565,6 +6605,7 @@ impl FragmentHeapCopyTransit {
         if !backing.vm().accepts_fragment_publication() {
             return Err(FragmentHeapCopyAdmissionRejection::SourceVmTerminal);
         }
+        #[cfg(any(test, feature = "test-observability"))]
         increment(
             &backing.domain().0.counters.admitted_candidates,
             "Fragment heap-copy admitted source",
@@ -11386,7 +11427,7 @@ mod tests {
         assert_eq!(
             std::mem::size_of::<FragmentDomainCounters>(),
             (19 + 7) * std::mem::size_of::<AtomicU64>(),
-            "ordinary builds erase the seven cfg(test) heap-copy subtype counters"
+            "test builds retain event and heap-copy subtype evidence"
         );
     }
 

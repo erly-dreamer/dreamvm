@@ -77,6 +77,9 @@ pub use binary_builder::{BinaryBuilder, BuildError, BuildFlags, ValueFail};
 pub use binary_storage::BinaryRefcInfo;
 #[doc(hidden)]
 pub use binary_storage::resident_binary_bit_extent_supported;
+#[cfg(any(test, feature = "test-observability"))]
+#[doc(hidden)]
+pub use execution_word::FragmentLifecycleSnapshot;
 #[doc(hidden)]
 pub use execution_word::{
     ActivatedModuleLiteralCohort, ActivatedModuleLiteralRole, ActivatedModuleLiteralSelection,
@@ -85,8 +88,8 @@ pub use execution_word::{
     DeferredMagicReferenceSave, DetachedTerm, DirectKind, DirectReference, ExecutionPrimaryTag,
     ExecutionWord, ExecutionWordError, ExecutionWordProof, ExternalKind, ExternalReference,
     FragmentBackingRejection, FragmentBackingV1, FragmentBigIntSign, FragmentBuildRejection,
-    FragmentLifecycleSnapshot, FragmentNumericPayloadRejection, FragmentObjectShape,
-    FragmentObjectStart, FragmentOwnerGeneration, FragmentReference, FragmentReferenceKind,
+    FragmentNumericPayloadRejection, FragmentObjectShape, FragmentObjectStart,
+    FragmentOwnerGeneration, FragmentReference, FragmentReferenceKind,
     FragmentResourcePayloadRejection, FragmentRootLocation, FragmentRootShape,
     FragmentShareRejection, FragmentStorageSealCandidate, FragmentStorageWord,
     FragmentStorageWordError, FragmentVmDomain, FragmentVmOwner, LexicalBoundedMapField,

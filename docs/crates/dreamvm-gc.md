@@ -1,5 +1,9 @@
 # dreamvm-gc
 
+Ownership integration tests enable the term crate's `test-observability`
+feature for Fragment lifecycle snapshots. Ordinary GC dependencies retain
+resource accounting without recording lifecycle event evidence.
+
 A destination holder-preflight refusal can consume the unique heap install
 receipt to return the exact unchanged original heap to inert flight custody.
 The same publication and lease must still qualify. An unrelated heap refuses

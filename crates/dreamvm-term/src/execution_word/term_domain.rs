@@ -642,6 +642,7 @@ impl SchedulerTermLease {
         self.state.snapshot()
     }
 
+    #[cfg(any(test, feature = "test-observability"))]
     /// Observe immutable Fragment ownership without exposing publication authority.
     ///
     /// The snapshot contains only scalar lifecycle and retained-storage counts.

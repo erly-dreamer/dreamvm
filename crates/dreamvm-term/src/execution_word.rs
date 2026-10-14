@@ -138,16 +138,18 @@ pub use ets_store::{
     ResidentEtsSetMutationFailure, ResidentEtsSetMutationOutcome, ResidentEtsSetSnapshot,
     ResidentEtsSetSnapshotStep, ResidentEtsSetStoreRejection, ResidentEtsSetStoreVersion,
 };
+#[cfg(any(test, feature = "test-observability"))]
+#[doc(hidden)]
+pub use fragment_lifecycle::FragmentLifecycleSnapshot;
 pub use fragment_lifecycle::{
-    DetachedTerm, FragmentBuildRejection, FragmentLifecycleSnapshot, FragmentOwnerGeneration,
-    FragmentShareRejection, FragmentVmDomain, FragmentVmOwner, LocalFragmentBuilding,
-    LocalFragmentManifest, OwnedTerm, OwnedTermAtomResolver, OwnedTermCohort,
-    OwnedTermCohortAtomResolver, OwnedTermCohortIter, OwnedTermCohortPreparationRejection,
-    OwnedTermCohortRejection, OwnedTermImportBatchPreparationRejection,
-    OwnedTermInstallPreparationRejection, OwnedTermIter, OwnedTermPublicationRejection,
-    OwnedTermResourceProjectionRejection, OwnedTermRootGroup, PreparedOwnedTerm,
-    PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, RootGroup, RootId, SealedUniqueFragment,
-    SelectedUniqueFragmentRoot, SharedFragmentRoot, SharedFragmentRootGroup,
+    DetachedTerm, FragmentBuildRejection, FragmentOwnerGeneration, FragmentShareRejection,
+    FragmentVmDomain, FragmentVmOwner, LocalFragmentBuilding, LocalFragmentManifest, OwnedTerm,
+    OwnedTermAtomResolver, OwnedTermCohort, OwnedTermCohortAtomResolver, OwnedTermCohortIter,
+    OwnedTermCohortPreparationRejection, OwnedTermCohortRejection,
+    OwnedTermImportBatchPreparationRejection, OwnedTermInstallPreparationRejection, OwnedTermIter,
+    OwnedTermPublicationRejection, OwnedTermResourceProjectionRejection, OwnedTermRootGroup,
+    PreparedOwnedTerm, PreparedOwnedTermCohort, PreparedOwnedTermImportBatch, RootGroup, RootId,
+    SealedUniqueFragment, SelectedUniqueFragmentRoot, SharedFragmentRoot, SharedFragmentRootGroup,
     SharedImmutableFragment, SharedRootPublicationRejection, UniqueFragmentIdentity,
     UniqueFragmentTransferRejection,
 };

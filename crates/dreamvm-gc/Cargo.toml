@@ -19,6 +19,8 @@ dreamvm-alloc = { path = "../dreamvm-alloc" }
 dreamvm-term = { path = "../dreamvm-term" }
 
 [dev-dependencies]
+# External ownership laws consume the term crate's lifecycle evidence.
+dreamvm-term = { path = "../dreamvm-term", features = ["test-observability"] }
 erly-etf = { workspace = true }
 erly-symbols = { workspace = true }
 
