@@ -180,7 +180,14 @@ impl NativeLocalCallEntryProbe for Executor {
                     Instruction::Label { .. }
                         | Instruction::Line { .. }
                         | Instruction::DebugLine { .. }
+                        | Instruction::Move { .. }
+                        | Instruction::Swap { .. }
+                        | Instruction::Allocate { .. }
+                        | Instruction::AllocateHeap { .. }
+                        | Instruction::Deallocate { .. }
+                        | Instruction::CallExt { .. }
                         | Instruction::CallExtOnly { .. }
+                        | Instruction::Return
                 )
             });
             if passthrough
@@ -189,8 +196,8 @@ impl NativeLocalCallEntryProbe for Executor {
                         .is_err()
                 })
             {
-                // A pure external trampoline adds native entry and immediate
-                // parking without doing work. Reuse its existing skip bitmap.
+                // A register/frame-only external wrapper adds native entry and
+                // immediate handoff without computation. Reuse its skip bitmap.
                 module.jit_skip_mark(entry_ip);
                 return false;
             }
