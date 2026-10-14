@@ -64,6 +64,11 @@ def main():
                 value = float(fields[0].replace(",", ""))
             except ValueError:
                 continue  # The unused PMU on a hybrid host has no counted row.
+            expected_unit = "msec" if key == "task-clock" else ""
+            if fields[1] != expected_unit or len(fields) < 5:
+                raise RuntimeError(f"unexpected counter fields: {line}")
+            if float(fields[4]) < 99.5:
+                raise RuntimeError(f"partially scheduled counter: {line}")
             metrics[key] = metrics.get(key, 0.0) + value
         if set(metrics) != {"instructions", "cycles", "task-clock"}:
             raise RuntimeError(f"missing usable counters: {result.stderr}")

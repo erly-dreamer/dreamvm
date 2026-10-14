@@ -15,6 +15,10 @@ fn scalar_encoding() {
         .unwrap_or_else(|_| "1000000".to_owned())
         .parse()
         .unwrap();
+    assert!(
+        iterations > 0,
+        "fixed-work comparisons need nonzero iterations"
+    );
     let minor = if case.ends_with("v2") {
         SelectedEtfMinorVersion::V2
     } else {
@@ -31,6 +35,7 @@ fn scalar_encoding() {
             _ => panic!("unknown atom workload"),
         };
         let atom = Atom::from_utf8(text.as_bytes()).unwrap();
+        assert_scalar_encoding(erly_etf::Term::Atom(atom.clone()), minor);
         for _ in 0..iterations {
             let mut visitor = SelectedEtfChunkVisitor::new_with_options(usize::MAX, minor, None);
             visitor.atom(black_box(atom.clone())).unwrap();
@@ -52,6 +57,17 @@ fn scalar_encoding() {
             1e-100,
             1e100,
         ];
+        for value in values {
+            assert_scalar_encoding(
+                erly_etf::Term::Float(erly_etf::EtfFloat::try_from(value).unwrap()),
+                minor,
+            );
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut visitor = SelectedEtfChunkVisitor::new_with_options(usize::MAX, minor, None);
+            visitor.size_only = case.contains("size");
+            assert!(visitor.float(value).is_err());
+        }
         for iteration in 0..iterations {
             let mut visitor = SelectedEtfChunkVisitor::new_with_options(usize::MAX, minor, None);
             visitor.size_only = case.contains("size");
@@ -63,4 +79,34 @@ fn scalar_encoding() {
         }
     }
     println!("case={case} iterations={iterations} work_digest={checksum}");
+}
+
+fn assert_scalar_encoding(term: erly_etf::Term, minor: SelectedEtfMinorVersion) {
+    let generic_minor = match minor {
+        SelectedEtfMinorVersion::V0 => erly_etf::MinorVersion::V0,
+        SelectedEtfMinorVersion::V1 => erly_etf::MinorVersion::V1,
+        SelectedEtfMinorVersion::V2 => erly_etf::MinorVersion::V2,
+    };
+    let expected = erly_etf::encode_with_prefix_opts(
+        &term,
+        erly_etf::EncodeOpts {
+            minor_version: generic_minor,
+        },
+    );
+    let mut wire = SelectedEtfChunkVisitor::new_with_options(usize::MAX, minor, None);
+    let mut size = SelectedEtfChunkVisitor::new_with_options(usize::MAX, minor, None);
+    size.size_only = true;
+    for visitor in [&mut wire, &mut size] {
+        match &term {
+            erly_etf::Term::Atom(atom) => visitor.atom(atom.clone()).unwrap(),
+            erly_etf::Term::Float(value) => visitor.float(value.value()).unwrap(),
+            _ => unreachable!("scalar benchmark admits atoms and floats"),
+        }
+    }
+    assert_eq!(size.total_len + 1, expected.len());
+    let mut actual = vec![131];
+    for chunk in wire.finish().unwrap() {
+        actual.extend_from_slice(chunk.as_ref());
+    }
+    assert_eq!(actual, expected);
 }
