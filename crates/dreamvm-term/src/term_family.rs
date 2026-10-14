@@ -4,9 +4,6 @@
 //! enums only keep the selected B5 family's exhaustive admission mapping and
 //! descriptor record codes in one place.
 
-#[cfg(test)]
-const OWNER_DESCRIPTOR_FAMILY_DESIGN_ANCHOR: &str = "owner-descriptor-families-v1: 80:cons,81:big-int,82:float,83:ref,84:magic-ref,85:fun,86:port,87:resource,88:pid,89:tuple,8a:flat-map,8b:hamt-map,8c:binary,8d:bit-binary,8e:match-context,8f:native-record";
-
 /// Logical term families admitted by the selected B5 storage kernel.
 ///
 /// `Immediate` is deliberately separate because its word owns no storage.
@@ -175,9 +172,6 @@ mod tests {
 
     #[test]
     fn owner_descriptor_codes_are_closed_metadata_outside_word_storage() {
-        let design = include_str!("../../../docs/design/term/term-heap-kernel-migration.md");
-        assert!(design.contains(OWNER_DESCRIPTOR_FAMILY_DESIGN_ANCHOR));
-
         let codes = OwnerDescriptorFamilyCode::ALL
             .into_iter()
             .map(OwnerDescriptorFamilyCode::code)

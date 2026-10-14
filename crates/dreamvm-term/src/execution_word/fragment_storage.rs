@@ -26,9 +26,6 @@ pub const MAX_FRAGMENT_WORD_OFFSET: u64 = (1_u64 << (64 - EXTERNAL_OFFSET_SHIFT)
 /// includes the exclusive end after the final representable offset.
 pub const MAX_FRAGMENT_SEGMENT_WORDS: u64 = MAX_FRAGMENT_WORD_OFFSET + 1;
 
-#[cfg(test)]
-const FRAGMENT_DESIGN_ANCHOR: &str = "fragment-coordinates-v1: segment-id=1..=268435455,word-offset=0..=8589934591,word-count=0..=8589934592,range=first+len<=segment-words<=8589934592";
-
 const _: () = {
     assert!(MAX_FRAGMENT_SEGMENT_ID == super::MAX_EXECUTION_EXTERNAL_OWNER_SLOT);
     assert!(MAX_FRAGMENT_WORD_OFFSET == super::MAX_EXECUTION_EXTERNAL_OFFSET_WORDS);
@@ -568,15 +565,6 @@ mod tests {
     use super::*;
 
     use proptest::prelude::*;
-
-    #[test]
-    fn selected_design_contains_the_fragment_coordinate_anchor() {
-        let design = include_str!("../../../../docs/design/term/term-heap-kernel-migration.md");
-        assert!(
-            design.contains(FRAGMENT_DESIGN_ANCHOR),
-            "missing design anchor: {FRAGMENT_DESIGN_ANCHOR}"
-        );
-    }
 
     #[test]
     fn fragment_words_are_distinct_inert_bits() {

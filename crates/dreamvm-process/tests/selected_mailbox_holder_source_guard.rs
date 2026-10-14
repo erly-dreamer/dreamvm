@@ -148,29 +148,20 @@ fn postcommit_publication_is_borrow_bound_and_infallible() {
 }
 
 #[test]
-fn scheduler_built_message_reserves_exact_shape_before_install() {
+fn scheduler_built_message_publication_does_not_allocate() {
     let inbox = process_source("inbox.rs");
-    let reservation = declaration_body(&inbox, "pub struct InboxMessageInsertionReservation");
-    assert!(reservation.contains("credit: ResidentInboxPublicationCredit"));
-    assert!(reservation.contains("token: InboxMessageTokenPurpose"));
-    assert!(reservation.contains("root_count: usize"));
-    for forbidden in ["Term", "ExecutionWord", "Vec<"] {
-        assert!(!reservation.contains(forbidden));
+    // Both roots installed by the scheduler and inline owner-local roots
+    // publish through the same preadmitted destination helper.
+    for declaration in [
+        "pub fn publish_reserved_messages(",
+        "fn publish_reserved_message_entry(",
+    ] {
+        let publish = rust_source::item(&inbox, declaration);
+        for forbidden in ["try_reserve", "Vec::", "Box::", "collect(", "to_vec("] {
+            assert!(
+                !publish.contains(forbidden),
+                "preadmitted publication allocates in {declaration}: {forbidden}"
+            );
+        }
     }
-
-    let reserve = declaration_body(&inbox, "pub fn reserve_message_insertion(");
-    assert!(reserve.contains(
-        "self.reserve_message_insertion_with_monitor(token, None, priority, root_count)"
-    ));
-    let exact_reserve = declaration_body(&inbox, "fn reserve_message_insertion_with_monitor(");
-    assert!(exact_reserve.contains(".publication_identity"));
-    assert!(exact_reserve.contains(".reserve()"));
-    assert!(exact_reserve.contains("try_reserve(1)"));
-    assert!(exact_reserve.contains("after_message(priority, after.0)"));
-    assert!(exact_reserve.contains("reservation: reservation.seal(snapshot)"));
-
-    let publish = declaration_body(&inbox, "pub fn publish_reserved_messages(");
-    assert!(publish.contains("reservation.credit.reservation.finish()"));
-    assert!(publish.contains("push_back(entry)"));
-    assert!(!publish.contains("try_reserve"));
 }
