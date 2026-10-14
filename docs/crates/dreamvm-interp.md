@@ -2048,6 +2048,8 @@ effects (`erlang:set_cookie/1,2`, counters `add/3`, `sub/3`, and `put/3`,
 the successful `atomics:compare_exchange/4` branch) prepare the atom and
 execution word before the callback. Their successful effect therefore has no
 later result-admission refusal.
+The native counter reader borrows the immortal canonical result atom for its
+final comparison. Only the existing staging backend receives an owning clone.
 The fixed-atom classifier describes only the successful result: a failed
 `atomics:compare_exchange/4` can return the observed integer. That build recipe
 passes unchanged to the canonical once-only settlement, which retains its

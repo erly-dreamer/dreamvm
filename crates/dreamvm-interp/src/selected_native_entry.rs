@@ -3263,8 +3263,7 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
             .filter(|entry| entry.name() == "ok")
             .ok_or(NativeLocalCallEntryRefusal::Slot)?
             .atom_index()
-            .atom()
-            .clone();
+            .atom();
         let mut counter = self.counter.borrow_mut();
         let (retained_words, prepared_scope) = &mut *counter;
         if *retained_words != Some(words) || prepared_scope.expected_bif != Some(bif) {
@@ -3304,7 +3303,7 @@ impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
             ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(returned),
                 retained_pins,
-            } if returned == atom && retained_pins.is_empty() => Ok(Some(remaining)),
+            } if &returned == atom && retained_pins.is_empty() => Ok(Some(remaining)),
             ResidentStatelessBifInvocation::Synchronous {
                 terminal: ResidentStatelessBifStagedTerminal::Exception { value: None, .. },
                 retained_pins,
