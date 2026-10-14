@@ -1,0 +1,11 @@
+[package]
+name = "linked-rustler-consumer"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rustler = { path = "../../../crates/dreamvm-rustler-shim" }
+
+[dev-dependencies]
+dreamvm-test = { path = "../../../crates/dreamvm-test" }

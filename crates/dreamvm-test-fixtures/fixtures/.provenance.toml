@@ -11,6 +11,8 @@ generated_at     = "2026-10-12T17:34:57Z"
 git_commit       = "5fae66933f9096692387f878a67b569cfb38944c"
 
 [sources]
+linked_rustler_loader = "1e8958dbed2d197847efa96b2849484c208d9dae4f29bd3d450df6c92d85084c"
+linked_rustler_probe = "dc6b136644c53e1492e68b9819d597aba7ac6a64a1c5b832e40f9a5c627c8838"
 "Elixir.PortedNif.Native" = "1d813b6a87122fa084460f3cacef53e729acc262e76c5ce50aac164c48077a9e"
 alloc_pressure_probe = "0770ca2835ab35cccbdf6ea4200efb16bc196879c9b5dfdccf4b820fcd0508b3"
 application_get_env_probe = "d81717d840782b56e9f328c8eb1309728b2ad46bd0cdff405bf6b2ba53bf7cda"

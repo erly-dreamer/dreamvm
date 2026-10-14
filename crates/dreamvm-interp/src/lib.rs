@@ -63737,6 +63737,22 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         arity: u32,
     ) -> Result<DispatchStep, InterpError> {
         if let Some(idx) = self.bif_table.process_bif_index(bif) {
+            if let Some(ctx) = self.proc_ctx.as_deref()
+                && ctx.process_bif_table.rustler_call(idx).is_some()
+                && exact_loaded_resource_call_route(
+                    ctx.process_bif_table,
+                    idx,
+                    self.cur_module.owner().activated_module(),
+                    ctx,
+                )
+                .is_none()
+            {
+                // Linking a callback does not replace the wrapper stub until
+                // this exact generation commits load_nif. Execute its original
+                // fallback, including the wrapper's chosen exception reason.
+                self.process.ip += 1;
+                return Ok(DispatchStep::Continue);
+            }
             let selected = self
                 .proc_ctx
                 .as_deref()
@@ -77879,9 +77895,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                     {
                         return Err(ResidentStatelessBifFailure::Dispatch.into());
                     }
-                    let route = if self.cur_module.owner().module().module_name().as_str()
-                        == entry.module
-                    {
+                    let route = if call.site == ResidentStatelessBifSite::NifStartBifIntercept {
                         exact_loaded_resource_call_route(
                             ctx.process_bif_table,
                             call.bif.slot(),

@@ -8,6 +8,7 @@ members = [
     "beam-capability-requester",
     "embedded-child-tools",
     "test-facade-consumer",
+    "linked-rustler",
     "rustler-feature-default",
     "rustler-feature-requester",
 ]
