@@ -142,7 +142,7 @@ impl PortActivitySource {
 /// One table-wide FIFO, shared by its selected OS workers.
 #[doc(hidden)]
 pub struct PortProfileJournal {
-    #[cfg(test)]
+    // Derived only from queued edges under state; reserved credits are not edges.
     pending_edges: AtomicBool,
     state: Mutex<JournalState>,
     timestamp: OnceLock<Arc<TimestampSource>>,
@@ -158,7 +158,6 @@ impl PortProfileJournal {
     #[must_use]
     pub fn new(notify: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(test)]
             pending_edges: AtomicBool::new(false),
             state: Mutex::new(JournalState {
                 events: VecDeque::new(),
@@ -274,10 +273,7 @@ impl PortProfileJournal {
                 sequence,
                 timestamp,
             });
-            #[cfg(test)]
-            if state.events.len() == 1 {
-                self.pending_edges.store(true, Ordering::Release);
-            }
+            self.pending_edges.store(true, Ordering::Release);
             if let Some(captured) = captured {
                 captured.store(true, Ordering::Release);
             }
@@ -290,7 +286,8 @@ impl PortProfileJournal {
     /// Inspect the next original edge at the sole table drain.
     #[must_use]
     pub fn front(&self) -> Option<PortProfileEdge> {
-        #[cfg(test)]
+        // A false snapshot may race publication. The owner arms Notify before
+        // checking; a true snapshot still rechecks the authoritative queue.
         if !self.pending_edges.load(Ordering::Acquire) {
             return None;
         }
@@ -313,10 +310,8 @@ impl PortProfileJournal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = state.events.pop_front();
-        #[cfg(test)]
-        if state.events.is_empty() {
-            self.pending_edges.store(false, Ordering::Release);
-        }
+        self.pending_edges
+            .store(!state.events.is_empty(), Ordering::Release);
         self.capacity_notify.notify_waiters();
     }
 
@@ -331,10 +326,8 @@ impl PortProfileJournal {
         state.closed = true;
         self.capacity_notify.notify_waiters();
         while let Some(edge) = state.events.pop_front() {
-            #[cfg(test)]
-            if state.events.is_empty() {
-                self.pending_edges.store(false, Ordering::Release);
-            }
+            self.pending_edges
+                .store(!state.events.is_empty(), Ordering::Release);
             if let Some(cancel) = self.cancel.get() {
                 cancel(edge.sequence);
             }

@@ -76,7 +76,12 @@ Port, journal and actual worker counter; idle readers do not activate tokens.
 The pending birth reserves its original callback token before host effects,
 and only that issuing operation activates it. Activation reports whether a
 timestamped edge was captured; disabled profiling does not refuse admitted
-work.
+work. An atomic hint tracks actual queued profile edges under the journal
+mutex, excluding reserved credits. Empty front checks avoid that mutex; a
+nonempty hint still rechecks the queue. Publication sets the hint before
+notification, and the owner enables its notification before checking the
+queue. Pop and cancellation update it before callbacks. The existing global
+profile sequence gate remains responsible for delivery order.
 
 ## Shared byte buffers
 
