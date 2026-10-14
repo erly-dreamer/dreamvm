@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [ETF contiguous-buffer handoff: 2026-10-14](etf-buffer-handoff-2026-10-14.md)
+
 - [ETF default segment preservation comparison: 2026-10-14](etf-default-segments-audit-2026-10-14.md)
 
 - [ETF scalar candidate control observations: 2026-10-14](etf-scalar-controls-2026-10-14.md)
