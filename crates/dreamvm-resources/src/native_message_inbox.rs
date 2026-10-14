@@ -240,11 +240,12 @@ impl NativeMessageInbox {
         }
         #[cfg(test)]
         {
+            let original_len = buf.len();
+            let mut choices = selected.into_iter();
             *buf = std::mem::take(&mut *buf)
                 .into_iter()
-                .zip(selected)
-                .filter_map(|(message, chosen)| {
-                    if chosen {
+                .filter_map(|message| {
+                    if choices.next().expect("one decision per queued message") {
                         taken.push(message);
                         None
                     } else {
@@ -252,6 +253,8 @@ impl NativeMessageInbox {
                     }
                 })
                 .collect();
+            // Preserve the previous scan's capacity target after sparse drains.
+            buf.shrink_to(original_len);
         }
         self.queued.store(buf.len(), Ordering::Relaxed);
         taken
@@ -310,11 +313,12 @@ impl NativeMessageInbox {
         }
         #[cfg(test)]
         {
+            let original_len = buf.len();
+            let mut choices = selected.into_iter();
             *buf = std::mem::take(&mut *buf)
                 .into_iter()
-                .zip(selected)
-                .filter_map(|(message, chosen)| {
-                    if chosen {
+                .filter_map(|message| {
+                    if choices.next().expect("one decision per queued message") {
                         taken.push(message);
                         None
                     } else {
@@ -322,6 +326,8 @@ impl NativeMessageInbox {
                     }
                 })
                 .collect();
+            // Preserve the previous scan's capacity target after sparse drains.
+            buf.shrink_to(original_len);
         }
         self.registered_queued.store(buf.len(), Ordering::Relaxed);
         taken
