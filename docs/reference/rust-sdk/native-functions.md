@@ -33,6 +33,11 @@ one-minute rule, runtime guarantees, trust boundary, and migration steps.
 
 ## Current examples and evidence
 
+[Embedded rules](../../../examples/embedded-rules/) links a lexical `#[bif]`
+fee helper into a standalone executable. Its loaded Erlang module calls that
+helper while Async and Thread callers retain their pid, mailbox and dictionary
+across process-owned apply. Start there for the DREAM-native function path.
+
 The [ported-NIF directory](../../../examples/ported-nif/) retains an unchanged
 Elixir wrapper and Rustler source as a stock OTP oracle. It is no longer a
 DREAM assembly example. The external linked-Rustler consumer loads a committed BEAM wrapper through

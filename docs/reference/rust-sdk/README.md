@@ -139,7 +139,8 @@ For mixed Rust and BEAM applications:
 - [Calling BEAM](../../../examples/calling-beam) calls Erlang and Elixir
   functions from Rust through typed imports and dynamic eval.
 - [Embedded rules](../../../examples/embedded-rules) compiles and packages an
-  Erlang application from a Rust build.
+  Erlang application from a Rust build, then calls it as Async and Thread
+  processes with a linked Rust function and shared mailbox and dictionary.
 - [Embedded Elixir](../../../examples/embedded-elixir) boots and reloads Elixir
   from a Rust application.
 

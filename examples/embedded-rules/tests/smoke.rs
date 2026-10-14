@@ -36,6 +36,6 @@ fn rust_and_erlang_call_each_other() {
     );
     assert_eq!(
         String::from_utf8(output.stdout).expect("example output is UTF-8"),
-        "quote: net=100 service_fee=10 total=110\n"
+        "quote: net=100 service_fee=10 total=110\nasync: same_pid=true dictionary=true unread=7 total=110\nthread: same_pid=true dictionary=true unread=7 total=110\n"
     );
 }

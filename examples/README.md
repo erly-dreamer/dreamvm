@@ -30,7 +30,7 @@ components live here as external-style packages.
 | [native-supervision](native-supervision/) | Restart policy for a failed async worker behind the same registered name. |
 | [process-homes](process-homes/) | One typed protocol across the async, thread, and fiber process styles. |
 | [tokio-host](tokio-host/) | Async startup, calls, and shutdown while dreamvm borrows the host runtime. |
-| [embedded-rules](embedded-rules/) | A small Erlang application compiled and embedded by Cargo. |
+| [embedded-rules](embedded-rules/) | A Cargo-embedded Erlang application with linked Rust functions and Async/Thread calls sharing pid, mailbox and dictionary. |
 | [embedded-elixir](embedded-elixir/) | Filesystem-backed Elixir calling a typed Rust service. |
 | [native-extension](native-extension/) | `#[bif]` functions, opaque resources, and live OTP application config. |
 | [ported-nif](ported-nif/) | One unchanged Elixir wrapper on stock BEAM/Rustler and on dreamvm. |

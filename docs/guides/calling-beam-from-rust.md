@@ -8,8 +8,13 @@ so BEAM code can call it), read
 usually do both, and the two directions use the same terms, pids, and
 processes.
 
-The runnable version of everything below is the
-[calling-beam example](../../examples/calling-beam/).
+Use a process context's `apply` when BEAM must share your Rust process's pid,
+mailbox and dictionary. Use `Node::eval` or a typed import for an isolated call
+with its own process and deadline.
+
+The [calling-beam example](../../examples/calling-beam/) shows isolated calls.
+[Embedded rules](../../examples/embedded-rules/) runs Async and Thread
+process-owned calls through a bundled Erlang module and a linked Rust helper.
 
 ## Make one call
 
@@ -36,7 +41,7 @@ prefix the Elixir compiler gives them, so `IO` is `"Elixir.IO"` and
 `MyApp.Pricing` is `"Elixir.MyApp.Pricing"`. There is no separate registry of
 callable functions; if BEAM code could call it, so can you.
 
-**A timeout is required.** Every call form takes a `Duration`, because the code
+**Eval and imports require a timeout.** These forms take a `Duration`, because the code
 you are calling can block, loop, or wait for a message.
 
 **The result is a `Result`.** The error type describes the *call*, not your
@@ -60,6 +65,45 @@ Drop the Elixir entries if you only need Erlang. For something you ship, swap
 the filesystem directories for a `RuntimeBundle`, or assemble the application
 with `dreamvm build`. Your call sites do not change. See
 [Embedding DREAM](../reference/rust-sdk/embedding.md) for the packaged forms.
+
+## Call BEAM as your Rust process
+
+An Async or Thread process can enter a loaded exported BEAM function through
+its own context. BEAM observes the original pid, mailbox, dictionary and group
+leader. Return resumes the original Rust body with an independently owned
+`OwnedTerm`; the Thread form returns on the same OS thread.
+
+For example, the async body in [embedded rules](../../examples/embedded-rules/)
+queues an order request before entering Erlang:
+
+```rust
+ctx.send(ctx.self_pid(), (atom("quote_request"), 120_u64, 20_u64))
+    .map_err(|error| SelectedNativeExitSource::shutdown(error.to_string()))?;
+let result = ctx.apply(atom("order_rules"), atom("quote_in_process"), vec![])
+    .await
+    .map_err(|error| SelectedNativeExitSource::shutdown(error.to_string()))?;
+```
+
+`quote_in_process/0` selectively receives that request, computes the quote
+using a registered Rust service and a linked `#[bif]` fee helper, stores it in
+the process dictionary, and returns `{process_quote, self(), Quote}`. Rust can
+read the dictionary through another apply and receive messages left by BEAM.
+The runnable example decodes the result through `OwnedDecodeSession` and checks
+identity, dictionary and unread mail for both homes.
+
+`ctx.apply_caught(...)` returns `ProcessApplyError::Exception` with the exact
+class, reason and BEAM stacktrace. An uncaught exception terminates the process.
+An owned local or external fun uses `apply_fun` or `apply_fun_caught` with the
+same result and process-state rules. Thread calls use the same method names
+without `.await`.
+
+Initial targets must already be loaded. An unavailable MFA reports
+`Unavailable`; an absent fun target follows the ordinary BEAM fun exception
+without loading its code. Dropping a dispatched async apply future before it
+returns terminates the applying process and closes the context, including
+when a result was published concurrently. This also applies to racing the call
+in `select!`. Admission errors preserve the caller. See
+[Process homes](../reference/rust-sdk/process-homes.md) for the full contract.
 
 ## Declare the calls you make often
 

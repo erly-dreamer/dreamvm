@@ -11,7 +11,8 @@ compiles the Erlang module, packages its `ebin` directory with the same
 deterministic packer used by `dreamvm build`, and includes the archive in the
 Rust executable. At runtime, Rust calls `order_rules:quote/2` through a typed
 import. The Erlang function calls a registered typed Rust service and returns a
-`Quote` value.
+`Quote` value. Its service fee is a linked application Rust `#[bif]` function,
+called from the loaded Erlang module.
 
 The executable uses DREAM's `minimal` runtime profile because this application
 needs only modules and BIFs implemented by the VM. It does not carry OTP's
@@ -44,6 +45,8 @@ Expected output:
 
 ```text
 quote: net=100 service_fee=10 total=110
+async: same_pid=true dictionary=true unread=7 total=110
+thread: same_pid=true dictionary=true unread=7 total=110
 ```
 
 The smoke test copies only the built executable to a clean directory, clears
@@ -61,7 +64,41 @@ for the runtime call in each direction. The BEAM rule bounds its wait for the
 registered Rust service and raises `discount_rules_timeout` before the host
 call deadline if no reply arrives.
 
+## Keep the original process across a BEAM call
+
+The first quote uses a typed import and its isolated BEAM process. It also
+loads the bundled module before the following process-owned calls.
+
+`async_quote` and `thread_quote` send two messages to their own pid: an unrelated
+`left` message and a `quote_request`. Each then calls `quote_in_process/0`
+through its context's `apply`. Erlang selectively receives the request, calls
+the Rust service and linked fee helper, stores the quote in the process
+dictionary, and sends `quote_ready` to itself.
+
+The result carries the Erlang caller's pid and quote. Rust decodes that owned
+result, checks the original pid and dictionary, and receives the untouched
+`left` message before `quote_ready`. The thread version also checks that it
+returns on its original OS thread. Both catch a negative quote's
+`function_clause` with `apply_caught`, then continue using the same context.
+The output test checks every observed value.
+
+`apply` requires an exported target in a loaded module. Linking a Rust helper
+provides its implementation; loading its BEAM module makes the call available.
+The helper's Erlang stub raises `nif_not_loaded`, so a successful quote also
+proves that the linked Rust implementation ran. This synchronous lexical
+callback computes a fee and returns; it does not suspend or enter BEAM again.
+
+An uncaught BEAM exception terminates the applying process. Dropping a
+dispatched async apply future before it returns also terminates that process,
+including when its result was published concurrently. Later context operations
+refuse. Use `apply_caught` to handle exceptions and keep running; use an isolated
+`Node::eval` or typed import when a separate caller is what you need.
+
 ## What to read next
 
 - [Embedded Elixir](../embedded-elixir/) for the Elixir version with hot reload
-- [Calling BEAM](../calling-beam/) for more ways to call Erlang from Rust
+- [Calling BEAM](../calling-beam/) for isolated typed imports and eval
+- [Call BEAM code from Rust](../../docs/guides/calling-beam-from-rust.md) for the
+  process-owned and isolated call choices
+- [Process homes](../../docs/reference/rust-sdk/process-homes.md) for apply,
+  receive, exception and cancellation contracts

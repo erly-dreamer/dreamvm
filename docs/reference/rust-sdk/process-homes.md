@@ -113,6 +113,12 @@ wins concurrently. Receive tracing still settles once. If losing a selected
 message would break your protocol, keep one receive active and send control
 messages through the same mailbox instead of racing it against unrelated work.
 
+[Embedded rules](../../../examples/embedded-rules/) is a runnable Async and
+Thread example: BEAM observes the original pid, selectively receives queued
+mail, updates the dictionary and calls an application-authored Rust helper.
+[Call BEAM code from Rust](../../guides/calling-beam-from-rust.md#call-beam-as-your-rust-process)
+walks through that process-owned call.
+
 With the `beam` feature, an async process can enter an already loaded BEAM
 function through `ctx.apply(module, function, owned_arguments).await`. It runs
 under the Rust process's pid and retains that process's mailbox, dictionary,
