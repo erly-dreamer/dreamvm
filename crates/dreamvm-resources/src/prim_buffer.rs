@@ -190,7 +190,9 @@ impl SelectedBufferState {
         self.queue
             .try_reserve(queue_growth)
             .map_err(|_| YieldingResumeFailure::Allocation)?;
-        if !direct {
+        // A flushing small write clears the accumulator before appending.
+        // Its chunk is smaller than the old contents, so capacity already fits.
+        if !flush {
             self.accumulator
                 .try_reserve(chunk_len)
                 .map_err(|_| YieldingResumeFailure::Allocation)?;
@@ -262,5 +264,42 @@ impl Drop for PrimBufferContiguous<'_> {
     fn drop(&mut self) {
         self.state.len = self.state.accumulator.len();
         self.state.generation = self.next_generation;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_flush_reuses_accumulator_capacity_and_preserves_bytes() {
+        let mut state = SelectedBufferState::default();
+        for byte in [1, 2] {
+            let chunk: Arc<[u8]> = vec![byte; 700].into();
+            let prepared = state
+                .prepare_append(&[Arc::clone(&chunk)], 700)
+                .unwrap()
+                .unwrap();
+            state.commit_append(&[chunk], prepared);
+        }
+        let capacity = state.accumulator.capacity();
+        let chunk: Arc<[u8]> = vec![3; 700].into();
+        let prepared = state
+            .prepare_append(&[Arc::clone(&chunk)], 700)
+            .unwrap()
+            .unwrap();
+        assert!(!prepared.direct);
+        assert_eq!(state.accumulator.len(), 1400);
+        assert!(state.queue.is_empty());
+        assert_eq!(state.len, 1400);
+        assert_eq!(state.accumulator.capacity(), capacity);
+        state.commit_append(&[chunk], prepared);
+        assert_eq!(state.accumulator.capacity(), capacity);
+        assert_eq!(state.len, 2100);
+        assert_eq!(state.generation, 3);
+        let bytes: Vec<_> = (0..=state.queue.len())
+            .flat_map(|index| state.segment(index).unwrap().iter().copied())
+            .collect();
+        assert_eq!(bytes, [vec![1; 700], vec![2; 700], vec![3; 700]].concat());
     }
 }
