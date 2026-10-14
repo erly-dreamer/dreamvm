@@ -2439,7 +2439,7 @@ impl std::error::Error for RecvTimeout {}
 /// keeping the channel implementation private to the process home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TryRecvError {
-    /// No message is queued now. A later send may make one available.
+    /// No message is eligible at the owner cutoff. A later send may add one.
     Empty,
     /// The VM-side process was torn down. The body should return promptly.
     Closed,

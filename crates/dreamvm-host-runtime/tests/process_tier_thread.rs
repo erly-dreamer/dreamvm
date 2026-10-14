@@ -84,7 +84,7 @@ struct RustPanic {
 }
 
 #[test]
-fn process_summary_keeps_forwarded_thread_messages_pending_until_receive() {
+fn process_summary_keeps_unread_thread_messages_in_resident_mailbox() {
     let vm = vm_with_ceiling(4);
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let process = vm
@@ -107,12 +107,12 @@ fn process_summary_keeps_forwarded_thread_messages_pending_until_receive() {
             .summary_blocking()
             .expect("scheduler answers")
             .expect("process remains alive");
-        if summary.pending_message_count == 2 && summary.message_queue_len == 0 {
+        if summary.pending_message_count == 2 && summary.message_queue_len == 2 {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "forwarded messages never became visible as pending: {summary:?}"
+            "unread messages never became visible in the resident mailbox: {summary:?}"
         );
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -919,5 +919,30 @@ mod same_pid_apply {
         done_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("caught and unavailable targets preserve original thread");
+    }
+    #[test]
+    fn thread_uncaught_apply_closes_its_original_context() {
+        let runtime = runtime(1);
+        let (done, done_rx) = std::sync::mpsc::channel();
+        runtime
+            .node()
+            .spawn_process_blocking(ProcessSpec::thread(move |mut ctx| {
+                assert!(matches!(
+                    ctx.apply(
+                        atom("convergence_apply_exception"),
+                        atom("raise_error"),
+                        vec![]
+                    ),
+                    Err(dreamvm_host_runtime::ProcessApplyError::Closed)
+                ));
+                assert!(matches!(ctx.probe::<u64>(), Err(TryRecvError::Closed)));
+                assert!(ctx.send(ctx.self_pid(), 1_u64).is_err());
+                done.send(()).unwrap();
+                Ok(())
+            }))
+            .unwrap();
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("uncaught exception closes and wakes its original thread");
     }
 }
