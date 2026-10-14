@@ -871,7 +871,7 @@ struct Encoder<'a, B> {
     bytes: Vec<u8>,
     image: &'a PortableModuleAtomImage,
     term_image: &'a PortableModuleTermImage,
-    atom_ids: HashMap<Atom, u32>,
+    atom_ids: HashMap<&'a Atom, u32>,
     bifs: &'a B,
 }
 
@@ -887,7 +887,7 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
         let mut atom_ids = HashMap::with_capacity(image.len());
         for (id, atom) in image.iter().enumerate() {
             let id = u32::try_from(id).map_err(|_| RelocatableCodecError::HostSize("atom id"))?;
-            if atom_ids.insert(atom.clone(), id).is_some() {
+            if atom_ids.insert(atom, id).is_some() {
                 return Err(RelocatableCodecError::DuplicateAtom(
                     atom.as_str().to_owned(),
                 ));
@@ -1189,9 +1189,8 @@ impl<'a, B: BifSymbolizer> Encoder<'a, B> {
             self.u32(*line);
         }
 
-        let breakpoint_entries: Vec<(u32, u32)> = module.breakpoint_lines.entries().collect();
-        self.count(breakpoint_entries.len())?;
-        for (function, line) in breakpoint_entries {
+        self.count(module.breakpoint_lines.entries.len())?;
+        for (function, line) in module.breakpoint_lines.entries() {
             self.u32(function);
             self.u32(line);
         }
@@ -2496,16 +2495,16 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         self.take(len)
     }
 
-    fn string(&mut self, what: &'static str) -> Result<String, RelocatableCodecError> {
+    fn borrowed_string(&mut self, what: &'static str) -> Result<&'a str, RelocatableCodecError> {
         let bytes = self.raw_bytes(what, self.limits.max_string_bytes)?;
-        String::from_utf8(bytes.to_vec()).map_err(|_| RelocatableCodecError::InvalidUtf8(what))
+        std::str::from_utf8(bytes).map_err(|_| RelocatableCodecError::InvalidUtf8(what))
     }
 
     fn atom_image(&mut self) -> Result<PortableModuleAtomImage, RelocatableCodecError> {
         let count = self.bounded_count("atom count", self.limits.max_atoms)?;
         let mut atoms = Vec::with_capacity(count);
         for _ in 0..count {
-            let name = self.string("atom name")?;
+            let name = self.borrowed_string("atom name")?;
             let atom =
                 Atom::from_utf8(name.as_bytes()).map_err(|_| RelocatableCodecError::InvalidAtom)?;
             atoms.push(atom);
@@ -2526,18 +2525,17 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
 
     fn atom_value(&mut self) -> Result<Atom, RelocatableCodecError> {
         let locus = self.atom()?;
-        Ok(self.resolved(locus))
+        Ok(self.resolved(locus).clone())
     }
 
     /// Resolve a locus this decoder's own image minted.
     ///
     /// Every caller obtained the locus from [`Self::atom`], which bounds-checks
     /// against that image, so an absent entry is a broken decoder invariant.
-    fn resolved(&self, locus: ModuleAtomIndex) -> Atom {
+    fn resolved(&self, locus: ModuleAtomIndex) -> &Atom {
         self.own_atom_image()
             .get(locus)
             .expect("a locus this image minted resolves in it")
-            .clone()
     }
 
     /// The payload's atom image.
@@ -2552,12 +2550,16 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
     }
 
     fn bif(&mut self) -> Result<BifRef, RelocatableCodecError> {
-        let module = self.atom_value()?;
-        let function = self.atom_value()?;
+        let module_locus = self.atom()?;
+        let function_locus = self.atom()?;
         let arity = self.u32()?;
+        let module = self.resolved(module_locus);
+        let function = self.resolved(function_locus);
         self.bifs
-            .resolve_bif(&module, &function, arity)
-            .ok_or_else(|| RelocatableCodecError::BifBinding(Mfa::new(module, function, arity)))
+            .resolve_bif(module, function, arity)
+            .ok_or_else(|| {
+                RelocatableCodecError::BifBinding(Mfa::new(module.clone(), function.clone(), arity))
+            })
     }
 
     fn etf_term(&mut self) -> Result<erly_etf::Term, RelocatableCodecError> {
@@ -2740,16 +2742,13 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
     fn ext_func(&mut self) -> Result<ExtFunc, RelocatableCodecError> {
         let module_locus = self.atom()?;
         let function_locus = self.atom()?;
+        let arity = self.u32()?;
         let module = self.resolved(module_locus);
         let function = self.resolved(function_locus);
-        let arity = self.u32()?;
         let mut ext = ExtFunc::new(module_locus, function_locus, arity);
-        if let Some(bif) = self.bifs.resolve_static_bif(&module, &function, arity) {
+        if let Some(bif) = self.bifs.resolve_static_bif(module, function, arity) {
             ext.set_bif_ref(bif);
-        } else if let Some(index) = self
-            .bifs
-            .resolve_process_bif_index(&module, &function, arity)
-        {
+        } else if let Some(index) = self.bifs.resolve_process_bif_index(module, function, arity) {
             ext.set_process_bif(index);
         }
         Ok(ext)
@@ -2879,13 +2878,13 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         let mut files = Vec::with_capacity(file_count);
         let mut seen_files = HashSet::with_capacity(file_count);
         for _ in 0..file_count {
-            let file = self.string("line file")?;
-            if !seen_files.insert(file.clone()) {
+            let file = self.borrowed_string("line file")?;
+            if !seen_files.insert(file) {
                 return Err(RelocatableCodecError::InvalidModule(
                     "duplicate line-map file".to_owned(),
                 ));
             }
-            files.push(file);
+            files.push(file.to_owned());
         }
         let line_count =
             self.bounded_count("line entry count", self.limits.max_collection_entries)?;
@@ -2939,7 +2938,6 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         let fact_count =
             self.bounded_count("type fact count", self.limits.max_collection_entries)?;
         let mut operand_type_facts = OperandTypeFacts::default();
-        let mut seen_facts = HashSet::with_capacity(fact_count);
         let mut prior_fact = None;
         for _ in 0..fact_count {
             let ip = self.u32()?;
@@ -2958,11 +2956,6 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                 ));
             }
             prior_fact = Some(order);
-            if !seen_facts.insert(order) {
-                return Err(RelocatableCodecError::InvalidModule(
-                    "duplicate type fact".to_owned(),
-                ));
-            }
             let fact = OperandTypeFact {
                 kind: decode_type_fact_kind(self.u8()?)?,
                 low: self.fact_bound()?,
@@ -3041,10 +3034,9 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
         }
 
         let mut label_offsets = LabelOffsets::new();
-        let mut seen_labels = HashSet::new();
         for (ip, instruction) in instructions.iter().enumerate() {
             if let Instruction::Label { n } = instruction {
-                if !seen_labels.insert(*n) {
+                if label_offsets.contains_key(&Label(*n)) {
                     return Err(RelocatableCodecError::InvalidModule(format!(
                         "duplicate label {n}"
                     )));
@@ -3061,7 +3053,7 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                 &mut self.local_fun_owner_starts,
             )?;
             for row in &mut local_fun_rows {
-                if !seen_labels.contains(&row.fun_label) {
+                if !label_offsets.contains_key(&Label(row.fun_label)) {
                     return Err(RelocatableCodecError::InvalidModule(format!(
                         "local-fun target label {} is absent",
                         row.fun_label
@@ -3136,8 +3128,8 @@ impl<'a, B: BifResolver> Decoder<'a, B> {
                 let module_name = self.resolved(name);
                 let function_name = self.resolved(function.name);
                 instructions[body] = match self.bifs.resolve_nif_intercept(
-                    &module_name,
-                    &function_name,
+                    module_name,
+                    function_name,
                     function.arity,
                 ) {
                     Some(bif) => Instruction::NifStartBifIntercept {

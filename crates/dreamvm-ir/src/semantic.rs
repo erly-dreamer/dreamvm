@@ -2750,9 +2750,8 @@ impl DreamModule {
             let state = states
                 .get(local)
                 .and_then(Option::as_ref)
-                .cloned()
                 .ok_or(AnalysisError::IndexOverflow)?;
-            let outcomes = match &state {
+            let outcomes = match state {
                 PropagatedState::Complete(state) => {
                     instructions[local].reachability =
                         InstructionReachability::Reachable(state.public()?);
@@ -2835,11 +2834,8 @@ impl DreamModule {
                 collector_safety.as_ref(),
             )?;
             instructions[local].internal_subsites = internal_subsites;
-            for proof in unresolved {
-                if !unresolved_outcomes.contains(&proof) {
-                    unresolved_outcomes.push(proof);
-                }
-            }
+            // Each visited instruction contributes distinct command/subsite gaps.
+            unresolved_outcomes.extend(unresolved);
         }
 
         let CompletedStructuralAnalysis {

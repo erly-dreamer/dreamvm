@@ -546,7 +546,7 @@ pub fn lower(module: &ModuleRepr, bif_resolver: &impl BifResolver) -> Result<Dre
             {
                 for (i, ir) in instructions.iter().enumerate().skip(before) {
                     if matches!(ir, Instruction::Line { .. } | Instruction::DebugLine { .. }) {
-                        line_map.push(i, &file, line);
+                        line_map.push(i, file, line);
                     }
                 }
                 if marker.breakpoint_site {
@@ -870,12 +870,12 @@ fn instrumentation_marker(instr: &erly_beam_disasm::Instruction) -> Option<Instr
 /// to `<module>.erl`. Returns `None` for a sentinel or out-of-range index --
 /// the marker then contributes nothing, leaving the prior active location in
 /// effect.
-fn resolve_marker_location(
+fn resolve_marker_location<'a>(
     location_index: u64,
-    line_table: Option<&erly_beam_format::LineTable>,
+    line_table: Option<&'a erly_beam_format::LineTable>,
     named_files: &std::collections::HashSet<&str>,
-    default: &str,
-) -> Option<(String, u32)> {
+    default: &'a str,
+) -> Option<(&'a str, u32)> {
     if location_index == 0 {
         return None;
     }
@@ -884,10 +884,10 @@ fn resolve_marker_location(
         .entries
         .get(usize::try_from(location_index - 1).ok()?)?;
     let file = match &entry.file {
-        erly_beam_format::LineFile::Source => default.to_owned(),
+        erly_beam_format::LineFile::Source => default,
         erly_beam_format::LineFile::Named(i) => {
             let named = table.files.get(*i as usize)?;
-            resolve_frame_file(named, named_files, default).to_owned()
+            resolve_frame_file(named, named_files, default)
         }
     };
     Some((file, entry.line))
@@ -1097,8 +1097,8 @@ fn lower_instruction_into(
             let module_atom = require_atom(op, args, 0, "module atom")?;
             let func_atom = require_atom(op, args, 1, "function atom")?;
             let arity = require_u(op, args, 2, "arity")?;
-            let module_idx = atom_table.intern_atom(&module_atom)?;
-            let func_idx = atom_table.intern_atom(&func_atom)?;
+            let module_idx = atom_table.intern_atom(module_atom)?;
+            let func_idx = atom_table.intern_atom(func_atom)?;
             out.push(Instruction::FuncInfo {
                 module: module_idx,
                 function: func_idx,
@@ -1603,7 +1603,7 @@ fn lower_instruction_into(
             let src = lower_operand(op, args, 1, "src", atom_table)?;
             let arity = require_u(op, args, 2, "arity")?;
             let tag = require_atom(op, args, 3, "tag")?;
-            let tag_idx = atom_table.intern_atom(&tag)?;
+            let tag_idx = atom_table.intern_atom(tag)?;
             out.push(Instruction::IsTaggedTuple {
                 fail,
                 src,
@@ -1673,8 +1673,8 @@ fn lower_instruction_into(
             }
             let module = require_atom(op, args, 2, "module")?;
             let name = require_atom(op, args, 3, "name")?;
-            let module = portable_operand(portable_atom_value(atom_table, &module)?);
-            let name = portable_operand(portable_atom_value(atom_table, &name)?);
+            let module = portable_operand(portable_atom_value(atom_table, module)?);
+            let name = portable_operand(portable_atom_value(atom_table, name)?);
             out.push(Instruction::IsNativeRecord {
                 fail,
                 rec,
@@ -1770,7 +1770,7 @@ fn lower_instruction_into(
                 ));
             }
             let scope = require_atom(op, args, 2, "scope")?;
-            let scope = portable_operand(portable_atom_value(atom_table, &scope)?);
+            let scope = portable_operand(portable_atom_value(atom_table, scope)?);
             out.push(Instruction::IsRecordAccessible { fail, rec, scope });
         }
 
@@ -2576,7 +2576,7 @@ fn lower_instruction_into(
             expect_arg_count(op, args, 3)?;
             // Arg 0: Lambda from FunT.
             let lambda = match get_arg(op, args, 0, "lambda")? {
-                DisasmOperand::Lambda(lam) => lam.clone(),
+                DisasmOperand::Lambda(lam) => lam,
                 other => {
                     return Err(mismatch(
                         op,
@@ -2591,7 +2591,7 @@ fn lower_instruction_into(
                 .source
                 .get(source_ordinal)
                 .ok_or_else(|| mismatch(op, "lambda", "FunT table position is out of range"))?;
-            if source != &lambda {
+            if source != lambda {
                 return Err(mismatch(
                     op,
                     "lambda",
@@ -2607,7 +2607,7 @@ fn lower_instruction_into(
             let dst = require_dst_reg(op, args, 1, "dst")?;
             // Arg 2: List of environment operands (num_free items).
             let env_list = match get_arg(op, args, 2, "env")? {
-                DisasmOperand::List(items) => items.clone(),
+                DisasmOperand::List(items) => items,
                 other => {
                     return Err(mismatch(
                         op,
@@ -2627,7 +2627,7 @@ fn lower_instruction_into(
                 ));
             }
             let mut env = Vec::with_capacity(env_list.len());
-            for item in &env_list {
+            for item in env_list {
                 env.push(lower_operand_val(op, item, "env_item", atom_table)?);
             }
             out.push(Instruction::MakeFun3(Box::new(MakeFun3Args {
@@ -3904,10 +3904,14 @@ fn bs_flags(
     what: &'static str,
 ) -> Result<BsFieldFlags, IrError> {
     let mut flags = BsFieldFlags::default();
-    let atoms: Vec<String> = match items.get(idx) {
+    let elements: &[erly_etf::Term] = match items.get(idx) {
         // Empty flag set: nil atom or an empty literal list.
-        Some(DisasmOperand::Atom(None)) => Vec::new(),
-        Some(DisasmOperand::Literal { value, .. }) => collect_flag_atoms(value),
+        Some(DisasmOperand::Atom(None)) => &[],
+        Some(DisasmOperand::Literal {
+            value: erly_etf::Term::List { elements, .. },
+            ..
+        }) => elements,
+        Some(DisasmOperand::Literal { .. }) => &[],
         // A bare U bitfield (some encodings carry the raw BSF_* bits).
         Some(DisasmOperand::U(bits)) => return Ok(BsFieldFlags::from_bits(*bits)),
         Some(other) => {
@@ -3922,8 +3926,11 @@ fn bs_flags(
         }
         None => return Err(mismatch(op, what, "command list truncated")),
     };
-    for a in atoms {
-        match a.as_str() {
+    for element in elements {
+        let erly_etf::Term::Atom(atom) = element else {
+            continue;
+        };
+        match atom.as_str() {
             "little" => flags.little = true,
             "signed" => flags.signed = true,
             "native" => flags.native = true,
@@ -3933,22 +3940,6 @@ fn bs_flags(
         }
     }
     Ok(flags)
-}
-
-/// Collect the atom names from an erly-etf list literal of flag atoms.
-fn collect_flag_atoms(term: &erly_etf::Term) -> Vec<String> {
-    use erly_etf::Term as E;
-    match term {
-        E::Nil => Vec::new(),
-        E::List { elements, .. } => elements
-            .iter()
-            .filter_map(|e| match e {
-                E::Atom(a) => Some(a.to_string()),
-                _ => None,
-            })
-            .collect(),
-        _ => Vec::new(),
-    }
 }
 
 /// Decode the flat `bs_create_bin` op-list into typed [`BsConstructSegment`]s.
@@ -4346,14 +4337,14 @@ fn require_u_as_u16(
 }
 
 /// Require an `Atom(Some(_))` operand at `pos` and return the `Atom`.
-fn require_atom(
+fn require_atom<'a>(
     op: Opcode,
-    args: &[DisasmOperand],
+    args: &'a [DisasmOperand],
     pos: usize,
     name: &'static str,
-) -> Result<Atom, IrError> {
+) -> Result<&'a Atom, IrError> {
     match get_arg(op, args, pos, name)? {
-        DisasmOperand::Atom(Some(atom)) => Ok(atom.clone()),
+        DisasmOperand::Atom(Some(atom)) => Ok(atom),
         DisasmOperand::Atom(None) => Err(mismatch(op, name, "nil atom where named atom required")),
         other => Err(mismatch(
             op,

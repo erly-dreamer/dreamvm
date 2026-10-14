@@ -4316,12 +4316,6 @@ impl DreamModule {
     /// [`IrError::NativeEntryModuleMismatch`] for a foreign module member, or a
     /// portable-image/index error when the complete grouped module cannot be
     /// represented.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if [`PortableModuleAtomImage::deduplicated`] returns an image
-    /// that does not contain an atom from its own input. That is a framework
-    /// invariant rather than malformed module input.
     pub fn native_entry_module(module: &Atom, mut entries: Vec<Mfa>) -> Result<Self, IrError> {
         if entries.is_empty() {
             return Err(IrError::EmptyNativeEntryModule {
@@ -4341,13 +4335,8 @@ impl DreamModule {
         });
         entries.dedup();
 
-        let atom_image = PortableModuleAtomImage::deduplicated(
-            std::iter::once(module.clone())
-                .chain(entries.iter().map(|entry| entry.function.clone())),
-        )?;
-        let module_locus = atom_image
-            .locus_of(module)
-            .expect("the native module atom is retained");
+        let atoms = PortableAtomImageBuilder::new();
+        let module_locus = atoms.intern(module)?;
         let instruction_capacity = entries
             .len()
             .checked_mul(2)
@@ -4368,9 +4357,7 @@ impl DreamModule {
                 .and_then(|index| index.checked_add(1))
                 .ok_or(IrError::NativeEntryModuleIndexOverflow)?;
             let entry = Label(label_number);
-            let function_locus = atom_image
-                .locus_of(&mfa.function)
-                .expect("every native function atom is retained");
+            let function_locus = atoms.intern(&mfa.function)?;
             label_offsets.insert(entry, instructions.len());
             functions.push(FunctionIr {
                 name: function_locus,
@@ -4392,7 +4379,7 @@ impl DreamModule {
         }
 
         Ok(Self::with_defaults(
-            atom_image,
+            atoms.finish(),
             module_locus,
             functions,
             instructions,

@@ -1131,6 +1131,62 @@ must identify the actual build profile and workload.
   skips` per runner closes the last hole, an entry that ships with no
   `oracle_tag` at all and is dropped by the dispatch helper's leading `?`.
 
+### IR lowering and artifact efficiency follow-ups
+
+All items are low severity setup/build/optional-artifact costs. They are
+source-verified mechanisms, with no measured speedup. Keep candidates private
+in the owning crate; use matched release A/A then at least seven pinned
+interleaved A/B runs reporting median instructions, cycles, CPU, allocations
+and peak/retained bytes, alongside real-module corpus and malformed controls.
+
+- **Unused string-segment roots.** `lower_bs_create_bin_segments` in
+  `dreamvm-ir/src/lower.rs` lowers every segment value generically before
+  matching its type. A resolved String appends a binary ETF image root and
+  boxes its index; the string arm discards that operand and copies its bytes
+  again into the segment. These unused roots persist through activation and
+  serialization. Separate string construction before generic value lowering,
+  or lower only where an operand is retained. Qualify changed branching/error
+  precedence on mixed string/dynamic segments, exact referenced appended-root
+  order, complete atom-image closure and unchanged source LitT provenance.
+- **Function range scans.** `function_instruction_range` in `analysis.rs`
+  scans all functions/label entries per query; whole-module analysis does
+  quadratic probes. Share the existing sorted entry-offset index used by
+  `function_at_ip` without introducing another table. Measure cold single
+  queries and repeated/full-module analyze-plus-bind at increasing function
+  counts. Preserve prologue trimming and absent/shared/out-of-order synthetic
+  entries; reconcile any lazy allocation with the range query's allocation-free
+  contract, or initialize the index outside the query.
+- **Record-field duplicate keys.** `Decoder::module` in `relocatable.rs`
+  materializes each field-name String for a HashSet although fields already
+  carry same-image loci in a duplicate-free atom image. Store ModuleAtomIndex
+  directly instead. Atom borrowing removes the incidental atom clone, but
+  name copying/hashing remains. Qualify the key/hash representation change
+  on duplicate/distinct record fields and no-record controls; prove equivalent
+  identity and exact malformed-artifact rejection.
+- **Discarded type facts.** Raw `lower` records typed operand facts before
+  `type_chunk_version_trusted` chooses to discard them. Decide trust once
+  before the instruction pass and make recording inactive when false while
+  preserving every operand validation. Measure the added recording-path gate
+  on trusted/untrusted versions, the diagnostic disable setting, type-rich
+  modules and no-type controls. Return identical IR and accepted fact tables.
+- **Repeated prepared decoding.** `prepare_relocatable_module` decodes and
+  validates a symbolic module, retains its image and FunT scratch capacities,
+  then discards the body. `PreparedRelocatableModule::bind` reconstructs and
+  validates the body again, including ETF roots and derived tables. Retain
+  the validated portable module plus explicit canonical relocation sites;
+  resolve fresh direct BIFs, external static/process slots and optional
+  function-head intercepts at bind. Validation placeholders cannot execute.
+  This needs a coordinated prepared representation/API design and memory
+  measurement on retained batches, literal/function/BIF-heavy modules, small
+  controls, changed registries, missing BIFs and ordinary raw fallback.
+- **ETF root staging.** `Encoder::etf_term` builds a prefixed temporary Vec
+  for every root, then copies it into output behind its length. Append directly
+  after a length placeholder using the same default erly encoding options and
+  backpatch the checked u64 width. Qualify the extra prefix patch on many small
+  roots and large binary/tuple/map roots, byte-identical corpus output, wire
+  limits and independent source-root identities. This is separate from removing
+  unused string roots.
+
 ### Native BIF and callback document efficiency follow-ups
 
 - **Container adaptation (medium).** `NativeBuild::tuple` and
@@ -1318,7 +1374,7 @@ report median instructions, cycles, CPU, allocations and peak live bytes.
   Measure small terms, large binaries, scalar containers and local,
   compressed and iovec controls.
 - **Resident binary segment granularity (medium).**
-  `SelectedEtfEncodeVisitor::binary_chunk` in `selected_encode.rs` allocates
+  `SelectedEtfChunkVisitor::binary_chunk` in `selected_encode.rs` allocates
   one retained wire buffer per at-most-eight-byte event: a 1 MiB resident
   binary produces 131,072 payload buffers. Admit a payload buffer once per
   scalar or use bounded copied runs; measure small/large aligned binaries,

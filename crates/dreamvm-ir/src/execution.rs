@@ -101,15 +101,17 @@ impl CompilerExecutionIr {
             .ok_or(CompilerExecutionBindingError::MissingFunction {
                 entry: self.source.entry,
             })?;
-        let module_function = Mfa::new(
-            module.own_atom(module.name).clone(),
-            module.own_atom(function.name).clone(),
-            function.arity,
-        );
-        if self.function != module_function {
+        if &self.function.module != module.own_atom(module.name)
+            || &self.function.function != module.own_atom(function.name)
+            || self.function.arity != function.arity
+        {
             return Err(CompilerExecutionBindingError::FunctionMismatch {
                 execution: self.function.clone(),
-                module: module_function,
+                module: Mfa::new(
+                    module.own_atom(module.name).clone(),
+                    module.own_atom(function.name).clone(),
+                    function.arity,
+                ),
             });
         }
 
