@@ -278,6 +278,124 @@ fn fanout_detaches_once_into_exact_destination_prefixes() {
 }
 
 #[test]
+fn fanout_prefixes_retire_a_shared_resource_after_the_last_destination() {
+    for arities in [vec![1], vec![2], vec![2, 1], vec![1, 2], vec![2, 1, 2, 1]] {
+        let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+        let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let resource =
+            ResourceRef::from_erased(Arc::new(CountedResource(Arc::clone(&drops))), "fanout_test");
+        let resource = install_resource(&mut source, &lease, resource);
+        let arities = arities
+            .into_iter()
+            .map(|n| NonZeroUsize::new(n).unwrap())
+            .collect::<Vec<_>>();
+        let fanout = source
+            .with_term_scope(|mut scope| {
+                scope.detach_owned_term_fanout(&lease, &[resource, resource], &arities)
+            })
+            .unwrap();
+        drop(source);
+        assert_eq!(drops.load(Ordering::Relaxed), 0);
+        for (index, cohort) in fanout.into_cohorts().enumerate() {
+            assert_eq!(cohort.len(), arities[index].get());
+            assert_eq!(drops.load(Ordering::Relaxed), 0);
+            drop(cohort);
+            assert_eq!(
+                drops.load(Ordering::Relaxed),
+                usize::from(index + 1 == arities.len())
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "fixed-work fanout comparison"]
+fn fanout_fixed_work() {
+    let width = std::env::var("DREAM_GC_FANOUT_WIDTH").map_or(1, |v| v.parse::<usize>().unwrap());
+    let destinations =
+        std::env::var("DREAM_GC_FANOUT_DESTINATIONS").map_or(1, |v| v.parse::<usize>().unwrap());
+    let final_arity =
+        std::env::var("DREAM_GC_FANOUT_FINAL_ARITY").map_or(1, |v| v.parse::<usize>().unwrap());
+    let iterations =
+        std::env::var("DREAM_GC_FANOUT_ITERS").map_or(1000, |v| v.parse::<usize>().unwrap());
+    assert!(width > 0 && destinations > 0 && iterations > 0);
+    assert!(matches!(final_arity, 1 | 2));
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
+    let mut source = ProcessHeap::new_in_term_domain(&lease).unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+        let value = builder.small(73)?;
+        let tuple = builder.tuple(&vec![value; width])?;
+        builder.select_result(tuple)
+    })
+    .unwrap();
+    let commit = source.with_term_scope(|mut scope| {
+        scope
+            .prepare_term_build(
+                &lease,
+                plan,
+                TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([])).unwrap(),
+                |_| -> Result<AtomIndex, Infallible> { unreachable!() },
+                |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+            )
+            .unwrap()
+            .build()
+            .unwrap()
+    });
+    let mut compound = source.with_term_scope(|scope| scope.nil());
+    commit.into_parts().0.publish_into(&mut compound);
+    let trace =
+        source.with_term_scope(|scope| scope.atom(&atom_registry::intern("fanout_trace")).unwrap());
+    let roots = [compound, trace];
+    let mut arities = (0..destinations)
+        .map(|n| NonZeroUsize::new(1 + n % 2).unwrap())
+        .collect::<Vec<_>>();
+    *arities.last_mut().unwrap() = NonZeroUsize::new(final_arity).unwrap();
+    // Verify role order and source contents outside the measured loop.
+    let check = source
+        .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
+        .unwrap();
+    for (cohort, arity) in check.into_cohorts().zip(&arities) {
+        assert_eq!(cohort.len(), arity.get());
+        let mut roles = cohort.into_terms();
+        assert!(roles.next().unwrap().as_portable_atom().is_none());
+        if arity.get() == 2 {
+            assert_eq!(
+                roles.next().unwrap().as_portable_atom().unwrap().as_str(),
+                "fanout_trace"
+            );
+        }
+        assert!(roles.next().is_none());
+    }
+    source.with_term_scope(|mut scope| {
+        scope
+            .with_term_ref(compound, |tuple| {
+                assert_eq!(tuple.tuple_arity().unwrap(), Some(width));
+                for index in 0..width {
+                    tuple
+                        .with_tuple_element(index, |value| assert_eq!(value.as_small(), Some(73)))
+                        .unwrap()
+                        .unwrap();
+                }
+            })
+            .unwrap();
+    });
+    let mut digest = 0;
+    for _ in 0..iterations {
+        let fanout = source
+            .with_term_scope(|mut scope| scope.detach_owned_term_fanout(&lease, &roots, &arities))
+            .unwrap();
+        digest += fanout.len();
+        drop(std::hint::black_box(fanout));
+    }
+    println!(
+        "width={width} destinations={destinations} final_arity={final_arity} iterations={iterations} work_digest={digest}"
+    );
+}
+
+#[test]
 fn fanout_rejects_shape_before_detaching_the_source() {
     let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
     let (_domain, lease) = runtime.claim_term_domain_owner().unwrap();
