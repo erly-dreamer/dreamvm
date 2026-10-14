@@ -773,6 +773,16 @@ impl TimerWheel {
     /// unlinks a cancelled timer from its service tree immediately
     /// (`erl_hl_timer.c`, `hlt_delete_timer` / `cancel_tw_timer`).
     fn compact_stale_slots(&mut self) {
+        self.compact_stale_slots_with(|heap, count| heap.try_reserve(count));
+    }
+
+    fn compact_stale_slots_with(
+        &mut self,
+        reserve: impl FnOnce(
+            &mut BinaryHeap<Reverse<HeapSlot>>,
+            usize,
+        ) -> Result<(), std::collections::TryReserveError>,
+    ) {
         if self.heap.len() < COMPACTION_FLOOR || self.heap.len() < self.entries.len() * 2 {
             return;
         }
@@ -782,7 +792,7 @@ impl TimerWheel {
         // clone without allocation; after this reserve, each heap push is
         // allocation-free.
         let mut compacted = BinaryHeap::new();
-        if compacted.try_reserve(self.entries.len()).is_err() {
+        if reserve(&mut compacted, self.entries.len()).is_err() {
             return;
         }
         for (timer_ref, live) in &self.entries {
@@ -1322,3 +1332,6 @@ pub use clock::{
     ClockCommitGuard, ClockError, ClockObservation, ClockUpdate, ClockUpdateRejection,
     HostTimeSource, OffsetChange, TimeOffsetState, TimeWarpMode, VmClock,
 };
+
+#[cfg(test)]
+mod perf;
