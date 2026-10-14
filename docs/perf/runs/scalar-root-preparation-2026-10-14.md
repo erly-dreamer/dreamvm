@@ -1,7 +1,8 @@
 # Scalar comparison preparation in persistent-term operations
 
 Documentation effect: maintainer evidence. Projecting scalar roots before
-reserving traversal scratch reduces CPU work and time in a complete
+reserving traversal scratch reduces user instructions and perf task-clock
+in a complete
 persistent-term/HAMT consumer. Select the existing scalar comparison directly
 and retain the compound traversal. The parser control shows no supported
 regression. This is a local improvement, not historical performance recovery.
@@ -37,9 +38,10 @@ input remains a separate obligation.
 
 All agents pause builds and tests for each comparison. The existing fixed-work
 runner pins CPU 2 on the AMD Ryzen AI Max+ 395, using the powersave governor,
-symmetric warmups and seven interleaved pairs for both A/A and A/B. User-space
-counters include VM startup and the wait4 observer process; the reported
-peak RSS belongs to the workload itself.
+symmetric warmups and seven interleaved pairs for both A/A and A/B. Perf
+task-clock:u and user-event instructions:u/cycles:u include VM startup and
+the Python RSS observer. Peak RSS is the workload child wait4 ru_maxrss.
+Independent wait4 child user-plus-system CPU was not collected.
 
 ## Results and limits
 
@@ -47,7 +49,7 @@ peak RSS belongs to the workload itself.
 | --- | ---: | ---: | ---: | ---: |
 | User instructions | +0.012% | 16,885,600,166 | 16,130,803,761 | -4.470% |
 | User cycles | +0.029% | 7,193,515,007 | 6,878,171,373 | -4.384% |
-| User task-clock, ms | +0.053% | 1,453.21 | 1,393.21 | -4.129% |
+| Perf task-clock, ms | +0.053% | 1,453.21 | 1,393.21 | -4.129% |
 | Workload peak RSS, KiB | -1.434% | 201,668 | 203,020 | +0.670% |
 
 Instructions, cycles and task-clock ranges separate. RSS ranges overlap, so
@@ -60,7 +62,7 @@ calls.
 | --- | ---: | ---: |
 | User instructions | -0.034% | +0.012% |
 | User cycles | +0.242% | -0.991% |
-| User task-clock | +0.176% | -1.018% |
+| Perf task-clock | +0.176% | -1.018% |
 | Workload peak RSS | -0.700% | -0.099% |
 
 Parser sample ranges overlap. This control supports neither a parser gain nor

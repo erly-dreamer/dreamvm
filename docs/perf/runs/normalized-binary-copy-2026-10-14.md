@@ -1,7 +1,8 @@
 # Normalized binary copy through UDP sendmmsg
 
 Documentation effect: maintainer evidence. The safe normalized byte-copy
-candidate reduces complete UDP sendmmsg CPU work and time. The binary-parser
+candidate reduces user instructions and perf task-clock for complete UDP
+sendmmsg. The binary-parser
 control remains within noise. Retain the copy change with its checked
 unaligned and residual-bit fallback; this result does not establish original
 benchmark recovery or mixed-language qualification.
@@ -19,9 +20,11 @@ and host snapshots are in the [comparison data](normalized-binary-copy-2026-10-1
 The host is an AMD Ryzen AI Max+ 395 with the powersave governor. Every agent
 pauses builds and tests during each comparison. The existing fixed-work runner
 pins CPU 2, warms both executables, and records seven interleaved pairs for
-both A/A and A/B, including user instructions, cycles, task-clock and wait4
+both A/A and A/B, including instructions:u, cycles:u, task-clock:u and wait4
 peak RSS. Counters include VM boot and the RSS observer process; peak RSS
-itself belongs to the workload.
+itself is the CLI child wait4 ru_maxrss. Independent wait4 child
+user-plus-system CPU was not collected. Task-clock values retain the perf
+provider and do not represent a separate wait4 total.
 
 The complete consumer opens one loopback UDP socket. Each batch sends two
 32-KiB datagrams with four 8-KiB binary iov entries apiece, then drains both
@@ -42,7 +45,7 @@ The original 200-pass historical row remains a separate obligation.
 | --- | ---: | ---: | ---: | ---: |
 | User instructions | -0.062% | 8,163,242,733 | 6,116,182,969 | -25.077% |
 | User cycles | -0.228% | 3,097,469,438 | 2,712,163,742 | -12.439% |
-| User task-clock, ms | -0.598% | 630.83 | 555.14 | -11.998% |
+| Perf task-clock, ms | -0.598% | 630.83 | 555.14 | -11.998% |
 | Workload peak RSS, KiB | +0.902% | 200,572 | 197,828 | -1.368% |
 
 Instructions, cycles and task-clock ranges separate in the affected consumer.
@@ -52,7 +55,7 @@ RSS ranges overlap, so the comparison establishes no memory reduction.
 | --- | ---: | ---: |
 | User instructions | +0.002% | +0.017% |
 | User cycles | +0.530% | +0.434% |
-| User task-clock | +0.485% | +0.440% |
+| Perf task-clock | +0.485% | +0.440% |
 | Workload peak RSS | +0.002% | -0.509% |
 
 The parser differences lie within overlapping sample ranges. The affected

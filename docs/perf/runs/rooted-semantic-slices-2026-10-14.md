@@ -33,23 +33,24 @@ the powersave governor unchanged. The existing fixed-work runner executes
 symmetric warmups, seven interleaved A/A pairs, then seven A/B pairs. Its
 only result-protocol adaptation hashes complete stdout rather than requiring
 the fixture to print a special digest. The CLI command and fixture are
-unchanged. Task CPU and hardware counters include startup and the existing
-Python peak-RSS observer; RSS is the child CLI maximum from `wait4`.
+unchanged. Perf task-clock:u and user-event instructions:u/cycles:u include
+startup and the existing Python peak-RSS observer. RSS is the child CLI
+wait4 ru_maxrss. Independent wait4 child user-plus-system CPU was not collected.
 
 | Metric | A/A median change | Control median | Candidate median | A/B change |
 | --- | ---: | ---: | ---: | ---: |
-| Task CPU | -0.013% | 15.78445 s | 13.48729 s | -14.553% |
+| Perf task-clock | -0.013% | 15.78445 s | 13.48729 s | -14.553% |
 | Instructions | 0.000% | 226.19393 G | 202.07598 G | -10.663% |
 | Cycles | 0.007% | 80.03892 G | 68.30824 G | -14.656% |
 | Peak RSS | 0.196% | 150712.00000 KiB | 149924.00000 KiB | -0.523% |
 
-Task CPU, instructions, and cycle sample ranges separate. A/A CPU ranges
-overlap, with only a 0.013 percent median difference. Peak RSS ranges overlap;
+Perf task-clock, instruction and cycle sample ranges separate. A/A task-clock
+ranges overlap, with only a 0.013 percent median difference. Peak RSS ranges overlap;
 there is no supported footprint improvement. The gain supports keeping the
 bounded source-pair reuse and deleting the feature and obsolete compound
 single-step path. It does not close ETF historical recovery: even this
-candidate takes about 13.49 CPU seconds, versus about 0.71 in the historical
-screen. That cross-record comparison is context, not a new matched recovery
+candidate takes about 13.49 perf task-clock seconds, versus about 0.71 in the
+historical screen. That cross-record comparison is context, not a new matched recovery
 claim. Scalar and full original workload obligations remain separate.
 
 The experiment source and frozen binaries remain available through Git and

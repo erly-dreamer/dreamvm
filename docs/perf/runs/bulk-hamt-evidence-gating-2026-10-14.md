@@ -34,12 +34,14 @@ Appending the fixture path avoids shadowing OTP modules during boot.
 | --- | ---: | ---: | ---: | ---: |
 | Retired user instructions | -0.019% | 5,223,030,631 | 5,225,780,463 | +0.053% |
 | User cycles | -0.088% | 2,262,717,922 | 2,274,117,017 | +0.504% |
-| User task-clock, ms | -0.300% | 462.17 | 464.52 | +0.508% |
+| Perf task-clock, ms | -0.300% | 462.17 | 464.52 | +0.508% |
 | Workload peak RSS, KiB | +1.000% | 198,984 | 199,384 | +0.201% |
 
 Sample ranges overlap. This result does not establish a speedup or a meaningful
 regression. Whole-command counters include boot and the RSS observer process;
-the RSS value itself comes from wait4 on the workload. Literal activation is
+the RSS value itself comes from wait4 on the workload. Perf task-clock:u
+retains its scheduled-clock provider; independent wait4 child user-plus-system
+CPU was not collected. Literal activation is
 only part of the command, so this is not an isolated bulk-builder measurement.
 Repeated map updates within one VM are not repeated module activation.
 

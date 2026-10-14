@@ -45,11 +45,12 @@ have visible variance; do not infer a general home ranking from this run.
 ## Historical basket screen
 
 One round rotates product order across the retained rows. All complete stdout
-agrees among current, historical default, and historical interpreter. Task CPU
-covers the whole command, including startup; no noise qualification
+agrees among current, historical default, and historical interpreter. Perf
+task-clock:u covers the whole CLI command, including startup. Independent
+wait4 child user-plus-system CPU was not collected. No noise qualification
 is applied. The table is a prioritization screen, not a small-gain decision.
 
-| Retained workload | Current CPU s | Old default CPU s | Old interpreter CPU s | Current / old default |
+| Retained workload | Current perf task-clock s | Old default perf task-clock s | Old interpreter perf task-clock s | Current / old default |
 | --- | ---: | ---: | ---: | ---: |
 | cross-module-5m | 0.17465 | 0.05297 | 1.40704 | 3.30 |
 | append-5m | 0.19372 | 0.02934 | 0.67276 | 6.60 |
