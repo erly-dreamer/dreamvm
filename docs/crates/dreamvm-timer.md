@@ -60,8 +60,12 @@ supplied at construction mints refs from the shared reference counter.
 ## Storage and limits
 
 The wheel combines a binary min-heap ordered by deadline and insertion
-sequence with a ref-keyed map of live entries. Insert is `O(log n)`; read and
-cancel are expected `O(1)`; expiry is amortized `O(log n)` per removed slot.
+sequence with a ref-keyed hashbrown map of live entries using the standard
+RandomState hasher. Insert is `O(log n)`; read and cancel are expected `O(1)`;
+expiry is amortized `O(log n)` per removed slot. A borrowed occupied-entry
+lookup validates sequence and removes the live timer through the same probe.
+Vacant and stale probes allocate no key or storage and preserve membership;
+delivery moves the original heap-slot ref into the fired timer.
 Cancellation and replacement use lazy heap deletion. When total heap slots
 reach at least sixty-four and at least twice the live-entry count, the wheel
 rebuilds from the live map to bound retained tombstones while preserving order.
