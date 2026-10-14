@@ -1,5 +1,11 @@
 # `dreamvm-term`
 
+External manifests own concrete carriers from fallible acquisition through
+sealing, immutable borrowing and final Drop. They expose no attachment,
+partition or reacquisition protocol. Conservation snapshots and their
+per-family retirement census exist only in tests; ordinary domains retain
+exact generations, terminal admission and physical storage reporting.
+
 Fragment lifecycle events and their snapshots compile only for tests or
 `test-observability`. Ordinary owners retain the live registration, backing,
 manifest and binary-charge totals needed for resource accounting. Root
@@ -203,7 +209,7 @@ root tables and literal-origin sidecars. Imported std vectors and boxed slices
 remain their original owners without copying or reattribution. These private
 custody forms share the same validation and final backing authority; they do
 not select an execution mode. Manifest lease batches retain their admitting
-allocator through acquisition, partition and final retirement. Newly allocated
+allocator through acquisition, sealing and final retirement. Newly allocated
 resource, magic and external-identity carrier arrays retain their allocator as
 well. Requested-byte observations use the actual element types and capacities.
 Allocator handles increase private carrier metadata size; the B5 header and

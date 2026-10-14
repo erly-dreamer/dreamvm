@@ -1,7 +1,9 @@
 # External manifest lease authority
 
-Status: production-safe term-layer nucleus, not wired to `Term` constructors
-or process attachments
+Status: historical protocol evidence. Production retains concrete manifest
+acquisition, sealing, borrowing and retirement. Unused attachment, partition
+and reacquisition APIs are removed; conservation counters run only in tests.
+The protocol and layout measurements below describe the earlier experiment.
 
 ## Outcome
 
