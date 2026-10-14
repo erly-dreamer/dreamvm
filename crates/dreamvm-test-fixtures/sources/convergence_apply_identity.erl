@@ -19,7 +19,8 @@
 %%   erts/preloaded/src/erlang.erl:11740    -- fun_info/1 local vs external
 -module(convergence_apply_identity).
 -export([run/0, same_pid_through_apply/0, target_self/0, target_self/1, target_gl/0,
-    echo_self/1, captured_fun/1, external_fun/0, unloaded_external_fun/0, mixed_fun/0]).
+    echo_self/1, captured_fun/1, external_fun/0, unloaded_external_fun/0,
+    receiving_fun/0, mixed_fun/0]).
 
 %% Native callers retain these actual closures outside an interpreter bank,
 %% then import and invoke them as the original process after collection.
@@ -31,6 +32,12 @@ external_fun() ->
 
 unloaded_external_fun() ->
     fun convergence_fun_identity:run/0.
+
+receiving_fun() ->
+    fun() ->
+        self() ! fun_started,
+        receive fun_release -> self() end
+    end.
 
 mixed_fun() ->
     fun() -> convergence_mixed_target:mixed_linked() end.

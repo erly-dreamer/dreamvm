@@ -784,3 +784,78 @@ fn async_fun_apply_does_not_autoload_its_initial_callable_target() {
         .recv_timeout(Duration::from_secs(5))
         .expect("missing target stays unloaded and preserves caller");
 }
+
+fn wait_until_applied_fun_receives(process: &dreamvm_host_runtime::ProcessHandle) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let summary = process.summary_blocking().unwrap().unwrap();
+        // Only the actual applied closure publishes this self-message. An
+        // idle Rust home cannot satisfy the combined start and wait witness.
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fun never entered receive: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn canceling_active_fun_apply_revokes_context_and_retires_original_pid() {
+    let runtime = runtime();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
+    let (done, received) = std::sync::mpsc::channel();
+    let process = runtime.node().spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+        let fun = context.apply(atom("convergence_apply_identity"), atom("receiving_fun"), vec![]).await.unwrap();
+        tokio::select! {
+            _ = context.apply_fun(fun, vec![]) => panic!("actual receiving fun cannot finish without release mail"),
+            _ = release_rx => {}
+        }
+        assert!(matches!(context.send(context.self_pid(), 7_u64), Err(dreamvm_messaging::ProcessEffectError::ProcessGone)));
+        assert!(context.recv::<u64>().await.is_none());
+        assert!(matches!(context.apply(atom("convergence_apply_identity"), atom("target_self"), vec![]).await,
+            Err(dreamvm_host_runtime::ProcessApplyError::Closed)));
+        done.send(()).unwrap();
+        Ok(())
+    })).unwrap();
+    wait_until_applied_fun_receives(&process);
+    release.send(()).unwrap();
+    received
+        .recv_timeout(Duration::from_secs(5))
+        .expect("fun abandonment revokes original context");
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while process.summary_blocking().unwrap().is_some() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "abandoned fun caller remained live"
+        );
+        std::thread::yield_now();
+    }
+}
+
+#[test]
+fn vm_shutdown_retires_original_host_while_applied_fun_is_receiving() {
+    let runtime = runtime();
+    let process = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let fun = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("receiving_fun"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let _ = context.apply_fun(fun, vec![]).await;
+            Ok(())
+        }))
+        .unwrap();
+    wait_until_applied_fun_receives(&process);
+    assert_eq!(
+        runtime.shutdown(),
+        dreamvm_host_runtime::ShutdownOutcome::Drained
+    );
+}
