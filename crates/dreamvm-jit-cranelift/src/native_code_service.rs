@@ -3280,9 +3280,9 @@ fn execute_build(mut command: BuildCommand, inner: &Weak<ServiceInner>) {
     let _ = guard.insert();
 }
 
-// Source preparation and live word transport share the selected exclusion:
-// these entries hand off before performing any supported native computation.
-fn integer_entry_is_certain_handoff(
+// Source preparation and live word transport share the selected exclusion for
+// certain handoffs and entries containing unsupported integer instructions.
+fn integer_entry_is_declined_before_nomination(
     instructions: &[dreamvm_ir::Instruction],
     bifs: &BifTable,
 ) -> bool {
@@ -3375,7 +3375,10 @@ fn canonical_integer_build(
                 let Some(range) = module.function_instruction_range(head) else {
                     continue;
                 };
-                if integer_entry_is_certain_handoff(&module.instructions[range], bif_table) {
+                if integer_entry_is_declined_before_nomination(
+                    &module.instructions[range],
+                    bif_table,
+                ) {
                     continue;
                 }
                 if prepared

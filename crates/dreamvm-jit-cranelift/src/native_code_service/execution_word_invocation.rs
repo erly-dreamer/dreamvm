@@ -174,7 +174,7 @@ impl NativeLocalCallEntryProbe for Executor {
                 return false;
             };
             let instructions = &module.instructions[range];
-            if integer_entry_is_certain_handoff(instructions, bifs) {
+            if integer_entry_is_declined_before_nomination(instructions, bifs) {
                 // A leading atom move deopts before any computation or projected
                 // call. Other wrappers can do native work in projected callees.
                 // Reuse the original entry skip bitmap for this certain handoff.
