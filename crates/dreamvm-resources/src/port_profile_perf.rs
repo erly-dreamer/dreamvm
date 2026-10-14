@@ -384,6 +384,8 @@ impl Drop for CloseOnUnwind<'_> {
 
 #[test]
 fn owner_unwind_releases_capacity_waiting_reader() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
     let (journal, port, active) = journal();
     for _ in 0..PortProfileJournal::MAX_EDGES / 2 {
         let token = journal.reserve(port.clone(), Arc::clone(&active)).unwrap();
@@ -397,12 +399,21 @@ fn owner_unwind_releases_capacity_waiting_reader() {
         let active = &active;
         let reader = scope.spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
                 .build()
                 .unwrap();
+            let mut admission = std::pin::pin!(journal.reserve_reader(port, active));
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(matches!(
+                admission.as_mut().poll(&mut context),
+                Poll::Pending
+            ));
             started.send(()).unwrap();
             runtime
-                .block_on(journal.reserve_reader(port, active))
-                .is_none()
+                .block_on(async {
+                    tokio::time::timeout(std::time::Duration::from_secs(5), admission).await
+                })
+                .is_ok_and(|token| token.is_none())
         });
         waiting.recv().unwrap();
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
