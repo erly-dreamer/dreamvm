@@ -330,8 +330,7 @@ bounded construction. Use
 `typed_async` when construction needs to await I/O or call BEAM as the new
 service. Its factory borrows an exclusive `ServiceInitContext`; return a boxed
 future so that borrow can span awaits. DREAM reserves the process identity and
-mailbox before polling the future, so other
-scheduler work keeps moving and messages sent to a registered service wait in
+mailbox before polling the future, so other scheduler work keeps moving and messages sent to a registered service wait in
 order until its state is ready. The default constructors wait without a
 deadline, while `typed_async_with_init_timeout` and
 `hibernating_typed_async_with_init_timeout` set a finite one. Dropping the
@@ -342,8 +341,8 @@ The context uses the original pid, mailbox and dictionary. `apply` and
 `apply_fun` call loaded BEAM targets; their caught forms retain ordinary BEAM
 exceptions as values. Native-only runtimes return `Unavailable`. `send_self`
 and `recv` can exchange initialization mail without publishing readiness.
-Returning the service state is the sole ready acknowledgement. The returned
-state is static and cannot retain the borrowed initialization context.
+Returning the service state is the sole ready acknowledgement. That state
+must own its data and cannot retain the borrowed initialization context.
 
 ```rust,ignore
 let service = ServiceSpec::typed_async(|context| Box::pin(async move {

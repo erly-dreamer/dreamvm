@@ -350,7 +350,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         "quote: net={} service_fee={} total={}",
         quote.net, quote.service_fee, quote.total
     );
-    // The quote query loaded the bundled module before service initialization.
+    // The last_quote query loaded the module before service initialization.
     // Process-owned apply requires that target to be loaded before entering it.
     for (home, report) in [
         ("async", async_quote(node)?),
