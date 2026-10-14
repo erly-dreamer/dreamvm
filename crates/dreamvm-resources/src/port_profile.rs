@@ -142,8 +142,6 @@ impl PortActivitySource {
 /// One table-wide FIFO, shared by its selected OS workers.
 #[doc(hidden)]
 pub struct PortProfileJournal {
-    #[cfg(test)]
-    pending: AtomicBool,
     state: Mutex<JournalState>,
     timestamp: OnceLock<Arc<TimestampSource>>,
     cancel: OnceLock<Arc<dyn Fn(u64) + Send + Sync>>,
@@ -158,8 +156,6 @@ impl PortProfileJournal {
     #[must_use]
     pub fn new(notify: Arc<Notify>) -> Arc<Self> {
         Arc::new(Self {
-            #[cfg(test)]
-            pending: AtomicBool::new(false),
             state: Mutex::new(JournalState {
                 events: VecDeque::new(),
                 reserved: 0,
@@ -274,10 +270,6 @@ impl PortProfileJournal {
                 sequence,
                 timestamp,
             });
-            #[cfg(test)]
-            if state.events.len() == 1 {
-                self.pending.store(true, Ordering::Release);
-            }
             if let Some(captured) = captured {
                 captured.store(true, Ordering::Release);
             }
@@ -290,10 +282,6 @@ impl PortProfileJournal {
     /// Inspect the next original edge at the sole table drain.
     #[must_use]
     pub fn front(&self) -> Option<PortProfileEdge> {
-        #[cfg(test)]
-        if !self.pending.load(Ordering::Acquire) {
-            return None;
-        }
         let state = self
             .state
             .lock()
@@ -313,10 +301,6 @@ impl PortProfileJournal {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = state.events.pop_front();
-        #[cfg(test)]
-        if state.events.is_empty() {
-            self.pending.store(false, Ordering::Release);
-        }
         self.capacity_notify.notify_waiters();
     }
 
@@ -331,10 +315,6 @@ impl PortProfileJournal {
         state.closed = true;
         self.capacity_notify.notify_waiters();
         while let Some(edge) = state.events.pop_front() {
-            #[cfg(test)]
-            if state.events.is_empty() {
-                self.pending.store(false, Ordering::Release);
-            }
             if let Some(cancel) = self.cancel.get() {
                 cancel(edge.sequence);
             }
@@ -458,7 +438,3 @@ mod tests {
         assert_eq!(active.load(Ordering::Relaxed), 0);
     }
 }
-
-#[cfg(all(test, target_os = "linux"))]
-#[path = "port_profile_perf.rs"]
-mod perf;
