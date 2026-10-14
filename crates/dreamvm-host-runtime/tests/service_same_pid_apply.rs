@@ -797,8 +797,8 @@ impl HandleCall<MaxHeapKill> for UncaughtService {
         let witness = DropWitness(self.continuation_drops.clone());
         let resumes = self.resumes.clone();
         TypedCallReply::apply(
-            atom("max_heap_size_monitor_down"),
-            atom("allocate_and_die"),
+            atom("process_flag_heap_policy"),
+            atom("include_shared_true"),
             vec![],
             move |_, _, _| {
                 drop(witness);
@@ -812,7 +812,7 @@ impl HandleCall<MaxHeapKill> for UncaughtService {
 #[test]
 fn active_child_max_heap_kill_skips_service_terminate_and_resume() {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let runtime = runtime_with_modules(&["max_heap_size_monitor_down"], &[]);
+    let runtime = runtime_with_modules(&["process_flag_heap_policy"], &["erlang", "erts_internal"]);
     let continuation_drops = Arc::new(AtomicUsize::new(0));
     let resumes = Arc::new(AtomicUsize::new(0));
     let state_drops = Arc::new(AtomicUsize::new(0));
@@ -831,7 +831,30 @@ fn active_child_max_heap_kill_skips_service_terminate_and_resume() {
             }
         }))
         .unwrap();
+    let target = service.pid().clone();
+    let (armed, arming) = std::sync::mpsc::channel();
+    let (down, exited) = std::sync::mpsc::channel();
+    runtime
+        .node()
+        .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::async_task(
+            move |mut context| async move {
+                let monitor = context.monitor(target).await.unwrap();
+                context.ready();
+                armed.send(()).unwrap();
+                let Some(dreamvm_messaging::Delivery::Down { mref, reason, .. }) =
+                    context.recv::<u64>().await
+                else {
+                    panic!("expected original service max-heap DOWN");
+                };
+                assert_eq!(mref, *monitor.as_ref());
+                down.send(decode_owned::<Atom>(reason)).unwrap();
+                Ok(())
+            },
+        ))
+        .unwrap();
+    arming.recv_timeout(TIMEOUT).unwrap();
     assert!(service.call_blocking(MaxHeapKill, TIMEOUT).is_err());
+    assert_eq!(exited.recv_timeout(TIMEOUT).unwrap(), atom("killed"));
     let deadline = std::time::Instant::now() + TIMEOUT;
     while state_drops.load(Ordering::SeqCst) == 0 {
         assert!(
@@ -843,10 +866,9 @@ fn active_child_max_heap_kill_skips_service_terminate_and_resume() {
     assert_eq!(state_drops.load(Ordering::SeqCst), 1);
     assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
     assert_eq!(resumes.load(Ordering::SeqCst), 0);
-    assert!(
-        termination.try_recv().is_err(),
-        "max-heap kill invoked terminate"
-    );
+    if let Ok(reason) = termination.try_recv() {
+        panic!("max-heap kill invoked terminate with {reason:?}");
+    }
 }
 
 fn initializing_child_terminal(close_vm: bool) {
