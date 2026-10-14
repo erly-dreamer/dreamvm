@@ -1745,7 +1745,7 @@ impl<'scope, 'loan, 'dispatch, 'heap, 'plan, P: SchedulingPolicy>
 /// original Process X/Y roots owned by the dispatcher.
 #[doc(hidden)]
 pub struct NativePreparedCountersAddScope<'scope> {
-    expected_bif: BifRef,
+    expected_bif: Option<BifRef>,
     brand: dreamvm_bif_erlang::PreparedCountersAddScope<'scope>,
     prepared: Option<dreamvm_bif_erlang::PreparedCountersAddEffect<'scope>>,
     current_call_applied: bool,
@@ -1762,7 +1762,7 @@ impl NativePreparedCountersAddScope<'_> {
         self.current_call_applied = false;
     }
 
-    pub(super) fn expected_bif(&self) -> BifRef {
+    pub(super) fn expected_bif(&self) -> Option<BifRef> {
         self.expected_bif
     }
 
@@ -1803,7 +1803,7 @@ pub fn with_native_prepared_counters_add_scope<R>(
 ) -> R {
     dreamvm_bif_erlang::with_prepared_counters_add_scope(|brand| {
         let mut scope = NativePreparedCountersAddScope {
-            expected_bif,
+            expected_bif: Some(expected_bif),
             brand,
             prepared: None,
             current_call_applied: false,
@@ -2520,16 +2520,29 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
     #[doc(hidden)]
     pub fn with_read_scope<R>(
         &mut self,
-        callback: impl for<'reader, 'owner> FnOnce(NativeLocalCallReader<'reader, 'owner, P>) -> R,
+        callback: impl for<'reader, 'owner, 'effect> FnOnce(
+            NativeLocalCallReader<'reader, 'owner, 'effect, P>,
+        ) -> R,
     ) -> R {
         let process = &*self.process;
-        self.heap.with_term_read_loan(|terms| {
-            callback(NativeLocalCallReader {
-                process,
-                terms,
-                request: self.request,
-                binary: std::cell::RefCell::new(None),
-                forwarding_shape: std::cell::Cell::new(None),
+        dreamvm_bif_erlang::with_prepared_counters_add_scope(|brand| {
+            self.heap.with_term_read_loan(|terms| {
+                callback(NativeLocalCallReader {
+                    process,
+                    terms,
+                    request: self.request,
+                    binary: std::cell::RefCell::new(None),
+                    forwarding_shape: std::cell::Cell::new(None),
+                    counter: std::cell::RefCell::new((
+                        None,
+                        NativePreparedCountersAddScope {
+                            expected_bif: None,
+                            brand,
+                            prepared: None,
+                            current_call_applied: false,
+                        },
+                    )),
+                })
             })
         })
     }
@@ -2919,14 +2932,19 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
 }
 
 /// Lexical reader for synchronous projections inside one native invocation.
-/// It owns no heap, roots, resource provider or resumable state.
+/// It owns no heap, roots or resumable state. Its BIF-owned counter capability
+/// retires within this reader, before the immutable heap loan ends.
 #[doc(hidden)]
-pub struct NativeLocalCallReader<'reader, 'owner, P: SchedulingPolicy> {
+pub struct NativeLocalCallReader<'reader, 'owner, 'effect, P: SchedulingPolicy> {
     process: &'reader ProcessImpl<P>,
     terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
     request: &'reader NativeLocalCallEntryRequest,
     binary: std::cell::RefCell<Option<dreamvm_term::RegionSetScalarBinaryMatch<'reader>>>,
     forwarding_shape: std::cell::Cell<Option<([ProcessWord; 2], usize)>>,
+    counter: std::cell::RefCell<(
+        Option<[ProcessWord; 3]>,
+        NativePreparedCountersAddScope<'effect>,
+    )>,
 }
 
 /// Prepared rootless register writes and exact successor of a scalar match.
@@ -2939,7 +2957,9 @@ pub struct NativeBinaryStep {
     /// Prepared prefix of the fixed write bank.
     pub write_count: usize,
 }
-impl<'reader, 'owner, P: SchedulingPolicy> NativeLocalCallReader<'reader, 'owner, P> {
+impl<'reader, 'owner, 'effect, P: SchedulingPolicy>
+    NativeLocalCallReader<'reader, 'owner, 'effect, P>
+{
     fn binary_context(
         &self,
         word: ProcessWord,
@@ -3245,6 +3265,14 @@ impl<'reader, 'owner, P: SchedulingPolicy> NativeLocalCallReader<'reader, 'owner
             .atom_index()
             .atom()
             .clone();
+        let mut counter = self.counter.borrow_mut();
+        let (retained_words, prepared_scope) = &mut *counter;
+        if *retained_words != Some(words) || prepared_scope.expected_bif != Some(bif) {
+            prepared_scope.retire();
+            prepared_scope.expected_bif = Some(bif);
+            *retained_words = Some(words);
+        }
+        prepared_scope.begin_call();
         let mut remaining = reductions;
         let mut incident = None;
         let mut retirement = Vec::new();
@@ -3262,7 +3290,7 @@ impl<'reader, 'owner, P: SchedulingPolicy> NativeLocalCallReader<'reader, 'owner
                 &backend,
                 table,
                 Some(atom.clone()),
-                None,
+                Some(prepared_scope),
             )
         }
         .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
@@ -3451,7 +3479,7 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 let selected_prepared_scope = match prepared_scope.take() {
                     Some(scope)
                         if matches!(request.target(), ResidentBifTarget::Stateless(bif)
-                            if bif == scope.expected_bif()
+                            if Some(bif) == scope.expected_bif()
                                 && self.bif_table.is_selected_counters_add(bif)) =>
                     {
                         Some(scope)

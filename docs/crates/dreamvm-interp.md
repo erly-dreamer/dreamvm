@@ -3105,11 +3105,14 @@ holder, which the whole interpreter transfer preserves intact. Completed
 native returns rejoin the ordinary return consumer once.
 
 The fixed counter projection invokes the original selected counters:add/3
-body under this same heap loan. It admits the canonical fixed return word and
-checks the original cost and budget before any update. Small index and delta
-operands use the existing validation and counter implementation; rejection
-keeps ordinary exception publication. It creates no independent resource
-owner, counter kernel or alternative process heap. Focused spike evidence
+consumer under this same heap loan. One generative BIF capability can retain
+its qualified allocation and scalar operands while the exact word cohort is
+unchanged. Another cohort or BIF clears it. Each call admits the canonical
+fixed return and checks the original provider, cost and budget before an update.
+The same BIF-owned prepared consumer stages the result before applying the
+canonical atomic update; rejection keeps ordinary exception publication.
+The capability is not a GC root and retires before the heap loan ends. It
+creates no counter kernel or alternative process heap. Focused spike evidence
 does not qualify all trace, reload, collection or scheduler fairness cases.
 The prepared result must resolve to the canonical registry's `ok` atom; the
 loan clones that existing identity without allocating a new atom name.

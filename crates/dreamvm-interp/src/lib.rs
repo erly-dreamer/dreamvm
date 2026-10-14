@@ -45541,7 +45541,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let mut call = NativeCall::from_backend(&brand, &mut call_backend);
         let prepared_dispatch = if site == ResidentStatelessBifSite::CallExt
             && let Some(scope) = prepared_scope.as_deref_mut()
-            && bif == scope.expected_bif()
+            && Some(bif) == scope.expected_bif()
             && table.is_selected_counters_add(bif)
         {
             match scope.try_apply(&mut call, args) {
