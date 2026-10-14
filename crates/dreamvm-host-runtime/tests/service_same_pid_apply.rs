@@ -848,3 +848,93 @@ fn active_child_max_heap_kill_skips_service_terminate_and_resume() {
         "max-heap kill invoked terminate"
     );
 }
+
+fn initializing_child_terminal(close_vm: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = runtime();
+    let node = runtime.node().clone();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let (original, pid) = std::sync::mpsc::channel();
+    let spawning = std::thread::spawn({
+        let drops = drops.clone();
+        let resumes = resumes.clone();
+        let node = node.clone();
+        move || {
+            node.spawn_service_blocking(ServiceSpec::typed_async_with_init_timeout(
+                move |context| {
+                    let drops = drops.clone();
+                    let resumes = resumes.clone();
+                    let original = original.clone();
+                    Box::pin(async move {
+                        let _local = DropWitness(drops);
+                        original.send(context.self_pid().clone()).unwrap();
+                        let fun = context
+                            .apply(
+                                atom("convergence_apply_identity"),
+                                atom("receiving_fun"),
+                                vec![],
+                            )
+                            .await
+                            .unwrap();
+                        let result = context.apply_fun(fun, vec![]).await;
+                        resumes.fetch_add(1, Ordering::SeqCst);
+                        drop(result);
+                        TypedService { calls: 0 }
+                    })
+                },
+                Duration::from_secs(2),
+            ))
+        }
+    });
+    let original = pid.recv_timeout(TIMEOUT).unwrap();
+    let original = node.try_assume_pid_scope(original.to_erly()).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    loop {
+        let summary = original.summary_blocking().unwrap().unwrap();
+        if summary.status == "waiting" && summary.message_queue_len == 1 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "init child did not enter actual receive: {summary:?}"
+        );
+        std::thread::yield_now();
+    }
+    if close_vm {
+        assert_eq!(
+            runtime.shutdown(),
+            dreamvm_host_runtime::ShutdownOutcome::Drained
+        );
+    }
+    let result = spawning.join().unwrap();
+    if close_vm {
+        assert!(
+            result.is_err(),
+            "shutdown must not publish ready init state"
+        );
+    } else {
+        assert!(
+            matches!(result, Err(dreamvm_host_runtime::SpawnError::InitTimeout { timeout }) if timeout == Duration::from_secs(2))
+        );
+        while original.summary_blocking().unwrap().is_some() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed-out init original pid remains alive"
+            );
+            std::thread::yield_now();
+        }
+    }
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn init_timeout_retires_active_child_and_borrowed_future_once() {
+    initializing_child_terminal(false);
+}
+
+#[test]
+fn vm_close_retires_active_init_child_without_publishing_ready() {
+    initializing_child_terminal(true);
+}
