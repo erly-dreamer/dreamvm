@@ -12,6 +12,10 @@ pub struct RegionSetGraphCopyCommitLoan<'a> {
     binary_base: RegionSetFragmentInstallVHeapBase,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "prepared tail stages stay inline within the lexical copy loan to avoid another fallible allocation"
+)]
 enum PreparedResidentGraphCopy {
     Graph {
         plan: PreparedTermBuild,
@@ -24,6 +28,10 @@ enum PreparedResidentGraphCopy {
     },
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "fitting tuple preparation keeps its bounded stage inline instead of allocating another owner"
+)]
 enum ScalarTupleCopyPreparation {
     OtherGraph,
     Miss,
@@ -136,7 +144,7 @@ impl RegionSetOwner {
                 .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
             if matches!(header, ObjectStorageControl::Header(header) if header.kind() == ObjectKind::Tuple)
             {
-                let direct = detach_direct_plan(&source, space, start)
+                let direct = detach_direct_plan(source, space, start)
                     .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
                 let end = start
                     .checked_add(direct.source_span)
@@ -419,13 +427,13 @@ impl RegionSetOwner {
                         .map_err(map_term_build_relocation_rejection)?
                         .decode_execution()
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    let head = graph_value(&source, &traversal, &mut values, head)?;
+                    let head = graph_value(source, &traversal, &mut values, head)?;
                     let tail = source
                         .word(space, start + 1)
                         .map_err(map_term_build_relocation_rejection)?
                         .decode_execution()
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                    let tail = graph_value(&source, &traversal, &mut values, tail)?;
+                    let tail = graph_value(source, &traversal, &mut values, tail)?;
                     TermBuildNode::Cons { head, tail }
                 }
                 FragmentObjectShape::Tuple => {
@@ -444,7 +452,7 @@ impl RegionSetOwner {
                             .map_err(map_term_build_relocation_rejection)?
                             .decode_execution()
                             .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?;
-                        fields.push(graph_value(&source, &traversal, &mut values, word)?);
+                        fields.push(graph_value(source, &traversal, &mut values, word)?);
                     }
                     TermBuildNode::Tuple {
                         fields: finish_exact_build_box(fields, count)
@@ -489,7 +497,7 @@ impl RegionSetOwner {
             .try_reserve_exact(roots.len())
             .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
         for root in roots {
-            output_values.push(graph_value(&source, &traversal, &mut values, *root)?);
+            output_values.push(graph_value(source, &traversal, &mut values, *root)?);
         }
         let root = output_values[0];
         let mut output_words = Vec::new();

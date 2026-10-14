@@ -2559,6 +2559,10 @@ pub type PreparedResidentBinaryMatchSource = ResidentBinaryMatchSource<'static>;
 
 /// Completion prepared under one original binary-match source borrow.
 #[doc(hidden)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the complete build plan moves through lexical preflight without an additional unbudgeted allocation"
+)]
 pub enum PreparedResidentBinaryMatchCompletion {
     /// A mismatch or completed source-free observation, without mutation.
     NoBuild,
@@ -17229,10 +17233,10 @@ impl<'owner> RegionSetTermRef<'owner> {
         other: &RegionSetTermRef<'_>,
         relation: SemanticEquality,
     ) -> Result<bool, RegionSetTermProjectionRejection> {
-        if core::ptr::eq(self.owner, other.owner) {
-            if let Some(equal) = self.borrowed_word_equal(other, relation)? {
-                return Ok(equal);
-            }
+        if core::ptr::eq(self.owner, other.owner)
+            && let Some(equal) = self.borrowed_word_equal(other, relation)?
+        {
+            return Ok(equal);
         }
         self.semantic_equal_with_limit(other, relation, MAX_SEMANTIC_WORKSPACE_KNOWN_PAYLOAD_BYTES)
     }
