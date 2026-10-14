@@ -4728,7 +4728,7 @@ impl ProcessTermScope<'_> {
             cohorts.push(seal(destination, storage)?);
         }
         // Keep any unused suffix until the operation retires its source roles.
-        let mut source = source.into_vec().into_iter();
+        let mut source = source.into_iter();
         last_storage.extend(source.by_ref().take(last_arity.get()));
         cohorts.push(seal(last_destination, last_storage)?);
         debug_assert_eq!(cohorts.len(), destination_arities.len());
