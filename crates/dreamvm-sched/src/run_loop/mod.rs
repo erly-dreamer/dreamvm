@@ -1730,6 +1730,15 @@ impl BeamSlotDriver<'_> {
         first_incident: Option<crate::host_attachment::HostPanic>,
         post_effect: &mut PostBeamSlotEffect,
     ) {
+        if let Some(parent) = task.rust_apply_parent.as_mut().filter(|parent| parent.caught) {
+            let class = erly_symbols::Atom::known(match class {
+                ExceptionClass::Error => "error", ExceptionClass::Exit => "exit", ExceptionClass::Throw => "throw",
+            });
+            parent.result = Some(Err(dreamvm_node_substrate::ProcessApplyError::Exception { class, reason: value, stacktrace }));
+            active.process_mut().status = ProcessStatus::Waiting;
+            *post_effect = PostBeamSlotEffect::ApplyResult { pid: pid.clone(), result: OwnedTerm::portable_nil() };
+            return;
+        }
         let log_if_undelivered = matches!(class, ExceptionClass::Error | ExceptionClass::Throw);
         let system_logger = self
             .env
@@ -10725,6 +10734,12 @@ impl Scheduler {
                         let return_value = owned_return_value
                             .take()
                             .expect("a selected terminal detaches X0 before publication");
+                        if let Some(parent) = task.rust_apply_parent.as_mut() {
+                            parent.result = Some(Ok(return_value.clone()));
+                            post_effect = PostBeamSlotEffect::ApplyResult { pid: erl_pid.clone(), result: return_value };
+                            active_kernel.process_mut().status = ProcessStatus::Waiting;
+                            finish_slot!(RunResult::Waiting(erl_pid));
+                        }
                         // KA-3 get_until trampoline: if this is a transient file-device
                         // applier, its return value IS the apply result (`{stop, R, Buf}`
                         // or a continuation). Deliver it to the device before the heap

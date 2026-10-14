@@ -8107,6 +8107,8 @@ impl Scheduler {
             // Native-callback-into-BEAM (dist coordinator / TLS hook / socket
             // op): evaluate `catch module:function(args)` and hand the outcome
             // back through a native one-shot channel. See `apply_host_apply_mfa_native`.
+            HostOp::ApplyInProcess { pid, request } => self.apply_in_process(pid, request),
+            HostOp::CancelProcessApply { pid, generation } => self.kernel.cancel_rust_apply(&pid, generation),
             HostOp::ApplyMfaNative { token, source } => {
                 self.apply_host_apply_mfa_native(token, source)
             }
@@ -8474,6 +8476,26 @@ impl Scheduler {
     }
 
     /// Retain one selected file-device MFA source at the HostOp FIFO head.
+    fn apply_in_process(&mut self, pid: DreamPid, request: dreamvm_node_substrate::ProcessApplyRequest) {
+        let dreamvm_node_substrate::ProcessApplyRequest { generation, module, function, arguments, caught, ack } = request;
+        let Some(arity) = u32::try_from(arguments.len()).ok() else {
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Arguments)); return;
+        };
+        let module_index = AtomIndex::pack(module, 0, 0);
+        let Some(activated) = self.acquire_current_dispatch_module(&module_index) else {
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Unavailable)); return;
+        };
+        let Some(entry) = activated.module().resolve_function(&function, arity) else {
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Unavailable)); return;
+        };
+        let Ok(mut interp) = self.kernel.prepare_rust_apply_interp(&pid, arguments) else {
+            ack.complete(Err(dreamvm_node_substrate::ProcessApplyError::Arguments)); return;
+        };
+        interp.ip = entry;
+        let task = crate::Task::new(pid.clone(), interp, activated);
+        let _ = self.kernel.enter_rust_apply(&pid, task, generation, caught, ack);
+    }
+
     fn apply_host_apply_mfa(
         &mut self,
         device_pid: DreamPid,
@@ -9208,6 +9230,9 @@ impl Scheduler {
     /// before committing the wake. Every other route retains its existing
     /// one-shot terminal.
     pub(super) fn route_transient_apply_result(&mut self, pid: &DreamPid, result: OwnedTerm) {
+        if self.kernel.restore_rust_apply_parent(pid) {
+            return;
+        }
         if self.io.apply_result_routes.is_empty() {
             return;
         }

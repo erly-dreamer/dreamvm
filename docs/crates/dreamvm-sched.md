@@ -818,6 +818,14 @@ allocator observer or certifies memory coverage. This is the seed assembly
 consumer; every scheduler from one supplied-account seed retains that account
 while preserving its existing independent activation and term-domain identity.
 
+Async Rust same-pid apply temporarily withdraws the exact quiescent native host
+into a lazy Task-owned parent. The ordinary interpreter then owns execution
+under the existing BEAM root inventory; the parent owns detached values only.
+Child results and caught exceptions are independently owned before post-slot
+restoration reseats the original host and wakes the Rust continuation. There
+is no companion resident or second unread mailbox. Uncaught exceptions and
+abandoned applies use ordinary process-terminal cleanup.
+
 ## Ownership boundaries
 
 One `Scheduler` owns mutable state that may only be touched by its scheduler

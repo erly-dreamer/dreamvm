@@ -347,6 +347,28 @@ fn drive_selected_task_bridge_delivery<T: Decode>(
     }
 }
 
+#[cfg(feature = "beam")]
+struct ProcessApplyCancellation {
+    mailbox: Arc<AsyncMailbox>,
+    effects: RuntimeHostEffects,
+    pid: DreamPid,
+    generation: u64,
+    armed: bool,
+}
+
+#[cfg(feature = "beam")]
+impl Drop for ProcessApplyCancellation {
+    fn drop(&mut self) {
+        if self.armed {
+            self.mailbox.close();
+            let _ = self.effects.send(HostOp::CancelProcessApply {
+                pid: self.pid.clone(),
+                generation: self.generation,
+            });
+        }
+    }
+}
+
 /// One receive intent and one independently owned completion. Unread values
 /// never enter this endpoint; they remain in the resident inbox.
 #[derive(Default)]
@@ -1608,6 +1630,116 @@ pub struct AsyncCtx {
 }
 
 impl AsyncCtx {
+    fn ensure_live(&self) -> Result<(), ProcessEffectError> {
+        if self
+            .mailbox
+            .state
+            .lock()
+            .expect("async context poisoned")
+            .closed
+        {
+            return Err(ProcessEffectError::ProcessGone);
+        }
+        Ok(())
+    }
+
+    /// Enter a loaded BEAM function as this process and resume with its result.
+    ///
+    /// The applied function shares this pid, mailbox, dictionary and group
+    /// leader. An uncaught BEAM exception terminates this process. Use
+    /// [`Self::apply_caught`] to inspect an exception and continue.
+    ///
+    /// # Errors
+    ///
+    /// Reports unavailable targets, rejected argument installation, or a closed
+    /// process. No companion process is created.
+    ///
+    /// # Cancellation
+    ///
+    /// Dropping a dispatched apply terminates this process and closes its
+    /// context. Later context operations cannot resume another native receive
+    /// while the BEAM child is active. A completed operation disarms cancellation.
+    #[cfg(feature = "beam")]
+    pub async fn apply(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_owned(module, function, arguments, false).await
+    }
+
+    /// Enter BEAM as this process and return exceptions to the Rust continuation.
+    ///
+    /// An exception preserves its class, original reason and BEAM stacktrace.
+    /// The same dictionary, unread mailbox and group leader survive return or
+    /// exception. Targets must already be loaded.
+    ///
+    /// # Errors
+    ///
+    /// Returns the exact caught exception or the admission errors from
+    /// [`Self::apply`]. Cancellation has the same process-terminal policy.
+    #[cfg(feature = "beam")]
+    pub async fn apply_caught(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.apply_owned(module, function, arguments, true).await
+    }
+
+    #[cfg(feature = "beam")]
+    async fn apply_owned(
+        &mut self,
+        module: Atom,
+        function: Atom,
+        arguments: Vec<OwnedTerm>,
+        caught: bool,
+    ) -> Result<OwnedTerm, dreamvm_node_substrate::ProcessApplyError> {
+        self.ensure_live()
+            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
+        self.ack.fire(InitAck::Ready);
+        let generation = {
+            let mut state = self.mailbox.state.lock().expect("async context poisoned");
+            assert!(
+                state.request.is_none(),
+                "apply borrows one exclusive process context"
+            );
+            state.generation = state
+                .generation
+                .checked_add(1)
+                .expect("process operation generation exhausted");
+            state.generation
+        };
+        let (ack, receive) = dreamvm_node_substrate::ProcessApplyAck::channel();
+        self.host_op_tx
+            .send(HostOp::ApplyInProcess {
+                pid: self.pid.clone(),
+                request: dreamvm_node_substrate::ProcessApplyRequest {
+                    generation,
+                    module,
+                    function,
+                    arguments,
+                    caught,
+                    ack,
+                },
+            })
+            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed)?;
+        let mut cancellation = ProcessApplyCancellation {
+            mailbox: Arc::clone(&self.mailbox),
+            effects: self.host_op_tx.clone(),
+            pid: self.pid.clone(),
+            generation,
+            armed: true,
+        };
+        let result = receive
+            .await
+            .map_err(|_| dreamvm_node_substrate::ProcessApplyError::Closed);
+        cancellation.armed = false;
+        result?
+    }
+
     /// This process's pid.
     pub fn self_pid(&self) -> DreamPid {
         self.pid.clone()
@@ -1653,6 +1785,7 @@ impl AsyncCtx {
     where
         T: Encode + Send + 'static,
     {
+        self.ensure_live()?;
         send_from_process_home(&self.pid, &self.host_op_tx, dest, msg)
     }
 
@@ -1678,6 +1811,7 @@ impl AsyncCtx {
     where
         T: Encode + Send + 'static,
     {
+        self.ensure_live()?;
         reply_from_process_home(&self.pid, &self.host_op_tx, to, value)
     }
 
@@ -1739,6 +1873,7 @@ impl AsyncCtx {
             dest,
         )?;
         let reference = fresh_process_ref(self.host_op_tx.identity_domain());
+        self.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         let source = SelectedHostSendSource::from_typed(msg);
         if let Err(source) = self.host_op_tx.send_selected_native_timer_source(
@@ -1815,6 +1950,7 @@ impl AsyncCtx {
         timer: &DreamRef,
         cancel: bool,
     ) -> Result<Option<Duration>, ProcessEffectError> {
+        self.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send_selected_native_timer_access(self.pid.clone(), timer.clone(), cancel, Some(ack))
@@ -1848,6 +1984,7 @@ impl AsyncCtx {
     /// Dropping this future before it returns does not create a link. The poll
     /// that returns success queues its commit before completing.
     pub async fn link(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
+        self.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         let target_for_commit = target.clone();
         self.host_op_tx
@@ -1893,6 +2030,7 @@ impl AsyncCtx {
     /// The first poll queues the unlink. Dropping the future after that point
     /// abandons only its result; the queued unlink still takes effect.
     pub async fn unlink(&mut self, target: DreamPid) -> Result<(), ProcessEffectError> {
+        self.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Unlink {
@@ -1950,6 +2088,7 @@ impl AsyncCtx {
     {
         {
             let source = SelectedHostSendSource::from_typed(reason);
+            self.ensure_live()?;
             let (ack, rx) = ProcessEffectAck::channel();
             if let Err(source) = self.host_op_tx.send_selected_exit_source(
                 self.pid.clone(),
@@ -1992,6 +2131,7 @@ impl AsyncCtx {
         target: DreamPid,
     ) -> Result<ProcessMonitor, ProcessEffectError> {
         let reference = fresh_process_ref(self.host_op_tx.identity_domain());
+        self.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         let target = HostMonitorTarget::Pid(target);
         self.host_op_tx
@@ -2037,6 +2177,7 @@ impl AsyncCtx {
         &mut self,
         monitor: &ProcessMonitor,
     ) -> Result<bool, ProcessEffectError> {
+        self.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         self.host_op_tx
             .send(HostOp::Demonitor {
@@ -2072,6 +2213,7 @@ impl AsyncCtx {
     /// abandons only the snapshot; later node events remain typed for this
     /// context.
     pub async fn monitor_nodes(&mut self) -> Result<Vec<NodeName>, ProcessEffectError> {
+        self.ensure_live()?;
         let (ack, rx) = ProcessEffectAck::channel();
         let previous_mask = self.kernel_mask;
         self.kernel_mask = self.kernel_mask.with(KernelMask::NODES);
@@ -2125,6 +2267,7 @@ impl AsyncCtx {
 
         #[cfg(feature = "beam")]
         {
+            self.ensure_live()?;
             let (ack, rx) = ProcessEffectAck::channel();
             let previous_mask = self.kernel_mask;
             self.kernel_mask = self.kernel_mask.with(KernelMask::SIGNALS);

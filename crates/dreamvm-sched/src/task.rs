@@ -4277,6 +4277,15 @@ impl OnLoadCoordinatorTerminalEffect {
     }
 }
 
+/// Parked original Rust continuation and its one detached terminal.
+pub(crate) struct RustApplyParent {
+    pub(crate) home: crate::host_attachment::ParkedRustHome,
+    pub(crate) generation: u64,
+    pub(crate) caught: bool,
+    pub(crate) ack: dreamvm_node_substrate::ProcessApplyAck,
+    pub(crate) result: Option<dreamvm_node_substrate::ProcessApplyResult>,
+}
+
 /// Per-process execution state co-owned by a resident body.
 ///
 /// The resident store selects a runnable BEAM resident and lends its task and
@@ -4365,6 +4374,7 @@ pub struct Task<P: SchedulingPolicy> {
     pub(crate) pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     pub(crate) parked_native_callers:
         Vec<crate::selected_native_execution::NativeExternalCallerControl>,
+    pub(crate) rust_apply_parent: Option<Box<RustApplyParent>>,
 }
 
 const _: [(); core::mem::size_of::<usize>()] =
@@ -4429,6 +4439,7 @@ impl<P: SchedulingPolicy> Task<P> {
             lexical_semantic_workspace: None,
             pending_native_execution: None,
             parked_native_callers: Vec::new(),
+            rust_apply_parent: None,
         }
     }
 
@@ -4461,10 +4472,14 @@ impl<P: SchedulingPolicy> Task<P> {
             lexical_semantic_workspace,
             pending_native_execution,
             parked_native_callers,
+            rust_apply_parent,
         } = self;
         let _: &Option<Box<dyn crate::SelectedNativeContinuation>> = pending_native_execution;
         let _: &Vec<crate::selected_native_execution::NativeExternalCallerControl> =
             parked_native_callers;
+        // Native parent custody and completion retain independent owned
+        // values. No parent field addresses this resident heap.
+        let _: &Option<Box<RustApplyParent>> = rust_apply_parent;
         let _: &Pid = pid;
         let _: &Arc<ActivatedExecutionModule> = module;
         let _: &bool = profile_runnable;
@@ -6127,6 +6142,7 @@ pub(crate) struct TaskOwnerMetadata {
     pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
     pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     parked_native_callers: Vec<crate::selected_native_execution::NativeExternalCallerControl>,
+    rust_apply_parent: Option<Box<RustApplyParent>>,
 }
 
 pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {
@@ -6248,6 +6264,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
+            rust_apply_parent,
         } = self;
         let (interp, inverse_interp) = interp.into_prepared_owner_transfer(storage.interp);
         let (workspace, inverse_workspace) = match (lexical_semantic_workspace, storage.workspace) {
@@ -6293,6 +6310,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
+            rust_apply_parent,
         };
         (
             TaskOwnerTransfer {
@@ -6338,6 +6356,7 @@ impl TaskOwnerMetadata {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
+            rust_apply_parent,
         } = self;
         let pending_resident_materialization =
             pending_resident_materialization.into_prepared_owner_restore(materialization);
@@ -6367,6 +6386,7 @@ impl TaskOwnerMetadata {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
+            rust_apply_parent,
         }
     }
 }

@@ -546,6 +546,35 @@ struct HostAttachmentEntry {
     pending_hosted_exit: Option<PendingSelectedHostedExit>,
 }
 
+/// Original quiescent host entry retained while its process executes BEAM.
+/// It owns detached Rust state only, never a resident execution word.
+#[cfg(feature = "beam")]
+pub(crate) struct ParkedRustHome {
+    entry: Option<HostAttachmentEntry>,
+}
+
+#[cfg(feature = "beam")]
+impl ParkedRustHome {
+    pub(crate) fn key(&self) -> HostAttachmentKey {
+        self.entry
+            .as_ref()
+            .expect("parked home retains its entry")
+            .key
+    }
+}
+
+#[cfg(feature = "beam")]
+impl Drop for ParkedRustHome {
+    fn drop(&mut self) {
+        let entry = self.entry.take();
+        if let Err(incident) =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(entry)))
+        {
+            retire_panic_contained(incident);
+        }
+    }
+}
+
 /// Exact live Rust-host attachment retained across one resident root scope.
 ///
 /// The attachment payload is deliberately opaque. Selected native values are
@@ -980,6 +1009,50 @@ impl HostAttachmentStore {
             key,
             pid,
         }
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn park_for_apply(
+        &mut self,
+        pid: &Pid,
+        key: HostAttachmentKey,
+    ) -> Option<ParkedRustHome> {
+        let index = self
+            .entries
+            .iter()
+            .position(|entry| Self::entry_matches(entry, pid, key))?;
+        let entry = &self.entries[index];
+        if !matches!(entry.phase, HostAttachmentPhase::Active(_))
+            || entry.pending_receive_trace.is_some()
+            || entry.pending_exit
+            || entry.pending_send.is_some()
+            || entry.pending_hosted_exit.is_some()
+            || entry
+                .phase
+                .host()
+                .is_some_and(|host| host.has_pending_selected_message())
+        {
+            return None;
+        }
+        Some(ParkedRustHome {
+            entry: Some(self.entries.swap_remove(index)),
+        })
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn reserve_apply_restore(&mut self) -> bool {
+        self.entries.try_reserve(1).is_ok()
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn restore_after_apply(&mut self, mut home: ParkedRustHome) {
+        let entry = home
+            .entry
+            .take()
+            .expect("one native parent retains one original host");
+        assert!(!self.has_resident(entry.key.resident));
+        assert!(self.entries.len() < self.entries.capacity());
+        self.entries.push(entry);
     }
 
     pub(crate) fn contains(&self, pid: &Pid) -> bool {

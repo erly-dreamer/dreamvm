@@ -8509,6 +8509,60 @@ impl<'store> RunLease<'store> {
             .commit_selected_terminal_holder_reprojection(expected)
     }
 
+    /// Attach the ordinary interpreter after withdrawing the exact native host.
+    #[cfg(feature = "beam")]
+    pub(crate) fn enter_rust_apply(
+        &mut self,
+        key: HostAttachmentKey,
+        task: Task<crate::LatencyPolicy>,
+    ) {
+        assert!(
+            matches!(self.body().execution, ResidentExecution::Active(ActiveExecution::RustHost(current)) if current == key)
+        );
+        assert_eq!(task.pid, self.process().pid);
+        assert_eq!(
+            task.rust_apply_parent
+                .as_ref()
+                .expect("same-pid child retains its parent")
+                .home
+                .key(),
+            key
+        );
+        self.body_mut().execution =
+            ResidentExecution::Active(ActiveExecution::Beam(BeamTaskOwner::new(task)));
+        self.process_mut().status = ProcessStatus::Runnable;
+    }
+
+    /// Restore the original native execution association after child loans end.
+    #[cfg(feature = "beam")]
+    pub(crate) fn leave_rust_apply(
+        &mut self,
+    ) -> (Task<crate::LatencyPolicy>, crate::task::RustApplyParent) {
+        let key = match &self.body().execution {
+            ResidentExecution::Active(ActiveExecution::Beam(task)) => task
+                .rust_apply_parent
+                .as_ref()
+                .expect("same-pid child retains its parent")
+                .home
+                .key(),
+            _ => panic!("only an interpreted child can restore its native parent"),
+        };
+        let prior = std::mem::replace(
+            &mut self.body_mut().execution,
+            ResidentExecution::Active(ActiveExecution::RustHost(key)),
+        );
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = prior else {
+            unreachable!()
+        };
+        let (mut task, _storage) = task.into_original_storage();
+        let parent = *task
+            .rust_apply_parent
+            .take()
+            .expect("one original parent restores once");
+        self.process_mut().status = ProcessStatus::Runnable;
+        (task, parent)
+    }
+
     /// Replace the execution variant in an invariant-fault unit fixture.
     ///
     /// Production code has no execution replacement capability. Tests that

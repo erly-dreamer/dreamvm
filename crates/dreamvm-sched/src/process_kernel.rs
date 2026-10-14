@@ -76434,6 +76434,130 @@ impl ProcessKernel {
         }
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn prepare_rust_apply_interp(
+        &mut self,
+        pid: &DreamPid,
+        arguments: Vec<OwnedTerm>,
+    ) -> Result<dreamvm_interp::ProcessImpl<crate::LatencyPolicy>, ()> {
+        if let Some(generation) = self.state.pid_directory_handle().directory_generation(pid) {
+            self.release_runtime_host_gate_for_effect(pid, generation);
+        }
+        let Some((directory, key)) = self.host_attachments.active_identity(pid) else {
+            return Err(());
+        };
+        let atoms = Arc::clone(&self.atom_table);
+        let argument_count = arguments.len();
+        let (state, residents, native_owner) = self
+            .split_rust_host_gc_owner(pid, directory, RustHostEffectPurpose::Live)
+            .map_err(|_| ())?;
+        let Some(mut lease) = residents.lease_pid(pid).map_err(|_| ())? else {
+            return Err(());
+        };
+        let term_lease = state.term_domain_lease();
+        let transaction = lease.with_rust_host_gc_scope(key, |process, mut heap_scope, mut store_roots| {
+            let mut interp = dreamvm_interp::ProcessImpl::<crate::LatencyPolicy>::prepare_selected_spawn_in_term_scope(pid.clone(), &heap_scope, argument_count).ok_or(())?;
+            if argument_count != 0 {
+                let plan = RootCountPlan::rust_host(process);
+                let authorities = RustHostResidentRootAuthorities { state: state.gc_root_authorities(), store: store_roots.reborrow() };
+                let roots = RootScope::split_rust_host(process, authorities, native_owner.reborrow());
+                let inventory = RustHostRootInventory::new(roots, plan);
+                let mut retained_zero_roots = None;
+                let mut arguments = Some(arguments);
+                interp.with_selected_spawn_argument_slots(argument_count, |outputs| {
+                    let installer = heap_scope.prepare_guarded_owned_term_import_batch_install(
+                        term_lease, &mut arguments,
+                        |atom: erly_symbols::Atom| atoms.intern(atom.as_str()), outputs,
+                        |admission| {
+                            let inventory = inventory.admit(admission)?;
+                            let (roots, zero_roots) = inventory.into_process_region_install_parts();
+                            retained_zero_roots = Some(zero_roots);
+                            Ok::<_, crate::root_inventory::RootInventoryAdmissionError>(roots)
+                        },
+                    ).map_err(|_| ())?;
+                    let commit = installer.install_import_batch().map_err(|_| ())?;
+                    drop(retained_zero_roots);
+                    if commit.retirement_incident { return Err(()); }
+                    Ok(())
+                }).ok_or(())??;
+            }
+            Ok(interp)
+        }).map_err(|_| ())?;
+        lease.finish_parked();
+        transaction
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn enter_rust_apply(
+        &mut self,
+        pid: &DreamPid,
+        mut task: crate::Task<crate::LatencyPolicy>,
+        generation: u64,
+        caught: bool,
+        ack: dreamvm_node_substrate::ProcessApplyAck,
+    ) -> Result<(), ()> {
+        let (_, key) = self.host_attachments.active_identity(pid).ok_or(())?;
+        let home = self.host_attachments.park_for_apply(pid, key).ok_or(())?;
+        task.rust_apply_parent = Some(Box::new(crate::task::RustApplyParent {
+            home,
+            generation,
+            caught,
+            ack,
+            result: None,
+        }));
+        let mut lease = self.residents.lease_pid(pid).map_err(|_| ())?.ok_or(())?;
+        lease.enter_rust_apply(key, task);
+        assert!(lease.finish_queued(false));
+        Ok(())
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn restore_rust_apply_parent(&mut self, pid: &DreamPid) -> bool {
+        let ready = self.residents.with_beam_task(pid, |task| {
+            task.rust_apply_parent
+                .as_ref()
+                .is_some_and(|parent| parent.result.is_some())
+        });
+        if !matches!(ready, Ok(Some(true))) {
+            return false;
+        }
+        if !self.host_attachments.reserve_apply_restore() {
+            return false;
+        }
+        let Some(mut lease) = self
+            .residents
+            .lease_pid(pid)
+            .expect("a parked child retains its resident")
+        else {
+            return false;
+        };
+        let (task, mut parent) = lease.leave_rust_apply();
+        self.host_attachments.restore_after_apply(parent.home);
+        lease.finish_parked();
+        let result = parent
+            .result
+            .take()
+            .expect("one completed child owns one terminal");
+        if let Err(incident) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(task)))
+        {
+            crate::host_attachment::retire_panic_contained(incident);
+        }
+        parent.ack.complete(result);
+        true
+    }
+
+    #[cfg(feature = "beam")]
+    pub(crate) fn cancel_rust_apply(&mut self, pid: &DreamPid, generation: u64) {
+        let matches = self.residents.with_beam_task(pid, |task| {
+            task.rust_apply_parent
+                .as_ref()
+                .is_some_and(|parent| parent.generation == generation)
+        });
+        if matches!(matches, Ok(Some(true))) || self.host_attachments.contains(pid) {
+            self.retain_selected_signal_exit_for_scheduler(pid, ExitReason::Kill);
+        }
+    }
+
     /// Select and close one resident when no higher cleanup layer intervenes.
     pub(crate) fn exit_process(&mut self, pid: &DreamPid, reason: ExitReason) {
         match self
@@ -84806,6 +84930,10 @@ impl ProcessKernel {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&alias);
             }
+            HostOp::ApplyInProcess { request, .. } => request
+                .ack
+                .complete(Err(dreamvm_node_substrate::ProcessApplyError::Unavailable)),
+            HostOp::CancelProcessApply { .. } => {}
             HostOp::SpawnReply { .. }
             | HostOp::ApplyMfa { .. }
             | HostOp::ApplyMfaNative { .. }

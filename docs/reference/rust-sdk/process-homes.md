@@ -113,6 +113,20 @@ wins concurrently. Receive tracing still settles once. If losing a selected
 message would break your protocol, keep one receive active and send control
 messages through the same mailbox instead of racing it against unrelated work.
 
+With the `beam` feature, an async process can enter an already loaded BEAM
+function through `ctx.apply(module, function, owned_arguments).await`. It runs
+under the Rust process's pid and retains that process's mailbox, dictionary,
+and group leader. The result is an independently owned term; the original Rust
+body then resumes and can receive the remaining mail.
+
+`apply` lets an uncaught BEAM exception terminate the process. `apply_caught`
+returns `ProcessApplyError::Exception` with the original exception class, reason
+and BEAM stacktrace. Both require an exported function in a loaded module.
+Dropping a dispatched apply terminates the process and closes its execution
+context. Later sends, receives and lifecycle effects from that context refuse;
+a completed apply disarms this cancellation policy. Node-level eval remains an
+explicit isolated operation with a separate process.
+
 If the body performs initialization before its first receive, call
 `ctx.ready()` when initialization succeeds. Otherwise the first receive
 acknowledges readiness.

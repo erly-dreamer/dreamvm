@@ -1,0 +1,83 @@
+//! Owned request and completion for a native process entering interpreted BEAM.
+
+use dreamvm_term::OwnedTerm;
+use erly_symbols::Atom;
+use tokio::sync::oneshot;
+
+/// Why a process-owned BEAM application did not return normally.
+#[derive(Debug)]
+pub enum ProcessApplyError {
+    /// The process or VM closed before the operation completed.
+    Closed,
+    /// The target module or exported function is unavailable.
+    Unavailable,
+    /// Arguments cannot be installed into the applying VM.
+    Arguments,
+    /// A caught BEAM exception preserves its exact class, reason and stack.
+    Exception {
+        /// The BEAM exception class.
+        class: Atom,
+        /// The exception's original reason.
+        reason: OwnedTerm,
+        /// The exception's BEAM stacktrace.
+        stacktrace: OwnedTerm,
+    },
+}
+
+impl std::fmt::Display for ProcessApplyError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Closed => formatter.write_str("applying process closed"),
+            Self::Unavailable => formatter.write_str("BEAM target unavailable"),
+            Self::Arguments => formatter.write_str("BEAM arguments rejected"),
+            Self::Exception { class, .. } => write!(formatter, "BEAM {class:?} exception"),
+        }
+    }
+}
+
+impl std::error::Error for ProcessApplyError {}
+
+/// A destination-owned result, independent of the applying resident heap.
+#[doc(hidden)]
+pub type ProcessApplyResult = Result<OwnedTerm, ProcessApplyError>;
+
+/// One completion producer. Closing it wakes the original Rust continuation.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ProcessApplyAck(oneshot::Sender<ProcessApplyResult>);
+
+impl ProcessApplyAck {
+    /// Create the one producer and its original receiver.
+    #[doc(hidden)]
+    pub fn channel() -> (Self, oneshot::Receiver<ProcessApplyResult>) {
+        let (sender, receiver) = oneshot::channel();
+        (Self(sender), receiver)
+    }
+
+    /// Publish a terminal after resident and heap loans have ended.
+    #[doc(hidden)]
+    pub fn complete(self, result: ProcessApplyResult) {
+        if let Err(result) = self.0.send(result) {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(result)));
+        }
+    }
+}
+
+/// Owned inputs for one same-process application. The scheduler retains these
+/// through source-preserving admission refusal, then parks the original host.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ProcessApplyRequest {
+    /// A nonwrapping context operation identity, including cancellation.
+    pub generation: u64,
+    /// Module containing the exported function.
+    pub module: Atom,
+    /// Exported function to enter.
+    pub function: Atom,
+    /// Independently owned arguments, never borrowed resident words.
+    pub arguments: Vec<OwnedTerm>,
+    /// Whether an exception resumes the original Rust continuation.
+    pub caught: bool,
+    /// Original single-use completion.
+    pub ack: ProcessApplyAck,
+}

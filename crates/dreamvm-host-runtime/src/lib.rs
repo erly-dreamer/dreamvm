@@ -405,6 +405,12 @@ impl RuntimeHostEffects {
                 ack,
             } if &subscriber == resident => ResidentHostOp::TrapSignal { signal, ack },
 
+            HostOp::ApplyInProcess { pid, request } if &pid == resident => {
+                ResidentHostOp::ApplyInProcess { request }
+            }
+            HostOp::CancelProcessApply { pid, generation } if &pid == resident => {
+                ResidentHostOp::CancelProcessApply { generation }
+            }
             HostOp::ApplyMfa {
                 device_pid,
                 token,
@@ -866,6 +872,8 @@ pub use node::{
     SupervisorChildCounts, SupervisorChildStatus, SupervisorHandle, WaitError,
 };
 // Async and bounded-thread process homes.
+#[cfg(feature = "beam")]
+pub use dreamvm_node_substrate::ProcessApplyError;
 pub use process_tier::{
     AsyncCtx, DEFAULT_THREAD_CEILING, ProcessSpec, RecvTimeout, ThreadCtx, ThreadTierPool,
     TryRecvError,

@@ -2416,6 +2416,21 @@ pub enum HostOp {
         response: SpawnReplyResponse,
     },
 
+    /// Enter interpreted BEAM with this resident's identity and mailbox.
+    ApplyInProcess {
+        /// Applying native resident.
+        pid: Pid,
+        /// Owned arguments and original continuation completion.
+        request: crate::ProcessApplyRequest,
+    },
+    /// Abandon one exact apply and terminalize its process context.
+    CancelProcessApply {
+        /// Applying resident.
+        pid: Pid,
+        /// Exact context operation identity.
+        generation: u64,
+    },
+
     /// Evaluate `catch module:function(args)` on the VM and re-deliver the
     /// outcome to `device_pid` as `{'$file_io_apply_result', token, Result}`
     /// through the native file device's `get_until` VM-apply trampoline.
@@ -2851,6 +2866,17 @@ pub enum ResidentHostOp {
         ack: ProcessEffectAck,
     },
 
+    /// Enter BEAM under the bound native process identity.
+    ApplyInProcess {
+        /// Owned target, arguments and original completion.
+        request: crate::ProcessApplyRequest,
+    },
+    /// Terminalize an abandoned exact same-process application.
+    CancelProcessApply {
+        /// Exact context operation identity.
+        generation: u64,
+    },
+
     /// Apply an MFA and route its result to this resident.
     ApplyMfa {
         /// Correlation token.
@@ -3017,6 +3043,10 @@ impl ResidentHostOp {
                 ack,
             },
 
+            Self::ApplyInProcess { request } => HostOp::ApplyInProcess { pid, request },
+            Self::CancelProcessApply { generation } => {
+                HostOp::CancelProcessApply { pid, generation }
+            }
             Self::ApplyMfa { token, source } => HostOp::ApplyMfa {
                 device_pid: pid,
                 token,
@@ -3139,6 +3169,10 @@ impl ResidentHostOp {
                 retire_selected_native_exit_source(envelope.into_source())
             }
 
+            Self::ApplyInProcess { request } => {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(request)));
+            }
+            Self::CancelProcessApply { .. } => {}
             Self::ApplyMfa { source, .. } => retire_selected_apply_mfa_source(source),
 
             Self::SupervisedHostTaskStopped { .. }

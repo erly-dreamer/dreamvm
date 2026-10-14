@@ -120,6 +120,10 @@
 mod eval;
 mod host_op;
 mod native_callback;
+mod process_apply;
+pub use process_apply::ProcessApplyError;
+#[doc(hidden)]
+pub use process_apply::{ProcessApplyAck, ProcessApplyRequest, ProcessApplyResult};
 mod query;
 #[doc(hidden)]
 #[cfg(feature = "beam")]

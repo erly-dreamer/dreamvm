@@ -843,6 +843,16 @@ borrows end. The classifier retains its source and workspace through cursor
 capacity or storage refusal without reconstructing or reclassifying it. An
 internal ownership invariant fails through the body's contained panic terminal.
 
+Async `apply` and `apply_caught` lend the same exclusive context to an
+interpreted child in a loaded module. The original resident retains pid,
+mailbox, dictionary, flags and group leader. The scheduler withdraws the
+quiescent host attachment, lazily seats ordinary interpreter execution and
+restores the exact original host before waking its Rust continuation.
+`apply` keeps uncaught exceptions process-terminal; `apply_caught` returns owned
+class, reason and stacktrace to the parent. Abandoning a dispatched apply closes
+the context immediately and queues ordinary resident termination. Native-only
+builds expose no apply verb. Other homes retain their existing eval routes.
+
 Every home also exposes a VM-scoped resource-owner capability through
 `resource_owner()`. Pass it to `Resource::new_owned` or `track_owner` when a
 native resource must run `OnOwnerDown` cleanup. The scheduler captures the
