@@ -5529,7 +5529,6 @@ impl Scheduler {
                 .vm_registries
                 .memory_accounting
                 .context(dreamvm_alloc::AllocationCategory::Processes);
-            let selected_system_monitor_sender = self.host_op_sender();
             let (kernel, slot) = self.split_beam_slot_driver();
 
             let selected_system_task_retry = std::cell::RefCell::new(None);
@@ -5758,7 +5757,7 @@ impl Scheduler {
                                     .clone(),
                             };
                             let _ = queue_selected_system_monitor_event(
-                                &selected_system_monitor_sender,
+                                active_kernel.system_monitor_sender(),
                                 &mon_pid,
                                 event,
                             );
@@ -9607,7 +9606,7 @@ impl Scheduler {
                                         high,
                                     };
                                     let _ = queue_selected_system_monitor_event(
-                                        &selected_system_monitor_sender,
+                                        active_kernel.system_monitor_sender(),
                                         &monitor,
                                         event,
                                     );
@@ -10527,7 +10526,7 @@ impl Scheduler {
                                             old_words: gc_heap_old,
                                         };
                                         let _ = queue_selected_system_monitor_event(
-                                            &selected_system_monitor_sender,
+                                            active_kernel.system_monitor_sender(),
                                             &mon_pid,
                                             event,
                                         );
@@ -10543,7 +10542,7 @@ impl Scheduler {
                                             elapsed_ms: gc_elapsed.as_millis() as u64,
                                         };
                                         let _ = queue_selected_system_monitor_event(
-                                            &selected_system_monitor_sender,
+                                            active_kernel.system_monitor_sender(),
                                             &mon_pid,
                                             event,
                                         );

@@ -1,5 +1,11 @@
 # dreamvm-sched
 
+System-monitor events borrow the current-home host-effect sender already
+captured by the original active resident drive. Emission activates the
+original ingress flag before enqueue. Ordinary slots construct no second
+sender for an event that may never occur; monitor policies and recipient
+selection retain their existing fresh checks.
+
 The private selected-native lease exposes the original VM code/policy epoch
 as a data snapshot for lexical scalar call projections. It grants no binding
 or execution authority. Each projection use must compare that snapshot with

@@ -17456,6 +17456,7 @@ pub(crate) struct ActiveBeamKernelResidentScope<'scope> {
     online_transitions: Option<&'scope Arc<crate::offline_evacuation::SchedulerOnlineTransitions>>,
 
     classic_datagram_home: Option<dreamvm_node_substrate::HostOpSender>,
+    monitor_ingress_active: Option<&'scope AtomicBool>,
     host_op_router: Option<&'scope HostOpRouter>,
     query_sender: &'scope std::sync::mpsc::Sender<SubstrateQuery>,
 
@@ -17573,6 +17574,18 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     /// from that task after selection, but before the lease consumes it.
     pub(crate) fn has_selected_terminal(&self) -> bool {
         self.terminal.is_some()
+    }
+
+    /// Borrow the original current-home ingress for one monitor event.
+    /// The production drive already captured this exact sender before seating
+    /// the lease; no second sender or route observation is needed here.
+    pub(crate) fn system_monitor_sender(&self) -> &dreamvm_node_substrate::HostOpSender {
+        self.monitor_ingress_active
+            .expect("an ordinary BEAM drive borrows its ingress activation")
+            .store(true, Ordering::Relaxed);
+        self.classic_datagram_home
+            .as_ref()
+            .expect("an ordinary BEAM drive captures its current-home ingress")
     }
 
     /// Capture the exact recipient Home while the current resident is leased.
@@ -18252,6 +18265,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
+            monitor_ingress_active: _,
             host_op_router: _,
             arrival_retirement: _,
             port_birth_trace_head: _,
@@ -18445,6 +18459,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
+            monitor_ingress_active: _,
             host_op_router: _,
             arrival_retirement,
             port_birth_trace_head: _,
@@ -55714,6 +55729,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 online_transitions: _,
             dist_buf_busy_limit: _,
             classic_datagram_home: _,
+            monitor_ingress_active: _,
             host_op_router: _,
             arrival_retirement: _,
             port_birth_trace_head: _,
@@ -61951,7 +61967,7 @@ impl ProcessKernel {
             host_op_router,
             bounded_tx: _,
             bounded_rx: _,
-            external_ingress_active: _,
+            external_ingress_active,
             #[cfg(feature = "beam")]
                 quiescence_wake: _,
             pending_quiescence_acks: _,
@@ -62071,6 +62087,7 @@ impl ProcessKernel {
                         online_transitions: online_transitions.as_ref(),
 
                         classic_datagram_home: Some(classic_datagram_home),
+                        monitor_ingress_active: Some(external_ingress_active),
                         host_op_router: host_op_router.as_ref(),
                         query_sender: query_tx,
 
@@ -94232,6 +94249,7 @@ impl ProcessKernel {
                 beam_birth_cursor: &Cell::new(0),
                 online_transitions: None,
                 classic_datagram_home: None,
+                monitor_ingress_active: None,
                 host_op_router: None,
                 query_sender,
                 query_wake,
@@ -94301,6 +94319,7 @@ impl ProcessKernel {
                 beam_birth_cursor: &Cell::new(0),
                 online_transitions: None,
                 classic_datagram_home: None,
+                monitor_ingress_active: None,
                 host_op_router: None,
                 query_sender,
                 query_wake,
