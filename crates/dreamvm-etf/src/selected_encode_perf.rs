@@ -816,6 +816,7 @@ fn owned_binary_encoding() {
     if shape == "ownedaligned" {
         assert_eq!(encoded.chunk_count(), 2);
         assert_eq!(encoded.chunks()[1].as_ref().as_ptr(), original_backing);
+        assert_eq!(source_work, 1);
     } else {
         assert_eq!(source_work, bit_len.div_ceil(64) as usize + 2);
     }
