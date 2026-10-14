@@ -383,6 +383,7 @@ pub fn prepare_selected_http_passive_plan(
 /// The parser bytes and resource identity remain process independent. Only
 /// `built` and `current` are resident roots, and one pass adds at most
 /// [`HTTP_CHARLIST_CELLS_PER_SLICE`] cons cells before yielding.
+/// Each field preserves its original bytes and order across continuation slices.
 pub struct SelectedDeferredHttpMessageBuilder {
     parsed: HttpParsed,
     socket: SocketIdentity,
@@ -459,7 +460,12 @@ impl SelectedDeferredHttpMessageBuilder {
         let completes_message =
             completes_field && string_field(&self.parsed, self.field + 1).is_none();
         if completes_message {
-            self.prepare_complete(root_count, local_roots, count as u32, Some((bytes, start)))
+            self.prepare_complete(
+                root_count,
+                local_roots,
+                count as u32,
+                Some(&bytes[start..self.next_byte]),
+            )
         } else {
             let current_ordinal = self.built.len();
             let bytes = &bytes[start..self.next_byte];
@@ -489,14 +495,13 @@ impl SelectedDeferredHttpMessageBuilder {
         root_count: usize,
         local_roots: Box<[usize]>,
         reductions: u32,
-        final_chunk: Option<(&[u8], usize)>,
+        final_bytes: Option<&[u8]>,
     ) -> Result<PreparedDeferredMessageBuild, RegionSetTermBuildRejection> {
         let parsed = &self.parsed;
         let socket = self.socket.clone();
         let kind = self.kind;
         let emit_passive = self.emit_passive;
         let built_count = self.built.len();
-        let final_bytes = final_chunk.map(|(bytes, start)| &bytes[start..]);
         let plan = PreparedTermBuildPlan::build(root_count, move |builder, roots| {
             let mut fields = Vec::new();
             fields

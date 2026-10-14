@@ -24,13 +24,22 @@ fn parsed(case: &str) -> HttpParsed {
             },
             version,
         },
-        "three" | "long" => HttpParsed::Header {
-            field: Err(b"X-Dream".to_vec()),
-            reserved: b"X-Dream".to_vec(),
-            value: (0..if case == "long" { 1300 } else { 11 })
-                .map(|i| b'a' + (i % 23) as u8)
-                .collect(),
-        },
+        "three" | "long" | "slice256" | "slice257" | "slice300" | "slice512" => {
+            HttpParsed::Header {
+                field: Err(b"X-Dream".to_vec()),
+                reserved: b"X-Dream".to_vec(),
+                value: (0..match case {
+                    "long" => 1300,
+                    "slice256" => 256,
+                    "slice257" => 257,
+                    "slice300" => 300,
+                    "slice512" => 512,
+                    _ => 11,
+                })
+                    .map(|i| b'a' + (i % 23) as u8)
+                    .collect(),
+            }
+        }
         "request" => HttpParsed::Request {
             method: Err(b"DREAM".to_vec()),
             uri: HttpUri::Scheme {
@@ -267,7 +276,8 @@ fn run_owner(mode: &str, case: &str, iterations: usize, barrier: &Barrier) -> u6
 fn all_http_shapes_prepare_with_live_roots() {
     for mode in ["binary", "charlist"] {
         for case in [
-            "zero", "one", "two", "three", "long", "request", "response", "header",
+            "zero", "one", "two", "three", "long", "request", "response", "header", "slice256",
+            "slice257", "slice300", "slice512",
         ] {
             run_owner(mode, case, 1, &Barrier::new(1));
         }
