@@ -4094,7 +4094,7 @@ impl<T> Receiver<T> {
     /// the rejected entry ahead of them without allocation.
     #[doc(hidden)]
     pub fn restore_front(&self, entry: T) {
-        let depth = {
+        {
             let mut queue = self
                 .0
                 .queue
@@ -4103,13 +4103,14 @@ impl<T> Receiver<T> {
             queue
                 .restore_entry_front(entry)
                 .unwrap_or_else(|_| panic!("the single consumer restores at most one head"));
-            queue.len()
-        };
+            self.0.queued.store(queue.len(), Ordering::Release);
+        }
         #[cfg(test)]
         YIELD_AFTER_CHANNEL_RESTORE_UNLOCK.with(|enabled| {
-            if enabled.get() { std::thread::yield_now(); }
+            if enabled.get() {
+                std::thread::yield_now();
+            }
         });
-        self.0.queued.store(depth, Ordering::Release);
     }
 
     /// `true` if no value is currently queued.
@@ -4162,7 +4163,11 @@ mod tests {
                 drop(leftover);
             }
         });
-        assert!(valid, "restoration must conserve FIFO custody and pending count");
+        YIELD_AFTER_CHANNEL_RESTORE_UNLOCK.with(|enabled| enabled.set(false));
+        assert!(
+            valid,
+            "restoration must conserve FIFO custody and pending count"
+        );
     }
 
     #[test]
