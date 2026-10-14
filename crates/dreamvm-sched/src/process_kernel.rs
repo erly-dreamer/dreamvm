@@ -8372,6 +8372,8 @@ pub(crate) struct PreparedResidentTerminalCleanup {
     #[cfg(feature = "beam")]
     native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck>,
     #[cfg(feature = "beam")]
+    native_apply_incident: Option<crate::host_attachment::HostPanic>,
+    #[cfg(feature = "beam")]
     active_reason_replacement: Option<OwnedTerm>,
     #[cfg(feature = "beam")]
     active_reason_retirement: Option<OwnedTerm>,
@@ -8475,6 +8477,8 @@ impl PreparedResidentTerminalCleanup {
             active_completion: None,
             #[cfg(feature = "beam")]
             native_apply_ack: None,
+            #[cfg(feature = "beam")]
+            native_apply_incident: None,
             #[cfg(feature = "beam")]
             active_reason_replacement: None,
             #[cfg(feature = "beam")]
@@ -10538,8 +10542,9 @@ impl Drop for TerminalApplyAckRetirement {
 /// before any instruction can produce a terminal completion.
 pub(crate) struct TerminalCleanupAdmission {
     #[cfg(feature = "beam")]
-    cleanup: Option<PreparedResidentTerminalCleanupOwner>,
+    cold: Option<TerminalCleanupAdmissionCold>,
     directory: dreamvm_process::DirectoryGeneration,
+    #[cfg(not(feature = "beam"))]
     incident: Option<crate::host_attachment::HostPanic>,
     force_immediate: bool,
     containment: bool,
@@ -10552,9 +10557,66 @@ pub(crate) struct TerminalCleanupAdmission {
     retry_not_before_ms: u64,
 }
 
+#[cfg(feature = "beam")]
+enum TerminalCleanupAdmissionCold {
+    Incident(crate::host_attachment::HostPanic),
+    Cleanup(PreparedResidentTerminalCleanupOwner),
+}
+
 impl TerminalCleanupAdmission {
     pub(crate) fn retire(mut self) -> std::thread::Result<()> {
-        self.incident.take().map_or(Ok(()), Err)
+        #[cfg(feature = "beam")]
+        let incident = self.take_incident();
+        #[cfg(not(feature = "beam"))]
+        let incident = self.incident.take();
+        incident.map_or(Ok(()), Err)
+    }
+
+    #[cfg(feature = "beam")]
+    fn take_incident(&mut self) -> Option<crate::host_attachment::HostPanic> {
+        match self.cold.as_mut() {
+            Some(TerminalCleanupAdmissionCold::Cleanup(cleanup)) => {
+                cleanup.native_apply_incident.take()
+            }
+            Some(TerminalCleanupAdmissionCold::Incident(_)) => {
+                let Some(TerminalCleanupAdmissionCold::Incident(incident)) = self.cold.take()
+                else {
+                    unreachable!()
+                };
+                Some(incident)
+            }
+            None => None,
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn take_cleanup(&mut self) -> Option<PreparedResidentTerminalCleanupOwner> {
+        if matches!(self.cold, Some(TerminalCleanupAdmissionCold::Cleanup(_))) {
+            let Some(TerminalCleanupAdmissionCold::Cleanup(cleanup)) = self.cold.take() else {
+                unreachable!()
+            };
+            Some(cleanup)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(feature = "beam")]
+    fn install_cleanup(
+        &mut self,
+        mut cleanup: PreparedResidentTerminalCleanupOwner,
+        incident: Option<crate::host_attachment::HostPanic>,
+    ) {
+        let mut first = self.take_incident();
+        if let Some(incident) = incident {
+            retain_first_panic(Err(incident), &mut first);
+        }
+        assert!(
+            self.cold.is_none(),
+            "one terminal restores its cleanup once"
+        );
+        cleanup.native_apply_incident = first;
+        self.cold = Some(TerminalCleanupAdmissionCold::Cleanup(cleanup));
     }
 }
 
@@ -11962,7 +12024,7 @@ fn admit_pending_terminal_cleanup(
     };
     assert_eq!(lease.address().directory_generation(), admission.directory);
     #[cfg(feature = "beam")]
-    let preparation = match admission.cleanup.take() {
+    let preparation = match admission.take_cleanup() {
         Some(cleanup) => prepare_resident_terminal_with_cleanup(lease, hosts, fibers, cleanup),
         None => prepare_resident_terminal(lease, hosts, fibers),
     };
@@ -11985,7 +12047,18 @@ fn admit_pending_terminal_cleanup(
     };
     prepared.force_immediate = admission.force_immediate;
     prepared.absorb_holder_drop_panic = admission.containment;
-    prepared.holder_drop_panic = admission.incident.take();
+    #[cfg(feature = "beam")]
+    {
+        prepared.holder_drop_panic = prepared
+            .cleanup
+            .native_apply_incident
+            .take()
+            .or_else(|| admission.take_incident());
+    }
+    #[cfg(not(feature = "beam"))]
+    {
+        prepared.holder_drop_panic = admission.incident.take();
+    }
     #[cfg(feature = "beam")]
     {
         prepared.port_signal_terminal = admission.port_signal_terminal;
@@ -13101,6 +13174,7 @@ struct PreparedTerminalCleanupFlight {
     trace_callback_retirement: Option<crate::task::ResidentMaterializationSeatFlight>,
     active_completion: Option<crate::run_loop::PendingActiveBeamCompletionFlight>,
     native_apply_ack: Option<dreamvm_node_substrate::ProcessApplyAck>,
+    native_apply_incident: Option<crate::host_attachment::HostPanic>,
     active_reason_replacement: Option<OwnedTerm>,
     active_reason_retirement: Option<OwnedTerm>,
     active_status_replacement: Option<ExitStatusReason>,
@@ -13249,6 +13323,7 @@ impl PreparedResidentTerminalCleanup {
             trace_callback_retirement,
             active_completion,
             native_apply_ack,
+            native_apply_incident,
             active_reason_replacement,
             active_reason_retirement,
             active_status_replacement,
@@ -13295,6 +13370,7 @@ impl PreparedResidentTerminalCleanup {
             trace_callback_retirement,
             active_completion,
             native_apply_ack,
+            native_apply_incident,
             active_reason_replacement,
             active_reason_retirement,
             active_status_replacement,
@@ -13366,6 +13442,7 @@ impl PreparedTerminalCleanupFlight {
             trace_callback_retirement,
             active_completion,
             native_apply_ack,
+            native_apply_incident,
             active_reason_replacement,
             active_reason_retirement,
             active_status_replacement,
@@ -13408,6 +13485,7 @@ impl PreparedTerminalCleanupFlight {
             trace_callback_retirement,
             active_completion,
             native_apply_ack,
+            native_apply_incident,
             active_reason_replacement,
             active_reason_retirement,
             active_status_replacement,
@@ -13485,9 +13563,85 @@ pub(crate) enum PendingTerminalInverse {
     PreparedContainment(PreparedTerminalOwnerInverse),
 }
 
+/// Transfer metadata excludes an original-thread cleanup owner. A restored
+/// native home is ineligible for migration before this boundary is reached.
+#[cfg(feature = "beam")]
+pub(crate) struct TerminalCleanupAdmissionFlight {
+    directory: dreamvm_process::DirectoryGeneration,
+    incident: Option<crate::host_attachment::HostPanic>,
+    force_immediate: bool,
+    containment: bool,
+    pending_work_overflow: Option<PendingWorkOverflowReason>,
+    port_signal_terminal: bool,
+    schedule_exit_entry_published: bool,
+    attempt: u8,
+    retry_not_before_ms: u64,
+}
+
+#[cfg(feature = "beam")]
+impl TerminalCleanupAdmission {
+    fn into_owner_transfer(mut self) -> TerminalCleanupAdmissionFlight {
+        let incident = self.take_incident();
+        let Self {
+            cold,
+            directory,
+            force_immediate,
+            containment,
+            pending_work_overflow,
+            port_signal_terminal,
+            schedule_exit_entry_published,
+            attempt,
+            retry_not_before_ms,
+        } = self;
+        assert!(
+            cold.is_none(),
+            "native original cleanup is excluded before transfer extraction"
+        );
+        TerminalCleanupAdmissionFlight {
+            directory,
+            incident,
+            force_immediate,
+            containment,
+            pending_work_overflow,
+            port_signal_terminal,
+            schedule_exit_entry_published,
+            attempt,
+            retry_not_before_ms,
+        }
+    }
+}
+
+#[cfg(feature = "beam")]
+impl TerminalCleanupAdmissionFlight {
+    fn restore(self) -> TerminalCleanupAdmission {
+        let Self {
+            directory,
+            incident,
+            force_immediate,
+            containment,
+            pending_work_overflow,
+            port_signal_terminal,
+            schedule_exit_entry_published,
+            attempt,
+            retry_not_before_ms,
+        } = self;
+        TerminalCleanupAdmission {
+            cold: incident.map(TerminalCleanupAdmissionCold::Incident),
+            directory,
+            force_immediate,
+            containment,
+            pending_work_overflow,
+            port_signal_terminal,
+            schedule_exit_entry_published,
+            attempt,
+            retry_not_before_ms,
+        }
+    }
+}
+
 #[cfg(feature = "beam")]
 pub(crate) enum PendingTerminalFlight {
-    Admission(TerminalCleanupAdmission),
+    Admission(TerminalCleanupAdmissionFlight),
     Prepare {
         prepared: PreparedTerminalOwnerFlight,
         halted: bool,
@@ -13522,7 +13676,17 @@ impl PendingSelectedResidentTerminal {
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<PendingTerminalForward, TerminalTransferRefusal> {
         Ok(match self {
-            Self::Admission(_) => PendingTerminalForward::Admission,
+            Self::Admission(admission) => {
+                if matches!(
+                    admission.cold,
+                    Some(TerminalCleanupAdmissionCold::Cleanup(_))
+                ) {
+                    return Err(TerminalTransferRefusal::Root(
+                        dreamvm_term::RegionRootValidationRejection::OwnerStorageMalformed,
+                    ));
+                }
+                PendingTerminalForward::Admission
+            }
             Self::Prepare {
                 prepared,
                 halted: _,
@@ -13573,7 +13737,7 @@ impl PendingSelectedResidentTerminal {
     ) -> (PendingTerminalFlight, PendingTerminalInverse) {
         match (self, storage) {
             (Self::Admission(admission), PendingTerminalForward::Admission) => (
-                PendingTerminalFlight::Admission(admission),
+                PendingTerminalFlight::Admission(admission.into_owner_transfer()),
                 PendingTerminalInverse::Admission,
             ),
             (
@@ -13748,7 +13912,7 @@ impl PendingTerminalFlight {
     ) -> PendingSelectedResidentTerminal {
         match (self, storage) {
             (Self::Admission(admission), PendingTerminalInverse::Admission) => {
-                PendingSelectedResidentTerminal::Admission(admission)
+                PendingSelectedResidentTerminal::Admission(admission.restore())
             }
             (
                 Self::Prepare {
@@ -14016,9 +14180,8 @@ pub(crate) fn retain_beam_terminal_detached_roots<'roots>(
 impl TerminalCleanupAdmission {
     fn assert_detached_terminal_field_contract(&self) {
         let Self {
-            cleanup,
+            cold,
             directory,
-            incident,
             force_immediate,
             containment,
             pending_work_overflow,
@@ -14029,9 +14192,8 @@ impl TerminalCleanupAdmission {
             attempt,
             retry_not_before_ms,
         } = self;
-        let _: &Option<PreparedResidentTerminalCleanupOwner> = cleanup;
+        let _: &Option<TerminalCleanupAdmissionCold> = cold;
         let _: &dreamvm_process::DirectoryGeneration = directory;
-        let _: &Option<crate::host_attachment::HostPanic> = incident;
         let _: &bool = force_immediate;
         let _: &bool = containment;
         let _: &Option<PendingWorkOverflowReason> = pending_work_overflow;
@@ -14223,6 +14385,8 @@ impl PreparedResidentTerminalCleanup {
             #[cfg(feature = "beam")]
             native_apply_ack,
             #[cfg(feature = "beam")]
+            native_apply_incident,
+            #[cfg(feature = "beam")]
             active_reason_replacement,
             #[cfg(feature = "beam")]
             active_reason_retirement,
@@ -14253,6 +14417,8 @@ impl PreparedResidentTerminalCleanup {
         let _: &Option<crate::run_loop::PendingActiveBeamCompletion> = active_completion;
         #[cfg(feature = "beam")]
         let _: &Option<dreamvm_node_substrate::ProcessApplyAck> = native_apply_ack;
+        #[cfg(feature = "beam")]
+        let _: &Option<crate::host_attachment::HostPanic> = native_apply_incident;
         #[cfg(feature = "beam")]
         let _: &Option<OwnedTerm> = active_reason_replacement;
         #[cfg(feature = "beam")]
@@ -15816,7 +15982,11 @@ fn finish_prepared_resident_close(
 
     let mut first = prepared.holder_drop_panic.take();
     if let Some(admission) = admission_retirement.as_mut() {
-        retain_first_panic(admission.incident.take().map_or(Ok(()), Err), &mut first);
+        #[cfg(feature = "beam")]
+        let incident = admission.take_incident();
+        #[cfg(not(feature = "beam"))]
+        let incident = admission.incident.take();
+        retain_first_panic(incident.map_or(Ok(()), Err), &mut first);
     }
 
     let detached = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -74076,8 +74246,9 @@ impl ProcessKernel {
             Err(ResidentTerminalPrepareError::CleanupAllocation) => {
                 let admission = TerminalCleanupAdmission {
                     #[cfg(feature = "beam")]
-                    cleanup: None,
+                    cold: preclose_panic.map(TerminalCleanupAdmissionCold::Incident),
                     directory: lease.address().directory_generation(),
+                    #[cfg(not(feature = "beam"))]
                     incident: preclose_panic,
                     force_immediate: reason.is_kill() || mode.force_immediate(),
                     containment: false,
@@ -75904,10 +76075,7 @@ impl ProcessKernel {
                     else {
                         unreachable!("original restoration retains its terminal admission")
                     };
-                    admission.cleanup = Some(cleanup);
-                    if let Some(incident) = incident {
-                        retain_first_panic(Err(incident), &mut admission.incident);
-                    }
+                    admission.install_cleanup(cleanup, incident);
                     lease.finish_parked();
                 }
                 Ok(None) | Err(()) => {}
