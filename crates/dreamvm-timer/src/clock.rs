@@ -1,7 +1,20 @@
 //! VM-owned paired clock correction prerequisite. Observation never publishes
 //! an offset change; its original prepared update must first be admitted by
 //! the scheduler's time-offset monitor owner.
-use std::sync::Mutex;
+#[cfg(not(test))]
+use std::sync::Mutex as StateLock;
+#[cfg(test)]
+use std::sync::RwLock as StateLock;
+#[cfg(not(test))]
+type StateReadGuard<'a> = std::sync::MutexGuard<'a, State>;
+#[cfg(test)]
+type StateReadGuard<'a> = std::sync::RwLockReadGuard<'a, State>;
+#[cfg(not(test))]
+type StateWriteGuard<'a> = std::sync::MutexGuard<'a, State>;
+#[cfg(test)]
+type StateWriteGuard<'a> = std::sync::RwLockWriteGuard<'a, State>;
+#[cfg(all(test, unix))]
+const SPLIT_HOST_SAMPLING: bool = true;
 
 const SECOND: i64 = 1_000_000_000;
 const SHORT: i64 = 15 * SECOND;
@@ -259,7 +272,7 @@ impl std::error::Error for ClockUpdateRejection {}
 /// Exact clock admission held while the original return and monitor cohort
 /// finish their own admission. Dropping it leaves the clock unchanged.
 pub struct ClockCommitGuard<'a> {
-    original: std::sync::MutexGuard<'a, State>,
+    original: StateWriteGuard<'a>,
     next: State,
 }
 impl ClockCommitGuard<'_> {
@@ -277,7 +290,7 @@ pub struct VmClock {
     mode: TimeWarpMode,
     small: i64,
     large: i64,
-    state: Mutex<State>,
+    state: StateLock<State>,
 }
 /// Metadata and raw nanosecond observation from the clock's native provider.
 #[derive(Clone, Copy, Debug)]
@@ -329,7 +342,7 @@ impl VmClock {
             mode,
             small: large / 10,
             large,
-            state: Mutex::new(State {
+            state: StateLock::new(State {
                 generation: 0,
                 host_anchor: host.monotonic,
                 mono_anchor: 0,
@@ -393,8 +406,7 @@ impl VmClock {
             TimeWarpMode::Multi => TimeOffsetState::Volatile,
             TimeWarpMode::Single => {
                 if self
-                    .state
-                    .lock()
+                    .read_state()
                     .expect("VM clock lock is not poisoned")
                     .preliminary
                 {
@@ -405,6 +417,26 @@ impl VmClock {
             }
         }
     }
+    fn read_state(&self) -> std::sync::LockResult<StateReadGuard<'_>> {
+        #[cfg(test)]
+        {
+            self.state.read()
+        }
+        #[cfg(not(test))]
+        {
+            self.state.lock()
+        }
+    }
+    fn write_state(&self) -> std::sync::LockResult<StateWriteGuard<'_>> {
+        #[cfg(test)]
+        {
+            self.state.write()
+        }
+        #[cfg(not(test))]
+        {
+            self.state.lock()
+        }
+    }
     /// Extrapolate the committed correction anchor without consuming updates.
     ///
     /// # Errors
@@ -413,12 +445,12 @@ impl VmClock {
     /// # Panics
     /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn observe(&self) -> Result<ClockObservation, ClockError> {
-        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        let state = self.read_state().expect("VM clock lock is not poisoned");
         observation(&state, observation_host_monotonic()?)
     }
     #[cfg(test)]
     fn observe_at(&self, host: i64) -> Result<ClockObservation, ClockError> {
-        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        let state = self.read_state().expect("VM clock lock is not poisoned");
         observation(&state, host)
     }
     /// Host elapsed duration until the original committed correction check.
@@ -432,7 +464,7 @@ impl VmClock {
     /// # Panics
     /// Panics if the original clock lock is poisoned.
     pub fn time_until_update(&self) -> Result<std::time::Duration, ClockError> {
-        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        let state = self.read_state().expect("VM clock lock is not poisoned");
         let host = observation_host_monotonic()?;
         if host < state.host_anchor {
             return Err(ClockError::MonotonicBackwards);
@@ -453,10 +485,14 @@ impl VmClock {
     /// # Panics
     /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn prepare_update(&self) -> Result<Option<ClockUpdate>, ClockError> {
-        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        let state = self.read_state().expect("VM clock lock is not poisoned");
         #[cfg(all(test, unix))]
         {
-            self.prepare_from_sources(&state, host_monotonic, host_system)
+            if SPLIT_HOST_SAMPLING {
+                self.prepare_from_sources(&state, host_monotonic, host_system)
+            } else {
+                self.prepare_from(&state, host_sample()?, false)
+            }
         }
         #[cfg(not(all(test, unix)))]
         self.prepare_from(&state, host_sample()?, false)
@@ -489,7 +525,7 @@ impl VmClock {
     /// # Panics
     /// Panics if the original clock lock was poisoned by an invariant failure.
     pub fn prepare_finalize(&self) -> Result<ClockUpdate, ClockError> {
-        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        let state = self.read_state().expect("VM clock lock is not poisoned");
         self.prepare_from(&state, host_sample()?, true)?
             .ok_or(ClockError::Range)
     }
@@ -499,7 +535,7 @@ impl VmClock {
         host: HostSample,
         finalize: bool,
     ) -> Result<Option<ClockUpdate>, ClockError> {
-        let original = self.state.lock().expect("VM clock lock is not poisoned");
+        let original = self.read_state().expect("VM clock lock is not poisoned");
         self.prepare_from(&original, host, finalize)
     }
     fn prepare_from(
@@ -690,7 +726,7 @@ impl VmClock {
         update: ClockUpdate,
         host: impl FnOnce() -> Result<i64, ClockError>,
     ) -> Result<ClockCommitGuard<'_>, ClockUpdateRejection> {
-        let state = self.state.lock().expect("VM clock lock is not poisoned");
+        let state = self.write_state().expect("VM clock lock is not poisoned");
         if !std::sync::Arc::ptr_eq(&self.identity, &update.clock_identity)
             || state.generation != update.generation
         {
@@ -755,7 +791,11 @@ fn observation(state: &State, host: i64) -> Result<ClockObservation, ClockError>
 fn observation_host_monotonic() -> Result<i64, ClockError> {
     #[cfg(all(test, unix))]
     {
-        host_monotonic()
+        if SPLIT_HOST_SAMPLING {
+            host_monotonic()
+        } else {
+            Ok(host_sample()?.monotonic)
+        }
     }
     #[cfg(not(all(test, unix)))]
     {
@@ -820,10 +860,19 @@ fn host_time_source(monotonic: bool) -> Result<HostTimeSource, ClockError> {
     let frequency =
         u64::try_from((i128::from(SECOND) / ns).max(1)).map_err(|_| ClockError::Range)?;
     #[cfg(test)]
-    let time_ns = if monotonic {
-        host_monotonic()?
+    let time_ns = if SPLIT_HOST_SAMPLING {
+        if monotonic {
+            host_monotonic()?
+        } else {
+            host_system()?
+        }
     } else {
-        host_system()?
+        let sample = host_sample()?;
+        if monotonic {
+            sample.monotonic
+        } else {
+            sample.system
+        }
     };
     #[cfg(not(test))]
     let time_ns = {
@@ -1063,7 +1112,7 @@ mod tests {
             second.commit(update).err().unwrap().reason,
             ClockError::StaleUpdate
         );
-        first.state.lock().unwrap().generation = u64::MAX;
+        first.write_state().unwrap().generation = u64::MAX;
         let update = first.prepare_at(host, false).unwrap().unwrap();
         let rejected = first.commit(update).err().unwrap();
         assert_eq!(rejected.reason, ClockError::GenerationExhausted);

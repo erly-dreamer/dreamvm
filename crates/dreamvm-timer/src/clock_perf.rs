@@ -3,6 +3,135 @@ use super::*;
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
 
+#[test]
+fn read_lock_peer_keeps_admission_exclusive_and_rejects_original_stale_proposal() {
+    let clock = VmClock::from_sample(
+        TimeWarpMode::Multi,
+        HostSample {
+            monotonic: 0,
+            system: 100 * SECOND,
+        },
+        1,
+    )
+    .unwrap();
+    let host = HostSample {
+        monotonic: 2 * SECOND,
+        system: 107 * SECOND,
+    };
+    let update = clock.prepare_at(host, false).unwrap().unwrap();
+    let guard = clock
+        .admit_with_host(update, || Ok(host.monotonic))
+        .unwrap();
+    assert!(clock.state.try_read().is_err());
+    assert!(clock.state.try_write().is_err());
+    drop(guard);
+    assert_eq!(clock.read_state().unwrap().generation, 0);
+    assert_eq!(
+        clock.observe_at(host.monotonic).unwrap().offset_ns,
+        100 * SECOND
+    );
+    let first = clock.prepare_at(host, false).unwrap().unwrap();
+    let second = clock.prepare_at(host, false).unwrap().unwrap();
+    let identity = Arc::clone(&second.clock_identity);
+    let expected = second.state;
+    clock
+        .commit_with_host(first, || Ok(host.monotonic))
+        .unwrap();
+    let rejected = clock
+        .admit_with_host(second, || panic!("stale admission must not sample host"))
+        .err()
+        .unwrap();
+    assert_eq!(rejected.reason, ClockError::StaleUpdate);
+    assert_eq!(rejected.update.generation, 0);
+    assert!(Arc::ptr_eq(&rejected.update.clock_identity, &identity));
+    assert_eq!(rejected.update.state.host_anchor, expected.host_anchor);
+    assert_eq!(rejected.update.state.offset, expected.offset);
+    assert_eq!(rejected.update.state.next_check, expected.next_check);
+    assert_eq!(clock.read_state().unwrap().generation, 1);
+    assert_eq!(
+        clock.observe_at(host.monotonic).unwrap().offset_ns,
+        105 * SECOND
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn native_readers_allow_updates_and_finalization_without_losing_monotonic_values() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    for mode in [TimeWarpMode::No, TimeWarpMode::Single, TimeWarpMode::Multi] {
+        let clock = Arc::new(VmClock::new(mode).unwrap());
+        let stop = AtomicBool::new(false);
+        let ready = Barrier::new(5);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let mut readers = Vec::new();
+            for _ in 0..4 {
+                let clock = Arc::clone(&clock);
+                let stop = &stop;
+                let ready = &ready;
+                readers.push(scope.spawn(move || {
+                    let mut previous = i64::MIN;
+                    ready.wait();
+                    while !stop.load(Ordering::Acquire) {
+                        let observation = clock.observe().unwrap();
+                        assert!(observation.monotonic_ns >= previous);
+                        assert_eq!(
+                            observation.system_ns,
+                            observation.monotonic_ns + observation.offset_ns
+                        );
+                        previous = observation.monotonic_ns;
+                        black_box(clock.time_until_update().unwrap());
+                        black_box(clock.prepare_update().unwrap());
+                    }
+                    previous
+                }));
+            }
+            let clock = Arc::clone(&clock);
+            let ready = &ready;
+            let writer = scope.spawn(move || {
+                let mut maximum = Duration::ZERO;
+                ready.wait();
+                for index in 0..100 {
+                    let start = Instant::now();
+                    clock.write_state().unwrap().next_check = 0;
+                    let update = clock.prepare_update().unwrap().unwrap();
+                    clock.admit(update).unwrap().commit();
+                    if mode == TimeWarpMode::Single && index == 50 {
+                        let update = clock.prepare_finalize().unwrap();
+                        assert_eq!(
+                            update.prior_offset_state(),
+                            Some(TimeOffsetState::Preliminary)
+                        );
+                        clock.admit(update).unwrap().commit();
+                        assert_eq!(clock.offset_state(), TimeOffsetState::Final);
+                    }
+                    maximum = maximum.max(start.elapsed());
+                }
+                sender.send(maximum).unwrap();
+            });
+            // Stop the continuous readers before asserting a failed budget,
+            // so a fairness failure can retire the writer and report cleanly.
+            let result = receiver.recv_timeout(Duration::from_secs(2));
+            stop.store(true, Ordering::Release);
+            writer.join().unwrap();
+            for reader in readers {
+                reader.join().unwrap();
+            }
+            let maximum = result.expect("writer must complete while readers are active");
+            println!("mode={mode:?} writer_updates=100 max_writer_transaction={maximum:?}");
+        });
+        assert_eq!(
+            clock.read_state().unwrap().generation,
+            if mode == TimeWarpMode::Single {
+                101
+            } else {
+                100
+            }
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn native_source_info_preserves_requested_provider_metadata() {
@@ -41,7 +170,7 @@ fn native_provider_admission_keeps_unused_wall_failures_out_of_reads() {
             1,
         )
         .unwrap();
-        let state = clock.state.lock().unwrap();
+        let state = clock.write_state().unwrap();
         let calls = RefCell::new(Vec::new());
         let mono = || {
             calls.borrow_mut().push("mono");
@@ -161,7 +290,7 @@ fn native_fixed_work() {
     }
     // Ordinary rows remain not due throughout fixed work; the due control
     // explicitly re-arms the owning correction boundary once per iteration.
-    clock.state.lock().unwrap().next_check = i64::MAX;
+    clock.write_state().unwrap().next_check = i64::MAX;
     let barrier = Arc::new(Barrier::new(readers));
     std::thread::scope(|scope| {
         let mut threads = Vec::with_capacity(readers);
@@ -205,7 +334,7 @@ fn native_fixed_work() {
                         assert!(black_box(clock.prepare_update().unwrap()).is_none());
                     }
                     if case == "due" {
-                        clock.state.lock().unwrap().next_check = 0;
+                        clock.write_state().unwrap().next_check = 0;
                         let update = clock.prepare_update().unwrap().expect("forced due check");
                         black_box(update.offset_change());
                         clock.admit(update).unwrap().commit();
