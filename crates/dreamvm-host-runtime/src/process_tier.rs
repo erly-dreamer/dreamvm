@@ -277,6 +277,47 @@ fn retire_selected_task_bridge_payload(source: OwnedTerm) {
     retire_native_home_value(source);
 }
 
+// Encode the ordinary gen_server:call/3 argument list only after it reaches
+// the original process owner. Destinations use normal BEAM values, including
+// {via, Module, Name}; the ordinary gen path owns their resolution.
+struct ProcessCallArguments<D, R> {
+    destination: D,
+    request: R,
+    timeout_millis: u64,
+}
+
+impl<D: Encode, R: Encode> Encode for ProcessCallArguments<D, R> {
+    fn selected_owned_role_count(&self) -> usize {
+        self.destination.selected_owned_role_count()
+            .saturating_add(self.request.selected_owned_role_count())
+    }
+
+    fn encode_selected<'build>(
+        &self,
+        context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+    ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
+        let destination = self.destination.encode_selected(context)?;
+        let request = self.request.encode_selected(context)?;
+        let timeout = context.unsigned(self.timeout_millis)?;
+        let nil = context.nil()?;
+        let tail = context.cons(timeout, nil)?;
+        let tail = context.cons(request, tail)?;
+        context.cons(destination, tail)
+    }
+}
+
+fn process_call_source<D: Encode + Send + 'static, R: Encode + Send + 'static>(
+    destination: D,
+    request: R,
+    timeout: Duration,
+) -> Result<dreamvm_nif::SelectedEncodeSource, crate::CallError> {
+    let timeout_millis = u64::try_from(timeout.as_millis())
+        .map_err(|_| crate::CallError::Apply(dreamvm_messaging::ProcessApplyError::Arguments))?;
+    Ok(dreamvm_nif::SelectedEncodeSource::from_owned(ProcessCallArguments {
+        destination, request, timeout_millis,
+    }))
+}
+
 pub(crate) fn decode_service_init_delivery<T: Decode>(
     source: OwnedTerm,
     reply_scope: &dreamvm_messaging::ReplyScope,

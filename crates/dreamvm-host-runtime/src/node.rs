@@ -4449,6 +4449,9 @@ impl std::error::Error for WaitError {}
 /// Why a [`Node::call`] did not produce a decoded reply.
 #[derive(Debug)]
 pub enum CallError {
+    /// A caller-owned BEAM call was refused or raised a caught exception.
+    /// The original exception class, reason and stack remain available.
+    Apply(dreamvm_messaging::ProcessApplyError),
     /// The VM stopped before the operation completed.
     VmStopped,
     /// Selected request construction or reply projection could not reserve its
@@ -4479,6 +4482,7 @@ pub enum CallError {
 impl std::fmt::Display for CallError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Apply(error) => error.fmt(f),
             Self::VmStopped => f.write_str("VM stopped before call completed"),
             Self::CodecUnavailable => f.write_str("call codec workspace unavailable"),
             Self::Timeout => write!(f, "call timed out"),
@@ -4496,6 +4500,7 @@ impl std::fmt::Display for CallError {
 impl std::error::Error for CallError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Apply(error) => Some(error),
             Self::Decode(error) => Some(error),
             Self::Resolve(error) => Some(error),
             Self::Destination(error) => Some(error),
@@ -4914,7 +4919,24 @@ impl<T: Decode> Decode for SelectedCallReply<T> {
 }
 
 fn decode_selected_call_reply<T: Decode>(source: OwnedTerm) -> Result<T, CallError> {
-    let mut session = OwnedDecodeSession::<SelectedCallReply<T>>::new(source);
+    let (source, value) = decode_selected_call_value::<SelectedCallReply<T>>(source)?;
+    match value {
+        SelectedCallReply::Reply(value) => {
+            drop(source);
+            Ok(value)
+        }
+        SelectedCallReply::Invalid => Err(CallError::InvalidReply(source)),
+    }
+}
+
+pub(crate) fn decode_process_call_reply<T: Decode>(source: OwnedTerm) -> Result<T, CallError> {
+    let (source, value) = decode_selected_call_value(source)?;
+    crate::process_tier::retire_native_home_value(source);
+    Ok(value)
+}
+
+fn decode_selected_call_value<T: Decode>(source: OwnedTerm) -> Result<(OwnedTerm, T), CallError> {
+    let mut session = OwnedDecodeSession::<T>::new(source);
     loop {
         match session.resume(256) {
             OwnedDecodeProgress::Pending {
@@ -4939,13 +4961,7 @@ fn decode_selected_call_reply<T: Decode>(source: OwnedTerm) -> Result<T, CallErr
                 return Err(CallError::CodecUnavailable);
             }
             OwnedDecodeProgress::Ready { source, value, .. } => {
-                return match value {
-                    SelectedCallReply::Reply(value) => {
-                        drop(source);
-                        Ok(value)
-                    }
-                    SelectedCallReply::Invalid => Err(CallError::InvalidReply(source)),
-                };
+                return Ok((source, value));
             }
             OwnedDecodeProgress::Failed {
                 source,
