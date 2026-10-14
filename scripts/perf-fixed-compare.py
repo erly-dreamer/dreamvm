@@ -71,8 +71,7 @@ def main():
     def run(binary, phase, leg, repetition):
         nonlocal digest
         command = ["taskset", "-c", args.cpu, "perf", "stat", "-x", ";",
-                   "-e", "instructions:u,cycles:u," +
-                   ("task-clock:u" if args.task_cpu == "user" else "task-clock"), "--",
+                   "-e", "instructions:u,cycles:u,task-clock:u", "--",
                    *([sys.executable, str(Path(__file__).with_name("perf-peak-rss.py").resolve())] if args.peak_rss or args.task_cpu == "total" else []),
                    str(binary.resolve()), *arguments]
         cpu_before = cpu_snapshot()
