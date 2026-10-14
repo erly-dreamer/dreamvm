@@ -2335,12 +2335,7 @@ impl ResidentStore {
                 ResidentSeatError::AdmissionMismatch,
             ));
         }
-        if !matches!(
-            &contents.execution,
-            ResidentExecution::Active(ActiveExecution::Beam(_))
-        ) && !matches!(&contents.execution,
-            ResidentExecution::PendingSpawn(plan) if matches!(plan.plan(), PendingPlan::Beam(..))
-        ) {
+        if !contents.execution.is_migratable_beam() {
             return Err(ResidentBodyOwnerPreparationRefusal::Seat(
                 ResidentSeatError::AdmissionMismatch,
             ));
@@ -2412,7 +2407,8 @@ impl ResidentStore {
     > {
         let validate = || {
             self.migration_origin(source)?;
-            if source.address != storage.address
+            if !body.execution.is_migratable_beam()
+                || source.address != storage.address
                 || body.process.pid != source.pid
                 || body.process.scheduler_binding().is_some()
                 || !matches!(

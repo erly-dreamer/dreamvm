@@ -6142,7 +6142,6 @@ pub(crate) struct TaskOwnerMetadata {
     pending_mailbox_await_trace: Option<PendingResidentReceiveTrace>,
     pending_native_execution: Option<Box<dyn crate::SelectedNativeContinuation>>,
     parked_native_callers: Vec<crate::selected_native_execution::NativeExternalCallerControl>,
-    rust_apply_parent: Option<Box<[RustApplyParent; 1]>>,
 }
 
 pub(crate) struct TaskOwnerTransfer<P: SchedulingPolicy> {
@@ -6210,6 +6209,7 @@ impl<P: SchedulingPolicy> Task<P> {
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         lease: &dreamvm_term::SchedulerTermLease,
     ) -> Result<TaskOwnerTransferStorage<P>, TaskHolderRefusal> {
+        assert!(self.rust_apply_parent.is_none(), "native apply custody stays in its original resident");
         let interp = self.interp.prepare_owner_transfer_storage(scope, lease)?;
         let workspace = self
             .lexical_semantic_workspace
@@ -6246,6 +6246,7 @@ impl<P: SchedulingPolicy> Task<P> {
         self,
         storage: TaskOwnerTransferStorage<P>,
     ) -> (TaskOwnerTransfer<P>, TaskOwnerRollbackStorage<P>) {
+        assert!(self.rust_apply_parent.is_none(), "only a transferable ordinary Task enters the owner flight");
         let Self {
             interp,
             lexical_semantic_workspace,
@@ -6264,7 +6265,7 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
-            rust_apply_parent,
+            rust_apply_parent: _,
         } = self;
         let (interp, inverse_interp) = interp.into_prepared_owner_transfer(storage.interp);
         let (workspace, inverse_workspace) = match (lexical_semantic_workspace, storage.workspace) {
@@ -6310,7 +6311,6 @@ impl<P: SchedulingPolicy> Task<P> {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
-            rust_apply_parent,
         };
         (
             TaskOwnerTransfer {
@@ -6356,7 +6356,6 @@ impl TaskOwnerMetadata {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
-            rust_apply_parent,
         } = self;
         let pending_resident_materialization =
             pending_resident_materialization.into_prepared_owner_restore(materialization);
@@ -6369,6 +6368,7 @@ impl TaskOwnerMetadata {
         let pending_fiber_receive =
             pending_fiber_receive.map(|flight| flight.restore(&mut receive));
         Task {
+            rust_apply_parent: None,
             interp,
             lexical_semantic_workspace,
             pid,
@@ -6386,7 +6386,6 @@ impl TaskOwnerMetadata {
             pending_mailbox_await_trace,
             pending_native_execution,
             parked_native_callers,
-            rust_apply_parent,
         }
     }
 }
