@@ -4,17 +4,17 @@
 #[cfg(not(test))]
 use std::sync::Mutex as StateLock;
 #[cfg(test)]
-use std::sync::Mutex as StateLock;
+use std::sync::RwLock as StateLock;
 #[cfg(not(test))]
 type StateReadGuard<'a> = std::sync::MutexGuard<'a, State>;
 #[cfg(test)]
-type StateReadGuard<'a> = std::sync::MutexGuard<'a, State>;
+type StateReadGuard<'a> = std::sync::RwLockReadGuard<'a, State>;
 #[cfg(not(test))]
 type StateWriteGuard<'a> = std::sync::MutexGuard<'a, State>;
 #[cfg(test)]
-type StateWriteGuard<'a> = std::sync::MutexGuard<'a, State>;
+type StateWriteGuard<'a> = std::sync::RwLockWriteGuard<'a, State>;
 #[cfg(all(test, unix))]
-const SPLIT_HOST_SAMPLING: bool = false;
+const SPLIT_HOST_SAMPLING: bool = true;
 
 const SECOND: i64 = 1_000_000_000;
 const SHORT: i64 = 15 * SECOND;
@@ -420,7 +420,7 @@ impl VmClock {
     fn read_state(&self) -> std::sync::LockResult<StateReadGuard<'_>> {
         #[cfg(test)]
         {
-            self.state.lock()
+            self.state.read()
         }
         #[cfg(not(test))]
         {
@@ -430,7 +430,7 @@ impl VmClock {
     fn write_state(&self) -> std::sync::LockResult<StateWriteGuard<'_>> {
         #[cfg(test)]
         {
-            self.state.lock()
+            self.state.write()
         }
         #[cfg(not(test))]
         {
