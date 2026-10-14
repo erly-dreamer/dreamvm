@@ -582,6 +582,8 @@ mod active_writable_process_facade_tests {
         let case = std::env::var("DREAM_GC_PIN_CASE").unwrap_or_else(|_| "fit".into());
         let iterations = std::env::var("DREAM_GC_PIN_ITERS")
             .map_or(100, |value| value.parse::<usize>().unwrap());
+        assert!(iterations > 0);
+        assert!(matches!(case.as_str(), "fit" | "pinned" | "refuse"));
         let vm = VmIdentityDomain::new();
         let runtime = VmIdentityRuntimeOwner::new(vm);
         let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
@@ -671,11 +673,13 @@ mod active_writable_process_facade_tests {
                 Ok(Err(tail)) => {
                     assert_eq!(case, "pinned");
                     assert_eq!(tail.bit_len(), 8);
+                    assert_eq!(tail.bytes(), &[0x5a]);
                     digest += 2;
                 }
                 Err(failure) => {
                     assert_eq!(case, "refuse");
                     assert_eq!(failure.tail.bit_len(), 8);
+                    assert_eq!(failure.tail.bytes(), &[0x5a]);
                     digest += 3;
                 }
             }
@@ -683,7 +687,34 @@ mod active_writable_process_facade_tests {
                 scope
                     .with_term_ref(source, |tuple| {
                         assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                        tuple
+                            .with_tuple_element(0, |value| {
+                                assert_eq!(value.as_binary_bytes().unwrap(), Some(vec![]));
+                            })
+                            .unwrap()
+                            .unwrap();
                     })
+                    .unwrap();
+            });
+            heap.with_term_scope(|mut scope| {
+                let mut list = scope.nil();
+                let mut head = scope.nil();
+                assert!(
+                    scope
+                        .project_tuple_element_into(source, 1, &mut list)
+                        .unwrap()
+                );
+                for _ in 0..16 {
+                    assert!(matches!(
+                        scope.project_list_cell_into(&mut list, &mut head).unwrap(),
+                        dreamvm_term::RegionSetResidentListCell::Cons
+                    ));
+                    scope
+                        .with_term_ref(head, |value| assert_eq!(value.as_small(), Some(7)))
+                        .unwrap();
+                }
+                scope
+                    .with_term_ref(list, |value| assert!(value.is_nil()))
                     .unwrap();
             });
             std::hint::black_box(heap);

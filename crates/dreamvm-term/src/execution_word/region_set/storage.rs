@@ -94228,6 +94228,7 @@ mod tests {
             })
             .unwrap();
         let current_identity = owner.root_scan_identity(&domain.lease).unwrap();
+        arm_exact_box_overcapacity_fault();
         assert!(matches!(
             owner.combine_complete_roots_and_pin(
                 &current_identity,
@@ -94239,6 +94240,18 @@ mod tests {
                 rejection: RegionSetPinnedTermRejection::ScopeEpochMismatch,
                 ..
             })
+        ));
+        let current_pin = owner
+            .with_owner_term_ref(nil_word(), |value| value.pin().unwrap())
+            .unwrap();
+        assert!(matches!(
+            owner.combine_complete_roots_and_pin(
+                &current_identity,
+                0,
+                core::iter::empty(),
+                current_pin
+            ),
+            Err(RegionSetPinnedTermBatchRejection::Allocation)
         ));
         let descriptor = LiveB5Source::open(&owner).unwrap().descriptor;
         let grown = owner
