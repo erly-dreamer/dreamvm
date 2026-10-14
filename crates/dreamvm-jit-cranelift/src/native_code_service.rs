@@ -6376,7 +6376,7 @@ mod tests {
     fn cold_unsupported_heads_stop_preparation_but_transient_refusals_retry() {
         let bifs = BifTable::new();
         let plan = production_plan(&bifs);
-        let module = lowered_fixture_module("fun_call_test", &bifs);
+        let module = lowered_fixture_module("rec_mutual", &bifs);
         let mut harness = real_binding_harness(&plan);
         let service = harness.provider.upgrade().expect("original paired owner");
         publish_real_binding_module(&mut harness, Arc::clone(&module));
@@ -6385,17 +6385,27 @@ mod tests {
             .admit_current_module(module.module_name())
             .expect("original callable");
         let entry = module
-            .resolve_function(&erly_symbols::Atom::known("compose"), 2)
-            .expect("unsupported dynamic fun entry");
+            .resolve_function(&erly_symbols::Atom::known("traced_hev"), 2)
+            .expect("unsupported tracing wrapper entry");
         for _ in 0..7 {
             assert!(!service.observe_cold_integer_entry(&callable, entry, 2));
         }
         assert!(service.observe_cold_integer_entry(&callable, entry, 2));
-        // The module has supported scalar heads, but dynamic fun dispatch remains
-        // interpreted. Module preparation must not repeatedly retry this head.
+        // This real module has a nominated scalar loop; its tracing wrapper
+        // remains interpreted. A short leaf-only module now correctly has no
+        // nominated integer definitions and cannot prove this distinction.
         let waiter = pending(service.request_module(&module, &bifs, declaration(plan.limits())));
         assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
         drop(waiter);
+        assert!(
+            module.functions.iter().any(|head| {
+                module
+                    .label_offsets
+                    .get(&head.entry)
+                    .is_some_and(|ip| service.integer_entry_ready(&callable, *ip, head.arity))
+            }),
+            "the owned artifact serves a real nominated recursive head"
+        );
         assert!(!service.integer_entry_ready(&callable, entry, 2));
         let request = service.request_module(&module, &bifs, declaration(plan.limits()));
         assert!(matches!(request, NativeTextRequest::Owned));
