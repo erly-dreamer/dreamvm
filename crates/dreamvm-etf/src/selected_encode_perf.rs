@@ -706,3 +706,127 @@ fn completed_default_buffer_moves_without_reallocation() {
     assert_eq!(&bytes[..6], &[131, 109, 0, 0, 64, 0]);
     assert!(bytes[6..].iter().all(|byte| *byte == 0x5a));
 }
+
+#[test]
+#[ignore = "fixed-work real owned binary geometry; run explicitly under pinned perf stat"]
+fn owned_binary_encoding() {
+    use super::{SelectedOwnedEtfEncodeProgress as Progress, SelectedOwnedEtfEncodeSession};
+    use dreamvm_gc::ProcessHeap;
+    use dreamvm_term::{
+        PreparedResidentBinaryMatchSource, PreparedResidentBinaryMatchValue, PreparedTermBuildPlan,
+        VmIdentityDomain, VmIdentityRuntimeOwner,
+    };
+    use std::convert::Infallible;
+
+    let case = std::env::var("DREAM_ETF_BINARY_CASE").unwrap();
+    let iterations: usize = std::env::var("DREAM_ETF_PERF_ITERS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(iterations > 0);
+    let (shape, width) = case.split_once('-').unwrap();
+    let width: usize = width.parse().unwrap();
+    assert!(width > 64 && width <= 1048576);
+    assert!(matches!(
+        shape,
+        "ownedaligned" | "ownedunaligned" | "ownedpartial"
+    ));
+    let bit_start = u64::from(shape == "ownedunaligned");
+    let bit_len = width as u64 * 8 - u64::from(shape == "ownedpartial");
+    let raw: Vec<u8> = (0..=width).map(|n| (n * 17) as u8).collect();
+    let mut expected: Vec<u8> = (0..width)
+        .map(|n| {
+            if bit_start == 0 {
+                raw[n]
+            } else {
+                (raw[n] << 1) | (raw[n + 1] >> 7)
+            }
+        })
+        .collect();
+    if shape == "ownedpartial" {
+        *expected.last_mut().unwrap() &= 0xfe;
+    }
+    let generic = if shape == "ownedpartial" {
+        erly_etf::Term::BitBinary(erly_etf::BitBinary::new(expected, 7).unwrap())
+    } else {
+        erly_etf::Term::Binary(expected)
+    };
+    let mut reference = Vec::new();
+    erly_etf::encode_term(&generic, &mut reference);
+    let original_backing = raw.as_ptr();
+    let prepared = PreparedResidentBinaryMatchSource::try_from_iovec_copied_bytes(raw).unwrap();
+    let runtime = VmIdentityRuntimeOwner::new(VmIdentityDomain::new());
+    let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+    let plan = PreparedTermBuildPlan::build(0, |builder, _| {
+        let value = builder.binary_match_value(
+            &prepared,
+            &PreparedResidentBinaryMatchValue::Binary { bit_start, bit_len },
+        )?;
+        builder.select_result(value)
+    })
+    .unwrap();
+    let (source, incident) =
+        ProcessHeap::build_off_vm_owned_plan(&lease, plan, |_| -> Result<_, Infallible> {
+            unreachable!("binary geometry admits no atoms")
+        })
+        .unwrap();
+    assert!(!incident);
+    let run = || {
+        let mut session = SelectedOwnedEtfEncodeSession::new(source.clone());
+        let mut source_work = 0usize;
+        loop {
+            match session.resume(4096) {
+                Progress::Pending {
+                    session: next,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 4096);
+                    source_work += work_charged;
+                    session = next;
+                }
+                Progress::NeedCapacity {
+                    session: mut next,
+                    required,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 4096);
+                    source_work += work_charged;
+                    next.reserve_work_capacity(required).unwrap();
+                    session = next;
+                }
+                Progress::Ready {
+                    encoded,
+                    work_charged,
+                } => {
+                    assert!(work_charged <= 4096);
+                    source_work += work_charged;
+                    return (encoded, source_work);
+                }
+                Progress::Failed { error, .. } => panic!("owned geometry failed: {error:?}"),
+            }
+        }
+    };
+    let (encoded, source_work) = run();
+    let actual: Vec<_> = encoded
+        .chunks()
+        .iter()
+        .flat_map(|chunk| chunk.as_ref().iter().copied())
+        .collect();
+    assert_eq!(actual, reference);
+    if shape == "ownedaligned" {
+        assert_eq!(encoded.chunk_count(), 2);
+        assert_eq!(encoded.chunks()[1].as_ref().as_ptr(), original_backing);
+    } else {
+        assert_eq!(source_work, bit_len.div_ceil(64) as usize + 2);
+    }
+    drop(encoded);
+    let mut digest = 0usize;
+    for _ in 0..iterations {
+        let (encoded, actual_work) = black_box(run());
+        assert_eq!(actual_work, source_work);
+        digest = digest.wrapping_add(black_box(encoded.wire_len()));
+        black_box(encoded);
+    }
+    assert_eq!(digest, reference.len().wrapping_mul(iterations));
+    println!("case={case} iterations={iterations} source_work={source_work} work_digest={digest}");
+}
