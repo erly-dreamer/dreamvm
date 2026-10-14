@@ -4,6 +4,27 @@ pub use dreamvm_messaging::{ProcessApplyError, ProcessApplyResult, ProcessApplyT
 use dreamvm_term::OwnedTerm;
 use tokio::sync::oneshot;
 
+/// Owned arguments awaiting admission into the original process heap.
+///
+/// An encoded source must produce a proper list of the declared arity. The
+/// scheduler seals it outside resident loans, then qualifies and projects that
+/// list under the same original heap authority as independently owned terms.
+/// Keeping the source Send-safe also permits native-only callers to retain it
+/// until the runtime reports that interpreted execution is unavailable.
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum ProcessApplyArguments {
+    /// Independently owned arguments, never borrowed resident words.
+    Owned(Vec<OwnedTerm>),
+    /// One complete argument-list source, encoded by the destination runtime.
+    Encoded {
+        /// Expected proper-list length, checked before entering the callee.
+        arity: usize,
+        /// Original Rust value and its selected encoding implementation.
+        source: dreamvm_nif::SelectedEncodeSource,
+    },
+}
+
 /// One completion producer. Closing it wakes the original Rust continuation.
 #[doc(hidden)]
 #[derive(Debug)]

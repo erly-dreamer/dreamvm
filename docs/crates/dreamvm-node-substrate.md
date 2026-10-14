@@ -58,6 +58,14 @@ worker or resume recipe.
 This crate does not own process state. It describes requests and translates
 erly's substrate operations into those requests.
 
+Process-owned apply arguments can retain either independent owned terms or one
+Send-safe selected encoding source for a complete proper argument list. The
+declared arity is admission metadata, not permission to skip list validation.
+Sealing invokes Rust encoding code outside resident loans; installation and
+projection use the original process heap and its complete root inventory.
+The source packet is available in native-only compositions, which report
+unavailable interpreted execution without allocating a BEAM task.
+
 Selected host send and reply sources require a registered native host subject.
 Their enqueue receipt does not acknowledge destination delivery. Runtime-authored
 ETS ownership notifications instead use recipient-qualified system publication

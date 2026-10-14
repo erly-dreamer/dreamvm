@@ -124,7 +124,8 @@ mod process_apply;
 pub use process_apply::ProcessApplyError;
 #[doc(hidden)]
 pub use process_apply::{
-    ProcessApplyAck, ProcessApplyRequest, ProcessApplyResult, ProcessApplyTarget,
+    ProcessApplyAck, ProcessApplyArguments, ProcessApplyRequest, ProcessApplyResult,
+    ProcessApplyTarget,
 };
 mod query;
 #[doc(hidden)]
