@@ -65015,6 +65015,7 @@ fn zeroed_trace_marks(
     Ok(marks)
 }
 
+#[inline(always)]
 fn push_b5_trace_work(
     pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
     bound: usize,
@@ -65027,12 +65028,21 @@ fn push_b5_trace_work(
         return Err(B5RelocationRejection::TraversalBoundExceeded);
     }
     if pending.len() == pending.capacity() {
-        let target = pending.capacity().saturating_mul(2).max(1).min(bound);
-        pending
-            .try_reserve_exact(target - pending.len())
-            .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
+        reserve_b5_trace_work(pending, bound)?;
     }
     pending.push(work);
+    Ok(())
+}
+
+#[cold]
+fn reserve_b5_trace_work(
+    pending: &mut BuildVec<(ExecutionWord, RelocationWordLocation)>,
+    bound: usize,
+) -> Result<(), B5RelocationRejection> {
+    let target = pending.capacity().saturating_mul(2).max(1).min(bound);
+    pending
+        .try_reserve_exact(target - pending.len())
+        .map_err(|_| B5RelocationRejection::TraversalAllocationFailure)?;
     Ok(())
 }
 

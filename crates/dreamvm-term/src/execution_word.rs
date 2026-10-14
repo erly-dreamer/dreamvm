@@ -667,6 +667,7 @@ impl ExecutionWord {
     ///
     /// Malformed atom and special encodings stay on the checked decode path
     /// so the trace can report their original location in FIFO order.
+    #[inline(always)]
     fn is_canonical_b5_trace_noop(self) -> bool {
         match self.raw & TAG_MASK {
             tag if tag == ExecutionPrimaryTag::Small.bits() => true,
