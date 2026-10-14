@@ -361,7 +361,7 @@ impl HandleCall<Calls> for UncaughtService {
     }
 }
 impl TypedGenServer for UncaughtService {
-    type Calls = dreamvm_host_runtime::calls![Calls, Wait];
+    type Calls = dreamvm_host_runtime::calls![Calls, Wait, MaxHeapKill];
     type Cast = NoMessage;
     type Info = NoMessage;
     fn terminate(self, reason: OwnedTerm, _: &mut ServiceContext<'_>) {
@@ -761,4 +761,71 @@ fn uncaught_init_apply_preserves_original_exit_in_start_failure() {
     };
     let reason: Atom = decode_owned(reason);
     assert_eq!(reason, atom("exited"));
+}
+
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct MaxHeapKill;
+impl Request for MaxHeapKill {
+    type Reply = u64;
+}
+impl HandleCall<MaxHeapKill> for UncaughtService {
+    fn handle_call(
+        &mut self,
+        _: MaxHeapKill,
+        _: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<u64, Self> {
+        let witness = DropWitness(self.continuation_drops.clone());
+        let resumes = self.resumes.clone();
+        TypedCallReply::apply(
+            atom("max_heap_size_monitor_down"),
+            atom("allocate_and_die"),
+            vec![],
+            move |_, _, _| {
+                drop(witness);
+                resumes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                TypedCallReply::Reply(0)
+            },
+        )
+    }
+}
+
+#[test]
+fn active_child_max_heap_kill_skips_service_terminate_and_resume() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let runtime = runtime_with_modules(&["max_heap_size_monitor_down"], &[]);
+    let continuation_drops = Arc::new(AtomicUsize::new(0));
+    let resumes = Arc::new(AtomicUsize::new(0));
+    let state_drops = Arc::new(AtomicUsize::new(0));
+    let (terminated, termination) = std::sync::mpsc::channel();
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::typed({
+            let continuation_drops = continuation_drops.clone();
+            let resumes = resumes.clone();
+            let state_drops = state_drops.clone();
+            move || UncaughtService {
+                continuation_drops: continuation_drops.clone(),
+                resumes: resumes.clone(),
+                state_drop: DropWitness(state_drops.clone()),
+                terminated: terminated.clone(),
+            }
+        }))
+        .unwrap();
+    assert!(service.call_blocking(MaxHeapKill, TIMEOUT).is_err());
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while state_drops.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "max-heap kill did not retire original state"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(state_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(continuation_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(resumes.load(Ordering::SeqCst), 0);
+    assert!(
+        termination.try_recv().is_err(),
+        "max-heap kill invoked terminate"
+    );
 }

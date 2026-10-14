@@ -192,8 +192,9 @@ impl ServiceInitContext {
     /// Apply an owned local or external fun under this service's pid.
     ///
     /// The initial BEAM target must be loaded. Builtin funs need no OTP wrapper
-    /// module. Admission failures retain the runtime bridge frame; accepted tail
-    /// calls discard it. Uncaught exceptions exit the original process.
+    /// module. Invalid fun or arity exceptions retain the runtime bridge frame;
+    /// accepted tail calls discard it. Typed admission errors have no BEAM
+    /// stack. Uncaught exceptions exit the original process.
     ///
     /// # Errors
     ///
