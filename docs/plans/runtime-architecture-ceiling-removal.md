@@ -34,9 +34,9 @@ native execution and recovery prototypes do not establish broad generated
 execution or integrated performance acceptance.
 
 Native apply still uses helper processes. Async and thread homes and hosted
-Rust services still forward unread values to external channels. Application
-Rust-function and Rustler registration remain unavailable despite their codec
-and declaration surfaces. General
+Rust services still forward unread values to external channels. Linked lexical Rust functions and supported Rustler normal/dirty callbacks
+execute through the selected provider and module-load owners. General
+process-aware callback reentry is unfinished. General
 same-pid apply, parent publication across homes, and broader native statepoints
 remain unfinished. Existing source already provides bounded native-mailbox
 detachment and rooted progress; reuse it before adding another preparation
@@ -114,8 +114,9 @@ An implementation which improves mailbox visibility but has no credible
 mode-switch consumer is incomplete design evidence. Avoid building a bespoke
 receive engine which the next same-pid package must replace.
 
-Restore application-authored Rust callback registration alongside this
-consumer and replace the built-in helper with a linked application function.
+Use the available application-authored Rust callback registration alongside
+this consumer and replace the built-in helper with a linked application
+function. General process-aware callback reentry still needs its own handoff.
 The [interop plan](rust-beam-process-convergence.md#application-rust-functions-and-compatible-nifs)
 and [Rustler plan](rustler-compatibility.md) own module activation, callback
 custody, and source compatibility. This linked Rust path does not depend on

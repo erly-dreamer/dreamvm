@@ -13,7 +13,7 @@ standing and evidence limits.
 | [Rust and BEAM process convergence](rust-beam-process-convergence.md) | One mailbox, interpreted same-pid apply, application callbacks, remaining homes, and public activation |
 | [Performance recovery and OTP gaps](otp-performance-gap-closure.md) | Recover every original pre-C1/C3 benchmark and remove attributed complete-operation costs |
 | [Term preparation and ownership](term-preparation-and-ownership.md) | Remove redundant preparation and unused ownership machinery while preserving term contracts |
-| [Rustler compatibility](rustler-compatibility.md) | Restore linked application registration, settle the upstream-version choice, and qualify current ownership |
+| [Rustler compatibility](rustler-compatibility.md) | Qualify linked application ownership and lifecycle, and settle the upstream-version choice |
 | [OTP parity closure](otp-parity-closure.md) | Close observable gaps against pinned OTP |
 | [Conformance coverage](conformance-corpus-breadth.md) | Refresh and classify evidence, resolve incomplete runs, add missing upstream paths and cross-engine coverage |
 
@@ -63,7 +63,7 @@ Completed capability guidance lives with the implementation contracts:
 
 The [Rustler shim ledger](rustler-shim-ledger.md) is a tool-consumed surface
 reference retained at its stable path. Its earlier source certification is not
-a claim that application Rustler activation is currently available.
+a substitute for exact-generation activation and selected-runtime evidence.
 The [runtime shim ledger](runtime-shim-ledger.toml) is the tool-consumed register
 for temporary runtime adapters. It also keeps its stable path; neither ledger
 is a separate implementation plan.

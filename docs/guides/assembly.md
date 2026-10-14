@@ -1,9 +1,9 @@
 # Application assembly
 
 `dreamvm build` packages BEAM applications and a selected OTP or Elixir runtime
-into one executable. The current checked path runs BEAM application code; the
-selected C1 runtime does not yet register linked BEAM-callable Rust entries or
-execute generated native code. For the full manifest contract, see
+into one executable. The executable runs BEAM application code and linked lexical Rust functions,
+including supported Rustler callbacks. Generated BEAM-native machine code
+remains an internal capability. For the full manifest contract, see
 [Building a mixed application](../reference/rust-sdk/assembly.md).
 
 ## Describe the application
@@ -46,7 +46,8 @@ checked BEAM-only assembly path. Its guide explains fixture preparation and
 strict acceptance checks. For a Rust application that embeds BEAM code, see
 [Embedded rules](../../examples/embedded-rules/).
 
-Native crate entries remain part of the manifest format, but a selected
-resident binding is required before their BEAM-callable registrations can run.
+Add native crate entries to link `#[bif]` registrations or supported Rustler
+functions. Rustler wrappers must commit `load_nif/2` for their exact module
+version before callbacks run; see [Call Rust from BEAM code](calling-rust-from-beam.md).
 The [ported-NIF directory](../../examples/ported-nif/) is a stock OTP oracle,
 not a current DREAM assembly example.

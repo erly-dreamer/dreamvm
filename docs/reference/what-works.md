@@ -47,6 +47,11 @@ and selected term ownership. The paths below identify the runnable evidence.
   [Rust acceptance guide](rust-sdk/acceptance.md#rust-boundary-evidence)
   explains the focused evidence and its scope.
 
+Linked lexical Rust functions and supported Rustler normal/dirty callbacks run
+through real wrapper activation and selected ownership. The external consumer
+checks exceptions, resource identity, reload rejection, and independent VM
+activation; see [Native functions](rust-sdk/native-functions.md).
+
 The [ported-NIF directory](../../examples/ported-nif/) retains a stock OTP
 Rustler oracle. It is not a current DREAM assembly example. Runtime-installed
 compiled Rust service factories support BEAM callers; see

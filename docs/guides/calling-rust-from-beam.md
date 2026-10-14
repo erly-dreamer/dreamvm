@@ -1,33 +1,61 @@
 # Call Rust from BEAM code
 
-BEAM code can start runtime-installed compiled Rust service factories through
+Link a Rust crate into your application and declare `#[bif]` functions to call
+it from Erlang or Elixir. A BIF is a runtime-provided BEAM function; the caller
+uses an ordinary module, function, and arity. For example:
+
+```rust
+use dreamvm_native::bif::{bif, BifArgs, NativeCall, NativeOutcome};
+
+#[bif(module = "native_math", arity = 1)]
+fn identity<'call>(
+    call: &mut NativeCall<'call>,
+    args: BifArgs<'call>,
+) -> NativeOutcome<'call> {
+    call.return_argument(args, 0).expect("declared argument exists")
+}
+```
+
+Add that crate to `dream.build.toml`:
+
+```toml
+[native]
+crates = [{ name = "my_native", path = "native/my_native" }]
+```
+
+The assembled executable collects its linked registrations. BEAM code can then
+call `native_math:identity(Value)` and receives that same value. The Rust call
+context lends arguments only for the callback and stages results in the calling
+process. Keep synchronous bodies bounded because they run on a scheduler thread.
+See [Native functions](native-functions.md) for projection, result construction,
+exceptions, costs, and NIF wrapper registration. General same-pid BEAM reentry
+from a Rust callback is not available; use the scoped lexical call boundary.
+
+## Choose a function or process
+
+Use a function for a short operation with a direct return value. Use a Rust
+process for retained state, asynchronous work, or blocking operations.
+Runtime-installed compiled Rust service factories can be started through
 `dreamvm:spawn_native/2,3`; see [Use Erlang and Rust](erlang-with-rust.md).
-Registration of BEAM-callable application Rust functions remains unavailable.
-This page distinguishes process factories from that function surface.
+Rust can call BEAM functions through typed imports or eval; see
+[Call BEAM code from Rust](calling-beam-from-rust.md).
 
-## Choose a current path
+## Keep supported Rustler source
 
-- **BEAM code that needs a compiled Rust service:** use a factory installed
-  by the runtime through `dreamvm:spawn_native/2,3`.
-- **BEAM code that needs a VM service:** use the ordinary Erlang or Elixir
-  implementation and compare its behavior with pinned OTP. The
-  [Phoenix acceptance application](../../acceptance/phoenix_app/) exercises
-  this path.
-- **Rust that needs to call BEAM code:** embed DREAM from Rust and use typed
-  imports or eval. Follow [Call BEAM code from Rust](calling-beam-from-rust.md)
-  and the [Calling BEAM example](../../examples/calling-beam/).
-- **Rust that needs pids and supervision without BEAM:** use
-  `dreamvm-native` with `native-processes`. Start with the
-  [native counter](../../examples/native-counter/) or
-  [native supervision](../../examples/native-supervision/).
+When the same native source must also run on standard Erlang/OTP, use the
+supported Rustler 0.37.4 shim and mark its native crate entry with
+`rustler_shim = true`. Keep the ordinary BEAM wrapper: its direct
+`erlang:load_nif/2` call activates linked callbacks for that exact module
+version. Linking alone does not activate a NIF. An uninitialized local call
+executes the wrapper's original fallback, commonly `error:nif_not_loaded`.
+Normal and dirty CPU/I/O callbacks can use supported resources and codecs.
+See [Rustler or DREAM-native?](rustler-vs-native.md) and
+[Native functions](native-functions.md) for the supported subset and load rules.
 
-## Preserve BEAM behavior for a future native port
-
-Keep the public module, function, arity, argument terms, return terms, and
-exception behavior stable. Record a corpus of calls on the `mise.toml` pinned
-C BEAM before moving an implementation to Rust. The `#[bif]` and Rustler
-compatibility codecs have focused selected tests, including resource owner
-identity, but those tests do not imply that a generated application can run
-linked native entries yet. See [Native functions](native-functions.md) for the
-current boundary and [Test from BEAM](testing-from-beam.md) for the oracle
-workflow.
+Preserve the public module, function, arity, arguments, returns, and exceptions
+when moving an existing implementation to Rust. Record a corpus on the pinned
+C BEAM and compare the same calls on DREAM. The external linked-Rustler consumer
+loads a committed wrapper through the public VM builder and exercises normal
+and dirty calls, exceptions, resource identity, and VM isolation. The
+[ported-NIF directory](../../examples/ported-nif/) retains a broader stock OTP
+oracle. See [Test from BEAM](testing-from-beam.md) for the oracle workflow.

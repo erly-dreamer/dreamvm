@@ -1,5 +1,11 @@
 # dreamvm-interp
 
+A local Rustler NIF marker requires its exact module generation to own loaded
+resources. Before activation it advances into the original BEAM stub, preserving
+that wrapper's exception instead of admitting a callback or faulting dispatch.
+External Rustler calls select current code; local markers use their retained
+generation.
+
 The immutable native reader may reuse one successfully qualified fixed counter
 result word and its borrowed canonical atom. A changed word requalifies through
 the original early word check and later atom validation. The observation ends

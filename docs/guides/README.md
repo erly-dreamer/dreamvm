@@ -2,7 +2,7 @@
 
 These pages walk through building with DREAM, from a first Rust service to a
 deployed BEAM application. Each page names the current runnable path and
-identifies native integration that awaits the selected resident binding.
+identifies unfinished native integration where it affects that workflow.
 
 If you are still deciding whether DREAM fits your problem, read
 [Why DREAM](../concepts/why-dream.md) first. If you want the ideas rather than the
@@ -52,8 +52,8 @@ share the same terms, pids, and processes.
 
 - [Call BEAM code from Rust](calling-beam-from-rust.md): run Erlang, Elixir, or
   Gleam functions from Rust and get typed values back.
-- [Call Rust from BEAM code](calling-rust-from-beam.md): current boundary and
-  the selected resident binding needed for linked callbacks.
+- [Call Rust from BEAM code](calling-rust-from-beam.md): link lexical application callbacks and
+  activate supported Rustler wrappers.
 - [Typed imports](imports.md): declare stable, checked Rust signatures for the
   BEAM functions you call often.
 - [Native functions](native-functions.md): selected `#[bif]` codec and resource

@@ -21,6 +21,10 @@ then extend homes and native execution through the same handoff. The
 The accepted C1/C3 base provides inert execution words, explicit heap and
 Fragment ownership, complete roots, ArrivalIngress, ResidentStore, and
 RunLease. General same-pid apply and original benchmark recovery remain open.
+Linked
+lexical Rust functions and supported Rustler normal/dirty callbacks execute
+through the existing provider and exact-generation module-load owners; general
+process-aware callback reentry remains unfinished.
 Bounded integer native execution and spike improvements are not complete
 native/lifecycle qualification. The old owning-value backend is removed.
 

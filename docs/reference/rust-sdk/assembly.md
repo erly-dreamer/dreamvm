@@ -8,8 +8,8 @@ runtime.
 
 The [Phoenix acceptance application](../../../acceptance/phoenix_app/) packages
 a Mix application into an assembled executable. Its selected C1 path runs
-BEAM processes. Runtime-installed compiled Rust service factories support BEAM
-callers; see [Use Erlang and Rust](../../guides/erlang-with-rust.md). Generated
+BEAM processes. Linked application Rust functions and runtime-installed compiled Rust service
+factories support BEAM callers; see [Use Erlang and Rust](../../guides/erlang-with-rust.md). Generated
 native execution remains unavailable.
 
 If the application needs only DREAM's Rust process model, start with
@@ -445,8 +445,9 @@ crates = [
 
 Paths are relative to `dream.build.toml`. Cargo resolves registry requirements
 and transitive dependencies into `dream.build.lock`; use a Git `rev` when the
-source must be pinned. The generated binary links each listed crate, but the
-selected C1 runtime does not yet register its BEAM-callable native entries.
+source must be pinned. The generated binary links each listed crate and collects its `#[bif]`
+registrations. Native functions become callable through the ordinary runtime
+provider table; NIF wrappers must complete their module load transaction.
 
 Enable a native crate's opt-in Cargo features in the same entry:
 
@@ -479,9 +480,8 @@ crates = [
 
 The generated Cargo project can patch that crate's `rustler` dependency to
 DREAM's shim. The [ported-NIF directory](../../../examples/ported-nif/) retains
-the stock BEAM Rustler oracle; it no longer builds a DREAM port. The selected
-C1 runtime does not execute generated native entries. The general C NIF ABI
-and dynamic NIF libraries are not supported.
+the stock BEAM Rustler oracle; it no longer builds a DREAM port. Linked Rust callbacks execute through the shim after their wrapper commits
+`load_nif/2`. The general C NIF ABI and dynamic NIF libraries are not supported.
 
 Native crates run in the same process and address space as the VM. Treat their
 entire Cargo dependency graph as trusted code. Assembly does not sandbox them.
@@ -631,15 +631,15 @@ instead.
 For a Rustler assembly, `./build/bin/my_app inspect
 rustler-compatibility` correlates that manifest choice with the generated
 Rustler module, NIF, scheduling, cost, and automatic resource inventory linked
-into the exact executable. This inventory does not imply those callbacks can
-execute under C1. The
+into the exact executable. This inventory describes linked declarations; dispatch still requires the
+exact module version to complete its load transaction. The
 [report reference](../rustler-compatibility-report.md) explains its
 limits.
 
 ## Current limitations
 
-- Selected C1 executes BEAM applications but does not yet register linked
-  BEAM-callable Rust entries or execute generated native code.
+- Generated BEAM-native machine code remains an internal capability. Linked
+  Rust callbacks use the ordinary interpreter and scheduler boundary.
 - DREAM's crates and release binaries are not published yet, so assembly starts
   from a source-built distribution executable carrying the compilation bundle.
 - Pinned rebar3 and Gleam releases have checked acquisition and offline cache

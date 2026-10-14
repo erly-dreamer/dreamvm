@@ -2,10 +2,11 @@
 
 DREAM's Rustler shim models the common resource pattern: allocate shared Rust
 state in a NIF, return an opaque handle to BEAM code, and accept that handle
-in later calls. Selected C1 resource codec tests cover exact owner identity;
-BEAM-started Rustler registration awaits a selected resident binding. The
-[ported-NIF directory](../../../examples/ported-nif/) remains a stock BEAM
-Rustler oracle for that future integration.
+in later calls. Linked normal and dirty Rustler callbacks can allocate, return, and accept
+resources after their wrapper commits `load_nif/2`. The external linked consumer
+checks exact resource identity through that boundary. The
+[ported-NIF directory](../../../examples/ported-nif/) remains a broader stock
+BEAM Rustler oracle.
 
 ## Start with a counter
 

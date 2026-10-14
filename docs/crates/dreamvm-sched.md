@@ -1,5 +1,10 @@
 # dreamvm-sched
 
+Code-service publication accepts a loaded wrapper without a native binding.
+The wrapper's bytecode remains callable; native callback admission separately
+requires the exact loaded generation. A link-time declaration cannot turn a
+successful ordinary code load into a post-commit framework error.
+
 System-monitor events borrow the current-home host-effect sender already
 captured by the original active resident drive. Emission activates the
 original ingress flag before enqueue. Ordinary slots construct no second

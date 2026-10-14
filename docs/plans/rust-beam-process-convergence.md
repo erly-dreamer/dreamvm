@@ -22,10 +22,10 @@ Native-only processes allocate no placeholder BEAM task or full register bank.
 ## Starting point and reusable work
 
 Current production still uses transient helpers for native apply and value
-channels for async, thread, and hosted service messages. Application-authored
-BEAM-callable Rust functions and Rustler registration are also unavailable;
-built-in compiled Rust services and bounded generated BEAM execution do not
-restore that public callback surface. Current C1/C3 owners
+channels for async, thread, and hosted service messages. Linked application-authored Rust functions and normal/dirty Rustler callbacks
+already execute through the selected provider and module-load owners. Their
+external consumer covers wrapper activation, exceptions, resource identity,
+reload rejection, and independent VM activation. Current C1/C3 owners
 already provide ingress, exact roots, resident leases, canonical detached
 values, and bounded mailbox-detach progress. Selected interpreter fun routes
 already have callable-generation rules. Reuse these consumers and their
@@ -88,11 +88,8 @@ mutation. Keep Node access distinct from caller identity.
 
 ### Application Rust functions and compatible NIFs
 
-Restore a linked application's #[bif] registration, wrapper activation, and
-callback dispatch under current C1 values and C3 execution ownership. Inspect
-and reuse the actual declaration, module-load, and callback owners first;
-current public unavailability does not mean every underlying mechanism is
-absent. Use the existing lexical NativeCall/BifArgs boundary and destination-owned output,
+Reuse the linked application's `#[bif]` registration, wrapper activation,
+and callback dispatch under current C1 values and C3 execution ownership. Use the existing lexical NativeCall/BifArgs boundary and destination-owned output,
 contained panic, exact declaring crate/module/VM/generation, and normal or dirty
 scheduling. Link-time declarations are not loaded-module dispatch authority.
 

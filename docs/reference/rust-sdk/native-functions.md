@@ -1,14 +1,18 @@
 # Write Rust functions that BEAM code can call
 
-`#[bif]` and the Rustler shim define Rust callback surfaces for BEAM
-code. The runtime provides scoped value and resource codecs. BEAM-started
-Rust function registration and application callback dispatch are currently
-unavailable. The declaration and codec examples below describe their source
-surface; they are not an active assembled-application workflow. Runtime-installed
-Rust process factories are a separate available path. Use DREAM-native for new
-DREAM-specific code. Choose
+`#[bif]` and the Rustler shim let BEAM code call Rust functions linked into
+the application executable. The runtime provides scoped value and resource
+codecs, destination-owned results, and panic containment. Rustler wrappers
+activate their callbacks through `load_nif/2` for each loaded module version.
+Runtime-installed Rust process factories are a separate path. Use DREAM-native
+for new DREAM-specific code. Choose
 Rustler compatibility when keeping the source runnable on standard Erlang/OTP
 is a concrete requirement.
+
+The available authoring boundary is a synchronous lexical `NativeCall` callback
+or a supported Rustler normal/dirty callback. General process-aware Rust
+callback reentry into BEAM as the same pid remains unfinished. A callback cannot
+retain a process heap borrow or suspend it across a BEAM child call.
 
 | Door | Start here when | Rust dependency |
 | --- | --- | --- |
@@ -31,9 +35,12 @@ one-minute rule, runtime guarantees, trust boundary, and migration steps.
 
 The [ported-NIF directory](../../../examples/ported-nif/) retains an unchanged
 Elixir wrapper and Rustler source as a stock OTP oracle. It is no longer a
-DREAM assembly example. Selected `dreamvm-nif` tests cover typed resource
-encoding and decoding, and `dreamvm-test` runs a real BEAM resource echo
-fixture to check exact owner identity. See the
+DREAM assembly example. The external linked-Rustler consumer loads a committed BEAM wrapper through
+the public VM builder and checks normal callbacks, exceptions, dirty CPU and
+I/O resource calls, repeated-load rejection, and independent VM activation.
+Selected `dreamvm-nif` tests cover typed resource encoding and decoding, and
+`dreamvm-test` runs a real BEAM resource echo fixture to check exact owner
+identity. See the
 [Rust boundary evidence](acceptance.md#rust-boundary-evidence) for the active
 integration scope.
 

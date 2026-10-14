@@ -3,10 +3,13 @@
 ## Current boundary
 
 The high-level Rustler 0.37.4 profile has earlier unchanged-source stock
-Rustler/DREAM certification. Current C1 codecs and declarations do not restore
-application registration or end-to-end callback dispatch. The
-[public availability boundary](../reference/rust-sdk/native-functions.md) stays
-explicit until that consumer is activated. Exact intended APIs, caveats, and
+Rustler/DREAM certification. Linked application callbacks execute through current module-load and
+normal/dirty owners. An external Rustler-only consumer uses the public VM
+builder to load a real wrapper and checks return, exceptions, dirty CPU/I/O
+resource identity, repeated-load rejection, and VM isolation against the same
+source on stock Rustler 0.37.4 and pinned OTP. The
+[public native-function reference](../reference/rust-sdk/native-functions.md)
+describes that available surface. Exact intended APIs, caveats, and
 declines remain in the [shim ledger](rustler-shim-ledger.md). This plan restores
 and protects that compatibility contract while
 [shared runtime delivery](runtime-architecture-ceiling-removal.md) changes
@@ -22,10 +25,9 @@ without its own source and oracle qualification.
 
 Use the shared Rust-function registration and callback work in the
 [interop plan](rust-beam-process-convergence.md#application-rust-functions-and-compatible-nifs).
-Restore an unchanged-source compatible function and a resource through a real
-BEAM wrapper, committed module load, normal/dirty invocation, and return or
-exception. Reuse the stock OTP oracle but requalify the changed C1 ownership and
-scheduler boundary. Codec unit tests and the old owning-term program do not
+Extend the existing unchanged-source linked function and resource consumer
+through remaining generation, resource-terminal, and lifecycle cases. Reuse
+the stock OTP oracle to qualify the changed C1 ownership and scheduler boundary. Codec unit tests and the old owning-term program do not
 qualify that activation.
 
 Linked Rust callbacks do not require broad JIT/AOT coverage. General callback

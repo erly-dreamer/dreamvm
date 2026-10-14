@@ -4,8 +4,8 @@ DREAM runs compiled BEAM code under a Rust VM. The selected runtime supports
 Erlang and Elixir application execution, code loading, distribution, and
 Phoenix's BEAM-side stack. It also gives Rust applications typed ways to call
 BEAM functions. BEAM callers can start runtime-installed compiled Rust service
-factories; see [Use Erlang and Rust](erlang-with-rust.md). BEAM-callable Rust
-function registration remains unavailable.
+factories; see [Use Erlang and Rust](erlang-with-rust.md). Link application Rust functions with `#[bif]` or the supported Rustler shim;
+see [Call Rust from BEAM code](calling-rust-from-beam.md).
 
 ## What stays familiar
 
@@ -31,10 +31,11 @@ needs pids, mailboxes, links, monitors, or supervision can use
 [native counter](../../examples/native-counter/) and
 [native supervision](../../examples/native-supervision/).
 
-`#[bif]` and the Rustler shim retain selected codecs, including exact resource
-ownership. They do not yet make a linked Rust function callable from BEAM.
-The [native function guide](native-functions.md) describes that boundary and
-the current test evidence. The [ported-NIF directory](../../examples/ported-nif/)
+`#[bif]` and the supported Rustler shim make linked lexical Rust functions
+callable from BEAM with selected codecs and exact resource ownership.
+General process-aware callback reentry remains unfinished. The
+[native function guide](native-functions.md) describes the available boundary
+and current test evidence. The [ported-NIF directory](../../examples/ported-nif/)
 is an OTP oracle for a future selected port.
 
 ## Test compatibility

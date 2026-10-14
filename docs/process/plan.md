@@ -52,9 +52,10 @@ missing behavior, while the [public gap register](../reference/otp-parity-gaps.m
 records observable deviations. Runtime changes retain independent interpreter
 and OTP controls.
 
-Application Rust-function and Rustler registration remain unavailable in the
-current C1 product. Restore them through a real linked callback consumer beside
-interpreted same-pid apply. The earlier certified
+Linked application Rust functions and normal/dirty Rustler callbacks execute
+through the selected runtime. The external linked consumer covers real wrapper
+activation, exceptions, resource identity, reload rejection, and VM isolation.
+Include those callbacks beside interpreted same-pid apply. The earlier certified
 [Rustler profile](../plans/rustler-compatibility.md) defines the compatibility
 target, not current runtime activation. Preserve exact VM, resource, callback,
 dirty-body, and generation contracts. Profile facts remain in the

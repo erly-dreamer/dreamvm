@@ -52,9 +52,9 @@ the matching SDK sources under `.dreamvm/source`.
 The default `beam` feature includes `native-processes`, so Cargo feature
 unification can add BEAM support without removing the Rust process APIs.
 Runtime-installed compiled Rust process factories support
-`dreamvm:spawn_native/2,3`. BEAM-callable Rust function, BIF, and Rustler
-registration remain unavailable; the Rust-only process model remains
-available.
+`dreamvm:spawn_native/2,3`. Linked `#[bif]` functions and supported Rustler callbacks let BEAM code call
+application Rust functions. Rustler wrappers activate those callbacks during
+module load.
 
 The feature set controls what is compiled into the binary. It does not decide
 what a particular VM loads. A Rust-only build has no BEAM engine. In a
@@ -145,9 +145,8 @@ For mixed Rust and BEAM applications:
 
 For extensions and tests:
 
-- [Native functions](native-functions.md) explains the selected codec and
-  scheduling contracts for the currently unavailable BEAM-callable Rust
-  function registration surface.
+- [Native functions](native-functions.md) explains authoring, codecs, module activation, and
+  scheduling for BEAM-callable Rust functions.
 - [Ported NIF](../../../examples/ported-nif) retains a stock OTP Rustler oracle
   for a future selected runtime port.
 - [Testing from Rust](../../guides/testing-from-rust.md) and

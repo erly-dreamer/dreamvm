@@ -22,12 +22,11 @@ the most people, so check them against your plans first.
    implementation or a curated Rust backend. Crypto, password hashing, JSON,
    regex, zlib, and zstd already have first-party surfaces. See
    [Native extension compatibility](#native-extension-compatibility).
-3. **BEAM-callable Rust function and Rustler registration remain unavailable.**
-   The `#[bif]` and Rustler shim codecs have focused tests, but application
-   callback registration and dispatch remain unavailable. Runtime-installed compiled Rust process
-   factories support `dreamvm:spawn_native/2,3`; see
-   [Use Erlang and Rust](../guides/erlang-with-rust.md).
-   See [Native extension compatibility](#native-extension-compatibility).
+3. **General same-pid Rust callback reentry remains unfinished.** Linked
+   lexical `#[bif]` functions and supported Rustler normal/dirty callbacks can
+   be called from BEAM. They cannot retain a process heap borrow or suspend it
+   across a BEAM child call. See
+   [Call Rust from BEAM code](../guides/calling-rust-from-beam.md).
 4. **`native-processes` builds drop most of the BEAM surface.** Turning off the
    default features to get a Rust-only runtime also removes ETS, ports,
    distribution, code loading, and bytecode execution. Budget for that before
@@ -125,11 +124,14 @@ Common native packages require a DREAM-native implementation or curated Rust/C
 backend. Crypto, password hashing, JSON, regex, zlib, and zstd have first-party
 surfaces, but that does not imply arbitrary third-party NIF binaries can load.
 
-The selected C1 runtime does not register linked application Rust callbacks,
-including DREAM-native `#[bif]` entries and Rustler shim NIFs. Its selected
-resource and term codec tests do not establish end-to-end native deployment.
-The [ported-NIF directory](../../examples/ported-nif/) retains only the stock
-OTP Rustler oracle for a future selected port.
+Linked lexical `#[bif]` functions and supported Rustler normal/dirty callbacks
+execute through the selected runtime. The external consumer loads a real
+wrapper through the public VM builder and checks return, exceptions, resource
+identity, reload rejection, and independent VM activation. General process-aware
+Rust callback reentry remains unfinished. The
+[ported-NIF directory](../../examples/ported-nif/) retains a broader stock OTP
+Rustler oracle; see [Native functions](rust-sdk/native-functions.md) for the
+supported callback boundary.
 
 ## Rust interoperability
 

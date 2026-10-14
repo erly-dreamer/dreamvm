@@ -4,14 +4,19 @@ Layer: exempt (compile-time compatibility shim, package name `rustler`; see ADR 
 
 ## Current activation boundary
 
-The source profile and earlier certification below describe the intended
-compatibility surface. Application registration and linked Rustler callback
-execution are unavailable in the current C1 product; codec and declaration
-tests do not establish an active application workflow. The
-[restoration plan](../plans/rustler-compatibility.md) and
+Linked callbacks use the selected module-load and normal/dirty invocation
+owners. The external `linked-rustler` consumer loads a real wrapper through
+`code:load_binary` and `on_load` using the public VM builder. It covers return,
+exception, panic containment, dirty CPU/I/O resource identity, reload rejection,
+and independent VM activation. Local NIF markers execute their original BEAM
+fallback until that exact generation owns loaded resources. External calls
+select committed current code; local markers retain their own generation.
+
+The earlier broad certification remains historical evidence. The
+[compatibility plan](../plans/rustler-compatibility.md) owns remaining
+lifecycle qualification, and the
 [public native-function reference](../reference/rust-sdk/native-functions.md)
-own that distinction. Historical callback/resource proofs must be requalified
-through the restored selected-runtime consumer before activation.
+describes the available callback surface.
 
 ## Purpose
 

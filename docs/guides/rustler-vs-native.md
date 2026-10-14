@@ -1,9 +1,10 @@
 # Choose Rustler or DREAM-native Rust
 
-This is a source and API choice for a future selected native integration. The
-C1 runtime does not yet register linked BEAM-callable Rust entries or execute
-generated native code. Its focused tests cover the selected codecs and exact
-resource ownership; see [Native functions](native-functions.md).
+Use DREAM-native lexical callbacks for new DREAM-specific Rust functions.
+Use the supported Rustler shim when the same source must also run on standard
+Erlang/OTP. Both paths register functions linked into the application executable;
+Rustler wrappers activate callbacks through their exact module load transaction.
+See [Native functions](native-functions.md).
 
 | Need | Choose | Reason |
 | --- | --- | --- |
@@ -18,8 +19,7 @@ unsafe memory corruption or a process-global failure. Use an OS process when
 that isolation is required.
 
 The [ported-NIF directory](../../examples/ported-nif/) retains stock OTP
-Rustler source and a corpus. It is the reference input for a future selected
-runtime port. The
+Rustler source and a corpus. It is an independent reference input for compatible callback qualification. The
 [Rustler compatibility report](../reference/rustler-compatibility-report.md)
 lists the supported API subset; the
 [native function reference](../reference/rust-sdk/native-functions.md) gives
