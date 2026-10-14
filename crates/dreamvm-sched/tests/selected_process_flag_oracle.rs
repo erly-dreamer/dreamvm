@@ -126,12 +126,24 @@ impl Value {
     }
 
     fn map(fields: impl IntoIterator<Item = (&'static str, Self)>) -> Self {
-        Self::Map(
+        Self::atom_map(
             fields
                 .into_iter()
                 .map(|(key, value)| (Self::atom(key), value))
                 .collect(),
         )
+    }
+
+    fn atom_map(mut fields: Vec<(Self, Self)>) -> Self {
+        assert!(fields.iter().all(|(key, _)| matches!(key, Self::Atom(_))));
+        fields.sort_unstable_by(|(left, _), (right, _)| {
+            let (Self::Atom(left), Self::Atom(right)) = (left, right) else {
+                unreachable!("validated policy atom keys");
+            };
+            left.cmp(right)
+        });
+        assert!(fields.windows(2).all(|rows| rows[0].0 != rows[1].0));
+        Self::Map(fields)
     }
 }
 
@@ -198,7 +210,7 @@ fn decode_token(tokens: &mut impl Iterator<Item = Token>) -> Value {
             Value::Cons(Box::new(head), Box::new(tail))
         }
         Token::BeginMap(pair_count) => {
-            let value = Value::Map(
+            let value = Value::atom_map(
                 (0..pair_count)
                     .map(|_| (decode_token(tokens), decode_token(tokens)))
                     .collect(),

@@ -6,6 +6,9 @@
 //! the full CallExt + CallExtOnly dispatch path, not the function in
 //! isolation). Skips cleanly when the `mise`-pinned OTP `erlc` is absent.
 
+#[path = "support/atom_key_maps.rs"]
+mod atom_key_maps;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -2703,7 +2706,24 @@ fn system_flag_error_logger_rejection_matches_pinned_otp() {
     let Term::Binary(dream) = &value else {
         panic!("expected error_logger ETF binary, got {value:?}");
     };
-    assert_eq!(dream, oracle.as_slice());
+    let order_error_maps = |bytes: &[u8]| {
+        let mut result = erly_etf::decode_with_prefix(bytes).expect("complete error_logger ETF");
+        let Term::List { elements, tail } = &mut result else {
+            panic!("error_logger rows must be a list");
+        };
+        assert_eq!(tail.as_ref(), &Term::Nil);
+        for row in elements {
+            let Term::Tuple(fields) = row else {
+                panic!("error_logger row must be a tuple");
+            };
+            let [_, _, _, _, Term::Map(info)] = fields.as_mut_slice() else {
+                panic!("error_logger row must retain value, class, reason, args and error_info");
+            };
+            atom_key_maps::order_atom_key_pairs(info);
+        }
+        result
+    };
+    assert_eq!(order_error_maps(dream), order_error_maps(&oracle));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

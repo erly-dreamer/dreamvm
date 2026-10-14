@@ -116,3 +116,9 @@ roles and prepared build plan remain intact; custody supplies no process scope
 or destination authority. Recipe cohorts preadmit forward and inverse vectors
 before withdrawal or heap receipt consumption. Source rollback restores the
 same original empty vector allocation and exact recipe order without allocation.
+
+Callback map materialization publishes the receiving VM's canonical atom-rank
+layout. Portable callback documents may use lexical atom-name order; diagnostic
+map child ordinals after materialization follow the receiving registry. Tests
+check exact key/value association and receiving ranks rather than assuming those
+two orders coincide.

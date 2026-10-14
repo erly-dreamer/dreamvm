@@ -6655,3 +6655,10 @@ without a retired continuation. Cold entry restores before forwarding.
 Post-restoration retirement contains destructor incidents through the
 original slot incident; the protocol failure otherwise retains its existing
 terminal policy. Integer protocol failures carry no displaced result.
+
+The selected BIF error-frame and heap-policy oracles compare map associations,
+not atom registration order or ETF map-pair sequence. OTP's `MAP_EXT` format
+requires interleaved key/value pairs and forbids duplicate keys, but does not
+assign a pair order. The test-only atom-key map helper validates unique atom
+keys before sorting for structural comparison. Error class, reason, argument
+and numeric representation remain exact; runtime map production is unchanged.

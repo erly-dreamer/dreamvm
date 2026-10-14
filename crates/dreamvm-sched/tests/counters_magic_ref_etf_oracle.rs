@@ -7,6 +7,9 @@
 //! permits same-home progress, and preserves one live counters allocation
 //! across physical scheduler owners.
 
+#[path = "support/atom_key_maps.rs"]
+mod atom_key_maps;
+
 use std::process::Command;
 use std::sync::Arc;
 
@@ -358,20 +361,7 @@ fn ordered_error_info(mut result: EtfTerm) -> EtfTerm {
         let [_, _, _, EtfTerm::Map(info)] = frame.as_mut_slice() else {
             panic!("normalized frame must contain module, function, arity and error_info");
         };
-        assert!(
-            info.iter().all(|(key, _)| matches!(key, EtfTerm::Atom(_))),
-            "error_info must have atom keys"
-        );
-        info.sort_unstable_by(|(left, _), (right, _)| {
-            let (EtfTerm::Atom(left), EtfTerm::Atom(right)) = (left, right) else {
-                unreachable!("validated atom keys");
-            };
-            left.cmp(right)
-        });
-        assert!(
-            info.windows(2).all(|pairs| pairs[0].0 != pairs[1].0),
-            "error_info must have unique keys"
-        );
+        atom_key_maps::order_atom_key_pairs(info);
     }
     result
 }

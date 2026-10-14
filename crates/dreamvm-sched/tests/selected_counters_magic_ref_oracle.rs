@@ -6,6 +6,9 @@
 
 #![cfg(feature = "test-observability")]
 
+#[path = "support/atom_key_maps.rs"]
+mod atom_key_maps;
+
 use std::collections::HashMap;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
@@ -439,7 +442,7 @@ fn badoption_exception_retries_without_body_or_cost_replay() {
     assert_eq!(first.1, [1, 0, 0, 0, 0, 0]);
     assert_eq!(first.2, 0, "invalid options construct no allocation");
 
-    let result = scenario.drive_until_exit(&pid);
+    let result = ordered_error_frame(scenario.drive_until_exit(&pid));
     let EtfTerm::Tuple(fields) = &result else {
         panic!("expected caught BadOption tuple, found {result:?}");
     };
@@ -605,6 +608,38 @@ fn all_six_counters_mfas_match_pinned_otp_locally() {
     );
 }
 
+fn ordered_error_frame(mut error: EtfTerm) -> EtfTerm {
+    let EtfTerm::Tuple(fields) = &mut error else {
+        panic!("error must be a tuple");
+    };
+    let [_, _, EtfTerm::Tuple(frame)] = fields.as_mut_slice() else {
+        panic!("error must contain class, reason and frame");
+    };
+    let [_, _, _, EtfTerm::List { elements, tail }] = frame.as_mut_slice() else {
+        panic!("frame must contain module, function, args and metadata");
+    };
+    assert_eq!(tail.as_ref(), &EtfTerm::Nil);
+    let [EtfTerm::Tuple(info)] = elements.as_mut_slice() else {
+        panic!("frame must retain error_info");
+    };
+    let [tag, EtfTerm::Map(pairs)] = info.as_mut_slice() else {
+        panic!("error_info must contain a map");
+    };
+    assert_eq!(*tag, atom("error_info"));
+    atom_key_maps::order_atom_key_pairs(pairs);
+    error
+}
+
+fn ordered_error_frames(mut result: EtfTerm) -> EtfTerm {
+    let EtfTerm::Tuple(errors) = &mut result else {
+        panic!("error rows must be a tuple");
+    };
+    for error in errors {
+        *error = ordered_error_frame(std::mem::replace(error, EtfTerm::Nil));
+    }
+    result
+}
+
 #[test]
 fn every_counters_error_frame_matches_pinned_otp() {
     let Some(otp) = run_pinned_otp("errors") else {
@@ -615,7 +650,8 @@ fn every_counters_error_frame_matches_pinned_otp() {
     let pid = scenario.spawn("errors", vec![]);
     let dream = scenario.drive_until_exit(&pid);
     assert_eq!(
-        dream, otp,
+        ordered_error_frames(dream.clone()),
+        ordered_error_frames(otp),
         "reason, original args, and error_info match OTP"
     );
 

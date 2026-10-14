@@ -4678,14 +4678,23 @@ mod tests {
         let (_source, document) = project_document(OwnedTermDocumentSession::new(source));
         let root = document.root();
         assert_eq!(document.map_pair_count(root), Some(2));
-        assert_eq!(
-            document.atom_name(document.child_at(root, 0).expect("first key")),
-            Some("alpha")
-        );
-        assert_eq!(
-            document.atom_name(document.child_at(root, 2).expect("second key")),
-            Some("zeta")
-        );
+        // Resident flat maps use the receiving registry's atom ranks. The
+        // portable callback document's lexical key order is not that layout.
+        let mut expected = [
+            (atom_registry::intern_atom(&Atom::known("alpha")), 2),
+            (atom_registry::intern_atom(&Atom::known("zeta")), 1),
+        ];
+        expected.sort_unstable_by_key(|(key, _)| key.index());
+        for (ordinal, (key, value)) in expected.iter().enumerate() {
+            assert_eq!(
+                document.atom_name(document.child_at(root, ordinal * 2).expect("map key")),
+                Some(key.atom().as_str()),
+            );
+            assert!(matches!(
+                document.kind(document.child_at(root, ordinal * 2 + 1).expect("map value")),
+                Some(NifLoadTermNodeKind::Small(actual)) if actual == value,
+            ));
+        }
     }
 
     #[test]
