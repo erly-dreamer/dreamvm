@@ -3229,10 +3229,6 @@ pub(crate) fn vm_clock_observation() -> Result<dreamvm_timer::ClockObservation, 
         .ok_or(ExceptionSpec::RustPanic)
 }
 
-fn vm_clock_offset() -> Result<i64, ExceptionSpec> {
-    dreamvm_timer::current_vm_clock_offset().ok_or(ExceptionSpec::RustPanic)
-}
-
 /// Current monotonic time in nanoseconds: nanoseconds elapsed since the VM
 /// time epoch. Strictly non-decreasing across calls because it is backed by
 /// [`std::time::Instant`].
@@ -3973,7 +3969,11 @@ pub fn bif_time_offset_0_selected<'call>(
     call: &mut NativeCall<'call>,
     args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_clock_sample(call, args, vm_clock_offset())
+    selected_clock_sample(
+        call,
+        args,
+        vm_clock_observation().map(|clock| clock.offset_ns),
+    )
 }
 
 /// `erlang:time_offset/1` -- time offset in the given unit.
@@ -3989,7 +3989,7 @@ pub fn bif_time_offset_1_selected<'call>(
     call: &mut NativeCall<'call>,
     _args: BifArgs<'call>,
 ) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    selected_clock_seed(call, vm_clock_offset())
+    selected_clock_seed(call, vm_clock_observation().map(|clock| clock.offset_ns))
 }
 
 #[dreamvm_bif_macro::bif(module = "erlang", name = "unique_integer", arity = 0, cost = 1)]

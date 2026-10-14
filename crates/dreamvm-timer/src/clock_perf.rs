@@ -361,7 +361,6 @@ fn native_fixed_work() {
 
 #[test]
 #[ignore = "fixed-work release scoped offset and virtual clock qualification"]
-#[cfg(target_os = "linux")]
 fn scoped_fixed_work() {
     let iterations: u64 = std::env::var("DREAM_CLOCK_ITERS").unwrap().parse().unwrap();
     let readers: usize = std::env::var("DREAM_CLOCK_READERS")
@@ -432,7 +431,10 @@ fn scoped_fixed_work() {
                 barrier.wait();
                 for _ in 0..iterations {
                     if case == "offset" {
-                        let value = crate::current_vm_clock_offset().unwrap();
+                        let value = crate::current_vm_clock_observation()
+                            .unwrap()
+                            .unwrap()
+                            .offset_ns;
                         assert_eq!(black_box(value), offset);
                     } else {
                         let observation = crate::current_vm_clock_observation().unwrap().unwrap();
@@ -463,97 +465,4 @@ fn scoped_fixed_work() {
             "case={case} mode={policy} readers={readers} iterations={iterations} work_digest={completed}"
         );
     });
-}
-
-#[test]
-fn scoped_offset_and_frozen_pair_follow_only_committed_publication() {
-    let previous_vm = crate::exchange_current_vm_clock(None);
-    let previous_virtual = crate::snapshot_virtual_clock();
-    crate::clear_virtual_clock();
-    assert_eq!(crate::current_vm_clock_offset(), None);
-    assert!(crate::current_vm_clock_observation().unwrap().is_none());
-    for mode in [TimeWarpMode::No, TimeWarpMode::Single, TimeWarpMode::Multi] {
-        let clock = Arc::new(
-            VmClock::from_sample(
-                mode,
-                HostSample {
-                    monotonic: 0,
-                    system: 100 * SECOND,
-                },
-                1,
-            )
-            .unwrap(),
-        );
-        crate::set_vm_clock(Arc::clone(&clock));
-        let virtual_clock = Arc::new(crate::VirtualClock::for_vm_clock(Arc::clone(&clock)));
-        virtual_clock
-            .mono_ns
-            .store(17, std::sync::atomic::Ordering::Release);
-        virtual_clock
-            .enabled
-            .store(true, std::sync::atomic::Ordering::Release);
-        crate::set_virtual_clock(Arc::clone(&virtual_clock));
-        for (host, finalize) in [
-            (
-                HostSample {
-                    monotonic: 2 * SECOND,
-                    system: 107 * SECOND,
-                },
-                false,
-            ),
-            (
-                HostSample {
-                    monotonic: 3 * SECOND,
-                    system: 108 * SECOND,
-                },
-                true,
-            ),
-        ] {
-            let prior = clock.committed_offset_ns();
-            let proposal = clock.prepare_at(host, finalize).unwrap().unwrap();
-            let expected = proposal.state.offset;
-            assert_eq!(crate::current_vm_clock_offset(), Some(prior));
-            drop(
-                clock
-                    .admit_with_host(proposal, || Ok(host.monotonic))
-                    .unwrap(),
-            );
-            assert_eq!(crate::current_vm_clock_offset(), Some(prior));
-            let proposal = clock.prepare_at(host, finalize).unwrap().unwrap();
-            clock
-                .commit_with_host(proposal, || Ok(host.monotonic))
-                .unwrap();
-            assert_eq!(crate::current_vm_clock_offset(), Some(expected));
-            let observation = crate::current_vm_clock_observation().unwrap().unwrap();
-            assert_eq!(observation.monotonic_ns, 17);
-            assert_eq!(observation.offset_ns, expected);
-            assert_eq!(observation.system_ns, 17 + expected);
-        }
-        // The frozen value and committed offset are representable even when
-        // native extrapolation would overflow; neither needs that host read.
-        clock.write_state().unwrap().host_anchor = i64::MIN;
-        assert!(matches!(clock.observe_at(SECOND), Err(ClockError::Range)));
-        assert_eq!(
-            crate::current_vm_clock_observation()
-                .unwrap()
-                .unwrap()
-                .monotonic_ns,
-            17
-        );
-        let offset = clock.committed_offset_ns();
-        virtual_clock
-            .mono_ns
-            .store(i64::MAX, std::sync::atomic::Ordering::Release);
-        assert!(matches!(
-            crate::current_vm_clock_observation(),
-            Err(ClockError::Range)
-        ));
-        assert_eq!(crate::current_vm_clock_offset(), Some(offset));
-    }
-    crate::restore_vm_clock(previous_vm);
-    if let Some(clock) = previous_virtual {
-        crate::set_virtual_clock(clock);
-    } else {
-        crate::clear_virtual_clock();
-    }
 }

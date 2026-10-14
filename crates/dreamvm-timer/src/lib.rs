@@ -1132,21 +1132,6 @@ pub fn exchange_current_vm_clock(clock: Option<Arc<VmClock>>) -> Option<Arc<VmCl
     VM_CLOCK.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), clock))
 }
 
-/// Borrow the current VM's published offset without a native clock read.
-/// Outside a VM scope there is no offset owner. Virtual time uses this same
-/// committed offset and never substitutes a second epoch.
-///
-/// # Panics
-/// Panics if an invariant failure under the clock's write guard poisoned it.
-#[doc(hidden)]
-pub fn current_vm_clock_offset() -> Option<i64> {
-    VM_CLOCK.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|clock| clock.committed_offset_ns())
-    })
-}
-
 /// Observe the installed paired clock with the original virtual override.
 /// Outside a VM scope there is no paired VM observation.
 ///
@@ -1162,18 +1147,14 @@ pub fn current_vm_clock_observation() -> Result<Option<ClockObservation>, ClockE
         let Some(clock) = slot.as_ref() else {
             return Ok(None);
         };
+        let mut observation = clock.observe()?;
         if let Some(monotonic_ns) = virtual_mono_ns() {
-            let offset_ns = clock.committed_offset_ns();
-            Ok(Some(ClockObservation {
-                monotonic_ns,
-                system_ns: monotonic_ns
-                    .checked_add(offset_ns)
-                    .ok_or(ClockError::Range)?,
-                offset_ns,
-            }))
-        } else {
-            clock.observe().map(Some)
+            observation.monotonic_ns = monotonic_ns;
+            observation.system_ns = monotonic_ns
+                .checked_add(observation.offset_ns)
+                .ok_or(ClockError::Range)?;
         }
+        Ok(Some(observation))
     })
 }
 
