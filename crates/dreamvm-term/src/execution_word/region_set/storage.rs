@@ -46204,7 +46204,35 @@ impl RegionSetOwner {
             identity,
             complete_root_count,
             complete_roots,
-            pins,
+            &pins,
+        )?;
+        drop(pins);
+        finish_exact_box(combined, combined_len)
+            .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)
+    }
+
+    /// Consume one transaction-local pin after a complete root inventory.
+    ///
+    /// This has the same ordered scratch and validation contract as
+    /// [`Self::combine_complete_roots_and_pins`], without a temporary pin vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first foreign, stale, root-count or exact-capacity rejection
+    /// before heap mutation.
+    #[doc(hidden)]
+    pub fn combine_complete_roots_and_pin(
+        &self,
+        identity: &RegionRootScanIdentity,
+        complete_root_count: usize,
+        complete_roots: impl Iterator<Item = ExecutionWord>,
+        pin: RegionSetPinnedTerm,
+    ) -> Result<Box<[ExecutionWord]>, RegionSetPinnedTermBatchRejection> {
+        let (combined, combined_len) = self.prepare_complete_roots_and_pins::<Vec<ExecutionWord>>(
+            identity,
+            complete_root_count,
+            complete_roots,
+            &[pin],
         )?;
         finish_exact_box(combined, combined_len)
             .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)
@@ -46230,8 +46258,9 @@ impl RegionSetOwner {
                 identity,
                 complete_root_count,
                 complete_roots,
-                pins,
+                &pins,
             )?;
+        drop(pins);
         finish_exact_build_box(combined, combined_len)
             .map(RegionSetPinnedRootScratch)
             .map_err(|_| RegionSetPinnedTermBatchRejection::Allocation)
@@ -46242,7 +46271,7 @@ impl RegionSetOwner {
         identity: &RegionRootScanIdentity,
         complete_root_count: usize,
         complete_roots: impl Iterator<Item = ExecutionWord>,
-        pins: Vec<RegionSetPinnedTerm>,
+        pins: &[RegionSetPinnedTerm],
     ) -> Result<(Buffer, usize), RegionSetPinnedTermBatchRejection> {
         self.validate_pinned_terms(identity, pins.iter())?;
         let combined_len = complete_root_count
@@ -46264,7 +46293,7 @@ impl RegionSetOwner {
                 },
             );
         }
-        combined.extend(pins.into_iter().map(|pin| pin.word));
+        combined.extend(pins.iter().map(|pin| pin.word));
         Ok((combined, combined_len))
     }
 
@@ -94200,11 +94229,11 @@ mod tests {
             .unwrap();
         let current_identity = owner.root_scan_identity(&domain.lease).unwrap();
         assert!(matches!(
-            owner.combine_complete_roots_and_pins(
+            owner.combine_complete_roots_and_pin(
                 &current_identity,
                 1,
                 [commit.exported_root].into_iter(),
-                vec![stale_pin],
+                stale_pin,
             ),
             Err(RegionSetPinnedTermBatchRejection::Pin {
                 rejection: RegionSetPinnedTermRejection::ScopeEpochMismatch,
@@ -94718,6 +94747,58 @@ mod tests {
             ),
             Err(RegionSetPinnedTermBatchRejection::Allocation)
         ));
+        assert_eq!(owner_projection_state(&owner), before);
+        foreign.close();
+        owner.close();
+    }
+
+    #[test]
+    fn single_transaction_pin_preserves_validation_and_exact_scratch_contract() {
+        let domain = Domain::new();
+        let foreign_domain = Domain::new();
+        let owner = RegionSetOwner::build(&domain.lease, inhabited_input()).unwrap();
+        let foreign = RegionSetOwner::build_empty(&foreign_domain.lease).unwrap();
+        let identity = owner.root_scan_identity(&domain.lease).unwrap();
+        let before = owner_projection_state(&owner);
+        let foreign_pin = foreign
+            .with_owner_term_ref(nil_word(), |value| value.pin().unwrap())
+            .unwrap();
+        arm_exact_box_overcapacity_fault();
+        assert!(matches!(
+            owner.combine_complete_roots_and_pin(&identity, 0, core::iter::empty(), foreign_pin),
+            Err(RegionSetPinnedTermBatchRejection::Pin {
+                rejection: RegionSetPinnedTermRejection::ForeignDomain,
+                ..
+            })
+        ));
+        // The foreign refusal must leave the allocation fault armed.
+        let pin = owner
+            .with_owner_term_ref(nil_word(), |value| value.pin().unwrap())
+            .unwrap();
+        assert!(matches!(
+            owner.combine_complete_roots_and_pin(&identity, 0, core::iter::empty(), pin),
+            Err(RegionSetPinnedTermBatchRejection::Allocation)
+        ));
+        assert_eq!(owner_projection_state(&owner), before);
+        let pin = owner
+            .with_owner_term_ref(nil_word(), |value| value.pin().unwrap())
+            .unwrap();
+        assert!(matches!(
+            owner.combine_complete_roots_and_pin(&identity, 1, core::iter::empty(), pin),
+            Err(
+                RegionSetPinnedTermBatchRejection::CompleteRootCountMismatch {
+                    expected: 1,
+                    observed: 0
+                }
+            )
+        ));
+        let pin = owner
+            .with_owner_term_ref(nil_word(), |value| value.pin().unwrap())
+            .unwrap();
+        let combined = owner
+            .combine_complete_roots_and_pin(&identity, 1, [nil_word()].into_iter(), pin)
+            .unwrap();
+        assert_eq!(&*combined, &[nil_word(), nil_word()]);
         assert_eq!(owner_projection_state(&owner), before);
         foreign.close();
         owner.close();

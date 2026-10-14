@@ -574,6 +574,123 @@ mod active_writable_process_facade_tests {
 
     use super::*;
 
+    // Heaptrack observes allocations in the real facade, including populated
+    // owner admission, successful append and source-preserving refusal paths.
+    #[test]
+    #[ignore = "fixed-work allocation profiling"]
+    fn writable_pin_allocation_profile() {
+        let case = std::env::var("DREAM_GC_PIN_CASE").unwrap_or_else(|_| "fit".into());
+        let iterations = std::env::var("DREAM_GC_PIN_ITERS")
+            .map_or(100, |value| value.parse::<usize>().unwrap());
+        let vm = VmIdentityDomain::new();
+        let runtime = VmIdentityRuntimeOwner::new(vm);
+        let (_owner, lease) = runtime.claim_term_domain_owner().unwrap();
+        let mut digest = 0;
+        for _ in 0..iterations {
+            let mut heap = ProcessHeap::new_in_term_domain(&lease).unwrap();
+            let mut source = heap.with_term_scope(|scope| scope.nil());
+            let plan = PreparedTermBuildPlan::build(0, |builder, _roots| {
+                let active = builder.active_writable_binary(64)?;
+                let item = builder.small(7)?;
+                let mut list = builder.nil()?;
+                for _ in 0..16 {
+                    list = builder.cons(item, list)?;
+                }
+                let tuple = builder.tuple(&[active, list])?;
+                builder.select_result(tuple)
+            })
+            .unwrap();
+            heap.with_term_scope(|mut scope| {
+                let commit = scope
+                    .prepare_term_build(
+                        &lease,
+                        plan,
+                        TermBuildRootMap::from_complete_inventory_ordinals(0, Box::new([]))
+                            .unwrap(),
+                        |_atom| -> Result<AtomIndex, Infallible> { unreachable!() },
+                        |_admission| Ok::<_, Infallible>(Rootset::with_capacity(0)),
+                    )
+                    .unwrap()
+                    .build()
+                    .unwrap();
+                commit.into_parts().0.publish_into(&mut source);
+            });
+            if case == "pinned" {
+                let mut active = heap.with_term_scope(|scope| scope.nil());
+                heap.with_term_scope(|mut scope| {
+                    assert!(
+                        scope
+                            .project_tuple_element_into(source, 0, &mut active)
+                            .unwrap()
+                    );
+                });
+                assert!(
+                    heap.region_set
+                        .pin_writable_binary_for_match_context(active)
+                        .unwrap()
+                );
+            }
+            let pin = heap.with_term_scope(|mut scope| {
+                scope
+                    .with_term_ref(source, |tuple| {
+                        tuple
+                            .with_tuple_element(if case == "refuse" { 1 } else { 0 }, |field| {
+                                field.pin().unwrap()
+                            })
+                            .unwrap()
+                            .unwrap()
+                    })
+                    .unwrap()
+            });
+            let tail = OwnedBitstringBytes::try_from_vec(vec![0x5a], 8).unwrap();
+            let result = heap.with_term_scope(|mut scope| {
+                scope.try_active_writable_append(
+                    &lease,
+                    pin,
+                    tail,
+                    RegionSetWritableAppendMode::Checked,
+                )
+            });
+            match result {
+                Ok(Ok(commit)) => {
+                    assert_eq!(case, "fit");
+                    let (built, copied_bits, incident) = commit.into_parts();
+                    assert_eq!(copied_bits, 0);
+                    assert!(!incident);
+                    let mut output = heap.with_term_scope(|scope| scope.nil());
+                    built.publish_into(&mut output);
+                    heap.with_term_scope(|mut scope| {
+                        scope
+                            .with_term_ref(output, |value| {
+                                assert_eq!(value.as_binary_bytes().unwrap(), Some(vec![0x5a]))
+                            })
+                            .unwrap();
+                    });
+                    digest += 1;
+                }
+                Ok(Err(tail)) => {
+                    assert_eq!(case, "pinned");
+                    assert_eq!(tail.bit_len(), 8);
+                    digest += 2;
+                }
+                Err(failure) => {
+                    assert_eq!(case, "refuse");
+                    assert_eq!(failure.tail.bit_len(), 8);
+                    digest += 3;
+                }
+            }
+            heap.with_term_scope(|mut scope| {
+                scope
+                    .with_term_ref(source, |tuple| {
+                        assert_eq!(tuple.tuple_arity().unwrap(), Some(2));
+                    })
+                    .unwrap();
+            });
+            std::hint::black_box(heap);
+        }
+        println!("case={case} iterations={iterations} digest={digest}");
+    }
+
     #[test]
     fn preparation_retains_tail_and_install_failure_returns_it_before_retry() {
         let vm = VmIdentityDomain::new();
@@ -4727,21 +4844,11 @@ impl ProcessTermScope<'_> {
                 ));
             }
         };
-        let mut pins = Vec::new();
-        if pins.try_reserve_exact(1).is_err() {
-            return Err(reject(
-                tail,
-                dreamvm_term::RegionSetWritableAppendRejection::Build(
-                    RegionSetTermBuildRejection::Allocation,
-                ),
-            ));
-        }
-        pins.push(pin);
-        let roots = match self.heap.region_set.combine_complete_roots_and_pins(
+        let roots = match self.heap.region_set.combine_complete_roots_and_pin(
             &identity,
             0,
             core::iter::empty(),
-            pins,
+            pin,
         ) {
             Ok(roots) => roots,
             Err(error) => {
