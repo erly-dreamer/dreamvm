@@ -8,9 +8,13 @@
   only actual queued edges affect the hint, never reserved credits. Compare
   stores after every queue mutation with stores only at empty/nonempty
   boundaries (an already empty explicit pop also stores false).
-- **Verdict:** slower. Empty probes improve, but concurrent worker publication
-  regresses in both candidates. Restore the original journal; delete both
-  private candidates and their harness. No backlog deferral or runtime selector.
+- **Verdict:** inconclusive for scheduler use. Both candidates are slower
+  under the measured busy-poll worker control, but its owner spins on an empty
+  journal. A faster empty check changes polling frequency and CPU consumption;
+  these rows do not isolate publication cost or represent a parked owner.
+  The original journal remains restored. Requalification with the real Notify
+  protocol is required before resolving this finding. No backlog deferral or
+  runtime selector.
 - **Evidence:** Measured 2026-10-14 against the then-current ordinary journal
   on the integration/rust-beam-runtime base, default-feature release on Intel
   hybrid Linux. Each row runs seven pinned interleaved A/A pairs first, then
@@ -46,11 +50,15 @@
 | queue boundary | worker | 1 | +6.699 | +37.184 | +17.553 | -2.200 |
 | queue boundary | worker | 4 | +6.876 | +28.527 | +14.298 | -3.611 |
 
-  Four worker pairs regress 15.563%/14.298% CPU and 22.484%/28.527% cycles;
+  Under busy polling, four worker pairs regress 15.563%/14.298% CPU and 22.484%/28.527% cycles;
   A/A CPU is-2.237%/-3.611%. The second candidate also regresses a single
   worker pair 17.553% CPU (A/A-2.200%). The first single-pair CPU result
   (+2.635%, A/A-4.872%) is noisy and not independently decisive. Empty
-  gains do not justify the active publication regression and derived state.
+  gains alone do not decide the derived-state trade. The earlier attribution
+  to active publication was too strong: an empty consumer uses spin_loop,
+  and this control omits the actual Notify wait. Requalify with an enabled
+  Notified before front(), awaiting on empty, and preserve these rows as
+  busy-poll stress evidence. The recorded counters remain valid for that scope.
   Five release journal tests passed, covering reserved/disabled capture,
   deterministic storage refusal, callback unwind and enabled-owner wake
   progress. No coherence bug found by fresh-eyes review; no production
@@ -64,6 +72,7 @@
   the original mutex. Both variants/harnesses are deleted; exact commit/tree
   and executable identities and all 16 raw rows are preserved in
   [the packet](../runs/resources-port-profile-hints-2026-10-14.json).
-- **Reopen when:** A revised hint or ownership design removes the measured
-  active-publication costs in matched populated and threaded controls while
-  retaining the empty-path benefit.
+- **Reopen when:** Now: qualify the original candidates with a parked owner
+  using the journal's actual Notify protocol, alongside the existing empty,
+  populated and capture/drain controls. A revised hint can also qualify on
+  those controls; no whole-application benchmark gate is inferred.
