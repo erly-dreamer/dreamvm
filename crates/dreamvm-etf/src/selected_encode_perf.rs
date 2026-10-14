@@ -500,3 +500,123 @@ fn buffered_binary_payload_counts_toward_its_enclosing_fun_header() {
         vec![erly_etf::Term::Binary((1..=9).collect())]
     );
 }
+
+#[test]
+#[ignore = "fixed-work version framing and consumer flattening; run explicitly under perf stat"]
+fn terminal_sink() {
+    use super::{
+        SelectedEtfEncodeEvent as Event, SelectedEtfEncodeFinishProgress as Progress,
+        SelectedEtfEncodeOptions, SelectedEtfEncodeStream,
+    };
+    let case = std::env::var("DREAM_ETF_SINK_CASE").unwrap();
+    let iterations: usize = std::env::var("DREAM_ETF_PERF_ITERS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(iterations > 0);
+    let mut parts = case.split('-');
+    let shape = parts.next().unwrap();
+    let width: usize = parts.next().unwrap().parse().unwrap();
+    assert!(width > 0 && width <= 1048576);
+    let bytes: Vec<u8> = (0..width).map(|n| (n * 17) as u8).collect();
+    let domain = (shape == "local").then(dreamvm_term::VmIdentityDomain::new);
+    let run = || {
+        let chunks = if matches!(shape, "binary" | "local" | "compressed" | "iovec") {
+            let options = SelectedEtfEncodeOptions::new(
+                SelectedEtfMinorVersion::V2,
+                false,
+                domain.clone(),
+                if shape == "compressed" {
+                    super::SelectedEtfCompression::Level(6)
+                } else {
+                    super::SelectedEtfCompression::Disabled
+                },
+            )
+            .unwrap();
+            binary_stream_mode(&bytes, 0, false, options, shape == "iovec", None).1
+        } else {
+            let mut stream =
+                SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
+            if shape == "tuple" {
+                stream.push(Event::BeginTuple { arity: width }).unwrap();
+            } else {
+                assert_eq!(shape, "small");
+                assert_eq!(width, 1);
+            }
+            for n in 0..width {
+                stream.push(Event::Small((n % 31) as i64)).unwrap();
+            }
+            if shape == "tuple" {
+                stream.push(Event::End).unwrap();
+            }
+            let mut finish = stream.finish().unwrap();
+            loop {
+                match finish.resume(4096) {
+                    Progress::Pending {
+                        session,
+                        work_charged,
+                    } => {
+                        assert!(work_charged <= 4096);
+                        finish = session;
+                    }
+                    Progress::Ready {
+                        encoded,
+                        work_charged,
+                    } => {
+                        assert!(work_charged <= 4096);
+                        break encoded.into_parts().0;
+                    }
+                    Progress::Failed { error, .. } => panic!("terminal failed: {error:?}"),
+                }
+            }
+        };
+        // The BIF measures chunks before admission, then copies at most 4096
+        // bytes and visits at most 32 chunks per scheduler slice.
+        let total: usize = chunks.iter().map(|chunk| chunk.len()).sum();
+        let mut queue: std::collections::VecDeque<_> = chunks.into();
+        let mut flat = Vec::new();
+        flat.try_reserve_exact(total).unwrap();
+        let mut offset = 0;
+        while !queue.is_empty() {
+            let mut copied = 0;
+            let mut visited = 0;
+            while !queue.is_empty() && copied < 4096 && visited < 32 {
+                let chunk = queue.front().unwrap();
+                let take = (chunk.len() - offset).min(4096 - copied);
+                flat.extend_from_slice(&chunk.as_ref()[offset..offset + take]);
+                copied += take;
+                offset += take;
+                if offset == chunk.len() {
+                    queue.pop_front();
+                    offset = 0;
+                    visited += 1;
+                }
+            }
+            black_box((copied, visited));
+        }
+        flat
+    };
+    let expected = run();
+    let mut ordinary = expected.clone();
+    if shape == "local" {
+        ordinary.drain(1..6);
+    }
+    let decoded = erly_etf::decode_with_prefix(&ordinary).unwrap();
+    let reference = match shape {
+        "tuple" => erly_etf::Term::Tuple(
+            (0..width)
+                .map(|n| erly_etf::Term::SmallInteger((n % 31) as u8))
+                .collect(),
+        ),
+        "small" => erly_etf::Term::SmallInteger(0),
+        _ => erly_etf::Term::Binary(bytes.clone()),
+    };
+    assert_eq!(decoded, reference);
+    let mut digest = 0usize;
+    for _ in 0..iterations {
+        let result = black_box(run());
+        digest = digest.wrapping_add(result.len());
+        black_box(result);
+    }
+    println!("case={case} iterations={iterations} work_digest={digest}");
+}
