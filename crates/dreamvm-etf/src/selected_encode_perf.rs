@@ -178,6 +178,18 @@ fn binary_stream_mode(
     iovec: bool,
     retained: Option<&dreamvm_term::RetainedBinaryRange>,
 ) -> (usize, Vec<erly_etf::EncodedEtfChunk>) {
+    let (width, payload) = binary_stream_payload(bytes, tail_bits, size, options, iovec, retained);
+    (width, payload.into_chunks())
+}
+
+fn binary_stream_payload(
+    bytes: &[u8],
+    tail_bits: u8,
+    size: bool,
+    options: super::SelectedEtfEncodeOptions,
+    iovec: bool,
+    retained: Option<&dreamvm_term::RetainedBinaryRange>,
+) -> (usize, super::SelectedEtfEncodedBytes) {
     use super::{
         SelectedEtfEncodeEvent as Event, SelectedEtfEncodeFinishProgress as Progress,
         SelectedEtfEncodeStream,
@@ -227,7 +239,10 @@ fn binary_stream_mode(
         stream.push(Event::EndBinary).unwrap();
     }
     if size {
-        return (stream.finish_external_size().unwrap(), Vec::new());
+        return (
+            stream.finish_external_size().unwrap(),
+            super::SelectedEtfEncodedBytes::Chunks(Vec::new()),
+        );
     }
     let mut finish = stream.finish().unwrap();
     loop {
@@ -245,7 +260,7 @@ fn binary_stream_mode(
             } => {
                 assert!(work_charged <= 65536);
                 let width = encoded.wire_len();
-                let (chunks, _, segments) = encoded.into_iovec_parts();
+                let (payload, _, segments) = encoded.into_buffered_iovec_parts();
                 if iovec {
                     assert_eq!(segments.len(), 2);
                     assert_eq!(
@@ -261,7 +276,7 @@ fn binary_stream_mode(
                         }
                     );
                 }
-                return (width, chunks);
+                return (width, payload);
             }
             Progress::Failed { error, .. } => panic!("binary stream failed: {error:?}"),
         }
@@ -521,7 +536,7 @@ fn terminal_sink() {
     let bytes: Vec<u8> = (0..width).map(|n| (n * 17) as u8).collect();
     let domain = (shape == "local").then(dreamvm_term::VmIdentityDomain::new);
     let run = || {
-        let chunks = if matches!(shape, "binary" | "local" | "compressed" | "iovec") {
+        let payload = if matches!(shape, "binary" | "local" | "compressed" | "iovec") {
             let options = SelectedEtfEncodeOptions::new(
                 SelectedEtfMinorVersion::V2,
                 false,
@@ -533,7 +548,7 @@ fn terminal_sink() {
                 },
             )
             .unwrap();
-            binary_stream_mode(&bytes, 0, false, options, shape == "iovec", None).1
+            binary_stream_payload(&bytes, 0, false, options, shape == "iovec", None).1
         } else {
             let mut stream =
                 SelectedEtfEncodeStream::new(SelectedEtfEncodeOptions::otp_default(), usize::MAX);
@@ -564,11 +579,23 @@ fn terminal_sink() {
                         work_charged,
                     } => {
                         assert!(work_charged <= 4096);
-                        break encoded.into_parts().0;
+                        break encoded.into_buffered_iovec_parts().0;
                     }
                     Progress::Failed { error, .. } => panic!("terminal failed: {error:?}"),
                 }
             }
+        };
+        let chunks = match payload {
+            super::SelectedEtfEncodedBytes::Buffer(bytes) => {
+                let mut offset = 0;
+                while offset < bytes.len() {
+                    let charged = (bytes.len() - offset).min(4096);
+                    offset += charged;
+                    black_box(charged);
+                }
+                return bytes;
+            }
+            super::SelectedEtfEncodedBytes::Chunks(chunks) => chunks,
         };
         // The BIF measures chunks before admission, then copies at most 4096
         // bytes and visits at most 32 chunks per scheduler slice.

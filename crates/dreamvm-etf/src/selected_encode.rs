@@ -1970,10 +1970,28 @@ pub enum SelectedEtfEncodeFinishProgress {
     },
 }
 
+/// Completed wire storage handed to the runtime without another byte copy.
+#[doc(hidden)]
+pub enum SelectedEtfEncodedBytes {
+    /// One contiguous version-prefixed buffer.
+    Buffer(Vec<u8>),
+    /// Framed chunks for local or compressed output.
+    Chunks(Vec<EncodedEtfChunk>),
+}
+
+impl SelectedEtfEncodedBytes {
+    fn into_chunks(self) -> Vec<EncodedEtfChunk> {
+        match self {
+            Self::Buffer(bytes) => vec![EncodedEtfChunk::from(bytes.into_boxed_slice())],
+            Self::Chunks(chunks) => chunks,
+        }
+    }
+}
+
 /// Complete versioned ETF bytes plus unexecuted MagicRef publications.
 #[doc(hidden)]
 pub struct SelectedEtfEncodedTerm {
-    chunks: Vec<EncodedEtfChunk>,
+    bytes: SelectedEtfEncodedBytes,
     deferred_magic: SelectedEtfMagicSaveCursor,
     iovec_segments: Vec<SelectedEtfIovecSegment>,
 }
@@ -1982,12 +2000,15 @@ impl SelectedEtfEncodedTerm {
     /// Exact versioned output width.
     #[must_use]
     pub fn wire_len(&self) -> usize {
-        self.chunks.iter().map(|chunk| chunk.len()).sum()
+        match &self.bytes {
+            SelectedEtfEncodedBytes::Buffer(bytes) => bytes.len(),
+            SelectedEtfEncodedBytes::Chunks(chunks) => chunks.iter().map(|chunk| chunk.len()).sum(),
+        }
     }
 
     /// Consume the terminal into versioned chunks and its publication cursor.
     pub fn into_parts(self) -> (Vec<EncodedEtfChunk>, SelectedEtfMagicSaveCursor) {
-        (self.chunks, self.deferred_magic)
+        (self.bytes.into_chunks(), self.deferred_magic)
     }
 
     /// Consume encoded chunks, deferred saves, and exact iovec segmentation.
@@ -2000,7 +2021,23 @@ impl SelectedEtfEncodedTerm {
         SelectedEtfMagicSaveCursor,
         Vec<SelectedEtfIovecSegment>,
     ) {
-        (self.chunks, self.deferred_magic, self.iovec_segments)
+        (
+            self.bytes.into_chunks(),
+            self.deferred_magic,
+            self.iovec_segments,
+        )
+    }
+
+    /// Move completed storage, deferred saves and iovec geometry to the runtime.
+    /// A contiguous buffer can be admitted without flattening its bytes again.
+    pub fn into_buffered_iovec_parts(
+        self,
+    ) -> (
+        SelectedEtfEncodedBytes,
+        SelectedEtfMagicSaveCursor,
+        Vec<SelectedEtfIovecSegment>,
+    ) {
+        (self.bytes, self.deferred_magic, self.iovec_segments)
     }
 }
 
@@ -2021,7 +2058,7 @@ impl SelectedEtfEncodeFinishSession {
         }
         SelectedEtfEncodeFinishProgress::Ready {
             encoded: SelectedEtfEncodedTerm {
-                chunks,
+                bytes: SelectedEtfEncodedBytes::Chunks(chunks),
                 deferred_magic: SelectedEtfMagicSaveCursor {
                     pending: self.deferred_magic.into(),
                 },

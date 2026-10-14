@@ -195,8 +195,8 @@ pub use selected_decode::{
 pub use selected_encode::{
     SelectedEtfCompression, SelectedEtfEncodeEvent, SelectedEtfEncodeFailure,
     SelectedEtfEncodeFinishProgress, SelectedEtfEncodeFinishSession, SelectedEtfEncodeOptions,
-    SelectedEtfEncodeStream, SelectedEtfEncodedTerm, SelectedEtfIovecSegment,
-    SelectedEtfMagicSaveCursor, SelectedEtfMagicSaveRequest, SelectedEtfMagicSaveStep,
-    SelectedEtfMinorVersion, SelectedOwnedEtfEncodeProgress, SelectedOwnedEtfEncodeSession,
-    SelectedOwnedEtfTerm, selected_encode_scalar_body,
+    SelectedEtfEncodeStream, SelectedEtfEncodedBytes, SelectedEtfEncodedTerm,
+    SelectedEtfIovecSegment, SelectedEtfMagicSaveCursor, SelectedEtfMagicSaveRequest,
+    SelectedEtfMagicSaveStep, SelectedEtfMinorVersion, SelectedOwnedEtfEncodeProgress,
+    SelectedOwnedEtfEncodeSession, SelectedOwnedEtfTerm, selected_encode_scalar_body,
 };
