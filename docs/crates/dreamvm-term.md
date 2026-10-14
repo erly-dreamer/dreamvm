@@ -1414,7 +1414,10 @@ The same-owner lexical cohort copy primitive qualifies the original source
 publication and every source root, then reuses the existing B5 detach graph
 trace and canonical term-tail staging and writer. Tuple, cons, ordinary PID
 and reference graphs can fit without intermediate Fragment word storage or
-sealing. Reachable literal-origin nodes and other families retain the detached
+sealing. PID and reference payload projection shares the already opened graph
+source through the existing immutable term read loan. Each selected word and
+payload keeps its canonical validation before the retained identity is cloned.
+Reachable literal-origin nodes and other families retain the detached
 fallback. The destination's descriptor geometry, vacant extent, identity and
 publication admission remain checked before writes. Staging lends a move-only
 commit only to its lexical callback; the original guarded arrival admits before

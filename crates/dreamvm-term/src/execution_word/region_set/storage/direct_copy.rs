@@ -356,6 +356,12 @@ impl RegionSetOwner {
         if has_literal {
             return Ok(callback(None));
         }
+        let reader = RegionSetTermReadLoan {
+            owner: source_owner,
+            source: std::cell::OnceCell::from(source),
+            _thread_bound: PhantomData,
+        };
+        let source = reader.source.get().expect("the graph source is already open");
         let allocator = capture_allocator();
         let mut values = BuildVec::new_in(allocator.clone());
         let mut nodes = BuildVec::new_in(allocator.clone());
@@ -443,15 +449,15 @@ impl RegionSetOwner {
                     }
                 }
                 FragmentObjectShape::Pid => TermBuildNode::Pid {
-                    identity: source_owner
-                        .with_owner_term_ref(node.word, |term| term.with_pid(Clone::clone))
+                    identity: reader
+                        .with_term_ref(node.word, |term| term.with_pid(Clone::clone))
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
                 },
                 FragmentObjectShape::Ref => TermBuildNode::Ref {
-                    identity: source_owner
-                        .with_owner_term_ref(node.word, |term| term.with_ordinary_ref(Clone::clone))
+                    identity: reader
+                        .with_term_ref(node.word, |term| term.with_ordinary_ref(Clone::clone))
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .map_err(|_| RegionSetTermBuildRejection::InvalidBuiltTerm)?
                         .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
@@ -526,7 +532,7 @@ impl RegionSetOwner {
             None,
         )?;
         drop(target);
-        drop(source);
+        drop(reader);
         Ok(callback(stage.map(|stage| RegionSetGraphCopyCommitLoan {
             destination: self,
             _source: source_owner,
