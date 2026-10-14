@@ -31,6 +31,47 @@ to maintain both. Public API contracts, correctness, and performance take
 priority over broad packaging matrices. The release bar is the
 [Rust interop release scenario](../reference/rust-sdk/acceptance.md#what-the-release-scenario-checks).
 
+### Resource-bearing table diagnostics can panic the scheduler
+
+Critical correctness bug: raw `file:open/2` descriptors contain native
+Resource leaves (`dreamvm-bif-file/src/trap.rs::FileTrapTerminal::OpenDescriptor`).
+Persistent-term and ETS successfully retain these values, but
+`OwnedTermVisitCursor::resume` in `dreamvm-term/src/execution_word/owned_term_visit.rs`
+unconditionally rejects `FragmentObjectShape::Resource`, including diagnostic
+observation. `ResidentPersistentTermInfoCursor::resume` constructs ordinary
+serialization cursors and maps that refusal to Invariant. ETS binary-info
+already uses diagnostic cursors but maps the same refusal to Projection.
+These reach the scheduler's uncaught interpreter-fault panic in
+`dreamvm-sched/src/run_loop/mod.rs`. Pinned OTP 29.0.5 accepts both diagnostics:
+opening `/dev/null` with `[raw,read,binary]`, storing the descriptor in
+persistent_term and `{key,F}` in an ETS set, then querying them yields a map
+from `persistent_term:info/0`, `[]` from `ets:info(T,binary)`, and `{ok,0}`
+from `file:position(F,cur)` afterwards.
+
+Coordinate the term visitor, persistent-term meter and ETS consumer: validate
+the Resource manifest owner and observe it as an opaque retained leaf in
+diagnostic mode, with a memory-meter event; ETS ignores that event. Preserve
+ordinary serialization's Resource refusal, source custody, bounded work,
+MagicRef handling and close/drop behavior. Decide persistent-term's observation
+mode together with its binary-content work contract; simply changing the cursor
+constructor changes charged progress and MagicRef publication. Add real BEAM
+raw-file store/info regressions for both tables, checking later descriptor use,
+owner retention and final retirement, plus direct-crate visitor refusal and
+small-budget tests. This requires a coordinated producer/consumer change and
+runtime differential coverage; it is not a scheduler error-masking change.
+
+### Term preparation scaling and ownership cleanup
+
+The [term preparation and ownership follow-ups](../plans/term-preparation-and-ownership.md)
+own the verified per-message, instruction and BIF preparation costs and unused
+ownership protocols. They name concrete source mechanisms, implementation
+seams, workload controls and acceptance gates. Prioritize multiplicative graph
+work and unbounded fixed-ETS snapshot work through the existing
+[OTP performance gap plan](../plans/otp-performance-gap-closure.md). Coordinated
+module extraction, proof telemetry gating and deletion of the unused attachment
+and replaced ETS owners remain separate coherent chunks. No timing gain is
+claimed before a matched measurement.
+
 ### Re-record the Elixir baselines the `import` livelock was hiding
 
 The clean `corpus-run-all` reported 192 of 212 suites matching, 5 load
