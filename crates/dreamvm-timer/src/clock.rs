@@ -456,21 +456,30 @@ impl VmClock {
         let state = self.state.lock().expect("VM clock lock is not poisoned");
         #[cfg(all(test, unix))]
         {
-            let monotonic = host_monotonic()?;
-            if monotonic < state.next_check {
-                return Ok(None);
-            }
-            self.prepare_from(
-                &state,
-                HostSample {
-                    monotonic,
-                    system: host_system()?,
-                },
-                false,
-            )
+            self.prepare_from_sources(&state, host_monotonic, host_system)
         }
         #[cfg(not(all(test, unix)))]
         self.prepare_from(&state, host_sample()?, false)
+    }
+    #[cfg(all(test, unix))]
+    fn prepare_from_sources(
+        &self,
+        state: &State,
+        monotonic: impl FnOnce() -> Result<i64, ClockError>,
+        system: impl FnOnce() -> Result<i64, ClockError>,
+    ) -> Result<Option<ClockUpdate>, ClockError> {
+        let monotonic = monotonic()?;
+        if monotonic < state.next_check {
+            return Ok(None);
+        }
+        self.prepare_from(
+            state,
+            HostSample {
+                monotonic,
+                system: system()?,
+            },
+            false,
+        )
     }
     /// Prepare single-mode finalization and its exact prior state.
     ///
@@ -767,7 +776,21 @@ fn host_clock(id: rustix::time::ClockId) -> Result<i64, ClockError> {
     i64::try_from(i128::from(value.tv_sec) * i128::from(SECOND) + i128::from(value.tv_nsec))
         .map_err(|_| ClockError::Range)
 }
-#[cfg(unix)]
+#[cfg(all(test, unix))]
+fn paired_sources(
+    monotonic: impl FnOnce() -> Result<i64, ClockError>,
+    system: impl FnOnce() -> Result<i64, ClockError>,
+) -> Result<HostSample, ClockError> {
+    Ok(HostSample {
+        monotonic: monotonic()?,
+        system: system()?,
+    })
+}
+#[cfg(all(test, unix))]
+fn host_sample() -> Result<HostSample, ClockError> {
+    paired_sources(host_monotonic, host_system)
+}
+#[cfg(all(unix, not(test)))]
 fn host_sample() -> Result<HostSample, ClockError> {
     use rustix::time::{ClockId, clock_gettime};
     let mono = clock_gettime(ClockId::Monotonic);

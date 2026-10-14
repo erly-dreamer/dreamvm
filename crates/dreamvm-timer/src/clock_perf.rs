@@ -3,6 +3,103 @@ use super::*;
 use std::hint::black_box;
 use std::sync::{Arc, Barrier};
 
+#[cfg(unix)]
+#[test]
+fn native_source_info_preserves_requested_provider_metadata() {
+    let clock = VmClock::new(TimeWarpMode::Multi).unwrap();
+    for monotonic in [true, false] {
+        let source = clock.host_time_source(monotonic).unwrap();
+        assert_eq!(source.function, "clock_gettime");
+        assert_eq!(
+            source.clock_id,
+            Some(if monotonic {
+                "CLOCK_MONOTONIC"
+            } else {
+                "CLOCK_REALTIME"
+            })
+        );
+        assert!(source.resolution > 0);
+        assert_eq!(
+            source.used_resolution,
+            monotonic.then_some(source.resolution)
+        );
+        assert!(source.time_ns > 0);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn native_provider_admission_keeps_unused_wall_failures_out_of_reads() {
+    use std::cell::RefCell;
+    for mode in [TimeWarpMode::No, TimeWarpMode::Single, TimeWarpMode::Multi] {
+        let clock = VmClock::from_sample(
+            mode,
+            HostSample {
+                monotonic: 0,
+                system: 100 * SECOND,
+            },
+            1,
+        )
+        .unwrap();
+        let state = clock.state.lock().unwrap();
+        let calls = RefCell::new(Vec::new());
+        let mono = || {
+            calls.borrow_mut().push("mono");
+            Ok(SECOND)
+        };
+        let wall = || {
+            calls.borrow_mut().push("wall");
+            Err(ClockError::Range)
+        };
+        assert!(
+            clock
+                .prepare_from_sources(&state, mono, wall)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(*calls.borrow(), ["mono"]);
+        calls.borrow_mut().clear();
+        let mono = || {
+            calls.borrow_mut().push("mono");
+            Ok(2 * SECOND)
+        };
+        let wall = || {
+            calls.borrow_mut().push("wall");
+            Err(ClockError::Range)
+        };
+        assert!(matches!(
+            clock.prepare_from_sources(&state, mono, wall),
+            Err(ClockError::Range)
+        ));
+        assert_eq!(*calls.borrow(), ["mono", "wall"]);
+        assert_eq!(state.generation, 0);
+        assert_eq!(state.offset, 100 * SECOND);
+        assert_eq!(state.host_anchor, 0);
+        // Paired construction/finalization still needs wall qualification,
+        // independently of whether the mode has already finalized its offset.
+        for preliminary in [false, true] {
+            let mut original = *state;
+            original.preliminary = preliminary;
+            assert!(matches!(
+                paired_sources(|| Ok(SECOND), || Err(ClockError::Range)),
+                Err(ClockError::Range)
+            ));
+            let host = paired_sources(|| Ok(SECOND), || Ok(101 * SECOND)).unwrap();
+            let update = clock.prepare_from(&original, host, true).unwrap().unwrap();
+            assert_eq!(
+                update.prior_offset_state(),
+                Some(match mode {
+                    TimeWarpMode::No => TimeOffsetState::Final,
+                    TimeWarpMode::Multi => TimeOffsetState::Volatile,
+                    TimeWarpMode::Single if preliminary => TimeOffsetState::Preliminary,
+                    TimeWarpMode::Single => TimeOffsetState::Final,
+                })
+            );
+        }
+        assert_eq!(observation(&state, SECOND).unwrap().offset_ns, 100 * SECOND);
+    }
+}
+
 #[test]
 #[ignore = "fixed-work release clock qualification"]
 fn native_fixed_work() {
