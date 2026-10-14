@@ -3,8 +3,8 @@ use std::{convert::Infallible, hint::black_box};
 
 use dreamvm_gc::ProcessHeap;
 use dreamvm_term::{
-    FragmentBigIntSign, OwnedTermVisitEvent, PreparedTermBuildPlan, VmIdentityDomain,
-    VmIdentityRuntimeOwner,
+    FragmentBigIntSign, OwnedTermVisitEvent, OwnedTermVisitor, PreparedTermBuildPlan,
+    VmIdentityDomain, VmIdentityRuntimeOwner,
 };
 use num_bigint::{BigInt, Sign};
 
@@ -36,6 +36,34 @@ fn magnitude_conversion_preserves_zero_sign_and_partial_high_limbs() {
             })
             .unwrap();
             assert_eq!(actual, expected);
+        }
+    }
+}
+
+#[test]
+fn cons_stream_requires_exactly_two_children() {
+    for children in 0..=3 {
+        let mut visitor = OwnedEtfVisitor::default();
+        visitor.visit(OwnedTermVisitEvent::BeginCons).unwrap();
+        for child in 0..children {
+            let result = visitor.visit(OwnedTermVisitEvent::Small(child));
+            if child == 2 {
+                assert!(result.is_err());
+            } else {
+                result.unwrap();
+            }
+        }
+        if children < 2 {
+            assert!(visitor.visit(OwnedTermVisitEvent::End).is_err());
+        } else if children == 2 {
+            visitor.visit(OwnedTermVisitEvent::End).unwrap();
+            assert_eq!(
+                visitor.finish().unwrap(),
+                erly_etf::Term::List {
+                    elements: vec![erly_etf::Term::SmallInteger(0)],
+                    tail: Box::new(erly_etf::Term::SmallInteger(1)),
+                }
+            );
         }
     }
 }
