@@ -3582,6 +3582,11 @@ impl ExactChildCleanup {
         self.ticket.complete();
     }
 
+    /// Keep physical halt cleanup from publishing a synthetic init failure.
+    pub(crate) fn interrupt_selected_reason(&self) {
+        self.ticket.interrupt_selected_reason();
+    }
+
     #[cfg(test)]
     pub(crate) fn completion_ticket(&self) -> Arc<StartupCloseTicket> {
         Arc::clone(&self.ticket)

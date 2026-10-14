@@ -18,6 +18,11 @@ such as badfun and badarity and disappears after a successful tail entry.
 The root-free entry marker applies only the initial loaded-target policy;
 ordinary called-body code loading remains unchanged.
 
+Physical halt marks a newly selected unfinished startup ticket interrupted.
+The synthetic cleanup reason cannot become an initializer failure through the
+hosted initialization receipt. An already selected initializer exception or
+ready result retains its original authority and result.
+
 An uncaught interpreted call retains its exact owned exit reason and ordinary
 active completion until the original Rust home returns. Native dictionary
 custody and attachment return before ordinary owner-exit selection; the child

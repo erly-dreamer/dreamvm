@@ -74509,9 +74509,19 @@ impl ProcessKernel {
                 let reason = dreamvm_process::SelectedStartupCloseReason::from_owned(
                     OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
                 );
-                lease.select_owned_startup_terminal(reason)
-                    || lease.retire_completed_startup_terminal()
-                    || lease.startup_terminal_is_selected()
+                if lease.select_owned_startup_terminal(reason) {
+                    // A halt interrupts an unfinished initializer; its synthetic
+                    // cleanup reason is not an initializer failure. A ready
+                    // winner removes this cleanup, and earlier selected startup
+                    // terminals retain their original ticket result above.
+                    if let Some(cleanup) = lease.body().startup_cleanup.as_ref() {
+                        cleanup.interrupt_selected_reason();
+                    }
+                    true
+                } else {
+                    lease.retire_completed_startup_terminal()
+                        || lease.startup_terminal_is_selected()
+                }
             };
             if !startup_selected {
                 lease.finish_parked();
