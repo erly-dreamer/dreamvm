@@ -87,6 +87,18 @@ fn native_provider_admission_keeps_unused_wall_failures_out_of_reads() {
             let host = paired_sources(|| Ok(SECOND), || Ok(101 * SECOND)).unwrap();
             let update = clock.prepare_from(&original, host, true).unwrap().unwrap();
             assert_eq!(
+                update.state.preliminary,
+                mode != TimeWarpMode::Single && preliminary
+            );
+            assert_eq!(update.state.offset, 100 * SECOND);
+            assert_eq!(
+                update.offset_change(),
+                (mode == TimeWarpMode::Single && preliminary).then_some(OffsetChange {
+                    previous_ns: 100 * SECOND,
+                    current_ns: 100 * SECOND,
+                })
+            );
+            assert_eq!(
                 update.prior_offset_state(),
                 Some(match mode {
                     TimeWarpMode::No => TimeOffsetState::Final,
