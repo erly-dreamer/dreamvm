@@ -93672,6 +93672,29 @@ mod tests {
     #[cfg(target_pointer_width = "64")]
     #[test]
     fn real_stateless_yielding_whole_owner_transfer_preserves_seed_and_source_rollback() {
+        // Keep value correctness independent of which comparison yields.
+        let mut harness = dreamvm_test_harness::Harness::new();
+        harness.load_fixture("comparison_bif_sites").unwrap();
+        let arguments = [
+            erly_etf::Term::Tuple(vec![erly_etf::Term::SmallInteger(1); 128]),
+            erly_etf::Term::Tuple(vec![
+                erly_etf::Term::Float(
+                    erly_etf::EtfFloat::try_from(1.0).unwrap()
+                );
+                128
+            ]),
+        ];
+        for (function, expected) in [("bif_eq", "true"), ("bif_ne", "false")] {
+            let result = harness
+                .run_scheduled_etf("comparison_bif_sites", function, &arguments)
+                .result
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(result).unwrap(),
+                erly_etf::Term::Atom(erly_symbols::Atom::known(expected)),
+            );
+        }
+
         fn resume_original_seed(
             process: &mut Process,
             module: &Arc<ActivatedExecutionModule>,
@@ -93724,9 +93747,11 @@ mod tests {
             let mut heap =
                 dreamvm_gc::ProcessHeap::with_capacity_in_term_domain(source_lease, 1024).unwrap();
             let mut process = heap.with_term_scope(|scope| Process::new_in_term_scope(pid, scope));
+            // Equality can finish through its immutable reader. Inequality
+            // uses the live semantic continuation whose custody is tested here.
             process.ip = module
                 .module()
-                .resolve_function(&erly_symbols::Atom::known("bif_eq"), 2)
+                .resolve_function(&erly_symbols::Atom::known("bif_ne"), 2)
                 .unwrap();
             process.seed_activated_dispatch_module(Arc::clone(&module));
             for argument in 0..2 {
