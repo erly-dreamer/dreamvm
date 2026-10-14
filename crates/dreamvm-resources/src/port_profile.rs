@@ -438,3 +438,7 @@ mod tests {
         assert_eq!(active.load(Ordering::Relaxed), 0);
     }
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "port_profile_perf.rs"]
+mod perf;
