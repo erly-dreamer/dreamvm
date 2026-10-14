@@ -18,6 +18,11 @@ import subprocess
 import time
 
 
+def cpu_snapshot():
+    return "\n".join(line for line in Path("/proc/stat").read_text().splitlines()
+                     if line.startswith("cpu")) + "\n"
+
+
 def environment_snapshot():
     """Record host evidence without inferring quietness from a load average."""
     proc = Path("/proc")
@@ -26,7 +31,7 @@ def environment_snapshot():
         "platform": platform.platform(),
         "cpu_affinity": sorted(os.sched_getaffinity(0)),
         "loadavg": (proc / "loadavg").read_text(),
-        "cpu_stat": (proc / "stat").read_text(),
+        "cpu_stat": cpu_snapshot(),
         "cpu_model": next(line.split(":", 1)[1].strip() for line in
                           (proc / "cpuinfo").read_text().splitlines()
                           if line.startswith("model name")),
@@ -66,9 +71,9 @@ def main():
                    "-e", "instructions:u,cycles:u,task-clock:u", "--",
                    *(["/usr/bin/time", "-f", "peak_rss_kib=%M"] if args.peak_rss else []),
                    str(binary.resolve()), *arguments]
-        cpu_before = Path("/proc/stat").read_text()
+        cpu_before = cpu_snapshot()
         result = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
-        cpu_after = Path("/proc/stat").read_text()
+        cpu_after = cpu_snapshot()
         observed = re.search(r"work_digest=([^\s]+)", result.stdout)
         if observed is None:
             raise RuntimeError("workload did not supply a correctness digest")
