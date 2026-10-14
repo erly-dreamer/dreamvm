@@ -41,6 +41,8 @@ in [`../experiments/`](../experiments/README.md).
 - [Cold-slot headroom in a compiler rebuild, 2026-10-14](cold-slot-headroom-compiler-2026-10-14.md)
 
 - [Compiler construction refusals, 2026-10-14](compiler-construction-census-2026-10-14.md)
+- [Linux clock owner and proposal layout, 2026-10-14](timer-linux-drift-layout-2026-10-14.md)
+
 - [Published offset and frozen clock reads, 2026-10-14](timer-scoped-offset-2026-10-14.md)
 
 - [Native VM clock reader and writer qualification: 2026-10-14](timer-native-clock-2026-10-14.md)
