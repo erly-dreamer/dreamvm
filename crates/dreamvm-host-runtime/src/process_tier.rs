@@ -1822,7 +1822,9 @@ impl AsyncCtx {
     /// Invoke an owned BEAM fun as this process and resume with its result.
     ///
     /// The fun shares this pid, mailbox, dictionary and group leader. Its
-    /// target must already be loaded. An uncaught exception terminates this
+    /// target must already be loaded. The runtime also needs a loaded
+    /// `erlang:apply/2` entry; an absent entry reports `Unavailable`.
+    /// An uncaught exception terminates this
     /// process; use [`Self::apply_fun_caught`] to inspect it and continue.
     ///
     /// # Errors
@@ -1850,7 +1852,9 @@ impl AsyncCtx {
     /// Invoke an owned BEAM fun and return exceptions to this continuation.
     ///
     /// Exceptions retain their exact class, reason and BEAM stacktrace. The
-    /// fun target must already be loaded. The first apply acknowledges readiness.
+    /// fun target and the runtime's `erlang:apply/2` entry must already be
+    /// loaded; an absent runtime entry reports `Unavailable`. The first apply
+    /// acknowledges readiness.
     ///
     /// # Errors
     ///
@@ -3173,7 +3177,9 @@ impl ThreadCtx {
     /// Invoke an owned BEAM fun as this process and resume with its result.
     ///
     /// The fun shares this pid, mailbox, dictionary and group leader. Its
-    /// target must already be loaded. An uncaught exception terminates this
+    /// target must already be loaded. The runtime also needs a loaded
+    /// `erlang:apply/2` entry; an absent entry reports `Unavailable`.
+    /// An uncaught exception terminates this
     /// process; use [`Self::apply_fun_caught`] to inspect it and continue.
     /// The original OS thread resumes after the applied call, retaining its
     /// pool permit and finalizer throughout the operation.
@@ -3197,7 +3203,9 @@ impl ThreadCtx {
     /// Invoke an owned BEAM fun and return exceptions to this continuation.
     ///
     /// Exceptions retain their exact class, reason and BEAM stacktrace. The
-    /// fun target must already be loaded. The first apply acknowledges readiness.
+    /// fun target and the runtime's `erlang:apply/2` entry must already be
+    /// loaded; an absent runtime entry reports `Unavailable`. The first apply
+    /// acknowledges readiness.
     ///
     /// # Errors
     ///
