@@ -283,12 +283,13 @@ fn retire_selected_task_bridge_payload(source: OwnedTerm) {
 struct ProcessCallArguments<D, R> {
     destination: D,
     request: R,
-    timeout_millis: u64,
+    timeout_millis: u128,
 }
 
 impl<D: Encode, R: Encode> Encode for ProcessCallArguments<D, R> {
     fn selected_owned_role_count(&self) -> usize {
-        self.destination.selected_owned_role_count()
+        self.destination
+            .selected_owned_role_count()
             .saturating_add(self.request.selected_owned_role_count())
     }
 
@@ -298,7 +299,10 @@ impl<D: Encode, R: Encode> Encode for ProcessCallArguments<D, R> {
     ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection> {
         let destination = self.destination.encode_selected(context)?;
         let request = self.request.encode_selected(context)?;
-        let timeout = context.unsigned(self.timeout_millis)?;
+        let timeout = match u64::try_from(self.timeout_millis) {
+            Ok(millis) => context.unsigned(millis)?,
+            Err(_) => self.timeout_millis.encode_selected(context)?,
+        };
         let nil = context.nil()?;
         let tail = context.cons(timeout, nil)?;
         let tail = context.cons(request, tail)?;
@@ -310,12 +314,12 @@ fn process_call_source<D: Encode + Send + 'static, R: Encode + Send + 'static>(
     destination: D,
     request: R,
     timeout: Duration,
-) -> Result<dreamvm_nif::SelectedEncodeSource, crate::CallError> {
-    let timeout_millis = u64::try_from(timeout.as_millis())
-        .map_err(|_| crate::CallError::Apply(dreamvm_messaging::ProcessApplyError::Arguments))?;
-    Ok(dreamvm_nif::SelectedEncodeSource::from_owned(ProcessCallArguments {
-        destination, request, timeout_millis,
-    }))
+) -> dreamvm_nif::SelectedEncodeSource {
+    dreamvm_nif::SelectedEncodeSource::from_owned(ProcessCallArguments {
+        destination,
+        request,
+        timeout_millis: timeout.as_millis(),
+    })
 }
 
 pub(crate) fn decode_service_init_delivery<T: Decode>(
