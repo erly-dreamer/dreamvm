@@ -22,7 +22,8 @@
 #
 # [recipes] maps a recipe directory (relative to this fixtures/ dir) to the
 # output `.beam` stems it produces. Every listed stem's provenance hash is the
-# combined SHA-256 of ALL files in that recipe directory.
+# combined SHA-256 of regular input files in that recipe directory.
+# Generated `.beam` files and `erl_crash.dump` are excluded.
 [recipes]
 cover_gen = ["cover_compiled", "debug_line_compiled"]
 autohit_gen = ["erl_debugger_autohit_test", "erl_debugger_breakpoints_test"]

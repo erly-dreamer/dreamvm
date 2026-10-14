@@ -87,7 +87,9 @@ Layer + integrity gates (wired into `just gate`):
   a listed file that has been cleaned fails until its line is deleted.
 - `check-fixture-provenance`: for every committed `.beam`, assert a
   provenance entry exists and the `.erl`/`.S` source SHA-256 matches
-  the recorded hash; flag orphan provenance records.
+  the recorded hash; flag orphan provenance records. Escript recipes hash
+  regular input filenames and bytes, excluding generated `.beam` files and
+  `erl_crash.dump`. Local generator outputs do not change input provenance.
 - `check-trace-oracle`: OTP-free provenance check for the observability
   trace oracle (`crates/dreamvm-sched/tests/oracles/trace_oracle.toml`):
   the committed `[provenance].otp_version` matches the `mise.toml` pin,

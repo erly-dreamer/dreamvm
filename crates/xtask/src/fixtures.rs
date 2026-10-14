@@ -1863,19 +1863,11 @@ fn read_escript_fixtures(fixtures_dir: &Path) -> Result<Vec<(String, PathBuf)>, 
     Ok(out)
 }
 
-/// Combined SHA-256 over every file in an escript recipe directory.
+/// Combined SHA-256 over regular inputs in an escript recipe directory.
 ///
-/// Feeds each file's name and bytes (in sorted filename order) into a single
-/// hash so that editing the `.escript` OR any input `.erl`, adding a file, or
-/// renaming one all change the digest -- the same drift-detection guarantee a
-/// single `.S` source gives its `.beam`, extended across the recipe's inputs.
-///
-/// Only regular files directly in the directory are hashed; subdirectories are
-/// ignored (the recipe directories are flat). Any stray `.beam` the escript
-/// leaves in its own directory is gitignored and never copied here, so it does
-/// not perturb the committed inputs -- but if one is present it is hashed like
-/// any other file, which is harmless (it only ever over-detects, forcing a
-/// regen, never masks a real input edit).
+/// Hash each input's name and bytes in sorted filename order. Editing, adding
+/// or renaming an input changes the digest. Recipe directories are flat;
+/// subdirectories and generated `.beam` files or `erl_crash.dump` are excluded.
 fn escript_recipe_hash(recipe_dir: &Path) -> Result<String, String> {
     let entries = std::fs::read_dir(recipe_dir)
         .map_err(|e| format!("reading escript recipe dir {}: {e}", recipe_dir.display()))?;
@@ -1884,7 +1876,14 @@ fn escript_recipe_hash(recipe_dir: &Path) -> Result<String, String> {
     for entry in entries {
         let entry = entry.map_err(|e| format!("reading recipe dir entry: {e}"))?;
         let path = entry.path();
-        if path.is_file() {
+        if path.is_file()
+            && !path
+                .extension()
+                .is_some_and(|extension| extension == "beam")
+            && !path
+                .file_name()
+                .is_some_and(|name| name == "erl_crash.dump")
+        {
             files.push(path);
         }
     }
@@ -2656,6 +2655,26 @@ arith     = \"cafebabe\"\n\
         let h2 = escript_recipe_hash(&recipe).expect("hash 2");
         assert_eq!(h1, h2, "same inputs must hash identically");
 
+        std::fs::write(recipe.join("cover_target.beam"), b"generated BEAM")
+            .expect("write generated output");
+        std::fs::write(recipe.join("erl_crash.dump"), b"generator crash")
+            .expect("write crash output");
+        assert_eq!(
+            escript_recipe_hash(&recipe).expect("hash with outputs"),
+            h2,
+            "generated outputs must not change input provenance"
+        );
+
+        std::fs::write(
+            recipe.join("cover_target.beam"),
+            b"replacement generated BEAM",
+        )
+        .expect("rewrite generated output");
+        assert_eq!(
+            escript_recipe_hash(&recipe).expect("hash rewritten output"),
+            h2
+        );
+
         // Edit one input -> hash must change (drift detected).
         std::fs::write(
             recipe.join("cover_target.erl"),
@@ -2675,6 +2694,12 @@ arith     = \"cafebabe\"\n\
             h3, h4,
             "adding a recipe input must change the combined hash"
         );
+        std::fs::rename(recipe.join("extra.erl"), recipe.join("renamed.erl"))
+            .expect("rename input");
+        assert_ne!(
+            escript_recipe_hash(&recipe).expect("hash renamed input"),
+            h4
+        );
     }
 
     /// An empty recipe directory is an error (nothing to anchor provenance to).
@@ -2686,6 +2711,12 @@ arith     = \"cafebabe\"\n\
         assert!(
             escript_recipe_hash(&recipe).is_err(),
             "an empty recipe dir must be an error, not a silent all-zero hash"
+        );
+        std::fs::write(recipe.join("output.beam"), b"generated").expect("write output");
+        std::fs::write(recipe.join("erl_crash.dump"), b"crash").expect("write crash dump");
+        assert!(
+            escript_recipe_hash(&recipe).is_err(),
+            "outputs are not recipe inputs"
         );
     }
 
