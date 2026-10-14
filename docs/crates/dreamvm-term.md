@@ -4,8 +4,9 @@ Equivalent equality carries its relation with each graph task and memo pair.
 Map keys compare exactly through all descendants; map values inherit the
 outer relation. An equivalent completion cannot certify a later exact key.
 This follows OTP's `erts_cmp_compound` map-key exact mode and value-mode
-restoration in `erts/emulator/beam/utils.c`. Same-owner compound identity
-still traverses descendants and rejects cycles. Integer/float equality uses
+restoration in `erts/emulator/beam/utils.c`. The lexical root equality reader
+still traverses same-owner compound descendants and rejects cycles.
+Integer/float equality uses
 the canonical significand/exponent comparison rather than a rounded cast.
 Scalar-headed cons tails retain constant scratch with independent doubling
 cycle checkpoints for each source. Checkpoints reset at branch and terminal
@@ -1055,11 +1056,13 @@ reference qualification and payload projection. Envelope, marker, VM, private
 kind, generation, and payload checks remain intact; the locus is never stored
 in operation state.
 
-Exact and equivalent equality skip recursive comparison of an identical
-qualified resident object, including shared descendants. Both projections
-must resolve to the same live word in the same owner; role numbers alone do
-not prove identity across sources. The visit charges its ordinary transition,
-and different objects retain the existing semantic comparison.
+The selected resumable `start_or_resume_lexical_semantic_pair` operation
+may skip recursive comparison of an identical rooted resident object. Both
+qualified sources must name the same owner, and their current root roles must
+resolve to the same live word; role numbers alone do not prove identity. The
+visit charges its ordinary transition under the valid runtime-root contract.
+This shortcut belongs to that resumable consumer. The lexical root equality
+reader and shared diagnostic kernel still traverse compounds to reject cycles.
 
 A fitting HAMT point append may carry the process holder's exact physical
 binary-vheap baseline when new origin children alias already qualified
