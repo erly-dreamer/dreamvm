@@ -45,16 +45,16 @@ analogue for differential testing. Public Erlang-visible extensions use a
 | `dreamvm_test:unfreeze/0` | `experimental` | `dreamvm-bif-erlang` |
 | `dreamvm_user_io:host_write/2` | `internal` | `dreamvm-bif-erlang` |
 
-## The Rust SDK surface: `dreamvm-native` (197 items, 9 modules)
+## The Rust SDK surface: `dreamvm-native` (201 items, 9 modules)
 
 `dreamvm-native` assembles its application API from re-exports, so the
 crate an item comes from is the subsystem that owns it. Doc-hidden
 macro plumbing is not part of this inventory.
 
-`use dreamvm_native::prelude::*` names 32 common-path items.
+`use dreamvm_native::prelude::*` names 34 common-path items.
 The named modules below remain the complete facade.
 
-### Curated prelude (32 items)
+### Curated prelude (34 items)
 
 - `Atom`
 - `AtomLimit`
@@ -77,10 +77,12 @@ The named modules below remain the complete facade.
 - `Request`
 - `SelectedNativeExitSource`
 - `ServiceContext`
+- `ServiceInitContext`
 - `ServiceSpec`
 - `ShutdownError`
 - `ShutdownOutcome`
 - `TypedAction`
+- `TypedActionApply`
 - `TypedCallReply`
 - `TypedGenServer`
 - `Vm`
@@ -197,7 +199,7 @@ The named modules below remain the complete facade.
 | `VmConfig` | `dreamvm-host-runtime` |
 | `VmConfigNodeExt` | `dreamvm-node` |
 
-### `dreamvm_native::process` (tier `experimental`, 79 items)
+### `dreamvm_native::process` (tier `experimental`, 83 items)
 
 | Item | Owning subsystem |
 | --- | --- |
@@ -240,6 +242,7 @@ The named modules below remain the complete facade.
 | `PendingWorkLimits` | `dreamvm-host-runtime` |
 | `Pid` | `dreamvm-term` |
 | `Port` | `dreamvm-term` |
+| `ProcessApplyError` | `dreamvm-host-runtime` |
 | `ProcessEffectError` | `dreamvm-host-runtime` |
 | `ProcessHandle` | `dreamvm-host-runtime` |
 | `ProcessHome` | `dreamvm-host-runtime` |
@@ -256,6 +259,7 @@ The named modules below remain the complete facade.
 | `SelectedNativeExitSource` | `dreamvm-host-runtime` |
 | `SendError` | `dreamvm-host-runtime` |
 | `ServiceContext` | `dreamvm-host-runtime` |
+| `ServiceInitContext` | `dreamvm-host-runtime` |
 | `ServiceSpec` | `dreamvm-host-runtime` |
 | `ServiceStart` | `dreamvm-host-runtime` |
 | `Shutdown` | `dreamvm-host-runtime` |
@@ -273,6 +277,8 @@ The named modules below remain the complete facade.
 | `ThreadCtx` | `dreamvm-host-runtime` |
 | `TryRecvError` | `dreamvm-host-runtime` |
 | `TypedAction` | `dreamvm-host-runtime` |
+| `TypedActionApply` | `dreamvm-host-runtime` |
+| `TypedCallApply` | `dreamvm-host-runtime` |
 | `TypedCallReply` | `dreamvm-host-runtime` |
 | `TypedDeferredReply` | `dreamvm-host-runtime` |
 | `TypedGenServer` | `dreamvm-host-runtime` |
@@ -285,16 +291,16 @@ The named modules below remain the complete facade.
 
 | Item | Owning subsystem |
 | --- | --- |
+| `Action` | `dreamvm-host-runtime` |
+| `ActionApply` | `dreamvm-host-runtime` |
 | `Call` | `dreamvm-host-runtime` |
+| `CallApply` | `dreamvm-host-runtime` |
 | `CallReply` | `dreamvm-host-runtime` |
-| `CastReply` | `dreamvm-host-runtime` |
 | `Context` | `dreamvm-host-runtime` |
-| `ContinueReply` | `dreamvm-host-runtime` |
 | `EffectError` | `dreamvm-host-runtime` |
 | `EtfTerm` | `erly-etf` |
 | `GenServer` | `dreamvm-host-runtime` |
 | `Hibernate` | `dreamvm-host-runtime` |
-| `InfoReply` | `dreamvm-host-runtime` |
 | `ReplyError` | `dreamvm-host-runtime` |
 | `ReplyTo` | `dreamvm-host-runtime` |
 | `SysReply` | `dreamvm-host-runtime` |
