@@ -2066,6 +2066,10 @@ synchronous terminal with no retained pins or pending retirement can complete
 directly from those roots or an immediate word, without publishing a resident
 cohort or replaying the call. `ReturnArgument` may name a heap graph: its source
 X register remains in the moving root inventory until the destination write.
+Dynamic `apply/2,3` instead captures the expanded target prefix in the existing
+resident holder before restoring its outer inputs. Its BIF callback and error
+frame materializer consume that captured cohort, never the restored module,
+function, fun, or argument-list registers.
 
 Other callback outcomes promote the same pre-admitted owner by copying the
 then-current X prefix into its reserved argument storage before any scheduler

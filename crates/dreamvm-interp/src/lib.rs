@@ -32941,9 +32941,13 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         owner: ExecutionModuleDispatchBorrow,
         argument_count: usize,
     ) -> Result<(), InterpError> {
+        // Dynamic apply restores its outer inputs before the dispatch loop
+        // invokes this request. Capture the expanded target arguments in the
+        // ordinary rooted holder before those registers change.
         if site == ResidentStatelessBifSite::CallExt
             && !tail
             && self.resident_stateless_bif.is_none()
+            && self.pending_dynamic_apply_outer.is_empty()
         {
             return self.prepare_resident_stateless_bif_inline_x_prefix(
                 bif,
@@ -89022,6 +89026,52 @@ mod tests {
                 proof.small(47).unwrap()
             );
         });
+    }
+
+    #[test]
+    fn dynamic_apply_captures_stateless_arguments_before_outer_restore() {
+        let owner = ExecutionModuleOwner::activated(minimal_module(vec![Instruction::Return]));
+        let bifs = BifTable::new();
+        let bif = bifs.lookup("binary", "at", 2).unwrap();
+        let proof = dreamvm_term::execution_word_proof();
+        let target = [proof.small(11).unwrap(), proof.small(12).unwrap()];
+        let outer = [
+            proof.small(21).unwrap(),
+            proof.small(22).unwrap(),
+            proof.small(23).unwrap(),
+        ];
+        for outer_arity in [2, 3] {
+            let mut process = make_process();
+            process.x_regs[..target.len()].copy_from_slice(&target);
+            process
+                .pending_dynamic_apply_outer
+                .push(SelectedDynamicApplyOuter {
+                    resume_ip: process.ip,
+                    owner: ExecutionModuleCatchOwner(Arc::clone(&owner.record)),
+                    roots: outer,
+                    arity: outer_arity,
+                });
+            let error = process
+                .prepare_resident_stateless_bif_x_prefix(
+                    bif,
+                    ResidentStatelessBifSite::CallExt,
+                    Register::X(0),
+                    Label(0),
+                    false,
+                    owner.dispatch_borrow(),
+                    target.len(),
+                )
+                .unwrap_err();
+            let InterpError::StatelessBifDispatchRequested { request } = error else {
+                panic!("the selected BIF must prepare its original request");
+            };
+            assert!(request.inline_admission.is_none());
+            // The enclosing apply restores its own inputs before the BIF
+            // callback and exception materializer consume the target cohort.
+            process.x_regs[..outer_arity].copy_from_slice(&outer[..outer_arity]);
+            let holder = process.resident_stateless_bif.as_ref().unwrap();
+            assert_eq!(&*holder.arguments, &target);
+        }
     }
 
     #[cfg(target_pointer_width = "64")]
