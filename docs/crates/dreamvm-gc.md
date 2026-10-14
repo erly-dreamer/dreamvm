@@ -744,7 +744,8 @@ live cold storage does not repeatedly request collection. Relocation alone
 creates no debt, and BEAM heap sizes and semantic profiling remain unchanged.
 
 Writable construction can attempt its current writer append using one exact
-lexical source pin. The local attempt cannot move the owner and settles binary
+lexical source pin. Its consuming single-pin root combiner validates the pin
+before allocating exact root scratch; it needs no temporary pin vector. The local attempt cannot move the owner and settles binary
 usage only on commit. A miss returns the same tail to complete inventory
 admission; no selected bytes or writer epoch are replayed.
 

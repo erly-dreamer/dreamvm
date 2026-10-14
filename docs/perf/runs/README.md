@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Writable append single-pin allocation, 2026-10-14](gc-single-pin-2026-10-14.md)
+
 - [Shared pending cons-child storage, 2026-10-14](etf-cons-shared-2026-10-14.md)
 
 - [Owned ETF magnitude conversion against current code, 2026-10-14](etf-bignum-current-2026-10-14.md)

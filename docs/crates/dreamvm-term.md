@@ -483,6 +483,10 @@ liveness checks, exact direct start and kind validation, and the Tuple header
 check before returning its existing resident identity. Other boxed families
 retain generic semantic projection; public family classification is unchanged.
 
+The consuming single-pin root combiner and the owned-vector siblings share
+one validation and root-copy core. Single-pin callers need no staging vector;
+all pins retire before the exact root scratch is sealed.
+
 Transaction-local pin batch validation shares one lazy immutable admission
 reader within the call. Each pin still checks its domain, owner generation and
 scope epoch before admission, and each admission revalidates the root identity.
