@@ -135,9 +135,11 @@ identity stability, and rejection of identities not admitted by a VM.
 result.
 
 Criterion benchmarks in `benches/intern.rs` cover existing-name, new-name, and
-read-only lookup paths. On the reference development host, existing-name
-operations should remain under 250 ns per name and new-name admission under
-2 us per name. Investigate regressions over 10% before changing the lookup or
+read-only lookup paths. The new-name case admits a fixed batch into a fresh
+VM table each iteration; process-registry identities are reused after warmup.
+Table construction and populated-table destruction are outside timing. On the
+reference development host, existing-name operations should remain under
+250 ns per name and new-name admission under 2 us per name. Investigate regressions over 10% before changing the lookup or
 locking strategy.
 
 ## Performance work

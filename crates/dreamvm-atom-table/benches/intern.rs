@@ -47,12 +47,12 @@ fn bench_intern_existing(c: &mut Criterion) {
 }
 
 fn bench_intern_new(c: &mut Criterion) {
-    // Each iteration interns a fresh batch of distinct names so the slow path
-    // (write lock + insert) runs every time. We rebuild the table per iter to
-    // keep the name set distinct; the timed body is the intern loop only.
+    // Each iteration admits the batch into a fresh VM table, so the VM slow
+    // path runs every time. Canonical process-registry identities are reused
+    // after warmup. Setup and populated-table destruction are outside timing.
     let batch: Vec<String> = (0..1_024).map(|i| format!("fresh_atom_{i:07}")).collect();
     c.bench_function("intern_new/1024", |b| {
-        b.iter_batched(
+        b.iter_batched_ref(
             AtomTable::default,
             |table| {
                 let mut acc = 0u64;

@@ -16,6 +16,32 @@ Before taking a lead from this page:
   allocation or contention evidence; and
 - move accepted work to the backlog or a design document.
 
+## Atom-table UTF-8 length checks
+
+`dreamvm-atom-table/src/lib.rs::AtomTable::intern` and `existing` count every
+name's Unicode codepoints before lookup, including short already-admitted
+names. A valid Rust string of at most 255 bytes necessarily fits the
+255-codepoint cap. The canonical `erly-symbols` string constructor already
+uses a byte-length guard before counting. This is a verified medium-priority
+per-call cost on admission and read-only lookups, including scheduler `whereis`
+and native atom operations; net performance of adding a branch is unmeasured.
+
+Candidate: count only when `name.len() > 255`. Keep `intern`'s full character
+count inside that branch so `NameTooLong.len` remains exact, and use the
+corresponding short-circuit predicate in `existing`. Preserve acceptance of
+255 multibyte codepoints even when their byte length exceeds 255, and reject
+256 codepoints with no table mutation.
+
+Use the crate's `intern_existing/4096` and `existing_lookup/4096` benchmarks,
+extended with very short names, 255-byte names, valid longer multibyte names,
+and invalid over-cap names. Include populated tables and threaded lookups.
+Freeze the candidate and a crate-owned fixed-work harness before measurement;
+compare matched release A/A, then at least seven pinned interleaved A/B runs,
+reporting median instructions, cycles and CPU time. Check both eliminated
+scans and branch overhead on short names. Adopt a faster or equal and clearer
+result; record a measured rejection in the owning performance ledger otherwise.
+This candidate has not been compared against current code and is not rejected.
+
 ## Raw BIF arguments clone `Term`
 
 Generated synchronous BIF wrappers clone arguments decoded as an owned `Term`.

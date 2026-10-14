@@ -486,27 +486,27 @@ impl AtomTable {
         // A newly created canonical entry keeps this first admitting VM's
         // original Atom allocation origin even when another VM later imports
         // its identity. Existing registry backing is not recharged.
-        let index = match self.with_atom_scope(|| atom_registry::try_intern(name)) {
-            Ok(index) => index,
-            Err(error) => {
-                self.total_count.fetch_sub(1, Ordering::Relaxed);
-                return Err(match error {
-                    AtomRegistryError::CapacityExceeded { capacity } => {
-                        AtomTableError::ProcessCapacityExceeded { capacity }
-                    }
-                    AtomRegistryError::InvalidName(_) => AtomTableError::NameTooLong {
-                        len: name.chars().count(),
-                        max: 255,
-                    },
-                });
-            }
-        };
-        // The ordered inventory is also the cross-shard linearization point
-        // for a successful first admission. Keep its write guard until the
-        // shard entry is published, so `names()` cannot observe the inventory
-        // entry before the corresponding lookup entry exists. This lock is
-        // never taken by existing-name lookups.
         self.with_atom_scope(|| {
+            let index = match atom_registry::try_intern(name) {
+                Ok(index) => index,
+                Err(error) => {
+                    self.total_count.fetch_sub(1, Ordering::Relaxed);
+                    return Err(match error {
+                        AtomRegistryError::CapacityExceeded { capacity } => {
+                            AtomTableError::ProcessCapacityExceeded { capacity }
+                        }
+                        AtomRegistryError::InvalidName(_) => AtomTableError::NameTooLong {
+                            len: name.chars().count(),
+                            max: 255,
+                        },
+                    });
+                }
+            };
+            // The ordered inventory is also the cross-shard linearization point
+            // for a successful first admission. Keep its write guard until the
+            // shard entry is published, so `names()` cannot observe the inventory
+            // entry before the corresponding lookup entry exists. This lock is
+            // never taken by existing-name lookups.
             let admitted_name: Arc<str> = Arc::from(name);
             let mut admission_order = self
                 .admission_order
@@ -514,8 +514,8 @@ impl AtomTable {
                 .expect("atom-table admission-order lock poisoned");
             admission_order.push(Arc::clone(&admitted_name));
             state.by_name.insert(admitted_name, index.clone());
-        });
-        Ok(index)
+            Ok(index)
+        })
     }
 
     /// The existence predicate behind `list_to_existing_atom/1` and
@@ -553,7 +553,7 @@ impl AtomTable {
     /// name that was never interned. Never inserts.
     pub fn existing_latin1(&self, bytes: &[u8]) -> Option<AtomIndex> {
         let name = decode_latin1(bytes)?;
-        self.existing(&name)
+        self.existing(name.as_str())
     }
 
     /// Looks up the `AtomIndex` for an existing atom name.
@@ -628,7 +628,7 @@ impl AtomTable {
             len: bytes.len(),
             max: 255,
         })?;
-        self.intern(&name)
+        self.intern(name.as_str())
     }
 
     /// Returns every name this VM has admitted, in this table's admission
@@ -705,13 +705,11 @@ impl Default for AtomTable {
 /// Returns `None` when the name exceeds OTP's 255-character cap (for Latin-1
 /// each byte is exactly one codepoint, so `bytes.len()` is the codepoint
 /// count). Delegates to `erly_symbols::Atom::from_latin1` so the decode and
-/// the cap check stay identical to the canonical interning path; the only
-/// difference is that this returns the bare `String` so callers can either
-/// `intern` it (mint) or `existing`-look-it-up (read-only) without forking
-/// the decode logic. The only `from_latin1` error is `TooLong`, which maps to
-/// `None` here.
-fn decode_latin1(bytes: &[u8]) -> Option<String> {
-    Atom::from_latin1(bytes).ok().map(|a| a.as_str().to_owned())
+/// the cap check stay identical to the canonical interning path. Callers borrow
+/// the decoded name for admission or a read-only lookup without copying it.
+/// The only `from_latin1` error is `TooLong`, which maps to `None` here.
+fn decode_latin1(bytes: &[u8]) -> Option<Atom> {
+    Atom::from_latin1(bytes).ok()
 }
 
 /// Compute the shard id for a name using FxHash.
