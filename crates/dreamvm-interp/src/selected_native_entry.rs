@@ -2515,149 +2515,16 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
             NativeIntegerSlot::NonValue => Ok(self.heap.non_value()),
         }
     }
-    /// Probe a canonical pure argument return under this original heap loan.
-    /// # Errors
-    /// Rejects a word that cannot be qualified against this process heap.
+    /// Lend one shared term reader until this synchronous callback completes.
+    /// It is dropped before caller publication, collection or suspension.
     #[doc(hidden)]
-    pub fn probe_argument_forwarding(
+    pub fn with_read_scope<R>(
         &mut self,
-        bif: BifRef,
-        arguments: [NativeIntegerSlot; 2],
-    ) -> Result<Option<(usize, i32)>, NativeLocalCallEntryRefusal> {
-        let mut words = [self.heap.nil(); 2];
-        for (word, argument) in words.iter_mut().zip(arguments) {
-            *word = match argument {
-                // The canonical BIF reader qualifies every projected argument
-                // under the loan below; avoid a separate discarded projection.
-                NativeIntegerSlot::Resident(resident) => resident,
-                _ => self.word(argument)?,
-            };
-        }
-        let Some(table) = self.process.bif_table.as_deref() else {
-            return Ok(None);
-        };
-        Ok(self.heap.with_term_read_loan(|loan| {
-            let backend = DirectProcessBifTermBackend {
-                arguments: &words,
-                context: loan,
-            };
-            let brand = NativeCallBrand::new();
-            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
-            table
-                .probe_argument_forwarding(bif, args)
-                .map(|(ordinal, cost)| {
-                    let cost = cost
-                        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-                        .unwrap_or(0)
-                        .min(i32::MAX as u32) as i32;
-                    (ordinal, cost)
-                })
-        }))
-    }
-
-    /// Invoke the canonical fixed counter body inside this original heap loan.
-    /// The fixed return word is admitted before any effect; argument rejection
-    /// keeps ordinary exception publication without applying an update.
-    #[doc(hidden)]
-    pub fn try_fixed_counter_add(
-        &mut self,
-        bif: BifRef,
-        arguments: [NativeIntegerSlot; 3],
-        result: ProcessWord,
-        reductions: i32,
-    ) -> Result<Option<i32>, NativeLocalCallEntryRefusal> {
-        if !matches!(arguments[1], NativeIntegerSlot::Small(_))
-            || !matches!(arguments[2], NativeIntegerSlot::Small(_))
-            || self.process.resident_stateless_bif.is_some()
-            || self.process.selected_call_trace.is_some()
-            || self.process.selected_completed_call_trace_entry.is_some()
-            || self.process.resident_lexical_semantic.identity.is_some()
-        {
-            return Ok(None);
-        }
-        self.word(NativeIntegerSlot::Resident(result))?;
-        let mut words = [self.heap.nil(); 3];
-        for (word, argument) in words.iter_mut().zip(arguments) {
-            *word = match argument {
-                NativeIntegerSlot::Resident(word) => word,
-                _ => self.word(argument)?,
-            };
-        }
-        let Some(table) = self.process.bif_table.as_deref() else {
-            return Ok(None);
-        };
-        if !table.is_selected_counters_add(bif) {
-            return Ok(None);
-        }
-        let Some(cost) = table.entry_view(bif).and_then(|entry| {
-            (entry.visibility == dreamvm_bif_traits::BifVisibility::Public)
-                .then(|| entry.cost_model.constant())
-                .flatten()
-        }) else {
-            return Ok(None);
-        };
-        let cost = cost
-            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
-            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
-            .unwrap_or(0)
-            .min(i32::MAX as u32) as i32;
-        if reductions <= cost {
-            return Ok(None);
-        }
-        let proof = dreamvm_term::execution_word_proof();
-        let dreamvm_term::DecodedExecutionWord::Atom(index) = proof
-            .classify_raw(proof.execution_bits(result))
-            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
-        else {
-            return Err(NativeLocalCallEntryRefusal::Slot);
-        };
-        let atom = dreamvm_term::atom_registry::resolve(index)
-            .filter(|entry| entry.name() == "ok")
-            .ok_or(NativeLocalCallEntryRefusal::Slot)?
-            .atom_index()
-            .atom()
-            .clone();
-        let mut remaining = reductions;
-        let mut incident = None;
-        let mut retirement = Vec::new();
-        let invocation = self
-            .heap
-            .with_term_read_loan(|loan| {
-                let backend = DirectProcessBifTermBackend {
-                    arguments: &words,
-                    context: loan,
-                };
-                ProcessImpl::<P>::invoke_resident_stateless_body(
-                    ResidentBifTarget::Stateless(bif),
-                    ResidentStatelessBifSite::CallExt,
-                    &mut incident,
-                    &mut retirement,
-                    &mut remaining,
-                    &backend,
-                    table,
-                    Some(atom.clone()),
-                    None,
-                )
-            })
-            .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
-        if let Some(incident) = incident {
-            std::panic::resume_unwind(incident);
-        }
-        if !retirement.is_empty() {
-            return Err(NativeLocalCallEntryRefusal::Publication);
-        }
-        match invocation {
-            ResidentStatelessBifInvocation::Synchronous {
-                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(returned),
-                retained_pins,
-            } if returned == atom && retained_pins.is_empty() => Ok(Some(remaining)),
-            ResidentStatelessBifInvocation::Synchronous {
-                terminal: ResidentStatelessBifStagedTerminal::Exception { value: None, .. },
-                retained_pins,
-            } if retained_pins.is_empty() => Ok(None),
-            _ => Err(NativeLocalCallEntryRefusal::Publication),
-        }
+        callback: impl for<'reader, 'owner> FnOnce(NativeLocalCallReader<'reader, 'owner, P>) -> R,
+    ) -> R {
+        let process = &*self.process;
+        self.heap
+            .with_term_read_loan(|terms| callback(NativeLocalCallReader { process, terms }))
     }
 
     /// Qualify current native slots against the original process heap.
@@ -3043,6 +2910,177 @@ impl<P: SchedulingPolicy> NativeLocalCallLoan<'_, '_, P> {
         Ok(())
     }
 }
+
+/// Lexical reader for synchronous projections inside one native invocation.
+/// It owns no heap, roots, resource provider or resumable state.
+#[doc(hidden)]
+pub struct NativeLocalCallReader<'reader, 'owner, P: SchedulingPolicy> {
+    process: &'reader ProcessImpl<P>,
+    terms: &'reader dreamvm_term::RegionSetTermReadLoan<'owner>,
+}
+impl<P: SchedulingPolicy> NativeLocalCallReader<'_, '_, P> {
+    /// Borrow the original VM epoch while this reader is live.
+    pub fn code_epoch(&self) -> &AtomicU64 {
+        self.process.code_load_epoch().as_atomic()
+    }
+    fn word(&self, slot: NativeIntegerSlot) -> Result<ProcessWord, NativeLocalCallEntryRefusal> {
+        let proof = dreamvm_term::execution_word_proof();
+        match slot {
+            NativeIntegerSlot::Small(value) => proof
+                .small(value)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot),
+            NativeIntegerSlot::Resident(word) => self
+                .terms
+                .with_term_ref(word, |_| word)
+                .map_err(|_| NativeLocalCallEntryRefusal::Slot),
+            NativeIntegerSlot::Nil => Ok(proof.nil()),
+            NativeIntegerSlot::NonValue => Ok(proof.non_value()),
+        }
+    }
+    /// Probe a canonical pure argument return under this original heap loan.
+    /// # Errors
+    /// Rejects a word that cannot be qualified against this process heap.
+    #[doc(hidden)]
+    pub fn probe_argument_forwarding(
+        &self,
+        bif: BifRef,
+        arguments: [NativeIntegerSlot; 2],
+    ) -> Result<Option<(usize, i32)>, NativeLocalCallEntryRefusal> {
+        let mut words = [dreamvm_term::execution_word_proof().nil(); 2];
+        for (word, argument) in words.iter_mut().zip(arguments) {
+            *word = match argument {
+                // The canonical BIF reader qualifies every projected argument
+                // under the loan below; avoid a separate discarded projection.
+                NativeIntegerSlot::Resident(resident) => resident,
+                _ => self.word(argument)?,
+            };
+        }
+        let Some(table) = self.process.bif_table.as_deref() else {
+            return Ok(None);
+        };
+        {
+            let backend = DirectProcessBifTermBackend {
+                arguments: &words,
+                context: self.terms,
+            };
+            let brand = NativeCallBrand::new();
+            let args = BifArgs::from_scope(TermScope::from_backend(&brand, &backend));
+            Ok(table
+                .probe_argument_forwarding(bif, args)
+                .map(|(ordinal, cost)| {
+                    let cost = cost
+                        .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+                        .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+                        .unwrap_or(0)
+                        .min(i32::MAX as u32) as i32;
+                    (ordinal, cost)
+                }))
+        }
+    }
+
+    /// Invoke the canonical fixed counter body inside this original heap loan.
+    /// The fixed return word is admitted before any effect; argument rejection
+    /// keeps ordinary exception publication without applying an update.
+    #[doc(hidden)]
+    pub fn try_fixed_counter_add(
+        &self,
+        bif: BifRef,
+        arguments: [NativeIntegerSlot; 3],
+        result: ProcessWord,
+        reductions: i32,
+    ) -> Result<Option<i32>, NativeLocalCallEntryRefusal> {
+        if !matches!(arguments[1], NativeIntegerSlot::Small(_))
+            || !matches!(arguments[2], NativeIntegerSlot::Small(_))
+            || self.process.resident_stateless_bif.is_some()
+            || self.process.selected_call_trace.is_some()
+            || self.process.selected_completed_call_trace_entry.is_some()
+            || self.process.resident_lexical_semantic.identity.is_some()
+        {
+            return Ok(None);
+        }
+        self.word(NativeIntegerSlot::Resident(result))?;
+        let mut words = [dreamvm_term::execution_word_proof().nil(); 3];
+        for (word, argument) in words.iter_mut().zip(arguments) {
+            *word = match argument {
+                NativeIntegerSlot::Resident(word) => word,
+                _ => self.word(argument)?,
+            };
+        }
+        let Some(table) = self.process.bif_table.as_deref() else {
+            return Ok(None);
+        };
+        if !table.is_selected_counters_add(bif) {
+            return Ok(None);
+        }
+        let Some(cost) = table.entry_view(bif).and_then(|entry| {
+            (entry.visibility == dreamvm_bif_traits::BifVisibility::Public)
+                .then(|| entry.cost_model.constant())
+                .flatten()
+        }) else {
+            return Ok(None);
+        };
+        let cost = cost
+            .saturating_mul(P::COST_MULTIPLIER_NUMERATOR)
+            .checked_div(P::COST_MULTIPLIER_DENOMINATOR)
+            .unwrap_or(0)
+            .min(i32::MAX as u32) as i32;
+        if reductions <= cost {
+            return Ok(None);
+        }
+        let proof = dreamvm_term::execution_word_proof();
+        let dreamvm_term::DecodedExecutionWord::Atom(index) = proof
+            .classify_raw(proof.execution_bits(result))
+            .map_err(|_| NativeLocalCallEntryRefusal::Slot)?
+        else {
+            return Err(NativeLocalCallEntryRefusal::Slot);
+        };
+        let atom = dreamvm_term::atom_registry::resolve(index)
+            .filter(|entry| entry.name() == "ok")
+            .ok_or(NativeLocalCallEntryRefusal::Slot)?
+            .atom_index()
+            .atom()
+            .clone();
+        let mut remaining = reductions;
+        let mut incident = None;
+        let mut retirement = Vec::new();
+        let invocation = {
+            let backend = DirectProcessBifTermBackend {
+                arguments: &words,
+                context: self.terms,
+            };
+            ProcessImpl::<P>::invoke_resident_stateless_body(
+                ResidentBifTarget::Stateless(bif),
+                ResidentStatelessBifSite::CallExt,
+                &mut incident,
+                &mut retirement,
+                &mut remaining,
+                &backend,
+                table,
+                Some(atom.clone()),
+                None,
+            )
+        }
+        .map_err(|_| NativeLocalCallEntryRefusal::Publication)?;
+        if let Some(incident) = incident {
+            std::panic::resume_unwind(incident);
+        }
+        if !retirement.is_empty() {
+            return Err(NativeLocalCallEntryRefusal::Publication);
+        }
+        match invocation {
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::ReturnAtom(returned),
+                retained_pins,
+            } if returned == atom && retained_pins.is_empty() => Ok(Some(remaining)),
+            ResidentStatelessBifInvocation::Synchronous {
+                terminal: ResidentStatelessBifStagedTerminal::Exception { value: None, .. },
+                retained_pins,
+            } if retained_pins.is_empty() => Ok(None),
+            _ => Err(NativeLocalCallEntryRefusal::Publication),
+        }
+    }
+}
+
 impl<P: SchedulingPolicy> Drop for NativeLocalCallLoan<'_, '_, P> {
     fn drop(&mut self) {
         if !self.published

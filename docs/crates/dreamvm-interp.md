@@ -3087,6 +3087,14 @@ does not qualify all trace, reload, collection or scheduler fairness cases.
 The prepared result must resolve to the canonical registry's `ok` atom; the
 loan clones that existing identity without allocating a new atom name.
 
+Synchronous native projections share one invocation-scoped term reader. The
+reader borrows the original process and the existing ProcessTermScope owner;
+its lazy source opens once while generated computation and canonical rootless
+BIF projections continue without heap mutation. Every projected argument still
+passes the canonical reader. The higher-ranked callback ends before return or
+before-instruction publication, collection, external parking or suspension.
+No read view, owner or resource provider is retained across a yield.
+
 The integer loan keeps its direct ProcessTermScope path. Term control also has
 a context-backed carrier that accepts the slot's original ProcessBifCtx only
 after checking its current process key, resident operations, and activated

@@ -180,24 +180,40 @@ impl NativeLocalCallEntryProbe for Executor {
                     Instruction::Label { .. }
                         | Instruction::Line { .. }
                         | Instruction::DebugLine { .. }
-                        | Instruction::Move { .. }
-                        | Instruction::Swap { .. }
-                        | Instruction::Allocate { .. }
-                        | Instruction::AllocateHeap { .. }
-                        | Instruction::Deallocate { .. }
-                        | Instruction::CallExt { .. }
                         | Instruction::CallExtOnly { .. }
-                        | Instruction::Return
                 )
             });
+            let literal_handoff = instructions
+                .iter()
+                .take_while(|instruction| {
+                    matches!(
+                        instruction,
+                        Instruction::Label { .. }
+                            | Instruction::Line { .. }
+                            | Instruction::DebugLine { .. }
+                            | Instruction::Move { .. }
+                            | Instruction::Swap { .. }
+                            | Instruction::Allocate { .. }
+                            | Instruction::AllocateHeap { .. }
+                            | Instruction::Deallocate { .. }
+                    )
+                })
+                .any(|instruction| {
+                    matches!(instruction,
+                        Instruction::Move { src: dreamvm_ir::Operand::Literal(value), .. }
+                            if matches!(value.as_ref(), dreamvm_ir::ModuleValue::Atom(_))
+                    )
+                });
             if passthrough
+                || literal_handoff
                 || instructions.iter().any(|instruction| {
                     crate::execution_word_lowering::validate_integer_instruction(instruction, bifs)
                         .is_err()
                 })
             {
-                // A register/frame-only external wrapper adds native entry and
-                // immediate handoff without computation. Reuse its skip bitmap.
+                // A leading atom move deopts before any computation or projected
+                // call. Other wrappers can do native work in projected callees.
+                // Reuse the original entry skip bitmap for this certain handoff.
                 module.jit_skip_mark(entry_ip);
                 return false;
             }
@@ -867,208 +883,225 @@ fn execute(
         initial.resume,
         initial.parent_count as u64,
     ];
-    loop {
-        let original_x = scratch.x;
-        let original_y = scratch.y;
-        let original_metadata = scratch.metadata;
-        let status = {
-            let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
-            let selector = scratch.metadata[2];
-            let parents = usize::try_from(scratch.metadata[3]).map_err(|_| ())?;
-            let mut inputs = IntegerEntryInputs::new(
-                loan.code_epoch(),
-                &mut scratch.x,
-                &mut scratch.y,
-                &mut scratch.parents,
-                &mut scratch.metadata,
-                reductions,
-                initial.observed_epoch,
-                selector,
-                parents,
-            )
-            .ok_or(())?;
-            let (runtime, code, frame) = inputs.contexts();
-            // SAFETY: the sole loader sealed this exact nonempty role7 definition
-            // and its closed local SystemV body. The exact generation binding and
-            // original resident loan remain live. Actual adapter types borrow all
-            // bounded banks and the original AtomicU64 for this synchronous call.
-            // No generated pointer is retained or decoded as term ownership.
-            unsafe {
-                let entry: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u32 =
-                    core::mem::transmute(entry.as_ptr());
-                entry(runtime, code, frame)
-            }
-        };
-        #[cfg(test)]
-        observation::record(module.metadata.source_identity, initial.resume != 0, status);
-        if status == 4 {
-            let unchanged_parents =
-                scratch
-                    .typed_parents
-                    .iter()
-                    .enumerate()
-                    .all(|(index, parent)| {
-                        encode(parent.y0).ok() == Some(scratch.parents[index * 2])
-                            && parent.return_coordinate == scratch.parents[index * 2 + 1]
-                    });
-            return if scratch.x == original_x
-                && scratch.y == original_y
-                && scratch.metadata == original_metadata
-                && unchanged_parents
-            {
-                Ok(NativeExit::Bytecode)
-            } else {
-                Err(())
-            };
-        }
-        let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
-        if reductions > initial.reductions || scratch.metadata[1] != initial.observed_epoch {
-            return Err(());
-        }
-        let active = u32::try_from(scratch.metadata[3]).map_err(|_| ())?;
-        let verified = packet
-            .verify_parent_records(&scratch.parents, active, capacity as u32)
-            .map_err(|_| ())?;
-        if status == 0 {
-            if active != 0 {
-                return Err(());
-            }
-            let returned = packet
-                .execution()
-                .iter()
-                .flat_map(|ir| ir.instructions())
-                .find(|node| node.source.offset.index() as u64 + 1 == scratch.metadata[2])
+    let (status, original_x, original_y, original_metadata) = loan.with_read_scope(|reader| {
+        loop {
+            let original_x = scratch.x;
+            let original_y = scratch.y;
+            let original_metadata = scratch.metadata;
+            let status = {
+                let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
+                let selector = scratch.metadata[2];
+                let parents = usize::try_from(scratch.metadata[3]).map_err(|_| ())?;
+                let mut inputs = IntegerEntryInputs::new(
+                    reader.code_epoch(),
+                    &mut scratch.x,
+                    &mut scratch.y,
+                    &mut scratch.parents,
+                    &mut scratch.metadata,
+                    reductions,
+                    initial.observed_epoch,
+                    selector,
+                    parents,
+                )
                 .ok_or(())?;
-            if !matches!(
-                module.instructions.get(returned.source.offset.index()),
-                Some(dreamvm_ir::Instruction::Return)
-            ) {
+                let (runtime, code, frame) = inputs.contexts();
+                // SAFETY: the sole loader sealed this exact nonempty role7 definition
+                // and its closed local SystemV body. The exact generation binding and
+                // original resident loan remain live. Actual adapter types borrow all
+                // bounded banks and the original AtomicU64 for this synchronous call.
+                // No generated pointer is retained or decoded as term ownership.
+                unsafe {
+                    let entry: unsafe extern "C" fn(*const u8, *const u8, *mut u8) -> u32 =
+                        core::mem::transmute(entry.as_ptr());
+                    entry(runtime, code, frame)
+                }
+            };
+            #[cfg(test)]
+            observation::record(module.metadata.source_identity, initial.resume != 0, status);
+            let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
+            if reductions > initial.reductions || scratch.metadata[1] != initial.observed_epoch {
                 return Err(());
             }
-            loan.publish_return(decode(scratch.x[0])?, reductions)
+            let active = u32::try_from(scratch.metadata[3]).map_err(|_| ())?;
+            packet
+                .verify_parent_records(&scratch.parents, active, capacity as u32)
                 .map_err(|_| ())?;
-            return Ok(NativeExit::Bytecode);
+            let source_selector = scratch.metadata[2];
+            if status == 3
+                && let Some(calls) = scalar_calls
+                && calls.epoch == initial.observed_epoch
+                && reader
+                    .code_epoch()
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    == calls.epoch
+                && let Some(call) = calls
+                    .calls
+                    .iter()
+                    .find(|call| call.source as u64 + 1 == source_selector)
+            {
+                let result = match &call.operation {
+                    ProjectedCallOperation::Arithmetic { op, a, b } if reductions > call.cost => {
+                        if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =
+                            (decode(scratch.x[*a])?, decode(scratch.x[*b])?)
+                        {
+                            use crate::compiler::InspectionIntegerOpcode as Op;
+                            let value = match op {
+                                Op::Add => a.checked_add(b),
+                                Op::Sub => a.checked_sub(b),
+                                Op::Mul => a.checked_mul(b),
+                                _ => None,
+                            };
+                            value
+                                .filter(|value| {
+                                    (dreamvm_term::fixnum::FIXNUM_MIN
+                                        ..=dreamvm_term::fixnum::FIXNUM_MAX)
+                                        .contains(value)
+                                })
+                                .map(|value| (encode(NativeIntegerSlot::Small(value)), call.cost))
+                        } else {
+                            None
+                        }
+                    }
+                    ProjectedCallOperation::Forward { bif } => reader
+                        .probe_argument_forwarding(
+                            *bif,
+                            [decode(scratch.x[0])?, decode(scratch.x[1])?],
+                        )
+                        .map_err(|_| ())?
+                        .filter(|(_, cost)| reductions > *cost)
+                        .map(|(ordinal, cost)| (Ok(scratch.x[ordinal]), cost)),
+                    ProjectedCallOperation::FixedCounter { bif, result } => reader
+                        .try_fixed_counter_add(
+                            *bif,
+                            [
+                                decode(scratch.x[0])?,
+                                decode(scratch.x[1])?,
+                                decode(scratch.x[2])?,
+                            ],
+                            *result,
+                            reductions,
+                        )
+                        .map_err(|_| ())?
+                        .map(|remaining| {
+                            (
+                                Ok(execution_word_proof().execution_bits(*result)),
+                                reductions.saturating_sub(remaining),
+                            )
+                        }),
+                    _ => None,
+                };
+                if let Some((value, cost)) = result {
+                    let value = value?;
+                    scratch.x.fill(encode(NativeIntegerSlot::Nil)?);
+                    scratch.x[0] = value;
+                    scratch.metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
+                    scratch.metadata[2] = call.successor as u64 + 1;
+                    continue;
+                }
+            }
+            break Ok((status, original_x, original_y, original_metadata));
         }
-        if !matches!(status, 1..=3) {
+    })?;
+    if status == 4 {
+        let unchanged_parents = scratch
+            .typed_parents
+            .iter()
+            .enumerate()
+            .all(|(index, parent)| {
+                encode(parent.y0).ok() == Some(scratch.parents[index * 2])
+                    && parent.return_coordinate == scratch.parents[index * 2 + 1]
+            });
+        return if scratch.x == original_x
+            && scratch.y == original_y
+            && scratch.metadata == original_metadata
+            && unchanged_parents
+        {
+            Ok(NativeExit::Bytecode)
+        } else {
+            Err(())
+        };
+    }
+    let reductions = i32::try_from(scratch.metadata[0] as i64).map_err(|_| ())?;
+    if reductions > initial.reductions || scratch.metadata[1] != initial.observed_epoch {
+        return Err(());
+    }
+    let active = u32::try_from(scratch.metadata[3]).map_err(|_| ())?;
+    let verified = packet
+        .verify_parent_records(&scratch.parents, active, capacity as u32)
+        .map_err(|_| ())?;
+    if status == 0 {
+        if active != 0 {
             return Err(());
         }
-        let source_selector = scratch.metadata[2];
-        if status == 3
-            && let Some(calls) = scalar_calls
-            && calls.epoch == initial.observed_epoch
-            && loan.code_epoch().load(std::sync::atomic::Ordering::SeqCst) == calls.epoch
-            && let Some(call) = calls
-                .calls
-                .iter()
-                .find(|call| call.source as u64 + 1 == source_selector)
-        {
-            let result = match &call.operation {
-                ProjectedCallOperation::Arithmetic { op, a, b } if reductions > call.cost => {
-                    if let (NativeIntegerSlot::Small(a), NativeIntegerSlot::Small(b)) =
-                        (decode(scratch.x[*a])?, decode(scratch.x[*b])?)
-                    {
-                        use crate::compiler::InspectionIntegerOpcode as Op;
-                        let value = match op {
-                            Op::Add => a.checked_add(b),
-                            Op::Sub => a.checked_sub(b),
-                            Op::Mul => a.checked_mul(b),
-                            _ => None,
-                        };
-                        value
-                            .filter(|value| {
-                                (dreamvm_term::fixnum::FIXNUM_MIN
-                                    ..=dreamvm_term::fixnum::FIXNUM_MAX)
-                                    .contains(value)
-                            })
-                            .map(|value| (encode(NativeIntegerSlot::Small(value)), call.cost))
-                    } else {
-                        None
-                    }
-                }
-                ProjectedCallOperation::Forward { bif } => loan
-                    .probe_argument_forwarding(*bif, [decode(scratch.x[0])?, decode(scratch.x[1])?])
-                    .map_err(|_| ())?
-                    .filter(|(_, cost)| reductions > *cost)
-                    .map(|(ordinal, cost)| (Ok(scratch.x[ordinal]), cost)),
-                ProjectedCallOperation::FixedCounter { bif, result } => loan
-                    .try_fixed_counter_add(
-                        *bif,
-                        [
-                            decode(scratch.x[0])?,
-                            decode(scratch.x[1])?,
-                            decode(scratch.x[2])?,
-                        ],
-                        *result,
-                        reductions,
-                    )
-                    .map_err(|_| ())?
-                    .map(|remaining| {
-                        (
-                            Ok(execution_word_proof().execution_bits(*result)),
-                            reductions.saturating_sub(remaining),
-                        )
-                    }),
-                _ => None,
-            };
-            if let Some((value, cost)) = result {
-                let value = value?;
-                scratch.x.fill(encode(NativeIntegerSlot::Nil)?);
-                scratch.x[0] = value;
-                scratch.metadata[0] = i64::from(reductions.saturating_sub(cost)) as u64;
-                scratch.metadata[2] = call.successor as u64 + 1;
-                continue;
-            }
-        }
-        // A projected leaf already names its exact sealed source and successor.
-        // Full frame publication needs the site only when the operation parks.
-        let site = packet
-            .sites()
+        let returned = packet
+            .execution()
             .iter()
-            .find(|site| site.source().offset.index() as u64 + 1 == source_selector)
+            .flat_map(|ir| ir.instructions())
+            .find(|node| node.source.offset.index() as u64 + 1 == scratch.metadata[2])
             .ok_or(())?;
-        scratch.typed_parents.clear();
-        for record in scratch.parents.chunks_exact(2).take(active as usize) {
-            scratch.typed_parents.push(NativeIntegerParent {
-                y0: decode(record[0])?,
-                return_coordinate: record[1],
-            });
+        if !matches!(
+            module.instructions.get(returned.source.offset.index()),
+            Some(dreamvm_ir::Instruction::Return)
+        ) {
+            return Err(());
         }
-        let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
-        for (slot, word) in x.iter_mut().zip(scratch.x) {
-            *slot = decode(word)?;
-        }
-        let frame = NativeIntegerFrame {
-            x,
-            y: [decode(scratch.y[0])?, decode(scratch.y[1])?],
-            frame_words: site.frame_words(),
-            parent_count: active as usize,
-            source: site.source(),
-            resume: source_selector,
-            reductions,
-            observed_epoch: scratch.metadata[1],
-        };
-        loan.publish_before_instruction(
-            frame,
-            &scratch.typed_parents,
-            verified.actions(),
-            site.debit(),
-            site,
-        )
-        .map_err(|_| ())?;
-        // Interrupt deopts to ordinary bytecode, which processes changed code/trace
-        // policy. Only an unchanged-epoch reduction yield retains native control.
-        if status == 3
-            && let Some(action) = packet.external_call(site.source())
-        {
-            loan.park_external_caller(action).map_err(|_| ())?;
-            return Ok(NativeExit::External);
-        }
-        return Ok(if status == 1 {
-            NativeExit::Yield
-        } else {
-            NativeExit::Bytecode
+        loan.publish_return(decode(scratch.x[0])?, reductions)
+            .map_err(|_| ())?;
+        return Ok(NativeExit::Bytecode);
+    }
+    if !matches!(status, 1..=3) {
+        return Err(());
+    }
+    let source_selector = scratch.metadata[2];
+    // A projected leaf already names its exact sealed source and successor.
+    // Full frame publication needs the site only when the operation parks.
+    let site = packet
+        .sites()
+        .iter()
+        .find(|site| site.source().offset.index() as u64 + 1 == source_selector)
+        .ok_or(())?;
+    scratch.typed_parents.clear();
+    for record in scratch.parents.chunks_exact(2).take(active as usize) {
+        scratch.typed_parents.push(NativeIntegerParent {
+            y0: decode(record[0])?,
+            return_coordinate: record[1],
         });
     }
+    let mut x = [NativeIntegerSlot::Nil; INTEGER_RUNNING_X_WORDS];
+    for (slot, word) in x.iter_mut().zip(scratch.x) {
+        *slot = decode(word)?;
+    }
+    let frame = NativeIntegerFrame {
+        x,
+        y: [decode(scratch.y[0])?, decode(scratch.y[1])?],
+        frame_words: site.frame_words(),
+        parent_count: active as usize,
+        source: site.source(),
+        resume: source_selector,
+        reductions,
+        observed_epoch: scratch.metadata[1],
+    };
+    loan.publish_before_instruction(
+        frame,
+        &scratch.typed_parents,
+        verified.actions(),
+        site.debit(),
+        site,
+    )
+    .map_err(|_| ())?;
+    // Interrupt deopts to ordinary bytecode, which processes changed code/trace
+    // policy. Only an unchanged-epoch reduction yield retains native control.
+    if status == 3
+        && let Some(action) = packet.external_call(site.source())
+    {
+        loan.park_external_caller(action).map_err(|_| ())?;
+        return Ok(NativeExit::External);
+    }
+    return Ok(if status == 1 {
+        NativeExit::Yield
+    } else {
+        NativeExit::Bytecode
+    });
 }
 
 #[cfg(feature = "scoped-term-control-jit")]

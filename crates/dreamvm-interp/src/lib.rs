@@ -194,8 +194,9 @@ pub use selected_native_entry::{
     NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent, NativeIntegerSlot,
     NativeLocalCallContextLoan, NativeLocalCallEntryMode, NativeLocalCallEntryProbe,
     NativeLocalCallEntryRefusal, NativeLocalCallEntryRequest, NativeLocalCallKind,
-    NativeLocalCallLoan, NativeTermControlInvocationEscape, NativeTermControlInvocationScope,
-    NativeTermControlLoan, NativeTermControlResult, NativeTermControlStep, NativeTermReturnRequest,
+    NativeLocalCallLoan, NativeLocalCallReader, NativeTermControlInvocationEscape,
+    NativeTermControlInvocationScope, NativeTermControlLoan, NativeTermControlResult,
+    NativeTermControlStep, NativeTermReturnRequest,
 };
 #[cfg(feature = "prepared-effect-loop-jit")]
 #[doc(hidden)]

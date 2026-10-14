@@ -67,6 +67,12 @@ the interpreter requalifies resident words before publication. This spike's
 focused yield, deoptimization and word/error checks do not establish complete
 compound-root GC, tracing, reload or fairness qualification.
 
+Repeated synchronous projections share the interpreter's existing lexical
+term reader for one uninterrupted native invocation. The generated body keeps
+its original bounded bank, debit and epoch checks. The shared reader drops
+before ordinary result or frame publication and every suspension or external
+park; only canonical words and source coordinates remain in scratch.
+
 Compound-input nomination shares the emitter's instruction admission check
 before accessing the native service. A definitively unsupported immutable
 head is recorded in the module's existing skip bitmap; later direct calls
@@ -75,12 +81,12 @@ distinct readiness route. The bit grants no execution authority and affects
 only eligibility. This prototype still needs review of shared module/BIF
 table compositions before production qualification.
 
-A compound-input external wrapper containing only source markers, moves,
-swaps, frame setup/teardown, external calls and returns also declines through
-that existing bitmap. Such a wrapper immediately hands work to ordinary
-dispatch without native computation. An atom-literal move can hand off even
-before its call. Entering the bounded product adds admission and publication
-work. Bodies with actual loop or arithmetic work retain their nomination.
+A compound-input pure external tail trampoline declines through the existing
+bitmap. A head whose initial source markers, moves, swaps and frame operations
+reach an atom-literal move before any computation or call also declines.
+That move deoptimizes immediately, adding admission and publication without
+native work. Other wrappers remain eligible because a projected callee can
+perform arithmetic in the same native invocation.
 
 ADR 0054 selects the scoped term-control product and its distinct ABI 3.0.
 Its prepared producer emits a closed entry, clause body and operation thunk
