@@ -4792,3 +4792,7 @@ mod poisoning_tests {
         assert_eq!(overrides.get(&pid), None);
     }
 }
+
+#[cfg(test)]
+#[path = "native_recipe_perf.rs"]
+mod recipe_perf;
