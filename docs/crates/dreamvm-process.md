@@ -1,5 +1,12 @@
 # dreamvm-process
 
+Owned signal batches attempt the same nonmoving inbox import as ordinary
+owned messages. A fit commits only vacant tail storage before the original
+signal publication credit is armed; aliases, output roles, construction
+accounting and retirement incidents retain their existing contracts. A miss
+keeps the original batch for complete-root guarded installation. Cohorts and
+rootless identity signals retain their ordinary inventory path.
+
 Inbox readiness and signal scanners retain constant-time debug counter and
 floor bounds. Complete count and signal-free-prefix reconciliation belongs to
 the mixed enqueue, take, restore and removal law. Repeated full reconciliation
