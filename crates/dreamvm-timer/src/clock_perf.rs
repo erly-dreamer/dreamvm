@@ -10,6 +10,7 @@ fn native_fixed_work() {
         .unwrap_or_else(|_| "200000".into())
         .parse()
         .unwrap();
+    assert!(iterations > 0);
     let readers: usize = std::env::var("DREAM_CLOCK_READERS")
         .unwrap_or_else(|_| "1".into())
         .parse()
