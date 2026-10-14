@@ -1,0 +1,3805 @@
+{
+  "observed_at_utc": "2026-10-14T12:09:59.924159+00:00",
+  "qualification": "loaded-host smoke; not quiet-host acceptance",
+  "host_process_snapshot": "COMMAND         STAT %CPU\nsystemd         Ss    0.0\nkthreadd        S     0.0\npool_workqueue_ S     0.0\nkworker/R-rcu_g I<    0.0\nkworker/R-sync_ I<    0.0\nkworker/R-kvfre I<    0.0\nkworker/R-slub_ I<    0.0\nkworker/R-netns I<    0.0\nkworker/0:0H-kb I<    0.0\nkworker/R-mm_pe I<    0.0\nksoftirqd/0     S     0.0\nrcu_preempt     I     0.0\nrcub/1          S     0.0\nrcu_exp_par_gp_ S     0.0\nrcu_exp_gp_kthr S     0.0\nmigration/0     S     0.0\nkprobe-optimize S     0.0\nidle_inject/0   S     0.0\ncpuhp/0         S     0.0\ncpuhp/1         S     0.0\nidle_inject/1   S     0.0\nmigration/1     S     0.0\nksoftirqd/1     S     0.0\nkworker/1:0H-kb I<    0.0\ncpuhp/2         S     0.0\nidle_inject/2   S     0.0\nmigration/2     S     0.0\nksoftirqd/2     S     0.0\nkworker/2:0H-kb I<    0.0\ncpuhp/3         S     0.0\nidle_inject/3   S     0.0\nmigration/3     S     0.0\nksoftirqd/3     S     0.0\nkworker/3:0H-kb I<    0.0\ncpuhp/4         S     0.0\nidle_inject/4   S     0.0\nmigration/4     S     0.0\nksoftirqd/4     S     0.0\nkworker/4:0H-kb I<    0.0\ncpuhp/5         S     0.0\nidle_inject/5   S     0.0\nmigration/5     S     0.0\nksoftirqd/5     S     0.0\nkworker/5:0H-kb I<    0.0\ncpuhp/6         S     0.0\nidle_inject/6   S     0.0\nmigration/6     S     0.0\nksoftirqd/6     S     0.0\nkworker/6:0H-i9 I<    0.0\ncpuhp/7         S     0.0\nidle_inject/7   S     0.0\nmigration/7     S     0.0\nksoftirqd/7     S     0.0\nkworker/7:0H-i9 I<    0.0\ncpuhp/8         S     0.0\nidle_inject/8   S     0.0\nmigration/8     S     0.0\nksoftirqd/8     S     0.0\nkworker/8:0H-kb I<    0.0\ncpuhp/9         S     0.0\nidle_inject/9   S     0.0\nmigration/9     S     0.0\nksoftirqd/9     S     0.0\nkworker/9:0H-kb I<    0.0\ncpuhp/10        S     0.0\nidle_inject/10  S     0.0\nmigration/10    S     0.0\nksoftirqd/10    S     0.0\nkworker/10:0H-k I<    0.0\ncpuhp/11        S     0.0\nidle_inject/11  S     0.0\nmigration/11    S     0.0\nksoftirqd/11    S     0.0\nkworker/11:0H-k I<    0.0\ncpuhp/12        S     0.0\nidle_inject/12  S     0.0\nmigration/12    S     0.0\nksoftirqd/12    S     0.0\nkworker/12:0H-k I<    0.0\nrcub/2          S     0.0\nrcu_exp_par_gp_ S     0.0\ncpuhp/13        S     0.0\nidle_inject/13  S     0.0\nmigration/13    S     0.0\nksoftirqd/13    S     0.0\nkworker/13:0H-k I<    0.0\ncpuhp/14        S     0.0\nidle_inject/14  S     0.0\nmigration/14    S     0.0\nksoftirqd/14    S     0.0\nkworker/14:0H-k I<    0.0\ncpuhp/15        S     0.0\nidle_inject/15  S     0.0\nmigration/15    S     0.0\nksoftirqd/15    S     0.0\nkworker/15:0H-k I<    0.0\ncpuhp/16        S     0.0\nidle_inject/16  S     0.0\nmigration/16    S     0.0\nksoftirqd/16    S     0.0\nkworker/16:0H-k I<    0.0\ncpuhp/17        S     0.0\nidle_inject/17  S     0.0\nmigration/17    S     0.0\nksoftirqd/17    S     0.0\nkworker/17:0H-k I<    0.0\ncpuhp/18        S     0.0\nidle_inject/18  S     0.0\nmigration/18    S     0.0\nksoftirqd/18    S     0.0\nkworker/18:0H-k I<    0.0\ncpuhp/19        S     0.0\nidle_inject/19  S     0.0\nmigration/19    S     0.0\nksoftirqd/19    S     0.0\nkworker/19:0H-k I<    0.0\ncpuhp/20        S     0.0\nidle_inject/20  S     0.0\nmigration/20    S     0.0\nksoftirqd/20    S     0.0\nkworker/20:0H-k I<    0.0\ncpuhp/21        S     0.0\nidle_inject/21  S     0.0\nmigration/21    S     0.0\nksoftirqd/21    S     0.0\nkworker/21:0H-k I<    0.0\ncpuhp/22        S     0.0\nidle_inject/22  S     0.0\nmigration/22    S     0.0\nksoftirqd/22    S     0.0\nkworker/22:0H-k I<    0.0\ncpuhp/23        S     0.0\nidle_inject/23  S     0.0\nmigration/23    S     0.0\nksoftirqd/23    S     0.0\nkworker/23:0H-k I<    0.0\nkdevtmpfs       S     0.0\nkworker/R-inet_ I<    0.0\nrcu_tasks_kthre I     0.0\nrcu_tasks_rude_ I     0.0\nkauditd         S     0.0\nkhungtaskd      S     0.0\noom_reaper      S     0.0\nkworker/R-write I<    0.0\nkcompactd0      S     0.0\nksmd            SN    0.0\nkhugepaged      SN    0.0\nkworker/R-kbloc I<    0.0\nkworker/R-blkcg I<    0.0\nkworker/R-kinte I<    0.0\nirq/9-acpi      S     0.0\nkworker/R-tpm_d I<    0.0\nkworker/R-ata_s I<    0.0\nkworker/R-edac- I<    0.0\nkworker/R-devfr I<    0.0\nwatchdogd       S     0.0\nkworker/R-quota I<    0.0\nirq/122-dmar0-p S     0.0\nirq/123-dmar1-p S     0.0\nkswapd0         S     0.3\nkworker/R-kthro I<    0.0\nirq/124-aerdrv  S     0.0\nirq/125-aerdrv  S     0.0\nirq/126-aerdrv  S     0.0\nirq/126-pciehp  S     0.0\nirq/127-aerdrv  S     0.0\nirq/128-aerdrv  S     0.0\nirq/129-aerdrv  S     0.0\nirq/130-aerdrv  S     0.0\nirq/131-aerdrv  S     0.0\nirq/132-pciehp  S     0.0\nirq/133-pciehp  S     0.0\nkworker/R-acpi_ I<    0.0\nhwrng           S     0.0\nkworker/R-hfi-u I<    0.0\nkworker/R-mld   I<    0.0\nkworker/R-ipv6_ I<    0.0\nkworker/R-kstrp I<    0.0\nkworker/R-zswap I<    0.0\nkworker/u101:0- I<    0.0\nkworker/u102:0  I<    0.0\nkworker/u103:0  I<    0.0\nkworker/R-nvme- I<    0.0\nkworker/R-nvme- I<    0.0\nkworker/R-nvme- I<    0.0\nkworker/R-nvme- I<    0.0\nkworker/22:1H-k I<    0.0\nkworker/R-ttm   I<    0.0\ncard1-crtc0     S     0.0\ncard1-crtc1     S     0.0\ncard1-crtc2     S     0.0\ncard1-crtc3     S     0.0\nkworker/6:1H-kb I<    0.0\nkworker/20:1H-i I<    0.0\nkworker/7:1H-kb I<    0.0\nkworker/14:1H-k I<    0.0\nkworker/R-kdmfl I<    0.0\nkworker/R-kcryp I<    0.0\nkworker/R-kcryp I<    0.0\ndmcrypt_write/2 S     0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nkworker/R-btrfs I<    0.0\nbtrfs-cleaner   S     0.0\nbtrfs-transacti S     0.1\nkworker/10:1H-k I<    0.0\nkworker/0:1H-kb I<    0.0\nkworker/18:1H-k I<    0.0\nkworker/19:1H-k I<    0.0\nkworker/21:1H-k I<    0.0\nkworker/8:1H-kb I<    0.0\nkworker/12:1H-k I<    0.0\nkworker/2:1H-kb I<    0.0\nkworker/3:1H-kb I<    0.0\nkworker/1:1H-kb I<    0.0\nkworker/16:1H-k I<    0.0\nsystemd-journal Ss    0.0\nkworker/13:1H-k I<    0.0\nsystemd-userdbd Ss    0.0\nkworker/9:1H-kb I<    0.0\npsimon          S     0.0\nsystemd-timesyn Ssl   0.0\nsystemd-udevd   Ss    0.0\npsimon          S     0.0\nkworker/23:1H-k I<    0.0\nkworker/15:1H-k I<    0.0\nkworker/4:1H-kb I<    0.0\nkworker/5:1H-kb I<    0.0\nkworker/11:1H-k I<    0.0\nkworker/17:1H-k I<    0.0\nirq/209-mei_me  S     0.0\nirq/16-processo S     0.0\nkworker/R-cfg80 I<    0.0\nirq/216-iwlwifi S     0.0\nirq/217-iwlwifi S     0.0\nirq/218-iwlwifi S     0.0\nirq/219-iwlwifi S     0.0\nirq/220-iwlwifi S     0.0\nirq/221-iwlwifi S     0.0\nirq/222-iwlwifi S     0.0\nirq/223-iwlwifi S     0.0\nirq/224-iwlwifi S     0.0\nirq/225-iwlwifi S     0.0\nirq/226-iwlwifi S     0.0\nirq/227-iwlwifi S     0.0\nirq/228-iwlwifi S     0.0\nirq/229-iwlwifi S     0.0\nirq/230-iwlwifi S     0.0\nirq/231-iwlwifi S     0.0\nirq/249-ice-000 S     0.0\nkworker/u101:1- I<    0.0\nice-ptp-0000:02 S     0.0\nirq/264-ice-000 S     0.0\nice-ptp-0000:02 S     0.0\nkworker/R-ib-co I<    0.0\nkworker/R-ib-co I<    0.0\nkworker/R-ib_mc I<    0.0\nkworker/R-ib_nl I<    0.0\ndbus-broker-lau Ss    0.0\ndbus-broker     S     0.0\nsystemd-logind  Ss    0.0\npsimon          S     0.0\nNetworkManager  Ssl   0.0\nkworker/R-ib_ma I<    0.0\nkworker/R-ib_ma I<    0.0\nrdma-ndd        Ss    0.0\nkworker/R-iw_cm I<    0.0\nkworker/R-rpcio I<    0.0\nkworker/R-xprti I<    0.0\nkworker/R-rdma_ I<    0.0\ntailscaled      Ssl   0.3\nwpa_supplicant  Ss    0.0\nkworker/R-iscsi I<    0.0\nsshd            Ss    0.0\nagetty          Ss+   0.0\nsystemd         Ss    0.0\n(sd-pam)        S     0.0\ntmux: server    Rs    0.0\nbash            Ss    0.0\ndbus-broker-lau Ss    0.0\ndbus-broker     S     0.0\nbash            Ss    0.0\nbash            Ss    0.0\nadb             Ssl   0.0\ncodex           Sl+   1.5\ncodex-code-mode Sl    0.0\ncodex           Sl+   0.1\ncodex-code-mode Sl    0.0\ncodex           Ssl   0.0\nsshd-session    Ss    0.0\nsshd-session    S     0.4\nbash            Ss    0.0\nbash            Ss    0.0\ntm              S+    0.0\ntmux: client    S+    0.0\ntm              S+    0.0\ntmux: client    S+    0.0\nepmd            S     0.0\nbash            Ss+   0.0\nbash            Ss    0.0\nbash            Ss+   0.0\nudisksd         Ssl   0.0\npolkitd         Ssl   0.0\nupowerd         Ssl   0.0\ncodex           Sl+   2.4\ndirmngr         Ss    0.0\ngpg-agent       SLs   0.0\nkworker/u99:4-k I     0.1\nkworker/u97:14- I     0.3\nkworker/u98:19- I     0.1\nkworker/u99:5-b I     0.1\nkworker/u98:0-b I     0.1\nkworker/u97:6-k I     0.1\nssh             Ss    0.0\nxdg-desktop-por Ssl   0.0\nxdg-permission- Ssl   0.0\nxdg-document-po Ssl   0.0\nfusermount3     Ss    0.0\nrtkit-daemon    SNsl  0.0\npipewire        Ssl   0.0\nwireplumber     Ssl   0.0\ncodex           Ssl   0.0\nkworker/u96:0-b I     0.0\nkworker/21:1-cg I     0.0\nkworker/u97:10- I     0.2\nkworker/u99:9-b I     0.2\nkworker/u100:0- I<    0.0\nbash            Ss+   0.0\ngpg-agent       SLsl  0.0\nscdaemon        SLl   0.0\nkworker/u97:4-k I     0.3\nkworker/5:0-cgr I     0.0\nkworker/u98:1-k I     0.3\nkworker/u98:8-b I     0.3\nkworker/u100:2- I<    0.0\nkworker/u98:4-b I     0.3\nkworker/u99:1-k I     0.4\nkworker/u97:5-k I     0.5\nkworker/u97:7-b I     0.6\nkworker/u97:8-b I     0.5\nkworker/u97:11- I     0.5\nkworker/u99:3-b I     0.3\nkworker/u98:5-f I     0.3\nkworker/u98:6-k I     0.4\nkworker/u98:7-k I     0.5\nkworker/u98:11- I     0.5\nkworker/u99:7-b I     0.5\nkworker/u99:8-b I     0.4\nkworker/u99:11- I     0.4\nkworker/u97:15- I     0.5\ntm              S+    0.0\ntmux: client    S+    0.0\nclaude          Rl+   5.0\nkworker/15:1-cg I     0.0\nkworker/4:1-cgr I     0.0\nkworker/u98:14- I     0.3\nkworker/u99:16- I     0.4\nkworker/u97:0-b I     0.7\nkworker/0:0-cgr I     0.0\nkworker/u97:2-k I     0.7\nkworker/u97:13- I     0.8\nkworker/u97:17- I     0.6\nkworker/u97:18- I     0.5\nkworker/u97:19- I     0.7\nkworker/u99:17- I     0.4\nkworker/18:2-cg I     0.0\nkworker/u98:17- I     0.5\nkworker/u98:20- I     0.6\nkworker/u99:18- I     0.5\nkworker/u99:19- I     0.5\nkworker/u97:20- I     0.7\nkworker/u98:21- I     0.5\nkworker/u99:20- I     0.5\nat-spi-bus-laun Ssl   0.0\ndbus-broker-lau S     0.0\ndbus-broker     S     0.0\nat-spi2-registr Ssl   0.0\nkworker/u99:21- I     0.4\nkworker/11:2-cg I     0.0\nkworker/10:2-cg I     0.0\nkworker/u96:1-e I     0.0\nkworker/u97:23- I     0.8\nkworker/u98:23- I     0.4\nkworker/9:1-cgr I     0.0\nkworker/12:0-mm I     0.0\nkworker/20:0-cg I     0.0\nkworker/1:2-cgr I     0.0\nkworker/u99:26- I     0.3\nkworker/u98:24- I     0.5\nkworker/u97:24- I     0.7\nkworker/22:2-mm I     0.0\nkworker/17:2-cg I     0.0\nkworker/u97:27- I     0.6\nkworker/2:2-cgr I     0.0\nkworker/16:2-cg I     0.0\nkworker/19:1-cg I     0.0\njust            Ssl   0.0\nbash            S     0.0\nbash            Ss    0.0\nbash            S     0.0\ntail            S     0.0\nkworker/23:2-cg I     0.0\nkworker/3:1-cgr I     0.0\nkworker/14:0-cg I     0.0\nkworker/8:0-cgr I     0.0\nkworker/1:1-cgr I     0.0\nkworker/6:0-cgr I     0.0\nkworker/7:2-cgr I     0.0\nkworker/11:1-cg I     0.0\nkworker/17:1-cg I     0.0\nkworker/13:0-cg I     0.0\nkworker/16:0-cg I     0.0\nkworker/u99:2-b I     0.7\nkworker/u99:6-b I     0.6\nkworker/u99:10- I     0.4\nkworker/u99:12- I     0.7\nkworker/u99:13- I     0.6\nkworker/15:2-cg I     0.0\nkworker/12:1-cg I     0.0\nkworker/5:2-cgr I     0.0\nkworker/u98:3-e I     0.4\nkworker/u98:25- I     0.4\nkworker/u98:29- I     0.5\nkworker/u98:30- I     0.6\nkworker/u98:31- I     0.6\nkworker/20:2-cg I     0.0\nkworker/2:1-cgr I     0.0\nkworker/u99:14- I     0.6\nkworker/u97:29- I     0.7\nkworker/u97:30- I     0.6\nkworker/u97:32- I     0.4\nkworker/u99:15- I     0.5\nkworker/19:0-mm I     0.0\nkworker/23:0-mm I     0.0\njust            Ssl   0.0\nbash            S     0.0\nbash            Ss    0.0\nbash            S     0.0\ntail            S     0.0\nkworker/3:2-cgr I     0.0\nkworker/9:2-mm_ I     0.0\nkworker/21:0-mm I     0.0\nkworker/u99:22- I     0.6\nkworker/8:1-mm_ I     0.0\nkworker/18:0-cg I     0.0\nkworker/10:1-cg I     0.0\nkworker/6:1-eve I     0.0\nkworker/0:1-cgr I     0.0\nkworker/14:2-mm I     0.0\nkworker/7:1-eve I     0.0\nkworker/22:0-cg I     0.0\nkworker/4:2-eve I     0.0\nkworker/13:1-mm I     0.0\nbash            Ss    0.0\nbash            S     0.0\ntail            S     0.0\nkworker/2:0-eve I     0.0\nsystemd-userwor S     0.0\nkworker/17:0-mm I     0.0\nkworker/5:1-eve I     0.0\nkworker/20:1-mm I     0.0\nkworker/15:0-mm I     0.0\nsystemd-userwor S     0.0\nkworker/11:0-mm I     0.0\ntee             S     0.0\ncargo-nextest   Sl    0.9\nbash            S     0.0\nkworker/16:1-mm I     0.0\nkworker/19:2-cg I     0.0\nkworker/12:2-cg I     0.0\nkworker/u98:2-k I     0.6\nkworker/u98:9-k I     1.0\nkworker/3:0-eve I     0.0\nkworker/23:1-cg I     0.0\nkworker/u97:1-b I     1.4\nkworker/u97:3-b I     1.5\nkworker/u97:9-b I     1.7\nkworker/u97:12- I     0.0\nkworker/u99:0-b I     0.4\nkworker/u98:10- I     0.7\nkworker/9:0-cgr I     0.0\nsystemd-userwor S     0.0\nkworker/8:2-cgr I     0.0\nkworker/18:1-mm I     0.0\ntee             S     0.0\nbash            S     0.0\nbash            S     0.0\njava            Sl    1.1\njava            Ssl  30.7\nkworker/1:0-mm_ I     0.0\njava            Sl    228\nkworker/0:2-eve I     0.0\nkworker/10:0-mm I     0.0\nkworker/6:2     I     0.0\nworkflows-f9141 Sl   74.2\nworkflows-f9141 Sl   73.0\nworkflows-f9141 Sl   71.6\nworkflows-f9141 Sl   76.4\nworkflows-f9141 Sl   78.6\nworkflows-f9141 Sl   72.6\nworkflows-f9141 Sl   74.9\nworkflows-f9141 Sl   81.5\nworkflows-f9141 Sl   77.3\nworkflows-f9141 Sl   71.8\nworkflows-f9141 Sl   80.1\nsleep           S     0.0\nworkflows-f9141 Sl   82.3\nworkflows-f9141 Sl   89.6\nworkflows-f9141 Sl   91.4\nsleep           S     0.0\nworkflows-f9141 Sl   71.0\ncargo-nextest   Ss    0.8\ncargo           Sl    5.7\nrustc           Sl   83.4\nworkflows-f9141 Sl   94.3\nbash            Ss    0.0\nbash            S     0.0\ntail            S     0.0\nbash            Ss    0.0\npython3         S    20.0\nworkflows-f9141 Sl    0.0\nps              R     0.0\nbash            Ss+   0.0\nqemu-system-x86 Sl    6.5\ncrashpad_handle Sl    0.0\nkvm-pit/3529939 S     0.0\nnetsimd         Sl    0.7\nconmon          Ss    0.0\npostgres        Ss    0.0\npasst.avx2      Ss    0.0\naardvark-dns    Ssl   0.0\nrootlessport    Sl    0.0\nexe             Sl    0.0\nconmon          Ss    0.0\ngarage          Ssl   0.7\nrootlessport    Sl    0.0\nexe             Sl    0.0\npostgres        Ss    0.0\npostgres        Ss    0.0\npostgres        Ss    0.0\npostgres        Ss    0.0\npostgres        Ss    0.0\npostgres        Ss    0.0\npostgres        Ss    0.0\npostgres        Ss    0.0\ncatatonit       S     0.0\nbash            Ss    0.0\n",
+  "cases": {
+    "atom-first": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=atom-first",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "259000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/baseline",
+          "sha256": "83807e0a11af68b9360fe23d504691b790f072039935fbea64d461bf7012e525"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/atom-candidate",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 1177930990.0,
+            "B": 1177931057.0,
+            "delta_pct": 5.687939319543034e-06,
+            "ranges": {
+              "A": [
+                1177930748.0,
+                1177931400.0
+              ],
+              "B": [
+                1177930455.0,
+                1177932047.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 236774887.0,
+            "B": 236855417.0,
+            "delta_pct": 0.03401120829169546,
+            "ranges": {
+              "A": [
+                236501407.0,
+                237238307.0
+              ],
+              "B": [
+                236484172.0,
+                237368006.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 62.91,
+            "B": 62.6,
+            "delta_pct": -0.4927674455571407,
+            "ranges": {
+              "A": [
+                61.59,
+                63.43
+              ],
+              "B": [
+                61.51,
+                63.35
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 1177931363.0,
+            "B": 666927151.0,
+            "delta_pct": -43.38149301828208,
+            "ranges": {
+              "A": [
+                1177930696.0,
+                1177932079.0
+              ],
+              "B": [
+                666926722.0,
+                666927652.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 236889068.0,
+            "B": 197007677.0,
+            "delta_pct": -16.835471276369752,
+            "ranges": {
+              "A": [
+                236633833.0,
+                237283666.0
+              ],
+              "B": [
+                196733772.0,
+                197432536.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 61.96,
+            "B": 51.53,
+            "delta_pct": -16.833440929632015,
+            "ranges": {
+              "A": [
+                61.58,
+                63.65
+              ],
+              "B": [
+                51.28,
+                53.06
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 1177931585.0,
+            "cycles": 236587126.0,
+            "task-clock": 63.25
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 666926810.0,
+            "cycles": 196812829.0,
+            "task-clock": 52.71
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 1177930818.0,
+            "cycles": 236774887.0,
+            "task-clock": 62.5
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 1177932047.0,
+            "cycles": 236503734.0,
+            "task-clock": 61.64
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 1177930455.0,
+            "cycles": 236855417.0,
+            "task-clock": 62.6
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 1177930990.0,
+            "cycles": 237238307.0,
+            "task-clock": 63.42
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 1177931400.0,
+            "cycles": 236789127.0,
+            "task-clock": 63.43
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 1177931616.0,
+            "cycles": 236876277.0,
+            "task-clock": 63.35
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 1177931057.0,
+            "cycles": 236603141.0,
+            "task-clock": 63.2
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 1177931247.0,
+            "cycles": 236542851.0,
+            "task-clock": 61.59
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 1177931252.0,
+            "cycles": 236766783.0,
+            "task-clock": 63.3
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 1177931013.0,
+            "cycles": 237082039.0,
+            "task-clock": 62.72
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 1177931268.0,
+            "cycles": 237368006.0,
+            "task-clock": 62.24
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 1177930810.0,
+            "cycles": 236501407.0,
+            "task-clock": 62.91
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 1177930748.0,
+            "cycles": 236984904.0,
+            "task-clock": 62.89
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 1177930940.0,
+            "cycles": 236484172.0,
+            "task-clock": 61.51
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 1177931635.0,
+            "cycles": 236824772.0,
+            "task-clock": 61.62
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 666926722.0,
+            "cycles": 196962724.0,
+            "task-clock": 51.53
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 666927151.0,
+            "cycles": 197183750.0,
+            "task-clock": 51.55
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 1177931293.0,
+            "cycles": 236917361.0,
+            "task-clock": 61.96
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 1177931363.0,
+            "cycles": 236633833.0,
+            "task-clock": 61.58
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 666927236.0,
+            "cycles": 197007677.0,
+            "task-clock": 51.41
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 666927423.0,
+            "cycles": 196733772.0,
+            "task-clock": 51.28
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 1177932079.0,
+            "cycles": 236741221.0,
+            "task-clock": 62.05
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 1177930696.0,
+            "cycles": 237283666.0,
+            "task-clock": 63.65
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 666927086.0,
+            "cycles": 197432536.0,
+            "task-clock": 53.06
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 666926931.0,
+            "cycles": 197180485.0,
+            "task-clock": 51.5
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 1177930845.0,
+            "cycles": 236889068.0,
+            "task-clock": 61.75
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 1177931840.0,
+            "cycles": 236891049.0,
+            "task-clock": 63.39
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 666927652.0,
+            "cycles": 196860237.0,
+            "task-clock": 52.88
+          }
+        }
+      ]
+    },
+    "atom-last": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=atom-last",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "259000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/baseline",
+          "sha256": "83807e0a11af68b9360fe23d504691b790f072039935fbea64d461bf7012e525"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/atom-candidate",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 5495945411.0,
+            "B": 5495945530.0,
+            "delta_pct": 2.1652325710164178e-06,
+            "ranges": {
+              "A": [
+                5495944859.0,
+                5495945896.0
+              ],
+              "B": [
+                5495944807.0,
+                5495948317.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 863732457.0,
+            "B": 863119710.0,
+            "delta_pct": -0.07094175922579549,
+            "ranges": {
+              "A": [
+                860760445.0,
+                864881634.0
+              ],
+              "B": [
+                862283282.0,
+                867928815.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 218.05,
+            "B": 220.73,
+            "delta_pct": 1.2290759000229246,
+            "ranges": {
+              "A": [
+                216.09,
+                222.78
+              ],
+              "B": [
+                217.25,
+                229.01
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 5495945243.0,
+            "B": 4730941107.0,
+            "delta_pct": -13.91942790868158,
+            "ranges": {
+              "A": [
+                5495944810.0,
+                5495945990.0
+              ],
+              "B": [
+                4730940273.0,
+                4730941724.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 863699499.0,
+            "B": 781253101.0,
+            "delta_pct": -9.545727199732923,
+            "ranges": {
+              "A": [
+                863171095.0,
+                866701570.0
+              ],
+              "B": [
+                779041981.0,
+                782916059.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 218.65,
+            "B": 200.54,
+            "delta_pct": -8.282643494168774,
+            "ranges": {
+              "A": [
+                216.12,
+                223.81
+              ],
+              "B": [
+                195.61,
+                202.83
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 5495945332.0,
+            "cycles": 863542084.0,
+            "task-clock": 228.5
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 4730940360.0,
+            "cycles": 783145156.0,
+            "task-clock": 198.08
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 5495945896.0,
+            "cycles": 862393321.0,
+            "task-clock": 217.22
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 5495944807.0,
+            "cycles": 863119710.0,
+            "task-clock": 220.29
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 5495945708.0,
+            "cycles": 864033448.0,
+            "task-clock": 220.73
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 5495944995.0,
+            "cycles": 864000040.0,
+            "task-clock": 218.05
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 5495945479.0,
+            "cycles": 860760445.0,
+            "task-clock": 219.72
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 5495944977.0,
+            "cycles": 862283282.0,
+            "task-clock": 222.7
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 5495945790.0,
+            "cycles": 862940151.0,
+            "task-clock": 222.66
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 5495945558.0,
+            "cycles": 864881634.0,
+            "task-clock": 222.78
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 5495944930.0,
+            "cycles": 863711723.0,
+            "task-clock": 222.4
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 5495945168.0,
+            "cycles": 865083671.0,
+            "task-clock": 220.45
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 5495945530.0,
+            "cycles": 862958457.0,
+            "task-clock": 217.25
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 5495944859.0,
+            "cycles": 864801650.0,
+            "task-clock": 216.09
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 5495945411.0,
+            "cycles": 863732457.0,
+            "task-clock": 217.9
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 5495948317.0,
+            "cycles": 867928815.0,
+            "task-clock": 229.01
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 5495945243.0,
+            "cycles": 863171095.0,
+            "task-clock": 222.64
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 4730941165.0,
+            "cycles": 781043234.0,
+            "task-clock": 202.15
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 4730940273.0,
+            "cycles": 779041981.0,
+            "task-clock": 200.54
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 5495944810.0,
+            "cycles": 863439732.0,
+            "task-clock": 223.81
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 5495945783.0,
+            "cycles": 863307872.0,
+            "task-clock": 222.35
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 4730941055.0,
+            "cycles": 782916059.0,
+            "task-clock": 202.83
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 4730941107.0,
+            "cycles": 781754158.0,
+            "task-clock": 202.09
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 5495945150.0,
+            "cycles": 866701570.0,
+            "task-clock": 216.19
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 5495945990.0,
+            "cycles": 863699499.0,
+            "task-clock": 216.12
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 4730941114.0,
+            "cycles": 781126268.0,
+            "task-clock": 196.68
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 4730940608.0,
+            "cycles": 781638904.0,
+            "task-clock": 195.61
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 5495944972.0,
+            "cycles": 865984790.0,
+            "task-clock": 217.7
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 5495945412.0,
+            "cycles": 864102802.0,
+            "task-clock": 218.65
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 4730941724.0,
+            "cycles": 781253101.0,
+            "task-clock": 199.52
+          }
+        }
+      ]
+    },
+    "atom-latin": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=atom-latin",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "258000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/baseline",
+          "sha256": "83807e0a11af68b9360fe23d504691b790f072039935fbea64d461bf7012e525"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/atom-candidate",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 16062971332.0,
+            "B": 16062971591.0,
+            "delta_pct": 1.6124040547182972e-06,
+            "ranges": {
+              "A": [
+                16062970466.0,
+                16062972377.0
+              ],
+              "B": [
+                16062971138.0,
+                16062972170.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 1864382932.0,
+            "B": 1863784757.0,
+            "delta_pct": -0.032084342209581784,
+            "ranges": {
+              "A": [
+                1862858353.0,
+                1865826590.0
+              ],
+              "B": [
+                1862104891.0,
+                1870624628.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 478.91,
+            "B": 474.93,
+            "delta_pct": -0.8310538514543442,
+            "ranges": {
+              "A": [
+                458.11,
+                482.59
+              ],
+              "B": [
+                459.47,
+                481.49
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 16062971255.0,
+            "B": 15807968211.0,
+            "delta_pct": -1.587521013091675,
+            "ranges": {
+              "A": [
+                16062970586.0,
+                16062971713.0
+              ],
+              "B": [
+                15807967636.0,
+                15807968873.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 1863525133.0,
+            "B": 1869420722.0,
+            "delta_pct": 0.3163675603617522,
+            "ranges": {
+              "A": [
+                1862764504.0,
+                1865612926.0
+              ],
+              "B": [
+                1868086610.0,
+                1871966757.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 482.84,
+            "B": 483.89,
+            "delta_pct": 0.21746334189378658,
+            "ranges": {
+              "A": [
+                475.78,
+                493.16
+              ],
+              "B": [
+                479.07,
+                489.14
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 16062971375.0,
+            "cycles": 1864207217.0,
+            "task-clock": 480.37
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 15807968839.0,
+            "cycles": 1875468456.0,
+            "task-clock": 480.59
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 16062971321.0,
+            "cycles": 1864382932.0,
+            "task-clock": 482.59
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 16062972170.0,
+            "cycles": 1870624628.0,
+            "task-clock": 469.1
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 16062971611.0,
+            "cycles": 1868132049.0,
+            "task-clock": 461.24
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 16062972009.0,
+            "cycles": 1865475181.0,
+            "task-clock": 461.68
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 16062971442.0,
+            "cycles": 1863710603.0,
+            "task-clock": 458.11
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 16062971500.0,
+            "cycles": 1863489092.0,
+            "task-clock": 459.47
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 16062971224.0,
+            "cycles": 1867682506.0,
+            "task-clock": 474.93
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 16062970466.0,
+            "cycles": 1862858353.0,
+            "task-clock": 478.91
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 16062971076.0,
+            "cycles": 1864756885.0,
+            "task-clock": 482.53
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 16062971138.0,
+            "cycles": 1862104891.0,
+            "task-clock": 481.33
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 16062971591.0,
+            "cycles": 1863039379.0,
+            "task-clock": 481.49
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 16062972377.0,
+            "cycles": 1864368456.0,
+            "task-clock": 481.47
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 16062971332.0,
+            "cycles": 1865826590.0,
+            "task-clock": 477.19
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 16062972153.0,
+            "cycles": 1863784757.0,
+            "task-clock": 478.98
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 16062970586.0,
+            "cycles": 1865612926.0,
+            "task-clock": 482.84
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 15807967636.0,
+            "cycles": 1871966757.0,
+            "task-clock": 479.07
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 15807968333.0,
+            "cycles": 1869143516.0,
+            "task-clock": 484.83
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 16062971445.0,
+            "cycles": 1863766705.0,
+            "task-clock": 484.74
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 16062971255.0,
+            "cycles": 1863037243.0,
+            "task-clock": 493.16
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 15807968803.0,
+            "cycles": 1869831977.0,
+            "task-clock": 487.89
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 15807968873.0,
+            "cycles": 1869420722.0,
+            "task-clock": 489.14
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 16062971231.0,
+            "cycles": 1865040901.0,
+            "task-clock": 484.6
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 16062971199.0,
+            "cycles": 1862764504.0,
+            "task-clock": 481.22
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 15807968122.0,
+            "cycles": 1868086610.0,
+            "task-clock": 480.62
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 15807968211.0,
+            "cycles": 1871948819.0,
+            "task-clock": 483.89
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 16062971713.0,
+            "cycles": 1863525133.0,
+            "task-clock": 475.78
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 16062971399.0,
+            "cycles": 1862783852.0,
+            "task-clock": 481.34
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 15807967900.0,
+            "cycles": 1868576687.0,
+            "task-clock": 482.64
+          }
+        }
+      ]
+    },
+    "atom-short": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=atom-short",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "5000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/baseline",
+          "sha256": "83807e0a11af68b9360fe23d504691b790f072039935fbea64d461bf7012e525"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/atom-candidate",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 706928121.0,
+            "B": 706927775.0,
+            "delta_pct": -4.894415567280319e-05,
+            "ranges": {
+              "A": [
+                706927723.0,
+                706928429.0
+              ],
+              "B": [
+                706927442.0,
+                706929196.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 196301024.0,
+            "B": 195919375.0,
+            "delta_pct": -0.19442027974342357,
+            "ranges": {
+              "A": [
+                195951675.0,
+                196640706.0
+              ],
+              "B": [
+                195566804.0,
+                196518400.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 51.01,
+            "B": 50.66,
+            "delta_pct": -0.6861399725544004,
+            "ranges": {
+              "A": [
+                50.2,
+                51.72
+              ],
+              "B": [
+                50.26,
+                51.55
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 706927772.0,
+            "B": 704925135.0,
+            "delta_pct": -0.28328735683056383,
+            "ranges": {
+              "A": [
+                706927538.0,
+                706928821.0
+              ],
+              "B": [
+                704925010.0,
+                704925838.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 196528314.0,
+            "B": 194855148.0,
+            "delta_pct": -0.8513612954518135,
+            "ranges": {
+              "A": [
+                196044481.0,
+                196922185.0
+              ],
+              "B": [
+                194676383.0,
+                195041600.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 50.63,
+            "B": 50.08,
+            "delta_pct": -1.086312462966632,
+            "ranges": {
+              "A": [
+                50.55,
+                51.35
+              ],
+              "B": [
+                49.76,
+                50.34
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 706927707.0,
+            "cycles": 196397941.0,
+            "task-clock": 51.95
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 704925364.0,
+            "cycles": 194598745.0,
+            "task-clock": 51.03
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 706928168.0,
+            "cycles": 196107887.0,
+            "task-clock": 51.42
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 706927828.0,
+            "cycles": 195919375.0,
+            "task-clock": 50.26
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 706929196.0,
+            "cycles": 196518400.0,
+            "task-clock": 50.79
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 706927913.0,
+            "cycles": 195960992.0,
+            "task-clock": 50.2
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 706928121.0,
+            "cycles": 196301024.0,
+            "task-clock": 51.01
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 706927895.0,
+            "cycles": 196163190.0,
+            "task-clock": 50.6
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 706927549.0,
+            "cycles": 196156087.0,
+            "task-clock": 50.39
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 706928162.0,
+            "cycles": 196640706.0,
+            "task-clock": 50.53
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 706928429.0,
+            "cycles": 196371395.0,
+            "task-clock": 50.41
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 706927684.0,
+            "cycles": 195566804.0,
+            "task-clock": 50.66
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 706927442.0,
+            "cycles": 195907607.0,
+            "task-clock": 51.47
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 706928064.0,
+            "cycles": 196420721.0,
+            "task-clock": 51.72
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 706927723.0,
+            "cycles": 195951675.0,
+            "task-clock": 51.37
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 706927775.0,
+            "cycles": 195908136.0,
+            "task-clock": 51.55
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 706927538.0,
+            "cycles": 196044481.0,
+            "task-clock": 51.35
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 704925393.0,
+            "cycles": 194676383.0,
+            "task-clock": 49.9
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 704925099.0,
+            "cycles": 194975923.0,
+            "task-clock": 50.34
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 706927712.0,
+            "cycles": 196261170.0,
+            "task-clock": 50.56
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 706927772.0,
+            "cycles": 196922185.0,
+            "task-clock": 50.55
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 704925652.0,
+            "cycles": 194855148.0,
+            "task-clock": 50.26
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 704925838.0,
+            "cycles": 194822348.0,
+            "task-clock": 49.82
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 706927701.0,
+            "cycles": 196528314.0,
+            "task-clock": 50.97
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 706928214.0,
+            "cycles": 196670272.0,
+            "task-clock": 50.57
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 704925037.0,
+            "cycles": 194914388.0,
+            "task-clock": 49.76
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 704925010.0,
+            "cycles": 195041600.0,
+            "task-clock": 50.29
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 706928821.0,
+            "cycles": 196459586.0,
+            "task-clock": 50.99
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 706928129.0,
+            "cycles": 196557585.0,
+            "task-clock": 50.63
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 704925135.0,
+            "cycles": 194729253.0,
+            "task-clock": 50.08
+          }
+        }
+      ]
+    },
+    "atom-v2": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=atom-v2",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "259000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/baseline",
+          "sha256": "83807e0a11af68b9360fe23d504691b790f072039935fbea64d461bf7012e525"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/atom-candidate",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 623930058.0,
+            "B": 623929665.0,
+            "delta_pct": -6.29878293190167e-05,
+            "ranges": {
+              "A": [
+                623929172.0,
+                623930725.0
+              ],
+              "B": [
+                623929324.0,
+                623930089.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 196049908.0,
+            "B": 195863815.0,
+            "delta_pct": -0.09492123811657427,
+            "ranges": {
+              "A": [
+                195815684.0,
+                196531854.0
+              ],
+              "B": [
+                195447308.0,
+                196386411.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 50.31,
+            "B": 49.99,
+            "delta_pct": -0.6360564500099364,
+            "ranges": {
+              "A": [
+                48.82,
+                50.83
+              ],
+              "B": [
+                49.56,
+                51.28
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 623929843.0,
+            "B": 614927405.0,
+            "delta_pct": -1.442860619827735,
+            "ranges": {
+              "A": [
+                623929501.0,
+                623930470.0
+              ],
+              "B": [
+                614926404.0,
+                614927876.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 196128357.0,
+            "B": 197069322.0,
+            "delta_pct": 0.47976999062915304,
+            "ranges": {
+              "A": [
+                195656623.0,
+                196495854.0
+              ],
+              "B": [
+                196563522.0,
+                198028442.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 49.77,
+            "B": 49.74,
+            "delta_pct": -0.06027727546714656,
+            "ranges": {
+              "A": [
+                48.51,
+                50.38
+              ],
+              "B": [
+                49.51,
+                50.03
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 623930063.0,
+            "cycles": 195047608.0,
+            "task-clock": 50.7
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 614926827.0,
+            "cycles": 196409861.0,
+            "task-clock": 51.9
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 623930503.0,
+            "cycles": 196403481.0,
+            "task-clock": 50.83
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 623929324.0,
+            "cycles": 195775960.0,
+            "task-clock": 50.34
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 623930089.0,
+            "cycles": 195447308.0,
+            "task-clock": 49.58
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 623929172.0,
+            "cycles": 196049908.0,
+            "task-clock": 50.33
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 623929667.0,
+            "cycles": 195967111.0,
+            "task-clock": 50.78
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 623929427.0,
+            "cycles": 195819855.0,
+            "task-clock": 50.05
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 623929759.0,
+            "cycles": 196386411.0,
+            "task-clock": 49.99
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 623930725.0,
+            "cycles": 196316728.0,
+            "task-clock": 50.09
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 623930130.0,
+            "cycles": 195815684.0,
+            "task-clock": 49.53
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 623929336.0,
+            "cycles": 196178680.0,
+            "task-clock": 51.28
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 623929665.0,
+            "cycles": 195863815.0,
+            "task-clock": 49.56
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 623929833.0,
+            "cycles": 195956954.0,
+            "task-clock": 48.82
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 623930058.0,
+            "cycles": 196531854.0,
+            "task-clock": 50.31
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 623929825.0,
+            "cycles": 196265180.0,
+            "task-clock": 49.88
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 623930470.0,
+            "cycles": 196128357.0,
+            "task-clock": 49.77
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 614927480.0,
+            "cycles": 197069322.0,
+            "task-clock": 49.91
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 614927876.0,
+            "cycles": 197601843.0,
+            "task-clock": 49.58
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 623929715.0,
+            "cycles": 196495854.0,
+            "task-clock": 49.38
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 623929501.0,
+            "cycles": 195656623.0,
+            "task-clock": 48.51
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 614926711.0,
+            "cycles": 196788332.0,
+            "task-clock": 49.63
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 614927441.0,
+            "cycles": 196563522.0,
+            "task-clock": 49.98
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 623930247.0,
+            "cycles": 196216180.0,
+            "task-clock": 50.38
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 623929698.0,
+            "cycles": 196171223.0,
+            "task-clock": 49.48
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 614927405.0,
+            "cycles": 197323620.0,
+            "task-clock": 49.74
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 614926404.0,
+            "cycles": 198028442.0,
+            "task-clock": 50.03
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 623929843.0,
+            "cycles": 196108352.0,
+            "task-clock": 49.86
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 623929964.0,
+            "cycles": 195790688.0,
+            "task-clock": 50.06
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 614927206.0,
+            "cycles": 197036538.0,
+            "task-clock": 49.51
+          }
+        }
+      ]
+    },
+    "float-size": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=float-size",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "32000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/float-baseline",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/float-candidate",
+          "sha256": "93113865d2583fa709527e7e4a3b190661a869b8e8823e8b0b04a5474cd6f021"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 13106984530.0,
+            "B": 13106984209.0,
+            "delta_pct": -2.4490759087392178e-06,
+            "ranges": {
+              "A": [
+                13106983607.0,
+                13106987402.0
+              ],
+              "B": [
+                13106984122.0,
+                13106985580.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 3642405702.0,
+            "B": 3643081394.0,
+            "delta_pct": 0.01855070673837389,
+            "ranges": {
+              "A": [
+                3639118190.0,
+                3678373861.0
+              ],
+              "B": [
+                3639111673.0,
+                3671029310.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 783.39,
+            "B": 748.34,
+            "delta_pct": -4.4741444235948835,
+            "ranges": {
+              "A": [
+                718.23,
+                808.85
+              ],
+              "B": [
+                708.01,
+                807.39
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 13106984710.0,
+            "B": 229131610.0,
+            "delta_pct": -98.25183583356754,
+            "ranges": {
+              "A": [
+                13106984256.0,
+                13106985370.0
+              ],
+              "B": [
+                229131200.0,
+                229131980.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 3667217928.0,
+            "B": 75293264.0,
+            "delta_pct": -97.94685602333257,
+            "ranges": {
+              "A": [
+                3647885927.0,
+                3674278322.0
+              ],
+              "B": [
+                75184877.0,
+                75603869.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 890.38,
+            "B": 19.18,
+            "delta_pct": -97.8458635638716,
+            "ranges": {
+              "A": [
+                872.84,
+                894.71
+              ],
+              "B": [
+                18.72,
+                19.59
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13106984711.0,
+            "cycles": 3650826422.0,
+            "task-clock": 780.92
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 229131797.0,
+            "cycles": 75784991.0,
+            "task-clock": 18.79
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13106984291.0,
+            "cycles": 3652864594.0,
+            "task-clock": 737.74
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13106984329.0,
+            "cycles": 3646775781.0,
+            "task-clock": 729.26
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 13106984153.0,
+            "cycles": 3639111673.0,
+            "task-clock": 708.01
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 13106983607.0,
+            "cycles": 3642405702.0,
+            "task-clock": 734.11
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 13106984530.0,
+            "cycles": 3639118190.0,
+            "task-clock": 718.23
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 13106984149.0,
+            "cycles": 3643081394.0,
+            "task-clock": 709.91
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 13106984122.0,
+            "cycles": 3639408409.0,
+            "task-clock": 748.34
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 13106984195.0,
+            "cycles": 3640385121.0,
+            "task-clock": 783.39
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 13106984592.0,
+            "cycles": 3640824181.0,
+            "task-clock": 789.94
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 13106984209.0,
+            "cycles": 3653556662.0,
+            "task-clock": 799.12
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 13106984508.0,
+            "cycles": 3641663779.0,
+            "task-clock": 795.34
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 13106985143.0,
+            "cycles": 3651120120.0,
+            "task-clock": 804.52
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 13106987402.0,
+            "cycles": 3678373861.0,
+            "task-clock": 808.85
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 13106985580.0,
+            "cycles": 3671029310.0,
+            "task-clock": 807.39
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13106984271.0,
+            "cycles": 3667217928.0,
+            "task-clock": 872.84
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 229131904.0,
+            "cycles": 75293264.0,
+            "task-clock": 18.72
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 229131497.0,
+            "cycles": 75281151.0,
+            "task-clock": 19.02
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 13106985370.0,
+            "cycles": 3670019135.0,
+            "task-clock": 882.28
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 13106985133.0,
+            "cycles": 3673641128.0,
+            "task-clock": 875.47
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 229131610.0,
+            "cycles": 75603869.0,
+            "task-clock": 19.18
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 229131225.0,
+            "cycles": 75596068.0,
+            "task-clock": 18.99
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 13106984256.0,
+            "cycles": 3674278322.0,
+            "task-clock": 893.26
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 13106984739.0,
+            "cycles": 3662978176.0,
+            "task-clock": 894.51
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 229131200.0,
+            "cycles": 75232614.0,
+            "task-clock": 19.3
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 229131980.0,
+            "cycles": 75561152.0,
+            "task-clock": 19.59
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 13106984408.0,
+            "cycles": 3652279468.0,
+            "task-clock": 890.38
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 13106984710.0,
+            "cycles": 3647885927.0,
+            "task-clock": 894.71
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 229131840.0,
+            "cycles": 75184877.0,
+            "task-clock": 19.47
+          }
+        }
+      ]
+    },
+    "float-size-v2": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=float-size-v2",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "9000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/float-baseline",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/float-candidate",
+          "sha256": "93113865d2583fa709527e7e4a3b190661a869b8e8823e8b0b04a5474cd6f021"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 229933826.0,
+            "B": 229933850.0,
+            "delta_pct": 1.043778570242182e-05,
+            "ranges": {
+              "A": [
+                229933652.0,
+                229934619.0
+              ],
+              "B": [
+                229933608.0,
+                229934284.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 75215711.0,
+            "B": 75190890.0,
+            "delta_pct": -0.0329997545326699,
+            "ranges": {
+              "A": [
+                75152564.0,
+                75287398.0
+              ],
+              "B": [
+                75160490.0,
+                75239643.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 20.11,
+            "B": 20.1,
+            "delta_pct": -0.04972650422674363,
+            "ranges": {
+              "A": [
+                20.05,
+                20.63
+              ],
+              "B": [
+                20.03,
+                20.63
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 229934306.0,
+            "B": 230934190.0,
+            "delta_pct": 0.4348563802393235,
+            "ranges": {
+              "A": [
+                229933568.0,
+                229934534.0
+              ],
+              "B": [
+                230933585.0,
+                230934549.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 75160330.0,
+            "B": 75215910.0,
+            "delta_pct": 0.07394858431302165,
+            "ranges": {
+              "A": [
+                75109465.0,
+                75658321.0
+              ],
+              "B": [
+                75124277.0,
+                75475259.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 20.5,
+            "B": 20.57,
+            "delta_pct": 0.34146341463414664,
+            "ranges": {
+              "A": [
+                20.01,
+                20.74
+              ],
+              "B": [
+                19.99,
+                20.65
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 229933362.0,
+            "cycles": 75181760.0,
+            "task-clock": 20.04
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 230934757.0,
+            "cycles": 75176045.0,
+            "task-clock": 20.1
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 229934320.0,
+            "cycles": 75287398.0,
+            "task-clock": 20.11
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 229934284.0,
+            "cycles": 75220172.0,
+            "task-clock": 20.1
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 229933850.0,
+            "cycles": 75160490.0,
+            "task-clock": 20.03
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 229933752.0,
+            "cycles": 75215711.0,
+            "task-clock": 20.54
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 229933652.0,
+            "cycles": 75203678.0,
+            "task-clock": 20.59
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 229933608.0,
+            "cycles": 75188522.0,
+            "task-clock": 20.63
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 229934168.0,
+            "cycles": 75239643.0,
+            "task-clock": 20.62
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 229933826.0,
+            "cycles": 75251819.0,
+            "task-clock": 20.63
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 229934619.0,
+            "cycles": 75240472.0,
+            "task-clock": 20.1
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 229933992.0,
+            "cycles": 75179793.0,
+            "task-clock": 20.09
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 229933653.0,
+            "cycles": 75219658.0,
+            "task-clock": 20.1
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 229933761.0,
+            "cycles": 75172493.0,
+            "task-clock": 20.06
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 229933911.0,
+            "cycles": 75152564.0,
+            "task-clock": 20.05
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 229933712.0,
+            "cycles": 75190890.0,
+            "task-clock": 20.53
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 229934306.0,
+            "cycles": 75136294.0,
+            "task-clock": 20.5
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 230934549.0,
+            "cycles": 75215910.0,
+            "task-clock": 20.6
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 230933890.0,
+            "cycles": 75247598.0,
+            "task-clock": 20.65
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 229933568.0,
+            "cycles": 75658321.0,
+            "task-clock": 20.74
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 229934496.0,
+            "cycles": 75586365.0,
+            "task-clock": 20.61
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 230934237.0,
+            "cycles": 75475259.0,
+            "task-clock": 20.57
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 230934190.0,
+            "cycles": 75170369.0,
+            "task-clock": 19.99
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 229934353.0,
+            "cycles": 75164434.0,
+            "task-clock": 20.04
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 229933854.0,
+            "cycles": 75160330.0,
+            "task-clock": 20.01
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 230933627.0,
+            "cycles": 75152353.0,
+            "task-clock": 20.32
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 230933585.0,
+            "cycles": 75124277.0,
+            "task-clock": 20.5
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 229934058.0,
+            "cycles": 75109465.0,
+            "task-clock": 20.52
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 229934534.0,
+            "cycles": 75129598.0,
+            "task-clock": 20.48
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 230934199.0,
+            "cycles": 75226708.0,
+            "task-clock": 20.63
+          }
+        }
+      ]
+    },
+    "float-wire": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=float-wire",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "32000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/float-baseline",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/float-candidate",
+          "sha256": "93113865d2583fa709527e7e4a3b190661a869b8e8823e8b0b04a5474cd6f021"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 13499234994.0,
+            "B": 13499235093.0,
+            "delta_pct": 7.333748941462659e-07,
+            "ranges": {
+              "A": [
+                13499234529.0,
+                13499235563.0
+              ],
+              "B": [
+                13499234258.0,
+                13499235975.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 3733246673.0,
+            "B": 3732688495.0,
+            "delta_pct": -0.014951543492613961,
+            "ranges": {
+              "A": [
+                3726570241.0,
+                3748302468.0
+              ],
+              "B": [
+                3727646227.0,
+                3744441078.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 958.93,
+            "B": 968.98,
+            "delta_pct": 1.048043131406895,
+            "ranges": {
+              "A": [
+                934.69,
+                967.57
+              ],
+              "B": [
+                937.0,
+                975.94
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 13499235338.0,
+            "B": 13543133171.0,
+            "delta_pct": 0.3251875524862502,
+            "ranges": {
+              "A": [
+                13499234049.0,
+                13499236346.0
+              ],
+              "B": [
+                13543132612.0,
+                13543133867.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 3731642648.0,
+            "B": 3736769664.0,
+            "delta_pct": 0.13739300580530855,
+            "ranges": {
+              "A": [
+                3726865049.0,
+                3741667856.0
+              ],
+              "B": [
+                3734691086.0,
+                3743857087.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 964.83,
+            "B": 967.44,
+            "delta_pct": 0.2705139765554643,
+            "ranges": {
+              "A": [
+                932.1,
+                971.34
+              ],
+              "B": [
+                964.65,
+                987.68
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13499236074.0,
+            "cycles": 3736396206.0,
+            "task-clock": 927.96
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13543132794.0,
+            "cycles": 3743553279.0,
+            "task-clock": 935.19
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13499235196.0,
+            "cycles": 3733246673.0,
+            "task-clock": 934.69
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13499234817.0,
+            "cycles": 3732688495.0,
+            "task-clock": 937.0
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 13499234258.0,
+            "cycles": 3744441078.0,
+            "task-clock": 945.16
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 13499234994.0,
+            "cycles": 3748302468.0,
+            "task-clock": 946.98
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 13499235563.0,
+            "cycles": 3730717973.0,
+            "task-clock": 959.39
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 13499235975.0,
+            "cycles": 3729394105.0,
+            "task-clock": 970.52
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 13499235502.0,
+            "cycles": 3727646227.0,
+            "task-clock": 968.98
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 13499234960.0,
+            "cycles": 3733461277.0,
+            "task-clock": 945.91
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 13499234751.0,
+            "cycles": 3734726945.0,
+            "task-clock": 958.93
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 13499235093.0,
+            "cycles": 3739858715.0,
+            "task-clock": 970.03
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 13499235559.0,
+            "cycles": 3732117331.0,
+            "task-clock": 975.94
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 13499234529.0,
+            "cycles": 3726570241.0,
+            "task-clock": 967.57
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 13499235038.0,
+            "cycles": 3731360929.0,
+            "task-clock": 965.71
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 13499234944.0,
+            "cycles": 3739506876.0,
+            "task-clock": 962.68
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13499234463.0,
+            "cycles": 3737198970.0,
+            "task-clock": 962.63
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 13543133691.0,
+            "cycles": 3734943491.0,
+            "task-clock": 964.65
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 13543133822.0,
+            "cycles": 3734691086.0,
+            "task-clock": 967.44
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 13499235760.0,
+            "cycles": 3741667856.0,
+            "task-clock": 932.1
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 13499236346.0,
+            "cycles": 3731673873.0,
+            "task-clock": 939.93
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 13543132952.0,
+            "cycles": 3735484616.0,
+            "task-clock": 970.12
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 13543133867.0,
+            "cycles": 3737560645.0,
+            "task-clock": 967.38
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 13499235521.0,
+            "cycles": 3731248018.0,
+            "task-clock": 969.62
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 13499234049.0,
+            "cycles": 3730543243.0,
+            "task-clock": 964.83
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 13543132612.0,
+            "cycles": 3736769664.0,
+            "task-clock": 983.21
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 13543133171.0,
+            "cycles": 3743857087.0,
+            "task-clock": 965.07
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 13499235270.0,
+            "cycles": 3726865049.0,
+            "task-clock": 965.07
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 13499235338.0,
+            "cycles": 3731642648.0,
+            "task-clock": 971.34
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 13543133039.0,
+            "cycles": 3741757569.0,
+            "task-clock": 987.68
+          }
+        }
+      ]
+    },
+    "float-wire-v2": {
+      "cpu": "2",
+      "env": [
+        "DREAM_ETF_PERF_CASE=float-wire-v2",
+        "DREAM_ETF_PERF_ITERS=1000000"
+      ],
+      "arguments": [
+        "--ignored",
+        "--exact",
+        "selected_encode::perf::scalar_encoding",
+        "--nocapture"
+      ],
+      "work_digest": "9000000",
+      "binaries": {
+        "A": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/float-baseline",
+          "sha256": "f39836f0a02af523644d0d35d8bb460863894d61d4f9b5de36f77bea42e3d9ad"
+        },
+        "B": {
+          "path": "/home/dhedlund/dream-main-disk/perf/etf-scalar/float-candidate",
+          "sha256": "93113865d2583fa709527e7e4a3b190661a869b8e8823e8b0b04a5474cd6f021"
+        }
+      },
+      "summary": {
+        "AA": {
+          "instructions": {
+            "A": 567933718.0,
+            "B": 567934097.0,
+            "delta_pct": 6.673313943661441e-05,
+            "ranges": {
+              "A": [
+                567933141.0,
+                567934301.0
+              ],
+              "B": [
+                567933414.0,
+                567934523.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 143599308.0,
+            "B": 143634730.0,
+            "delta_pct": 0.024667249789245282,
+            "ranges": {
+              "A": [
+                143527792.0,
+                144455757.0
+              ],
+              "B": [
+                143339940.0,
+                144305616.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 38.74,
+            "B": 38.69,
+            "delta_pct": -0.12906556530718483,
+            "ranges": {
+              "A": [
+                37.94,
+                38.95
+              ],
+              "B": [
+                38.46,
+                38.92
+              ]
+            }
+          }
+        },
+        "AB": {
+          "instructions": {
+            "A": 567933862.0,
+            "B": 568934197.0,
+            "delta_pct": 0.17613582618181134,
+            "ranges": {
+              "A": [
+                567933269.0,
+                567934435.0
+              ],
+              "B": [
+                568933992.0,
+                568934878.0
+              ]
+            }
+          },
+          "cycles": {
+            "A": 143884400.0,
+            "B": 144147292.0,
+            "delta_pct": 0.1827105648701366,
+            "ranges": {
+              "A": [
+                143491614.0,
+                144327872.0
+              ],
+              "B": [
+                143747128.0,
+                144927584.0
+              ]
+            }
+          },
+          "task-clock": {
+            "A": 38.64,
+            "B": 38.8,
+            "delta_pct": 0.41407867494822614,
+            "ranges": {
+              "A": [
+                37.9,
+                38.86
+              ],
+              "B": [
+                37.94,
+                38.93
+              ]
+            }
+          }
+        }
+      },
+      "records": [
+        {
+          "phase": "warm",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 567934525.0,
+            "cycles": 143983568.0,
+            "task-clock": 38.27
+          }
+        },
+        {
+          "phase": "warm",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 568935287.0,
+            "cycles": 144158809.0,
+            "task-clock": 38.55
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 567933927.0,
+            "cycles": 143576319.0,
+            "task-clock": 38.71
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 567934304.0,
+            "cycles": 143634730.0,
+            "task-clock": 38.67
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 567934061.0,
+            "cycles": 143339940.0,
+            "task-clock": 38.54
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 567933915.0,
+            "cycles": 143839534.0,
+            "task-clock": 38.74
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 567933141.0,
+            "cycles": 143527792.0,
+            "task-clock": 38.77
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 567934160.0,
+            "cycles": 143808186.0,
+            "task-clock": 38.88
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 567933414.0,
+            "cycles": 143486509.0,
+            "task-clock": 38.81
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 567933632.0,
+            "cycles": 143599308.0,
+            "task-clock": 37.94
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 567933718.0,
+            "cycles": 143660948.0,
+            "task-clock": 38.75
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 567934097.0,
+            "cycles": 143755179.0,
+            "task-clock": 38.69
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 567933983.0,
+            "cycles": 144305616.0,
+            "task-clock": 38.92
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 567933661.0,
+            "cycles": 143594124.0,
+            "task-clock": 38.69
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 567934301.0,
+            "cycles": 144455757.0,
+            "task-clock": 38.95
+          }
+        },
+        {
+          "phase": "AA",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 567934523.0,
+            "cycles": 143612941.0,
+            "task-clock": 38.46
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 567934339.0,
+            "cycles": 144150553.0,
+            "task-clock": 37.97
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 0,
+          "metrics": {
+            "instructions": 568934878.0,
+            "cycles": 143747128.0,
+            "task-clock": 38.43
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 568934187.0,
+            "cycles": 144147292.0,
+            "task-clock": 38.88
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 1,
+          "metrics": {
+            "instructions": 567933269.0,
+            "cycles": 143573021.0,
+            "task-clock": 38.64
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 567933782.0,
+            "cycles": 143888199.0,
+            "task-clock": 38.77
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 2,
+          "metrics": {
+            "instructions": 568934197.0,
+            "cycles": 144081961.0,
+            "task-clock": 38.93
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 568933992.0,
+            "cycles": 144277491.0,
+            "task-clock": 38.92
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 3,
+          "metrics": {
+            "instructions": 567933920.0,
+            "cycles": 144327872.0,
+            "task-clock": 38.86
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 567934435.0,
+            "cycles": 143491614.0,
+            "task-clock": 38.72
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 4,
+          "metrics": {
+            "instructions": 568934040.0,
+            "cycles": 143840150.0,
+            "task-clock": 38.8
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 568934715.0,
+            "cycles": 144210702.0,
+            "task-clock": 38.08
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 5,
+          "metrics": {
+            "instructions": 567933862.0,
+            "cycles": 143884400.0,
+            "task-clock": 37.9
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "A",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 567933484.0,
+            "cycles": 143657604.0,
+            "task-clock": 37.96
+          }
+        },
+        {
+          "phase": "AB",
+          "leg": "B",
+          "repetition": 6,
+          "metrics": {
+            "instructions": 568934713.0,
+            "cycles": 144927584.0,
+            "task-clock": 37.94
+          }
+        }
+      ]
+    }
+  }
+}
