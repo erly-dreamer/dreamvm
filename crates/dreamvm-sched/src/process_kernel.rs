@@ -42779,17 +42779,15 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         inheritance,
                     } => {
                         let source = inheritance.as_ref();
-                        let source_flags = source
-                            .map(|source| {
-                                sessions
-                                    .as_deref()
-                                    .expect("the source registry remains guarded")
-                                    .prepare_selected_link_trace_source_clear(observer, source)
-                            })
-                            .transpose()
-                            .map_err(|error| {
-                                Box::new(error) as crate::host_attachment::HostPanic
-                            })?;
+                        if let Some(source) = source {
+                            sessions
+                                .as_deref()
+                                .expect("the source registry remains guarded")
+                                .prepare_selected_link_trace_source_clear(observer, source)
+                                .map_err(|error| {
+                                    Box::new(error) as crate::host_attachment::HostPanic
+                                })?;
+                        }
                         let committed =
                             dreamvm_process::commit_prepared_resident_link_delivery_with(
                                 &mut self.context,
@@ -42799,13 +42797,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                                 permit,
                                 |owner| {
                                     if let Some(source) = source {
-                                        sessions
+                                        let flags = sessions
                                             .as_deref_mut()
                                             .expect("the original source sessions remain qualified")
                                             .commit_selected_link_trace_source(observer, source);
-                                        let flags = source_flags.expect(
-                                            "the source flags were qualified before enqueue",
-                                        );
                                         use dreamvm_process::ResidentOwner;
                                         owner
                                             .with_resident_mut(observer, |process| {

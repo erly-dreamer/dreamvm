@@ -1389,7 +1389,8 @@ impl SessionMap {
     /// Qualify sender one-shot clearing under the current registry guard before
     /// accepting its signal. Explicitly destroyed sessions contribute no flags;
     /// a surviving session must retain the original source membership/order.
-    /// This scalar result carries no authority outside that same guard.
+    /// The same guard must protect commit; use its returned aggregate flags
+    /// for caller publication after clearing.
     ///
     /// # Errors
     /// Returns changed source membership or nonwrapping revision exhaustion
@@ -1398,7 +1399,7 @@ impl SessionMap {
         &self,
         source: &ErlPid,
         inheritance: &SelectedLinkTraceInheritance,
-    ) -> Result<u32, SelectedTraceePublicationRejection> {
+    ) -> Result<(), SelectedTraceePublicationRejection> {
         let mut count = 0u64;
         for change in &inheritance.changes {
             let Some(row) = self.0.get(&change.session_id) else {
@@ -1419,20 +1420,11 @@ impl SessionMap {
         self.2
             .checked_add(count)
             .ok_or(SelectedTraceePublicationRejection::IdentityExhausted)?;
-        Ok(self.0.iter().fold(0, |aggregate, (session_id, row)| {
-            let Some((flags, _, _)) = row.selected_tracees.get(source) else {
-                return aggregate;
-            };
-            let off = inheritance
-                .changes
-                .iter()
-                .find(|change| change.session_id == *session_id)
-                .map_or(0, |change| change.flags_off);
-            aggregate | (*flags & !off)
-        }))
+        Ok(())
     }
 
-    /// Clear one-shot source flags only after the ordered link is admitted.
+    /// Clear one-shot source flags only after the ordered link is admitted,
+    /// returning the actual aggregate flags for caller publication.
     /// The current guard must first qualify the source and revision space,
     /// or be the same guard that prepared the original inheritance. A destroyed
     /// session is skipped; its accepted target signal retains its original state.
@@ -3757,7 +3749,7 @@ mod selected_proc_route_tests {
             sessions
                 .prepare_selected_link_trace_source_clear(&tracee, &inheritance)
                 .unwrap(),
-            TRACE_PROCS
+            ()
         );
         assert_eq!(
             sessions.commit_selected_link_trace_source(&tracee, &inheritance),
