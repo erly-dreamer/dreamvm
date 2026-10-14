@@ -9673,7 +9673,7 @@ pub fn prepare_process_dictionary_introspection(
             for (candidate, value) in dictionary_words {
                 let equal = scope
                     .with_pinned_term_ref_pair(lookup, *candidate, |lookup, candidate| {
-                        lookup.equivalent_equal(&candidate)
+                        lookup.exact_equal(&candidate)
                     })
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?
                     .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;

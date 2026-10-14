@@ -3,7 +3,9 @@
 Selected dictionary introspection shares one preparation helper between BEAM
 and native execution homes. It pins original dictionary words under the same
 heap scope and returns ordinals into the original transient pin vector. The
-caller keeps pins alive through answer construction; this seam adds no copied
+Lookup keys compare exactly, following OTP `erts_pd_hash_get`, so integer and
+float keys remain distinct. The caller keeps pins alive through answer
+construction; this seam adds no copied
 dictionary, independently rooted words, or alternate snapshot algorithm.
 
 The native-home dictionary seam moves the original dictionary Vec directly.
