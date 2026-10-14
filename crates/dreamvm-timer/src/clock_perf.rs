@@ -557,3 +557,17 @@ fn scoped_offset_and_frozen_pair_follow_only_committed_publication() {
         crate::clear_virtual_clock();
     }
 }
+
+#[test]
+#[ignore = "compiler layout census for the owning clock and proposals"]
+fn layout_census() {
+    println!(
+        "state_bytes={} owner_bytes={} update_bytes={} guard_bytes={} drift_window_bytes={} optional_drift_window_bytes={}",
+        std::mem::size_of::<State>(),
+        std::mem::size_of::<VmClock>(),
+        std::mem::size_of::<ClockUpdate>(),
+        std::mem::size_of::<ClockCommitGuard<'_>>(),
+        std::mem::size_of::<DriftWindow>(),
+        std::mem::size_of::<Option<DriftWindow>>()
+    );
+}
