@@ -2345,6 +2345,21 @@ depend on exact byte sizes. Changes should be measured with the
 `spawn_footprint`, `send_envelope`, `inbox_recv`, and `live_set_contains`
 benchmarks. Unsafe alternatives remain subject to ADR 0009.
 
+`live_set_contains` calls the original `LiveSet::contains`, with real standalone
+processes admitted and published before measurement. Its live and actually
+retired same-VM queries share one original table; foreign queries name live
+processes in an independent VM. One, four, eight and sixteen readers share
+the original liveness facade. No historical lock-set replica is a current
+implementation comparator. Criterion's iteration count is the exact aggregate
+lookup count, including counts below the number of readers. The reported
+interval includes reader release, late worker startup, query selection,
+result accounting and joins; process construction, retirement and thread
+creation are outside it. It measures a component under shared read pressure,
+not the complete BEAM BIF or application throughput. Use normal optimized
+owning libraries without optional observers for performance results, bind
+their actual Cargo artifact features and profiles, and pin the external run
+to a declared CPU set. Old replica ratios do not qualify the current path.
+
 The nondefault `test-observability` feature adds resident counters to each
 production Store, reference counters to standalone `ProcessTable`, and
 VM-shared lifecycle and movement counters to `PidDirectory`. A runtime owner
