@@ -11408,6 +11408,49 @@ mod native_mailbox_tests {
         assert_eq!(process.selected_mailbox_await_timeout_generation(&wrong_timer), None);
     }
 
+    #[cfg(feature = "mailbox-await-borrowed-watch")]
+    #[test]
+    fn selected_mailbox_await_borrowed_empty_scan_keeps_exact_generation_and_timeout() {
+        let (mut process, mut heap, table) = fixture_process();
+        let domain = table.identity_domain();
+        let timeout = domain.mint_ref([301, 0, 0]).unwrap();
+        let admission = process.prepare_selected_mailbox_await(
+            domain.mint_ref([302, 0, 0]).unwrap(),
+            domain.mint_ref([303, 0, 0]).unwrap(),
+            domain.mint_pid(304, 0).unwrap(),
+            Some(timeout.clone()), Box::new(NeverResume),
+        ).unwrap();
+        let generation = process.commit_selected_mailbox_await(admission);
+        let stale = core::num::NonZeroU64::new(generation.get() + 1).unwrap();
+        heap.with_term_scope(|mut scope| {
+            let context = ProcessTermContext::new(&mut scope);
+            assert!(matches!(
+                context.prepare_next_selected_mailbox_await_borrowed(&mut process, stale),
+                Err(ResidentMailboxAwaitPreparationFailure::Candidate(
+                    crate::ResidentReceiveCandidateRejection::Stale,
+                ))
+            ));
+            assert_eq!(
+                context.prepare_next_selected_mailbox_await_borrowed(&mut process, generation).unwrap(),
+                (ResidentMailboxAwaitPreparation::Empty, false),
+            );
+            assert!(process.mark_selected_mailbox_await_timed_out(generation, &timeout));
+            assert_eq!(
+                context.prepare_next_selected_mailbox_await_borrowed(&mut process, generation).unwrap(),
+                (ResidentMailboxAwaitPreparation::Empty, true),
+            );
+            drop(process.take_selected_mailbox_await_recipe(
+                generation, crate::SelectedMailboxAwaitResumeEvent::TimedOut,
+            ).unwrap());
+            assert!(matches!(
+                context.prepare_next_selected_mailbox_await_borrowed(&mut process, generation),
+                Err(ResidentMailboxAwaitPreparationFailure::Candidate(
+                    crate::ResidentReceiveCandidateRejection::Stale,
+                ))
+            ));
+        });
+    }
+
     #[test]
     fn selected_mailbox_await_admission_refusal_returns_the_exact_recipe() {
         let (mut process, _heap, table) = fixture_process();
