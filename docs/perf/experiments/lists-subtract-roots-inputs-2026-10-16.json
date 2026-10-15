@@ -1,0 +1,27 @@
+{
+  "schema":1,
+  "scope":"real BEAM subtraction whole owning SchedulerSet consumer",
+  "aggregate_counts":true,
+  "smoke_total":4,
+  "prep_seconds":600,
+  "work_seconds":600,
+  "teardown_seconds":600,
+  "outer_term_seconds":2100,
+  "outer_kill_seconds":10,
+  "rows":[
+    {"id":"rhs0-one","case":"rhs0","rhs":0,"owners":1,"total":32768},
+    {"id":"rhs1-hit-one","case":"rhs1_hit","rhs":1,"owners":1,"total":32768},
+    {"id":"rhs1-miss-one","case":"rhs1_miss","rhs":1,"owners":1,"total":32768},
+    {"id":"duplicate32-full-one","case":"duplicate32_full","rhs":32,"owners":1,"total":32768},
+    {"id":"duplicate32-partial-one","case":"duplicate32_partial","rhs":32,"owners":1,"total":32768},
+    {"id":"unique32-one","case":"unique32","rhs":32,"owners":1,"total":32768},
+    {"id":"duplicate4096-full-one","case":"duplicate4096_full","rhs":4096,"owners":1,"total":256},
+    {"id":"duplicate4096-disjoint-one","case":"duplicate4096_disjoint","rhs":4096,"owners":1,"total":256},
+    {"id":"duplicate4096-partial-one","case":"duplicate4096_partial","rhs":4096,"owners":1,"total":256},
+    {"id":"unique4096-one","case":"unique4096","rhs":4096,"owners":1,"total":256},
+    {"id":"exact-numeric32-one","case":"exact_numeric32","rhs":32,"owners":1,"total":32768},
+    {"id":"compound32-one","case":"compound32","rhs":32,"owners":1,"total":32768},
+    {"id":"unique32-four","case":"unique32","rhs":32,"owners":4,"total":32768},
+    {"id":"duplicate4096-partial-four","case":"duplicate4096_partial","rhs":4096,"owners":4,"total":256}
+  ]
+}
