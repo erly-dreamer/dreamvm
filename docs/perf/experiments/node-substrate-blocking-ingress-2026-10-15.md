@@ -6,7 +6,9 @@ Build the private ordinary executable with:
 cargo build --release -p dreamvm-node-substrate --bin blocking_ingress_consumer --features blocking-ingress-bench
 ```
 
-The candidate adds only direct `blocking-ingress-parking`. On initial Full it
+The ordinary library uses the selected parked implementation. The historical
+`blocking-ingress-parking` comparator has been removed; this executable remains
+usable for fixed-work qualification. On initial Full it
 checks the original gate, yields once and retries raw capacity once; a second
 Full enters the original retained-future adapter. Its first future poll can
 still find capacity without actually parking. A normal executable
@@ -53,15 +55,15 @@ Whole-command CPU, instructions, cycles and peak RSS include source creation,
 thread/runtime construction, barriers, validation and destruction. Wait and
 post-release intervals are additional latency receipts. Library code has no
 test hooks, hot-path observers or second HostOp queue in these builds. The private
-consumer reports actual gate handle/backing and sender sizes. The candidate
-has a larger gate backing and one source-proven Arc/waker allocation on each
+consumer reports actual gate handle/backing and sender sizes. The selected implementation
+has a notification in its gate backing and one source-proven Arc/waker allocation on each
 entered reservation-adapter path; initial or retried Ready allocates no waker.
 These source facts are not an allocation-count measurement. Any allocation
 profiling requires a separate matched run and an approved existing profiler;
 no counting allocator or algorithmic unsafe is introduced.
 
-Freeze matched ordinary binaries from one committed source before A/A and
-seven interleaved A/B pairs under the root's exclusive quiet-host lease.
+Historical comparisons froze matched ordinary binaries before A/A and
+seven interleaved A/B pairs under an exclusive quiet-host lease.
 Report pressure CPU and completion latency alongside all steady controls,
 fixed footprint and observed allocation costs. Faster waiting alone cannot
 justify an adverse common steady-state cost without a concrete tradeoff.

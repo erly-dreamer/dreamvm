@@ -1,13 +1,10 @@
 {
   "crate": "dreamvm-node-substrate",
   "target": "blocking_ingress_consumer",
-  "baseline_features": [
+  "features": [
     "blocking-ingress-bench"
   ],
-  "candidate_features": [
-    "blocking-ingress-bench",
-    "blocking-ingress-parking"
-  ],
+  "implementation": "selected parked ingress; historical comparator removed",
   "scope": "owning bounded-ingress component; no VM execution or SDK/application-throughput claim",
   "rows": [
     {

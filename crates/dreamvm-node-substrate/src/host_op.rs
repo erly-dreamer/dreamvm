@@ -28,10 +28,6 @@ use erly_symbols::{Atom, NodeName};
 
 use crate::{EvalArgs, LiveNodeIdentity};
 
-#[cfg(not(feature = "blocking-ingress-parking"))]
-type SelectedIngressGateState = std::sync::Mutex<bool>;
-
-#[cfg(feature = "blocking-ingress-parking")]
 #[derive(Debug)]
 struct SelectedIngressGateState {
     open: std::sync::Mutex<bool>,
@@ -47,38 +43,6 @@ struct SelectedIngressGateState {
 #[derive(Clone, Debug)]
 pub struct SelectedIngressGate(std::sync::Arc<SelectedIngressGateState>);
 
-#[cfg(not(feature = "blocking-ingress-parking"))]
-impl SelectedIngressGate {
-    #[must_use]
-    pub fn new() -> Self {
-        Self(std::sync::Arc::new(std::sync::Mutex::new(true)))
-    }
-
-    /// Run one enqueue while shutdown admission remains open.
-    ///
-    /// Returns `None` once shutdown seals this gate.
-    pub fn with_open<R>(&self, enqueue: impl FnOnce() -> R) -> Option<R> {
-        let open = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !*open {
-            return None;
-        }
-        Some(enqueue())
-    }
-
-    /// Seal all current and future clones before scheduler-owned receivers are
-    /// drained.
-    pub fn close(&self) {
-        *self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = false;
-    }
-}
-
-#[cfg(feature = "blocking-ingress-parking")]
 impl SelectedIngressGate {
     #[must_use]
     pub fn new() -> Self {
@@ -104,7 +68,7 @@ impl SelectedIngressGate {
     }
 
     /// Seal all current and future clones before scheduler-owned receivers are
-    /// drained.
+    /// drained. Wake blocked reservations even if the receiver remains alive.
     pub fn close(&self) {
         *self
             .0
@@ -326,42 +290,15 @@ impl SelectedBoundedHostOpSender {
     }
 
     /// Wait synchronously for capacity, then publish through the shutdown
-    /// fence.
+    /// fence. After one scheduling yield and capacity retry, a full lane parks
+    /// this host thread until capacity or closure wakes it. The original
+    /// reservation retains its FIFO position across spurious wakes.
     ///
     /// # Errors
     ///
     /// Returns a pointer-sized envelope containing the exact operation when
     /// bounded ingress closes or shutdown seals admission.
     pub fn blocking_send(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
-        #[cfg(feature = "blocking-ingress-parking")]
-        {
-            self.blocking_send_parked(op)
-        }
-        #[cfg(not(feature = "blocking-ingress-parking"))]
-        loop {
-            match self.sender.try_reserve() {
-                Ok(permit) => {
-                    return SelectedBoundedHostOpPermit {
-                        permit: Some(permit),
-                        gate: &self.gate,
-                    }
-                    .send(op);
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Full(())) => {
-                    if self.gate.with_open(|| ()).is_none() {
-                        return Err(SelectedHostOpRejected::new(op));
-                    }
-                    std::thread::yield_now();
-                }
-                Err(tokio::sync::mpsc::error::TrySendError::Closed(())) => {
-                    return Err(SelectedHostOpRejected::new(op));
-                }
-            }
-        }
-    }
-
-    #[cfg(feature = "blocking-ingress-parking")]
-    fn blocking_send_parked(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
         let permit = match self.sender.try_reserve() {
             Ok(permit) => SelectedBoundedHostOpPermit {
                 permit: Some(permit),
@@ -397,7 +334,6 @@ impl SelectedBoundedHostOpSender {
         permit.send(op)
     }
 
-    #[cfg(feature = "blocking-ingress-parking")]
     fn blocking_reserve_parked(
         &self,
     ) -> Result<SelectedBoundedHostOpPermit<'_>, tokio::sync::mpsc::error::SendError<()>> {
@@ -4310,7 +4246,7 @@ mod tests {
     }
 }
 
-#[cfg(all(test, feature = "blocking-ingress-parking"))]
+#[cfg(test)]
 #[path = "blocking_ingress_parking_tests.rs"]
 mod blocking_ingress_parking_tests;
 

@@ -9,8 +9,6 @@ description = "Typed host-operation bridge between erly node services and DREAM'
 
 [features]
 default = []
-# Private measured alternative for pressured synchronous external ingress.
-blocking-ingress-parking = []
 # Owning ordinary-library ingress component; no facade forwarding.
 blocking-ingress-bench = []
 # Classic Port transport is consumed only by the BEAM scheduler.

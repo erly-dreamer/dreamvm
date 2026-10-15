@@ -289,16 +289,22 @@ not depend on wider resident or process-state reads.
 
 ## Eval, calls, and native callbacks
 
-The private direct-crate `blocking-ingress-parking` feature retains the ordinary
-immediate reservation and final shutdown-fenced publication. Only a full
-synchronous ingress waits on the existing Tokio reservation with a thread
-waker, alongside a gate-close notification. It keeps one reservation across
-spurious wakes and returns the original operation on closure even while the
-physical receiver remains alive. Async reservation and `try_*` behavior are
-unchanged. The feature adds a notification to the gate backing and allocates
-its thread waker only on the pressured path; it remains default-off pending
-matched pressured, uncontended and threaded qualification. It creates no
-executor, runtime, queue or delivery authority.
+Synchronous bounded ingress tries capacity immediately. On a full lane it
+checks shutdown admission, yields once and retries capacity once; a second full
+result waits on the existing Tokio reservation with a thread waker and a
+gate-close notification. One reservation retains its FIFO position across
+spurious wakes. Closing admission wakes every blocked reservation even while
+the physical receiver remains alive; final publication still rechecks the
+original shutdown fence and refusal returns the exact operation. Async and
+`try_*` behavior retain their original contracts. No executor, runtime or
+second HostOp queue is introduced.
+
+The selected waiting strategy avoids keeping blocked host threads runnable
+through sustained backpressure. Its measured owning-component tradeoff includes
+higher CPU under short four-producer contention and longer completion after
+capacity/close release; it is not a uniform throughput improvement. The gate
+notification adds backing storage and the waiting adapter allocates a thread
+waker only after both immediate capacity attempts fail.
 
 External eval and direct-call requests use a bounded Tokio channel. Awaiting
 methods apply backpressure; `try_*` methods report `EvalDispatchError::Full`.
