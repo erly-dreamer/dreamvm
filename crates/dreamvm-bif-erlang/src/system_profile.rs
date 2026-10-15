@@ -183,14 +183,17 @@ impl SelectedProfileEvent {
 }
 
 /// Capture one process edge only when that OTP profile class is enabled.
+///
+/// Build the payload after qualifying the runnable-process setting and timestamp.
+/// Disabled profiling leaves the payload closure uncalled.
 #[must_use]
 pub fn selected_runnable_process_event(
     vm: &VmRegistries,
-    pid: dreamvm_term::Pid,
     active: bool,
-    mfa: Option<SelectedProfileMfa>,
+    payload: impl FnOnce() -> (dreamvm_term::Pid, Option<SelectedProfileMfa>),
 ) -> Option<SelectedProfileEvent> {
     let (sequence, timestamp) = selected_timestamp_for(vm, |config| config.runnable_procs)?;
+    let (pid, mfa) = payload();
     Some(SelectedProfileEvent {
         kind: SelectedProfileKind::RunnableProcess { pid, active, mfa },
         sequence,

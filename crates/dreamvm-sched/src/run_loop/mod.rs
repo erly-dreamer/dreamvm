@@ -5916,16 +5916,18 @@ impl Scheduler {
                     // terminal profile edge and accumulated slot timing first.
                     if resuming_incident && task.profile_runnable {
                         task.profile_runnable = false;
-                        let module = task
-                            .interp
-                            .current_dispatch_activated_module()
-                            .unwrap_or(task.module.as_ref());
                         if let Some(event) =
                             dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
                                 &slot.env.vm_registries,
-                                erl_pid.clone(),
                                 false,
-                                selected_profile_mfa_at_ip(module, task.interp.ip),
+                                || {
+                                    let module = task
+                                        .interp
+                                        .current_dispatch_activated_module()
+                                        .unwrap_or(task.module.as_ref());
+                                    let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
+                                    (erl_pid.clone(), mfa)
+                                },
                             )
                         {
                             slot.pending_profile_events.push(event);
@@ -6411,17 +6413,18 @@ impl Scheduler {
                     // suppressed for the profiler and never leaks a self-message.
 
                     if !task.profile_runnable {
-                let module = task
-                    .interp
-                    .current_dispatch_activated_module()
-                    .unwrap_or(task.module.as_ref());
-                let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
                 if let Some(event) =
                     dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
                         &slot.env.vm_registries,
-                        erl_pid.clone(),
                         true,
-                        mfa,
+                        || {
+                            let module = task
+                                .interp
+                                .current_dispatch_activated_module()
+                                .unwrap_or(task.module.as_ref());
+                            let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
+                            (erl_pid.clone(), mfa)
+                        },
                     )
                 {
                     slot.pending_profile_events.push(event);
@@ -9675,17 +9678,18 @@ impl Scheduler {
                         );
                         if !stays_runnable && task.profile_runnable {
                             task.profile_runnable = false;
-                            let module = task
-                                .interp
-                                .current_dispatch_activated_module()
-                                .unwrap_or(task.module.as_ref());
-                            let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
                             if let Some(event) =
                                 dreamvm_bif_erlang::system_profile::selected_runnable_process_event(
                                     &slot.env.vm_registries,
-                                    erl_pid.clone(),
                                     false,
-                                    mfa,
+                                    || {
+                                        let module = task
+                                            .interp
+                                            .current_dispatch_activated_module()
+                                            .unwrap_or(task.module.as_ref());
+                                        let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
+                                        (erl_pid.clone(), mfa)
+                                    },
                                 )
                             {
                                 slot.pending_profile_events.push(event);
