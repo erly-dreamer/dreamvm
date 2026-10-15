@@ -146,6 +146,22 @@ pub(crate) fn run_from_env() {
                     let slots = scheduler.logical_slot_clock.wrapping_sub(before);
                     report.send(Phase::Done).unwrap(); command(&control, Command::Finish);
                     finish(&mut scheduler);
+                    // A sibling publication can still be in this owner's original
+                    // routed inbox. Drive the production ingress/Action path before
+                    // checking its mailbox, rather than treating queue retirement
+                    // as proof that every destination has consumed its arrival.
+                    let deadline = Instant::now() + DEADLINE;
+                    loop {
+                        let result = scheduler.run_one();
+                        assert!(!matches!(result, crate::RunResult::Exception(..)), "{result:?}");
+                        let complete = targets.iter().all(|pid| {
+                            let received = scheduler.kernel.with_resident(pid, |p| p.inbox.message_len()).unwrap();
+                            assert!(received <= event_count, "signal delivery duplicated a message");
+                            received == event_count
+                        });
+                        if complete { break; }
+                        assert!(Instant::now() < deadline, "destination ingress deadline");
+                    }
                     let mut messages = 0;
                     let tracer_context = crate::selected_tracer_event::SelectedTracerEventContext::new(&scheduler.env);
                     for pid in &targets {
