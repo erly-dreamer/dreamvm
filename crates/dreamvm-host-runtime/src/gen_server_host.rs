@@ -2050,6 +2050,7 @@ async fn drive_inner<D: HostedDriver>(
                 )
                 .await;
                 let served = if system
+                    && inbound.mailbox.ensure_live().is_ok()
                     && !suspended
                     && matches!(&served, Served::Continue(_) | Served::Hibernate(_))
                     && !timer.restart_relative(&mut tx, &pid)
@@ -2266,6 +2267,7 @@ async fn drive_hibernating_inner<D: HostedHibernateDriver>(
                 )
                 .await;
                 let served = if system
+                    && inbound.mailbox.ensure_live().is_ok()
                     && !suspended
                     && matches!(&served, Served::Continue(_) | Served::Hibernate(_))
                     && !timer.restart_relative(&mut tx, &pid)
@@ -2415,6 +2417,20 @@ async fn serve_one_facade_owned<G: RawGenServer>(
                 let mut context = raw::Context::new(&state.reply_router);
                 G::handle_sys(state.inner, message.clone(), &mut context)
             };
+            if !state.reply_router.native_home_is_live() {
+                let inner = match reply {
+                    raw::SysReply::Reply { reply_term, state } => {
+                        crate::process_tier::retire_native_home_value(reply_term);
+                        state
+                    }
+                    raw::SysReply::Ignore { state } => state,
+                };
+                crate::process_tier::retire_native_home_value(from);
+                return Served::Continue(FacadeState {
+                    inner,
+                    reply_router: state.reply_router,
+                });
+            }
             match &message {
                 raw::SystemMessage::Suspend => *suspended = true,
                 raw::SystemMessage::Resume => *suspended = false,
