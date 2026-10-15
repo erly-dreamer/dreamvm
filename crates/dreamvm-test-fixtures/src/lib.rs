@@ -526,6 +526,7 @@ static INIT_GET_ARGUMENT_PROBE_BEAM: &[u8] =
 static MAPS_FOLD_THROW_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/maps_fold_throw_probe.beam");
 // Large-map iteration order and cross-path map equality.
 static MAP_LARGE_ITERATION_BEAM: &[u8] = include_bytes!("../fixtures/map_large_iteration.beam");
+static MAP_SNAPSHOT_PERF_BEAM: &[u8] = include_bytes!("../fixtures/map_snapshot_perf.beam");
 static MAP_COMPARE_BEAM: &[u8] = include_bytes!("../fixtures/map_compare.beam");
 // Map term-ordering differential: size, then keys in ascending term order,
 // then values in ascending key order, driven through `<`, `lists:sort/1`,
@@ -2440,6 +2441,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "maps_fold_throw_probe" => MAPS_FOLD_THROW_PROBE_BEAM,
         // Large-map iteration order and cross-path equality.
         "map_large_iteration" => MAP_LARGE_ITERATION_BEAM,
+        "map_snapshot_perf" => MAP_SNAPSHOT_PERF_BEAM,
         "map_compare" => MAP_COMPARE_BEAM,
         "map_enum_tuplekey" => MAP_ENUM_TUPLEKEY_BEAM,
         // ETS basic round trip.
@@ -3186,6 +3188,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "map_enum_tuplekey",
         "map_large_iteration",
         "map_ops_test",
+        "map_snapshot_perf",
         "map_term_order_diff",
         "maps_advanced_diff",
         "maps_fold_throw_probe",
