@@ -722,6 +722,11 @@ Capacity refusal retains the original request and candidate, and comparison yiel
 cancelled holders release the seat through their existing postlease source
 retirement, without lending process words to the table publication.
 
+`lists:reverse/1` follows the admitted OTP wrapper through ordinary bytecode
+dispatch; only its genuine `reverse/2` leaf is a native BIF. The same wrapper
+owns short-list clauses and observable nested call/return tracing in every
+mode, without a trace-only dispatch alternative.
+
 `ssl:filter_cipher_suites/2` follows the loaded OTP wrapper through ordinary
 bytecode dispatch. The interpreter carries no SSL higher-order BIF table or
 SSL-specific apply-fun continuation.

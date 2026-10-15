@@ -577,7 +577,7 @@ fn yielding_subtract_preserves_tail_return_and_late_badarg() {
     }
 }
 
-/// The direct boundary test establishes that `lists:reverse/1` yields in-call;
+/// The OTP `lists:reverse/1` wrapper delegates long lists to native `reverse/2`;
 /// this real-bytecode probe verifies scheduler resumption of its retained input
 /// and accumulator while a sibling remains runnable.
 #[test]

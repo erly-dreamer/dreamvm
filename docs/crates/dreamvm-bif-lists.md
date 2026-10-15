@@ -6,7 +6,7 @@ Layer: 6 (see `crates/xtask/src/main.rs::layer_map`)
 
 `dreamvm-bif-lists` owns selected lexical list BIF admissions and bounded
 CPU continuations. Its rows cover `lists:member/2`, `keyfind/3`,
-`keysearch/3`, `keymember/3`, `reverse/1,2`, `seq/2,3`,
+`keysearch/3`, `keymember/3`, `reverse/2`, `seq/2,3`,
 `suffix/2`, and `subtract/2`. Other list functions execute from
 loaded OTP `lists.beam` or another native owner.
 
@@ -54,8 +54,12 @@ and non-integers raise `badarg` before scanning the list. Admission uses
 the original qualified scalar projection and retains the existing seeded
 continuation and error mapping.
 
-`reverse/1` checks its short-list clause before entering the
-`reverse/2` continuation. `reverse/2` preserves its supplied tail
+`reverse/1` executes the real OTP BEAM wrapper, including its short-list
+clauses and nested call to `reverse/2`. Minimal runtimes using that wrapper
+must admit `lists.beam` or supply an OTP code path, as for other BEAM library
+functions. There is no duplicate native `reverse/1` admission: local tracing
+observes the wrapper's actual nested call and continuation. `reverse/2`
+preserves its supplied tail
 and raises `badarg` when the copied spine becomes improper.
 `seq/2,3` accepts bignum endpoints and increments; its length is
 bounded by the number of generated elements rather than endpoint

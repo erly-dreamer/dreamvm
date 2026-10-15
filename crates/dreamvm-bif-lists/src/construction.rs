@@ -2,24 +2,12 @@
 
 use std::collections::HashMap;
 
-use dreamvm_bif_traits::{
-    BifArgAccessRejection, BifArgs, ExceptionSpec, NativeCall, TermRefListVisit,
-};
+use dreamvm_bif_traits::{BifArgs, NativeCall};
 use dreamvm_error::{
     YieldingBifContinuation, YieldingBifSeed, YieldingBifStart, YieldingBifStep, YieldingEquality,
     YieldingListCell, YieldingResumeContext, YieldingResumeFailure, YieldingRootId,
     YieldingRootSeed,
 };
-use dreamvm_term::RegionSetTermProjectionRejection;
-
-fn selected_raise<'call>(
-    call: &mut NativeCall<'call>,
-    exception: ExceptionSpec,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    call.raise(exception)
-        .expect("selected lists admission has not installed another terminal")
-}
-
 // ---------------------------------------------------------------------------
 // lists:reverse/2 -- OTP BIF (C implementation)
 // ---------------------------------------------------------------------------
@@ -171,56 +159,6 @@ impl YieldingBifContinuation for ReverseContinuation {
         })
     }
 }
-
-// ---------------------------------------------------------------------------
-// lists:reverse/1 -- OTP stdlib (Erlang-implemented, calls reverse/2)
-// ---------------------------------------------------------------------------
-
-/// Selected lexical `lists:reverse/1` admission.
-#[dreamvm_bif_macro::bif(
-    module = "lists",
-    name = "reverse",
-    arity = 1,
-    cost = 1,
-    charge_owner = "continuation"
-)]
-pub fn bif_reverse_1_selected<'call>(
-    call: &mut NativeCall<'call>,
-    args: BifArgs<'call>,
-) -> dreamvm_bif_traits::NativeOutcome<'call> {
-    let visit = args.with_term_ref(0, |list| list.visit_list(2, |_| true));
-    match visit {
-        Ok(Ok(TermRefListVisit::Proper { elements: 0 | 1 })) => call
-            .return_argument(args, 0)
-            .unwrap_or_else(|_| selected_raise(call, ExceptionSpec::RustPanic)),
-        Ok(Ok(TermRefListVisit::Limit { elements: 2 }))
-        | Ok(Ok(TermRefListVisit::Proper { elements: 2 }))
-        | Ok(Ok(TermRefListVisit::Improper { elements: 2 })) => {
-            dreamvm_bif_traits::NativeOutcome::YieldingBifStart(start_reverse(
-                YieldingRootSeed::Argument(0),
-                YieldingRootSeed::Nil,
-            ))
-        }
-        Ok(Ok(TermRefListVisit::Improper { elements: 0 | 1 })) => {
-            selected_raise(call, ExceptionSpec::FunctionClause)
-        }
-        Ok(Ok(TermRefListVisit::Stopped { .. } | TermRefListVisit::Cycle { .. })) => {
-            selected_raise(call, ExceptionSpec::RustPanic)
-        }
-        Ok(Err(RegionSetTermProjectionRejection::Allocation))
-        | Err(BifArgAccessRejection::Projection(RegionSetTermProjectionRejection::Allocation)) => {
-            selected_raise(call, ExceptionSpec::SystemLimit)
-        }
-        Ok(Err(_)) | Err(_) => selected_raise(call, ExceptionSpec::RustPanic),
-        Ok(Ok(
-            TermRefListVisit::Proper { .. }
-            | TermRefListVisit::Improper { .. }
-            | TermRefListVisit::Limit { .. },
-        )) => selected_raise(call, ExceptionSpec::RustPanic),
-    }
-}
-
-// ---------------------------------------------------------------------------
 
 /// Selected lexical `lists:suffix/2` admission.
 #[dreamvm_bif_macro::bif(

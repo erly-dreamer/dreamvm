@@ -1,7 +1,7 @@
 //! Resident `lists:*` BIF admissions and bounded list continuations.
 //!
 //! Selected lexical BIF rows admit `member/2`, the key-search family,
-//! `reverse/1,2`, `seq/2,3`, `suffix/2`, and `subtract/2`. Their
+//! `reverse/2`, `seq/2,3`, `suffix/2`, and `subtract/2`. Their
 //! continuations retain opaque root IDs and ask the interpreter to inspect,
 //! compare, or build terms through `YieldingResumeContext`. Other `lists`
 //! functions run from the loaded OTP module or other native owners.
@@ -18,7 +18,7 @@ mod sequence;
 #[must_use]
 pub fn selected_stateless_bif_link_anchor() -> usize {
     let providers = [
-        construction::bif_reverse_1_selected_shim as *const (),
+        construction::bif_reverse_2_selected_shim as *const (),
         search::bif_member_2_selected_shim as *const (),
         sequence::bif_seq_2_selected_shim as *const (),
     ];
@@ -110,7 +110,6 @@ mod selected_registration_tests {
             ("lists", "keymember", 3),
             ("lists", "keysearch", 3),
             ("lists", "member", 2),
-            ("lists", "reverse", 1),
             ("lists", "reverse", 2),
             ("lists", "seq", 2),
             ("lists", "seq", 3),
