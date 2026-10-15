@@ -1,5 +1,5 @@
-//! Differential: `io_SUITE:error_info/1`'s own 127 calls, DREAM vs the pinned
-//! OTP 29, plus the two device-lifetime invariants that made them measurable.
+//! Differential: `io_SUITE:error_info/1`'s own calls, DREAM vs pinned OTP,
+//! plus device-lifetime and explicit self group-leader controls.
 //!
 //! ## Why this suite needed a probe of its own
 //!
@@ -188,6 +188,11 @@ main() ->
     %% each is about what happens to the NEXT caller.
     say(["device_alive => ", atom_to_list(is_pid(whereis(user)))]),
     say(["after_bad_payload => ", verdict(fun() -> io:put_chars(user, "x") end)]),
+    say(["default_output => ", verdict(fun() -> io:format("default output~n", []) end)]),
+    say(["self_gl_format => ", verdict(fun() ->
+        true = group_leader(self(), self()),
+        io:format("self output must not reach stdout~n", [])
+    end)]),
     say(["dies_midflight => ",
          verdict(fun() ->
              D = spawn(fun() -> receive {io_request,_,_,_} -> exit(boom) end end),
@@ -298,22 +303,6 @@ dummy_device(Error) ->
       end).
 "##;
 
-/// The verdict lines DREAM is not yet expected to match, keyed by the tag the
-/// probe stamps on them. It is recorded in
-/// `docs/reference/otp-parity-gaps.md` with its mechanism; naming it here keeps
-/// the rest of the enumeration a hard equality rather than a partial one.
-///
-/// - A process that made ITSELF its own group leader and then writes through
-///   it: OTP's `execute_request/3` refuses with `calling_self`, DREAM's
-///   `resolve_gl_device` fast-paths a self group leader to host stdout.
-///
-/// `{dev=application_master}` used to sit here too: DREAM registered its `init`
-/// relay after the applications had started, so every application master froze
-/// a boot pid that was dead by the time anyone wrote through it. That was a boot
-/// ORDERING defect rather than an io-device one, and closing it made these rows
-/// hard equality again.
-const KNOWN_DIVERGENT_MARKERS: [&str; 1] = ["{gl=self}"];
-
 fn compile(erlc: &Path, dir: &Path, name: &str, source: &str) {
     let path = dir.join(format!("{name}.erl"));
     std::fs::write(&path, source).expect("write probe source");
@@ -361,17 +350,6 @@ fn verdicts(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn comparable(lines: &[String]) -> Vec<&String> {
-    lines
-        .iter()
-        .filter(|line| {
-            !KNOWN_DIVERGENT_MARKERS
-                .iter()
-                .any(|marker| line.contains(marker))
-        })
-        .collect()
-}
-
 #[test]
 fn dream_io_device_error_info_matches_otp() {
     let Some(otp_root) = otp_root() else {
@@ -398,6 +376,8 @@ fn dream_io_device_error_info_matches_otp() {
         // The device must still be alive after the whole enumeration.
         "device_alive => true",
         "after_bad_payload => ok ok",
+        "default_output => ok ok",
+        "self_gl_format => error:calling_self",
         // A device that dies with a request in flight resolves its caller.
         "dies_midflight => error:terminated",
         "never_replies_then_killed => error:terminated",
@@ -429,14 +409,7 @@ fn dream_io_device_error_info_matches_otp() {
     );
 
     assert_eq!(
-        comparable(&dream_verdicts)
-            .iter()
-            .map(|line| line.as_str())
-            .collect::<Vec<_>>(),
-        comparable(&oracle_verdicts)
-            .iter()
-            .map(|line| line.as_str())
-            .collect::<Vec<_>>(),
+        dream_verdicts, oracle_verdicts,
         "DREAM's `io` device error_info must match OTP.\nDREAM raw output:\n{dream}"
     );
 }
