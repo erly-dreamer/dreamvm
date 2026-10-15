@@ -24,8 +24,8 @@ value decoded through the ordinary `Decode` contract and returns a
 the exact registered factory type, the tuple supplies initialization data,
 and the last atom chooses the service name. Startup links the child to its
 original supervisor and waits for readiness. Invalid initialization data
-returns `{error, badarg}`; a constructor panic follows the factory-panic start
-error contract.
+returns `{error, badarg}`; a constructor panic returns
+`{error, {rust_panic, MessageBinary}}`.
 
 Gleam uses a small Erlang bridge to call `gen_server:call/2`. Its requests and
 replies match the Rust service's enum codecs. The example checks the original

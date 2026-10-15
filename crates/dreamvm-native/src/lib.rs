@@ -217,7 +217,8 @@ pub mod __private {
 ///
 /// Invalid arguments return `{error, badarg}` without starting a child;
 /// decoder storage refusal returns `{error, system_limit}`. Constructor or
-/// argument-retirement panic follows the existing factory-panic start error.
+/// argument-retirement panic returns `{error, {rust_panic, MessageBinary}}`
+/// through the existing factory-panic start settlement.
 /// Canonical argument graphs use the ordinary [`codec::Decode`] contract,
 /// including supported resources and funs; no ETF serialization is inserted.
 ///
