@@ -1243,9 +1243,6 @@ fn drain_for_shutdown(
         && scheduler.apply_kernel_shutdown_hooks_bounded(&mut timeout_ms, started, fallback_ms);
     let sibling_replies = request_sibling_shutdown(sibling_shutdown_handles, deadline);
     scheduler.begin_shutdown_drain();
-    #[cfg(feature = "beam")]
-    let drain_service = service.as_deref_mut();
-    #[cfg(not(feature = "beam"))]
     let drain_service = service.as_deref_mut();
     let primary_drained = hooks_completed
         && drive_until_terminal(

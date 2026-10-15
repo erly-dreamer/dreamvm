@@ -15243,6 +15243,9 @@ impl PreparedSelectedResidentTerminal {
             .owner_exit_mut()
             .take_startup_close_reason()
         {
+            let interrupt = self.prepared.host_exit_policy
+                == crate::host_attachment::HostTerminalExitPolicy::ShutdownCancellation
+                && !lease.startup_terminal_is_selected();
             let (selected, incident) = lease.select_owned_startup_fanout_terminal(reason);
             if let Some(incident) = incident {
                 retain_first_panic(Err(incident), &mut self.prepared.holder_drop_panic);
@@ -15250,6 +15253,12 @@ impl PreparedSelectedResidentTerminal {
             }
             if !selected {
                 return Err(ResidentTerminalPrepareError::StartupTerminalChanged);
+            }
+            if interrupt && let Some(cleanup) = lease.body().startup_cleanup.as_ref() {
+                // Match contained halt: cancelling an unfinished initializer
+                // interrupts its ticket, rather than inventing an init error.
+                // An earlier selected cause and a ready winner remain intact.
+                cleanup.interrupt_selected_reason();
             }
         } else if lease.body().startup_cleanup.is_some() {
             return Err(ResidentTerminalPrepareError::StartupOwnedReasonRequired);

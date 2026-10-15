@@ -1337,7 +1337,7 @@ fn supervised_host_task_panic_is_reported_loudly_and_bounded() {
 // ---------------------------------------------------------------------------
 // Supervised host task outcomes retain the backing resident generation. A
 // panic carries {rust_panic, Msg}, cancellation stays distinct, and clean
-// completion pushes nothing.
+// completion acknowledges retirement without selecting a live exit.
 // ---------------------------------------------------------------------------
 
 fn supervised_route_fixture() -> (
@@ -1524,16 +1524,21 @@ fn retired_supervised_watcher_route_is_inert() {
     );
 }
 
-/// A supervised task that completes cleanly pushes no exit op even when handed
-/// a route, so clean shutdown remains unperturbed.
+/// A clean terminal producer acknowledges the original generation's retirement.
+/// This receipt completes an existing deferred close; it cannot select an exit
+/// for a live process.
 #[test]
-fn supervised_task_clean_exit_with_route_pushes_nothing() {
+fn supervised_terminal_producer_clean_exit_reports_original_retirement() {
     use std::time::Duration;
 
     use crate::supervise;
 
     let runtime = Runtime::new().expect("multi-thread runtime");
-    let (_table, _host_pid, host_op_rx, route) = supervised_route_fixture();
+    let (table, host_pid, host_op_rx, route) = supervised_route_fixture();
+    let generation = table
+        .pid_directory_handle()
+        .directory_generation(&host_pid)
+        .unwrap();
 
     runtime.block_on(async {
         let watcher = supervise::spawn_supervised_tracked(
@@ -1545,8 +1550,23 @@ fn supervised_task_clean_exit_with_route_pushes_nothing() {
         watcher.await.expect("the clean watcher completes");
     });
 
+    match host_op_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+        HostOp::Resident {
+            subject,
+            generation: found_generation,
+            op: dreamvm_node_substrate::ResidentHostOp::CompleteHostedExitOwned,
+        } => {
+            assert_eq!(subject, host_pid);
+            assert_eq!(found_generation, generation);
+        }
+        other => panic!("expected only original retirement completion, got {other:?}"),
+    }
+    assert_eq!(
+        table.pid_directory_handle().directory_generation(&host_pid),
+        Some(generation)
+    );
     assert!(
-        host_op_rx.recv_timeout(Duration::from_millis(200)).is_err(),
-        "a clean completion must not push any exit op"
+        host_op_rx.try_recv().is_err(),
+        "no exit selection follows retirement"
     );
 }
