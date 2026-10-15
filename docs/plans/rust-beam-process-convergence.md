@@ -214,11 +214,11 @@ explicit process scope or use labeled isolated eval.
 Fiber carries the same Prepared argument recipe through the existing cooperative
 Apply desire and result. The data-only argument vocabulary lives in messaging
 with an unchanged substrate reexport; completion transport remains upper-layer.
-Serialized typed and raw callbacks already retain argument recipes in
-their owned Apply actions. Their generated adapter must end the borrowed
-callback after preparation, then decode and resume through that same state-aware
-action continuation with its original reply capability. It cannot retain a
-borrowed ServiceContext in an async future.
+Serialized typed and raw callbacks prepare an owned generated ProcessImport,
+end their borrowed callback, and consume the same recipe in existing Apply
+actions. Decoding resumes through the original state-aware continuation and
+reply capability with a fresh context. The generated preparation function has
+no execution scope and cannot retain the borrowed ServiceContext.
 
 API names remain activation choices; no existing public signature is advertised
 as same-pid until its complete consumer is implemented.

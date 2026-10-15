@@ -2159,6 +2159,7 @@ fn process_import_wrapper(
     result: &TokenStream2,
     blocking_name: &Ident,
     fiber_name: &Ident,
+    prepare_name: &Ident,
 ) -> TokenStream2 {
     let name = &function.sig.ident;
     let visibility = &function.vis;
@@ -2244,12 +2245,20 @@ fn process_import_wrapper(
             }
         }
 
+        #[doc = "Prepare this typed call during a serialized callback. The returned owner retains no callback borrow and can enter its existing Apply action."]
+        #visibility fn #prepare_name<__H: dreamvm_nif::imports::PrepareProcessImportHost>(
+            host: &mut __H, #(#declarations),*
+        ) -> Result<dreamvm_nif::imports::ProcessImport<#result>, dreamvm_nif::ImportError> {
+            let arguments = dreamvm_nif::imports::PrepareProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
+            Ok(dreamvm_nif::imports::ProcessImport::new(&#registration, arguments))
+        }
+
         #(#docs)*
         #[doc = "Run under the exclusive process context. Arguments encode and retire before the returned future is polled. Dropping an active call cancels its original process."]
         #visibility fn #name<'__process, __H: dreamvm_nif::imports::AsyncProcessImportHost>(
             host: &'__process mut __H, #(#declarations),*
         ) -> impl ::core::future::Future<Output = Result<#result, dreamvm_nif::ImportError>> + Send + '__process + use<'__process, __H> {
-            let prepared = dreamvm_nif::imports::AsyncProcessImportHost::prepare_process_import(host, &#registration, #construct)
+            let prepared = dreamvm_nif::imports::PrepareProcessImportHost::prepare_process_import(host, &#registration, #construct)
                 .map(dreamvm_nif::imports::PreparedProcessImport::new);
             async move {
                 let value = dreamvm_nif::imports::AsyncProcessImportHost::invoke_process_import(host, &#registration, prepared?.into_recipe()).await?;
@@ -2261,7 +2270,7 @@ fn process_import_wrapper(
         #visibility fn #blocking_name<__H: dreamvm_nif::imports::BlockingProcessImportHost>(
             host: &mut __H, #(#declarations),*
         ) -> Result<#result, dreamvm_nif::ImportError> {
-            let arguments = dreamvm_nif::imports::BlockingProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
+            let arguments = dreamvm_nif::imports::PrepareProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
             let value = dreamvm_nif::imports::BlockingProcessImportHost::invoke_process_import(host, &#registration, arguments)?;
             dreamvm_nif::imports::decode_process_import(value)
         }
@@ -2270,7 +2279,7 @@ fn process_import_wrapper(
         #visibility fn #fiber_name<__H: dreamvm_nif::imports::FiberProcessImportHost>(
             host: &mut __H, #(#declarations),*
         ) -> Result<#result, dreamvm_nif::ImportError> {
-            let arguments = dreamvm_nif::imports::FiberProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
+            let arguments = dreamvm_nif::imports::PrepareProcessImportHost::prepare_process_import(host, &#registration, #construct)?;
             let value = dreamvm_nif::imports::FiberProcessImportHost::invoke_process_import(host, &#registration, arguments)?;
             dreamvm_nif::imports::decode_process_import(value)
         }
@@ -2334,10 +2343,12 @@ fn expand_beam_module(
         let rust_fn_name = fn_name.unraw();
         let blocking_fn_name = format_ident!("{}_blocking", rust_fn_name);
         let fiber_fn_name = format_ident!("{}_fiber", rust_fn_name);
+        let prepare_fn_name = format_ident!("{}_prepare", rust_fn_name);
         {
             for generated_name in [&blocking_fn_name]
                 .into_iter()
                 .chain(::core::iter::once(&fiber_fn_name))
+                .chain(process.then_some(&prepare_fn_name))
             {
                 if declared_names.contains(&generated_name.to_string()) {
                     return Err(syn::Error::new_spanned(
@@ -2416,7 +2427,7 @@ fn expand_beam_module(
         };
 
         let wrapper = if process {
-            process_import_wrapper(f, &reg_name, &ok_ty, &blocking_fn_name, &fiber_fn_name)
+            process_import_wrapper(f, &reg_name, &ok_ty, &blocking_fn_name, &fiber_fn_name, &prepare_fn_name)
         } else {
             let blocking_arg_decls = arg_decls.clone();
             let fiber_arg_decls = arg_decls.clone();

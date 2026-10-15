@@ -151,8 +151,16 @@ initialization contexts. Fiber execution parks cooperatively and resumes on its
 original scheduler thread; exiting a waiting Fiber retires its prepared inputs
 and continuation there. Fiber seals arguments before execution admission even
 without a BEAM engine, so an encoding failure can precede `Unavailable`.
-Serialized service callbacks use their existing process-owned action APIs,
-which do not retain a borrowed callback context.
+In a serialized service callback, call the generated `get_keys_prepare(context)`
+first. It returns an owned `ProcessImport<Vec<Atom>>` without retaining the
+borrowed callback context. Pass it to `TypedCallReply::import` or
+`TypedAction::import`; raw services use `CallReply::import(state, call, resume)`
+or `Action::import(state, call, resume)`. The existing action loop retains the
+original state and reply capability, then gives the continuation a decoded
+`Result<T, ImportError>` and a fresh callback scope. Other callbacks stay queued
+until it returns its next action. Handle preparation errors before returning an
+action. Dropping an unused prepared call retires its arguments without running
+BEAM; original process termination suppresses an active continuation.
 
 ### Await an isolated call with `Node::eval`
 

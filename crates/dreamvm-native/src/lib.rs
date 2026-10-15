@@ -754,6 +754,10 @@ pub mod imports {
     //! Arguments encode and retire before the returned future is polled.
     //! Dropping an active process import cancels that original process.
     //! Native-only runtimes return [`ImportError::Unavailable`].
+    //! The `_prepare` sibling returns an owned [`ProcessImport<T>`] for typed
+    //! or raw service actions. It retains no borrowed callback context. Use
+    //! `TypedCallReply::import`, `TypedAction::import`, or their raw counterparts
+    //! to decode and resume through the original state-aware continuation.
     //!
     //! Every wrapper returns `Result<T, `[`ImportError`]`>`. The macro also
     //! registers each target for boot and reload validation.
@@ -767,6 +771,7 @@ pub mod imports {
     //! [`ImportError`] if the target is unavailable when called. Strict mode
     //! additionally rejects a reload that would remove an imported export.
     pub use dreamvm_nif::ImportError;
+    pub use dreamvm_nif::imports::ProcessImport;
     pub use dreamvm_nif_derive::native_beam_module as beam_module;
 }
 

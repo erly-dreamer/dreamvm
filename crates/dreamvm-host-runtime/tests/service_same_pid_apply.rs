@@ -82,6 +82,17 @@ impl Request for Calls {
     type Reply = u64;
 }
 
+#[derive(Decode,Encode)]
+#[term(tuple)]
+struct ImportedSelf;
+impl Request for ImportedSelf {type Reply=Pid;}
+
+#[dreamvm_nif::beam_module("convergence_apply_identity")]
+mod imported_identity {
+    #[import(process)]
+    pub(super) fn target_self() -> Pid;
+}
+
 struct TypedService {
     calls: u64,
 }
@@ -104,6 +115,18 @@ impl HandleCall<ApplySelf> for TypedService {
     }
 }
 
+impl HandleCall<ImportedSelf> for TypedService {
+    fn handle_call(&mut self,_:ImportedSelf,context:&mut ServiceContext<'_>) -> TypedCallReply<Pid,Self> {
+        let call=imported_identity::target_self_prepare(context).unwrap();
+        TypedCallReply::<_,Self>::import(call,|state,result,context| {
+            let pid=result.unwrap();
+            assert_eq!(&pid,context.self_pid());
+            state.calls+=1;
+            TypedCallReply::Reply(pid)
+        })
+    }
+}
+
 impl HandleCall<Calls> for TypedService {
     fn handle_call(&mut self, _: Calls, _: &mut ServiceContext<'_>) -> TypedCallReply<u64, Self> {
         TypedCallReply::Reply(self.calls)
@@ -111,7 +134,7 @@ impl HandleCall<Calls> for TypedService {
 }
 
 impl TypedGenServer for TypedService {
-    type Calls = dreamvm_host_runtime::calls![ApplySelf, Calls];
+    type Calls = dreamvm_host_runtime::calls![ApplySelf, ImportedSelf, Calls];
     type Cast = NoMessage;
     type Info = NoMessage;
 }
@@ -141,12 +164,20 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawService {
     fn handle_call(
         state: Self::State,
         call: dreamvm_host_runtime::raw_gen_server::Call,
-        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
     ) -> dreamvm_host_runtime::raw_gen_server::CallReply<Self::State> {
         use dreamvm_host_runtime::raw_gen_server::CallReply;
         if matches!(&call.request, Term::Tuple(fields) if fields.first() == Some(&Term::Atom(atom("calls"))))
         {
             return call.reply(Term::SmallInteger(state as u8), state);
+        }
+        if matches!(&call.request, Term::Tuple(fields) if fields.first()==Some(&Term::Atom(atom("imported_self")))) {
+            let prepared=imported_identity::target_self_prepare(context).unwrap();
+            return CallReply::import(state,prepared,move |state,result,context| {
+                let pid=result.unwrap();
+                assert_eq!(pid.to_erly(),context.self_pid());
+                call.reply(Term::Pid(pid.to_erly()),state+1)
+            });
         }
         CallReply::apply(
             state,
@@ -190,6 +221,19 @@ fn raw_call_retains_its_reply_capability_across_same_pid_apply() {
         let returned = service.call_blocking(ApplySelf, TIMEOUT).unwrap();
         assert_eq!(returned, *service.pid());
         assert_eq!(service.call_blocking(Calls, TIMEOUT).unwrap(), calls);
+    }
+}
+
+#[test]
+fn generated_service_imports_resume_typed_state_and_original_raw_reply() {
+    let runtime=runtime();
+    let typed=runtime.node().spawn_service_blocking(ServiceSpec::typed(||TypedService{calls:0})).unwrap();
+    let raw=runtime.node().spawn_service_blocking(ServiceSpec::gen_server::<RawService>(Term::Nil)).unwrap();
+    for calls in 1..=2 {
+        assert_eq!(typed.call_blocking(ImportedSelf,TIMEOUT).unwrap(),*typed.pid());
+        assert_eq!(typed.call_blocking(Calls,TIMEOUT).unwrap(),calls);
+        assert_eq!(raw.call_blocking(ImportedSelf,TIMEOUT).unwrap(),*raw.pid());
+        assert_eq!(raw.call_blocking(Calls,TIMEOUT).unwrap(),calls);
     }
 }
 

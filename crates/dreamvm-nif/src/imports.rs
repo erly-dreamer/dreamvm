@@ -284,16 +284,45 @@ impl Drop for PreparedProcessImport {
     }
 }
 
-/// Exclusive asynchronous process endpoint used by generated process imports.
+/// One typed call prepared in an exclusive original-process context.
+///
+/// A serialized service consumes this value in its state-aware Apply action.
+/// Preparation retains no borrowed callback context. Dropping an unused call
+/// independently retires its prepared argument roles without executing BEAM.
+pub struct ProcessImport<T> {
+    registration: &'static BeamImportRegistration,
+    arguments: PreparedProcessImport,
+    result: std::marker::PhantomData<fn() -> T>,
+}
+
+impl<T> ProcessImport<T> {
+    /// Retain the generated target and its original argument recipe.
+    #[doc(hidden)]
+    pub fn new(registration: &'static BeamImportRegistration, arguments: crate::SelectedEncodeRecipeTransfer) -> Self {
+        Self { registration, arguments: PreparedProcessImport::new(arguments), result: std::marker::PhantomData }
+    }
+
+    /// Transfer the exact original recipe into its existing Apply action.
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (&'static BeamImportRegistration, crate::SelectedEncodeRecipeTransfer) {
+        (self.registration,self.arguments.into_recipe())
+    }
+}
+
+/// Exclusive preparation endpoint shared by generated process imports.
 #[doc(hidden)]
-pub trait AsyncProcessImportHost: Send {
-    /// Seal and retire borrowed arguments on the caller before suspension.
+pub trait PrepareProcessImportHost {
+    /// Seal and retire borrowed arguments before returning their owned recipe.
     fn prepare_process_import<A: ProcessImportArguments>(
         &mut self,
         reg: &BeamImportRegistration,
         arguments: A,
     ) -> Result<crate::SelectedEncodeRecipeTransfer, ImportError>;
+}
 
+/// Exclusive asynchronous process endpoint used by generated process imports.
+#[doc(hidden)]
+pub trait AsyncProcessImportHost: PrepareProcessImportHost + Send {
     /// Invoke the original process with its already sealed argument list.
     fn invoke_process_import(
         &mut self,
@@ -304,14 +333,7 @@ pub trait AsyncProcessImportHost: Send {
 
 /// Exclusive thread endpoint used by generated process imports.
 #[doc(hidden)]
-pub trait BlockingProcessImportHost {
-    /// Seal and retire borrowed arguments before entering the owner wait.
-    fn prepare_process_import<A: ProcessImportArguments>(
-        &mut self,
-        reg: &BeamImportRegistration,
-        arguments: A,
-    ) -> Result<crate::SelectedEncodeRecipeTransfer, ImportError>;
-
+pub trait BlockingProcessImportHost: PrepareProcessImportHost {
     /// Invoke the original process on its original OS thread.
     fn invoke_process_import(
         &mut self,
@@ -322,14 +344,7 @@ pub trait BlockingProcessImportHost {
 
 /// Exclusive cooperative endpoint used by generated process imports.
 #[doc(hidden)]
-pub trait FiberProcessImportHost {
-    /// Seal and retire borrowed arguments before the coroutine suspends.
-    fn prepare_process_import<A: ProcessImportArguments>(
-        &mut self,
-        reg: &BeamImportRegistration,
-        arguments: A,
-    ) -> Result<crate::SelectedEncodeRecipeTransfer, ImportError>;
-
+pub trait FiberProcessImportHost: PrepareProcessImportHost {
     /// Park and resume the original coroutine through its process apply.
     fn invoke_process_import(
         &mut self,

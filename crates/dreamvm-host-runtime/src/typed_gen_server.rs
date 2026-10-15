@@ -307,6 +307,7 @@ impl ServiceInitContext {
 /// ```
 pub struct ServiceContext<'a> {
     host_op_tx: &'a RuntimeHostEffects,
+    mailbox: &'a crate::process_tier::NativeMailbox,
     resource_owner: &'a dreamvm_resources::ResourceOwner,
     service_pid: &'a dreamvm_term::Pid,
     terminal_effects: Option<&'a dreamvm_node_substrate::ResidentHostEffects>,
@@ -325,6 +326,7 @@ impl<'a> ServiceContext<'a> {
     fn new(router: &'a TypedReplyRouter) -> Self {
         Self {
             host_op_tx: &router.host_op_tx,
+            mailbox: router.native_mailbox.as_deref().expect("the original service mailbox is bound before callbacks"),
             resource_owner: router.resource_owner(),
             terminal_effects: None,
             service_pid: router
@@ -687,6 +689,30 @@ type TypedCallContinuation<R, S> = dyn FnOnce(
     + Send;
 
 impl<R: 'static, S: 'static> TypedCallReply<R, S> {
+    /// Run a prepared generated import under this service's original process.
+    ///
+    /// Prepare with the generated `function_prepare(context, arguments)` during
+    /// the callback. Inputs retire before this action retains the owned recipe.
+    /// Other callbacks wait until its one-shot continuation returns. Original
+    /// process termination suppresses the continuation and preserves its state
+    /// and reply capability through the existing terminal owner.
+    pub fn import<T: dreamvm_nif::Decode + 'static>(
+        call: dreamvm_nif::imports::ProcessImport<T>,
+        resume: impl FnOnce(&mut S, Result<T,dreamvm_nif::ImportError>, &mut ServiceContext<'_>) -> Self
+            + Send + 'static,
+    ) -> Self {
+        let (registration,arguments)=call.into_parts();
+        Self::apply_arguments(
+            crate::process_tier::process_import_target(registration),
+            crate::process_tier::process_import_arguments(registration,arguments),
+            true,
+            move |state,result,context| resume(state,
+                result.map_err(|failure|crate::process_tier::process_import_failure(failure,registration))
+                    .and_then(dreamvm_nif::imports::decode_process_import),
+                context),
+        )
+    }
+
     /// Call a typed service request while preserving this service's state.
     ///
     /// Ordinary `gen_server:call/3` owns registry lookup, alias replies and
@@ -967,6 +993,30 @@ type TypedActionContinuation<S> = dyn FnOnce(&mut S, dreamvm_messaging::ProcessA
     + Send;
 
 impl<S: 'static> TypedAction<S> {
+    /// Run a prepared generated import under this service's original process.
+    ///
+    /// Prepare with the generated `function_prepare(context, arguments)` during
+    /// the callback. Inputs retire before this action retains the owned recipe.
+    /// Other callbacks wait until its one-shot continuation returns. Original
+    /// process termination suppresses the continuation and preserves its state
+    /// and reply capability through the existing terminal owner.
+    pub fn import<T: dreamvm_nif::Decode + 'static>(
+        call: dreamvm_nif::imports::ProcessImport<T>,
+        resume: impl FnOnce(&mut S, Result<T,dreamvm_nif::ImportError>, &mut ServiceContext<'_>) -> Self
+            + Send + 'static,
+    ) -> Self {
+        let (registration,arguments)=call.into_parts();
+        Self::apply_arguments(
+            crate::process_tier::process_import_target(registration),
+            crate::process_tier::process_import_arguments(registration,arguments),
+            true,
+            move |state,result,context| resume(state,
+                result.map_err(|failure|crate::process_tier::process_import_failure(failure,registration))
+                    .and_then(dreamvm_nif::imports::decode_process_import),
+                context),
+        )
+    }
+
     /// Call a typed service request while preserving this service's state.
     ///
     /// Ordinary `gen_server:call/3` owns registry lookup, alias replies and
@@ -2687,7 +2737,7 @@ mod context_tests {
     }
 }
 
-impl dreamvm_nif::imports::AsyncProcessImportHost for ServiceInitContext {
+impl dreamvm_nif::imports::PrepareProcessImportHost for ServiceInitContext {
     fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
         &mut self,
         registration: &dreamvm_nif::imports::BeamImportRegistration,
@@ -2701,6 +2751,10 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for ServiceInitContext {
         )
         .map_err(|failure| crate::process_tier::process_import_failure(failure, registration))
     }
+}
+
+impl dreamvm_nif::imports::AsyncProcessImportHost for ServiceInitContext {
+
 
     async fn invoke_process_import(
         &mut self,
@@ -2717,5 +2771,17 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for ServiceInitContext {
             )
             .await
             .map_err(|failure| crate::process_tier::process_import_failure(failure, registration))
+    }
+}
+
+impl dreamvm_nif::imports::PrepareProcessImportHost for ServiceContext<'_> {
+    fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
+        &mut self,
+        registration: &dreamvm_nif::imports::BeamImportRegistration,
+        arguments: A,
+    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, dreamvm_nif::ImportError> {
+        crate::process_tier::prepare_original_process_arguments(
+            self.host_op_tx,self.mailbox,self.service_pid,arguments,
+        ).map_err(|failure| crate::process_tier::process_import_failure(failure,registration))
     }
 }

@@ -354,7 +354,13 @@ non-Send inputs therefore do not have to survive a suspension.
 
 The [embedded-rules example](../../examples/embedded-rules) uses this form for
 its Async and Thread quote callers and borrowed service initialization.
-Serialized service callbacks use their process-owned action APIs. See the [import reference](../reference/rust-sdk/imports.md) for
+Serialized callbacks prepare `function_prepare(context, arguments)` and pass
+that owned call to `TypedCallReply::import` or `TypedAction::import`. Raw
+callbacks use the corresponding `CallReply::import` and `Action::import` with
+their owned state. Their continuation receives the decoded result after the
+original process returns, while other callbacks stay queued. The example uses
+this form for its Rust discount service. See the
+[import reference](../reference/rust-sdk/imports.md) for
 the complete error and cancellation contract.
 
 ## Understand what a call actually does

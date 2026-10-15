@@ -5014,7 +5014,7 @@ mod external_scope_retirement_tests {
     }
 }
 
-impl dreamvm_nif::imports::AsyncProcessImportHost for AsyncCtx {
+impl dreamvm_nif::imports::PrepareProcessImportHost for AsyncCtx {
     fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
         &mut self,
         registration: &dreamvm_nif::imports::BeamImportRegistration,
@@ -5023,6 +5023,10 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for AsyncCtx {
         prepare_original_process_arguments(&self.host_op_tx, &self.mailbox, &self.pid, arguments)
             .map_err(|failure| process_import_failure(failure, registration))
     }
+}
+
+impl dreamvm_nif::imports::AsyncProcessImportHost for AsyncCtx {
+
 
     async fn invoke_process_import(
         &mut self,
@@ -5039,7 +5043,7 @@ impl dreamvm_nif::imports::AsyncProcessImportHost for AsyncCtx {
     }
 }
 
-impl dreamvm_nif::imports::BlockingProcessImportHost for ThreadCtx {
+impl dreamvm_nif::imports::PrepareProcessImportHost for ThreadCtx {
     fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
         &mut self,
         registration: &dreamvm_nif::imports::BeamImportRegistration,
@@ -5048,6 +5052,10 @@ impl dreamvm_nif::imports::BlockingProcessImportHost for ThreadCtx {
         prepare_original_process_arguments(&self.host_op_tx, &self.mailbox, &self.pid, arguments)
             .map_err(|failure| process_import_failure(failure, registration))
     }
+}
+
+impl dreamvm_nif::imports::BlockingProcessImportHost for ThreadCtx {
+
 
     fn invoke_process_import(
         &mut self,

@@ -257,6 +257,10 @@ mod process_rules {
     /// Initialize the Rust service under its original process identity.
     #[import(process)]
     pub fn initialize_discount() -> ServiceDiscount;
+
+    /// Apply the queued request without leaving the service's original process.
+    #[import(process)]
+    pub fn discount_in_process() -> ServiceDiscount;
 }
 
 #[derive(Decode)]
@@ -285,14 +289,11 @@ impl HandleCall<ApplyDiscount> for DiscountRules {
         context
             .send_self((atom("discount_request"), request.subtotal, request.credits))
             .expect("live service queues its owned request");
-        TypedCallReply::<_, Self>::apply(
-            atom("order_rules"),
-            atom("discount_in_process"),
-            vec![],
+        let prepared = process_rules::discount_in_process_prepare(context)
+            .expect("live service prepares its argument-free import");
+        TypedCallReply::<_, Self>::import(prepared,
             move |_, result, _| {
-                let discount: ServiceDiscount =
-                    decode_owned(result.expect("loaded discount function returns"))
-                        .expect("BEAM returns the declared service discount");
+                let discount = result.expect("BEAM returns the declared service discount");
                 assert_eq!(discount.caller, service_pid);
                 TypedCallReply::Reply(Discounted {
                     net: discount.net,

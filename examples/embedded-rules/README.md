@@ -125,3 +125,8 @@ success value, and preserve the caller's PID, unread mail and dictionary. A
 Thread caller uses the generated `_blocking` sibling and returns on its original
 OS thread. Borrowed arguments encode and retire before the async wrapper returns
 its future. Dropping an active call cancels that original process.
+
+The discount callback uses `discount_in_process_prepare(context)` and
+`TypedCallReply::import`. Preparation ends its borrowed callback scope; the
+owned action retains the original state and reply capability until BEAM
+returns the decoded discount. Other callbacks wait during that call.

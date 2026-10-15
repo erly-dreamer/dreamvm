@@ -43,11 +43,17 @@ impl Request for Records {
     type Reply = Vec<Atom>;
 }
 
+#[dreamvm_nif::beam_module("convergence_apply_identity")]
+mod imported_identity {
+    #[import(process)]
+    pub(super) fn target_self() -> dreamvm_term::Pid;
+}
+
 struct TypedCallbacks {
     records: Vec<Atom>,
 }
 impl TypedCallbacks {
-    fn apply_record(tag: Atom) -> TypedAction<Self> {
+    fn apply_record(tag: Atom, context:&mut ServiceContext<'_>) -> TypedAction<Self> {
         if tag == atom("park_cast") || tag == atom("park_info") {
             return TypedAction::<Self>::apply(
                 atom("convergence_apply_identity"),
@@ -66,12 +72,10 @@ impl TypedCallbacks {
                 },
             );
         }
-        TypedAction::<Self>::apply(
-            atom("convergence_apply_identity"),
-            atom("target_self"),
-            vec![],
+        let call=imported_identity::target_self_prepare(context).unwrap();
+        TypedAction::<Self>::import(call,
             move |state, result, context| {
-                assert_eq!(returned_pid(result), context.self_pid().to_erly());
+                assert_eq!(result.unwrap(), *context.self_pid());
                 state.records.push(tag);
                 TypedAction::Continue
             },
@@ -91,31 +95,31 @@ impl TypedGenServer for TypedCallbacks {
     type Calls = Records;
     type Cast = Atom;
     type Info = Atom;
-    fn started(&mut self, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        Self::apply_record(atom("started"))
+    fn started(&mut self, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        Self::apply_record(atom("started"),context)
     }
-    fn handle_cast(&mut self, tag: Atom, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
-        Self::apply_record(tag)
+    fn handle_cast(&mut self, tag: Atom, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
+        Self::apply_record(tag,context)
     }
-    fn handle_info(&mut self, tag: Atom, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
+    fn handle_info(&mut self, tag: Atom, context: &mut ServiceContext<'_>) -> TypedAction<Self> {
         if tag == atom("fun_started") {
             return TypedAction::Continue;
         }
-        Self::apply_record(tag)
+        Self::apply_record(tag,context)
     }
     fn handle_foreign_cast(
         &mut self,
         _: dreamvm_nif::OwnedTerm,
-        _: &mut ServiceContext<'_>,
+        context: &mut ServiceContext<'_>,
     ) -> TypedAction<Self> {
-        Self::apply_record(atom("foreign_cast"))
+        Self::apply_record(atom("foreign_cast"),context)
     }
     fn handle_foreign_info(
         &mut self,
         _: dreamvm_nif::OwnedTerm,
-        _: &mut ServiceContext<'_>,
+        context: &mut ServiceContext<'_>,
     ) -> TypedAction<Self> {
-        Self::apply_record(atom("foreign_info"))
+        Self::apply_record(atom("foreign_info"),context)
     }
 }
 #[test]
@@ -150,15 +154,13 @@ fn raw_apply_record(
     state: Vec<Atom>,
     tag: Atom,
     next: Option<Atom>,
+    context:&mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
 ) -> dreamvm_host_runtime::raw_gen_server::Action<Vec<Atom>> {
     use dreamvm_host_runtime::raw_gen_server::Action;
-    Action::apply(
-        state,
-        atom("convergence_apply_identity"),
-        atom("target_self"),
-        vec![],
+    let call=imported_identity::target_self_prepare(context).unwrap();
+    Action::import(state,call,
         move |mut state, result, context| {
-            assert_eq!(returned_pid(result), context.self_pid());
+            assert_eq!(result.unwrap().to_erly(), context.self_pid());
             state.push(tag);
             match next {
                 Some(cont) => Action::ContinueWith {
@@ -181,13 +183,13 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawCallbacks {
     fn handle_continue(
         state: Self::State,
         msg: Term,
-        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
     ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
         let Term::Atom(ref tag) = msg else {
             panic!("unexpected continue instruction")
         };
         let next = (*tag == atom("first_continue")).then(|| atom("last_continue"));
-        raw_apply_record(state, tag.clone(), next)
+        raw_apply_record(state, tag.clone(), next,context)
     }
     fn handle_call(
         state: Self::State,
@@ -203,22 +205,22 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawCallbacks {
     fn handle_cast(
         state: Self::State,
         msg: Term,
-        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
     ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
         let Term::Atom(ref tag) = msg else {
             panic!("unexpected cast")
         };
-        raw_apply_record(state, tag.clone(), None)
+        raw_apply_record(state, tag.clone(), None,context)
     }
     fn handle_info(
         state: Self::State,
         msg: Term,
-        _: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
     ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
         let Term::Atom(ref tag) = msg else {
             panic!("unexpected info")
         };
-        raw_apply_record(state, tag.clone(), None)
+        raw_apply_record(state, tag.clone(), None,context)
     }
     fn handle_sys(
         state: Self::State,
