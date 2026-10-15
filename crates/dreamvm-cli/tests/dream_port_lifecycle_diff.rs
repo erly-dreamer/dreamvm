@@ -1079,14 +1079,17 @@ main(_) ->
     halt(0).
 open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
 close_with(Operation, Options, Reason, Expected) ->
+    PriorityAlias = alias([priority]),
     P = open(),
     Ref = monitor(port, P),
     self() ! ordinary_before_exit,
     true = apply(erlang, Operation, [P, Reason, Options]),
+    receive {'DOWN', Ref, port, P, Expected} -> ok after 2000 -> error(missing_original_down) end,
+    {messages, [ordinary_before_exit, {'EXIT', P, Expected}]} = process_info(self(), messages),
     receive ordinary_before_exit -> ok; Other -> error({priority_not_ignored, Other}) end,
     receive {'EXIT', P, Expected} -> ok after 2000 -> error(missing_original_exit) end,
-    receive {'DOWN', Ref, port, P, Expected} -> ok after 2000 -> error(missing_original_down) end,
     undefined = port_info(P),
+    true = unalias(PriorityAlias),
     receive {'EXIT', P, _} -> error(duplicate_exit); {'DOWN', Ref, _, _, _} -> error(duplicate_down) after 0 -> ok end,
     true.
 failure(Operation, Target, Options) ->
