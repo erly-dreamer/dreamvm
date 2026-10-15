@@ -18,6 +18,15 @@ lifecycle qualification, and the
 [public native-function reference](../reference/rust-sdk/native-functions.md)
 describes the available callback surface.
 
+Map snapshots and point lookup consume the source document's hidden sequential
+pair-attempt iterator in original wire order. Snapshot collection still refuses
+on the first malformed pair, while point lookup keeps its original skip/continue
+behavior. Snapshot/arena retention and first-match lookup behavior are unchanged;
+an early match does not project later pairs.
+The owning BIF-traits sibling-cursor decision controls bounded traversal without
+a feature forwarded by this facade. Generic document-codec random projections
+remain separate and unchanged.
+
 ## Purpose
 
 A `rustler`-named drop-in compatibility shim so an **unmodified** high-level

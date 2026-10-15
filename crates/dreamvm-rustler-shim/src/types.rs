@@ -168,9 +168,7 @@ fn selected_map_pairs(
     )>,
 > {
     let document = term.selected();
-    (0..document.map_pair_count()?)
-        .map(|index| document.map_pair(index))
-        .collect()
+    document.map_pairs()?.collect()
 }
 
 /// A double-ended iterator over one map's key-value pairs.
@@ -248,8 +246,8 @@ fn selected_map_get(
     map: &crate::SelectedCallTerm,
     key: &crate::SelectedCallTerm,
 ) -> Option<std::sync::Arc<crate::SelectedCallTerm>> {
-    (0..map.map_pair_count()?).find_map(|index| {
-        let (candidate, value) = map.map_pair(index)?;
+    map.map_pairs()?.find_map(|pair| {
+        let (candidate, value) = pair?;
         (candidate.as_ref() == key).then_some(value)
     })
 }

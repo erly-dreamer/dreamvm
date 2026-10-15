@@ -1009,6 +1009,36 @@ impl NifCallTermDocument {
         }
     }
 
+    /// Lend all pairs of one validated immutable map in original wire order.
+    ///
+    /// An empty map yields an empty iterator; a non-map returns `None`.
+    /// Each item is one original ordinal projection attempt: malformed child
+    /// links yield `None` without truncating the remaining attempts. A valid
+    /// pair retains the same two child document owners as [`Self::map_pair`].
+    /// Iteration does not sort or collapse duplicate keys, and an early-stopped
+    /// iterator does not project later pairs.
+    #[doc(hidden)]
+    pub fn map_pairs(
+        &self,
+    ) -> Option<impl ExactSizeIterator<Item = Option<(Arc<Self>, Arc<Self>)>> + '_> {
+        #[cfg(not(feature = "bounded-sibling-cursors"))]
+        {
+            Some(NifCallMapPairs { source: self, next: 0, count: self.map_pair_count()? })
+        }
+        #[cfg(feature = "bounded-sibling-cursors")]
+        {
+            match self {
+                Self::Map(pairs) => Some(NifCallMapPairs::Constructed(pairs.iter())),
+                Self::Bounded { document, node } => Some(NifCallMapPairs::Bounded {
+                    document,
+                    next: document.first_child(*node),
+                    remaining: document.map_pair_count(*node)?,
+                }),
+                _ => None,
+            }
+        }
+    }
+
     /// Project one map pair as immutable call documents.
     #[must_use]
     pub fn map_pair(&self, index: usize) -> Option<(Arc<Self>, Arc<Self>)> {
@@ -1028,6 +1058,66 @@ impl NifCallTermDocument {
         }
     }
 }
+
+#[cfg(not(feature = "bounded-sibling-cursors"))]
+struct NifCallMapPairs<'a> {
+    source: &'a NifCallTermDocument,
+    next: usize,
+    count: usize,
+}
+
+#[cfg(feature = "bounded-sibling-cursors")]
+enum NifCallMapPairs<'a> {
+    Constructed(std::slice::Iter<'a, (Arc<NifCallTermDocument>, Arc<NifCallTermDocument>)>),
+    Bounded {
+        document: &'a Arc<NifLoadTermDocument>,
+        next: Option<NifLoadTermNodeId>,
+        remaining: usize,
+    },
+}
+
+impl Iterator for NifCallMapPairs<'_> {
+    type Item = Option<(Arc<NifCallTermDocument>, Arc<NifCallTermDocument>)>;
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        #[cfg(not(feature = "bounded-sibling-cursors"))]
+        let remaining = self.count - self.next;
+        #[cfg(feature = "bounded-sibling-cursors")]
+        let remaining = match self {
+            Self::Constructed(pairs) => pairs.len(),
+            Self::Bounded { remaining, .. } => *remaining,
+        };
+        (remaining, Some(remaining))
+    }
+
+    #[cfg(not(feature = "bounded-sibling-cursors"))]
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.next == self.count { return None; }
+        let index = self.next;
+        self.next += 1;
+        Some(self.source.map_pair(index))
+    }
+
+    #[cfg(feature = "bounded-sibling-cursors")]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Constructed(pairs) => pairs.next().cloned().map(Some),
+            Self::Bounded { document, next, remaining } => {
+                if *remaining == 0 { return None; }
+                let key = *next;
+                let value = key.and_then(|key| document.next_sibling(key));
+                *next = value.and_then(|value| document.next_sibling(value));
+                *remaining -= 1;
+                Some(key.zip(value).map(|(key, value)| (
+                    Arc::new(NifCallTermDocument::Bounded { document: Arc::clone(document), node: key }),
+                    Arc::new(NifCallTermDocument::Bounded { document: Arc::clone(document), node: value }),
+                )))
+            }
+        }
+    }
+}
+
+impl ExactSizeIterator for NifCallMapPairs<'_> {}
 
 #[derive(Clone, Copy)]
 enum NifCallSemanticRef<'a> {
@@ -2556,6 +2646,80 @@ mod call_document_tests {
         let left = bounded_map(&[("a", 999), ("z", 999)]);
         let right = bounded_map(&[("b", -999), ("z", -999)]);
         assert_eq!(left.cmp(&right), Ordering::Less, "all keys precede any value comparison");
+    }
+
+    #[test]
+    fn sequential_map_pairs_preserve_wire_order_and_early_lookup_custody() {
+        assert!(NifCallTermDocument::Nil.map_pairs().is_none());
+        for entries in [
+            vec![],
+            vec![("a", 1)],
+            vec![("z", 1), ("a", 2), ("z", 3), ("m", 4)],
+        ] {
+            let constructed = NifCallTermDocument::Map(entries.iter().map(|&(key, value)| (
+                Arc::new(NifCallTermDocument::Atom(Atom::known(key))),
+                Arc::new(NifCallTermDocument::Integer(BigInt::from(value))),
+            )).collect());
+            let bounded = bounded_map(&entries);
+            for map in [&constructed, &bounded] {
+                let mut pairs = map.map_pairs().unwrap();
+                assert_eq!(pairs.size_hint(), (entries.len(), Some(entries.len())));
+                for (index, &(key, value)) in entries.iter().enumerate() {
+                    let (actual_key, actual_value) = pairs.next().unwrap().unwrap();
+                    assert_eq!(actual_key.atom().unwrap().as_str(), key);
+                    assert_eq!(actual_value.integer_value(), Some(BigInt::from(value)));
+                    assert_eq!(pairs.size_hint(), (entries.len() - index - 1, Some(entries.len() - index - 1)));
+                }
+                assert!(pairs.next().is_none());
+                assert!(pairs.next().is_none());
+                for wanted in ["z", "a", "m", "absent"] {
+                    let expected = entries.iter().find(|(key, _)| *key == wanted).map(|(_, value)| BigInt::from(*value));
+                    let found = map.map_pairs().unwrap().find_map(|pair| {
+                        let (key, value) = pair?;
+                        (key.atom().unwrap().as_str() == wanted).then(|| value.integer_value().unwrap())
+                    });
+                    assert_eq!(found, expected, "first matching wire pair remains authoritative");
+                }
+            }
+            let NifCallTermDocument::Bounded { document, .. } = &bounded else { unreachable!() };
+            let before = Arc::strong_count(document);
+            let mut pairs = bounded.map_pairs().unwrap();
+            assert_eq!(Arc::strong_count(document), before, "iterator borrows the original document");
+            if let Some(Some((key, value))) = pairs.next() {
+                for child in [&key, &value] {
+                    let NifCallTermDocument::Bounded { document: source, .. } = child.as_ref() else { panic!("bounded child") };
+                    assert!(Arc::ptr_eq(source, document));
+                }
+                assert_eq!(Arc::strong_count(document), before + 2);
+                drop((key, value));
+            }
+            drop(pairs);
+            assert_eq!(Arc::strong_count(document), before, "early stop retains no unprojected child owners");
+        }
+    }
+
+    #[test]
+    fn sequential_map_pair_attempts_preserve_truncated_projection_failures() {
+        for cut in 0..=6 {
+            let mut map = bounded_map(&[("z", 1), ("a", 2), ("m", 3)]);
+            let NifCallTermDocument::Bounded { document, .. } = &mut map else { unreachable!() };
+            let document = Arc::get_mut(document).unwrap();
+            if cut == 0 {
+                document.nodes[0].first_child = None;
+            } else {
+                document.nodes[cut].next_sibling = None;
+            }
+            let expected = (0..3).map(|index| map.map_pair(index)).collect::<Vec<_>>();
+            let mut attempts = map.map_pairs().unwrap();
+            assert_eq!(attempts.len(), 3);
+            for pair in expected {
+                assert_eq!(attempts.next(), Some(pair));
+            }
+            assert_eq!(attempts.len(), 0);
+            assert!(attempts.next().is_none());
+            assert_eq!(map.map_pairs().unwrap().collect::<Option<Vec<_>>>().is_some(), cut == 6,
+                "snapshot collection keeps original first failed projection refusal");
+        }
     }
 
     #[test]
