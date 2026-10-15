@@ -2641,6 +2641,8 @@ fn layer_map() -> HashMap<&'static str, u32> {
         // runtime crate so the one-dependency author surface can name any of
         // them without a same-layer cycle; nothing sits above it.
         ("dreamvm-native", 10),
+        // Public SDK consumer; same-layer acyclic edge onto dreamvm-native.
+        ("dreamvm-liveview", 10),
     ];
     entries.iter().copied().collect()
 }
@@ -2673,6 +2675,7 @@ fn layer_excluded_crates() -> HashSet<&'static str> {
         "linked-rustler-consumer",
         "dreamvm-bif-macro",
         "dreamvm-nif-derive",
+        "dreamvm-liveview-macro",
         "dreamvm-acceptance",
         // Rustler compatibility shim + its macro crate: compile-time compat
         // tooling that lowers to `#[bif]`, outside the runtime layer graph.

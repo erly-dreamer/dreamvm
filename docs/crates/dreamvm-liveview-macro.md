@@ -22,7 +22,8 @@ Generated code refers only to that crate, without runtime or VM dependencies.
 ## Boundaries
 
 The template subset supports flat escaped text dynamics. Arbitrary template
-expressions, conditionals, comprehensions, components, and uploads are not
+expressions, slots inside tags or attributes, comment/raw-text dynamics,
+conditionals, comprehensions, components, and uploads are not
 implemented. Unsupported brace expressions are compile errors. Generic
 assigns structs and tuple event variants are rejected explicitly.
 
