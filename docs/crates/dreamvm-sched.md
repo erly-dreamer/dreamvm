@@ -29,6 +29,17 @@ swap removal followed by restoration at the end. Sparse resident identities
 do not allocate an ID-sized directory. The owning store retains every phase,
 payload and deferred tombstone; there is no separate lookup cache or owner.
 
+The same store owns one retained HostOp send or hosted exit at a time, matching
+the existing global FIFO exclusion. That operation and its exact attachment
+key live together outside individual host entries. Cutoff and head discovery
+read this sole owner directly; they do not search unrelated hosts or retain a
+summary index. Installation and retry still qualify the original PID,
+directory, attachment generation and phase. Exact owner removal consumes its
+operation, while unrelated host removal leaves it intact. Hosted-exit waiting
+and callback completion retain their original acknowledgement fence. Send
+detach words remain in their original inventoried resident holder; this move
+transfers only the existing opaque source and prepared delivery owners.
+
 Code-service publication accepts a loaded wrapper without a native binding.
 The wrapper's bytecode remains callable; native callback admission separately
 requires the exact loaded generation. A link-time declaration cannot turn a

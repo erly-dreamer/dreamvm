@@ -127,6 +127,24 @@ pub(crate) struct PendingSelectedHostedExit {
     ack: Option<dreamvm_node_substrate::SelectedHostedExitAck>,
 }
 
+/// The sole owned operation withholding later HostOps on this scheduler.
+/// Opaque source owners and prepared deliveries retain no borrowed resident
+/// words; source-detach words remain in the original inventoried resident.
+struct PendingSelectedHostOperation {
+    key: HostAttachmentKey,
+    state: PendingSelectedHostOperationState,
+}
+
+#[allow(
+    clippy::large_enum_variant,
+    reason = "move the original FIFO operation without allocating another holder"
+)]
+enum PendingSelectedHostOperationState {
+    #[cfg(feature = "beam")]
+    Send(PendingSelectedRustHostSend),
+    HostedExit(PendingSelectedHostedExit),
+}
+
 impl PendingSelectedHostedExit {
     pub(crate) fn source(
         source: dreamvm_node_substrate::SelectedHostedExitSource,
@@ -542,10 +560,6 @@ struct HostAttachmentEntry {
     pending_receive_trace: Option<PendingSelectedNativeReceiveSettlement>,
 
     pending_exit: bool,
-    #[cfg(feature = "beam")]
-    pending_send: Option<PendingSelectedRustHostSend>,
-
-    pending_hosted_exit: Option<PendingSelectedHostedExit>,
 }
 
 /// Original quiescent host entry retained while its process executes BEAM.
@@ -605,9 +619,6 @@ impl RustHostAttachmentRootAuthority<'_> {
             phase,
             pending_receive_trace,
             pending_exit: _,
-            #[cfg(feature = "beam")]
-            pending_send,
-            pending_hosted_exit,
         } = self.entry;
         assert!(
             match self.purpose {
@@ -630,9 +641,6 @@ impl RustHostAttachmentRootAuthority<'_> {
             "a RustHost root scope retains one live active attachment"
         );
         let _: &Option<PendingSelectedNativeReceiveSettlement> = pending_receive_trace;
-        #[cfg(feature = "beam")]
-        let _: &Option<PendingSelectedRustHostSend> = pending_send;
-        let _: &Option<PendingSelectedHostedExit> = pending_hosted_exit;
     }
 
     #[cfg(feature = "beam")]
@@ -712,6 +720,7 @@ impl Drop for CommittedPendingHostAttachment<'_> {
             }
             panic!("an armed pending host attachment remains installed");
         };
+        let _operation = store.take_operation_for(self.key);
         let entry = store
             .entries
             .shift_remove_index(index)
@@ -768,6 +777,7 @@ impl Drop for CommittedActiveHostAttachment<'_> {
             }
             panic!("an armed private host attachment remains installed");
         };
+        let _operation = store.take_operation_for(self.key);
         let entry = store
             .entries
             .shift_remove_index(index)
@@ -830,6 +840,7 @@ impl PreparedHostAttachment {
 pub(crate) struct HostAttachmentStore {
     identity_domain: VmIdentityDomain,
     entries: indexmap::IndexMap<ResidentKey, HostAttachmentEntry>,
+    ordered_operation: Option<PendingSelectedHostOperation>,
     #[cfg(test)]
     fail_next_active_prepare: bool,
     #[cfg(all(test, feature = "beam"))]
@@ -841,6 +852,7 @@ impl HostAttachmentStore {
         Self {
             identity_domain,
             entries: indexmap::IndexMap::new(),
+            ordered_operation: None,
             #[cfg(test)]
             fail_next_active_prepare: false,
             #[cfg(all(test, feature = "beam"))]
@@ -861,7 +873,43 @@ impl HostAttachmentStore {
     /// tombstone from a completely drained attachment registry. Scheduler
     /// destruction may cross a thread only in the latter state.
     pub(crate) fn is_vacant(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.ordered_operation.is_none()
+    }
+
+    fn take_operation_for(
+        &mut self,
+        key: HostAttachmentKey,
+    ) -> Option<PendingSelectedHostOperation> {
+        if self
+            .ordered_operation
+            .as_ref()
+            .is_some_and(|head| head.key == key)
+        {
+            self.ordered_operation.take()
+        } else {
+            None
+        }
+    }
+
+    fn hosted_exit_for(&self, key: HostAttachmentKey) -> Option<&PendingSelectedHostedExit> {
+        let head = self
+            .ordered_operation
+            .as_ref()
+            .filter(|head| head.key == key)?;
+        match &head.state {
+            PendingSelectedHostOperationState::HostedExit(pending) => Some(pending),
+            #[cfg(feature = "beam")]
+            PendingSelectedHostOperationState::Send(_) => None,
+        }
+    }
+
+    fn selected_send_key(&self) -> Option<HostAttachmentKey> {
+        let head = self.ordered_operation.as_ref()?;
+        match head.state {
+            #[cfg(feature = "beam")]
+            PendingSelectedHostOperationState::Send(_) => Some(head.key),
+            PendingSelectedHostOperationState::HostedExit(_) => None,
+        }
     }
 
     fn key_for(&self, pid: &Pid, directory: DirectoryGeneration) -> Option<HostAttachmentKey> {
@@ -990,10 +1038,6 @@ impl HostAttachmentStore {
             pending_receive_trace: None,
 
             pending_exit: false,
-            #[cfg(feature = "beam")]
-            pending_send: None,
-
-            pending_hosted_exit: None,
         });
     }
 
@@ -1023,10 +1067,6 @@ impl HostAttachmentStore {
             pending_receive_trace: None,
 
             pending_exit: false,
-            #[cfg(feature = "beam")]
-            pending_send: None,
-
-            pending_hosted_exit: None,
         });
         prepared.key
     }
@@ -1098,8 +1138,10 @@ impl HostAttachmentStore {
         if !matches!(entry.phase, HostAttachmentPhase::Active(_))
             || entry.pending_receive_trace.is_some()
             || entry.pending_exit
-            || entry.pending_send.is_some()
-            || entry.pending_hosted_exit.is_some()
+            || self
+                .ordered_operation
+                .as_ref()
+                .is_some_and(|head| head.key == entry.key)
             || entry
                 .phase
                 .host()
@@ -1489,36 +1531,26 @@ impl HostAttachmentStore {
     /// Whether the ordered HostOp lane is blocked by one Rust-host send.
     #[cfg(feature = "beam")]
     pub(crate) fn selected_send_pending(&self) -> bool {
-        self.entries
-            .values()
-            .any(|entry| entry.pending_send.is_some())
+        self.selected_send_key().is_some()
     }
 
     /// Whether one move-only Rust-host operation blocks the ordered HostOp
     /// lane.
     pub(crate) fn selected_operation_pending(&self) -> bool {
-        self.entries.values().any(|entry| {
-            #[cfg(feature = "beam")]
-            if entry.pending_send.is_some() {
-                return true;
-            }
-            entry.pending_hosted_exit.is_some()
-        })
+        self.ordered_operation.is_some()
     }
 
     /// Identify the selected hosted exit currently blocking later HostOps.
     pub(crate) fn selected_hosted_exit_identity(
         &self,
     ) -> Option<(Pid, DirectoryGeneration, HostAttachmentKey)> {
+        let head = self.ordered_operation.as_ref()?;
+        self.hosted_exit_for(head.key)?;
         let entry = self
             .entries
-            .values()
-            .find(|entry| entry.pending_hosted_exit.is_some())?;
-        Some((
-            entry.pid.clone(),
-            entry.key.directory_generation(),
-            entry.key,
-        ))
+            .get(&head.key.resident)
+            .filter(|entry| entry.key == head.key)?;
+        Some((entry.pid.clone(), head.key.directory_generation(), head.key))
     }
 
     /// Identify the sole Rust-host send blocking the ordered HostOp lane.
@@ -1526,15 +1558,12 @@ impl HostAttachmentStore {
     pub(crate) fn selected_send_identity(
         &self,
     ) -> Option<(Pid, DirectoryGeneration, HostAttachmentKey)> {
+        let key = self.selected_send_key()?;
         let entry = self
             .entries
-            .values()
-            .find(|entry| entry.pending_send.is_some())?;
-        Some((
-            entry.pid.clone(),
-            entry.key.directory_generation(),
-            entry.key,
-        ))
+            .get(&key.resident)
+            .filter(|entry| entry.key == key)?;
+        Some((entry.pid.clone(), key.directory_generation(), key))
     }
 
     /// Return one active host's exact root-scope identity without exposing its
@@ -1584,7 +1613,7 @@ impl HostAttachmentStore {
         };
         let Some(entry) = self
             .entries
-            .get_mut(&key.resident)
+            .get(&key.resident)
             .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return Err(pending);
@@ -1596,18 +1625,18 @@ impl HostAttachmentStore {
                     | HostAttachmentPhase::ActiveGated { .. }
                     | HostAttachmentPhase::Active(_)
             ),
-            RustHostEffectPurpose::TerminalCallback => {
-                matches!(
-                    entry.phase,
-                    HostAttachmentPhase::TerminalPending { .. }
-                        | HostAttachmentPhase::Closing { .. }
-                )
-            }
+            RustHostEffectPurpose::TerminalCallback => matches!(
+                entry.phase,
+                HostAttachmentPhase::TerminalPending { .. } | HostAttachmentPhase::Closing { .. }
+            ),
         };
-        if !phase_matches || entry.pending_send.is_some() {
+        if !phase_matches {
             return Err(pending);
         }
-        entry.pending_send = Some(pending);
+        self.ordered_operation = Some(PendingSelectedHostOperation {
+            key,
+            state: PendingSelectedHostOperationState::Send(pending),
+        });
         Ok(())
     }
 
@@ -1629,17 +1658,18 @@ impl HostAttachmentStore {
         };
         let Some(entry) = self
             .entries
-            .get_mut(&key.resident)
+            .get(&key.resident)
             .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return Err(pending);
         };
-        if !matches!(entry.phase, HostAttachmentPhase::Active(_))
-            || entry.pending_hosted_exit.is_some()
-        {
+        if !matches!(entry.phase, HostAttachmentPhase::Active(_)) {
             return Err(pending);
         }
-        entry.pending_hosted_exit = Some(pending);
+        self.ordered_operation = Some(PendingSelectedHostOperation {
+            key,
+            state: PendingSelectedHostOperationState::HostedExit(pending),
+        });
         Ok(())
     }
 
@@ -1653,19 +1683,19 @@ impl HostAttachmentStore {
         HostAttachmentKey,
         PendingSelectedHostedExit,
     )> {
-        let entry = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.pending_hosted_exit.is_some())?;
-        Some((
-            entry.pid.clone(),
-            entry.key.directory_generation(),
-            entry.key,
-            entry
-                .pending_hosted_exit
-                .take()
-                .expect("a selected hosted exit retains its source"),
-        ))
+        let (pid, directory, key) = self.selected_hosted_exit_identity()?;
+        let head = self
+            .ordered_operation
+            .take()
+            .expect("the selected operation remains owned");
+        let pending = match head.state {
+            PendingSelectedHostOperationState::HostedExit(pending) => pending,
+            #[cfg(feature = "beam")]
+            PendingSelectedHostOperationState::Send(_) => {
+                unreachable!("the selected head is a hosted exit")
+            }
+        };
+        Some((pid, directory, key, pending))
     }
 
     /// Restore one exact hosted-exit pass without accepting a later HostOp.
@@ -1684,17 +1714,18 @@ impl HostAttachmentStore {
         }
         let Some(entry) = self
             .entries
-            .get_mut(&key.resident)
+            .get(&key.resident)
             .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return Err(pending);
         };
-        if entry.pending_hosted_exit.is_some()
-            || matches!(entry.phase, HostAttachmentPhase::Closing { .. })
-        {
+        if matches!(entry.phase, HostAttachmentPhase::Closing { .. }) {
             return Err(pending);
         }
-        entry.pending_hosted_exit = Some(pending);
+        self.ordered_operation = Some(PendingSelectedHostOperation {
+            key,
+            state: PendingSelectedHostOperationState::HostedExit(pending),
+        });
         Ok(())
     }
 
@@ -1728,11 +1759,9 @@ impl HostAttachmentStore {
             .is_some_and(|entry| {
                 Self::entry_matches(entry, &prepared.pid, prepared.key)
                     && matches!(
-                        entry
-                            .pending_hosted_exit
-                            .as_ref()
-                            .map(|pending| pending.state.as_ref()),
-                        Some(Some(PendingSelectedHostedExitState::Waiting { .. }))
+                        self.hosted_exit_for(prepared.key)
+                            .and_then(|pending| pending.state.as_ref()),
+                        Some(PendingSelectedHostedExitState::Waiting { .. })
                     )
             })
     }
@@ -1742,7 +1771,7 @@ impl HostAttachmentStore {
     #[cfg(feature = "beam")]
     pub(crate) fn selected_hosted_exit_callback_abandoned(&self, pid: &Pid) -> bool {
         self.entry_for_pid(pid)
-            .and_then(|entry| entry.pending_hosted_exit.as_ref())
+            .and_then(|entry| self.hosted_exit_for(entry.key))
             .and_then(|pending| pending.ack.as_ref())
             .is_some_and(dreamvm_node_substrate::SelectedHostedExitAck::is_closed)
     }
@@ -1750,11 +1779,22 @@ impl HostAttachmentStore {
     /// Release the rootless FIFO cutoff after the complete owner-exit
     /// transaction is parked for the callback's later completion fence.
     pub(crate) fn complete_selected_hosted_exit_preparation(&mut self, pid: &Pid) -> bool {
-        let Some(entry) = self.entry_for_pid_mut(pid) else {
+        let Some(entry) = self.entry_for_pid(pid) else {
             return false;
         };
-        let Some(pending) = entry.pending_hosted_exit.take() else {
+        if self.hosted_exit_for(entry.key).is_none() {
             return false;
+        }
+        let key = entry.key;
+        let head = self
+            .take_operation_for(key)
+            .expect("the exact hosted exit remains selected");
+        let pending = match head.state {
+            PendingSelectedHostOperationState::HostedExit(pending) => pending,
+            #[cfg(feature = "beam")]
+            PendingSelectedHostOperationState::Send(_) => {
+                unreachable!("the exact head is a hosted exit")
+            }
         };
         let (state, ack) = pending.into_parts();
         let PendingSelectedHostedExitState::Waiting { callback_reason } = state else {
@@ -1777,19 +1817,18 @@ impl HostAttachmentStore {
         HostAttachmentKey,
         PendingSelectedRustHostSend,
     )> {
-        let entry = self
-            .entries
-            .values_mut()
-            .find(|entry| entry.pending_send.is_some())?;
-        Some((
-            entry.pid.clone(),
-            entry.key.directory_generation(),
-            entry.key,
-            entry
-                .pending_send
-                .take()
-                .expect("a selected send candidate retains its holder"),
-        ))
+        let (pid, directory, key) = self.selected_send_identity()?;
+        let head = self
+            .ordered_operation
+            .take()
+            .expect("the selected operation remains owned");
+        let pending = match head.state {
+            PendingSelectedHostOperationState::Send(pending) => pending,
+            PendingSelectedHostOperationState::HostedExit(_) => {
+                unreachable!("the selected head is a send")
+            }
+        };
+        Some((pid, directory, key, pending))
     }
 
     /// Restore one exact retry without accepting a later HostOp.
@@ -1809,7 +1848,7 @@ impl HostAttachmentStore {
         }
         let Some(entry) = self
             .entries
-            .get_mut(&key.resident)
+            .get(&key.resident)
             .filter(|entry| Self::entry_matches(entry, pid, key))
         else {
             return Err(pending);
@@ -1821,18 +1860,18 @@ impl HostAttachmentStore {
                     | HostAttachmentPhase::ActiveGated { .. }
                     | HostAttachmentPhase::Active(_)
             ),
-            RustHostEffectPurpose::TerminalCallback => {
-                matches!(
-                    entry.phase,
-                    HostAttachmentPhase::TerminalPending { .. }
-                        | HostAttachmentPhase::Closing { .. }
-                )
-            }
+            RustHostEffectPurpose::TerminalCallback => matches!(
+                entry.phase,
+                HostAttachmentPhase::TerminalPending { .. } | HostAttachmentPhase::Closing { .. }
+            ),
         };
-        if !phase_matches || entry.pending_send.is_some() {
+        if !phase_matches {
             return Err(pending);
         }
-        entry.pending_send = Some(pending);
+        self.ordered_operation = Some(PendingSelectedHostOperation {
+            key,
+            state: PendingSelectedHostOperationState::Send(pending),
+        });
         Ok(())
     }
 
@@ -1988,7 +2027,7 @@ impl HostAttachmentStore {
                         entry.phase.prepared_terminal_phase(),
                         Some(PreparedHostTerminalPhase::Live)
                     )
-                    && entry.pending_hosted_exit.is_some()
+                    && self.hosted_exit_for(entry.key).is_some()
             })
         else {
             return Err(());
@@ -2036,6 +2075,7 @@ impl HostAttachmentStore {
             .entries
             .get_index_of(&key.resident)
             .filter(|index| Self::entry_matches(&self.entries[*index], pid, key))?;
+        let _operation = self.take_operation_for(key);
         let entry = self
             .entries
             .shift_remove_index(index)
@@ -2096,7 +2136,13 @@ impl HostAttachmentStore {
         ) -> SelectedHostServiceOutcome,
         observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>, bool) {
-        Self::drive_selected_entries_with(self.entry_for_pid_mut(pid).into_iter(), service, observe)
+        let send_head = self.selected_send_key();
+        Self::drive_selected_entries_with(
+            self.entry_for_pid_mut(pid).into_iter(),
+            send_head,
+            service,
+            observe,
+        )
     }
 
     #[cfg(test)]
@@ -2108,13 +2154,19 @@ impl HostAttachmentStore {
         ) -> SelectedHostServiceOutcome,
         observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(Pid, SelectedHostDriveExit)>) {
-        let (progressed, exits, _) =
-            Self::drive_selected_entries_with(self.entries.values_mut(), service, observe);
+        let send_head = self.selected_send_key();
+        let (progressed, exits, _) = Self::drive_selected_entries_with(
+            self.entries.values_mut(),
+            send_head,
+            service,
+            observe,
+        );
         (progressed, exits)
     }
 
     fn drive_selected_entries_with<'entry>(
         entries: impl Iterator<Item = &'entry mut HostAttachmentEntry>,
+        send_head: Option<HostAttachmentKey>,
         mut service: impl for<'host> FnMut(
             &Pid,
             SelectedHostServiceWork<'host>,
@@ -2152,8 +2204,7 @@ impl HostAttachmentStore {
                 }
                 continue;
             }
-            #[cfg(feature = "beam")]
-            if entry.pending_send.is_some() {
+            if send_head == Some(entry.key) {
                 retry = true;
                 continue;
             }
