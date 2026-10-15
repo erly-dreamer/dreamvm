@@ -78349,6 +78349,13 @@ impl ProcessKernel {
             {
                 crate::host_attachment::retire_panic_contained(incident);
             }
+            // A receive prompt can have reached Service while this original
+            // host was parked behind its applied BEAM task. Restore discovery
+            // before returning the result, so its owner acknowledges that
+            // prompt and observes any next receive intent without idle polls.
+            self.residents
+                .nominate_pending_service(pid, 0, dreamvm_timer::now_ms())
+                .expect("a restored native home retains its reserved Service seat");
             ack.complete(result);
         } else if lease
             .with_active_beam(|scope| {
