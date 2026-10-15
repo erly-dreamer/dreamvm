@@ -16,6 +16,11 @@ prepared owner after validating the borrowed identity. The default clones into
 the original owned installer. The borrowed reference never becomes a result
 or retained call owner.
 
+Native tuple and ordered atom-map returns project their branded handles directly
+from the original slices into the canonical term builder. Required recipe
+storage, complete fixed-key order validation and foreign-handle qualification
+remain there; no temporary adapter vector or extra atom owner is retained.
+
 The hidden owned-atom installer consumes the original atom on immediate
 acceptance and returns that same owner on decline. The ordinary semantic-build
 fallback therefore needs no speculative atom clone; call branding, terminal

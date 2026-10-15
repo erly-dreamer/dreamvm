@@ -20750,6 +20750,24 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         fields: &[BuiltTerm<'build>],
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.tuple_projected(fields, |field| *field)
+    }
+
+    /// Stage one tuple from a fixed source slice without an adapter buffer.
+    ///
+    /// `field` projects each input once, after exact child-storage admission.
+    /// Every projected handle must belong to this builder. Input order and
+    /// aliases are retained in the ordinary tuple recipe.
+    ///
+    /// # Errors
+    /// Returns the same foreign-handle, geometry and allocation rejections as
+    /// [`Self::tuple`], before publishing a tuple node.
+    #[doc(hidden)]
+    pub fn tuple_projected<T>(
+        &mut self,
+        fields: &[T],
+        field: impl Fn(&T) -> BuiltTerm<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         let mut values = BuildVec::new_in(self.values.allocator().clone());
         values
             .try_reserve_exact(fields.len())
@@ -20757,8 +20775,8 @@ impl<'build> TermBuilder<'build> {
         if !has_exact_build_capacity(&values, fields.len()) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
-        for field in fields.iter().copied() {
-            values.push(self.validate_value(field)?);
+        for source in fields {
+            values.push(self.validate_value(field(source))?);
         }
         self.tuple_from_prepared_children(values)
     }
@@ -21316,6 +21334,25 @@ impl<'build> TermBuilder<'build> {
         &mut self,
         pairs: &[(Atom, BuiltTerm<'build>)],
     ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
+        self.ordered_atom_map_projected(pairs, |value| *value)
+    }
+
+    /// Stage an ordered atom map without adapting its input into another Vec.
+    ///
+    /// The fixed borrowed keys are fully checked for strict canonical order
+    /// before any builder mutation or value projection. `value` projects each
+    /// source once after exact child-storage admission. Each resulting handle
+    /// is qualified before its original key is cloned into the map recipe.
+    ///
+    /// # Errors
+    /// Returns the same key-order, foreign-handle, geometry and allocation
+    /// rejections as [`Self::ordered_atom_map`].
+    #[doc(hidden)]
+    pub fn ordered_atom_map_projected<T>(
+        &mut self,
+        pairs: &[(Atom, T)],
+        value: impl Fn(&T) -> BuiltTerm<'build>,
+    ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
         if pairs.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
             return Err(RegionSetTermBuildRejection::FlatMapKeyOrder);
         }
@@ -21330,8 +21367,8 @@ impl<'build> TermBuilder<'build> {
         if !has_exact_build_capacity(&children, child_count) {
             return Err(RegionSetTermBuildRejection::Allocation);
         }
-        for (key, value) in pairs {
-            let value = self.validate_value(*value)?;
+        for (key, source) in pairs {
+            let value = self.validate_value(value(source))?;
             self.values
                 .try_reserve(1)
                 .map_err(|_| RegionSetTermBuildRejection::Allocation)?;

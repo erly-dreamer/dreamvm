@@ -1880,12 +1880,9 @@ impl<'build> NativeBuild<'_, 'build> {
         &mut self,
         fields: &[NativeBuilt<'build>],
     ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-        let mut inner = Vec::new();
-        inner
-            .try_reserve_exact(fields.len())
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        inner.extend(fields.iter().map(|field| field.inner));
-        self.inner.tuple(&inner).map(|inner| NativeBuilt { inner })
+        self.inner
+            .tuple_projected(fields, |field| field.inner)
+            .map(|inner| NativeBuilt { inner })
     }
 
     /// Stage one canonical flat map with strictly ordered atom keys.
@@ -1901,13 +1898,8 @@ impl<'build> NativeBuild<'_, 'build> {
         &mut self,
         pairs: &[(Atom, NativeBuilt<'build>)],
     ) -> Result<NativeBuilt<'build>, RegionSetTermBuildRejection> {
-        let mut inner = Vec::new();
-        inner
-            .try_reserve_exact(pairs.len())
-            .map_err(|_| RegionSetTermBuildRejection::Allocation)?;
-        inner.extend(pairs.iter().map(|(key, value)| (key.clone(), value.inner)));
         self.inner
-            .ordered_atom_map(&inner)
+            .ordered_atom_map_projected(pairs, |value| value.inner)
             .map(|inner| NativeBuilt { inner })
     }
 

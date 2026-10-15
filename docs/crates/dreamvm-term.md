@@ -1,5 +1,12 @@
 # `dreamvm-term`
 
+The canonical tuple and ordered-atom-map recipe builders accept projected
+values from a fixed source slice. Slice-based callers share the same storage
+and handle validation; native wrappers need no temporary handle or atom-owner
+buffer. Map keys remain fixed borrowed inputs, with the complete strict-order
+check before any mutation or value projection. Exact child storage and each
+foreign-handle check precede the original node publication.
+
 Resident HAMT origin descriptors retain their key/value words in one fixed
 array inside the existing private record. Record extent, child offsets and
 slot-generation qualification stay unchanged. Point updates and promotion
