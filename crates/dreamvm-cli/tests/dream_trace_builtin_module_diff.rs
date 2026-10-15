@@ -309,3 +309,62 @@ fn file_tracer_at_another_scheduler_home_preserves_running_caller() {
         &["file_cross_owner=original_pid_body_once"],
     );
 }
+
+const EXIT_OWNER_FILE_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+-export([target/1, observe/3, frames/2]).
+main([Path]) ->
+    process_flag(scheduler, 1),
+    1 = erlang:system_info(scheduler_id),
+    Owner = self(),
+    Target = spawn_opt(?MODULE, target, [Owner], [{scheduler, 1}]),
+    Observer = spawn_opt(?MODULE, observe, [Owner, Target, Path], [{scheduler, 2}]),
+    receive {armed, Observer} -> ok after 5000 -> error(trace_enable_timeout) end,
+    Target ! finish,
+    receive {body, Target} -> ok after 5000 -> error(body_timeout) end,
+    receive {observed, Observer} -> ok after 5000 -> error(exit_trace_timeout) end,
+    io:format("file_exit=original_pid_reason_once~n"),
+    halt(0).
+target(Owner) ->
+    1 = erlang:system_info(scheduler_id),
+    undefined = put(exit_body, once),
+    receive finish -> ok end,
+    once = get(exit_body),
+    Owner ! {body, self()},
+    exit({file_exit, <<"original reason">>}).
+observe(Owner, Target, Path) ->
+    2 = erlang:system_info(scheduler_id),
+    process_flag(trap_exit, true),
+    Port = (dbg:trace_port(file, Path))(),
+    {connected, Me} = erlang:port_info(Port, connected),
+    Me = self(),
+    Ref = monitor(process, Target),
+    true = link(Target),
+    1 = erlang:trace(Target, true, [procs, {tracer, Port}]),
+    Owner ! {armed, self()},
+    Reason = {file_exit, <<"original reason">>},
+    receive {'DOWN', Ref, process, Target, Reason} -> ok
+        after 5000 -> error(monitor_timeout) end,
+    receive {'EXIT', Target, Reason} -> ok
+        after 5000 -> error(link_timeout) end,
+    undefined = process_info(Target),
+    [0] = port_control(Port, $f, []),
+    {ok, Bytes} = file:read_file(Path),
+    [{trace, Target, exit, Reason}] = frames(Bytes, []),
+    true = port_close(Port),
+    receive {'EXIT', Port, normal} -> ok
+        after 5000 -> error(port_close_timeout) end,
+    {ok, Bytes} = file:read_file(Path),
+    Owner ! {observed, self()}.
+frames(<<>>, Acc) -> lists:reverse(Acc);
+frames(<<0, Size:32, Event:Size/binary, Rest/binary>>, Acc) ->
+    frames(Rest, [binary_to_term(Event) | Acc]).
+"#;
+
+#[test]
+fn file_tracer_at_another_scheduler_home_receives_original_exit() {
+    check_file_driver(
+        EXIT_OWNER_FILE_DRIVER,
+        &["file_exit=original_pid_reason_once"],
+    );
+}
