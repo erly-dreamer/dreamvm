@@ -309,15 +309,15 @@ impl OsSignalInbox {
         Some(LocalPidKey { id, serial })
     }
 
-    /// Queue one occurrence for this VM.
-    pub fn push(&self, signal_name: impl Into<String>) {
+    /// Queue one occurrence for this VM, copying the borrowed name into the event.
+    pub fn push(&self, signal_name: impl AsRef<str>) {
         {
             let mut queue = self
                 .events
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             queue.events.push_back(SelectedQueuedOsSignalEvent {
-                signal_name: Arc::from(signal_name.into()),
+                signal_name: Arc::from(signal_name.as_ref()),
                 recipients: None,
                 next_recipient: 0,
             });
