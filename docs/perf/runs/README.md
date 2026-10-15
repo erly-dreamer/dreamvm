@@ -78,3 +78,5 @@ in [`../experiments/`](../experiments/README.md).
 - [Alias reply unconditional keyed lookup, 2026-10-15](sched-alias-reply-keyed-2026-10-15.md)
 
 - [Alias reply first-entry-preserving keyed lookup, 2026-10-15](sched-alias-reply-first-entry-2026-10-15.md)
+
+- [Alias reply selected production qualification, 2026-10-15](sched-alias-reply-production-2026-10-15.md)
