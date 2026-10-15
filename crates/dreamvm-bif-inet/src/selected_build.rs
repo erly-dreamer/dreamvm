@@ -130,13 +130,13 @@ pub(crate) fn error_result(builder: &mut TermBuilder<'_>, reason: Atom) -> Build
 
 pub(crate) fn bytes<'build>(
     builder: &mut TermBuilder<'build>,
-    value: &[u8],
+    value: Vec<u8>,
     binary_mode: bool,
 ) -> Result<BuiltTerm<'build>, RegionSetTermBuildRejection> {
     if binary_mode {
-        binary(builder, value.to_vec())
+        binary(builder, value)
     } else {
-        charlist(builder, value)
+        charlist(builder, &value)
     }
 }
 
@@ -178,7 +178,7 @@ fn http_uri<'build>(
         HttpUri::Star => atom(builder, "*"),
         HttpUri::AbsPath(path) => {
             let tag = atom(builder, "abs_path")?;
-            let path = bytes(builder, &path, binary_mode)?;
+            let path = bytes(builder, path, binary_mode)?;
             tuple(builder, &[tag, path])
         }
         HttpUri::AbsoluteUri {
@@ -189,21 +189,21 @@ fn http_uri<'build>(
         } => {
             let tag = atom(builder, "absoluteURI")?;
             let scheme = atom(builder, if https { "https" } else { "http" })?;
-            let host = bytes(builder, &host, binary_mode)?;
+            let host = bytes(builder, host, binary_mode)?;
             let port = match port {
                 Some(port) => builder.small(i64::from(port))?,
                 None => atom(builder, "undefined")?,
             };
-            let path = bytes(builder, &path, binary_mode)?;
+            let path = bytes(builder, path, binary_mode)?;
             tuple(builder, &[tag, scheme, host, port, path])
         }
         HttpUri::Scheme { scheme, rest } => {
             let tag = atom(builder, "scheme")?;
-            let scheme = bytes(builder, &scheme, binary_mode)?;
-            let rest = bytes(builder, &rest, binary_mode)?;
+            let scheme = bytes(builder, scheme, binary_mode)?;
+            let rest = bytes(builder, rest, binary_mode)?;
             tuple(builder, &[tag, scheme, rest])
         }
-        HttpUri::String(value) => bytes(builder, &value, binary_mode),
+        HttpUri::String(value) => bytes(builder, value, binary_mode),
     }
 }
 
@@ -221,7 +221,7 @@ pub(crate) fn http<'build>(
             let tag = atom(builder, "http_request")?;
             let method = match method {
                 Ok(method) => builder.atom(Atom::known(method))?,
-                Err(method) => bytes(builder, &method, binary_mode)?,
+                Err(method) => bytes(builder, method, binary_mode)?,
             };
             let uri = http_uri(builder, uri, binary_mode)?;
             let version = http_version(builder, version)?;
@@ -235,7 +235,7 @@ pub(crate) fn http<'build>(
             let tag = atom(builder, "http_response")?;
             let version = http_version(builder, version)?;
             let status = builder.small(i64::from(status))?;
-            let phrase = bytes(builder, &phrase, binary_mode)?;
+            let phrase = bytes(builder, phrase, binary_mode)?;
             tuple(builder, &[tag, version, status, phrase])
         }
         HttpParsed::Header {
@@ -249,16 +249,16 @@ pub(crate) fn http<'build>(
                     builder.small(number as i64)?,
                     builder.atom(Atom::known(name))?,
                 ),
-                Err(name) => (builder.small(0)?, bytes(builder, &name, binary_mode)?),
+                Err(name) => (builder.small(0)?, bytes(builder, name, binary_mode)?),
             };
-            let reserved = bytes(builder, &reserved, binary_mode)?;
-            let value = bytes(builder, &value, binary_mode)?;
+            let reserved = bytes(builder, reserved, binary_mode)?;
+            let value = bytes(builder, value, binary_mode)?;
             tuple(builder, &[tag, field_num, field, reserved, value])
         }
         HttpParsed::Eoh => atom(builder, "http_eoh"),
         HttpParsed::Error(line) => {
             let tag = atom(builder, "http_error")?;
-            let line = bytes(builder, &line, binary_mode)?;
+            let line = bytes(builder, line, binary_mode)?;
             tuple(builder, &[tag, line])
         }
     }

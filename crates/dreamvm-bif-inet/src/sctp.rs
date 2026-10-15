@@ -170,7 +170,7 @@ fn build_sctp_message<'build>(
         DecodedPayload::Data(data) => {
             let address = crate::selected_build::ip(builder, message.from.ip())?;
             let port = builder.small(i64::from(message.from.port()))?;
-            let data = crate::selected_build::bytes(builder, &data, !list_mode)?;
+            let data = crate::selected_build::bytes(builder, data, !list_mode)?;
             crate::selected_build::tuple(builder, &[address, port, ancillary, data])
         }
         DecodedPayload::Event(event) if event.is_error() => {

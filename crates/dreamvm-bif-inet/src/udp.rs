@@ -3272,7 +3272,7 @@ fn build_udp_recv_io(
                     )
                 }
             };
-            let payload = crate::selected_build::bytes(builder, &data, binary_mode)?;
+            let payload = crate::selected_build::bytes(builder, data, binary_mode)?;
             let inner = if ancillary.is_empty() {
                 crate::selected_build::tuple(builder, &[address, port, payload])?
             } else {
