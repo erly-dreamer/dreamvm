@@ -44564,8 +44564,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             RunningResidentMaterialization::Fatal(_) => {
                 Ok(RunningSelectedProcessBifSettlement::PostpublicationIncident(containment))
             }
-            RunningResidentMaterialization::Retry(_) => {
-                unreachable!("registration publication retains only prevalidated receipts")
+            RunningResidentMaterialization::Retry(pending) => {
+                Ok(RunningSelectedProcessBifSettlement::NameRegistry(pending))
             }
         }
     }
