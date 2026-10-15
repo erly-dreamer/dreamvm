@@ -6,15 +6,35 @@
 //! earlier requestor lookup.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use dreamvm_term::{Pid, VmIdentityDomain};
 
 type SocketKey = [u32; 3];
 
+pub(super) struct Source {
+    associations: Arc<Associations>,
+    socket: SocketKey,
+}
+
+impl Source {
+    pub(super) fn new(associations: Arc<Associations>, socket: SocketKey) -> Self {
+        Self { associations, socket }
+    }
+
+    pub(super) fn try_associate(&self, owner: &Pid) -> Result<Ticket, ()> {
+        self.associations.try_associate(owner, self.socket)
+    }
+
+    pub(super) fn try_associate_requestor(&self, owner: &Pid) -> Result<Ticket, ()> {
+        self.associations.try_associate_checked(owner, self.socket, true)
+    }
+}
+
 pub(super) struct Associations {
     identity_domain: VmIdentityDomain,
     by_process: Mutex<HashMap<Pid, HashMap<SocketKey, usize>>>,
+    process_liveness: OnceLock<super::ProcessLiveness>,
 }
 
 impl Associations {
@@ -22,6 +42,15 @@ impl Associations {
         Self {
             identity_domain,
             by_process: Mutex::new(HashMap::new()),
+            process_liveness: OnceLock::new(),
+        }
+    }
+
+    pub(super) fn bind_process_liveness(&self, probe: super::ProcessLiveness) {
+        if let Some(bound) = self.process_liveness.get() {
+            assert!(Arc::ptr_eq(bound, &probe));
+        } else {
+            assert!(self.process_liveness.set(probe).is_ok());
         }
     }
 
@@ -35,10 +64,29 @@ impl Associations {
         owner: &Pid,
         socket: SocketKey,
     ) -> Result<Ticket, ()> {
+        self.try_associate_checked(owner, socket, false)
+    }
+
+    fn try_associate_checked(
+        self: &Arc<Self>,
+        owner: &Pid,
+        socket: SocketKey,
+        requestor: bool,
+    ) -> Result<Ticket, ()> {
         if owner.local_parts(&self.identity_domain).is_none() {
             return Err(());
         }
         let mut by_process = self.by_process.lock().expect("socket associations poisoned");
+        // Production binds the original VM LiveSet view before dispatch.
+        // Closing is published before its observer snapshots this table, and
+        // the observer holds neither LiveSet shard nor arrival-state locks.
+        // A first late request therefore either enters the exit cohort here
+        // or observes Closing and never publishes a registration.
+        // Controller publication retains its separate original slots-lock
+        // handshake and must not replace an accepted transfer with refusal.
+        if requestor && self.process_liveness.get().is_some_and(|probe| !probe(owner)) {
+            return Err(());
+        }
         if let Some(sockets) = by_process.get_mut(owner) {
             if let Some(count) = sockets.get_mut(&socket) {
                 *count = count.checked_add(1).ok_or(())?;
@@ -113,6 +161,33 @@ impl Drop for Ticket {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn closing_requestor_cannot_publish_its_first_late_association() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let domain = VmIdentityDomain::new();
+        let owner = domain.mint_pid(51, 0).unwrap();
+        let associations = Arc::new(Associations::new(domain));
+        let alive = Arc::new(AtomicBool::new(true));
+        associations.bind_process_liveness({
+            let alive = Arc::clone(&alive);
+            Arc::new(move |_| alive.load(Ordering::Acquire))
+        });
+        let source = Source::new(Arc::clone(&associations), [1, 0, 0]);
+        let original = source.try_associate_requestor(&owner).unwrap();
+        alive.store(false, Ordering::Release);
+        assert!(source.try_associate_requestor(&owner).is_err());
+        let late = Source::new(Arc::clone(&associations), [2, 0, 0]);
+        assert!(late.try_associate_requestor(&owner).is_err());
+        assert_eq!(associations.try_keys(&owner).unwrap(), vec![[1, 0, 0]]);
+        drop(original);
+        assert!(associations.try_keys(&owner).unwrap().is_empty());
+        // Controller publication has its separate slots-lock/liveness
+        // handshake. Reserving that inverse must not reinterpret its result.
+        let controller = source.try_associate(&owner).unwrap();
+        drop(controller);
+    }
 
     #[test]
     fn association_tickets_preserve_other_classes_and_withdraw_final_rows() {

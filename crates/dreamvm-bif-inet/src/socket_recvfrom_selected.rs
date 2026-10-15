@@ -655,7 +655,10 @@ fn receive_kind<'call>(
             return selected_socket_raise(call, ExceptionSpec::NoRuntime);
         }
         reservation.key = Some(key);
-        match admit_operation_ref(&slot.read_queue, &slot.pending_recv, key, reference, owner) {
+        match admit_operation_ref(&slot.read_queue, &slot.pending_recv, key, reference, owner,
+            #[cfg(feature = "socket-exit-associations")]
+            slot.exit_associations.get(),
+        ) {
             QueueAdmission::Active(registration) => reservation.registration = Some(registration),
             QueueAdmission::Waiting(registration) => {
                 let outcome = call.return_atom(args, Atom::known("select"));
@@ -1146,6 +1149,8 @@ mod tests {
                 key,
                 reference,
                 pid,
+                #[cfg(feature = "socket-exit-associations")]
+                slot.exit_associations.get(),
             ) {
                 QueueAdmission::Active(registration) => registration,
                 _ => panic!("first reader was not admitted"),

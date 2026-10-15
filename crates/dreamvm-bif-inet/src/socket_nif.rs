@@ -70,6 +70,10 @@ use std::time::Duration;
 
 use std::os::unix::io::{AsFd, BorrowedFd, OwnedFd};
 
+#[cfg(feature = "socket-exit-associations")]
+#[path = "socket_exit_associations.rs"]
+mod socket_exit_associations;
+
 #[path = "socket_descriptor.rs"]
 mod socket_descriptor;
 
@@ -715,6 +719,8 @@ enum SelectRegistrationState {
 /// select notification; the caller's retry does the I/O. Keeping the task and
 /// its ingress state here lets `socket:cancel/2` stop both sides of the race.
 struct SelectRegistration {
+    #[cfg(feature = "socket-exit-associations")]
+    _association: Option<socket_exit_associations::Ticket>,
     handle: dreamvm_term::Ref,
     owner: Pid,
     inbox: Arc<NativeMessageInbox>,
@@ -867,6 +873,10 @@ impl SocketOrigin {
 }
 
 struct Slot {
+    #[cfg(feature = "socket-exit-associations")]
+    exit_associations: OnceLock<socket_exit_associations::Source>,
+    #[cfg(feature = "socket-exit-associations")]
+    controller_association: Mutex<Option<socket_exit_associations::Ticket>>,
     registry: SocketRegistryEntry,
     primary_fd: i32,
     /// How this descriptor was created, which drives `ctype` and the `{otp, fd}`
@@ -945,6 +955,10 @@ impl Slot {
             SockState::Closed => -1,
         };
         Slot {
+            #[cfg(feature = "socket-exit-associations")]
+            exit_associations: OnceLock::new(),
+            #[cfg(feature = "socket-exit-associations")]
+            controller_association: Mutex::new(None),
             registry,
             primary_fd,
             origin: SocketOrigin::Created,
@@ -971,6 +985,28 @@ impl Slot {
             write_queue: Mutex::new(OperationQueue::default()),
             active_sendfile: Mutex::new(None),
         }
+    }
+
+    #[cfg(feature = "socket-exit-associations")]
+    fn prepare_exit_associations(&self, registry: &PrimSocketRegistry) -> Result<(), ()> {
+        if self.exit_associations.get().is_some() {
+            return Ok(());
+        }
+        let words = self.registry.socket_ref.ids();
+        let source = socket_exit_associations::Source::new(
+            Arc::clone(&registry.exit_associations),
+            [words[0], words[1], words[2]],
+        );
+        let controller = self.owner().as_ref().map(|owner| source.try_associate(owner)).transpose()?;
+        // Called only while this slot is unpublished; no competing initializer.
+        assert!(self.exit_associations.set(source).is_ok());
+        *self.controller_association.lock().expect("controller association poisoned") = controller;
+        Ok(())
+    }
+
+    #[cfg(feature = "socket-exit-associations")]
+    fn withdraw_controller_association(&self) {
+        self.controller_association.lock().expect("controller association poisoned").take();
     }
 
     /// The process that currently controls this descriptor.
@@ -1063,6 +1099,8 @@ type ProcessLiveness = Arc<dyn Fn(&Pid) -> bool + Send + Sync>;
 
 /// Live modern `socket` resources owned by one VM.
 pub struct PrimSocketRegistry {
+    #[cfg(feature = "socket-exit-associations")]
+    exit_associations: Arc<socket_exit_associations::Associations>,
     identity_domain: dreamvm_term::VmIdentityDomain,
     slots: Mutex<HashMap<RefKey, Arc<Slot>>>,
     /// VM-local PID liveness, bound before selected socket dispatch. A
@@ -1099,6 +1137,8 @@ impl PrimSocketRegistry {
     #[must_use]
     pub fn new(identity_domain: dreamvm_term::VmIdentityDomain) -> Self {
         Self {
+            #[cfg(feature = "socket-exit-associations")]
+            exit_associations: Arc::new(socket_exit_associations::Associations::new(identity_domain.clone())),
             identity_domain,
             slots: Mutex::new(HashMap::new()),
             process_liveness: OnceLock::new(),
@@ -1112,6 +1152,8 @@ impl PrimSocketRegistry {
     /// this registry; the scheduler owns that construction invariant.
     #[doc(hidden)]
     pub fn bind_process_liveness(&self, probe: Arc<dyn Fn(&Pid) -> bool + Send + Sync>) {
+        #[cfg(feature = "socket-exit-associations")]
+        self.exit_associations.bind_process_liveness(Arc::clone(&probe));
         if let Some(bound) = self.process_liveness.get() {
             assert!(
                 Arc::ptr_eq(bound, &probe),
@@ -1126,6 +1168,12 @@ impl PrimSocketRegistry {
     }
 
     fn insert(&self, key: RefKey, slot: Arc<Slot>) {
+        // Constructed-input unit fixtures enter here directly. Production
+        // preparation precedes the accepted result and cannot fail here.
+        #[cfg(all(test, feature = "socket-exit-associations"))]
+        slot.prepare_exit_associations(self).expect("test socket association preparation");
+        #[cfg(feature = "socket-exit-associations")]
+        assert!(slot.exit_associations.get().is_some());
         self.slots
             .lock()
             .expect("prim_socket registry poisoned")
@@ -1162,6 +1210,8 @@ impl PrimSocketRegistry {
         let slot = slots.get(key)?;
         slot.closing.store(true, Ordering::Release);
         self.retain_closed_slot(*key, slot);
+        #[cfg(feature = "socket-exit-associations")]
+        slot.withdraw_controller_association();
         slots.remove(key)
     }
 
@@ -1214,6 +1264,7 @@ impl PrimSocketRegistry {
         // A process may issue socket operations without controlling the
         // descriptor. OTP removes it from every operation queue on exit and
         // promotes a surviving FIFO successor.
+        #[cfg(not(feature = "socket-exit-associations"))]
         let live_slots: Vec<Arc<Slot>> = self
             .slots
             .lock()
@@ -1221,6 +1272,18 @@ impl PrimSocketRegistry {
             .values()
             .cloned()
             .collect();
+        #[cfg(feature = "socket-exit-associations")]
+        let live_slots: Vec<Arc<Slot>> = {
+            // Release the derived lookup before taking any original owner lock.
+            // Without the production liveness handshake, or on allocation
+            // refusal, retain the original complete cleanup path.
+            let keys = self.process_liveness.get().map(|_| self.exit_associations.try_keys(owner));
+            let slots = self.slots.lock().expect("prim_socket registry poisoned");
+            match keys {
+                Some(Ok(keys)) => keys.into_iter().filter_map(|key| slots.get(&key).cloned()).collect(),
+                None | Some(Err(())) => slots.values().cloned().collect(),
+            }
+        };
         for slot in &live_slots {
             retire_owner_operation(&slot.accept_queue, &slot.pending_accept, owner);
             retire_owner_operation(&slot.read_queue, &slot.pending_recv, owner);
@@ -1235,14 +1298,29 @@ impl PrimSocketRegistry {
         // socket after it has moved to its new controller.
         let victims: Vec<(RefKey, Arc<Slot>)> = {
             let mut slots = self.slots.lock().expect("prim_socket registry poisoned");
+            #[cfg(not(feature = "socket-exit-associations"))]
             let keys: Vec<RefKey> = slots
                 .iter()
                 .filter_map(|(key, slot)| (slot.owner().as_ref() == Some(owner)).then_some(*key))
                 .collect();
+            #[cfg(feature = "socket-exit-associations")]
+            let keys: Vec<RefKey> = match self.process_liveness.get().map(|_| self.exit_associations.try_keys(owner)) {
+                // This is a fresh lookup under slots, never the earlier
+                // requestor cohort. A controller transfer which observed this
+                // target alive must publish before we can take slots.
+                Some(Ok(keys)) => keys.into_iter().filter(|key| {
+                    slots.get(key).is_some_and(|slot| slot.owner().as_ref() == Some(owner))
+                }).collect(),
+                None | Some(Err(())) => slots.iter().filter_map(|(key, slot)| {
+                    (slot.owner().as_ref() == Some(owner)).then_some(*key)
+                }).collect(),
+            };
             keys.into_iter()
                 .filter_map(|key| {
                     let slot = slots.get(&key)?;
                     self.retain_closed_slot(key, slot);
+                    #[cfg(feature = "socket-exit-associations")]
+                    slot.withdraw_controller_association();
                     slots.remove(&key).map(|slot| (key, slot))
                 })
                 .collect()
@@ -1367,8 +1445,11 @@ fn new_select_registration_ref(
     handle: dreamvm_term::Ref,
     owner: Pid,
     active: bool,
+    #[cfg(feature = "socket-exit-associations")] association: Option<socket_exit_associations::Ticket>,
 ) -> Arc<SelectRegistration> {
     Arc::new(SelectRegistration {
+        #[cfg(feature = "socket-exit-associations")]
+        _association: association,
         handle,
         owner,
         inbox: native_message_inbox::current_or_fallback(),
@@ -1486,8 +1567,12 @@ fn admit_operation_ref(
     key: RefKey,
     handle: dreamvm_term::Ref,
     owner: Pid,
+    #[cfg(feature = "socket-exit-associations")] association_source: Option<&socket_exit_associations::Source>,
 ) -> QueueAdmission {
-    admit_operation_ref_with_sendfile(queue, pending, key, handle, owner, None)
+    admit_operation_ref_with_sendfile(queue, pending, key, handle, owner, None,
+        #[cfg(feature = "socket-exit-associations")]
+        association_source,
+    )
 }
 
 fn admit_writer_ref(
@@ -1503,6 +1588,8 @@ fn admit_writer_ref(
         handle,
         owner,
         Some(&slot.active_sendfile),
+        #[cfg(feature = "socket-exit-associations")]
+        slot.exit_associations.get(),
     )
 }
 
@@ -1513,10 +1600,16 @@ fn admit_operation_ref_with_sendfile(
     handle: dreamvm_term::Ref,
     owner: Pid,
     active_sendfile: Option<&Mutex<Option<ActiveSendfile>>>,
+    #[cfg(feature = "socket-exit-associations")] association_source: Option<&socket_exit_associations::Source>,
 ) -> QueueAdmission {
     let mut retired_source = None;
     let mut queue = queue.lock().expect("operation queue poisoned");
     let mut pending = pending.lock().expect("pending select poisoned");
+    #[cfg(feature = "socket-exit-associations")]
+    let association = match association_source.map(|source| source.try_associate_requestor(&owner)).transpose() {
+        Ok(association) => association,
+        Err(()) => return QueueAdmission::SystemLimit,
+    };
     let admission = if let Some(current) = queue.current {
         if pending
             .get(&current)
@@ -1533,7 +1626,10 @@ fn admit_operation_ref_with_sendfile(
                 }
                 cancel_select_registration(&previous);
             }
-            let registration = new_select_registration_ref(handle, owner, true);
+            let registration = new_select_registration_ref(handle, owner, true,
+                #[cfg(feature = "socket-exit-associations")]
+                association,
+            );
             pending.insert(key, Arc::clone(&registration));
             queue.current = Some(key);
             QueueAdmission::Active(registration)
@@ -1559,13 +1655,19 @@ fn admit_operation_ref_with_sendfile(
             if queue.waiting.len() >= MAX_OPERATION_WAITERS {
                 return QueueAdmission::SystemLimit;
             }
-            let registration = new_select_registration_ref(handle, owner, false);
+            let registration = new_select_registration_ref(handle, owner, false,
+                #[cfg(feature = "socket-exit-associations")]
+                association,
+            );
             pending.insert(key, Arc::clone(&registration));
             queue.waiting.push_back(key);
             QueueAdmission::Waiting(registration)
         }
     } else {
-        let registration = new_select_registration_ref(handle, owner, true);
+        let registration = new_select_registration_ref(handle, owner, true,
+                #[cfg(feature = "socket-exit-associations")]
+                association,
+            );
         pending.insert(key, Arc::clone(&registration));
         queue.current = Some(key);
         QueueAdmission::Active(registration)
@@ -3340,6 +3442,10 @@ pub fn bif_ps_nif_open_4_selected<'call>(
         owner,
         SockState::Raw(socket),
     ));
+    #[cfg(feature = "socket-exit-associations")]
+    if slot.prepare_exit_associations(&registry).is_err() {
+        return selected_open_result(call, args, "error", "system_limit");
+    }
     let returned = reference.clone();
     let outcome = match call.return_built(args, &[], move |builder| {
         let ok = builder.atom(Atom::known("ok"))?;
@@ -3512,6 +3618,10 @@ pub fn bif_ps_nif_open_2_selected<'call>(
     // OTP open_with_fd restores CONNECTED only. Kernel classification still
     // selects the correct I/O shape, but BOUND/LISTENING are logical history
     // established by this handle's later bind/listen calls.
+    #[cfg(feature = "socket-exit-associations")]
+    if slot.prepare_exit_associations(&registry).is_err() {
+        return selected_open_result(call, args, "error", "system_limit");
+    }
     let returned = reference.clone();
     let outcome = match call.return_built(args, &[], move |builder| {
         let ok = builder.atom(Atom::known("ok"))?;
@@ -3894,6 +4004,8 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
             handle_key,
             handle,
             owner.clone(),
+            #[cfg(feature = "socket-exit-associations")]
+            slot.exit_associations.get(),
         ) {
             QueueAdmission::Waiting(registration) => {
                 let outcome = match call.return_atom(args, Atom::known("select")) {
@@ -4005,6 +4117,11 @@ pub fn bif_ps_nif_accept_2_selected<'call>(
                     otp.iow,
                     otp.debug,
                 ) = inherited;
+            }
+            #[cfg(feature = "socket-exit-associations")]
+            if accepted.prepare_exit_associations(&registry).is_err() {
+                complete_operation(&slot.accept_queue, &slot.pending_accept, owner.as_ref());
+                return selected_open_result(call, args, "error", "system_limit");
             }
             let returned = reference.clone();
             let outcome = call.return_built(args, &[], move |builder| {
@@ -4467,6 +4584,11 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
         return selected_socket_raise(call, ExceptionSpec::Badarg);
     }
     let handle_key = [words[0], words[1], words[2]];
+    #[cfg(feature = "socket-exit-associations")]
+    let association = match slot.exit_associations.get().expect("published socket associations").try_associate_requestor(&owner) {
+        Ok(association) => Some(association),
+        Err(()) => return selected_open_result(call, args, "error", "system_limit"),
+    };
     if tokio::runtime::Handle::try_current().is_err() {
         return selected_socket_raise(call, ExceptionSpec::NoRuntime);
     }
@@ -4533,7 +4655,10 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
                 });
         }
         *connecting = true;
-        let registration = new_select_registration_ref(handle, owner.clone(), true);
+        let registration = new_select_registration_ref(handle, owner.clone(), true,
+            #[cfg(feature = "socket-exit-associations")]
+            association,
+        );
         if let Some(previous) = slot
             .pending_connect
             .lock()
@@ -4667,7 +4792,10 @@ pub fn bif_ps_nif_connect_3_selected<'call>(
     }
     let readiness_socket = socket2::SockRef::from(&stream).try_clone();
     *state = SockState::Connecting(stream);
-    let registration = new_select_registration_ref(handle, owner.clone(), true);
+    let registration = new_select_registration_ref(handle, owner.clone(), true,
+            #[cfg(feature = "socket-exit-associations")]
+            association,
+        );
     if let Some(previous) = slot
         .pending_connect
         .lock()
@@ -5110,6 +5238,15 @@ fn selected_set_controller<'call>(
     // A dead-before-transfer target closes here; a death after this read
     // waits for this lock and closes the newly published controller instead.
     let target_alive = process_liveness(&target);
+    #[cfg(feature = "socket-exit-associations")]
+    let mut target_association = if target_alive {
+        match slot.exit_associations.get().expect("published socket associations").try_associate(&target) {
+            Ok(ticket) => Some(ticket),
+            Err(()) => return selected_open_result(call, args, "error", "system_limit"),
+        }
+    } else {
+        None
+    };
     let outcome = call
         .return_atom(args, Atom::known("ok"))
         .unwrap_or_else(|failure| {
@@ -5117,6 +5254,12 @@ fn selected_set_controller<'call>(
         });
     if matches!(&outcome, dreamvm_bif_traits::NativeOutcome::Return(_)) && target_alive {
         *owner = Some(target);
+        #[cfg(feature = "socket-exit-associations")]
+        {
+            // Dropping the old inverse only locks the derived association
+            // table; that table never reacquires this registry or owner lock.
+            *slot.controller_association.lock().expect("controller association poisoned") = target_association.take();
+        }
     }
     drop(owner);
     drop(state);
@@ -5125,6 +5268,8 @@ fn selected_set_controller<'call>(
             None
         } else {
             registry.retain_closed_slot(key, slot);
+            #[cfg(feature = "socket-exit-associations")]
+            slot.withdraw_controller_association();
             Some(
                 slots
                     .remove(&key)
@@ -8673,6 +8818,8 @@ pub fn bif_ps_nif_recv_4_selected<'call>(
                 key,
                 reference,
                 owner.clone(),
+                #[cfg(feature = "socket-exit-associations")]
+                slot.exit_associations.get(),
             ) {
                 QueueAdmission::Waiting(registration) => {
                     let outcome = match call.return_atom(args, Atom::known("select")) {
@@ -11516,6 +11663,8 @@ mod tests {
             selected_test_key(handle),
             handle.clone(),
             owner,
+            #[cfg(feature = "socket-exit-associations")]
+            slot.exit_associations.get(),
         ) {
             QueueAdmission::Active(registration) => registration,
             _ => panic!("first sendto request must be active"),
@@ -11715,6 +11864,68 @@ mod tests {
         clear_current_prim_socket_registry();
     }
 
+    #[cfg(feature = "socket-exit-associations")]
+    #[test]
+    fn indexed_exit_retires_noncontroller_and_promotes_exact_fifo_successor() {
+        for bind_liveness in [false, true] {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let _enter = runtime.enter();
+            let registry = Arc::new(PrimSocketRegistry::new(dreamvm_term::VmIdentityDomain::new()));
+            if bind_liveness {
+                registry.bind_process_liveness(Arc::new(|_| true));
+            }
+            let inbox = Arc::new(NativeMessageInbox::new());
+            native_message_inbox::set_current_inbox(Arc::clone(&inbox));
+            let controller = test_pid(&registry, 51);
+            let requestor = test_pid(&registry, 52);
+            let survivor = test_pid(&registry, 53);
+            let socket = selected_bound_udp(&registry, &inbox, &controller);
+            let key = selected_test_key(&socket);
+            let slot = registry.get(&key).unwrap();
+            // With no VM liveness callback, model an unindexed original
+            // requestor. The complete scan must still retire it safely.
+            let source = bind_liveness.then(|| slot.exit_associations.get().unwrap());
+            let (first_handle, first_key) = selected_test_ref(&registry);
+            let first = match admit_operation_ref(
+                &slot.write_queue, &slot.pending_send, first_key, first_handle,
+                requestor.clone(), source,
+            ) {
+                QueueAdmission::Active(registration) => registration,
+                _ => panic!("first writer must be current"),
+            };
+            let (next_handle, next_key) = selected_test_ref(&registry);
+            let next = match admit_operation_ref(
+                &slot.write_queue, &slot.pending_send, next_key, next_handle,
+                survivor.clone(), source,
+            ) {
+                QueueAdmission::Waiting(registration) => registration,
+                _ => panic!("second writer must wait"),
+            };
+            queue_select_notification(&next, socket, SelectNotification::Select);
+            assert!(inbox.drain().is_empty());
+            assert_eq!(registry.close_owned_by(&requestor), 0);
+            assert!(registry.get(&key).is_some());
+            assert_eq!(slot.write_queue.lock().unwrap().current, Some(next_key));
+            assert!(!slot.pending_send.lock().unwrap().contains_key(&first_key));
+            let messages = inbox.drain();
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].to, survivor);
+            if bind_liveness {
+                // Cancellation does not pretend all readiness/recipe Arcs
+                // have disappeared. A held original Arc retains a stale key.
+                assert_eq!(registry.exit_associations.try_keys(&requestor).unwrap(), vec![key]);
+            }
+            drop(first);
+            assert!(registry.exit_associations.try_keys(&requestor).unwrap().is_empty());
+            assert_eq!(registry.close_owned_by(&controller), 1);
+            assert!(registry.exit_associations.try_keys(&controller).unwrap().is_empty());
+            assert!(registry.get(&key).is_none());
+            drop(next);
+            assert!(registry.exit_associations.try_keys(&survivor).unwrap().is_empty());
+            native_message_inbox::clear_current_inbox();
+        }
+    }
+
     #[test]
     fn operation_queue_withholds_ready_successor_until_fifo_promotion() {
         let registry = Arc::new(PrimSocketRegistry::new(
@@ -11732,10 +11943,16 @@ mod tests {
         let pending = Mutex::new(HashMap::new());
 
         assert!(matches!(
-            admit_operation_ref(&queue, &pending, key1, handle1, owner1.clone()),
+            admit_operation_ref(&queue, &pending, key1, handle1, owner1.clone(),
+            #[cfg(feature = "socket-exit-associations")]
+            None,
+        ),
             QueueAdmission::Active(_)
         ));
-        let second = match admit_operation_ref(&queue, &pending, key2, handle2, owner2.clone()) {
+        let second = match admit_operation_ref(&queue, &pending, key2, handle2, owner2.clone(),
+            #[cfg(feature = "socket-exit-associations")]
+            None,
+        ) {
             QueueAdmission::Waiting(registration) => registration,
             _ => panic!("second requestor must join the FIFO"),
         };
@@ -12864,7 +13081,10 @@ mod tests {
         native_message_inbox::set_current_inbox(inbox);
         let owner = test_pid(&registry, 52);
         let (handle, _) = selected_test_ref(&registry);
-        let registration = new_select_registration_ref(handle, owner, true);
+        let registration = new_select_registration_ref(handle, owner, true,
+            #[cfg(feature = "socket-exit-associations")]
+            None,
+        );
         let task = runtime.spawn(std::future::pending::<()>());
 
         assert_eq!(
