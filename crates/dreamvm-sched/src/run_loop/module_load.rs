@@ -850,7 +850,7 @@ mod tests {
         .expect("qualified test VM clock")
     }
 
-    fn prepared_fixture(scheduler: &Scheduler, name: &str) -> PreparedModule {
+    pub(super) fn prepared_fixture(scheduler: &Scheduler, name: &str) -> PreparedModule {
         let repr = dreamvm_loader::parse_beam(dreamvm_test_fixtures::fixture_bytes(name))
             .expect("parse fixture");
         let info = repr.loaded_info();
@@ -1444,3 +1444,7 @@ mod tests {
             AutoloadRequest::Ready));
     }
 }
+
+#[cfg(all(test, target_os = "linux", not(loom)))]
+#[path = "autoload_retry_perf.rs"]
+mod retry_perf;

@@ -1,0 +1,269 @@
+{
+  "question": "Avoid wake allocation and a second empty coordinator retry poll without adding readiness state, while retaining real active-flight wake and publication order.",
+  "documentation_effect": "Private scheduler implementation/test workload; no public API or behavior change.",
+  "build": "cargo test -p dreamvm-sched --release --lib --no-run --message-format=json",
+  "features": "default",
+  "allocator": "System",
+  "selector": "Test-only compile-time DREAM_AUTOLOAD_SKIP_EMPTY=1 selects private candidate; unset uses original helper.",
+  "runner": "scripts/perf-fixed-compare.py",
+  "repetitions": 7,
+  "task_cpu": "wait4-total",
+  "test_arguments": [
+    "--ignored",
+    "--exact",
+    "run_loop::module_load::retry_perf::fixed_work",
+    "--nocapture"
+  ],
+  "runtime_env_mapping": {
+    "work": "DREAM_AUTOLOAD_WORK",
+    "occupancy": "DREAM_AUTOLOAD_OCCUPANCY",
+    "total": "DREAM_AUTOLOAD_TOTAL",
+    "cpus": "DREAM_AUTOLOAD_CPUS",
+    "minimum_compute_slots": "DREAM_AUTOLOAD_MIN_COMPUTE_SLOTS"
+  },
+  "rows": [
+    {
+      "work": "poll",
+      "occupancy": "empty",
+      "owners": 1,
+      "total": 1048576,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "empty",
+      "owners": 4,
+      "total": 1048576,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "loading1",
+      "owners": 1,
+      "total": 1048576,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "loading1",
+      "owners": 4,
+      "total": 1048576,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "loading64",
+      "owners": 1,
+      "total": 1048576,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "loading64",
+      "owners": 4,
+      "total": 1048576,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "activation",
+      "owners": 1,
+      "total": 1048576,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "activation",
+      "owners": 4,
+      "total": 1048576,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "publication",
+      "owners": 1,
+      "total": 1048576,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "poll",
+      "occupancy": "publication",
+      "owners": 4,
+      "total": 1048576,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "empty",
+      "owners": 1,
+      "total": 16384,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "empty",
+      "owners": 4,
+      "total": 16384,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "loading1",
+      "owners": 1,
+      "total": 16384,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "loading1",
+      "owners": 4,
+      "total": 16384,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "loading64",
+      "owners": 1,
+      "total": 16384,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "loading64",
+      "owners": 4,
+      "total": 16384,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "activation",
+      "owners": 1,
+      "total": 16384,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "activation",
+      "owners": 4,
+      "total": 16384,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "publication",
+      "owners": 1,
+      "total": 16384,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "slot",
+      "occupancy": "publication",
+      "owners": 4,
+      "total": 16384,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "empty",
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "empty",
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "loading1",
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "loading1",
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "loading64",
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "loading64",
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "activation",
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "activation",
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "publication",
+      "owners": 1,
+      "total": 262144,
+      "cpus": "2",
+      "minimum_compute_slots": 65
+    },
+    {
+      "work": "compute",
+      "occupancy": "publication",
+      "owners": 4,
+      "total": 262144,
+      "cpus": "2,3,4,5",
+      "minimum_compute_slots": 65
+    }
+  ],
+  "phase_budget": "10 seconds per parent/worker phase. Smoke every planned release input before measurement; reduce work in a new frozen input revision if it reaches this bound. All compute owners must cross at least 65 logical slots; priming alone is not compute throttle evidence.",
+  "control_scope": "Poll rows exercise the real helper/coordinator; slot rows run full one-shot scheduler boundaries; compute rows run committed jit_tailchain BEAM through run_entry and the busy outer-loop throttle. Activation/publication use actual code-permission retry futures and committed BEAM on_load_ok, with publication blocked by a retained writer permission. One/four fully wired siblings share one VM/coordinator. Include setup, publication, validation and teardown in command counters; do not claim isolated mutex, real application or universal busy-slot gain.",
+  "stop_condition": "Keep the guard only when matched empty-work gains and active/populated/full-scheduler controls justify the new branch and active wake allocation under the original mutex. Otherwise delete the candidate and record the measured rejection. Preserve outer admission/completion drains and off-lock installation; do not add a flag, cache, alternate coordinator or new runtime authority."
+}
