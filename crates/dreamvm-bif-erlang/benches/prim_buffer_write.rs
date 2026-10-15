@@ -26,6 +26,7 @@ mod linux {
         Seeded,
         Direct,
         Large,
+        LargeCohort,
         Partial,
     }
 
@@ -38,6 +39,7 @@ mod linux {
                 Self::Seeded => (1, 1024),
                 Self::Direct => (1, 2048),
                 Self::Large => (1, 65_536),
+                Self::LargeCohort => (64, 65_536),
                 Self::Partial => (65, 8),
             }
         }
@@ -141,6 +143,7 @@ mod linux {
     fn worker(
         case: Case,
         rounds: usize,
+        repeat: usize,
         cpu: usize,
         events: mpsc::Sender<bool>,
         control: mpsc::Receiver<()>,
@@ -180,12 +183,12 @@ mod linux {
                     (1, 1024, 5120)
                 );
             }
-            apply_sequence(&mut scheduler, &module, &callable, &input, REPEAT);
+            apply_sequence(&mut scheduler, &module, &callable, &input, repeat);
             // All shapes contain nonempty binaries: each full64 prefix and final
             // nonempty suffix commits once. Work-only yields commit nothing.
-            generation += (REPEAT * count.div_ceil(64)) as u64;
+            generation += (repeat * count.div_ceil(64)) as u64;
             let prefix = if seeded { 5120 } else { 0 };
-            let expected_len = prefix + REPEAT * count * len;
+            let expected_len = prefix + repeat * count * len;
             let mut state = buffer.selected.lock().unwrap();
             assert_eq!((state.len, state.generation), (expected_len, generation));
             let mut offset = 0;
@@ -214,7 +217,7 @@ mod linux {
         }
         events.send(true).unwrap();
         control.recv_timeout(DEADLINE).unwrap();
-        (rounds * REPEAT, rounds * REPEAT * count * len, fingerprint)
+        (rounds * repeat, rounds * repeat * count * len, fingerprint)
     }
 
     fn shared(case: Case, rounds: usize, cpus: &[usize]) {
@@ -397,10 +400,18 @@ mod linux {
             "seeded" => Case::Seeded,
             "direct" => Case::Direct,
             "large" => Case::Large,
+            "large-cohort" => Case::LargeCohort,
             "partial" => Case::Partial,
             _ => panic!("invalid case"),
         };
         let rounds: usize = read("DREAM_BUFFER_ROUNDS").parse().unwrap();
+        let repeat: usize = std::env::var("DREAM_BUFFER_REPEAT")
+            .map_or(REPEAT, |value| value.parse().unwrap());
+        assert!(matches!(repeat, 1 | REPEAT));
+        assert_eq!(
+            repeat,
+            if matches!(case, Case::LargeCohort) { 1 } else { REPEAT }
+        );
         let cpus: Vec<usize> = read("DREAM_BUFFER_CPUS")
             .split(',')
             .map(|cpu| cpu.parse().unwrap())
@@ -436,7 +447,14 @@ mod linux {
                         .spawn_scoped(scope, move || {
                             let result =
                                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    worker(case, rounds / owners, cpu, events.clone(), control)
+                                    worker(
+                                        case,
+                                        rounds / owners,
+                                        repeat,
+                                        cpu,
+                                        events.clone(),
+                                        control,
+                                    )
                                 }));
                             match result {
                                 Ok(value) => value,
@@ -475,7 +493,7 @@ mod linux {
             .collect::<Vec<_>>()
             .join(":");
         println!(
-            "topology=independent independent_vms={} case={case:?} rounds={rounds} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprints}",
+            "topology=independent independent_vms={} case={case:?} rounds={rounds} repeat={repeat} owned_chunks={} worker_stack_bytes={} results={results:?} work_digest={calls}:{bytes}:{fingerprints}",
             cpus.len(),
             cfg!(feature = "prim-buffer-owned-chunks"),
             dreamvm_sched::BEAM_INTERP_STACK_SIZE

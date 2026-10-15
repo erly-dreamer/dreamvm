@@ -2,8 +2,10 @@
 
 `prim_buffer_write` executes the actual registered `prim_buffer:write/2`
 provider through the committed `fun_call_test:apply_sequence/3` fixture. Its
-private alias changes only the registration name. Each process performs 32
-writes to one retained resource and must return 32 `ok` values.
+private alias changes only the registration name. Original cases perform 32
+writes per process and must return 32 `ok` values. The separate `large-cohort`
+case performs one write of 64 large binaries, retaining one complete producer
+cohort before its append decision.
 
 Build the normal owning library and benchmark with:
 
@@ -27,6 +29,7 @@ Run the frozen executable with these variables:
 | `DREAM_BUFFER_CASE` | One case from the table below. |
 | `DREAM_BUFFER_TOPOLOGY` | `independent` for separate VMs/resources, or `shared` for four homes of one VM and one buffer. |
 | `DREAM_BUFFER_ROUNDS` | Positive aggregate batches, at most 65536, divisible by worker count. |
+| `DREAM_BUFFER_REPEAT` | Optional, defaults to 32. Only 1 or 32 is accepted; `large-cohort` requires 1 and every original case requires 32. |
 | `DREAM_BUFFER_CPUS` | One or four distinct allowed Linux CPU numbers, comma separated. |
 
 | Case | Input per write |
@@ -37,12 +40,21 @@ Run the frozen executable with these variables:
 | `seeded` | One 1024-byte binary after real 4096-byte then 1024-byte setup writes. |
 | `direct` | One 2048-byte binary. |
 | `large` | One 65536-byte binary, spanning bounded collection slices. |
+| `large-cohort` | 64 binaries of 65536 bytes, one 4 MiB commit. Independent topology only. |
 | `partial` | 65 eight-byte binaries, crossing the 64-element commit boundary. |
 
 Independent controls own separate VMs and resources. Workers pin and validate singleton
 affinity, use the scheduler's interpreter stack size, and retain their owned
 input roots through every execution bank. Batches divide the aggregate count;
 four-worker results do not establish shared-VM or application throughput.
+
+The supplemental large-cohort rows use eight aggregate batches: 32 MiB of
+checked target bytes for either one or four independent owners. Each process
+holds only its one 4 MiB output until verification/discard. This control covers
+spare capacity retained by all 64 collected source Vecs before the candidate's
+direct-freeze decision; the one-binary `large` case does not cover that peak.
+Its matched supplementary source and numerical results remain distinct from
+the original sixteen-row campaign.
 
 The separate shared controls accept only `direct` and `large`, with four real
 `SchedulerSet` homes sharing one original resource. Every home is first driven
