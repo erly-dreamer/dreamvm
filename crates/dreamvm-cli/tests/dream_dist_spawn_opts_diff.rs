@@ -317,3 +317,139 @@ fn dist_spawn_request_option_handling_matches_otp_in_both_directions() {
          probe.\n  DREAM: {dream:?}\n  OTP:   {otp:?}\n  (DREAM full: {dream_out:?})"
     );
 }
+
+impl PeerGuard {
+    fn start_placement(
+        otp_root: &Path,
+        epmd_port: u16,
+        node: &str,
+        cookie: &str,
+        fixtures: &Path,
+    ) -> std::io::Result<Self> {
+        let ready = fixtures.join("peer-ready");
+        let errors = fixtures.join("peer-stderr");
+        let eval = format!(
+            "register(relay,self()), ok=file:write_file(\"{}\",<<\"ready\">>), dist_spawn_placement_probe:relay().",
+            ready.display(),
+        );
+        let peer = Command::new(otp_root.join("bin/erl"))
+            .env("ERL_EPMD_PORT", epmd_port.to_string())
+            .args([
+                "+S",
+                "1:1",
+                "-noshell",
+                "-sname",
+                node,
+                "-setcookie",
+                cookie,
+                "-pa",
+            ])
+            .arg(fixtures)
+            .args(["-eval", &eval])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&errors)?)
+            .spawn()?;
+        let mut guard = Self { peer };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while !matches!(std::fs::read(&ready).as_deref(), Ok(b"ready")) {
+            if guard.peer.try_wait()?.is_some() || std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::other(format!(
+                    "placement peer did not become ready: {}",
+                    std::fs::read_to_string(&errors).unwrap_or_default(),
+                )));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok(guard)
+    }
+}
+
+fn placement_output(mut command: Command, who: &str) -> String {
+    let stdout = tempfile::tempfile().expect("placement stdout");
+    let stderr = tempfile::tempfile().expect("placement stderr");
+    let mut child = command
+        .stdout(stdout.try_clone().unwrap())
+        .stderr(stderr.try_clone().unwrap())
+        .spawn()
+        .expect("spawn placement probe");
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("poll placement probe") {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("kill stalled placement probe");
+            break child.wait().expect("reap stalled placement probe");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    use std::io::{Read, Seek};
+    let read = |mut file: std::fs::File| {
+        file.rewind().unwrap();
+        let mut text = String::new();
+        file.read_to_string(&mut text).unwrap();
+        text
+    };
+    let output = read(stdout);
+    let errors = read(stderr);
+    assert!(
+        status.success(),
+        "{who} placement failed: {status}\n{output}\n{errors}"
+    );
+    assert_eq!(
+        tagged_line(&output, "PLACEMENT="),
+        Some("true"),
+        "{who}: {output}\n{errors}"
+    );
+    output
+}
+
+#[test]
+fn inbound_spawn_scheduler_placement_and_offline_reply_match_otp() {
+    let otp = mise_otp_root().expect("requires pinned OTP 29.0.5");
+    let fixtures = tempfile::tempdir().expect("placement fixture directory");
+    std::fs::write(
+        fixtures.path().join("dist_spawn_placement_probe.beam"),
+        dreamvm_test_fixtures::fixture_bytes("dist_spawn_placement_probe"),
+    )
+    .unwrap();
+    let port = free_port();
+    let _epmd = SpawnedEpmd::start(&otp, port).expect("private placement epmd");
+    let cookie = "placement_cookie";
+    let _peer = PeerGuard::start_placement(&otp, port, "placementpeer", cookie, fixtures.path())
+        .expect("start actual one-scheduler requester");
+    let host = stdout_of(Command::new(otp.join("bin/erl")).args([
+        "+S",
+        "1:1",
+        "-noshell",
+        "-eval",
+        "io:format(\"HOST=~s~n\",[element(2,inet:gethostname())]),halt().",
+    ]));
+    let peer = format!(
+        "placementpeer@{}",
+        tagged_line(&host, "HOST=").expect("host").trim()
+    );
+    for (who, name, binary) in [
+        ("OTP", "placementotp", otp.join("bin/erl")),
+        ("DREAM", "placementdream", dream_bin()),
+    ] {
+        let eval = format!(
+            "{{ok,_}}=net_kernel:start([{name},shortnames]), pong=net_adm:ping('{peer}'), io:format(\"PLACEMENT=~p~n\",[dist_spawn_placement_probe:run('{peer}')]),halt()."
+        );
+        let mut command = Command::new(binary);
+        if who == "DREAM" {
+            command.arg("erl");
+        } else {
+            command.args(["+S", "2:2"]);
+        }
+        command
+            .env("ERL_EPMD_PORT", port.to_string())
+            .env("DREAM_OTP_ROOT", &otp)
+            .env("DREAM_SCHEDULERS", "2")
+            .env("RUST_LOG", "off")
+            .args(["-noshell", "-setcookie", cookie, "-pa"])
+            .arg(fixtures.path())
+            .args(["-eval", &eval]);
+        placement_output(command, who);
+    }
+}

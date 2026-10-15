@@ -302,6 +302,8 @@ static STATISTICS_PROFILE_PROBE_BEAM: &[u8] =
 static RUN_QUEUE_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/run_queue_probe.beam");
 static SCHEDULER_BINDING_PROBE_BEAM: &[u8] =
     include_bytes!("../fixtures/scheduler_binding_probe.beam");
+static DIST_SPAWN_PLACEMENT_PROBE_BEAM: &[u8] =
+    include_bytes!("../fixtures/dist_spawn_placement_probe.beam");
 static GUARDS_BEAM: &[u8] = include_bytes!("../fixtures/guards.beam");
 static RING_BEAM: &[u8] = include_bytes!("../fixtures/ring.beam");
 static NESTED_RECEIVE_SAVEPTR_BEAM: &[u8] =
@@ -2555,6 +2557,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         // Run-queue statistics shapes and invariants.
         "run_queue_probe" => RUN_QUEUE_PROBE_BEAM,
         "scheduler_binding_probe" => SCHEDULER_BINDING_PROBE_BEAM,
+        "dist_spawn_placement_probe" => DIST_SPAWN_PLACEMENT_PROBE_BEAM,
         // system_monitor hooks.
         "system_monitor_large_heap" => SYSTEM_MONITOR_LARGE_HEAP_BEAM,
         "system_monitor_long_gc" => SYSTEM_MONITOR_LONG_GC_BEAM,
@@ -3052,6 +3055,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "dets_probe",
         "dirty_cpu_schedulers_online",
         "dist_monitor_failure_probe",
+        "dist_spawn_placement_probe",
         "dream_inet_socket_opts_probe",
         "dream_socket_ip_structured_opts_probe",
         "dream_socket_option_table_probe",
