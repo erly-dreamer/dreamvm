@@ -1,8 +1,8 @@
 # Expanded application-impact order after initial scheduler fixes
 
-The current prospective inventory contains 335 unresolved findings across
+The current prospective inventory contains 332 unresolved findings across
 sixteen reports. The scheduler input now extends through F0204 and contains
-193 unresolved entries. The complete IDs, titles, input hashes and execution
+190 unresolved entries. The complete IDs, titles, input hashes and execution
 order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
 The [earlier ordering](audrey-application-impact-order-2026-10-15.md)
@@ -95,17 +95,12 @@ criteria: preserve later appended unresolved entries and refresh their order
 when encountered. Documentation effect is maintainer-only input identity and
 prospective ordering, with no public contract, performance claim or new branch.
 
-The latest arrivals through F0204 enter those same bands. Per-turn clock
-registry retention (F0196) now leads because it runs before every schedule
-selection even when correction is not due. Duplicate signal-front snapshots
-and unconditional signal trace owners (F0191/F0190/F0176) follow the existing
-idle/rotation work. Native/RustHost sends, alias lookup scaling and source
+The latest arrivals through F0204 enter those same bands. Duplicate signal-front snapshots
+and unconditional signal trace owners (F0191/F0190/F0176) now lead. Native/RustHost sends, alias lookup scaling and source
 borrowing join message families. Port endpoints, per-codepoint Latin-1 output
 and blocked stdin queue scaling precede narrower parking/control work.
 Actual trap success, native timers and native call refusal follow their
 consumers. Exit owners and distributed startup work remain lifecycle tasks;
 optional trace restoration, introspection, failed-spawn staging and shell/IO
 configuration stay later. These are prospective reachability judgments, not
-measured application cost shares. F0039's all-index deque replacement is now
-measured-declined with scoped source and immutable evidence in the owning
-performance ledger; its original scaling observation remains valid.
+measured application cost shares.

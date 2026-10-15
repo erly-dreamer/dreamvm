@@ -3595,7 +3595,7 @@ impl ResidentStore {
     }
 
     fn rotate_local_pending(&mut self, kind: PendingResidentKind) {
-        let address = {
+        let index = {
             let pending = match kind {
                 PendingResidentKind::Spawn => &self.pending_spawn,
                 PendingResidentKind::Introspect => &self.pending_introspect,
@@ -3604,15 +3604,13 @@ impl ResidentStore {
                 PendingResidentKind::Service => &self.pending_service,
                 PendingResidentKind::Action => &self.pending_action,
             };
-            self.first_local_pending(pending)
-        };
-        if let Some(address) = address {
-            let pending = self.pending_index_mut(kind);
-            let index = pending
+            pending
                 .order
                 .iter()
-                .position(|item| *item == address)
-                .expect("the selected local pending owner remains indexed");
+                .position(|address| !self.is_migration_address(*address))
+        };
+        if let Some(index) = index {
+            let pending = self.pending_index_mut(kind);
             pending.order[index..].rotate_left(1);
         }
     }
@@ -5879,6 +5877,20 @@ impl ResidentStore {
             return Ok(None);
         }
         Ok(task.pending_resident_materialization.take())
+    }
+
+    /// Test for an active BEAM task while the owner is between slots.
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_beam_tasks(&self) -> bool {
+        self.arena
+            .iter()
+            .filter_map(|slot| slot.body.as_deref())
+            .any(|body| {
+                matches!(
+                    body.execution,
+                    ResidentExecution::Active(ActiveExecution::Beam(_))
+                )
+            })
     }
 
     /// Count active BEAM task residents while the owner is between slots.

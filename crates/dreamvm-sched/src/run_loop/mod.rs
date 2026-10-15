@@ -12259,7 +12259,7 @@ impl Scheduler {
                     // single-thread equivalent is `park_for_io` -- a notify-select
                     // capped at 10 ms -- so port output wakes the scheduler within
                     // one loop trip instead of spinning at 1 ms intervals.
-                    if node_termination.is_none() && self.kernel.beam_task_count() != 0 {
+                    if node_termination.is_none() && self.kernel.has_beam_tasks() {
                         self.park_for_io(10);
                         continue;
                     }
@@ -12394,7 +12394,7 @@ impl Scheduler {
                     // (matching the same fix in `run()`). The entry has not
                     // exited here -- its exit returns directly -- so this only
                     // waits for the work the entry itself is blocked on.
-                    if node_termination.is_none() && self.kernel.beam_task_count() != 0 {
+                    if node_termination.is_none() && self.kernel.has_beam_tasks() {
                         self.park_for_io(10);
                         continue;
                     }

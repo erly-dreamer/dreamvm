@@ -94749,6 +94749,11 @@ impl ProcessKernel {
         self.residents.beam_task_count()
     }
 
+    #[cfg(feature = "beam")]
+    pub(crate) fn has_beam_tasks(&self) -> bool {
+        self.residents.has_beam_tasks()
+    }
+
     /// Import one exact selected MFA intent into its unpublished child heap,
     /// seat its task, then publish the already-prepared external activation.
     #[cfg(feature = "beam")]
@@ -97152,7 +97157,7 @@ impl ProcessKernel {
     /// another scheduler can admit a later offset update.
     #[cfg(feature = "beam")]
     pub(crate) fn service_vm_clock_correction(&mut self) -> Result<(), ()> {
-        let vm = Arc::clone(self.vm_registries.as_ref().ok_or(())?);
+        let vm = self.vm_registries.as_ref().ok_or(())?;
         // Synthetic time advances only through its original test controls.
         // Host correction must not make a frozen VM poll or change its epoch.
         if vm.virtual_clock.is_enabled() {
@@ -97161,6 +97166,7 @@ impl ProcessKernel {
         let Some(update) = vm.clock.prepare_update().map_err(|_| ())? else {
             return Ok(());
         };
+        let vm = Arc::clone(vm);
         self.with_resident_owner(|owner| {
             let prepared = prepare_clock_offset_notifications(owner, &vm, update.offset_change())?;
             let mut deferred = Vec::new();

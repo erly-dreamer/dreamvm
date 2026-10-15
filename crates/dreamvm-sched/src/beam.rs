@@ -4686,7 +4686,7 @@ impl Scheduler {
             let now = u64::try_from(monotonic_ns.max(0) / 1_000_000).unwrap_or(u64::MAX);
             Duration::from_millis(deadline.saturating_sub(now))
         });
-        let clock_work = self.kernel.beam_task_count() != 0
+        let clock_work = self.kernel.has_beam_tasks()
             || !self
                 .env
                 .vm_registries

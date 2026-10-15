@@ -1,27 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "d177fc613439471829255e3dae784eebe0d76e86",
+  "base_source": "0f7700ade4c053563e22d654cc0202c8c9222fa5",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 335,
+  "pending_findings": 332,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "bb784cc3d90a73202993f5897305dca94ef9652277f6356261dc16a94b07581c",
+      "input_sha256": "eb625455d4fc312c913ea5d0d10b3810d6b6e9753b0f534d251c460ff3166d25",
       "findings": [
-        {
-          "id": "F-0196",
-          "title": "Every scheduler turn retains VM registries before the clock decides whether work is due"
-        },
-        {
-          "id": "F-0035",
-          "title": "Idle scheduling counts every BEAM task for an existence question"
-        },
-        {
-          "id": "F-0036",
-          "title": "Pending retry rotation searches its selected prefix twice"
-        },
         {
           "id": "F-0191",
           "title": "Signal drain snapshots the same unlink front twice before consuming it"
@@ -787,9 +775,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0196",
-            "F-0035",
-            "F-0036",
             "F-0191",
             "F-0190",
             "F-0176",
