@@ -39,7 +39,8 @@ and process-terminal contracts. Public behavior lives in the
 
 Fiber typed calls also resolve `global` and `via` under the original process,
 then retain their selected monitored request, borrowed inputs and infinity
-contract. Registry-based Fiber sends still use a transient resolver process.
+contract. Registry-based Fiber sends use the same original-process name
+resolver before their committed send transaction.
 
 Linked lexical Rust functions and supported Rustler normal/dirty callbacks
 execute through existing provider and exact-generation module-load owners.

@@ -706,6 +706,15 @@ fn fiber_call_resolves_under_original_identity_with_borrowed_request_and_infinit
 
 #[test]
 fn vm_close_drops_a_fiber_parked_in_its_registry_on_original_thread() {
+    close_fiber_registry(false);
+}
+
+#[test]
+fn vm_close_drops_a_fiber_parked_in_its_send_registry_on_original_thread() {
+    close_fiber_registry(true);
+}
+
+fn close_fiber_registry(send: bool) {
     struct Witness(
         std::thread::ThreadId,
         std::sync::mpsc::Sender<std::thread::ThreadId>,
@@ -729,14 +738,15 @@ fn vm_close_drops_a_fiber_parked_in_its_registry_on_original_thread() {
                 atom("block_with_witness"),
             )
             .unwrap_or_else(|_| panic!("seal blocking resolver input"));
-            let _ = fiber.call(
-                dest,
-                BorrowedInspect {
-                    values: &values,
-                    local: std::rc::Rc::new(()),
-                },
-                dreamvm_host_runtime::Timeout::infinity(),
-            );
+            let message = BorrowedInspect {
+                values: &values,
+                local: std::rc::Rc::new(()),
+            };
+            if send {
+                let _ = fiber.send(dest, message);
+            } else {
+                let _ = fiber.call(dest, message, dreamvm_host_runtime::Timeout::infinity());
+            }
             panic!("VM close cannot resume the canceled original coroutine");
         }))
         .unwrap();
@@ -761,4 +771,59 @@ fn vm_close_drops_a_fiber_parked_in_its_registry_on_original_thread() {
         received.try_recv(),
         Err(std::sync::mpsc::TryRecvError::Disconnected)
     ));
+}
+
+#[test]
+fn fiber_send_resolves_under_original_identity_with_borrowed_message() {
+    let runtime = runtime();
+    let (done, completed) = std::sync::mpsc::channel();
+    let process = runtime.node().spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+        let thread = std::thread::current().id();
+        let _ = fiber.try_recv::<u8>();
+        let original = fiber.self_pid();
+        let state = fiber.apply(atom("lists"), atom("seq"), vec![
+            OwnedTerm::portable_small(1).unwrap(), OwnedTerm::portable_small(256).unwrap(),
+        ]).unwrap();
+        let _ = fiber.apply(atom("convergence_apply_pdict"), atom("write"), vec![
+            OwnedTerm::portable_atom(atom("caller_state")), state,
+        ]).unwrap();
+        let values = (1..=512).collect::<Vec<u64>>();
+        for module in ["fiber_via_registry", "global"] {
+            fiber.send(original.clone(), atom("before_send")).unwrap();
+            let name = (original.clone(), (atom("resolver_gc_probe"), atom("caller_state")));
+            let dest = if module == "global" {
+                dreamvm_messaging::Dest::global(name).unwrap_or_else(|_| panic!("seal global name"))
+            } else {
+                dreamvm_messaging::Dest::via(atom(module), name).unwrap_or_else(|_| panic!("seal via name"))
+            };
+            fiber.send(dest, BorrowedInspect {
+                values: &values, local: std::rc::Rc::new(()),
+            }).unwrap();
+            assert_eq!(std::thread::current().id(), thread);
+            assert!(matches!(fiber.recv::<Atom>(), Delivery::Info(value) if value == atom("before_send")));
+            let Delivery::Info((tag, caller, retained)) = fiber.recv::<(Atom, Pid, Vec<u64>)>() else {
+                panic!("original resolver mailbox probe");
+            };
+            assert_eq!(tag, atom("resolver_probe"));
+            assert_eq!(caller, original);
+            assert_eq!(retained, (1..=256).collect::<Vec<_>>());
+            let Delivery::Info((tag, message)) = fiber.recv::<(Atom, Vec<u64>)>() else {
+                panic!("committed borrowed message");
+            };
+            assert_eq!(tag, atom("inspect"));
+            assert_eq!(message, values);
+            assert!(fiber.try_recv::<u8>().is_none());
+        }
+        for name in ["invalid_name", "undefined_name"] {
+            let dest = dreamvm_messaging::Dest::via(atom("fiber_via_registry"), atom(name))
+                .unwrap_or_else(|_| panic!("seal refused resolver name"));
+            assert_eq!(fiber.send(dest, &values), Err(dreamvm_messaging::ProcessEffectError::UnroutableDestination));
+            assert_eq!(std::thread::current().id(), thread);
+        }
+        fiber.send(original.clone(), 42_u64).unwrap();
+        assert!(matches!(fiber.recv::<u64>(), Delivery::Info(42)));
+        done.send(original).unwrap();
+        Ok(())
+    })).unwrap();
+    assert_eq!(completed.recv_timeout(TIMEOUT).unwrap(), *process.pid());
 }

@@ -689,12 +689,21 @@ impl<'y> Fiber<'y> {
     }
 
     /// Send one selected destination-owned message through the common
-    /// scheduler send transaction.
+    /// scheduler send transaction. Successful return acknowledges message
+    /// publication, rather than recipient processing.
+    ///
+    /// `global` and `via` run their name resolver under this fiber's pid,
+    /// dictionary and mailbox. The sealed message stays on the coroutine
+    /// across resolution, so it may borrow local, non-Send Rust values.
+    /// Direct destinations also work in a native-only VM.
     ///
     /// # Errors
     ///
-    /// Returns an encoding refusal or the scheduler routing failure for the
-    /// destination.
+    /// Returns `EncodingUnavailable` when message or name admission fails,
+    /// `ProcessGone` when resolution loses the original process, or
+    /// `UnroutableDestination` when resolution raises, returns no pid, or
+    /// is unavailable in a native-only VM. Other scheduler routing failures
+    /// retain their existing typed errors.
     pub fn send<T: Encode>(
         &mut self,
         dest: impl IntoDest,

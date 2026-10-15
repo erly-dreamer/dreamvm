@@ -50,7 +50,7 @@ pub enum ProcessEffectError {
     RemoteUnsupported,
     /// This runtime does not provide OS-signal delivery to native processes.
     SignalUnsupported,
-    /// The destination needs a BEAM callback that process homes cannot run yet.
+    /// The destination cannot be resolved or supported by this operation.
     UnroutableDestination,
     /// The VM stopped before applying the queued effect.
     VmStopped,
@@ -79,7 +79,7 @@ impl std::fmt::Display for ProcessEffectError {
                 f.write_str("this runtime does not provide native OS-signal delivery")
             }
             Self::UnroutableDestination => {
-                f.write_str("destination requires a BEAM resolver callback")
+                f.write_str("destination cannot be resolved for this operation")
             }
             Self::VmStopped => f.write_str("the VM stopped before applying the effect"),
             Self::EncodingUnavailable => {

@@ -201,12 +201,16 @@ non-pid result is the existing `noproc` failure. Direct calls retain their
 native-only route and borrowed, thread-affine Encode inputs. Native-only
 registry resolution remains unroutable because it has no BEAM engine.
 
-For `send`, registry resolution still runs in a transient BEAM process. The
-source fiber builds the name and message under its complete root inventory.
-The child imports the canonical name while the one-shot route retains the
-message. Exiting the fiber retires that route and child; a late callback
-cannot publish the retained message or resume the body. Reconciling this send
-boundary with the original process is separate from the call consumer.
+`send` shares the original-process name resolver. Its sealed message stays
+on the coroutine until a pid result enters the existing committed send
+transaction. The resolver therefore observes the original pid, dictionary and
+unread mailbox while borrowed, non-Send message inputs remain valid across
+GC. Successful return acknowledges publication, not recipient processing.
+Resolver exceptions and non-pid results preserve `UnroutableDestination`;
+closed resolution returns `ProcessGone`, and resource or encoding admission
+returns `EncodingUnavailable`. Native-only registry resolution remains
+unroutable, while direct sends retain their existing route. The superseded
+resolver child, message payload and result-route authority are deleted.
 
 `eval` runs the MFA in a transient BEAM process and parks the fiber until it
 returns, raises, or reaches its deadline. Raised exceptions retain their class,

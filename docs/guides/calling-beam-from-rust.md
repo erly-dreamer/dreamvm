@@ -131,8 +131,10 @@ its helpers.
 `Fiber::call` uses the original process for `global` and `via` resolution too,
 then sends its monitored request directly. It accepts borrowed request values
 and `Timeout::infinity`; direct calls also work in a native-only VM. Registry
-exceptions return `FiberCallError::Resolve`. Registry-based `Fiber::send`
-currently executes its resolver in a separate process.
+exceptions return `FiberCallError::Resolve`. `Fiber::send` uses the same
+original-process resolver and accepts borrowed message inputs. It returns
+after message publication, without waiting for recipient processing.
+Resolver exceptions and absent targets return `UnroutableDestination`.
 
 The [calling-beam example](../../examples/calling-beam/) includes the complete
 `GetCount` request and service.

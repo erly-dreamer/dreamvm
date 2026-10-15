@@ -273,8 +273,12 @@ async process.
 `global` and `via` resolve with that same pid, dictionary and mailbox. The
 request may borrow local Rust values; it is sealed before parking. Use
 `Timeout::infinity()` for an unbounded reply wait. Direct destinations work in
-native-only VMs too. Registry-based `fiber.send` currently runs its resolver
-in a separate process.
+native-only VMs too. `fiber.send` resolves registry names under the same
+original process before publishing its sealed message. Successful return
+acknowledges publication, not recipient processing. Resolver exceptions or
+non-pid results return `UnroutableDestination`; a closed process returns
+`ProcessGone`, and encoding or resource admission returns
+`EncodingUnavailable`. Direct sends also work in native-only VMs.
 
 Use `fiber.apply(module, function, owned_arguments)` to enter an exported
 BEAM function under the fiber's pid, mailbox, dictionary and group leader.

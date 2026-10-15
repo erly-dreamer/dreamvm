@@ -931,10 +931,6 @@ pub(crate) enum ApplyResultRoute {
         /// Bounded selected result state and exact reply ownership.
         pending: SelectedNativeApplyResult,
     },
-    /// Fiber `global` / `via` destination resolution. The transient applier
-    /// runs the registry's `whereis_name/1`; this payload retains the original
-    /// operation until its pid result is available.
-    FiberResolver(Box<FiberResolverPayload>),
     /// Crash-isolated MFA evaluation requested by a scheduler fiber.
     FiberEval {
         /// The fiber whose parked coroutine receives the outcome.
@@ -1106,23 +1102,6 @@ pub(crate) enum PendingHostApply {
 
         values: Vec<OwnedTerm>,
         route: ApplyResultRoute,
-    },
-}
-
-/// A fiber operation waiting for a BEAM destination resolver callback.
-pub struct FiberResolverPayload {
-    /// The fiber whose trap must be resumed.
-    pub fiber: DreamPid,
-    /// The send to continue after resolution.
-    pub operation: FiberResolvedOperation,
-}
-
-/// Continuation carried across a fiber's `whereis_name/1` callback.
-pub enum FiberResolvedOperation {
-    /// Route one fire-and-forget message to the resolved pid.
-    Send {
-        /// Canonical message owner retained across selected callback slots.
-        msg: dreamvm_term::OwnedTerm,
     },
 }
 

@@ -625,13 +625,8 @@ pub enum FiberPark {
         /// as monitor setup.
         server: FiberCallTarget,
     },
-    /// A transient BEAM process is running `whereis_name/1` for this fiber.
-    /// The apply-result route owns the pending send or call continuation and
-    /// publishes the fiber trap when the callback exits.
-    ResolverPending {
-        /// The transient runner, once the target has been resolved and spawned.
-        runner: Option<Pid>,
-    },
+    /// Name preparation or same-pid destination resolution parks this fiber.
+    ResolverPending,
     /// A transient BEAM process is evaluating an MFA for this fiber.
     EvalPending {
         /// The transient runner, once the target has been resolved and spawned.
@@ -773,9 +768,7 @@ impl FiberPark {
                 let _: &DreamRef = reply_ref;
                 let _: &FiberCallTarget = server;
             }
-            Self::ResolverPending { runner } => {
-                let _: &Option<Pid> = runner;
-            }
+            Self::ResolverPending => {}
             Self::EvalPending {
                 runner,
                 deadline_ms,

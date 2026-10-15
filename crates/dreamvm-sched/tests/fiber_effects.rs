@@ -139,7 +139,7 @@ fn unavailable_via_dest() -> Dest {
 fn blocking_via_dest() -> Dest {
     Dest::via(
         erly_symbols::Atom::known("fiber_via_registry"),
-        erly_symbols::Atom::known("block_forever"),
+        erly_symbols::Atom::known("block_with_witness"),
     )
     .unwrap_or_else(|_| panic!("the selected blocking name has a bounded encode recipe"))
 }
@@ -1088,7 +1088,7 @@ fn fiber_resolver_failure_returns_the_purpose_error_once() {
 
 #[test]
 
-fn exiting_a_fiber_cancels_its_real_resolver_runner() {
+fn exiting_a_fiber_cancels_its_original_resolver() {
     let (mut sched, _sibling_mod) = build_fiber_sched();
     let resumed = Arc::new(AtomicBool::new(false));
     let resumed_in_body = Arc::clone(&resumed);
@@ -1104,24 +1104,18 @@ fn exiting_a_fiber_cancels_its_real_resolver_runner() {
         .expect("stack alloc"),
     );
 
-    let runner = (0..40_000)
+    (0..40_000)
         .find_map(|_| {
             let _ = sched.run_one();
-            sched
-                .test_with_resident(&fiber, |process| match process.fiber_park() {
-                    Some(FiberPark::ResolverPending {
-                        runner: Some(runner),
-                    }) => Some(runner.clone()),
-                    _ => None,
-                })
-                .flatten()
+            sched.test_with_resident(&fiber, |process| {
+                process.status == ProcessStatus::Waiting && process.inbox.message_len() == 1
+            }).filter(|waiting| *waiting)
         })
-        .expect("the real resolver child is published behind the fiber park");
+        .expect("the original resolver reaches receive with its own witness mail");
 
     sched.terminate_process(&fiber, ExitReason::Kill);
-    // Owner and child cleanup commit through retained terminal services.
     for _ in 0..40_000 {
-        if !sched.test_contains_resident(&fiber) && !sched.test_contains_resident(&runner) {
+        if !sched.test_contains_resident(&fiber) {
             break;
         }
         if matches!(sched.run_one(), RunResult::Drained) {
@@ -1130,11 +1124,7 @@ fn exiting_a_fiber_cancels_its_real_resolver_runner() {
     }
     assert!(
         !sched.test_contains_resident(&fiber),
-        "the exact owner physically retires"
-    );
-    assert!(
-        !sched.test_contains_resident(&runner),
-        "a resolver child must not outlive its fiber"
+        "the original resolver and coroutine physically retire together"
     );
     assert!(
         !resumed.load(Ordering::Acquire),
