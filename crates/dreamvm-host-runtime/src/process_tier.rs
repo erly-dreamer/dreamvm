@@ -5029,37 +5029,6 @@ pub(crate) fn prepare_fiber(
     Ok(fiber)
 }
 
-#[cfg(test)]
-mod external_scope_retirement_tests {
-    use super::*;
-
-    #[test]
-    fn unpublished_scope_result_retires_under_containment() {
-        struct Value(Arc<std::sync::atomic::AtomicUsize>);
-        impl Drop for Value {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                panic!("unpublished scope result retirement");
-            }
-        }
-        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (sender, mut receiver) = tokio::sync::oneshot::channel();
-        let completion = ExternalScopeCompletion {
-            mailbox: Some(Arc::new(NativeMailbox::default())),
-            source: None,
-            sender: Some(sender),
-            future: Some(crate::supervise::AccountedFuture::new(
-                std::future::pending::<()>(),
-                None,
-            )),
-            outcome: Some(Ok(Value(Arc::clone(&drops)))),
-        };
-        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| drop(completion))).is_ok());
-        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
-        assert!(matches!(receiver.try_recv(), Ok(Some(Err(_)))));
-    }
-}
-
 impl dreamvm_nif::imports::PrepareProcessImportHost for AsyncCtx {
     fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
         &mut self,
@@ -5120,5 +5089,36 @@ impl dreamvm_nif::imports::BlockingProcessImportHost for ThreadCtx {
             true,
         )
         .map_err(|failure| process_import_failure(failure, registration))
+    }
+}
+
+#[cfg(test)]
+mod external_scope_retirement_tests {
+    use super::*;
+
+    #[test]
+    fn unpublished_scope_result_retires_under_containment() {
+        struct Value(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for Value {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                panic!("unpublished scope result retirement");
+            }
+        }
+        let drops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (sender, mut receiver) = tokio::sync::oneshot::channel();
+        let completion = ExternalScopeCompletion {
+            mailbox: Some(Arc::new(NativeMailbox::default())),
+            source: None,
+            sender: Some(sender),
+            future: Some(crate::supervise::AccountedFuture::new(
+                std::future::pending::<()>(),
+                None,
+            )),
+            outcome: Some(Ok(Value(Arc::clone(&drops)))),
+        };
+        assert!(std::panic::catch_unwind(AssertUnwindSafe(|| drop(completion))).is_ok());
+        assert_eq!(drops.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert!(matches!(receiver.try_recv(), Ok(Some(Err(_)))));
     }
 }
