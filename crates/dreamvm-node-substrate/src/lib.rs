@@ -1327,7 +1327,7 @@ impl NodeSubstrate for DreamSubstrateTx {
     }
 
     fn exit(&mut self, to: Pid, reason: EtfTerm) -> Result<(), Self::Error> {
-        let dream_to = self.import_source_erased_pid(to.clone());
+        let dream_to = self.import_source_erased_pid(to);
         let control = self
             .controlled_exits
             .lock()
