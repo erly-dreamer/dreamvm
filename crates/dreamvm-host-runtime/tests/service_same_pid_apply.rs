@@ -976,3 +976,150 @@ fn init_timeout_retires_active_child_and_borrowed_future_once() {
 fn vm_close_retires_active_init_child_without_publishing_ready() {
     initializing_child_terminal(true);
 }
+
+struct SupervisedStartupMetadata {
+    pid: Pid,
+    group_leader: Pid,
+    ancestors: Term,
+    initial_call: Term,
+    process_initial_call: Term,
+}
+
+#[test]
+fn supervised_service_inherits_startup_metadata_before_nested_execution() {
+    let runtime = runtime_with_modules(&["convergence_apply_identity"], &["erlang"]);
+    let node = runtime.node().clone();
+    let (observed, mut observations) = tokio::sync::mpsc::unbounded_channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    let gate = Arc::new(std::sync::Mutex::new(Some(released)));
+    let service = ServiceSpec::typed_async(move |context| {
+        let observed = observed.clone();
+        let released = gate.lock().unwrap().take();
+        Box::pin(async move {
+            let pid = context.self_pid().clone();
+            let group_leader = decode_owned(
+                context
+                    .apply(
+                        atom("convergence_apply_identity"),
+                        atom("target_gl"),
+                        vec![],
+                    )
+                    .await
+                    .unwrap(),
+            );
+            let ancestors = dreamvm_etf::owned_to_etf(
+                context
+                    .apply(
+                        atom("erlang"),
+                        atom("get"),
+                        vec![OwnedTerm::portable_atom(atom("$ancestors"))],
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let initial_call = dreamvm_etf::owned_to_etf(
+                context
+                    .apply(
+                        atom("erlang"),
+                        atom("get"),
+                        vec![OwnedTerm::portable_atom(atom("$initial_call"))],
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            let actual_pid = context
+                .apply(
+                    atom("convergence_apply_identity"),
+                    atom("target_self"),
+                    vec![],
+                )
+                .await
+                .unwrap();
+            let process_initial_call = dreamvm_etf::owned_to_etf(
+                context
+                    .apply(
+                        atom("erlang"),
+                        atom("process_info"),
+                        vec![actual_pid, OwnedTerm::portable_atom(atom("initial_call"))],
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            observed
+                .send(SupervisedStartupMetadata {
+                    pid,
+                    group_leader,
+                    ancestors,
+                    initial_call,
+                    process_initial_call,
+                })
+                .unwrap();
+            if let Some(released) = released {
+                released.await.unwrap();
+            }
+            TypedService { calls: 0 }
+        })
+    })
+    .registered(atom("supervised_policy"));
+    let specification = dreamvm_host_runtime::SupervisorSpec::new()
+        .named(atom("policy_supervisor"))
+        .child(dreamvm_host_runtime::Child::service(
+            atom("policy"),
+            service,
+        ));
+    let executor = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (supervisor, metadata) = executor.block_on(async {
+        let start = node.spawn_supervisor(specification);
+        tokio::pin!(start);
+        let metadata = tokio::time::timeout(TIMEOUT, async {
+            tokio::select! {
+                metadata = observations.recv() => metadata.unwrap(),
+                result = &mut start => panic!("tree acknowledged before the borrowed initializer completed: {result:?}"),
+            }
+        }).await.unwrap();
+        assert!(futures_util::poll!(start.as_mut()).is_pending(), "initialization acknowledgment must remain gated");
+        release.send(()).unwrap();
+        let supervisor = tokio::time::timeout(TIMEOUT, start).await.unwrap().unwrap();
+        (supervisor, metadata)
+    });
+    assert_eq!(
+        metadata.group_leader,
+        *supervisor.pid(),
+        "observed startup metadata: ancestors={:?}, initial_call={:?}, process_initial_call={:?}",
+        metadata.ancestors,
+        metadata.initial_call,
+        metadata.process_initial_call
+    );
+    assert_eq!(
+        metadata.ancestors,
+        Term::List {
+            elements: vec![Term::Atom(atom("policy_supervisor"))],
+            tail: Box::new(Term::Nil)
+        }
+    );
+    let native_initial = Term::Tuple(vec![
+        Term::Atom(atom("dreamvm_native")),
+        Term::Atom(atom("gen_server")),
+        Term::SmallInteger(0),
+    ]);
+    assert_eq!(metadata.initial_call, native_initial);
+    assert_eq!(
+        metadata.process_initial_call,
+        Term::Tuple(vec![Term::Atom(atom("initial_call")), native_initial])
+    );
+    let children = supervisor.children_blocking().unwrap();
+    assert!(
+        matches!(&children[0].status, dreamvm_host_runtime::SupervisorChildStatus::Running(service) if service.pid() == &metadata.pid)
+    );
+    assert_eq!(
+        node.call_blocking(atom("supervised_policy"), ApplySelf, TIMEOUT)
+            .unwrap(),
+        metadata.pid
+    );
+}
