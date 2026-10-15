@@ -2097,6 +2097,25 @@ impl dreamvm_host_runtime::raw_gen_server::GenServer for RawImportRetirement {
     ) -> dreamvm_host_runtime::raw_gen_server::Action<Self::State> {
         dreamvm_host_runtime::raw_gen_server::Action::Continue { state }
     }
+    fn handle_sys(
+        mut state: Self::State,
+        message: dreamvm_host_runtime::raw_gen_server::SystemMessage,
+        context: &mut dreamvm_host_runtime::raw_gen_server::Context<'_>,
+    ) -> dreamvm_host_runtime::raw_gen_server::SysReply<Self::State> {
+        assert!(matches!(
+            message,
+            dreamvm_host_runtime::raw_gen_server::SystemMessage::GetState
+        ));
+        state.callbacks += 1;
+        assert!(
+            raw_faulted_import::write_prepare(context, RawImportArgument, RawImportArgument)
+                .is_err()
+        );
+        dreamvm_host_runtime::raw_gen_server::SysReply::Reply {
+            reply_term: Term::SmallInteger(0),
+            state,
+        }
+    }
     fn terminate(
         reason: Term,
         state: Self::State,
@@ -2154,4 +2173,66 @@ fn raw_generated_import_failure_suppresses_initial_reply_and_action() {
         assert_eq!(RAW_IMPORT_STATES.swap(0, Ordering::SeqCst), 1);
         assert_eq!(RAW_IMPORT_TERMINATIONS.swap(0, Ordering::SeqCst), 1);
     }
+}
+
+#[test]
+fn raw_generated_import_failure_suppresses_custom_sys_reply() {
+    use std::sync::atomic::Ordering;
+    let runtime = runtime_with_modules(&["convergence_apply_pdict"], &[]);
+    let service = runtime
+        .node()
+        .spawn_service_blocking(ServiceSpec::gen_server::<RawImportRetirement>(Term::Nil))
+        .unwrap();
+    let target = service.pid().clone();
+    let (done, completed) = std::sync::mpsc::channel();
+    let _peer = runtime
+        .node()
+        .spawn_process_blocking(dreamvm_host_runtime::ProcessSpec::thread(
+            move |mut peer| {
+                let monitor = peer.monitor(target.clone()).unwrap();
+                peer.send(
+                    target.clone(),
+                    (
+                        atom("system"),
+                        (peer.self_pid(), monitor.as_ref().clone()),
+                        atom("get_state"),
+                    ),
+                )
+                .unwrap();
+                let received = peer.recv_timeout::<u64>(TIMEOUT).unwrap();
+                let dreamvm_messaging::Delivery::Down {
+                    mref,
+                    object,
+                    reason,
+                } = received
+                else {
+                    panic!("source-terminal sys hook must not publish a reply: {received:?}");
+                };
+                assert_eq!(mref, *monitor.as_ref());
+                assert_eq!(object, dreamvm_messaging::DownObject::Pid(target));
+                assert_eq!(decode_owned::<Atom>(reason), atom("system_limit"));
+                assert!(
+                    matches!(
+                        peer.probe::<u64>(),
+                        Err(dreamvm_host_runtime::TryRecvError::Empty)
+                    ),
+                    "a late custom sys reply survived the original terminal"
+                );
+                done.send(()).unwrap();
+                Ok(())
+            },
+        ))
+        .unwrap();
+    completed.recv_timeout(TIMEOUT).unwrap();
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while RAW_IMPORT_STATES.load(Ordering::SeqCst) == 0 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "original raw state did not retire"
+        );
+        std::thread::yield_now();
+    }
+    assert_eq!(RAW_IMPORT_SOURCES.swap(0, Ordering::SeqCst), 2);
+    assert_eq!(RAW_IMPORT_STATES.swap(0, Ordering::SeqCst), 1);
+    assert_eq!(RAW_IMPORT_TERMINATIONS.swap(0, Ordering::SeqCst), 1);
 }
