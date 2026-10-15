@@ -1106,3 +1106,80 @@ failure(Operation, Target, Options) ->
 "#,
     );
 }
+
+/// Exercise the original Port link cohort in both signal directions, including
+/// an unlinked controlling owner that dies before another process closes it.
+#[test]
+fn port_link_cohort_and_unlinked_owner_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: port link lifecycle requires mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "port-link-cohort",
+        r#"#!/usr/bin/env escript
+%%! -noshell
+main(_) ->
+    process_flag(trap_exit, true),
+    io:format("cohort=~p~n", [result(fun cohort/0)]),
+    io:format("orphan=~p~n", [result(fun orphan/0)]).
+result(F) -> try F() catch Class:Reason -> {Class, Reason} end.
+open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
+cohort() ->
+    P = open(),
+    true = link(P),
+    true = unlink(P),
+    {links, []} = erlang:port_info(P, links),
+    true = link(P),
+    true = link(P),
+    Parent = self(),
+    {Peer, PeerRef} = spawn_monitor(fun() ->
+        process_flag(trap_exit, true),
+        true = link(P),
+        Parent ! {linked, self()},
+        receive {'EXIT', P, {port_failure, 17}} -> Parent ! {fanout, self()} end
+    end),
+    receive {linked, Peer} -> ok after 2000 -> error(link_timeout) end,
+    {links, Links} = erlang:port_info(P, links),
+    true = lists:sort(Links) =:= lists:sort([self(), Peer]),
+    true = exit(P, {port_failure, 17}),
+    receive {'EXIT', P, {port_failure, 17}} -> ok after 2000 -> error(owner_exit_timeout) end,
+    receive {fanout, Peer} -> ok after 2000 -> error(fanout_timeout) end,
+    receive {'DOWN', PeerRef, process, Peer, normal} -> ok after 2000 -> error(peer_timeout) end,
+    undefined = erlang:port_info(P),
+    Q = open(),
+    {Other, OtherRef} = spawn_monitor(fun() ->
+        true = link(Q),
+        Parent ! {linked, self()},
+        receive fail -> exit(linked_process_failed) end
+    end),
+    receive {linked, Other} -> ok after 2000 -> error(reverse_link_timeout) end,
+    PortRef = monitor(port, Q),
+    Other ! fail,
+    receive {'DOWN', OtherRef, process, Other, linked_process_failed} -> ok after 2000 -> error(other_timeout) end,
+    receive {'DOWN', PortRef, port, Q, linked_process_failed} -> ok after 2000 -> error(reverse_down_timeout) end,
+    receive {'EXIT', Q, linked_process_failed} -> ok after 2000 -> error(reverse_exit_timeout) end,
+    undefined = erlang:port_info(Q),
+    true.
+orphan() ->
+    Parent = self(),
+    {Owner, OwnerRef} = spawn_monitor(fun() ->
+        P = open(),
+        true = unlink(P),
+        Parent ! {unlinked, self(), P},
+        receive finish -> exit(owner_finished) end
+    end),
+    P = receive {unlinked, Owner, Port} -> Port after 2000 -> error(birth_timeout) end,
+    Ref = monitor(port, P),
+    Owner ! finish,
+    receive {'DOWN', OwnerRef, process, Owner, owner_finished} -> ok after 2000 -> error(owner_timeout) end,
+    {connected, Owner} = erlang:port_info(P, connected),
+    {links, []} = erlang:port_info(P, links),
+    true = exit(P, orphan_cleanup),
+    receive {'DOWN', Ref, port, P, orphan_cleanup} -> ok after 2000 -> error(cleanup_timeout) end,
+    undefined = erlang:port_info(P),
+    true.
+"#,
+    );
+}
