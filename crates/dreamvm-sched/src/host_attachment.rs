@@ -2168,10 +2168,10 @@ impl HostAttachmentStore {
             let HostAttachmentPhase::Active(host) = &mut entry.phase else {
                 continue;
             };
-            let host_pid = entry.pid.clone();
+            let host_pid = &entry.pid;
             if let Some(trace) = entry.pending_receive_trace.take() {
                 let SelectedHostServiceOutcome::Settle(settled) =
-                    service(&host_pid, SelectedHostServiceWork::Settle(trace))
+                    service(host_pid, SelectedHostServiceWork::Settle(trace))
                 else {
                     panic!("a selected settlement service returns a settlement outcome")
                 };
@@ -2179,7 +2179,7 @@ impl HostAttachmentStore {
                     Ok(()) => {
                         progressed = true;
                         if std::mem::take(&mut entry.pending_exit) {
-                            fatal_exits.push((host_pid, SelectedHostDriveExit::OwnerExitReady));
+                            fatal_exits.push((host_pid.clone(), SelectedHostDriveExit::OwnerExitReady));
                         }
                     }
                     Err(trace) => {
@@ -2196,7 +2196,7 @@ impl HostAttachmentStore {
             dreamvm_resources::async_bif::set_current_pid(host_pid.clone());
             let started = Instant::now();
             let SelectedHostServiceOutcome::Drive(outcome) =
-                service(&host_pid, SelectedHostServiceWork::Drive(host.as_mut()))
+                service(host_pid, SelectedHostServiceWork::Drive(host.as_mut()))
             else {
                 panic!("a selected host drive service returns a drive outcome")
             };
@@ -2242,7 +2242,7 @@ impl HostAttachmentStore {
                 }
                 SelectedRustProcessDriveStop::Fatal(reason) => {
                     assert!(receive_trace.is_none());
-                    fatal_exits.push((host_pid, SelectedHostDriveExit::RustFatal(reason)));
+                    fatal_exits.push((host_pid.clone(), SelectedHostDriveExit::RustFatal(reason)));
                 }
             }
         }
