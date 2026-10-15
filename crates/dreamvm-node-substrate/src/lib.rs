@@ -763,6 +763,14 @@ impl DreamSubstrateTx {
             .expect("a trusted source-erased substrate pid must satisfy DREAM identity bounds")
     }
 
+    /// Classify a source-erased PID once while retaining its local provenance.
+    fn classify_local_pid(&self, pid: &Pid) -> Option<DreamPid> {
+        self.identity_domain
+            .classify_pid(pid.clone(), None)
+            .ok()
+            .filter(|pid| pid.local_parts(&self.identity_domain).is_some())
+    }
+
     /// Reconstitute a reference returned through the source-erased erly seam.
     fn import_source_erased_ref(&self, reference: Ref) -> DreamRef {
         self.identity_domain.classify_ref(reference, None).expect(
@@ -835,10 +843,9 @@ impl DreamSubstrateTx {
         target: erly_symbols::Pid,
         message: T,
     ) -> Result<(), SelectedHostSendSource> {
-        let dest = if self.is_local_pid(&target) {
-            SendDest::LocalPid(self.import_source_erased_pid(target))
-        } else {
-            SendDest::RemotePid(DreamPid::external(target))
+        let dest = match self.classify_local_pid(&target) {
+            Some(pid) => SendDest::LocalPid(pid),
+            None => SendDest::RemotePid(DreamPid::external(target)),
         };
         let source = SelectedHostSendSource::from_typed(message);
         self.tx.send_host_source(self.send_from(), dest, source)
@@ -863,12 +870,10 @@ impl DreamSubstrateTx {
                     SendDest::AliasRef { alias_ref }
                 }
             }
-            GenCallTag::Mref(_) if self.is_local_pid(&envelope.from_pid) => {
-                SendDest::LocalPid(self.import_source_erased_pid(envelope.from_pid.clone()))
-            }
-            GenCallTag::Mref(_) => {
-                SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone()))
-            }
+            GenCallTag::Mref(_) => match self.classify_local_pid(&envelope.from_pid) {
+                Some(pid) => SendDest::LocalPid(pid),
+                None => SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone())),
+            },
         };
         let source = SelectedHostSendSource::from_typed(reply);
         self.tx.send_host_source(self.send_from(), dest, source)
@@ -1415,9 +1420,7 @@ impl NodeSubstrate for DreamSubstrateTx {
         // `erly_substrate::Tx` source-erases identity authority. Re-enter
         // through the domain classifier so current-node bounds and marker
         // rules stay centralized rather than comparing visible wire fields.
-        self.identity_domain
-            .classify_pid(pid.clone(), None)
-            .is_ok_and(|pid| pid.local_parts(&self.identity_domain).is_some())
+        self.classify_local_pid(pid).is_some()
     }
 
     fn reply_gen_call(
@@ -1440,12 +1443,10 @@ impl NodeSubstrate for DreamSubstrateTx {
                         SendDest::AliasRef { alias_ref }
                     }
                 }
-                GenCallTag::Mref(_) if self.is_local_pid(&envelope.from_pid) => {
-                    SendDest::LocalPid(self.import_source_erased_pid(envelope.from_pid.clone()))
-                }
-                GenCallTag::Mref(_) => {
-                    SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone()))
-                }
+                GenCallTag::Mref(_) => match self.classify_local_pid(&envelope.from_pid) {
+                    Some(pid) => SendDest::LocalPid(pid),
+                    None => SendDest::RemotePid(DreamPid::external(envelope.from_pid.clone())),
+                },
             };
             self.push_selected_send(dest, &message)
         }
