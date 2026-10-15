@@ -664,6 +664,9 @@ Choose the hash by purpose. `term.hash_phash2()` is the portable
 Rustler resources participate through their minted magic-reference identity,
 the same term family ERTS hashes; no resource allocation address becomes a
 portable value.
+Native records decoded from ETF retain repeated field names and every value
+occurrence. Their `phash2` value follows OTP's VM atom-index order, so record
+hashes can depend on the order in which field atoms entered that VM.
 `term.hash_internal(salt)` and Rust's `Hash` implementation are VM-local hash
 table inputs; their numeric values may change between DREAM, ERTS, or runtime
 versions and must not be persisted. Raw `Term::get_erl_type()` is not part of
