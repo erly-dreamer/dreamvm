@@ -2383,7 +2383,8 @@ impl SelectedEtfContinuation {
                 // rejecting valid, compact lists at an unrelated node count.
                 let limits = dreamvm_etf::SelectedEtfTermBuildLimits::new(
                     self.decode.max_term_size,
-                    self.decode.max_term_size,
+                    // Latin-1 atom text can use two UTF-8 bytes per wire byte.
+                    self.decode.max_term_size.saturating_mul(2),
                 );
                 let decode_limits = dreamvm_etf::DecodeLimits {
                     max_depth: self.decode.max_term_depth,

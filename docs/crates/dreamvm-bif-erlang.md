@@ -1618,8 +1618,10 @@ worklist. It checks an external fun before its captured environment and visits
 tuple, list, map, and record children in the same short-circuit order as the
 recursive definition, without consuming native stack per nesting level. Direct
 BIF and NIF decoding has no default size or depth policy ceiling. The ordinary
-BIF's semantic term and scalar envelopes follow its selected byte bound, with
-checked arithmetic, bounded work and fallible storage unchanged. Real plain
+BIF's semantic term envelope follows its selected byte bound; its scalar
+allowance includes the twofold Latin-1 atom to UTF-8 expansion. The original
+encoded or declared-inflated limit remains exact, with checked arithmetic,
+bounded work and fallible storage unchanged. Real plain
 and compressed inputs beyond the former size cap preserve exact binary bytes
 and safe/used behavior. `erlang:binary_to_term/2` can select an explicit
 `{max_term_depth, N}` or `{max_term_size, M}` bound *only* on a VM constructed
