@@ -4614,8 +4614,16 @@ that Port's original input and retained postlease cursor; it does not require a
 local backing row. Active schedule and GC preparation retains the same admitted
 cohort on the existing event until the resident loan ends. No published prefix
 is rebuilt on retry. This does not extend the trace-delivered cutoff. Foreign
-Port destinations for name-registry and preclose exit events remain unqualified;
-those separate producers still use local backing checks.
+Port destinations for name-registry events remain unqualified; that separate
+producer still uses local backing checks.
+
+Preclose process-exit tracing qualifies the committed Port Home and retains
+foreign-home frames in the original prepared terminal. Local batch admission
+and bounded encoding complete before ordered publication. A refused enqueue
+retains its exact source; an accepted frame waits for its original driver
+receipt before the terminal cursor advances. Physical close, linked exits and
+monitor DOWN publication therefore follow trace settlement, preserving the
+original PID and exit reason. This does not extend the trace-delivered cutoff.
 
 Scheduler context trace delivery uses the existing source-free system-event
 FIFO. Prepared profile cohorts retain builtin and module routes in their original
