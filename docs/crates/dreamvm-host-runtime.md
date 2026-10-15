@@ -9,10 +9,12 @@ introduced. Nested linked Rust/BEAM execution retains this service identity
 through normal completion and propagated error; ordinary supervisor restart
 creates the replacement and runs its initializer before readiness.
 A real OTP application can own that supervisor and compiled Rust child
-through the existing application controller. Its uncaught nested BEAM error
+through the existing application controller. Its uncaught nested BEAM exception
 retains the original structured logger identity and stack, and application
 stop retires service state before VM shutdown. Reporting remains owned by the
 scheduler's existing uncaught completion, not a service-side logging task.
+Abnormal BEAM exit exceptions preserve that report, while proc_lib's normal
+and shutdown exclusions remain quiet.
 
 Async and admitted thread homes share one receive intent/completion endpoint.
 Unread mail stays under the resident inbox authority. Receive, cancellation and

@@ -157,7 +157,10 @@ supervisor and its Rust service through start, nested failure, replacement and
 application stop. The original uncaught report owner publishes the native
 proc_lib diagnostic core with actual startup metadata and original BEAM stack;
 the existing logger handler and supervisor report remain independently
-observable. Full neighbour crash-report snapshots and broader application
+observable. The same actual application now distinguishes abnormal BEAM
+exit reporting from proc_lib's normal and shutdown exclusions, with original
+monitor reasons and pre-VM retirement. Dedicated uncaught-throw and forced-
+signal report controls, full neighbour snapshots and broader application
 lifecycle controls remain open.
 
 ### Caller-owned calls and registry resolution

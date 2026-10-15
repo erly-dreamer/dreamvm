@@ -162,8 +162,8 @@ an error propagated out of the service's apply terminates that service with
 its ordinary reason. The supervisor then applies its configured restart rule.
 The replacement initializes afresh before the registered service is ready.
 
-An uncaught BEAM error also reaches the configured OTP logger as a structured
-crash event. A logger handler can match its original identity and diagnostic
+An uncaught BEAM exception also reaches the configured OTP logger as a
+structured crash event. A logger handler can match its original identity and diagnostic
 fields:
 
 ```erlang
@@ -178,6 +178,11 @@ BEAM stack through nested linked Rust callbacks. Native reports collect this
 process's diagnostic core; the neighbour report list is empty. OTP's logger
 continues to own filtering, handler dispatch and formatting, and the supervisor
 publishes its ordinary child-termination report separately.
+
+`exit(normal)`, `exit(shutdown)` and `exit({shutdown, Detail})` omit this
+crash event. Their original monitor/link reasons and the supervisor's restart
+policy still apply. An external kill follows the signal terminal path rather
+than entering this exception-report producer.
 
 An OTP application that owns the supervisor also owns these Rust children.
 Stopping the application shuts down its services and retires their state

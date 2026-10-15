@@ -6443,11 +6443,15 @@ accepted arrival publication is never replayed.
 Restored Rust homes and deferred hosted-exit fences retain this completion
 through original scheduler cleanup; neither kernel close nor an ignored
 completion tuple may discard its logger post-effect. An original Rust home's
-uncaught BEAM error snapshots its actual dictionary metadata under the current
+uncaught BEAM exception snapshots its actual dictionary metadata under the current
 complete heap lease and stages the native proc_lib diagnostic core through the
 same recipe/message owner. Ordinary BEAM formatting and caught-result routing
-are unchanged. Native reports do not collect neighbour process snapshots.
-
+are unchanged. Native exit selection follows pinned proc_lib's normal,
+shutdown and two-field shutdown-tuple exclusions. A bounded diagnostic cursor
+visits only the root and first tuple tag, with fixed scratch and no Detail
+traversal. Suppressed native exits prepare no report. Generic BEAM retains its
+Error-or-Throw gate; signal/kill terminals retain their separate existing
+completion. Native reports do not collect neighbour process snapshots.
 
 Ordinary binary matching joins the existing withdrawn-slot construction path.
 The kernel lends its original term scope and State term lease to the original

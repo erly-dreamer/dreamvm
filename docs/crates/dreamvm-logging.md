@@ -46,15 +46,19 @@ and its group leader in `gl` without retaining Process or Store authority. A
 captured logger pid is revalidated at delivery, with OTP's registered `logger`
 fallback if that pid has gone stale.
 
-An uncaught BEAM error from an original Rust process home uses the same
+An uncaught BEAM exception from an original Rust process home uses the same
 prepared report owner and post-close destination path. Its four-element
 `logger_proxy` report event has label `{proc_lib, crash}` and the actual
 owner's `pid`, `error_info`, dictionary ancestry and valid initial-call
 metadata. This is the native diagnostic core, with an empty neighbour report
 list, not a second proc_lib execution wrapper. The raw class, reason and stack
 remain separate from the outward exit reason. Caught applications still
-return their exception without emitting a terminal report. Ordinary BEAM
-emulator reports retain their existing format.
+return their exception without emitting a terminal report. Native exit-class
+report selection follows proc_lib: normal, shutdown and a two-field shutdown
+tuple are quiet; other exits report their raw class, reason and stack. The
+bounded root/tag observation does not traverse shutdown details. Ordinary BEAM
+emulator reports retain their existing Error-or-Throw gate and format; forced
+signal termination does not enter the exception-report producer.
 
 The crate intercepts OTP's native `error_logger:warning_map/0` stub to read
 the current VM's parsed `+W` setting. `get_format_depth/0` and `limit_term/1`
