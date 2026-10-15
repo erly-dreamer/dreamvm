@@ -11209,8 +11209,11 @@ mod tests {
         );
         assert_eq!(live_on_sibling.selected_port_count(), 1);
         assert_eq!(
-            live_on_sibling.selected_port_identities().unwrap(),
-            [port.clone()]
+            live_on_sibling
+                .selected_port_identities()
+                .unwrap()
+                .as_slice(),
+            std::slice::from_ref(&port)
         );
         assert_eq!(table.vm_port_count(), 1);
         assert!(matches!(
