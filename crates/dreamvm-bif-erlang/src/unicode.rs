@@ -610,6 +610,99 @@ impl SelectedUnicodeContinuation {
         self.phase = SelectedUnicodePhase::MakeRest;
     }
 
+    #[cfg(feature = "unicode-borrowed-window")]
+    fn copy_binary_window(
+        &mut self,
+        context: &mut YieldingResumeContext<'_>,
+        index: usize,
+        work: &mut usize,
+    ) -> Result<(), YieldingResumeFailure> {
+        const WINDOW: usize = 4_096;
+        let frame = self.stack[index];
+        let Some(mut binary) = frame.binary else {
+            return Err(YieldingResumeFailure::BackendInvariant);
+        };
+        if binary.offset == binary.len {
+            if self.fast_binary != Some(frame.root) {
+                context.release_root(frame.root)?;
+            }
+            self.stack.pop();
+            // A leftover at a binary boundary is carried into the next leaf.
+            *work += 1;
+            return Ok(());
+        }
+        let take = (binary.len - binary.offset).min(WINDOW).min(WINDOW - *work);
+        self.reserve_output(take)?;
+        self.pending
+            .try_reserve(4)
+            .map_err(|_| YieldingResumeFailure::Allocation)?;
+        context
+            .with_binary_window(frame.root, binary.offset, take, |bytes| {
+                for (local, &byte) in bytes.iter().enumerate() {
+                    let offset = binary.offset + local;
+                    if self.input == InEnc::Latin1 {
+                        self.push_codepoint(i64::from(byte));
+                        continue;
+                    }
+                    if self.pending.is_empty() {
+                        if byte < 128 {
+                            self.push_codepoint(i64::from(byte));
+                            continue;
+                        }
+                        if utf8_len(byte) == 0 {
+                            self.stop(
+                                index,
+                                SelectedUnicodeReason::Error,
+                                SelectedUnicodeRest::Binary {
+                                    start: offset,
+                                    len: binary.len,
+                                },
+                                None,
+                            );
+                            *work += local + 1;
+                            return;
+                        }
+                        binary.pending_start = Some(offset);
+                    }
+                    self.pending.push(byte);
+                    match decode_one(&self.pending) {
+                        DecodeOne::Char(cp) => {
+                            self.push_codepoint(cp);
+                            self.pending.clear();
+                            binary.pending_start = None;
+                        }
+                        DecodeOne::NeedMore => {}
+                        DecodeOne::Invalid => {
+                            let carry = if binary.pending_start.is_none() {
+                                // Preserve the exact earlier-leaf prefix and
+                                // the current binary's original rest boundary.
+                                Some(self.pending[..binary.carry_prefix_len].to_vec())
+                            } else {
+                                None
+                            };
+                            self.stop(
+                                index,
+                                SelectedUnicodeReason::Error,
+                                SelectedUnicodeRest::Binary {
+                                    start: binary.pending_start.unwrap_or(0),
+                                    len: binary.len,
+                                },
+                                carry,
+                            );
+                            *work += local + 1;
+                            return;
+                        }
+                    }
+                }
+                binary.offset += take;
+                self.stack[index].binary = Some(binary);
+                *work += take;
+            })?
+            .ok_or(YieldingResumeFailure::Projection)?;
+        Ok(())
+    }
+
+    #[cfg(not(feature = "unicode-borrowed-window"))]
     fn copy_binary_window(
         &mut self,
         context: &mut YieldingResumeContext<'_>,

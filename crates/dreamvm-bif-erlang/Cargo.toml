@@ -9,6 +9,9 @@ description = "DREAM's Erlang, zlib, re, binary, and runtime-support BIF impleme
 [features]
 default = []
 
+# Private measured peer for the existing Unicode continuation byte window.
+unicode-borrowed-window = []
+
 # Compile exact-site native-boundary phase observations for focused maintainer
 # probes. Normal BIF builds omit both the dependency and recording calls.
 test-observability = [
