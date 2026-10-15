@@ -65,6 +65,8 @@ pub enum TermControlOperation {
     Wait,
     /// Raise the original badmatch with its original operand and stack.
     Badmatch,
+    /// Original value selection through its source-bound clause successors.
+    SelectVal,
 }
 
 /// Source CFG control, with no runtime term or generation capability.
@@ -134,6 +136,53 @@ impl TermControlPlan {
     pub fn sites(&self) -> &[TermControlSite] {
         &self.sites
     }
+    /// Original clause targets for an admitted value-selection operation.
+    /// The retained semantic actions and site directory remain the authority;
+    /// this iterator creates no runtime selector or term owner.
+    pub fn selection_successors(&self, ordinal: u32) -> impl Iterator<Item = u32> + '_ {
+        let source = self
+            .sites
+            .get(ordinal as usize)
+            .filter(|site| {
+                matches!(
+                    site.flow,
+                    TermControlFlow::Operation {
+                        operation: TermControlOperation::SelectVal,
+                        ..
+                    }
+                )
+            })
+            .map(|site| site.source.offset);
+        self.execution
+            .instructions()
+            .iter()
+            .filter(move |node| Some(node.source.offset) == source)
+            .flat_map(|node| node.actions())
+            .filter_map(|action| {
+                if !matches!(
+                    action.kind,
+                    ControlFlowEdgeKind::SelectCase { .. } | ControlFlowEdgeKind::SelectDefault
+                ) {
+                    return None;
+                }
+                let target = action.target?;
+                self.sites
+                    .iter()
+                    .position(|site| site.source.offset == target.offset())
+                    .and_then(|index| u32::try_from(index).ok())
+            })
+    }
+
+    /// Encode a checked original clause successor in the existing helper result.
+    /// Stop, exception and ordinary binary-branch outcomes occupy the lower
+    /// tags. The plan fingerprint brands this additional result contract.
+    pub fn selection_outcome(&self, source: u32, successor: u32) -> Option<u32> {
+        self.selection_successors(source)
+            .any(|target| target == successor)
+            .then(|| successor.checked_add(9))
+            .flatten()
+    }
+
     /// Requested retained heap payload, including spare plan directory capacity.
     /// Inline packet storage belongs to its containing artifact owner.
     /// Returns `None` on checked geometry overflow.
@@ -344,6 +393,7 @@ fn prepare_term_control_plan_inner(
             Instruction::RemoveMessage => Some(TermControlOperation::RemoveMessage),
             Instruction::Wait { .. } => Some(TermControlOperation::Wait),
             Instruction::Badmatch { .. } => Some(TermControlOperation::Badmatch),
+            Instruction::SelectVal { .. } => Some(TermControlOperation::SelectVal),
             Instruction::IsEqExact { .. } | Instruction::IsNeExact { .. } => {
                 Some(TermControlOperation::ExactEqualityGuard)
             }
@@ -362,6 +412,28 @@ fn prepare_term_control_plan_inner(
             Instruction::TestHeap { .. } => Some(TermControlOperation::HeapCheck),
             Instruction::Return => Some(TermControlOperation::Return),
             _ => return Err(TermControlRejection::Unsupported),
+        };
+        // Original source order is the only directory; no numeric runtime selector is minted.
+        let target_ordinal = |target: usize,
+                              allow_entry_backedge: bool|
+         -> Result<u32, TermControlRejection> {
+            let receive_backedge = matches!(
+                instruction,
+                Instruction::LoopRecEnd { .. } | Instruction::Wait { .. }
+            );
+            if target <= node.source.offset.index()
+                && !receive_backedge
+                && !(allow_entry_backedge && target == entry_ip)
+            {
+                return Err(TermControlRejection::Unsupported);
+            }
+            let ordinal = execution
+                .instructions()
+                .iter()
+                .filter(|node| matches!(node.reachability, InstructionReachability::Reachable(_)))
+                .position(|candidate| candidate.source.offset.index() == target)
+                .ok_or(TermControlRejection::Semantic)?;
+            u32::try_from(ordinal).map_err(|_| TermControlRejection::Storage)
         };
         let mut success = None;
         let mut failure = None;
@@ -396,6 +468,11 @@ fn prepare_term_control_plan_inner(
                 } if matches!(instruction, Instruction::Wait { .. }) => {
                     success = target;
                 }
+                ControlFlowEdgeKind::SelectCase { .. } | ControlFlowEdgeKind::SelectDefault
+                    if matches!(instruction, Instruction::SelectVal { .. }) =>
+                {
+                    target_ordinal(target.ok_or(TermControlRejection::Semantic)?, false)?;
+                }
                 ControlFlowEdgeKind::BranchFailure => failure = target,
                 ControlFlowEdgeKind::Return
                 | ControlFlowEdgeKind::ExceptionEscape
@@ -403,28 +480,6 @@ fn prepare_term_control_plan_inner(
                 _ => return Err(TermControlRejection::Unsupported),
             }
         }
-        // Original source order is the only directory; no numeric runtime selector is minted.
-        let target_ordinal = |target: usize,
-                              allow_entry_backedge: bool|
-         -> Result<u32, TermControlRejection> {
-            let receive_backedge = matches!(
-                instruction,
-                Instruction::LoopRecEnd { .. } | Instruction::Wait { .. }
-            );
-            if target <= node.source.offset.index()
-                && !receive_backedge
-                && !(allow_entry_backedge && target == entry_ip)
-            {
-                return Err(TermControlRejection::Unsupported);
-            }
-            let ordinal = execution
-                .instructions()
-                .iter()
-                .filter(|node| matches!(node.reachability, InstructionReachability::Reachable(_)))
-                .position(|candidate| candidate.source.offset.index() == target)
-                .ok_or(TermControlRejection::Semantic)?;
-            u32::try_from(ordinal).map_err(|_| TermControlRejection::Storage)
-        };
         let success = match instruction {
             Instruction::CallOnly { .. } => self_tail_target
                 .map(|target| target_ordinal(target, true))
@@ -456,7 +511,9 @@ fn prepare_term_control_plan_inner(
                         if success.is_none()
                             && !matches!(
                                 operation,
-                                TermControlOperation::Return | TermControlOperation::Badmatch
+                                TermControlOperation::Return
+                                    | TermControlOperation::Badmatch
+                                    | TermControlOperation::SelectVal
                             )
                         {
                             return Err(TermControlRejection::Semantic);
@@ -559,7 +616,7 @@ fn prepare_term_control_plan_inner(
         crate::integer_recursion_before_instruction::term_control_execution_fingerprint(&execution)
             .map_err(|_| TermControlRejection::Unsupported)?;
     let mut digest = Sha256::new();
-    digest.update(b"DREAM.term-control.plan.v3\0");
+    digest.update(b"DREAM.term-control.plan.v4\0");
     digest.update(execution_digest);
     digest.update(entry.to_le_bytes());
     digest.update((sites.len() as u64).to_le_bytes());
@@ -607,6 +664,7 @@ fn prepare_term_control_plan_inner(
                     TermControlOperation::RemoveMessage => 25,
                     TermControlOperation::Wait => 26,
                     TermControlOperation::Badmatch => 27,
+                    TermControlOperation::SelectVal => 28,
                 };
                 digest.update(tag.to_le_bytes());
                 for target in [success, failure] {

@@ -92,9 +92,27 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
         test_observation::record_mailbox_operation(operation);
     }
     match invoked {
+        Ok(Ok(NativeTermControlStep::Success { ordinal: target }))
+            if code.packet.selection_outcome(ordinal, target).is_some() =>
+        {
+            code.packet
+                .selection_outcome(ordinal, target)
+                .expect("checked selection")
+        }
         Ok(Ok(NativeTermControlStep::Success { ordinal })) if Some(ordinal) == success => 0,
         Ok(Ok(NativeTermControlStep::BranchFailure { ordinal })) if Some(ordinal) == failure => 1,
-        Ok(Ok(NativeTermControlStep::Return)) if is_operation && success.is_none() => 0,
+        Ok(Ok(NativeTermControlStep::Return))
+            if is_operation
+                && matches!(
+                    site.flow,
+                    TermControlFlow::Operation {
+                        operation: dreamvm_native_statepoint::TermControlOperation::Return,
+                        ..
+                    }
+                ) =>
+        {
+            0
+        }
         Ok(Ok(NativeTermControlStep::Pending)) => 2,
         Ok(Ok(NativeTermControlStep::Terminal)) => 3,
         Ok(Ok(NativeTermControlStep::RepeatOriginalOpcode)) => 4,

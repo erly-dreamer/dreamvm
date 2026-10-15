@@ -245,6 +245,7 @@ pub(super) fn native_term_operation_matches_instruction(
             | (Operation::RemoveMessage, Instruction::RemoveMessage)
             | (Operation::Wait, Instruction::Wait { .. })
             | (Operation::Badmatch, Instruction::Badmatch { .. })
+            | (Operation::SelectVal, Instruction::SelectVal { .. })
     )
 }
 
@@ -4056,7 +4057,18 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if !same_owner || !original_holder_remains {
             return Ok(NativeTermOperationDispatchOutcome::Handoff { pending: None });
         }
-        if success_ip != Some(ip) && failure_ip != Some(ip) {
+        let selected_clause =
+            if let (Operation::SelectVal, Instruction::SelectVal { fail, cases, .. }) =
+                (operation, instruction)
+            {
+                resolve_label(module.module(), *fail).ok() == Some(ip)
+                    || cases
+                        .iter()
+                        .any(|(_, label)| resolve_label(module.module(), *label).ok() == Some(ip))
+            } else {
+                false
+            };
+        if success_ip != Some(ip) && failure_ip != Some(ip) && !selected_clause {
             let function_clause_fail_label = if failure_ip.is_none() {
                 match (operation, instruction) {
                     (Operation::IsInteger, Instruction::IsInteger { fail, .. })

@@ -4867,26 +4867,6 @@ mod tests {
 
         let otp = dreamvm_test_toolchain::OtpInstallation::discover().expect("pinned OTP");
         let bifs = Arc::new(dreamvm::build_bif_table());
-        let module = lowered_fixture_module("native_gen_server_transaction", &bifs);
-        let head = module
-            .functions
-            .iter()
-            .find(|head| {
-                head.arity == 3
-                    && module
-                        .atom_image
-                        .get(head.name)
-                        .is_some_and(|name| name.as_str() == "handle_call")
-            })
-            .expect("actual callback");
-        let entry = *module
-            .label_offsets
-            .get(&head.entry)
-            .expect("callback label");
-        let source = match module.metadata.source_identity {
-            BeamSourceIdentity::RawBeam(source) => source,
-            _ => panic!("real source"),
-        };
         for (native, function_name) in [
             (false, "load_and_run"),
             (true, "load_and_run"),
@@ -4904,8 +4884,39 @@ mod tests {
             (true, "load_and_run_reloaded"),
             (false, "load_and_repeat"),
             (true, "load_and_repeat"),
+            (false, "retained_ping_pong"),
+            (true, "retained_ping_pong"),
         ] {
-            let ordinary = function_name == "load_and_repeat";
+            let retained = function_name == "retained_ping_pong";
+            let ordinary = function_name == "load_and_repeat" || retained;
+            let module = lowered_fixture_module(
+                if retained {
+                    "g1_counter"
+                } else {
+                    "native_gen_server_transaction"
+                },
+                &bifs,
+            );
+            let head = module
+                .functions
+                .iter()
+                .find(|head| {
+                    head.arity == 3
+                        && module
+                            .atom_image
+                            .get(head.name)
+                            .is_some_and(|name| name.as_str() == "handle_call")
+                })
+                .expect("actual callback");
+            let entry = *module
+                .label_offsets
+                .get(&head.entry)
+                .expect("callback label");
+            let source = match module.metadata.source_identity {
+                BeamSourceIdentity::RawBeam(source) => source,
+                _ => panic!("real source"),
+            };
+
             let expected = dreamvm_native_code::RuntimeIdentity {
                 otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
                 runtime_profile: "minimal".to_owned(),
@@ -4962,7 +4973,17 @@ mod tests {
             let activated = scheduler
                 .activate_portable_module(Arc::clone(&module))
                 .expect("actual callback module");
-            let function = scheduler.atom_table().intern(function_name).unwrap();
+            let activated = if retained {
+                scheduler
+                    .activate_portable_module(lowered_fixture_module("ping_pong_bench", &bifs))
+                    .expect("unchanged retained driver")
+            } else {
+                activated
+            };
+            let function = scheduler
+                .atom_table()
+                .intern(if retained { "run" } else { function_name })
+                .unwrap();
             execution_word_invocation::observation::begin_term(source, entry, 3);
             crate::execution_word_lowering::term_invocation::test_observation::begin();
             let limited = function_name == "load_and_run_limited";
@@ -4998,7 +5019,9 @@ mod tests {
                     ),
                 );
             }
-            if ordinary {
+            if retained {
+                arguments = vec![erly_etf::Term::Integer(5000)];
+            } else if ordinary {
                 arguments.push(erly_etf::Term::SmallInteger(32));
             }
             let invocation = scheduler
@@ -5020,7 +5043,9 @@ mod tests {
             });
             let externally_killed = function_name == "load_and_run_killed";
             let killed = externally_killed || limited;
-            let expected = if ordinary {
+            let expected = if retained {
+                erly_etf::Term::Integer(5000)
+            } else if ordinary {
                 erly_etf::Term::SmallInteger(32)
             } else if killed {
                 erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(Atom::known("killed")), payload])
@@ -5046,6 +5071,14 @@ mod tests {
                 calls.term_calls > 0,
                 "{function_name}: actual callback enters native: {calls:?}"
             );
+            if retained {
+                assert!(
+                    calls.term_returns > 0,
+                    "ordinary retained callback returns native: {calls:?}"
+                );
+                assert!(calls.term_returns <= 5001);
+                continue;
+            }
             if ordinary {
                 assert!(
                     calls.term_returns > 0,

@@ -2315,9 +2315,12 @@ that same factory and fixture without test instrumentation. Its reported
 interval excludes Rust setup, activation, argument admission and warmup; the
 BEAM repeat entry includes one server start and stop around the requested
 transactions. Outer process counters also include all setup and warmup. The
-unchanged retained counter callback still refuses its initial multi-clause
-selector, so its CLI workload is a regression control until that complete
-source branch is admitted.
+unchanged retained counter callback supplies the multi-clause selection
+consumer. Its original Dispatcher chooses the branch once; retained semantic
+actions and source ordinals validate the helper result and emitted target.
+The plan fingerprint brands this expanded result contract independently of
+the unchanged helper signature and runtime ABI. No term comparison or atom
+ordering is reproduced in generated code.
 
 
 ### Scoped product admission identity

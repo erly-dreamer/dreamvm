@@ -26,7 +26,7 @@ pub(crate) struct TermControlCall {
     pub(crate) call: Inst,
     pub(crate) debit: u32,
     pub(crate) poll: u32,
-    branches: [Inst; 9],
+    branches: Vec<Inst>,
 }
 
 /// The original source plan and generated control remain owned together.
@@ -38,6 +38,38 @@ pub(crate) struct TermControlDraft {
     exits: [Block; 8],
     direct_thunk: Option<FuncRef>,
     entry_branches: Vec<Inst>,
+}
+
+fn operation_branch_targets(
+    plan: &TermControlPlan,
+    ordinal: u32,
+    ordinary: [Block; 9],
+    source_blocks: &[Block],
+) -> Result<Vec<(u32, Block)>, TermControlRejection> {
+    let count = ordinary
+        .len()
+        .checked_add(plan.selection_successors(ordinal).count())
+        .ok_or(TermControlRejection::Storage)?;
+    let mut targets = Vec::new();
+    targets
+        .try_reserve_exact(count)
+        .map_err(|_| TermControlRejection::Storage)?;
+    targets.extend(
+        ordinary
+            .into_iter()
+            .enumerate()
+            .map(|(tag, block)| (tag as u32, block)),
+    );
+    for target in plan.selection_successors(ordinal) {
+        targets.push((
+            plan.selection_outcome(ordinal, target)
+                .ok_or(TermControlRejection::Semantic)?,
+            *source_blocks
+                .get(target as usize)
+                .ok_or(TermControlRejection::Semantic)?,
+        ));
+    }
+    Ok(targets)
 }
 
 impl TermControlDraft {
@@ -285,6 +317,11 @@ impl TermControlDraft {
                 self.exits[4],
                 self.exits[7],
             ];
+            let targets =
+                operation_branch_targets(&self.plan, ordinal as u32, targets, &self.source_blocks)?;
+            if receipt.branches.len() != targets.len() {
+                return Err(TermControlRejection::Semantic);
+            }
             let outcome = function.dfg.inst_results(receipt.call)[0];
             for (index, branch) in receipt.branches.iter().enumerate() {
                 let InstructionData::Brif { blocks, arg, .. } = &function.dfg.insts[*branch] else {
@@ -300,7 +337,7 @@ impl TermControlDraft {
                     return Err(TermControlRejection::Semantic);
                 };
                 let operands = function.dfg.inst_args(compare);
-                let next = if index == 8 {
+                let next = if index + 1 == targets.len() {
                     self.exits[3]
                 } else {
                     function
@@ -310,8 +347,8 @@ impl TermControlDraft {
                 };
                 if operands.len() != 2
                     || operands[0] != outcome
-                    || constant(operands[1]) != Some(index as i64)
-                    || blocks[0].block(&function.dfg.value_lists) != targets[index]
+                    || constant(operands[1]) != Some(i64::from(targets[index].0))
+                    || blocks[0].block(&function.dfg.value_lists) != targets[index].1
                     || blocks[1].block(&function.dfg.value_lists) != next
                 {
                     return Err(TermControlRejection::Semantic);
@@ -520,16 +557,22 @@ pub(crate) fn lower_term_control(
                     deopt,
                     after_effect_handoff,
                 ];
-                let mut branches = [call; 9];
-                for (index, target) in targets.into_iter().enumerate() {
-                    let next = if index == 8 {
+                let targets = operation_branch_targets(&plan, ordinal as u32, targets, &blocks)?;
+                let mut branches = Vec::new();
+                branches
+                    .try_reserve_exact(targets.len())
+                    .map_err(|_| TermControlRejection::Storage)?;
+                for (index, &(tag, target)) in targets.iter().enumerate() {
+                    let next = if index + 1 == targets.len() {
                         invalid
                     } else {
                         builder.create_block()
                     };
-                    let equal = builder.ins().icmp_imm(IntCC::Equal, outcome, index as i64);
-                    branches[index] = builder.ins().brif(equal, target, &[], next, &[]);
-                    if index != 8 {
+                    let equal = builder
+                        .ins()
+                        .icmp_imm(IntCC::Equal, outcome, i64::from(tag));
+                    branches.push(builder.ins().brif(equal, target, &[], next, &[]));
+                    if index + 1 != targets.len() {
                         builder.switch_to_block(next);
                     }
                 }
@@ -782,7 +825,7 @@ mod tests {
     }
 
     #[test]
-    fn retained_counter_clause_selection_remains_an_explicit_refusal() {
+    fn retained_counter_clause_selection_uses_only_original_successors() {
         let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
             .expect("unchanged retained counter");
         let mut bifs = BifTable::new();
@@ -812,13 +855,39 @@ mod tests {
                 )),
             Some(dreamvm_ir::Instruction::SelectVal { .. })
         ));
-        // This actual callback needs a source-bound multi-clause selection.
-        // Its existing arithmetic and reply suffix does not justify admitting
-        // an unqualified branch before those effects.
-        assert!(matches!(
-            prepare_term_control_plan(&module, function),
-            Err(TermControlRejection::Unsupported)
-        ));
+        let draft =
+            lower_term_control(&module, function).expect("original counter clause selection");
+        draft
+            .verify_operation_receipts(&module)
+            .expect("source-bound multi-clause machine branches");
+        let selection = draft
+            .plan()
+            .sites()
+            .iter()
+            .position(|site| {
+                matches!(
+                    site.flow,
+                    TermControlFlow::Operation {
+                        operation: TermControlOperation::SelectVal,
+                        ..
+                    }
+                )
+            })
+            .unwrap() as u32;
+        let targets: Vec<_> = draft.plan().selection_successors(selection).collect();
+        assert_eq!(
+            targets.len(),
+            3,
+            "two actual cases and the original default"
+        );
+        for target in targets {
+            assert_eq!(
+                draft.plan().selection_outcome(selection, target),
+                Some(9 + target)
+            );
+        }
+        assert_eq!(draft.plan().selection_outcome(selection, u32::MAX), None);
+        assert_eq!(draft.plan().selection_outcome(u32::MAX, 0), None);
     }
 
     #[test]

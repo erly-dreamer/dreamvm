@@ -1416,6 +1416,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                 | TermControlOperation::RemoveMessage
                 | TermControlOperation::Wait
                 | TermControlOperation::Badmatch
+                | TermControlOperation::SelectVal
         ) {
             return Err(NativeLocalCallEntryRefusal::Publication);
         }
@@ -1442,7 +1443,7 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                     .ok_or(NativeLocalCallEntryRefusal::Publication)
             })
             .transpose()?;
-        if success_ip.is_none()
+        if (success_ip.is_none() && operation != TermControlOperation::SelectVal)
             || (operation == TermControlOperation::CallOnly
                 && (failure_ip.is_some()
                     || success_ip
@@ -1646,7 +1647,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                         | dreamvm_native_statepoint::TermControlOperation::LoopRecEnd
                         | dreamvm_native_statepoint::TermControlOperation::RemoveMessage
                         | dreamvm_native_statepoint::TermControlOperation::Wait
-                        | dreamvm_native_statepoint::TermControlOperation::Badmatch,
+                        | dreamvm_native_statepoint::TermControlOperation::Badmatch
+                        | dreamvm_native_statepoint::TermControlOperation::SelectVal,
                     ..
                 }
             ) || (matches!(
@@ -1776,6 +1778,14 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                         .get(ordinal as usize)
                         .is_some_and(|site| site.source.offset.index() == *next_ip)
                 };
+                if let Some(ordinal) = self
+                    .loan
+                    .plan
+                    .selection_successors(ordinal)
+                    .find(|ordinal| names(*ordinal))
+                {
+                    return Ok(NativeTermControlStep::Success { ordinal });
+                }
                 if let Some(ordinal) = success.filter(|ordinal| names(*ordinal)) {
                     return Ok(NativeTermControlStep::Success { ordinal });
                 }
@@ -1806,7 +1816,8 @@ impl<'services, 'scope, 'loan, 'heap, 'dispatch, 'plan, P: SchedulingPolicy>
                             | dreamvm_native_statepoint::TermControlOperation::LoopRecEnd
                             | dreamvm_native_statepoint::TermControlOperation::RemoveMessage
                             | dreamvm_native_statepoint::TermControlOperation::Wait
-                            | dreamvm_native_statepoint::TermControlOperation::Badmatch,
+                            | dreamvm_native_statepoint::TermControlOperation::Badmatch
+                            | dreamvm_native_statepoint::TermControlOperation::SelectVal,
                         ..
                     }
                 ) || matches!(
