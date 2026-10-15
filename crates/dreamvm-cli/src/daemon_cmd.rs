@@ -16066,6 +16066,7 @@ mod tests {
             shell: false,
             eval_erlangrc: false,
             loaded_sys_config: None,
+            prepared_env: None,
             crashdump_format: None,
             erl_flags: Vec::new(),
             erlexec_prepared: false,
