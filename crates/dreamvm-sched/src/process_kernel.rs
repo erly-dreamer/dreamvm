@@ -97731,12 +97731,12 @@ impl ProcessKernel {
     #[cfg(test)]
     pub(crate) fn drive_rust_hosts_with(
         &mut self,
-        #[cfg(feature = "beam")] mut port_table: Option<&mut dreamvm_port::PortTable>,
+        #[cfg(feature = "beam")] port_table: Option<&mut dreamvm_port::PortTable>,
         mut observe: impl FnMut(&'static str, u32, Duration),
     ) -> (bool, Vec<(DreamPid, ExitReason)>) {
         let mut progressed = self.advance_selected_rust_host_operations(
             #[cfg(feature = "beam")]
-            port_table.as_deref_mut(),
+            port_table,
         );
         let mut fatal_exits = Vec::new();
         for pid in self.rust_host_pids() {
