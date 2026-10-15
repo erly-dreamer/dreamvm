@@ -5930,7 +5930,6 @@ impl Scheduler {
         NativeCallbackHandle::new(
             self.host_op_sender(),
             Arc::clone(&self.io.native_apply_pending),
-            self.arc_atom_table(),
             Arc::clone(&self.io.native_apply_token),
         )
     }

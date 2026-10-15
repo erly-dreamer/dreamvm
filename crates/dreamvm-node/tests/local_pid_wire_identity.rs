@@ -86,7 +86,6 @@ fn selected_send_origin(scheduler: &mut Scheduler) -> (DreamPid, DreamSubstrateT
     let substrate = DreamSubstrateTx::with_self_pid(
         scheduler.host_op_sender(),
         scheduler.arc_pid_gen(),
-        scheduler.arc_atom_table(),
         pid.clone(),
     );
     (pid, substrate)

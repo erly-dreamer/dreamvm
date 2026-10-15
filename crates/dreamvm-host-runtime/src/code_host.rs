@@ -282,7 +282,6 @@ async fn drive(
     let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
         host_op_tx,
         pid_gen,
-        Arc::clone(&atom_table),
         supervisor_pid.clone(),
     );
 

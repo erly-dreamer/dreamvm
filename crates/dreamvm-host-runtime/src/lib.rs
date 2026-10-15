@@ -334,17 +334,16 @@ impl RuntimeHostEffects {
     pub(crate) fn into_substrate(
         self,
         pid_gen: std::sync::Arc<dreamvm_process::PidGenerator>,
-        atom_table: std::sync::Arc<dreamvm_atom_table::AtomTable>,
         pid: dreamvm_term::Pid,
     ) -> dreamvm_node_substrate::DreamSubstrateTx {
         match self {
             Self::Trusted(sender) => dreamvm_node_substrate::DreamSubstrateTx::with_self_pid(
-                sender, pid_gen, atom_table, pid,
+                sender, pid_gen, pid,
             ),
             Self::Resident(effects) => {
                 debug_assert_eq!(effects.pid(), &pid);
                 dreamvm_node_substrate::DreamSubstrateTx::with_resident(
-                    effects, pid_gen, atom_table,
+                    effects, pid_gen,
                 )
             }
         }

@@ -13,7 +13,6 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use dreamvm_atom_table::AtomTable;
 #[cfg(test)]
 use dreamvm_node_substrate::HostOpSender;
 use dreamvm_node_substrate::{HostMonitorTarget, HostOp, SendDest, SubstrateError};
@@ -804,7 +803,6 @@ impl std::fmt::Debug for Call {
 pub struct ReplyTo {
     host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     service_pid: DreamPid,
     inner: dreamvm_messaging::ReplyTo,
 }
@@ -838,7 +836,7 @@ impl ReplyTo {
     pub fn reply(self, value: EtfTerm) -> Result<(), ReplyError> {
         let mut tx =
             self.host_op_tx
-                .into_substrate(self.pid_gen, self.atom_table, self.service_pid);
+                .into_substrate(self.pid_gen, self.service_pid);
         match tx.reply_etf(self.inner, value) {
             Ok(()) => Ok(()),
             Err(SubstrateError::ChannelClosed) => Err(ReplyError::VmStopped),
@@ -853,7 +851,6 @@ impl ReplyTo {
         Self {
             host_op_tx: router.host_op_tx.clone(),
             pid_gen: Arc::clone(&router.pid_gen),
-            atom_table: Arc::clone(&router.atom_table),
             service_pid: router
                 .service_pid
                 .clone()
@@ -1646,7 +1643,6 @@ struct RawServiceRuntime {
 pub(crate) struct ReplyRouter {
     host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     service_pid: Option<DreamPid>,
     native_mailbox: Option<Arc<crate::process_tier::NativeMailbox>>,
     #[cfg(feature = "beam")]
@@ -1659,7 +1655,6 @@ impl ReplyRouter {
         Self {
             host_op_tx: RuntimeHostEffects::trusted(sched.host_op_sender()),
             pid_gen: sched.arc_pid_gen(),
-            atom_table: sched.arc_atom_table(),
             service_pid: None,
             native_mailbox: None,
             #[cfg(feature = "beam")]
@@ -1689,7 +1684,6 @@ impl ReplyRouter {
         Self {
             host_op_tx: RuntimeHostEffects::resident(resident.resident_effects()),
             pid_gen: resident.pid_generator(),
-            atom_table: resident.atom_table(),
             service_pid: None,
             native_mailbox: None,
             #[cfg(feature = "beam")]
@@ -1827,7 +1821,6 @@ mod context_tests {
                     .with_pid_directory(directory),
             ),
             pid_gen: Arc::new(PidGenerator::new()),
-            atom_table: Arc::new(AtomTable::new(1_024)),
             service_pid: None,
             native_mailbox: None,
             #[cfg(feature = "beam")]

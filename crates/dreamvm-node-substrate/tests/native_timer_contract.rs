@@ -151,7 +151,6 @@ fn substrate_on_destination(schedulers: &[Scheduler]) -> DreamSubstrateTx {
     DreamSubstrateTx::new(
         schedulers[DEST_HOME].host_op_sender(),
         schedulers[DEST_HOME].arc_pid_gen(),
-        schedulers[DEST_HOME].arc_atom_table(),
     )
 }
 
@@ -164,7 +163,6 @@ fn synchronous_timer_ack_completes_on_a_borrowed_current_thread_runtime() {
     let mut substrate = DreamSubstrateTx::new(
         scheduler.host_op_sender(),
         scheduler.arc_pid_gen(),
-        scheduler.arc_atom_table(),
     );
     let stop = Arc::new(AtomicBool::new(false));
     let driver_stop = Arc::clone(&stop);

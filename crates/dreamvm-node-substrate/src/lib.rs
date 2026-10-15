@@ -26,7 +26,6 @@
 //! use std::sync::Arc;
 //! use std::sync::mpsc;
 //!
-//! use dreamvm_atom_table::AtomTable;
 //! use dreamvm_messaging::ReplyScope;
 //! use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender, LiveNodeIdentity};
 //! use dreamvm_process::PidGenerator;
@@ -35,7 +34,6 @@
 //! use erly_node_substrate::{NodeSubstrate, SendTarget};
 //! use erly_symbols::Atom;
 //!
-//! let atoms = Arc::new(AtomTable::default());
 //! let pid_gen = Arc::new(PidGenerator::new());
 //! let identity_domain = VmIdentityDomain::new();
 //! let (tx, _rx) = mpsc::channel();
@@ -45,11 +43,7 @@
 //!     ReplyScope::from_domain(identity_domain.clone()),
 //!     LiveNodeIdentity::from_domain(identity_domain),
 //! );
-//! let mut substrate = DreamSubstrateTx::new(
-//!     host_ops,
-//!     pid_gen,
-//!     atoms,
-//! );
+//! let mut substrate = DreamSubstrateTx::new(host_ops, pid_gen);
 //!
 //! // `send` queues the payload through the feature's authoritative host
 //! // effect carrier. The scheduler performs the resident mutation.
@@ -138,7 +132,6 @@ use std::collections::HashMap;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 
-use dreamvm_atom_table::AtomTable;
 
 use dreamvm_process::{FreshPidReservation, PidDirectory, PidGenerator};
 
@@ -279,8 +272,8 @@ pub trait HostExitControl: Send + Sync {
 /// A Tokio host task's handle onto DREAM's process substrate.
 ///
 /// Mutations are converted into [`HostOp`] values. Pid and reference
-/// allocation uses the VM's shared generators, and ETF conversion uses its
-/// shared atom table. [`Self::new`] provides local snapshot behavior;
+/// allocation uses the VM's shared generators. [`Self::new`] provides local
+/// snapshot behavior;
 /// [`Self::with_query`] adds synchronous authoritative reads of scheduler-owned
 /// state.
 pub struct DreamSubstrateTx {
@@ -534,17 +527,16 @@ impl DreamSubstrateTx {
     }
 
     /// Build a push-only substrate handle around the scheduler's `HostOp`
-    /// channel, the node pid generator, and the shared atom table.
+    /// channel and the node pid generator.
     ///
     /// `whereis` can resolve names registered through this handle. Arbitrary
     /// liveness is conservatively reported as alive, and introspection reads
     /// return empty values. Use [`Self::with_query`] when behavior depends on
     /// authoritative VM state.
-    pub fn new(tx: HostOpSender, pid_gen: Arc<PidGenerator>, atom_table: Arc<AtomTable>) -> Self {
+    pub fn new(tx: HostOpSender, pid_gen: Arc<PidGenerator>) -> Self {
         let identity_domain = tx.identity_domain().clone();
         let pid_directory = tx.pid_directory_handle();
 
-        let _ = atom_table;
         Self {
             tx: HostEffectLane::Trusted(tx),
             pid_gen,
@@ -572,10 +564,9 @@ impl DreamSubstrateTx {
     pub fn with_self_pid(
         tx: HostOpSender,
         pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
         self_pid: DreamPid,
     ) -> Self {
-        let substrate = Self::new(tx, pid_gen, atom_table);
+        let substrate = Self::new(tx, pid_gen);
         substrate.record_self_pid(&self_pid);
         substrate
     }
@@ -590,10 +581,9 @@ impl DreamSubstrateTx {
     pub fn with_resident_bootstrap_pid(
         tx: HostOpSender,
         pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
         self_pid: DreamPid,
     ) -> Self {
-        let substrate = Self::with_self_pid(tx, pid_gen, atom_table, self_pid.clone());
+        let substrate = Self::with_self_pid(tx, pid_gen, self_pid.clone());
         *substrate
             .resident_bootstrap_pid
             .lock()
@@ -616,12 +606,10 @@ impl DreamSubstrateTx {
         tx: HostOpSender,
         query_tx: Sender<SubstrateQuery>,
         pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
     ) -> Self {
         let identity_domain = tx.identity_domain().clone();
         let pid_directory = tx.pid_directory_handle();
 
-        let _ = atom_table;
         Self {
             tx: HostEffectLane::Trusted(tx),
             pid_gen,
@@ -648,10 +636,9 @@ impl DreamSubstrateTx {
         tx: HostOpSender,
         query_tx: Sender<SubstrateQuery>,
         pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
         self_pid: DreamPid,
     ) -> Self {
-        let mut substrate = Self::with_self_pid(tx, pid_gen, atom_table, self_pid);
+        let mut substrate = Self::with_self_pid(tx, pid_gen, self_pid);
         substrate.query_tx = Some(query_tx);
         substrate
     }
@@ -665,12 +652,10 @@ impl DreamSubstrateTx {
     pub fn with_resident(
         effects: ResidentHostEffects,
         pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
     ) -> Self {
         let identity_domain = effects.identity_domain().clone();
         let self_pid = effects.pid().clone();
 
-        let _ = atom_table;
         Self {
             tx: HostEffectLane::Resident(effects),
             pid_gen,
@@ -693,9 +678,8 @@ impl DreamSubstrateTx {
         effects: ResidentHostEffects,
         query_tx: Sender<SubstrateQuery>,
         pid_gen: Arc<PidGenerator>,
-        atom_table: Arc<AtomTable>,
     ) -> Self {
-        let mut substrate = Self::with_resident(effects, pid_gen, atom_table);
+        let mut substrate = Self::with_resident(effects, pid_gen);
         substrate.query_tx = Some(query_tx);
         substrate
     }

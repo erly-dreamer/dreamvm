@@ -106,7 +106,6 @@ async fn dream_holds_two_inbound_and_one_outbound_peer_in_one_pool() {
     let mut selected_send = DreamSubstrateTx::with_self_pid(
         scheduler.host_op_sender(),
         scheduler.arc_pid_gen(),
-        scheduler.arc_atom_table(),
         local_target.clone(),
     );
 

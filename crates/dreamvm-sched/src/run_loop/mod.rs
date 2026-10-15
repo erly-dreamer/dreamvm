@@ -4857,7 +4857,6 @@ impl Scheduler {
             dreamvm_node_substrate::NativeCallbackHandle::new(
                 self.host_op_sender(),
                 Arc::clone(&self.io.native_apply_pending),
-                Arc::clone(&self.env.atom_table),
                 Arc::clone(&self.io.native_apply_token),
             ),
         );

@@ -589,7 +589,6 @@ async fn create_scope(
     let mut tx = DreamSubstrateTx::with_self_pid(
         wiring.host_op_tx.clone(),
         wiring.pid_gen.clone(),
-        wiring.atom_table.clone(),
         pid.clone(),
     );
     // `HostMailbox` is the substrate's placeholder mailbox token: DREAM's real

@@ -40,8 +40,6 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use dreamvm_atom_table::AtomTable;
-
 use dreamvm_etf::owned_to_etf;
 use dreamvm_node_substrate::{
     DreamSubstrateTx, HostOp, HostOpSender, NODEDOWN_FORWARD_SENTINEL, NODEUP_FORWARD_SENTINEL,
@@ -254,7 +252,7 @@ impl SupervisedNetKernelHost {
         let SubstrateWiring {
             host_op_tx,
             pid_gen,
-            atom_table,
+            atom_table: _,
             // The net_kernel host is push-only (no authoritative-read hatch).
             query_tx: _,
         } = wiring;
@@ -293,7 +291,6 @@ impl SupervisedNetKernelHost {
                 inbound.rx,
                 host_op_tx,
                 pid_gen,
-                atom_table,
                 drive_pid,
                 config,
                 inbound.connect_state,
@@ -476,7 +473,6 @@ async fn drive(
     mut inbound_rx: UnboundedReceiver<PendingMessage<OwnedTerm>>,
     host_op_tx: HostOpSender,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     supervisor_pid: DreamPid,
     config: NetKernelConfig,
     connect_state: Arc<ConnectState>,
@@ -485,7 +481,6 @@ async fn drive(
     let mut tx = DreamSubstrateTx::with_self_pid(
         host_op_tx.clone(),
         Arc::clone(&pid_gen),
-        Arc::clone(&atom_table),
         supervisor_pid.clone(),
     );
     let mut state = NetKernelState::new();
@@ -531,7 +526,6 @@ async fn drive(
                         &connect_state,
                         &host_op_tx,
                         &pid_gen,
-                        &atom_table,
                         &supervisor_pid,
                         reply_to,
                         node,
@@ -558,7 +552,6 @@ async fn drive(
                     &connect_state,
                     &host_op_tx,
                     &pid_gen,
-                    &atom_table,
                     &supervisor_pid,
                     reply_to,
                     node,
@@ -578,7 +571,6 @@ async fn drive(
                     &config.net_ticktime,
                     &host_op_tx,
                     &pid_gen,
-                    &atom_table,
                     &supervisor_pid,
                     reply_to,
                     milliseconds,
@@ -645,7 +637,6 @@ fn spawn_connect_reply(
     connect_state: &Arc<ConnectState>,
     host_op_tx: &HostOpSender,
     pid_gen: &Arc<PidGenerator>,
-    atom_table: &Arc<AtomTable>,
     supervisor_pid: &DreamPid,
     reply_to: NetKernelReplyTo,
     node: NodeName,
@@ -664,7 +655,6 @@ fn spawn_connect_reply(
 
     let host_op_tx = host_op_tx.clone();
     let pid_gen = Arc::clone(pid_gen);
-    let atom_table = Arc::clone(atom_table);
     let supervisor_pid = supervisor_pid.clone();
     let lifecycle = lifecycle.clone();
     let watcher = crate::supervise::spawn_supervised_tracked(
@@ -684,7 +674,7 @@ fn spawn_connect_reply(
                 result = orx => result.unwrap_or(false),
             };
             let mut tx =
-                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, atom_table, supervisor_pid);
+                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
 
             let _ = tx.reply_gen_call(
                 &reply_to,
@@ -705,7 +695,6 @@ fn spawn_net_ticktime_reply(
     state: &Arc<NetTicktimeState>,
     host_op_tx: &HostOpSender,
     pid_gen: &Arc<PidGenerator>,
-    atom_table: &Arc<AtomTable>,
     supervisor_pid: &DreamPid,
     reply_to: NetKernelReplyTo,
     milliseconds: u64,
@@ -718,7 +707,6 @@ fn spawn_net_ticktime_reply(
     let receiver = state.request(milliseconds, transition_milliseconds);
     let host_op_tx = host_op_tx.clone();
     let pid_gen = Arc::clone(pid_gen);
-    let atom_table = Arc::clone(atom_table);
     let supervisor_pid = supervisor_pid.clone();
     let lifecycle = lifecycle.clone();
     let watcher = crate::supervise::spawn_supervised_tracked(
@@ -734,7 +722,7 @@ fn spawn_net_ticktime_reply(
             let reply = net_ticktime_reply_term(reply);
 
             let mut tx =
-                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, atom_table, supervisor_pid);
+                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
 
             let _ = tx.reply_gen_call(&reply_to, reply);
         },

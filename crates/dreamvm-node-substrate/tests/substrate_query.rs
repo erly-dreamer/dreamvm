@@ -162,7 +162,6 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
                 sched.host_op_sender(),
                 sched.substrate_query_sender(),
                 sched.arc_pid_gen(),
-                sched.arc_atom_table(),
                 live_pid.clone(),
                 name,
             ))
@@ -190,7 +189,7 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
         }
     });
 
-    let (host_op_tx, query_tx, pid_gen, atom_table, live_pid, name) =
+    let (host_op_tx, query_tx, pid_gen, live_pid, name) =
         setup_rx.recv().expect("scheduler setup");
 
     // The query-wired Tx (what the global host's drive task builds).
@@ -198,7 +197,6 @@ fn substrate_query_answers_authoritatively_when_snapshot_would_be_wrong() {
         host_op_tx,
         query_tx.clone(),
         pid_gen,
-        Arc::clone(&atom_table),
     );
 
     // --- whereis: the name was registered directly with the scheduler, never via the
@@ -284,7 +282,6 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
                 sched.host_op_sender(),
                 sched.substrate_query_sender(),
                 sched.arc_pid_gen(),
-                sched.arc_atom_table(),
                 named_pid.clone(),
                 name,
             ))
@@ -301,9 +298,9 @@ fn introspection_twin_reads_the_authoritative_table_off_vm() {
         }
     });
 
-    let (host_op_tx, query_tx, pid_gen, atom_table, named_pid, name) =
+    let (host_op_tx, query_tx, pid_gen, named_pid, name) =
         setup_rx.recv().expect("scheduler setup");
-    let tx = DreamSubstrateTx::with_query(host_op_tx, query_tx, pid_gen, Arc::clone(&atom_table));
+    let tx = DreamSubstrateTx::with_query(host_op_tx, query_tx, pid_gen);
 
     // registered(): the directly-registered name is visible (a push-only
     // snapshot, holding only the host's own names, would miss it).

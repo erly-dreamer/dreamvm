@@ -87,7 +87,7 @@ fn substrate() -> (SubstrateFixture, mpsc::Receiver<HostOp>) {
     let sender = HostOpSender::without_wake_in_domain(tx, identity_domain)
         .with_pid_directory(table.pid_directory_handle());
     let inner =
-        DreamSubstrateTx::with_resident_bootstrap_pid(sender, table.arc_pid_gen(), atom_table, pid);
+        DreamSubstrateTx::with_resident_bootstrap_pid(sender, table.arc_pid_gen(), pid);
     (SubstrateFixture { inner, table }, rx)
 }
 
@@ -749,7 +749,7 @@ fn scheduler_wired_spawn_carries_the_joined_pid_reservation() {
     let (host_tx, _host_rx) = mpsc::channel();
     let sender = HostOpSender::without_wake_in_domain(host_tx, identity_domain)
         .with_pid_directory(table.pid_directory_handle());
-    let mut substrate = DreamSubstrateTx::new(sender, table.arc_pid_gen(), atom_table);
+    let mut substrate = DreamSubstrateTx::new(sender, table.arc_pid_gen());
 
     let (first_pid, first_mailbox) = substrate
         .spawn_local(SpawnOptions::default())
@@ -794,7 +794,6 @@ fn resident_bootstrap_spawn_reuses_the_installed_pid_without_double_admission() 
     let mut substrate = DreamSubstrateTx::with_resident_bootstrap_pid(
         sender,
         table.arc_pid_gen(),
-        atom_table,
         resident.clone(),
     );
 
@@ -989,7 +988,6 @@ fn delayed_host_start_preserves_its_pid_and_rejects_spawn_after_shutdown() {
     let mut substrate = DreamSubstrateTx::with_self_pid(
         host_op_tx,
         Arc::new(PidGenerator::new()),
-        Arc::new(AtomTable::new(16)),
         supervisor_pid,
     );
     let error = substrate

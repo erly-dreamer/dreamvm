@@ -279,7 +279,6 @@ mod bridge_accounting_tests {
     use super::{
         ExitDisposition, ReceiveTimeout, ReceiveTimeoutArm, RustProcess, SupervisedGenServer,
     };
-    use dreamvm_atom_table::AtomTable;
     use dreamvm_node_substrate::{DreamSubstrateTx, HostOpSender};
     use dreamvm_process::PidGenerator;
     use erly_symbols::Atom;
@@ -311,7 +310,6 @@ mod bridge_accounting_tests {
         let mut tx = DreamSubstrateTx::with_self_pid(
             host_op_tx,
             Arc::new(PidGenerator::new()),
-            Arc::new(AtomTable::new(64)),
             pid.clone(),
         );
         let mut timer = ReceiveTimeout::new();
@@ -685,10 +683,9 @@ impl GenServerWiring {
 
     fn into_substrate(self, pid: &DreamPid) -> (DreamSubstrateTx, Arc<AtomTable>) {
         debug_assert_eq!(self.effects.pid(), pid);
-        let retained = Arc::clone(&self.atom_table);
         (
-            DreamSubstrateTx::with_resident(self.effects, self.pid_gen, self.atom_table),
-            retained,
+            DreamSubstrateTx::with_resident(self.effects, self.pid_gen),
+            self.atom_table,
         )
     }
 }

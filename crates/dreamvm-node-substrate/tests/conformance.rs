@@ -110,7 +110,6 @@ impl DreamConformance {
         let tx = DreamSubstrateTx::with_self_pid(
             sched.host_op_sender(),
             sched.arc_pid_gen(),
-            sched.arc_atom_table(),
             host_pid.clone(),
         );
         Self {

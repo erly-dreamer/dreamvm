@@ -314,13 +314,11 @@ async fn drive(
             host_op_tx,
             query_tx,
             pid_gen,
-            Arc::clone(&atom_table),
             supervisor_pid.clone(),
         ),
         None => DreamSubstrateTx::with_self_pid(
             host_op_tx,
             pid_gen,
-            Arc::clone(&atom_table),
             supervisor_pid.clone(),
         ),
     };

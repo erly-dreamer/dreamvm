@@ -1250,7 +1250,6 @@ struct TypedReplyRouter {
     runtime: Handle,
     host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     service_pid: Option<dreamvm_term::Pid>,
     resource_owner: Option<dreamvm_resources::ResourceOwner>,
     native_mailbox: Option<Arc<crate::process_tier::NativeMailbox>>,
@@ -1286,7 +1285,6 @@ impl TypedReplyRouter {
             runtime: runtime.clone(),
             host_op_tx: RuntimeHostEffects::trusted(sched.host_op_sender()),
             pid_gen: sched.arc_pid_gen(),
-            atom_table: sched.arc_atom_table(),
             service_pid: None,
             resource_owner: None,
             native_mailbox: None,
@@ -1301,7 +1299,6 @@ impl TypedReplyRouter {
             runtime: runtime.clone(),
             host_op_tx: RuntimeHostEffects::resident(resident.resident_effects()),
             pid_gen: resident.pid_generator(),
-            atom_table: resident.atom_table(),
             service_pid: Some(resident.resident_effects().pid().clone()),
             resource_owner: Some(
                 resident
@@ -1318,7 +1315,6 @@ impl TypedReplyRouter {
         TypedReplySink {
             host_op_tx: self.host_op_tx.clone(),
             pid_gen: Arc::clone(&self.pid_gen),
-            atom_table: Arc::clone(&self.atom_table),
             service_pid: self
                 .service_pid
                 .clone()
@@ -1349,7 +1345,6 @@ impl TypedReplyRouter {
 struct TypedReplySink {
     host_op_tx: RuntimeHostEffects,
     pid_gen: Arc<PidGenerator>,
-    atom_table: Arc<AtomTable>,
     service_pid: dreamvm_term::Pid,
     reply_to: ReplyTo,
 }
@@ -1358,7 +1353,7 @@ impl TypedReplySink {
     fn reply<R: Encode + Send + 'static>(self, reply: R) {
         let mut tx =
             self.host_op_tx
-                .into_substrate(self.pid_gen, self.atom_table, self.service_pid);
+                .into_substrate(self.pid_gen, self.service_pid);
         let _ = tx.reply_term(self.reply_to, reply);
     }
 }
@@ -2921,7 +2916,6 @@ mod context_tests {
                 host_op_tx: RuntimeHostEffects::trusted(host_op_tx),
                 terminal_effects: None,
                 pid_gen: Arc::new(PidGenerator::new()),
-                atom_table: Arc::new(AtomTable::new(1_024)),
                 service_pid: Some(pid),
                 resource_owner: Some(resource_owner),
                 native_mailbox: None,

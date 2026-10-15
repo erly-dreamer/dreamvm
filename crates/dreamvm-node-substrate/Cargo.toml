@@ -26,7 +26,6 @@ dreamvm-process    = { path = "../dreamvm-process" }
 dreamvm-bif-traits = { path = "../dreamvm-bif-traits" }
 dreamvm-messaging = { path = "../dreamvm-messaging" }
 dreamvm-nif = { path = "../dreamvm-nif" }
-dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 erly-node-substrate = { workspace = true }
 erly-symbols        = { workspace = true }
 erly-etf            = { workspace = true }
@@ -36,6 +35,8 @@ thiserror           = { workspace = true }
 tokio               = { workspace = true }
 
 [dev-dependencies]
+# Real resident test heaps own their atom authority independently of the handles.
+dreamvm-atom-table = { path = "../dreamvm-atom-table" }
 # Run DreamSubstrateTx against erly's shared NodeSubstrate conformance battery.
 # DREAM's subject drives a real scheduler and resident Store.
 erly-node-substrate-conformance = { workspace = true }

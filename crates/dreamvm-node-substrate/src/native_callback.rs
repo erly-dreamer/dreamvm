@@ -24,7 +24,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_etf::EtfError;
 
 use dreamvm_etf::{
@@ -773,10 +772,8 @@ impl NativeCallbackHandle {
     pub fn new(
         host_op_tx: HostOpSender,
         pending: NativeApplyPending,
-        atom_table: Arc<AtomTable>,
         next_token: Arc<AtomicU64>,
     ) -> Self {
-        let _ = atom_table;
         Self {
             host_op_tx,
             pending,
@@ -1365,7 +1362,6 @@ mod tests {
         NativeCallbackHandle::new(
             HostOpSender::without_wake_in_domain(tx, dreamvm_term::VmIdentityDomain::new()),
             Arc::new(std::sync::Mutex::new(HashMap::new())),
-            Arc::new(AtomTable::default()),
             Arc::new(AtomicU64::new(0)),
         )
     }
@@ -1381,7 +1377,6 @@ mod tests {
             NativeCallbackHandle::new(
                 HostOpSender::without_wake_in_domain(tx, domain.clone()),
                 Arc::new(std::sync::Mutex::new(HashMap::new())),
-                Arc::new(AtomTable::default()),
                 Arc::new(AtomicU64::new(0)),
             ),
             rx,

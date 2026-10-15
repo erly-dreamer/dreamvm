@@ -28,7 +28,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver as StdReceiver, Sender as StdSender, channel as std_channel};
 
-use dreamvm_atom_table::AtomTable;
 use dreamvm_node_substrate::HostOpSender;
 use dreamvm_process::PidGenerator;
 use dreamvm_sched::Scheduler;
@@ -53,8 +52,8 @@ use crate::task::{self, PgInbound};
 /// outbound protocol sends carry an authoritative sender (see the `task`
 /// module's construction notes). Building one therefore needs both the trusted
 /// host-effect lane (`host_op_tx`) and the scheduler-owned spawn lane
-/// (`spawn_child_tx`); the pid generator and atom table are the VM-scoped
-/// authorities every substrate mints and converts through.
+/// (`spawn_child_tx`); the pid generator supplies the VM-scoped identity
+/// authority for each substrate.
 ///
 /// Build one with [`PgSchedulerWiring::from_scheduler`] rather than by hand
 /// wherever a `Scheduler` is in reach.
@@ -64,8 +63,6 @@ pub struct PgSchedulerWiring {
     pub host_op_tx: HostOpSender,
     /// VM-scoped pid generator.
     pub pid_gen: Arc<PidGenerator>,
-    /// VM-scoped atom table.
-    pub atom_table: Arc<AtomTable>,
     /// Scheduler-owned child-spawn lane: each scope's resident process is
     /// created through it.
     pub spawn_child_tx: dreamvm_sched::ChildRequestSender,
@@ -79,7 +76,6 @@ impl PgSchedulerWiring {
         Self {
             host_op_tx: scheduler.host_op_sender(),
             pid_gen: scheduler.arc_pid_gen(),
-            atom_table: scheduler.arc_atom_table(),
             spawn_child_tx: scheduler.spawn_child_sender(),
         }
     }

@@ -130,7 +130,6 @@ mod tests {
                 dreamvm_term::VmIdentityDomain::new(),
             ),
             Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            Arc::new(dreamvm_atom_table::AtomTable::default()),
             Arc::new(AtomicU64::new(0)),
         );
         dreamvm_node_substrate::set_current_native_callback_handle(handle);

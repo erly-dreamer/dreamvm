@@ -303,7 +303,6 @@ async fn drive(
     let mut tx = DreamSubstrateTx::with_self_pid(
         host_op_tx,
         pid_gen,
-        Arc::clone(&atom_table),
         supervisor_pid.clone(),
     );
     let mut tick = tokio::time::interval(RESULT_DRAIN_TICK);

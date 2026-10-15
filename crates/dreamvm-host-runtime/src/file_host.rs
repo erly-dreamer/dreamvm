@@ -89,10 +89,11 @@ pub struct FileHostInbound {
 }
 
 /// The scheduler-side wiring a [`SupervisedFileHost`] needs to submit resident
-/// effects: the shared inputs `DreamSubstrateTx::with_self_pid` takes, in
-/// one bundle. The drive task builds its `DreamSubstrateTx` from these and the
-/// resident supervisor pid, and
-/// [`SupervisedFileHost::start`] reuses `host_op_tx` to push the authoritative
+/// effects, PID generation, and the atom authority used by the drive task, in
+/// one bundle. The drive task builds its `DreamSubstrateTx` from the effect
+/// sender, PID generator, and resident supervisor PID, and retains the atom
+/// authority for term conversion. [`SupervisedFileHost::start`] reuses
+/// `host_op_tx` to push the authoritative
 /// `file_server_2` name registration.
 ///
 /// Construct from a `Scheduler`:
@@ -796,7 +797,6 @@ async fn drive(
     let mut tx = DreamSubstrateTx::with_resident_bootstrap_pid(
         host_op_tx,
         pid_gen,
-        Arc::clone(&atom_table),
         supervisor_pid.clone(),
     );
 
@@ -1044,10 +1044,9 @@ mod tests {
 
         let host_op_tx = owner.host_op_sender();
         let pid_gen = owner.arc_pid_gen();
-        let atom_table = owner.arc_atom_table();
         let worker = std::thread::spawn(move || {
             let mut substrate =
-                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, atom_table, supervisor_pid);
+                DreamSubstrateTx::with_self_pid(host_op_tx, pid_gen, supervisor_pid);
             let mut observing = DeviceObservingTx {
                 inner: &mut substrate,
                 lifecycle_tx,
