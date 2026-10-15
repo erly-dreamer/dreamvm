@@ -120,6 +120,7 @@ fn selected_scan_uses_its_own_cursor_and_never_detaches_the_message() {
     let prepare = declaration_body(&ops, "pub fn prepare_next_selected_mailbox_await(");
     for required in [
         "next_selected_mailbox_await_candidate",
+        "selected_mailbox_await_scan_view",
         "resident_mailbox_await_match",
         "advance_selected_mailbox_await_candidate",
         "claim_selected_mailbox_await_candidate",

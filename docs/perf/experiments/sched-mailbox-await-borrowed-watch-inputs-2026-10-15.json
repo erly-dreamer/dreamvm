@@ -1,8 +1,8 @@
 {
   "crate": "dreamvm-sched",
   "bench": "mailbox_await",
-  "baseline_features": ["mailbox-await-bench"],
-  "candidate_features": ["mailbox-await-bench", "mailbox-await-borrowed-watch"],
+  "features": ["mailbox-await-bench"],
+  "implementation": "selected borrowed scan; historical comparator source and binaries preserved with measurement evidence",
   "topology": "one or four real SchedulerSet homes sharing the same VM identity domain",
   "semantic_controls": [
     {"name":"deadline-retired-one","env":{"DREAM_AWAIT_WORK":"deadline-retired","DREAM_AWAIT_TOTAL":"32","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2"},"expected_digest":"32"}

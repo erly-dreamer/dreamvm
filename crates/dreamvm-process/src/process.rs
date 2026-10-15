@@ -7637,7 +7637,6 @@ impl Process {
 
     /// Project the exact scanning holder only for immutable classification.
     /// The caller ends these loans before advancing or claiming a candidate.
-    #[cfg(feature = "mailbox-await-borrowed-watch")]
     pub(crate) fn selected_mailbox_await_scan_view(
         &self,
         generation: core::num::NonZeroU64,

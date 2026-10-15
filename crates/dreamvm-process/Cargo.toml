@@ -13,8 +13,6 @@ fault-inject = ["dreamvm-resources/fault-inject"]
 # Maintainer-only process/message path counters. Runtime owners snapshot the
 # plain per-table counters only after their scheduler drive loops stop.
 test-observability = ["dreamvm-resources/test-observability"]
-# Private selected mailbox scan qualification; no facade forwarding.
-mailbox-await-borrowed-watch = []
 
 [dependencies]
 dreamvm-messaging = { path = "../dreamvm-messaging" }

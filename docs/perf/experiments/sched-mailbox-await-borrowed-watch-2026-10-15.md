@@ -1,12 +1,15 @@
 # Owning mailbox-await workload
 
 `cargo bench -p dreamvm-sched --bench mailbox_await --features mailbox-await-bench`
-builds an ordinary-library workload. The comparison adds only the direct
-`mailbox-await-borrowed-watch` feature. The fixed inputs are in
+builds the ordinary-library workload with the selected borrowed scan and scalar
+deadline observation. The fixed inputs are in
 [`sched-mailbox-await-borrowed-watch-inputs-2026-10-15.json`](sched-mailbox-await-borrowed-watch-inputs-2026-10-15.json).
-Both peers use the scalar deadline observation getter; the decision changes
-only watch borrowing during scanning. Neither peer includes optional observers
-or a test-configured library.
+The historical comparison added the direct `mailbox-await-borrowed-watch`
+feature to a baseline that already used the scalar deadline getter. That
+selector and its duplicate owned scan implementation have been removed;
+replaying the historical comparison requires its preserved source and binaries.
+The maintained workload runs the selected implementation without optional
+observers or a test-configured library.
 
 Every await originates in committed bytecode calling the actual
 `dreamvm_native:get_state/2` BIF. Normal admission owns its original recipe,
@@ -62,7 +65,8 @@ scan witness is included observation work; it stops after its first positive
 witness and is disabled on all other rows. Output reports distinct checked
 per-owner reply/DOWN/busy/token/source receipts, helper counts and actual
 variable service/logical-slot counts. No per-round logging runs in the hot
-loop. Freeze both peers from one committed source, bind embedded fixture and
-toolchain inputs, qualify every reduced smoke, then obtain a quiet-host lease
-for A/A and seven interleaved A/B pairs. Report CPU, cycles, instructions,
-peak RSS and ELF footprint without an application or allocation-saving claim.
+loop. Measurement binds committed source, embedded fixtures and toolchain
+inputs, qualifies every reduced control, and uses a quiet-host lease for A/A
+and seven interleaved A/B pairs. CPU, cycles, instructions, peak RSS and ELF
+footprint describe whole-command component work; they do not establish an
+application or allocation-saving claim.

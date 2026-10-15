@@ -64,8 +64,6 @@ classic-accept-poll-bench = ["beam"]
 callback-ancestry-bench = ["beam"]
 callback-ancestry-walk = ["beam"]
 native-caller-reverse = ["beam"]
-# Private owning consumer of the process mailbox scan experiment.
-mailbox-await-borrowed-watch = ["beam", "dreamvm-process/mailbox-await-borrowed-watch"]
 mailbox-await-bench = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]

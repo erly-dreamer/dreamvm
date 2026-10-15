@@ -30643,34 +30643,12 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         }
 
         if phase == Phase::Scanning {
-            #[cfg(not(feature = "mailbox-await-borrowed-watch"))]
-            let Some((reply_alias, monitor, timed_out)) = self
-                .process()
-                .selected_mailbox_await_scan_snapshot(generation)
-            else {
-                return SelectedMailboxAwaitDrive::Fatal { incident: None };
-            };
-            #[cfg(not(feature = "mailbox-await-borrowed-watch"))]
-            let watched = [reply_alias, monitor];
-            #[cfg(not(feature = "mailbox-await-borrowed-watch"))]
-            let preparation = {
-                let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
-                let ResidentAccess::Current(resident) = &mut self.context.residents else {
-                    unreachable!("a mailbox-await service owns its current resident")
-                };
-                term_context.prepare_next_selected_mailbox_await(
-                    resident.process_mut(),
-                    generation,
-                    &watched,
-                )
-            };
-            #[cfg(feature = "mailbox-await-borrowed-watch")]
             let (preparation, timed_out) = {
                 let term_context = dreamvm_process::ProcessTermContext::new(heap_scope);
                 let ResidentAccess::Current(resident) = &mut self.context.residents else {
                     unreachable!("a mailbox-await service owns its current resident")
                 };
-                match term_context.prepare_next_selected_mailbox_await_borrowed(
+                match term_context.prepare_next_selected_mailbox_await(
                     resident.process_mut(),
                     generation,
                 ) {

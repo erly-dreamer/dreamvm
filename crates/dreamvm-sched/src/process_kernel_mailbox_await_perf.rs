@@ -669,8 +669,7 @@ pub(crate) fn run_from_env() {
         Work::Empty | Work::DeadlineLive | Work::DeadlineMismatch | Work::DeadlineRetired
     );
     println!(
-        "ordinary_library=true test=false observers=false borrowed_watch={} topology=shared-vm-scheduler-homes helper={helper} worker_stack_bytes={}",
-        cfg!(feature = "mailbox-await-borrowed-watch"),
+        "ordinary_library=true test=false observers=false borrowed_watch=true topology=shared-vm-scheduler-homes helper={helper} worker_stack_bytes={}",
         crate::BEAM_INTERP_STACK_SIZE
     );
     let _ = dreamvm_bif_erlang::selected_stateless_bif_link_anchor();
