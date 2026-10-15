@@ -116,6 +116,24 @@ impl<'store> SelectedNativeRunLease<'store> {
         self.lease
     }
 
+    /// Observe the original Task's parked external controls without exporting them.
+    ///
+    /// Call after caller preparation when measuring live depth: preparation
+    /// removes retired controls from this same bank.
+    ///
+    /// # Errors
+    /// Refuses a lease without an active BEAM Task.
+    #[cfg(feature = "test-observability")]
+    #[doc(hidden)]
+    pub fn parked_external_caller_count(&mut self) -> Result<usize, SelectedNativeLoanRefusal> {
+        self.lease
+            .with_active_beam(|scope| {
+                let (task, _heap, _store, _resident) = scope.into_parts();
+                task.parked_native_callers.len()
+            })
+            .map_err(|_| SelectedNativeLoanRefusal::NotBeam)
+    }
+
     /// Preadmit one inert caller attachment and Task control slot before invocation.
     ///
     /// # Errors

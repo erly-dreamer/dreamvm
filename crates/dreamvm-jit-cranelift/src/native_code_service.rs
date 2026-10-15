@@ -5740,6 +5740,99 @@ mod tests {
     #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
     #[cfg(feature = "execution-word-jit")]
     #[test]
+    fn real_scheduler_nested_external_callers_resume_once_from_deep_bank() {
+        use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
+
+        // Awaiting focused pinned-OTP fixture generation/registration. Until
+        // then this source checkpoint is intentionally not a qualified test.
+        for depth in [0, 1, 16, 64] {
+            let mut bifs = BifTable::new();
+            bifs.extend_process_bif_resolver();
+            let plan = production_plan(&bifs);
+            let first = lowered_fixture_module("jit_nested_external_a", &bifs);
+            let second = lowered_fixture_module("jit_nested_external_b", &bifs);
+            let driver = lowered_fixture_module("jit_nested_external_drv", &bifs);
+            let raw_source = |module: &dreamvm_ir::DreamModule| {
+                let BeamSourceIdentity::RawBeam(source) = module.metadata.source_identity else {
+                    panic!("committed source-backed fixture");
+                };
+                source
+            };
+            let sources = [raw_source(&first), raw_source(&second)];
+            let (construction, provider) =
+                execution_word_invocation::build_selected((*plan).clone());
+            let service = provider.upgrade().expect("original service owner");
+            for module in [&first, &second] {
+                let waiter = pending(service.request_module(module, &bifs, declaration(plan.limits())));
+                assert_eq!(await_terminal(&waiter), NativeTextTerminal::Owned);
+            }
+            drop(service);
+
+            let environment = Arc::new(dreamvm_resources::env_store::EnvStore::from_pairs(
+                std::iter::empty::<(String, String)>(),
+            ));
+            let mut scheduler = Scheduler::with_environment_and_native_code_service(
+                dreamvm_atom_table::AtomTable::default(),
+                bifs,
+                environment,
+                construction,
+            )
+            .expect("qualified real scheduler");
+            scheduler.activate_portable_module(first).expect("first callable publication");
+            scheduler.activate_portable_module(second).expect("second callable publication");
+            let activated = scheduler.activate_portable_module(driver).expect("bytecode driver");
+            let function = scheduler.atom_table().intern("entry").expect("entry atom");
+            let entry = scheduler
+                .prepare_selected_direct_entry(function, &[erly_etf::Term::Integer(depth)])
+                .expect("ordinary direct entry");
+            let pid = scheduler.try_spawn_activated_boot_driver(activated, entry).expect("driver");
+            execution_word_invocation::deep_external_observation::begin(sources);
+            let mut finished = false;
+            for _ in 0..10000 {
+                match scheduler.run_one() {
+                    RunResult::Exited(owner, reason, value) if owner == pid => {
+                        assert!(matches!(reason, SchedulerExitReason::Normal));
+                        let expected = if depth == 0 {
+                            erly_etf::Term::SmallInteger(0)
+                        } else {
+                            erly_etf::Term::SmallInteger(u8::try_from(depth).expect("bounded depth"))
+                        };
+                        assert_eq!(dreamvm_etf::owned_to_etf(value).expect("actual return"), expected);
+                        finished = true;
+                        break;
+                    }
+                    RunResult::Exception(owner, error) if owner == pid => {
+                        panic!("nested actual native caller raised: {error:?}");
+                    }
+                    _ => {}
+                }
+            }
+            let counts = execution_word_invocation::deep_external_observation::finish();
+            assert!(finished, "nested fixture exceeded scheduler bound: {counts:?}");
+            let depth = usize::try_from(depth).expect("nonnegative fixture input");
+            assert_eq!(counts.fresh, depth + 1, "every recursive entry is actual native: {counts:?}");
+            assert_eq!(counts.resumed, depth, "one generated continuation resume per external return: {counts:?}");
+            assert_eq!(counts.duplicate_resumes, 0, "a continuation cannot resume twice: {counts:?}");
+            assert_eq!(counts.max_parked, depth, "actual live parked bank, not input depth: {counts:?}");
+
+            let service = provider.upgrade().expect("original live service");
+            let bindings: Vec<_> = lock(&service.inner.state).bindings.iter().filter_map(|slot| {
+                match slot {
+                    BindingSlot::Owned(binding) => Some(Arc::downgrade(binding)),
+                    _ => None,
+                }
+            }).collect();
+            assert!(!bindings.is_empty(), "actual admitted native bindings");
+            service.close();
+            await_closed(&service);
+            assert!(bindings.iter().all(|binding| binding.upgrade().is_none()),
+                "finished nested callers retained generated bindings");
+        }
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "linux", not(miri)))]
+    #[cfg(feature = "execution-word-jit")]
+    #[test]
     fn real_scheduler_nonmember_tail_wrapper_keeps_useful_native_cycle() {
         use dreamvm_sched::{RunResult, Scheduler, SchedulerExitReason};
         let mut bifs = BifTable::new();

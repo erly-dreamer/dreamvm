@@ -1,0 +1,65 @@
+//! Untimed evidence for the real nested external-return regression only.
+use super::*;
+
+#[derive(Debug, Default)]
+pub(in crate::native_code_service) struct Counts {
+    pub fresh: usize,
+    pub resumed: usize,
+    pub max_parked: usize,
+    pub duplicate_resumes: usize,
+}
+
+struct Watch {
+    sources: [RawBeamSha256; 2],
+    counts: Counts,
+    resumed_controls: std::collections::BTreeSet<usize>,
+}
+
+std::thread_local! {
+    static WATCH: std::cell::RefCell<Option<Watch>> = const {
+        std::cell::RefCell::new(None)
+    };
+}
+
+pub(in crate::native_code_service) fn begin(sources: [RawBeamSha256; 2]) {
+    WATCH.with_borrow_mut(|watch| {
+        assert!(watch.is_none(), "one nested external observation per thread");
+        *watch = Some(Watch {
+            sources,
+            counts: Counts::default(),
+            resumed_controls: std::collections::BTreeSet::new(),
+        });
+    });
+}
+
+pub(super) fn watches(request: &NativeLocalCallEntryRequest) -> bool {
+    WATCH.with_borrow(|watch| {
+        watch.as_ref().is_some_and(|watch| {
+            matches!(request.callable().module().module().metadata.source_identity,
+                BeamSourceIdentity::RawBeam(source) if watch.sources.contains(&source))
+        })
+    })
+}
+
+pub(super) fn record(request: &NativeLocalCallEntryRequest, resumed: bool, parked: usize) {
+    WATCH.with_borrow_mut(|watch| {
+        let watch = watch.as_mut().expect("selected watched source");
+        watch.counts.max_parked = watch.counts.max_parked.max(parked);
+        if resumed {
+            watch.counts.resumed += 1;
+            // All callers are allocated on descent; ascent makes no further
+            // invocation. The original boxed continuation and request stay
+            // put until retirement, so this workload cannot reuse an address
+            // to disguise a second resume. This is no invocation capability.
+            if !watch.resumed_controls.insert(std::ptr::from_ref(request).addr()) {
+                watch.counts.duplicate_resumes += 1;
+            }
+        } else {
+            watch.counts.fresh += 1;
+        }
+    });
+}
+
+pub(in crate::native_code_service) fn finish() -> Counts {
+    WATCH.with_borrow_mut(|watch| watch.take().expect("started observation").counts)
+}

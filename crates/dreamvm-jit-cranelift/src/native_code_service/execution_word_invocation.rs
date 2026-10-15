@@ -18,6 +18,9 @@ use dreamvm_term::{DecodedExecutionWord, execution_word_proof};
 #[cfg(feature = "prepared-effect-loop-jit")]
 mod prepared_effect_loop;
 
+#[cfg(test)]
+pub(super) mod deep_external_observation;
+
 /// Construct a fresh lifecycle owner and its weak selected executor per VM.
 #[doc(hidden)]
 pub fn selected_native_code_service_factory() -> SelectedNativeServiceFactory {
@@ -345,6 +348,8 @@ impl SelectedNativeExecutor for Executor {
             Box::new(Continuation {
                 request,
                 binding,
+                #[cfg(test)]
+                deep_entered: false,
                 scratch: Some(scratch),
                 external: None,
                 scalar_calls: None,
@@ -410,6 +415,8 @@ impl SelectedNativeExecutor for Executor {
 struct Continuation {
     request: NativeLocalCallEntryRequest,
     binding: CodeBindingLease,
+    #[cfg(test)]
+    deep_entered: bool,
     scratch: Option<Scratch>,
     external: Option<PreparedNativeExternalCaller>,
     scalar_calls: Option<ScalarCalls>,
@@ -664,6 +671,8 @@ fn run<'store>(
     mut lease: SelectedNativeRunLease<'store>,
     mut continuation: Box<Continuation>,
 ) -> SelectedNativeRunResult<'store> {
+    #[cfg(test)]
+    let resumed = std::mem::replace(&mut continuation.deep_entered, true);
     if continuation.scratch.is_none() {
         continuation.scratch = Scratch::new(&continuation.binding);
         if continuation.scratch.is_none() {
@@ -682,6 +691,14 @@ fn run<'store>(
             return SelectedNativeRunResult::new(lease, SelectedNativeOutcome::ContinueBytecode);
         };
         continuation.external = Some(prepared);
+    }
+    #[cfg(test)]
+    if deep_external_observation::watches(&continuation.request) {
+        deep_external_observation::record(
+            &continuation.request,
+            resumed,
+            lease.parked_external_caller_count().expect("original active Task"),
+        );
     }
     if continuation.scalar_calls.is_none() {
         continuation.scalar_calls = prepare_scalar_calls(&mut lease, &continuation.binding);
