@@ -5722,8 +5722,10 @@ fn resident_mailbox_ref_ordinal_borrowed<'refs>(
             if !alias {
                 return Ok(None);
             }
-            tail.with_ordinary_ref(|reference| refs.clone().position(|watched| watched == reference))
-                .map(Option::flatten)
+            tail.with_ordinary_ref(|reference| {
+                refs.clone().position(|watched| watched == reference)
+            })
+            .map(Option::flatten)
         })?
         .transpose()
         .map(Option::flatten)
@@ -6085,15 +6087,16 @@ impl ProcessTermContext<'_> {
         &self,
         process: &mut Process,
         generation: core::num::NonZeroU64,
-    ) -> Result<(ResidentMailboxAwaitPreparation, bool), ResidentMailboxAwaitPreparationFailure> {
+    ) -> Result<(ResidentMailboxAwaitPreparation, bool), ResidentMailboxAwaitPreparationFailure>
+    {
         let candidate = process
             .next_selected_mailbox_await_candidate(generation)
             .map_err(ResidentMailboxAwaitPreparationFailure::Candidate)?;
-        let (watched, timed_out) = process
-            .selected_mailbox_await_scan_view(generation)
-            .ok_or(ResidentMailboxAwaitPreparationFailure::Candidate(
+        let (watched, timed_out) = process.selected_mailbox_await_scan_view(generation).ok_or(
+            ResidentMailboxAwaitPreparationFailure::Candidate(
                 crate::ResidentReceiveCandidateRejection::Stale,
-            ))?;
+            ),
+        )?;
         let Some(candidate) = candidate else {
             return Ok((ResidentMailboxAwaitPreparation::Empty, timed_out));
         };
@@ -6123,7 +6126,10 @@ impl ProcessTermContext<'_> {
         process
             .claim_selected_mailbox_await_candidate(generation, candidate, live_token)
             .map_err(ResidentMailboxAwaitPreparationFailure::Candidate)?;
-        Ok((ResidentMailboxAwaitPreparation::Matched { watched_index }, timed_out))
+        Ok((
+            ResidentMailboxAwaitPreparation::Matched { watched_index },
+            timed_out,
+        ))
     }
 
     /// Lend the exact matched-message root through one lexical owner borrow.
@@ -11105,9 +11111,13 @@ mod native_mailbox_tests {
         heap.with_term_scope(|mut scope| {
             let context = ProcessTermContext::new(&mut scope);
             #[cfg(not(feature = "mailbox-await-borrowed-watch"))]
-            let prepared = context.prepare_next_selected_mailbox_await(
-                &mut process, generation, &[reply_alias.clone(), monitor.clone()],
-            ).expect("the reply candidate projects");
+            let prepared = context
+                .prepare_next_selected_mailbox_await(
+                    &mut process,
+                    generation,
+                    &[reply_alias.clone(), monitor.clone()],
+                )
+                .expect("the reply candidate projects");
             #[cfg(feature = "mailbox-await-borrowed-watch")]
             let prepared = {
                 let (prepared, timed_out) = context
@@ -11282,9 +11292,13 @@ mod native_mailbox_tests {
         let receive_trace = heap.with_term_scope(|mut scope| {
             let context = ProcessTermContext::new(&mut scope);
             #[cfg(not(feature = "mailbox-await-borrowed-watch"))]
-            let prepared = context.prepare_next_selected_mailbox_await(
-                &mut process, generation, &[reply_alias, monitor.clone()],
-            ).expect("the DOWN candidate projects after timeout");
+            let prepared = context
+                .prepare_next_selected_mailbox_await(
+                    &mut process,
+                    generation,
+                    &[reply_alias, monitor.clone()],
+                )
+                .expect("the DOWN candidate projects after timeout");
             #[cfg(feature = "mailbox-await-borrowed-watch")]
             let prepared = {
                 let (prepared, timed_out) = context
@@ -11369,13 +11383,22 @@ mod native_mailbox_tests {
         let generation = process.commit_selected_mailbox_await(admission);
         #[cfg(feature = "mailbox-await-borrowed-watch")]
         {
-            assert_eq!(process.selected_mailbox_await_timeout_generation(&wrong_timer), None);
-            assert_eq!(process.selected_mailbox_await_timeout_generation(&timeout_ref), Some(generation));
+            assert_eq!(
+                process.selected_mailbox_await_timeout_generation(&wrong_timer),
+                None
+            );
+            assert_eq!(
+                process.selected_mailbox_await_timeout_generation(&timeout_ref),
+                Some(generation)
+            );
         }
         assert!(!process.mark_selected_mailbox_await_timed_out(generation, &wrong_timer));
         assert!(process.mark_selected_mailbox_await_timed_out(generation, &timeout_ref));
         #[cfg(feature = "mailbox-await-borrowed-watch")]
-        assert_eq!(process.selected_mailbox_await_timeout_generation(&timeout_ref), None);
+        assert_eq!(
+            process.selected_mailbox_await_timeout_generation(&timeout_ref),
+            None
+        );
         let recipe = process
             .take_selected_mailbox_await_recipe(
                 generation,
@@ -11405,7 +11428,10 @@ mod native_mailbox_tests {
         assert!(next_generation > generation);
         assert!(!process.mark_selected_mailbox_await_timed_out(generation, &wrong_timer));
         #[cfg(feature = "mailbox-await-borrowed-watch")]
-        assert_eq!(process.selected_mailbox_await_timeout_generation(&wrong_timer), None);
+        assert_eq!(
+            process.selected_mailbox_await_timeout_generation(&wrong_timer),
+            None
+        );
     }
 
     #[cfg(feature = "mailbox-await-borrowed-watch")]
@@ -11414,12 +11440,15 @@ mod native_mailbox_tests {
         let (mut process, mut heap, table) = fixture_process();
         let domain = table.identity_domain();
         let timeout = domain.mint_ref([301, 0, 0]).unwrap();
-        let admission = process.prepare_selected_mailbox_await(
-            domain.mint_ref([302, 0, 0]).unwrap(),
-            domain.mint_ref([303, 0, 0]).unwrap(),
-            domain.mint_pid(304, 0).unwrap(),
-            Some(timeout.clone()), Box::new(NeverResume),
-        ).unwrap();
+        let admission = process
+            .prepare_selected_mailbox_await(
+                domain.mint_ref([302, 0, 0]).unwrap(),
+                domain.mint_ref([303, 0, 0]).unwrap(),
+                domain.mint_pid(304, 0).unwrap(),
+                Some(timeout.clone()),
+                Box::new(NeverResume),
+            )
+            .unwrap();
         let generation = process.commit_selected_mailbox_await(admission);
         let stale = core::num::NonZeroU64::new(generation.get() + 1).unwrap();
         heap.with_term_scope(|mut scope| {
@@ -11431,17 +11460,26 @@ mod native_mailbox_tests {
                 ))
             ));
             assert_eq!(
-                context.prepare_next_selected_mailbox_await_borrowed(&mut process, generation).unwrap(),
+                context
+                    .prepare_next_selected_mailbox_await_borrowed(&mut process, generation)
+                    .unwrap(),
                 (ResidentMailboxAwaitPreparation::Empty, false),
             );
             assert!(process.mark_selected_mailbox_await_timed_out(generation, &timeout));
             assert_eq!(
-                context.prepare_next_selected_mailbox_await_borrowed(&mut process, generation).unwrap(),
+                context
+                    .prepare_next_selected_mailbox_await_borrowed(&mut process, generation)
+                    .unwrap(),
                 (ResidentMailboxAwaitPreparation::Empty, true),
             );
-            drop(process.take_selected_mailbox_await_recipe(
-                generation, crate::SelectedMailboxAwaitResumeEvent::TimedOut,
-            ).unwrap());
+            drop(
+                process
+                    .take_selected_mailbox_await_recipe(
+                        generation,
+                        crate::SelectedMailboxAwaitResumeEvent::TimedOut,
+                    )
+                    .unwrap(),
+            );
             assert!(matches!(
                 context.prepare_next_selected_mailbox_await_borrowed(&mut process, generation),
                 Err(ResidentMailboxAwaitPreparationFailure::Candidate(

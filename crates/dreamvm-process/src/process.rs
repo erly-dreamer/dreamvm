@@ -7638,10 +7638,8 @@ impl Process {
         else {
             return None;
         };
-        (common.generation == generation).then_some((
-            [&common.reply_alias, &common.monitor],
-            common.timed_out,
-        ))
+        (common.generation == generation)
+            .then_some(([&common.reply_alias, &common.monitor], common.timed_out))
     }
 
     /// Return the original generation for one still-unsettled exact deadline.
