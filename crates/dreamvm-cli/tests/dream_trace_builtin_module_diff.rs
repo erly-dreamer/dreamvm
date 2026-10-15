@@ -144,3 +144,84 @@ fn probe_lines(output: &str) -> Vec<String> {
         .map(str::to_owned)
         .collect()
 }
+
+// OTP dbg.erl::trace_port1(file, ...) opens the same linked-in driver used
+// by fprof's file mode. Keep flush/readback separate from port termination:
+// neither a trace-delivered acknowledgment nor a live descriptor is a flush.
+const FILE_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell
+main([Path]) ->
+    process_flag(trap_exit, true),
+    io:format("opening file tracer~n"),
+    Port = (dbg:trace_port(file, Path))(),
+    io:format("opened file tracer~n"),
+    Session = trace:session_create(file_destination, Port, []),
+    1 = trace:process(Session, self(), true, [send]),
+    self() ! file_trace_probe,
+    receive file_trace_probe -> ok after 5000 -> error(probe_timeout) end,
+    1 = trace:process(Session, self(), false, [send]),
+    [0] = erlang:port_control(Port, $f, []),
+    {ok, Bytes} = file:read_file(Path),
+    <<0, Size:32, Encoded:Size/binary>> = Bytes,
+    {trace, Owner, send, file_trace_probe, Owner} = binary_to_term(Encoded),
+    Owner = self(),
+    io:format("file_flush=exact_event~n"),
+    true = port_close(Port),
+    receive {'EXIT', Port, normal} -> ok
+    after 5000 -> error(port_close_timeout)
+    end,
+    {ok, Bytes} = file:read_file(Path),
+    Parent = self(),
+    Client = dbg:trace_client(file, Path,
+        {fun(end_of_trace, State) -> Parent ! file_readback_done, State;
+            (Event, State) -> Parent ! {file_readback, Event}, State
+         end, []}),
+    true = is_pid(Client),
+    receive {file_readback, {trace, Owner, send, file_trace_probe, Owner}} -> ok
+    after 5000 -> error(file_readback_timeout)
+    end,
+    receive file_readback_done -> ok
+    after 5000 -> error(file_readback_end_timeout)
+    end,
+    trace:session_destroy(Session),
+    io:format("file_close=exact_readback~n"),
+    halt(0).
+"#;
+
+#[test]
+fn nonwrapping_file_tracer_flush_and_close_preserve_exact_event() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script = support::executable_tempfile("trace-file", ".escript", FILE_DRIVER);
+    let work = support::tempdir("trace-file");
+    for dream in [false, true] {
+        let path = work.join(if dream { "dream.trace" } else { "otp.trace" });
+        let mut command = std::process::Command::new("timeout");
+        command.arg("30");
+        if dream {
+            command.arg(support::dream_bin()).arg("escript");
+        } else {
+            command.arg(otp_root.join("bin/escript"));
+        }
+        let output = command
+            .arg(&script)
+            .arg(&path)
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("ERL_FLAGS", "+S 2:2")
+            .env("RUST_LOG", "off")
+            .output()
+            .expect("run real file tracer probe");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(output.status.success(), "dream={dream}: {text}");
+        assert_eq!(
+            probe_lines(&text),
+            ["file_flush=exact_event", "file_close=exact_readback"],
+            "dream={dream}: {text}",
+        );
+    }
+}
