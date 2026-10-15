@@ -18,6 +18,7 @@ tcp_connected() ->
     {ok, A} = gen_tcp:accept(L, 2000),
     p("tcp_open_priority_raw", fun() -> raw_priority(C) end),
     raw_encoding(C),
+    requested_snapshot_shapes("tcp", C),
     %% buffer default (driver default 9216, independent of kernel)
     p("tcp_buffer_default", fun() -> inet:getopts(C, [buffer]) end),
     %% recbuf round-trip: set N, read back kernel-adjusted value + buffer tracking
@@ -53,6 +54,7 @@ tcp_connected() ->
          (try erlang:port_control(C, 16#03f1a318, [1])
           catch Class:Reason -> {caught, Class, Reason} end)}
     end),
+    p("tcp_empty_closed", fun() -> inet:getopts(C, []) end),
     catch gen_tcp:close(C),
     catch gen_tcp:close(A),
     catch gen_tcp:close(L),
@@ -123,6 +125,7 @@ tcp_outputv_trace(Controller) ->
 
 udp() ->
     {ok, U} = gen_udp:open(0, [binary, {active, false}, {priority, 2}]),
+    requested_snapshot_shapes("udp", U),
     p("udp_open_priority_raw", fun() -> raw_priority(U) end),
     p("udp_buffer_default", fun() -> inet:getopts(U, [buffer]) end),
     p("udp_set_recbuf", fun() -> inet:setopts(U, [{recbuf, 65536}]) end),
@@ -185,6 +188,7 @@ tcp_listen() ->
                                  {recbuf, 65536}, {sndbuf, 65536},
                                  {nodelay, true}, {keepalive, true},
                                  {reuseaddr, true}, {priority, 5}]),
+    requested_snapshot_shapes("listen", L),
     %% listen-time kernel opts read back live (previously stale defaults)
     p("listen_kernel_opts",
       fun() -> inet:getopts(L, [recbuf, sndbuf, buffer, nodelay, keepalive,
@@ -252,6 +256,37 @@ raw_driver_words(S) ->
         {Set, Wire, Decoded, Refused, Prefix, Tail, TailValue}
     after
         raw_control(S, 7, Saved)
+    end.
+
+%% Query the same real descriptors through both the selected API and original
+%% driver's byte control. Supplied raw bytes intentionally resemble option IDs;
+%% they are raw input, never subsequent named requests. No host read may move
+%% after the raw SO_ERROR request merely because its reply comes first.
+requested_snapshot_shapes(Tag, S) ->
+    All = [recbuf,sndbuf,nodelay,keepalive,reuseaddr,linger,tos,priority,
+           reuseport,broadcast,dontroute,ttl,recvtos,recvttl,keepidle,keepintvl,
+           keepcnt,ipv6_v6only,recvtclass,tclass,multicast_if,multicast_ttl,
+           multicast_loop],
+    Ids = [7,6,10,1,0,3,9,8,17,4,2,46,43,47,52,53,51,16,44,41,11,12,13],
+    p(Tag ++ "_requested_shapes", fun() ->
+        {inet:getopts(S, []), inet:getopts(S, [active,mode,packet]),
+         inet:getopts(S, [recbuf,mode,recbuf]), inet:getopts(S, All)}
+    end),
+    p(Tag ++ "_raw_requested_shapes", fun() ->
+        {raw_control(S, 8, []), raw_control(S, 8, [22,24,23]),
+         raw_control(S, 8, [7,24,7]), raw_control(S, 8, Ids)}
+    end),
+    case os:type() of
+        {unix, linux} ->
+            Error = <<34, 1:32, 4:32, 0, 4:32>>,
+            Supplied = <<34, 1:32, 4:32, 1, 4:32, 0,10,7,11>>,
+            p(Tag ++ "_raw_mixed_queries", fun() ->
+                {raw_control(S, 8, [Error,7]),
+                 raw_control(S, 8, [Supplied,6]),
+                 raw_control(S, 8, [Error,255,7]),
+                 raw_control(S, 8, [7,34,0])}
+            end);
+        _ -> ok
     end.
 
 raw_words(Options) ->
