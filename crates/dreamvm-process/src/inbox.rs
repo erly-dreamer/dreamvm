@@ -1199,15 +1199,29 @@ pub struct ResidentSignalPublicationRecipe {
 enum ResidentSystemTaskReplyResult {
     SystemTask(bool),
     SuspensionTag(erly_symbols::Atom),
+    ProcessFlag {
+        reference: dreamvm_term::Ref,
+        previous: Option<usize>,
+    },
 }
 
 /// Canonical retained role for system-task or asynchronous suspension replies.
 #[doc(hidden)]
 #[must_use = "a caller reply recipe must prepare, stage, or retire"]
-pub struct ResidentSystemTaskReplyRecipe {
-    request_id: OwnedTerm,
-    tag: erly_symbols::Atom,
-    result: ResidentSystemTaskReplyResult,
+pub enum ResidentSystemTaskReplyRecipe {
+    SystemTask {
+        request_id: OwnedTerm,
+        tag: erly_symbols::Atom,
+        result: bool,
+    },
+    SuspensionTag {
+        request_id: OwnedTerm,
+        status: erly_symbols::Atom,
+    },
+    ProcessFlag {
+        reference: dreamvm_term::Ref,
+        previous: Option<usize>,
+    },
 }
 
 /// Destination-built selected call-trace event.
@@ -4009,11 +4023,11 @@ impl ResidentExitTraceRecipe {
 
 impl std::fmt::Debug for ResidentSystemTaskReplyRecipe {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("ResidentSystemTaskReplyRecipe")
-            .field("tag", &self.tag)
-            .field("result", &self.result)
-            .finish_non_exhaustive()
+        formatter.write_str(match self {
+            Self::SystemTask { .. } => "SystemTaskReply",
+            Self::SuspensionTag { .. } => "SuspensionTagReply",
+            Self::ProcessFlag { .. } => "ProcessFlagReply",
+        })
     }
 }
 
@@ -4055,15 +4069,22 @@ impl ResidentSystemTaskReplyRecipe {
                 erly_symbols::Atom::known("check_process_code")
             }
         };
-        Ok(Self {
+        Ok(Self::SystemTask {
             request_id,
             tag,
-            result: ResidentSystemTaskReplyResult::SystemTask(result),
+            result,
         })
     }
 
     fn into_request_id(self) -> OwnedTerm {
-        self.request_id
+        match self {
+            Self::SystemTask { request_id, .. } | Self::SuspensionTag { request_id, .. } => {
+                request_id
+            }
+            Self::ProcessFlag { .. } => {
+                unreachable!("a rootless flag reply has no owned request identifier")
+            }
+        }
     }
 
     fn into_prepared_parts(
@@ -4077,26 +4098,65 @@ impl ResidentSystemTaskReplyRecipe {
         ),
         ResidentSystemTaskReplyPlanPreparationFailure,
     > {
-        let (result_atom, suspension_tag) = match &self.result {
-            ResidentSystemTaskReplyResult::SystemTask(result) => (
-                erly_symbols::Atom::known(if *result { "true" } else { "false" }),
-                false,
+        let (tag, result, roots_len) = match &self {
+            Self::SystemTask { tag, result, .. } => (
+                tag.clone(),
+                ResidentSystemTaskReplyResult::SystemTask(*result),
+                1,
             ),
-            ResidentSystemTaskReplyResult::SuspensionTag(status) => (status.clone(), true),
+            Self::SuspensionTag { status, .. } => (
+                erly_symbols::Atom::known("system"),
+                ResidentSystemTaskReplyResult::SuspensionTag(status.clone()),
+                1,
+            ),
+            Self::ProcessFlag {
+                reference,
+                previous,
+            } => (
+                erly_symbols::Atom::known("system"),
+                ResidentSystemTaskReplyResult::ProcessFlag {
+                    reference: reference.clone(),
+                    previous: *previous,
+                },
+                0,
+            ),
         };
-        let tag = self.tag.clone();
-        let plan = match PreparedTermBuildPlan::build(1, move |builder, roots| {
-            let tag = builder.atom(tag)?;
-            let request_id = builder.existing(
-                roots
-                    .get(0)
-                    .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
-            )?;
-            let result = builder.atom(result_atom)?;
-            let reply = if suspension_tag {
-                builder.tuple(&[request_id, result])?
-            } else {
-                builder.tuple(&[tag, request_id, result])?
+        let plan = match PreparedTermBuildPlan::build(roots_len, |builder, roots| {
+            let reply = match &result {
+                ResidentSystemTaskReplyResult::ProcessFlag {
+                    reference,
+                    previous,
+                } => {
+                    let reference = builder.reference(reference.clone())?;
+                    let value = match previous {
+                        Some(depth) => builder.unsigned_integer(*depth as u64)?,
+                        None => builder.atom(erly_symbols::Atom::known("badarg"))?,
+                    };
+                    builder.tuple(&[reference, value])?
+                }
+                ResidentSystemTaskReplyResult::SystemTask(value) => {
+                    let tag = builder.atom(tag.clone())?;
+                    let request_id = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let value = builder.atom(erly_symbols::Atom::known(if *value {
+                        "true"
+                    } else {
+                        "false"
+                    }))?;
+                    builder.tuple(&[tag, request_id, value])?
+                }
+                ResidentSystemTaskReplyResult::SuspensionTag(status) => {
+                    let request_id = builder.existing(
+                        roots
+                            .get(0)
+                            .ok_or(RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                    )?;
+                    let value = builder.atom(status.clone())?;
+                    builder.tuple(&[request_id, value])?
+                }
             };
             builder.select_result(reply)
         }) {
@@ -4104,16 +4164,19 @@ impl ResidentSystemTaskReplyRecipe {
             Err(RegionSetTermBuildRejection::Allocation) => {
                 return Err(ResidentSystemTaskReplyPlanPreparationFailure::Retry(self));
             }
-            Err(_) => {
-                return Err(ResidentSystemTaskReplyPlanPreparationFailure::Fatal(self));
-            }
+            Err(_) => return Err(ResidentSystemTaskReplyPlanPreparationFailure::Fatal(self)),
         };
         let mut request_ids = Vec::new();
-        if request_ids.try_reserve_exact(1).is_err() {
+        if request_ids.try_reserve_exact(roots_len).is_err() {
             return Err(ResidentSystemTaskReplyPlanPreparationFailure::Retry(self));
         }
-        request_ids.push(self.request_id);
-        Ok((request_ids, plan, self.tag, self.result))
+        match self {
+            Self::SystemTask { request_id, .. } | Self::SuspensionTag { request_id, .. } => {
+                request_ids.push(request_id)
+            }
+            Self::ProcessFlag { .. } => {}
+        }
+        Ok((request_ids, plan, tag, result))
     }
 
     fn from_prepared_parts(
@@ -4122,15 +4185,30 @@ impl ResidentSystemTaskReplyRecipe {
         result: ResidentSystemTaskReplyResult,
     ) -> Self {
         let mut request_ids = request_id.into_iter();
-        let request_id = request_ids
-            .next()
-            .expect("one reply preparation retains one request identifier");
+        let recipe = match result {
+            ResidentSystemTaskReplyResult::ProcessFlag {
+                reference,
+                previous,
+            } => Self::ProcessFlag {
+                reference,
+                previous,
+            },
+            ResidentSystemTaskReplyResult::SystemTask(result) => Self::SystemTask {
+                request_id: request_ids
+                    .next()
+                    .expect("one system reply retains its request identifier"),
+                tag,
+                result,
+            },
+            ResidentSystemTaskReplyResult::SuspensionTag(status) => Self::SuspensionTag {
+                request_id: request_ids
+                    .next()
+                    .expect("one tag reply retains its request identifier"),
+                status,
+            },
+        };
         debug_assert!(request_ids.next().is_none());
-        Self {
-            request_id,
-            tag,
-            result,
-        }
+        recipe
     }
 }
 
@@ -10599,10 +10677,9 @@ impl PreparedResidentSystemTaskReplyBatch {
         tag: OwnedTerm,
         status: erly_symbols::Atom,
     ) -> Result<Self, ResidentSystemTaskReplyRecipeFailure> {
-        let recipe = ResidentSystemTaskReplyRecipe {
+        let recipe = ResidentSystemTaskReplyRecipe::SuspensionTag {
             request_id: tag,
-            tag: erly_symbols::Atom::known("system"),
-            result: ResidentSystemTaskReplyResult::SuspensionTag(status),
+            status,
         };
         let batch = match PreparedOwnedBatch::try_with_capacity(1) {
             Ok(batch) => batch,
@@ -10622,11 +10699,37 @@ impl PreparedResidentSystemTaskReplyBatch {
         let Some(StagedEntry::ResidentSystemTaskReply(recipe)) = self.entry.as_mut() else {
             unreachable!("a prepared tag reply retains its canonical source role")
         };
-        assert!(matches!(
-            recipe.result,
-            ResidentSystemTaskReplyResult::SuspensionTag(_)
-        ));
-        recipe.result = ResidentSystemTaskReplyResult::SuspensionTag(status);
+        let ResidentSystemTaskReplyRecipe::SuspensionTag {
+            status: current, ..
+        } = recipe
+        else {
+            unreachable!("a suspension reply retains its tag purpose")
+        };
+        *current = status;
+    }
+
+    pub(crate) fn try_process_flag(reference: dreamvm_term::Ref) -> Result<Self, ()> {
+        let recipe = ResidentSystemTaskReplyRecipe::ProcessFlag {
+            reference,
+            previous: None,
+        };
+        let batch = PreparedOwnedBatch::try_with_capacity(1).map_err(|_| ())?;
+        Ok(Self {
+            entry: Some(StagedEntry::ResidentSystemTaskReply(recipe)),
+            batch,
+        })
+    }
+
+    pub(crate) fn select_process_flag_previous(&mut self, previous: usize) {
+        let Some(StagedEntry::ResidentSystemTaskReply(
+            ResidentSystemTaskReplyRecipe::ProcessFlag {
+                previous: current, ..
+            },
+        )) = self.entry.as_mut()
+        else {
+            unreachable!("a flag reply retains its scalar purpose")
+        };
+        *current = Some(previous);
     }
 
     #[allow(

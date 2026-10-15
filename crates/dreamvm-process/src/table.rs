@@ -3439,6 +3439,15 @@ impl PreparedResidentSignalDelivery {
         batch.select_suspension_status(status);
     }
 
+    /// Select the previous save-calls depth in the preadmitted caller reply.
+    #[doc(hidden)]
+    pub fn select_process_flag_previous(&mut self, previous: usize) {
+        let PreparedResidentDeliveryBatch::SystemTaskReply(batch) = &mut self.batch else {
+            unreachable!("a process flag reply retains one destination build")
+        };
+        batch.select_process_flag_previous(previous);
+    }
+
     /// Select immutable trace state before the reply enters caller ingress.
     #[doc(hidden)]
     pub fn select_trace_info_result(
@@ -4421,6 +4430,21 @@ impl PreparedResidentDeliveryRoute {
         let batch =
             crate::inbox::PreparedResidentSystemTaskReplyBatch::try_suspension_tag(tag, status)
                 .map_err(PreparedResidentSystemTaskReplyFailure)?;
+        Ok(PreparedResidentSignalDelivery {
+            route: self.0,
+            batch: PreparedResidentDeliveryBatch::SystemTaskReply(batch),
+        })
+    }
+
+    /// Prepare the ordinary `{Ref, Result}` reply for an ordered flag request.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_process_flag_reply(
+        self,
+        reference: dreamvm_term::Ref,
+    ) -> Result<PreparedResidentSignalDelivery, ()> {
+        let batch =
+            crate::inbox::PreparedResidentSystemTaskReplyBatch::try_process_flag(reference)?;
         Ok(PreparedResidentSignalDelivery {
             route: self.0,
             batch: PreparedResidentDeliveryBatch::SystemTaskReply(batch),
