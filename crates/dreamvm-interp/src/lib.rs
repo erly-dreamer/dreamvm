@@ -17001,7 +17001,7 @@ fn resolve_init_get_argument_answer(
 }
 
 impl InitGetArgumentAnswer {
-    fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
         PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -17076,7 +17076,7 @@ impl NetKernelResultAnswer {
         }
     }
 
-    fn prepare_plan(self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
+    fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
         PreparedTermBuildPlan::build(0, move |builder, roots| {
             if !roots.is_empty() {
                 return Err(RegionSetTermBuildRejection::InvalidBuiltTerm);
@@ -17309,7 +17309,7 @@ impl ResidentCompatibilityBuildAnswer {
 
 impl RuntimeDebuggerNotifyAnswer {
     fn prepare_plan(&self) -> Result<PreparedTermBuildPlan, RegionSetTermBuildRejection> {
-        let caller = self.caller.clone();
+        let caller = &self.caller;
         let session = self.session;
         PreparedTermBuildPlan::build(3, move |builder, roots| {
             let mfa = roots
@@ -45466,7 +45466,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ResidentBuildArgumentSelection::Explicit(Box::new([])),
                     holder
                         .init_get_argument
-                        .clone()
+                        .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
@@ -45484,7 +45484,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                     ResidentBuildArgumentSelection::Explicit(Box::new([])),
                     holder
                         .net_kernel_result
-                        .clone()
+                        .as_ref()
                         .ok_or(ResidentStatelessBifFailure::Dispatch)?
                         .prepare_plan()
                         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?,
@@ -70307,17 +70307,17 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                 return Some(self.finish_resident_stateless_bif_replay());
             }
 
-            let caller = self.process.pid.clone();
+            let caller = &self.process.pid;
             let identity_domain = self.proc_ctx.as_deref()?.services.identity_domain();
             let answer = match dreamvm_bif_erlang::debugger::registered() {
-                Some((debugger, _)) if debugger == caller => Err("abort"),
+                Some((debugger, _)) if &debugger == caller => Err("abort"),
                 Some((debugger, session))
                     if caller.local_parts(identity_domain).is_some()
                         && debugger.local_parts(identity_domain).is_some() =>
                 {
                     Ok(RuntimeDebuggerNotifyAnswer {
                         debugger,
-                        caller,
+                        caller: caller.clone(),
                         session,
                     })
                 }
