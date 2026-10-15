@@ -448,3 +448,16 @@ pub fn lists_seq_admission_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     process_kernel::lists_seq_admission_perf::run_from_env();
 }
+
+/// Run the private real-BEAM subtraction root-retirement comparison.
+///
+/// # Panics
+/// Panics for invalid fixed inputs or violated result and retirement laws.
+#[cfg(all(feature = "lists-subtract-roots-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn lists_subtract_roots_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("subtraction timing requires a normal library without optional observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::lists_subtract_roots_perf::run_from_env();
+}

@@ -72,6 +72,8 @@ process-info-selected-fields = ["beam"]
 process-info-snapshot-bench = ["beam"]
 # Private real-BEAM lists:seq admission consumer; no decision forwarding.
 lists-seq-admission-bench = ["beam"]
+# Private real-BEAM subtraction consumer; no decision forwarding.
+lists-subtract-roots-bench = ["beam"]
 mailbox-await-bench = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
 prepared-effect-loop-jit = ["beam", "dreamvm-interp/prepared-effect-loop-jit"]
@@ -369,4 +371,9 @@ harness = false
 [[bench]]
 name = "lists_seq_admission"
 required-features = ["lists-seq-admission-bench"]
+harness = false
+
+[[bench]]
+name = "lists_subtract_roots"
+required-features = ["lists-subtract-roots-bench"]
 harness = false

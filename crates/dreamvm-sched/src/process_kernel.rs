@@ -112190,3 +112190,12 @@ mod subtract_root_tests;
 ))]
 #[path = "process_kernel_lists_seq_admission_perf.rs"]
 pub(crate) mod lists_seq_admission_perf;
+
+#[cfg(all(
+    feature = "lists-subtract-roots-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_lists_subtract_roots_perf.rs"]
+pub(crate) mod lists_subtract_roots_perf;
