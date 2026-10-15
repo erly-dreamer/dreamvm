@@ -432,3 +432,137 @@ fn file_tracer_at_another_scheduler_home_preserves_name_events() {
         &["file_cross_owner_names=register_unregister_once"],
     );
 }
+
+const PROCESS_DOMAIN_DRIVER: &str = r#"#!/usr/bin/env escript
+%%! -noshell +S 2:2
+-export([pulse/3]).
+
+main(_) ->
+    Parent = self(),
+    {Runner, Ref} = spawn_opt(fun() -> run_domain(Parent) end,
+                             [{scheduler, 1}, monitor]),
+    receive {domain_result, Runner, Result} -> io:format("process=~0p~n", [Result]);
+            {'DOWN', Ref, process, Runner, Why} -> error({domain_failed, Why})
+    after 10000 -> error(domain_timeout)
+    end,
+    receive {'DOWN', Ref, process, Runner, normal} -> ok
+    after 2000 -> error(runner_timeout)
+    end.
+
+run_domain(Parent) ->
+    Session = trace:session_create(process_domain, self(), []),
+    1 = trace:function(Session, {?MODULE, pulse, 3}, true, [local]),
+    A = new_worker(1),
+    B = new_worker(2),
+    ExistingCount = bulk(Session, existing, true),
+    ExistingEvents = observe([A, B], existing, 1, true),
+    C = new_worker(2),
+    ExistingFuture = observe([C], existing_future, 1, false),
+    AllCount = bulk(Session, all, true),
+    AllEvents = observe([A, B, C], all, 2, true),
+    D = new_worker(1),
+    AllFuture = observe([D], all_future, 1, true),
+    DisableCount = bulk_internal_existing(Session),
+    DisabledEvents = observe([A, B], disabled, 3, false),
+    E = new_worker(2),
+    RetainedDefault = observe([E], retained_default, 1, true),
+    ClearCount = bulk(Session, all, false),
+    ClearedEvents = observe([E], cleared, 2, false),
+    F = new_worker(1),
+    ClearedDefault = observe([F], cleared_default, 1, false),
+    true = trace:session_destroy(Session),
+    lists:foreach(fun(Pid) -> Pid ! stop end, [A, B, C, D, E, F]),
+    Parent ! {domain_result, self(),
+              {ExistingCount, ExistingEvents, ExistingFuture,
+               AllCount, AllEvents, AllFuture,
+               DisableCount, DisabledEvents, RetainedDefault,
+               ClearCount, ClearedEvents, ClearedDefault}}.
+
+bulk(Session, Selector, Enable) ->
+    Before = length(processes()),
+    Count = trace:process(Session, Selector, Enable, [call]),
+    After = length(processes()),
+    Count =:= Before andalso Count =:= After.
+
+bulk_internal_existing(Session) ->
+    Before = length(processes()),
+    Count = erts_internal:trace(Session, existing_processes, false, [call]),
+    After = length(processes()),
+    Count =:= Before andalso Count =:= After.
+
+new_worker(Home) ->
+    Parent = self(),
+    Worker = spawn_opt(fun() ->
+        put(original_owner, self()),
+        Parent ! {ready, self()},
+        domain_loop(Parent, 0)
+    end, [{scheduler, Home}]),
+    receive {ready, Worker} -> Worker after 2000 -> error(worker_timeout) end.
+
+domain_loop(Parent, Count) ->
+    receive
+        {pulse, Tag} -> pulse(Parent, Tag, Count), domain_loop(Parent, Count + 1);
+        stop -> ok
+    end.
+
+pulse(Parent, Tag, Count) ->
+    Parent ! {body, self(), Tag, Count + 1, get(original_owner) =:= self()}.
+
+observe(Workers, Tag, Count, Expected) ->
+    lists:foreach(fun(Pid) -> Pid ! {pulse, Tag} end, Workers),
+    lists:all(fun(Pid) ->
+        receive {body, Pid, Tag, Count, true} -> ok
+        after 2000 -> error({body_timeout, Tag})
+        end,
+        Ref = erlang:trace_delivered(Pid),
+        receive {trace_delivered, Pid, Ref} -> ok
+        after 2000 -> error(trace_timeout)
+        end,
+        Events = calls(Pid, Tag, []),
+        Events =:= case Expected of true -> [call]; false -> [] end
+    end, Workers).
+
+calls(Pid, Tag, Acc) ->
+    receive {trace, Pid, call, {?MODULE, pulse, [_, Tag, _]}} ->
+        calls(Pid, Tag, [call | Acc])
+    after 0 -> Acc
+    end.
+"#;
+
+#[test]
+fn session_process_domains_apply_across_homes_and_keep_future_defaults_distinct() {
+    let Some(otp_root) = otp_root() else {
+        return;
+    };
+    let script =
+        support::executable_tempfile("trace-process-domain", ".escript", PROCESS_DOMAIN_DRIVER);
+    for dream in [false, true] {
+        let binary = if dream {
+            support::dream_bin()
+        } else {
+            support::tool_bin(&otp_root, "escript")
+        };
+        let mut command = assert_cmd::Command::new(binary);
+        if dream {
+            command.arg("escript");
+        }
+        let output = command
+            .arg(&script)
+            .env("DREAM_OTP_ROOT", &otp_root)
+            .env("RUST_LOG", "off")
+            .timeout(std::time::Duration::from_secs(30))
+            .output()
+            .expect("run original process-domain probe");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.status.success(), "dream={dream}: {text}");
+        assert_eq!(
+            probe_lines(&text),
+            ["process={true,true,true,true,true,true,true,true,true,true,true,true}"],
+            "dream={dream}: {text}"
+        );
+    }
+}
