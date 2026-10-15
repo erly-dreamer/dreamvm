@@ -111,13 +111,23 @@ impl Fixture {
         assert!(self.registry.slots.lock().unwrap().is_empty());
         if aligned {
             assert_eq!(self.extra.len(), self.sockets.len());
-            assert_eq!(self.receipts.descriptors.load(Ordering::Relaxed), self.sockets.len());
-            assert_eq!(self.receipts.exits.load(Ordering::Relaxed), self.extra.len() + 1);
+            assert_eq!(
+                self.receipts.descriptors.load(Ordering::Relaxed),
+                self.sockets.len()
+            );
+            assert_eq!(
+                self.receipts.exits.load(Ordering::Relaxed),
+                self.extra.len() + 1
+            );
             for (key, slot) in &self.sockets {
                 assert!(matches!(*slot.state.lock().unwrap(), SockState::Closed));
                 assert!(self.registry.closed_info(key).is_some());
             }
-            assert!(self.extra.iter().all(|pid| !self.table.live_set_handle().contains(pid)));
+            assert!(
+                self.extra
+                    .iter()
+                    .all(|pid| !self.table.live_set_handle().contains(pid))
+            );
         }
         self.footprint("retired");
         #[cfg(feature = "socket-exit-associations")]
@@ -238,14 +248,21 @@ fn unrelated(fixture: &mut Fixture, total: usize, cpus: &[usize]) -> usize {
 fn io(fixture: &mut Fixture, total: usize, cpus: &[usize], aligned: bool) -> usize {
     assert_eq!(fixture.sockets.len(), cpus.len());
     let owners: Vec<_> = if aligned {
-        fixture.sockets.iter().map(|(_, slot)| slot.owner().unwrap()).collect()
+        fixture
+            .sockets
+            .iter()
+            .map(|(_, slot)| slot.owner().unwrap())
+            .collect()
     } else {
         cpus.iter().map(|_| fixture.participant()).collect()
     };
     for (index, owner) in owners.iter().enumerate() {
         assert!(owner.local_parts(fixture.table.identity_domain()).is_some());
         assert!(!owners[..index].contains(owner));
-        assert_eq!(fixture.sockets[index].1.owner().as_ref() == Some(owner), aligned);
+        assert_eq!(
+            fixture.sockets[index].1.owner().as_ref() == Some(owner),
+            aligned
+        );
     }
     let registry = Arc::clone(&fixture.registry);
     let received = std::thread::scope(|scope| {
