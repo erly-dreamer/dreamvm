@@ -725,6 +725,10 @@ returns `false`. The value-producing `Bif1` in OTP's `erl_eval` uses this
 stateless row, while guard lowering retains the interpreter's separate
 `IsNumber` test opcode.
 
+The same canonical C-BIF query qualifies the interpreter's traced native
+BIF tail continuation. Native extensions and Erlang-implemented wrappers do
+not acquire OTP's BIF-specific return semantics from mere registration.
+
 Selected `erlang:is_builtin/3` borrows canonical atoms and a small integer,
 then consults the pinned OTP C-BIF inventory. OTP's `bif.c::is_builtin_3`
 accepts negative small arities and returns `false`; a bignum or a non-atom

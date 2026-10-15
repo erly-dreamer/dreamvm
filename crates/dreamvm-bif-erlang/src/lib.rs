@@ -105,6 +105,8 @@ pub mod breakpoint;
 mod canonical_bifs;
 mod records_mod;
 pub use canonical_bifs::CANONICAL_BIFS;
+#[doc(hidden)]
+pub use canonical_bifs::is_canonical_bif;
 mod checksum;
 mod cmp;
 mod counters;

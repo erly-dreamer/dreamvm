@@ -598,7 +598,7 @@ pub static CANONICAL_BIFS: &[(&str, &str, u32)] = &[
 /// Returns `true` iff `module:function/arity` is a canonical OTP C-BIF, i.e.
 /// what `erlang:is_builtin/3` reports `true` for. Binary search over
 /// [`CANONICAL_BIFS`].
-pub(crate) fn is_canonical_bif(module: &str, function: &str, arity: u32) -> bool {
+pub fn is_canonical_bif(module: &str, function: &str, arity: u32) -> bool {
     CANONICAL_BIFS
         .binary_search_by(|&(m, f, a)| {
             m.cmp(module)

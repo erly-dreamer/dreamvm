@@ -722,6 +722,14 @@ Capacity refusal retains the original request and candidate, and comparison yiel
 cancelled holders release the seat through their existing postlease source
 retirement, without lending process words to the table publication.
 
+A traced native BIF tail call retains its original source-IP continuation,
+matching OTP's traced `call_light_bif_only` normal-call return before the
+wrapper returns. The existing native-origin mark and canonical OTP C-BIF classification
+qualify that semantic caller; native extensions retain their prior behavior.
+The existing tail frame publishes once before re-returning through the outer
+frame. A resolved BEAM handoff clears native origin before applying ordinary
+same-session tail collapse. This adds no event route or replacement frame.
+
 `lists:reverse/1` follows the admitted OTP wrapper through ordinary bytecode
 dispatch; only its genuine `reverse/2` leaf is a native BIF. The same wrapper
 owns short-list clauses and observable nested call/return tracing in every

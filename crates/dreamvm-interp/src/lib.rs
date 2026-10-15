@@ -3531,7 +3531,7 @@ impl ReturnFrame {
 #[derive(Debug)]
 pub struct ReturnTraceMark {
     /// Per-session call-entry snapshots for normal return and exception unwind.
-    /// Provider generation, destination, MFA and timestamp remain frozen until
+    /// Provider generation, destination, MFA and timestamp mode remain frozen until
     /// the existing publication continuation consumes each terminal action.
     routes: Vec<SelectedReturnTraceRoute>,
     // Scalar previous-instrumented-function traps, sharing this exact frame.
@@ -3551,6 +3551,19 @@ pub struct ReturnTraceMark {
     /// at the call site only for locally-breakpointed callees, so a return from
     /// an untraced frame never fires `return_to` even while the flag is set.
     pub return_to: bool,
+}
+
+impl ReturnTraceMark {
+    /// OTP traced BIF tail calls return inside their original source function.
+    /// A named preflight alone is provisional: BEAM/native extensions must
+    /// not acquire this BIF-specific continuation from their registration.
+    fn native_bif_tail_origin(&self) -> Option<&SelectedNativeTraceOrigin> {
+        let origin = self.native_origin.as_ref().filter(|origin| origin.tail)?;
+        let frozen = self.routes.iter().find_map(|route| route.mark.as_ref())?;
+        let (module, function, arity) = frozen.callee_mfa();
+        dreamvm_bif_erlang::is_canonical_bif(module.as_str(), function.as_str(), arity)
+            .then_some(origin)
+    }
 }
 
 /// Exact native trace continuation. Result words remain in X0 or the
@@ -64062,29 +64075,45 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
             let (module, function, arity) = frozen.callee_mfa();
             let needs_value = mark.routes.iter().any(|route| route.return_from);
             let current = self.cur_module.owner().dispatch_borrow();
-            let caller = self
-                .process
-                .call_stack
-                .iter()
-                .rev()
-                .find(|frame| {
-                    frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
-                        && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
-                })
-                .and_then(|frame| {
-                    let owner = frame
-                        .return_module
-                        .as_ref()
-                        .map(|owner| owner.dispatch_borrow());
-                    let caller = owner.as_ref().unwrap_or(&current);
-                    caller.function_at_ip(frame.return_ip).map(|function| {
-                        (
-                            caller.atom(caller.name).atom().clone(),
-                            caller.atom(function.name).atom().clone(),
-                            function.arity,
-                        )
+            let caller = if let Some(origin) = mark.native_bif_tail_origin() {
+                // OTP call_light_bif_only dispatches a traced BIF as a normal
+                // call, then returns through the original wrapper instruction.
+                // A BEAM handoff clears this origin before installing its mark.
+                if !origin.owner.same_owner(self.cur_module.owner()) {
+                    return Err(SelectedCallTraceEmissionFailure::StaleRequest.into());
+                }
+                let function = current
+                    .function_at_ip(origin.ip)
+                    .ok_or(SelectedCallTraceEmissionFailure::StaleRequest)?;
+                Some((
+                    current.atom(current.name).atom().clone(),
+                    current.atom(function.name).atom().clone(),
+                    function.arity,
+                ))
+            } else {
+                self.process
+                    .call_stack
+                    .iter()
+                    .rev()
+                    .find(|frame| {
+                        frame.return_ip != TAIL_TRACE_RETURN_SENTINEL
+                            && frame.return_ip != APPLY_FUN_RETURN_SENTINEL
                     })
-                });
+                    .and_then(|frame| {
+                        let owner = frame
+                            .return_module
+                            .as_ref()
+                            .map(|owner| owner.dispatch_borrow());
+                        let caller = owner.as_ref().unwrap_or(&current);
+                        caller.function_at_ip(frame.return_ip).map(|function| {
+                            (
+                                caller.atom(caller.name).atom().clone(),
+                                caller.atom(function.name).atom().clone(),
+                                function.arity,
+                            )
+                        })
+                    })
+            };
             let generation = self
                 .process
                 .next_selected_call_trace_generation
@@ -83486,14 +83515,19 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         // suppress a duplicate `return_to` when the chain already carries one,
         // and push no frame if nothing is left to emit.
 
-        for route in &mut mark.routes {
-            if route.return_to
-                && Self::selected_tail_chain_has_return_to(
-                    &self.process.call_stack,
-                    route.session_id,
-                )
-            {
-                route.return_to = false;
+        // A canonical BIF's surviving native origin owns its normal return
+        // inside this tail caller. It must precede the outer caller's return.
+        // Resolved BEAM entry consumes that origin before reaching this helper.
+        if mark.native_bif_tail_origin().is_none() {
+            for route in &mut mark.routes {
+                if route.return_to
+                    && Self::selected_tail_chain_has_return_to(
+                        &self.process.call_stack,
+                        route.session_id,
+                    )
+                {
+                    route.return_to = false;
+                }
             }
         }
 
