@@ -1,0 +1,60 @@
+# Owning mailbox-await workload
+
+`cargo bench -p dreamvm-sched --bench mailbox_await --features mailbox-await-bench`
+builds an ordinary-library workload. The comparison adds only the direct
+`mailbox-await-borrowed-watch` feature. The fixed inputs are in
+[`sched-mailbox-await-borrowed-watch-inputs-2026-10-15.json`](sched-mailbox-await-borrowed-watch-inputs-2026-10-15.json).
+Neither peer includes optional observers or a test-configured library.
+
+Every await originates in committed bytecode calling the actual
+`dreamvm_native:get_state/2` BIF. Normal admission owns its original recipe,
+reply alias, monitor, optional timer and scan. Control inputs use the original
+canonical ETF recipe and scheduler mailbox publication; no inbox, cursor,
+selected request or cleanup authority is replaced.
+
+One or four real `SchedulerSet` homes share one VM identity domain. Workers
+pin to their named final CPUs before spawning actual callers and targets,
+verify local residency and shared VM identity, and retain all sibling homes
+through the terminal barrier. Four-owner rows divide one fixed await total
+among those homes. They are shared-domain component controls, not application
+throughput or an independent-VM comparison.
+
+Positive rows drive ordinary `run_one`. Every target reports its ready event
+and exactly one actual system request. Each reply result, caller identity,
+round and retained-message count is checked. The real caller drains all
+unmatched messages in exact owner/round/index order and rejects extras.
+Ordinary and alias reply shapes uniquely identify the admitted reply reference;
+the actual target exit emits its real monitor DOWN. Reported watch ordinals
+are inferred from these unique matching identities, not sampled from a new
+observer API. Independent process laws test actual matched ordinal custody.
+
+The alias row uses a real target-side sequential token before its one reply.
+The caller checks label `53127` and serial `{0,1}` before sending its result
+notification. Other rows require absent label/serial observations and no live
+token after terminal settlement. Cleanup checks the original alias is absent,
+both monitor halves are absent and no live original wheel entry remains.
+`TimerWheel::read` returns `Some(0)` for an unswept due entry, so `None` proves
+entry absence. Finite positive rows first prove a future live timer and then
+prove its cancellation. Zero timeout instead requires a real observation of
+`Scanning` with `timed_out=true` during ordinary service, then the existing
+`'$busy'` result and retained-message receipts. If ordinary service collapses
+that phase before observation, the row fails; it never forces a timeout flag.
+
+Empty work repeats the existing owning scan consumer helper and checks
+`Parked`, with one genuine admitted await completed normally afterward.
+Deadline work repeats only the existing immutable timeout observation helper:
+live returns its original generation, mismatch returns `None` for another
+same-VM reference, and retired returns `None` against the still-live caller
+after normal terminal cleanup. These are helper controls, not `run_one`
+throughput or timer expiry latency.
+
+Whole-command metrics include VM construction, activation, admission,
+verification, normal service, barriers and destruction. The zero-timeout
+scan witness is included observation work; it stops after its first positive
+witness and is disabled on all other rows. Output reports distinct checked
+per-owner reply/DOWN/busy/token/source receipts, helper counts and actual
+variable service/logical-slot counts. No per-round logging runs in the hot
+loop. Freeze both peers from one committed source, bind embedded fixture and
+toolchain inputs, qualify every reduced smoke, then obtain a quiet-host lease
+for A/A and seven interleaved A/B pairs. Report CPU, cycles, instructions,
+peak RSS and ELF footprint without an application or allocation-saving claim.
