@@ -59,13 +59,8 @@ mod linux {
                 let buffer = builder.resource(resource)?;
                 let mut binaries = builder.nil()?;
                 for index in (0..count).rev() {
-                    let binary =
-                        builder.binary(OwnedBinaryBytes::from_vec(vec![
-                            byte.wrapping_add(
-                                index as u8
-                            );
-                            len
-                        ]))?;
+                    let byte = byte.wrapping_add(index as u8);
+                    let binary = builder.binary(OwnedBinaryBytes::from_vec(vec![byte; len]))?;
                     binaries = builder.cons(binary, binaries)?;
                 }
                 let nil = builder.nil()?;
