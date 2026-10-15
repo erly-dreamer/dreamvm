@@ -11,8 +11,6 @@ use dreamvm_error::{
 #[derive(Debug, Default)]
 struct Probe {
     armed: bool,
-    refuse_plan: bool,
-    refusals: usize,
     attempts: usize,
     closed: usize,
 }
@@ -25,18 +23,8 @@ struct Reset;
 impl Drop for Reset {
     fn drop(&mut self) {
         PROBE.with(|probe| *probe.borrow_mut() = Probe::default());
+        yielding_plan_refusal::reset();
     }
-}
-
-pub(super) fn refuse_one_plan() -> bool {
-    PROBE.with(|probe| {
-        let mut probe = probe.borrow_mut();
-        if !core::mem::take(&mut probe.refuse_plan) {
-            return false;
-        }
-        probe.refusals += 1;
-        true
-    })
 }
 
 pub(super) fn targets_query(destination: &RunningYieldingResumeDestination<'_, '_>) -> bool {
@@ -82,9 +70,9 @@ pub(super) fn resume_direct_refusal_law(
     PROBE.with(|probe| {
         let mut probe = probe.borrow_mut();
         probe.armed = false;
-        probe.refuse_plan = true;
         probe.attempts += 1;
     });
+    yielding_plan_refusal::arm();
     let mut context = YieldingResumeContext::new(destination);
     assert!(matches!(
         continuation.resume(&mut context),
@@ -103,7 +91,7 @@ pub(super) fn resume_direct_refusal_law(
             .1,
         origin
     );
-    PROBE.with(|probe| assert_eq!(probe.borrow().refusals, 1));
+    assert_eq!(yielding_plan_refusal::snapshot(), (false, 1));
     // The first plan is built only after Query saved its descriptor snapshot
     // and first value. Closing the real native resource now makes any later
     // resource lookup fail; a retained snapshot must still finish all fields.
@@ -136,6 +124,7 @@ fn actual_selected_getopts_query_retains_snapshot_across_direct_publication_refu
         .unwrap();
     let _entered = runtime.enter();
     let _reset = Reset;
+    yielding_plan_refusal::reset();
     let mut bifs = dreamvm_bif_erlang::BifTable::new();
     let original = *bifs
         .entry(bifs.lookup("inet", "getopts", 2).unwrap())
@@ -204,7 +193,8 @@ fn actual_selected_getopts_query_retains_snapshot_across_direct_publication_refu
     assert!(matches!(&result, erly_etf::Term::Atom(atom) if atom.as_str() == "snapshot_retained"));
     PROBE.with(|probe| {
         let probe = probe.borrow();
-        assert_eq!((probe.refusals, probe.attempts, probe.closed), (1, 2, 1));
-        assert!(!probe.armed && !probe.refuse_plan);
+        assert_eq!((probe.attempts, probe.closed), (2, 1));
+        assert!(!probe.armed);
     });
+    assert_eq!(yielding_plan_refusal::snapshot(), (false, 1));
 }

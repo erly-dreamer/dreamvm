@@ -18059,6 +18059,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     continuation.as_mut(),
                     &mut destination,
                 )
+            } else if prim_buffer_write_tests::targets_write(&destination) {
+                prim_buffer_write_tests::resume_observing_refusal(
+                    continuation.as_mut(),
+                    &mut destination,
+                )
             } else {
                 let mut context = dreamvm_error::YieldingResumeContext::new(&mut destination);
                 let step = continuation.resume(&mut context);
@@ -60148,7 +60153,7 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
         target: dreamvm_error::YieldingBuildTarget,
     ) -> Result<(), dreamvm_error::YieldingResumeFailure> {
         #[cfg(test)]
-        if getopts_snapshot_tests::refuse_one_plan() {
+        if yielding_plan_refusal::refuse_one_plan() {
             return Err(dreamvm_error::YieldingResumeFailure::RootInventory);
         }
         let target = self
@@ -111172,3 +111177,43 @@ mod ets_binding_scope_tests;
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel/getopts_snapshot_tests.rs"]
 mod getopts_snapshot_tests;
+
+#[cfg(all(test, feature = "beam"))]
+#[path = "process_kernel/prim_buffer_write_tests.rs"]
+mod prim_buffer_write_tests;
+
+// The two component tests share the same existing destination refusal point.
+#[cfg(all(test, feature = "beam"))]
+mod yielding_plan_refusal {
+    std::thread_local! {
+        static STATE: std::cell::Cell<(bool, usize)> = const {
+            std::cell::Cell::new((false, 0))
+        };
+    }
+
+    pub(super) fn reset() {
+        STATE.with(|state| state.set((false, 0)));
+    }
+
+    pub(super) fn arm() {
+        STATE.with(|state| {
+            let (armed, count) = state.get();
+            assert!(!armed, "only one destination refusal is pending");
+            state.set((true, count));
+        });
+    }
+
+    pub(super) fn snapshot() -> (bool, usize) {
+        STATE.with(std::cell::Cell::get)
+    }
+
+    pub(super) fn refuse_one_plan() -> bool {
+        STATE.with(|state| {
+            let (armed, count) = state.get();
+            if armed {
+                state.set((false, count + 1));
+            }
+            armed
+        })
+    }
+}
