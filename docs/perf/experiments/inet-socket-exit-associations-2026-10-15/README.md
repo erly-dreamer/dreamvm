@@ -89,6 +89,11 @@ both peers. Run seven A/A pairs followed by at least seven interleaved A/B
 pairs per row with the same CPU placement on a quiet host. Report median and
 range for usable `instructions:u`, `cycles:u`, process CPU time, and process
 maximum RSS; keep unrelated PMU events separate and check counter scheduling.
+The fixed runner's perf counters enclose its Python wait4 wrapper, the workload
+process and its worker threads. CPU time is the workload child's total user
+plus system CPU across those threads; maximum RSS is that child process's
+high-water mark. Do not report the enclosing counter totals as isolated
+registry-kernel instructions or cycles.
 The orchestrator grants every build and measurement window.
 
 The candidate reports actual index PID rows, socket pairs, tickets, and hash
