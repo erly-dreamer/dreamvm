@@ -7,6 +7,7 @@ license.workspace = true
 description = "BEAM process scheduling, runtime coordination, and reduction accounting for DREAM"
 
 [features]
+selected-owner-exit-bench = ["beam"]
 default = ["beam"]
 native-processes = ["dep:dreamvm-gc", "dep:dreamvm-nif", "dep:dreamvm-messaging", "dep:erly-etf"]
 beam = [
@@ -343,4 +344,9 @@ harness = false
 [[bench]]
 name = "classic_accept_poll"
 required-features = ["classic-accept-poll-bench"]
+harness = false
+
+[[bench]]
+name = "selected_owner_exit"
+required-features = ["selected-owner-exit-bench"]
 harness = false

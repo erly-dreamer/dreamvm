@@ -395,3 +395,17 @@ pub fn classic_accept_poll_benchmark() {
     #[cfg(not(any(test, feature = "test-observability")))]
     process_kernel::classic_accept_poll_perf::run_from_env();
 }
+
+/// Run the owning selected-exit and constructed name-binding component workload.
+///
+/// # Panics
+///
+/// Panics for invalid inputs or violated workload/lifecycle contracts.
+#[cfg(all(feature = "selected-owner-exit-bench", target_os = "linux", not(loom)))]
+#[doc(hidden)]
+pub fn selected_owner_exit_benchmark() {
+    #[cfg(any(test, feature = "test-observability"))]
+    panic!("selected owner-exit timing requires ordinary libraries without observers");
+    #[cfg(not(any(test, feature = "test-observability")))]
+    process_kernel::inbound_name_perf::run_from_env();
+}

@@ -112114,6 +112114,15 @@ pub(crate) mod socket_exit_perf;
 #[path = "process_kernel_classic_accept_poll_perf.rs"]
 pub(crate) mod classic_accept_poll_perf;
 
+#[cfg(all(
+    feature = "selected-owner-exit-bench",
+    target_os = "linux",
+    not(loom),
+    not(any(test, feature = "test-observability"))
+))]
+#[path = "process_kernel_inbound_name_perf.rs"]
+pub(crate) mod inbound_name_perf;
+
 #[cfg(all(test, feature = "beam"))]
 #[path = "process_kernel/port_exit_progress_tests.rs"]
 mod port_exit_progress_tests;
