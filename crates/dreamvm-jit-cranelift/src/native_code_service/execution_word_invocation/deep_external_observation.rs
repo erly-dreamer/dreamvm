@@ -23,7 +23,10 @@ std::thread_local! {
 
 pub(in crate::native_code_service) fn begin(sources: [RawBeamSha256; 2]) {
     WATCH.with_borrow_mut(|watch| {
-        assert!(watch.is_none(), "one nested external observation per thread");
+        assert!(
+            watch.is_none(),
+            "one nested external observation per thread"
+        );
         *watch = Some(Watch {
             sources,
             counts: Counts::default(),
@@ -51,7 +54,10 @@ pub(super) fn record(request: &NativeLocalCallEntryRequest, resumed: bool, parke
             // invocation. The original boxed continuation and request stay
             // put until retirement, so this workload cannot reuse an address
             // to disguise a second resume. This is no invocation capability.
-            if !watch.resumed_controls.insert(std::ptr::from_ref(request).addr()) {
+            if !watch
+                .resumed_controls
+                .insert(std::ptr::from_ref(request).addr())
+            {
                 watch.counts.duplicate_resumes += 1;
             }
         } else {

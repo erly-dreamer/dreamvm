@@ -697,7 +697,9 @@ fn run<'store>(
         deep_external_observation::record(
             &continuation.request,
             resumed,
-            lease.parked_external_caller_count().expect("original active Task"),
+            lease
+                .parked_external_caller_count()
+                .unwrap_or_else(|_| panic!("original active Task")),
         );
     }
     if continuation.scalar_calls.is_none() {
