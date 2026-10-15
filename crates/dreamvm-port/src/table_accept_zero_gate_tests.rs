@@ -122,7 +122,7 @@ impl Fixture {
             dreamvm_resources::async_bif::set_current_pid(owner);
             dreamvm_resources::socket_delivery::set_current_registry(deliveries);
             dreamvm_bif_inet::set_current_tcp_registry(registry);
-            let plan = heap.with_term_scope(|mut scope| {
+            heap.with_term_scope(|mut scope| {
                 let words = [scope.small(0).unwrap(), scope.nil()];
                 let brand = NativeCallBrand::new();
                 let arguments = Arguments {
@@ -134,8 +134,7 @@ impl Fixture {
                     ClassicTcpFamily::Inet,
                 )
                 .unwrap()
-            });
-            plan
+            })
         };
         let route = plan.registry().clone();
         if let dreamvm_bif_inet::ClassicBirthRegistry::Tcp(registry) = &route {
