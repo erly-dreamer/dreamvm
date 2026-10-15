@@ -484,3 +484,17 @@ can select an owned same-pid application. `bif::ProcessApplyResult`,
 `bif::ResumeRecipe`, and `bif::resume` name the caught result and existing
 completion vocabulary without requiring application dependencies on lower
 runtime crates. The facade adds no execution authority.
+
+## Idle population diagnostic
+
+The private `native_population` example uses the existing SDK process,
+introspection and same-pid apply boundaries. It reports an empty VM, a
+Rust-only or half-activated mixed receiving population, and the reclaimed
+population in the same live VM. Original pid and empty-mail observations,
+Rust capture release and drained shutdown are checked. Host readiness and
+handle allocations are released before their relevant cutoffs.
+
+The integrator owns representative population runs and externally sampled
+RSS/PSS. Public process memory statistics exclude Rust allocations and do not
+prove physical directory or allocator shrink. The example installs no CLI
+allocation provider, changes no policy, and adds no runtime observer.

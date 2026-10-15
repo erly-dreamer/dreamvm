@@ -187,6 +187,34 @@ operation samples. Other groups keep their empty-code configuration.
 codec shape, service lifecycle, call path, and same-pid observations. It does
 not use those debug-build smoke timings as measurements.
 
+## Idle native population states
+
+The private `native_population` example exercises a bounded receiving
+population through the public SDK. Rust-only mode admits no application code;
+`--mixed` first applies the committed identity function in half the original
+processes, then parks all processes at receive. Run it on a quiet host with an
+external measurement controller, rather than treating its state checks as
+performance results:
+
+```console
+cargo run --release -p dreamvm-native --example native_population -- --count 10000
+cargo run --release -p dreamvm-native --example native_population -- --count 100000 --mixed
+```
+
+At `baseline`, the receiving population, and `reclaimed_live_vm`, the child
+flushes a marker and waits for one stdin line. This lets the controller sample
+RSS/PSS before releasing each phase. The program verifies the original pids,
+empty mailboxes, Rust capture drops, no remaining live processes or occupied
+heap words after exit, and drained VM shutdown. Host readiness channels and
+process-handle storage are released before the relevant snapshots.
+
+These are idle population and post-peak states, not active throughput or an
+allocation decomposition. Public `MemoryStats` excludes Rust allocations,
+allocator metadata and binary backing. External RSS/PSS includes retained
+VM directory capacity, host/runtime storage and allocator behavior; this
+embedded consumer does not install or attribute the CLI's allocator provider.
+The small tests exercise the same lifecycle without taking measurements.
+
 ## Calls from Rust into BEAM
 
 `Node::eval` runs the target MFA in a fresh BEAM helper process. The helper owns
