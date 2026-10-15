@@ -260,12 +260,9 @@ fn rust_host_action_retry_retains_rooted_front_until_exact_inventory_install() {
         })
         .expect("the refused Rust host retains its staged source");
 
-    for _ in 0..8 {
-        let _ = receiver.run_one();
-        if deliveries.load(Ordering::SeqCst) == 1 {
-            break;
-        }
-    }
+    // The retained General Service owns its retry deadline. Drive its actual
+    // idle wait instead of assuming a fixed number of slots advances time.
+    assert!(matches!(receiver.run(), RunResult::Drained));
     assert_eq!(
         deliveries.load(Ordering::SeqCst),
         1,
