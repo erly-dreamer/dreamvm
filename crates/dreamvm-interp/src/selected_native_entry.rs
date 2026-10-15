@@ -9,6 +9,31 @@ use dreamvm_native_statepoint::{
 };
 use std::sync::atomic::AtomicU64;
 
+#[cfg(feature = "test-observability")]
+std::thread_local! {
+    static SCOPED_CALLER_ADMISSION_REFUSAL: std::cell::Cell<Option<(InstructionSource, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Refuse one exact scoped caller allocation before its original owner moves.
+/// Returns whether the real admission boundary consumed the fault.
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub fn with_native_scoped_caller_admission_refusal<R>(
+    source: InstructionSource,
+    run: impl FnOnce() -> R,
+) -> (R, bool) {
+    struct Restore(Option<(InstructionSource, bool)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SCOPED_CALLER_ADMISSION_REFUSAL.set(self.0);
+        }
+    }
+    let _restore = Restore(SCOPED_CALLER_ADMISSION_REFUSAL.replace(Some((source, false))));
+    let result = run();
+    let refused = SCOPED_CALLER_ADMISSION_REFUSAL.get() == Some((source, true));
+    (result, refused)
+}
+
 /// Readiness observation by the original VM's selected execution consumer.
 #[doc(hidden)]
 pub trait NativeLocalCallEntryProbe: Send + Sync {
@@ -3649,6 +3674,11 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
         if request.entry_mode == NativeLocalCallEntryMode::TermControl {
             if self.process.native_local_call.pending_external.is_some() {
                 return Err(NativeLocalCallEntryRefusal::Publication);
+            }
+            #[cfg(feature = "test-observability")]
+            if SCOPED_CALLER_ADMISSION_REFUSAL.get() == Some((source, false)) {
+                SCOPED_CALLER_ADMISSION_REFUSAL.set(Some((source, true)));
+                return Err(NativeLocalCallEntryRefusal::Allocation);
             }
             // A scalar invocation's spare can retain its executable-return
             // hook. Scoped coordinates own no executable across this call, so

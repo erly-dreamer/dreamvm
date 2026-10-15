@@ -190,6 +190,9 @@ mod resident_owner_transfer;
 mod selected_native_entry;
 #[doc(hidden)]
 pub use dreamvm_native_statepoint::TermControlPlan;
+#[cfg(feature = "test-observability")]
+#[doc(hidden)]
+pub use selected_native_entry::with_native_scoped_caller_admission_refusal;
 pub use selected_native_entry::{
     NativeBinaryStep, NativeExternalCallerRetirement, NativeIntegerFrame, NativeIntegerParent,
     NativeIntegerSlot, NativeLocalCallContextLoan, NativeLocalCallEntryMode,

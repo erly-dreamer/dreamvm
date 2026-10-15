@@ -4876,6 +4876,7 @@ mod tests {
             (true, "load_and_run_trace_takeover"),
             (false, "load_and_run_resource"),
             (true, "load_and_run_resource"),
+            (true, "load_and_run_resource_refused"),
             (false, "load_and_run_killed"),
             (true, "load_and_run_killed"),
             (false, "load_and_run_limited"),
@@ -4887,6 +4888,7 @@ mod tests {
             (false, "retained_ping_pong"),
             (true, "retained_ping_pong"),
         ] {
+            let refused = function_name == "load_and_run_resource_refused";
             let retained = function_name == "retained_ping_pong";
             let ordinary = function_name == "load_and_repeat" || retained;
             let module = lowered_fixture_module(
@@ -4916,6 +4918,23 @@ mod tests {
                 BeamSourceIdentity::RawBeam(source) => source,
                 _ => panic!("real source"),
             };
+            let refused_source = refused.then(|| {
+                let plan = dreamvm_native_statepoint::prepare_term_control_plan(&module, head)
+                    .expect("real callback plan");
+                plan.sites()
+                    .iter()
+                    .find_map(|site| {
+                        let dreamvm_ir::Instruction::CallExt { dest, .. } =
+                            &module.instructions[site.source.offset.index()]
+                        else {
+                            return None;
+                        };
+                        (module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
+                            && module.atom_image.get(dest.function).unwrap().as_str() == "put")
+                            .then_some(site.source)
+                    })
+                    .expect("original dictionary write after collection and linked callback")
+            });
 
             let expected = dreamvm_native_code::RuntimeIdentity {
                 otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
@@ -4982,7 +5001,13 @@ mod tests {
             };
             let function = scheduler
                 .atom_table()
-                .intern(if retained { "run" } else { function_name })
+                .intern(if retained {
+                    "run"
+                } else if refused {
+                    "load_and_run_resource"
+                } else {
+                    function_name
+                })
                 .unwrap();
             execution_word_invocation::observation::begin_term(source, entry, 3);
             crate::execution_word_lowering::term_invocation::test_observation::begin();
@@ -5030,7 +5055,16 @@ mod tests {
             let pid = scheduler
                 .try_spawn_activated_boot_driver(activated, invocation)
                 .expect("actual original entry");
-            let result = scheduler.run_entry(&pid).unwrap_or_else(|error| {
+            let (result, did_refuse) = match refused_source {
+                Some(source) => {
+                    dreamvm_interp::with_native_scoped_caller_admission_refusal(source, || {
+                        scheduler.run_entry(&pid)
+                    })
+                }
+                None => (scheduler.run_entry(&pid), false),
+            };
+            assert_eq!(did_refuse, refused, "exact allocation boundary reached");
+            let result = result.unwrap_or_else(|error| {
                 if let dreamvm_interp::InterpError::OwnedUncaughtException(exception) = error {
                     let (_, _, reason, stack) = exception.into_parts();
                     panic!(
@@ -5095,7 +5129,7 @@ mod tests {
             }
             assert_eq!(
                 calls.term_returns,
-                u64::from(!killed && !reloaded && !trace_takeover),
+                u64::from(!killed && !reloaded && !trace_takeover && !refused),
                 "only the returning callback suffix returns from native: {calls:?}"
             );
             assert_eq!(
@@ -5105,7 +5139,7 @@ mod tests {
                 } else if limited {
                     2
                 } else {
-                    4
+                    4 - u64::from(refused)
                 },
                 "each original returning call executes once: {effects:?}"
             );
@@ -5116,7 +5150,7 @@ mod tests {
                 } else if limited {
                     2
                 } else {
-                    4
+                    4 - u64::from(refused)
                 },
                 "one original debit per returning call: {effects:?}"
             );

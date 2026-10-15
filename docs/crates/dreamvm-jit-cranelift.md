@@ -2303,9 +2303,13 @@ invalidate native continuation admission; the original interpreter completes
 the callback suffix. The trace consumer checks exact linked-call and return
 events, with no native return or native suffix call debit. A scoped external
 caller frame preadmits its own rootless attachment and never consumes a scalar
-spare carrying an executable retirement hook. Further admission-fault and
-resource-bound qualification and measured complete-consumer performance remain
-required before product activation.
+spare carrying an executable retirement hook. One source-specific caller
+allocation refusal replays the original dictionary write after collection and
+the linked callback. The unchanged resource transaction requires its previous
+dictionary value, payload, empty mailbox and final-owner close, so repeated
+committed writes or lost roots fail the actual consumer. Remaining admission
+boundaries, resource-bound qualification and measured complete-consumer
+performance remain required before product activation.
 
 The ordinary-factory control submits repeated transactions through the public
 runtime factory and its original cold worker. It requires actual source-bound
