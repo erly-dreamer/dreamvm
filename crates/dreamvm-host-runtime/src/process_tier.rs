@@ -1378,7 +1378,10 @@ mod async_effect_cancellation_tests {
         let generation = mailbox.state.lock().unwrap().generation;
         let mut bridge = TaskBridge {
             mailbox: Arc::clone(&mailbox),
-            selected: Some(generation),
+            selected: Some((
+                generation,
+                dreamvm_process::ResidentNativeMessageKind::Message,
+            )),
             preparing: None,
         };
         // Ordinary owner dispatch publishes only after receive-trace settlement.
@@ -1426,7 +1429,10 @@ mod async_effect_cancellation_tests {
         assert!(next.as_mut().poll(&mut context).is_pending());
         let mut bridge = TaskBridge {
             mailbox: Arc::clone(&mailbox),
-            selected: Some(generation),
+            selected: Some((
+                generation,
+                dreamvm_process::ResidentNativeMessageKind::Message,
+            )),
             preparing: None,
         };
         bridge.handle_message_owned(OwnedTerm::portable_small(7).unwrap());
