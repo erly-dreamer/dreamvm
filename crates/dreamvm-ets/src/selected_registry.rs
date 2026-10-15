@@ -2683,7 +2683,7 @@ impl ResidentEtsRegistry {
         ordered
             .try_reserve_exact(tables.len())
             .map_err(|_| ResidentEtsDirectorySnapshotFailure::Allocation)?;
-        ordered.extend(tables.iter().map(|(id, table)| (*id, Arc::clone(table))));
+        ordered.extend(tables.iter().map(|(id, table)| (*id, table)));
         ordered.sort_unstable_by_key(|(id, _)| id.0);
         let mut infos = Vec::new();
         infos
@@ -2731,7 +2731,7 @@ impl ResidentEtsRegistry {
         ordered
             .try_reserve_exact(tables.len())
             .map_err(|_| ResidentEtsTryHostSnapshotFailure::Allocation)?;
-        ordered.extend(tables.iter().map(|(id, table)| (*id, Arc::clone(table))));
+        ordered.extend(tables.iter().map(|(id, table)| (*id, table)));
         ordered.sort_unstable_by_key(|(id, _)| id.0);
         if expired() {
             return Err(ResidentEtsTryHostSnapshotFailure::Deadline);
@@ -2999,7 +2999,7 @@ impl ResidentEtsRegistry {
             return Err(reject(prepared, ResidentEtsCreateFailure::Allocation));
         }
 
-        let table = Arc::clone(&prepared.table);
+        let table = prepared.table;
         let id = table.id();
         references.insert(table.tid.identity().clone(), id);
         if table.options.named_table {
@@ -4356,12 +4356,14 @@ impl ResidentEtsRegistry {
         &self,
         table: Arc<ResidentEtsTable>,
     ) -> Result<ResidentEtsDeleteReceipt, (Arc<ResidentEtsTable>, ResidentEtsTableLookup)> {
-        let Some(current) = self.tables().get(&table.id()).cloned() else {
+        let tables = self.tables();
+        let Some(current) = tables.get(&table.id()) else {
             return Err((table, ResidentEtsTableLookup::Missing));
         };
-        if !Arc::ptr_eq(&current, &table) {
+        if !Arc::ptr_eq(current, &table) {
             return Err((table, ResidentEtsTableLookup::Invariant));
         }
+        drop(tables);
         Ok(ResidentEtsDeleteReceipt { table })
     }
 
