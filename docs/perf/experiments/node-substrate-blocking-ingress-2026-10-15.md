@@ -49,7 +49,7 @@ each thread first polls capacity.
 Whole-command CPU, instructions, cycles and peak RSS include source creation,
 thread/runtime construction, barriers, validation and destruction. Wait and
 post-release intervals are additional latency receipts. Library code has no
-test hooks, hot-path observers or additional queue in these builds. The private
+test hooks, hot-path observers or second HostOp queue in these builds. The private
 consumer reports actual gate handle/backing and sender sizes. The candidate
 has a larger gate backing and one source-proven Arc/waker allocation on each
 entered full-lane slow path; it allocates no waker on the original fast path.
