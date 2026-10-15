@@ -32,21 +32,23 @@ fn original_vector(size: usize) -> Vector {
     let vectors = erly_etf::decode_with_prefix(include_bytes!(
         "../../dreamvm-test-fixtures/fixtures/crypto_chacha_decrypt_vectors.etf"
     )).unwrap();
-    let Term::List { elements, tail } = vectors else { panic!("OTP vector list") };
-    assert_eq!(*tail, Term::Nil);
+    let Term::List { elements, tail } = &vectors else { panic!("OTP vector list") };
+    assert_eq!(tail.as_ref(), &Term::Nil);
     assert_eq!(elements.len(), 3);
     let mut selected = None;
-    for (entry, expected_size) in elements.into_iter().zip([0, 16, 16384]) {
+    for (entry, expected_size) in elements.iter().zip([0, 16, 16384]) {
         let Term::Tuple(fields) = entry else { panic!("OTP vector tuple") };
-        let [length, plain, ciphertext, tag]: [Term; 4] = fields.try_into().unwrap();
-        assert_eq!(length, integer(expected_size));
+        let [length, plain, ciphertext, tag]: &[Term; 4] = fields.as_slice().try_into().unwrap();
+        assert_eq!(length, &integer(expected_size));
         let (Term::Binary(plain), Term::Binary(ciphertext), Term::Binary(tag)) = (plain, ciphertext, tag)
         else { panic!("whole binary OTP vector fields") };
-        assert_eq!(plain, vec![7; expected_size]);
+        assert_eq!(plain, &vec![7; expected_size]);
         assert_eq!(ciphertext.len(), expected_size);
         assert_eq!(tag.len(), 16);
         if expected_size == size {
-            assert!(selected.replace(Vector { plain, ciphertext, tag }).is_none());
+            assert!(selected.replace(Vector {
+                plain: plain.clone(), ciphertext: ciphertext.clone(), tag: tag.clone(),
+            }).is_none());
         }
     }
     selected.unwrap()
