@@ -6,7 +6,6 @@
 use erly_etf::{BigInt as EtfBigInt, Sign as EtfSign, Term as EtfTerm};
 use erly_symbols::Atom;
 use num_bigint::{BigInt, BigUint, Sign};
-use rsa::traits::PublicKeyParts;
 use x509_parser::prelude::*;
 use x509_parser::public_key::PublicKey;
 
@@ -416,16 +415,19 @@ fn deep_subject_public_key_result(spki_der: &[u8]) -> Option<SubjectPublicKeyInf
     };
     let key_data = spki.subject_public_key.data.as_ref();
     let key = match spki.parsed().ok()? {
-        PublicKey::RSA(_) => {
-            let key = rsa::RsaPublicKey::from_pkcs1_der(key_data).ok()?;
+        PublicKey::RSA(key) => {
+            // Keep canonical RSA DER/key validation. The already parsed X.509
+            // integers carry the same positive magnitudes, including any sign
+            // zero, without serializing the validated key back into bytes.
+            let _validated = rsa::RsaPublicKey::from_pkcs1_der(key_data).ok()?;
             CertificatePublicKey::Rsa {
                 modulus: num_bigint::BigInt::from_biguint(
                     num_bigint::Sign::Plus,
-                    BigUint::from_bytes_be(&key.n().to_bytes_be()),
+                    BigUint::from_bytes_be(key.modulus),
                 ),
                 public_exponent: num_bigint::BigInt::from_biguint(
                     num_bigint::Sign::Plus,
-                    BigUint::from_bytes_be(&key.e().to_bytes_be()),
+                    BigUint::from_bytes_be(key.exponent),
                 ),
             }
         }
