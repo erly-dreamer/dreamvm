@@ -36605,7 +36605,17 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 Err(failure) => abort(task, request, failure),
             },
             Action::AdvanceInsertBatch => RunningResidentMaterialization::Installed,
-            Action::AdvanceLookup => match task.interp.advance_ets_lookup(&request) {
+            Action::AdvanceLookup => match {
+                #[cfg(all(test, feature = "beam"))]
+                {
+                    let before = task.interp.fcalls;
+                    let result = task.interp.advance_ets_lookup(&request);
+                    ets_slot_rank_tests::observe(&task.interp.pid, before, task.interp.fcalls, &result);
+                    result
+                }
+                #[cfg(not(all(test, feature = "beam")))]
+                task.interp.advance_ets_lookup(&request)
+            } {
                 Ok(_) => RunningResidentMaterialization::Installed,
                 Err(Failure::Allocation | Failure::RootInventory) => {
                     RunningResidentMaterialization::Retry(request)
@@ -112148,3 +112158,7 @@ mod map_snapshot_source_tests;
 ))]
 #[path = "process_kernel_ets_slot_rank_perf.rs"]
 pub(crate) mod ets_slot_rank_perf;
+
+#[cfg(all(test, feature = "beam"))]
+#[path = "process_kernel/ets_slot_rank_tests.rs"]
+mod ets_slot_rank_tests;

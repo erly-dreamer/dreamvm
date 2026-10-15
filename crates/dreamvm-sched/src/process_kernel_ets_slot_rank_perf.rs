@@ -21,7 +21,7 @@ fn decode<T: Decode>(source: OwnedTerm) -> T {
         progress = match progress {
             OwnedDecodeProgress::Pending { session, .. } => session.resume(64),
             OwnedDecodeProgress::NeedCapacity { session, request: OwnedDecodeCapacityRequest::CursorWork(required), .. } =>
-                session.reserve_cursor_capacity(required).unwrap().resume(64),
+                session.reserve_cursor_capacity(required).unwrap_or_else(|_| panic!("output cursor allocation refused")).resume(64),
             OwnedDecodeProgress::NeedCapacity { session, .. } => {
                 refusals += 1;
                 assert!(refusals <= 64, "persistent result allocation refusal");
