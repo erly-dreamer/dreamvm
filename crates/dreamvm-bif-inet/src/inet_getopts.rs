@@ -1580,35 +1580,6 @@ fn append_classic_multicast_interface(
     Ok(())
 }
 
-#[cfg(test)]
-mod multicast_interface_wire_tests {
-    use super::*;
-
-    #[test]
-    fn multicast_interface_control_encodes_value_and_family_before_following_option() {
-        let mut ipv4 = vec![1];
-        let address = Value::Tuple([127, 0, 0, 1].map(Value::Integer).into());
-        append_classic_multicast_interface(&mut ipv4, &address).unwrap();
-        ipv4.extend_from_slice(&[24, 0, 0, 0, 1]);
-        assert_eq!(ipv4, [1, 11, 127, 0, 0, 1, 0, 0, 0, 1, 24, 0, 0, 0, 1]);
-        let mut ipv6 = vec![1];
-        append_classic_multicast_interface(&mut ipv6, &Value::Integer(0x0102_0304)).unwrap();
-        assert_eq!(ipv6, [1, 11, 1, 2, 3, 4, 0, 0, 0, 2]);
-    }
-
-    #[test]
-    fn multicast_interface_control_obeys_full_record_reply_bound_without_partial_append() {
-        let value = Value::Integer(1);
-        let mut exact = vec![0; 64 * 1024 - 9];
-        append_classic_multicast_interface(&mut exact, &value).unwrap();
-        assert_eq!(exact.len(), 64 * 1024);
-        let mut over = vec![0; 64 * 1024 - 8];
-        assert!(append_classic_multicast_interface(&mut over, &value).is_err());
-        assert_eq!(over.len(), 64 * 1024 - 8);
-        assert!(over.iter().all(|byte| *byte == 0));
-    }
-}
-
 fn control_word(
     value: &Value,
     id: u8,
@@ -1812,4 +1783,33 @@ fn classic_pktoptions(
         cursor = &cursor[next..];
     }
     Ok(Some(output))
+}
+
+#[cfg(test)]
+mod multicast_interface_wire_tests {
+    use super::*;
+
+    #[test]
+    fn multicast_interface_control_encodes_value_and_family_before_following_option() {
+        let mut ipv4 = vec![1];
+        let address = Value::Tuple([127, 0, 0, 1].map(Value::Integer).into());
+        append_classic_multicast_interface(&mut ipv4, &address).unwrap();
+        ipv4.extend_from_slice(&[24, 0, 0, 0, 1]);
+        assert_eq!(ipv4, [1, 11, 127, 0, 0, 1, 0, 0, 0, 1, 24, 0, 0, 0, 1]);
+        let mut ipv6 = vec![1];
+        append_classic_multicast_interface(&mut ipv6, &Value::Integer(0x0102_0304)).unwrap();
+        assert_eq!(ipv6, [1, 11, 1, 2, 3, 4, 0, 0, 0, 2]);
+    }
+
+    #[test]
+    fn multicast_interface_control_obeys_full_record_reply_bound_without_partial_append() {
+        let value = Value::Integer(1);
+        let mut exact = vec![0; 64 * 1024 - 9];
+        append_classic_multicast_interface(&mut exact, &value).unwrap();
+        assert_eq!(exact.len(), 64 * 1024);
+        let mut over = vec![0; 64 * 1024 - 8];
+        assert!(append_classic_multicast_interface(&mut over, &value).is_err());
+        assert_eq!(over.len(), 64 * 1024 - 8);
+        assert!(over.iter().all(|byte| *byte == 0));
+    }
 }
