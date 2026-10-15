@@ -2288,6 +2288,27 @@ mod call_document_tests {
         bounded_root(nodes, Vec::new())
     }
 
+    fn bounded_tuple(values: &[i64]) -> NifCallTermDocument {
+        let mut nodes = Vec::with_capacity(values.len() + 1);
+        nodes.push(NifLoadTermNode {
+            kind: NifLoadTermNodeKind::Tuple { arity: values.len() },
+            parent: None,
+            first_child: (!values.is_empty()).then_some(NifLoadTermNodeId(1)),
+            last_child: (!values.is_empty()).then_some(NifLoadTermNodeId(values.len())),
+            next_sibling: None,
+        });
+        for (index, value) in values.iter().enumerate() {
+            nodes.push(NifLoadTermNode {
+                kind: NifLoadTermNodeKind::Small(*value),
+                parent: Some(NifLoadTermNodeId(0)),
+                first_child: None,
+                last_child: None,
+                next_sibling: (index + 1 < values.len()).then_some(NifLoadTermNodeId(index + 2)),
+            });
+        }
+        bounded_root(nodes, Vec::new())
+    }
+
     fn bounded_native_record(value: i64) -> NifCallTermDocument {
         bounded_root(
             vec![
@@ -2479,6 +2500,83 @@ mod call_document_tests {
         assert!(atom < tuple);
         assert!(tuple < nil);
         assert!(nil < binary);
+    }
+
+    #[test]
+    fn wide_bounded_children_keep_cross_representation_order_and_hash() {
+        for count in [0, 1, 16, 1024] {
+            let values = (0..count).map(|index| index as i64).collect::<Vec<_>>();
+            let bounded = bounded_tuple(&values);
+            let constructed = NifCallTermDocument::Tuple(values.iter().map(|value| {
+                Arc::new(NifCallTermDocument::Integer(BigInt::from(*value)))
+            }).collect());
+            assert_eq!(bounded, constructed);
+            assert_eq!(bounded.cmp(&constructed), Ordering::Equal);
+            assert_eq!(semantic_hash(&bounded), semantic_hash(&constructed));
+            for index in [0, count / 2, count.saturating_sub(1)] {
+                if index < count {
+                    let mut changed = values.clone();
+                    changed[index] += 1;
+                    let right = bounded_tuple(&changed);
+                    assert_eq!(bounded.cmp(&right), Ordering::Less);
+                    assert_eq!(constructed.cmp(&right), Ordering::Less);
+                    assert_eq!(right.cmp(&bounded), Ordering::Greater);
+                }
+            }
+            // The public isolated ordinal projection retains the same values.
+            for index in 0..count {
+                assert_eq!(bounded.tuple_field(index).unwrap().integer_value(), Some(BigInt::from(values[index])));
+            }
+            assert!(bounded.tuple_field(count).is_none());
+        }
+    }
+
+    #[test]
+    fn wide_bounded_maps_keep_last_duplicate_and_compare_keys_before_values() {
+        for count in [0, 1, 64, 1024] {
+            let entries = (0..count).map(|index| (["z", "a", "m"][index % 3], index as i64)).collect::<Vec<_>>();
+            let bounded = bounded_map(&entries);
+            let mut expected = std::collections::BTreeMap::new();
+            for &(key, value) in &entries { expected.insert(key, value); }
+            let constructed = NifCallTermDocument::map(expected.iter().map(|(&key, &value)| (
+                Arc::new(NifCallTermDocument::Atom(Atom::known(key))),
+                Arc::new(NifCallTermDocument::Integer(BigInt::from(value))),
+            )).collect());
+            assert_eq!(bounded, constructed);
+            assert_eq!(semantic_hash(&bounded), semantic_hash(&constructed));
+            let pairs = canonical_map_pairs(NifCallSemanticRef::Call(&bounded), count);
+            assert_eq!(pairs.len(), expected.len());
+            for ((key, value), (&expected_key, &expected_value)) in pairs.into_iter().zip(&expected) {
+                let NifCallSemanticKind::Atom(key) = key.kind() else { panic!("atom key") };
+                let NifCallSemanticKind::Integer(value) = value.kind() else { panic!("integer value") };
+                assert_eq!(key.as_str(), expected_key);
+                assert_eq!(value.as_ref(), &BigInt::from(expected_value));
+            }
+        }
+        let left = bounded_map(&[("a", 999), ("z", 999)]);
+        let right = bounded_map(&[("b", -999), ("z", -999)]);
+        assert_eq!(left.cmp(&right), Ordering::Less, "all keys precede any value comparison");
+    }
+
+    #[test]
+    fn nested_bounded_children_keep_iterative_parent_continuations() {
+        let depth = 512;
+        let mut nodes = Vec::with_capacity(depth + 1);
+        for index in 0..=depth {
+            nodes.push(NifLoadTermNode {
+                kind: if index == depth { NifLoadTermNodeKind::Small(17) }
+                    else { NifLoadTermNodeKind::Tuple { arity: 1 } },
+                parent: index.checked_sub(1).map(NifLoadTermNodeId),
+                first_child: (index < depth).then_some(NifLoadTermNodeId(index + 1)),
+                last_child: (index < depth).then_some(NifLoadTermNodeId(index + 1)),
+                next_sibling: None,
+            });
+        }
+        let bounded = bounded_root(nodes, Vec::new());
+        let mut constructed = NifCallTermDocument::Integer(BigInt::from(17));
+        for _ in 0..depth { constructed = NifCallTermDocument::Tuple(vec![Arc::new(constructed)]); }
+        assert_eq!(bounded, constructed);
+        assert_eq!(semantic_hash(&bounded), semantic_hash(&constructed));
     }
 
     #[test]
