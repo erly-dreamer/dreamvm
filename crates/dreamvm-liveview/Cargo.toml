@@ -1,0 +1,15 @@
+[package]
+name = "dreamvm-liveview"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Typed Rust callbacks and checked templates for Phoenix LiveView"
+
+[dependencies]
+dreamvm-native = { path = "../dreamvm-native" }
+dreamvm-liveview-macro = { path = "../dreamvm-liveview-macro" }
+inventory.workspace = true
+
+[lints]
+workspace = true

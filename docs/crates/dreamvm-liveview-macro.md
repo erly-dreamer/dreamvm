@@ -1,41 +1,34 @@
 # dreamvm-liveview-macro
 
-Layer: exempt (compile-time macro crate; see ADR 0001 and `layer_excluded_crates`)
+Layer: exempt (compile-time proc-macro crate).
 
-Proc-macros for `dreamvm-liveview` (see that crate's scope doc and
-`docs/design/rust-liveview.md`).
+This crate supplies the checked authoring syntax for `dreamvm-liveview`.
+Generated code refers only to that crate, without runtime or VM dependencies.
 
 ## Scope
 
-- `heex!(AssignsType, "template")`: compiles an inline HEEx-subset template
-  into a `&'static Template<AssignsType>` at Rust build time, the
-  `Phoenix.LiveView.Engine` split (N+1 statics, N dynamic slots), a
-  FNV-1a-64 fingerprint over the length-framed statics, the single-root
-  bit, and per-slot assign dependency sets. `{@field}` rewrites to
-  `assigns.field`, so an unknown assign fails rustc's ordinary type check;
-  general Rust expressions in `{...}` are supported and dependencies are
-  the `@` references they contain.
-- `#[derive(LiveEvent)]`: maps event names onto enum variants (snake_case
-  or `#[live_event(rename = "...")]`) and decodes named-variant fields from
-  the borrowed string-keyed client `Payload<'call>` map. Generated code looks
-  up and decodes only fields declared by the selected variant.
+- `heex!(AssignsType, "...")` splits flat HTML into static segments and
+  escaped `{@field}` text slots. Ordinary Rust field checking rejects unknown
+  assigns. A deterministic length-framed static fingerprint identifies the
+  rendered tree, and each slot records the assign field it reads.
+- `#[derive(Assigns)]` converts a named-field struct through the LiveView SDK's
+  scoped atom-keyed field protocol. The socket owns persistent assigns;
+  decoded Rust structs exist only during a callback.
+- `#[derive(LiveEvent)]` dispatches event names onto enum variants. Unit and
+  named-field variants are supported, with optional
+  `#[live_event(rename = "...")]`. Only selected fields are decoded from the
+  borrowed string-keyed payload.
 
 ## Boundaries
 
-- The v0.8 template subset is flat: dynamic slots are escaped text.
-  Conditionals, comprehensions, and components are compile errors by
-  construction, not approximations.
-- Emitted code references `::dreamvm_liveview` paths only; the macro crate
-  has no knowledge of the VM crates.
-
-## Layer
-
-Proc-macro crate; layer-exempt (`layer_excluded_crates`), like
-`dreamvm-bif-macro` and `dreamvm-nif-derive`.
+The template subset supports flat escaped text dynamics. Arbitrary template
+expressions, conditionals, comprehensions, components, and uploads are not
+implemented. Unsupported brace expressions are compile errors. Generic
+assigns structs and tuple event variants are rejected explicitly.
 
 ## Testing
 
-Behavior is exercised through `dreamvm-liveview/tests/template.rs` (the
-macro output is what those tests compile and run). Allocation behavior for
-flat and HAMT payload maps is pinned by
-`dreamvm-liveview/tests/event_payload_allocations.rs`.
+Focused SDK tests compile the generated code, verify static/dynamic splitting,
+HTML escaping, fingerprint stability, and enum payload dispatch. Unknown
+assigns use Rust's ordinary compile-time field checking. Actual Phoenix and
+WebSocket behavior belongs to the runnable application consumer.

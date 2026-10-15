@@ -79,6 +79,8 @@ members = [
     # v0.8 C3b: the SDK assembly crate (layer-10 curated prelude re-exporting the
     # whole native author surface behind one dependency; pure assembly, no logic).
     "crates/dreamvm-native",
+    "crates/dreamvm-liveview",
+    "crates/dreamvm-liveview-macro",
     # v0.5 G1: whole-system acceptance harness (test-infra; spawns the dreamvm-cli
     # binary as OS processes, links no runtime crate -- excluded from the layer map).
     "crates/dreamvm-acceptance",

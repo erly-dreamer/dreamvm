@@ -1,0 +1,18 @@
+[package]
+name = "dreamvm-liveview-macro"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "Checked flat templates and event decoding for Rust LiveViews"
+
+[lib]
+proc-macro = true
+
+[dependencies]
+proc-macro2.workspace = true
+quote.workspace = true
+syn = { workspace = true, features = ["full"] }
+
+[lints]
+workspace = true
