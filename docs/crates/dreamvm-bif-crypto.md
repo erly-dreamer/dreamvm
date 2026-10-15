@@ -272,6 +272,19 @@ native error metadata and streaming-update dirty work remain before final
 parity. One-shot cipher input above 20,000 bytes runs on a bounded host worker
 and installs its binary or exception only on the resumed destination owner,
 following OTP's direct versus dirty CPU split.
+
+Private matched experiments do not change this public contract.
+`borrow-direct-binary-data` varies only bounded whole-binary input ownership
+for MAC, cipher update and one-shot cipher calls. It preserves the iodata
+class gate, argument/error order, tentative state and accepted-result commit;
+nested or large inputs retain their owned aggregate and dirty-worker custody.
+Extra classification and repeated source projection, including alignment
+fallbacks, require measured source and refusal controls.
+`chacha-full-tag-decrypt` separately varies complete-tag ChaCha decryption
+through the existing vetted primitive, within its complete counter/length
+domain. Truncated tags, encryption and out-of-domain inputs keep the original
+path. Neither feature changes the crate's API or ownership scope.
+
 The selected AEAD leaves own the AES and SM4 GCM and CCM families and
 ChaCha20-Poly1305 in typed state. They construct ciphertext and tags under the
 destination owner and discard plaintext when authentication fails. The raw
