@@ -107,3 +107,20 @@ OTP's startup path would shadow kernel modules with unrelated fixtures. The
 initial incorrect path invocation and corrected passing oracle are both retained
 under the slot target's tmp/f274 log directory with tool versions and commands.
 These are fixture checks, not scheduler correctness or performance evidence.
+
+## Source-prepared callback qualification
+
+The next fixture revision adds a real ets:foldl callback that runs the same
+binding/retention/collection entry. It requires a new focused generation pass;
+the currently committed bytes do not yet contain that export. Owning unit tests
+observe publication from inside each original/candidate lender callback through
+a cfg(test)-only thread-local counter. The nested test also checks that at least
+one such callback retains its parked original Task. No observation is compiled
+into the normal timing library, and the counter does not substitute for the
+fixture's exact value/FIFO assertions. These tests are prepared but unrun.
+
+The timing executable prints the common runner's work_digest field. Its own
+Cargo bench test classification does not establish the linked library's cfg:
+ordinary test=false library and release-profile assertions belong in the frozen
+Cargo artifact metadata. Existing Taskless native-owner exclusion tests provide
+adjacent coverage; they are not claimed to invoke the new running lender.

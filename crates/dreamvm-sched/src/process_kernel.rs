@@ -36205,10 +36205,16 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     Err(failure) => return abort(task, request, failure),
                 };
                 let owned = if let Some(source) = source {
+                    #[cfg(test)]
+                    let parked_caller = task.parked_apply_task().is_some();
                     let (x_extent, y_extent) = task.interp.suspended_execution_root_extents();
                     #[cfg(feature = "ets-binding-root-scope")]
                     let published = self.with_running_root_scope(
-                        task, x_extent, y_extent, |lease, _scope| source.publish_owned(lease),
+                        task, x_extent, y_extent, |lease, _scope| {
+                            #[cfg(test)]
+                            ets_binding_scope_tests::observe_publication(parked_caller);
+                            source.publish_owned(lease)
+                        },
                     );
                     #[cfg(not(feature = "ets-binding-root-scope"))]
                     let published = {
@@ -36224,7 +36230,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             x_extent,
                             y_extent,
                             plan,
-                            |lease, _inventory| source.publish_owned(lease),
+                            |lease, _inventory| {
+                                #[cfg(test)]
+                                ets_binding_scope_tests::observe_publication(parked_caller);
+                                source.publish_owned(lease)
+                            },
                         )
                     };
                     match published {
@@ -111202,11 +111212,6 @@ impl PendingSelectedRevokedSpawn {
 #[path = "process_kernel_alias_perf.rs"]
 pub(crate) mod alias_lookup_perf;
 
-#[cfg(all(
-    feature = "host-op-capture-bench",
-    target_os = "linux",
-    not(loom),
-    not(any(test, feature = "test-observability"))
-))]
-#[path = "process_kernel_host_op_capture_perf.rs"]
-pub(crate) mod host_op_capture_perf;
+#[cfg(all(test, feature = "beam"))]
+#[path = "process_kernel_ets_binding_tests.rs"]
+mod ets_binding_scope_tests;

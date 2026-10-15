@@ -8,7 +8,6 @@ fn main() {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    assert!(!cfg!(test));
     assert!(!cfg!(feature = "test-observability"));
     let read = |name: &str| std::env::var(name).unwrap();
     let work = read("DREAM_ETS_BINDING_WORK");
@@ -122,9 +121,10 @@ fn main() {
     let digest: usize = digests.into_iter().sum();
     assert_eq!(digest, rounds.checked_mul(rows).unwrap());
     println!(
-        "work={work} rounds={rounds} rows={rows} retained={retained} gc={collect} owners={} cpus={cpus:?} digest={digest}",
+        "work={work} rounds={rounds} rows={rows} retained={retained} gc={collect} owners={} cpus={cpus:?}",
         cpus.len(),
     );
+    println!("work_digest={digest}");
 }
 
 #[cfg(not(all(target_os = "linux", not(loom))))]
