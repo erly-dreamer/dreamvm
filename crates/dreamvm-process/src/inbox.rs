@@ -18547,6 +18547,100 @@ mod migration_tests {
     }
 
     #[test]
+    fn selected_signal_fold_terminals_preserve_prefix_indices_and_late_kill() {
+        for prefix in [0, 1, 1024] {
+            for priority in [false, true] {
+                let domain = dreamvm_term::VmIdentityDomain::new();
+                let from = domain.mint_pid(71, 0).expect("fixture pid");
+                let exit = || Signal::Exit {
+                    from: from.clone(),
+                    origin: ResidentSignalExitOrigin::LocalSource,
+                    reason: ExitReason::Normal,
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                };
+                let mut inbox = Inbox::new();
+                for value in 0..prefix {
+                    publish_reserved_message(&mut inbox, value as i64, false);
+                }
+                // Advance the existing floor through real signal removal,
+                // rather than assigning a guessed floor in this fixture.
+                inbox.push_signal(Signal::DeferredMessage { id: 71 });
+                assert!(matches!(inbox.next_signal(), Some(Signal::DeferredMessage { id: 71 })));
+                assert_eq!(inbox.signal_floor, prefix);
+                inbox.push_signal(exit());
+                let generation = core::num::NonZeroU64::new(71).unwrap();
+                let wrong = core::num::NonZeroU64::new(72).unwrap();
+                let source = inbox.install_resident_signal_fold_placeholder(generation)
+                    .expect("the real exit becomes the exact marker");
+                let before = inbox.publication_snapshot();
+                assert!(inbox.reserve_resident_signal_fold_publication(wrong, priority, 1, None).is_err());
+                assert!(!inbox.discard_resident_signal_fold_placeholder(wrong));
+                let source = inbox.restore_resident_signal_fold_placeholder(wrong, source)
+                    .expect_err("a stale generation returns the same source");
+                assert_eq!(inbox.publication_snapshot(), before);
+                let reservation = inbox.reserve_resident_signal_fold_publication(generation, priority, 1, None)
+                    .expect("the physical marker reserves its conversion");
+                assert_eq!(reservation.index, prefix);
+                let reserved = inbox.publication_snapshot();
+                inbox.cancel_resident_signal_fold_publication(reservation).unwrap();
+                assert_eq!(inbox.publication_snapshot(), reserved);
+                inbox.restore_resident_signal_fold_placeholder(generation, source)
+                    .expect("cancellation restores the original exit");
+                assert!(matches!(&inbox.entries[prefix], InboxEntry::Signal(signal)
+                    if matches!(signal.as_ref(), Signal::Exit { from: actual, reason: ExitReason::Normal, .. } if actual == &from)));
+
+                let source = inbox.install_resident_signal_fold_placeholder(wrong).unwrap();
+                assert!(matches!(source, Signal::Exit { reason: ExitReason::Normal, .. }));
+                let reservation = inbox.reserve_resident_signal_fold_publication(wrong, priority, 1, None).unwrap();
+                let folded = dreamvm_term::execution_word_proof().small(2001).unwrap();
+                inbox.publish_resident_signal_fold(reservation, folded, ResidentInboxMsgToken::Nil);
+                assert_eq!(inbox.signal_count, 0);
+                assert_eq!(inbox.message_len(), prefix + 1);
+                assert_eq!(inbox.resident_root_counts(), (prefix + 1, 0));
+                let mut payloads = Vec::new();
+                inbox.visit_roots_mut(|role, word| {
+                    if role == InboxRootKind::Message { payloads.push(*word); }
+                }).retain();
+                let mut expected = (0..prefix).map(|value|
+                    dreamvm_term::execution_word_proof().small(value as i64).unwrap()).collect::<Vec<_>>();
+                if priority { expected.insert(0, folded); } else { expected.push(folded); }
+                assert_eq!(payloads, expected, "conversion retains both original lane orders");
+
+                inbox.push_signal(exit());
+                let discarded = core::num::NonZeroU64::new(73).unwrap();
+                let source = inbox.install_resident_signal_fold_placeholder(discarded).unwrap();
+                assert!(matches!(source, Signal::Exit { reason: ExitReason::Normal, .. }));
+                inbox.push_signal(Signal::Exit {
+                    from: from.clone(),
+                    origin: ResidentSignalExitOrigin::LocalSource,
+                    reason: ExitReason::Kill,
+                    link_exit: false,
+                    normal_kills: false,
+                    trace_token: None,
+                    priority: false,
+                });
+                let floor = inbox.signal_floor;
+                if prefix > 0 {
+                    assert!(matches!(inbox.remove_entry(0), InboxEntry::Message { .. }));
+                    assert_eq!(inbox.signal_floor, floor - 1);
+                }
+                assert!(inbox.has_pending_direct_kill());
+                assert!(!inbox.has_high_priority_signal(), "the late kill cannot overtake the marker");
+                assert_eq!(inbox.next_resident_signal_fold_placeholder(), Some(discarded));
+                assert!(inbox.discard_resident_signal_fold_placeholder(discarded));
+                assert_eq!(inbox.signal_count, 1);
+                assert!(matches!(inbox.next_signal(), Some(Signal::Exit { reason: ExitReason::Kill, .. })));
+                assert_eq!(inbox.signal_count, inbox.scan_signal_len());
+                assert!(inbox.entries.iter().take(inbox.signal_floor)
+                    .all(|entry| matches!(entry, InboxEntry::Message { .. })));
+            }
+        }
+    }
+
+    #[test]
     fn selected_signal_fold_priority_publication_preserves_exact_lane_order() {
         let mut inbox = Inbox::new();
         publish_reserved_message(&mut inbox, 10, false);
