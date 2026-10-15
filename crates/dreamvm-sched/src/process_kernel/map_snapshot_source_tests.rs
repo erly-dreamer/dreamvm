@@ -20,11 +20,10 @@ fn classify(kernel: &mut ProcessKernel, pid: &DreamPid) -> Option<(Kind, i64)> {
             let kind = terms
                 .map_update_source_kind(state.term_domain_lease(), dictionary[0].1)
                 .unwrap();
-            let dreamvm_term::DecodedExecutionWord::Small(stage) =
-                dictionary[1].1.decode().unwrap()
-            else {
-                panic!("the real fixture stage is a small integer")
-            };
+            let stage = terms
+                .owner_lexical_small(dictionary[1].1)
+                .unwrap()
+                .expect("the real fixture stage is a small integer");
             Some((kind, stage))
         })
         .unwrap();
@@ -153,7 +152,7 @@ fn proof(builder: &'static str, keys: &'static str, size: usize, kind: Kind) {
                     "proof process physical retirement"
                 );
                 match scheduler.run_one() {
-                    crate::RunResult::Exited(done, SchedulerExitReason::Normal, value)
+                    crate::RunResult::Exited(done, crate::SchedulerExitReason::Normal, value)
                         if done == pid =>
                     {
                         assert_eq!(
