@@ -127,7 +127,8 @@ MyModule.work()
 :ok = :fprof.analyse()
 ```
 
-The bundled Mix task uses a tracer process by default. In a Mix project, run:
+The bundled Mix task uses a tracer process by default. This command runs
+without a Mix project:
 
 ```console
 dreamvm mix profile.fprof -e 'Enum.each(1..5, fn _ -> MapSet.new(1..3) end)' --callers
