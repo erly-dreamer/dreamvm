@@ -911,8 +911,8 @@ output on flush and release the descriptor on close. Real dbg readback and
 strict cross-home event ordering cover the file path. File operations are
 synchronous, and flush does not promise filesystem durability. Wrapped
 commands and special files are refused. Port trace-delivered cutoffs,
-foreign-home name-registry tracing, custom callback retry
-chronology and complete trace-stream parity remain unqualified.
+custom callback retry chronology and complete trace-stream parity remain
+unqualified.
 
 ### `profile.tprof_test.exs`
 

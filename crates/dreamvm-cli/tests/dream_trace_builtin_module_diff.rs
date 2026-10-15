@@ -369,7 +369,6 @@ fn file_tracer_at_another_scheduler_home_receives_original_exit() {
     );
 }
 
-
 const NAME_OWNER_FILE_DRIVER: &str = r#"#!/usr/bin/env escript
 %%! -noshell
 -export([install_names/2, name_frames/2]).
