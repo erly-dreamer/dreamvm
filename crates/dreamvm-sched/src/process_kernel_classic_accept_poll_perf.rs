@@ -282,15 +282,51 @@ fn step(scheduler: &mut crate::Scheduler) {
     ));
 }
 fn result(scheduler: &mut crate::Scheduler, expected: &DreamPid) -> Term {
-    let deadline = Instant::now() + DEADLINE;
+    let started = Instant::now();
+    let deadline = started + DEADLINE;
+    let diagnostics = std::env::var_os("DREAM_CLASSIC_POLL_DIAGNOSTICS").is_some();
+    let mut last_report = started;
+    let mut calls = 0_u64;
+    if diagnostics {
+        eprintln!(
+            "result_phase=start original_ports={} expected={expected:?}",
+            scheduler.io.port_table.len()
+        );
+    }
     loop {
         assert!(
             Instant::now() < deadline,
             "real interpreted result deadline"
         );
-        match scheduler.run_one() {
+        let outcome = scheduler.run_one();
+        if diagnostics {
+            calls += 1;
+            let now = Instant::now();
+            if now.duration_since(last_report) >= Duration::from_secs(1) {
+                eprintln!(
+                    "result_phase=progress elapsed_ms={} original_ports={} live={} calls={calls} last={:?}",
+                    now.duration_since(started).as_millis(),
+                    scheduler.io.port_table.len(),
+                    scheduler
+                        .kernel
+                        .state()
+                        .live_set_handle()
+                        .contains(expected),
+                    std::mem::discriminant(&outcome),
+                );
+                last_report = now;
+            }
+        }
+        match outcome {
             crate::RunResult::Exited(pid, crate::SchedulerExitReason::Normal, value) => {
                 assert_eq!(&pid, expected);
+                if diagnostics {
+                    eprintln!(
+                        "result_phase=complete elapsed_ms={} original_ports={} calls={calls}",
+                        started.elapsed().as_millis(),
+                        scheduler.io.port_table.len()
+                    );
+                }
                 return dreamvm_etf::owned_to_etf(value).unwrap();
             }
             crate::RunResult::Exception(pid, error) => {
