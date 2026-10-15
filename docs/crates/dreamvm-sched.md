@@ -4588,6 +4588,13 @@ one guarded cohort, then installs the exact token metadata before making the
 child runnable. A failed activation restores those sources to the same claim;
 only successful child publication advances the parent serial.
 
+Built-in process call, return and exception trace delivery selects its event
+timestamp immediately before unpublished destination preparation. A refused
+attempt retains the same recipe, route and mode; a later attempt samples after
+its new slot-entry event. Once committed, the event is never restamped. This
+does not qualify Port or custom callback retry chronology: their existing
+bounded encoder and callback owners can suspend after an event snapshot.
+
 Scheduler context trace delivery uses the existing source-free system-event
 FIFO. Prepared profile cohorts retain builtin and module routes in their original
 order. Module argument preparation and callback advancement use the same

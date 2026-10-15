@@ -2306,7 +2306,7 @@ pub fn prepare_unconditional_selected_send_event_with_owned_target(
 /// Call-entry snapshot required to emit one later selected `exception_from`.
 ///
 /// The mark is rootless and move-only. It freezes the exact provider
-/// generation, tracer route, MFA, and timestamp before the traced body starts,
+/// generation, tracer route, MFA, and timestamp mode before the body starts,
 /// matching OTP's return-trace continuation semantics without retaining the
 /// VM registry or a process-local word.
 #[doc(hidden)]
@@ -2319,7 +2319,6 @@ pub struct SelectedExceptionFromTraceMark {
     module: Atom,
     function: Atom,
     arity: u32,
-    timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
 }
 
 impl std::fmt::Debug for SelectedExceptionFromTraceMark {
@@ -2331,7 +2330,6 @@ impl std::fmt::Debug for SelectedExceptionFromTraceMark {
             .field("module", &self.module)
             .field("function", &self.function)
             .field("arity", &self.arity)
-            .field("timestamp", &self.timestamp)
             .finish()
     }
 }
@@ -2385,7 +2383,7 @@ impl SelectedExceptionFromTraceMark {
                 self.function.clone(),
                 self.arity,
                 value,
-                self.timestamp,
+                dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(self.flags)),
             ),
         )
     }
@@ -2407,7 +2405,7 @@ impl SelectedExceptionFromTraceMark {
                 caller.0.clone(),
                 caller.1.clone(),
                 caller.2,
-                self.timestamp,
+                dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(self.flags)),
             ),
         )
     }
@@ -2421,7 +2419,6 @@ impl SelectedExceptionFromTraceMark {
         destination: SelectedTraceDestination,
         callee: (Atom, Atom, u32),
         flags: u32,
-        timestamp: dreamvm_trace::message::TraceTimestampSnapshot,
     ) -> Self {
         Self {
             expected_generation,
@@ -2432,7 +2429,6 @@ impl SelectedExceptionFromTraceMark {
             module: callee.0,
             function: callee.1,
             arity: callee.2,
-            timestamp,
         }
     }
 }
@@ -2498,8 +2494,8 @@ pub fn prepare_selected_exception_from_event(
         module,
         function,
         arity,
-        timestamp,
     } = mark;
+    let timestamp = dreamvm_trace::message::snapshot_timestamp(trace_flags::ts_type(flags));
     let recipe = ResidentExceptionFromTraceRecipe::new(
         tracee, module, function, arity, class, value, timestamp,
     );

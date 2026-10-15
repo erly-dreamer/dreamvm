@@ -2618,6 +2618,15 @@ impl ResidentCallTraceRecipeFailure {
 }
 
 impl ResidentCallTraceRecipe {
+    /// Select the event clock at an unpublished process-tracer delivery attempt.
+    ///
+    /// The scheduler retains the captured timestamp mode and exact recipe on
+    /// refusal. A committed event never passes this boundary again.
+    #[doc(hidden)]
+    pub fn select_timestamp(&mut self, timestamp: dreamvm_trace::message::TraceTimestampSnapshot) {
+        self.timestamp = timestamp;
+    }
+
     /// Exact process identity used by the selected tracer destination check.
     #[doc(hidden)]
     #[must_use]
@@ -3834,6 +3843,12 @@ impl ResidentCallTraceRecipe {
 }
 
 impl ResidentExceptionFromTraceRecipe {
+    /// Select the clock for the same unpublished exception event.
+    #[doc(hidden)]
+    pub fn select_timestamp(&mut self, timestamp: dreamvm_trace::message::TraceTimestampSnapshot) {
+        self.inner.select_timestamp(timestamp);
+    }
+
     /// Consume the exact exception source for a source-free IP port encoder.
     #[doc(hidden)]
     pub fn into_selected_port_parts(self) -> ResidentTracePortParts {

@@ -19373,7 +19373,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             pending => pending,
         };
-        let (expected_generation, tracer, recipe, flags) = match pending {
+        let (expected_generation, tracer, mut recipe, flags) = match pending {
             PendingResidentExceptionFromEvent::Unprepared { mark, value } => {
                 // Return trace frames retain their session. OTP samples silent
                 // when emitting the terminal event, independently of entry.
@@ -19501,6 +19501,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 );
             }
         };
+        recipe.select_timestamp(dreamvm_trace::message::snapshot_timestamp(
+            dreamvm_trace::flags::ts_type(flags),
+        ));
         let delivery = match route.prepare_exception_from_trace(recipe) {
             Ok(delivery) => delivery,
             Err(recipe) => {
@@ -19826,7 +19829,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             return RunningResidentMaterialization::Retry(pending);
         }
         if pending.port.is_none() {
-            let (destination, recipe, flags) = match task
+            let (destination, mut recipe, flags) = match task
                 .interp
                 .take_selected_call_trace_emission(&pending.request, current_provider_generation)
             {
@@ -19922,6 +19925,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                             };
                         }
                     };
+                    recipe.select_timestamp(dreamvm_trace::message::snapshot_timestamp(
+                        dreamvm_trace::flags::ts_type(flags),
+                    ));
                     let delivery = match route.prepare_call_trace(recipe) {
                         Ok(delivery) => delivery,
                         Err(failure) => {

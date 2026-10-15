@@ -65658,7 +65658,6 @@ impl<'a, 'ctx, P: SchedulingPolicy> Dispatcher<'a, 'ctx, P> {
                             route.destination.clone(),
                             (holder.module.clone(), holder.function.clone(), holder.arity),
                             flags,
-                            timestamp,
                         ),
                     ),
                     exception: arm_exception_trace,

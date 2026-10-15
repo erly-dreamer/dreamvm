@@ -2430,6 +2430,12 @@ Custom meta callbacks use the mandatory `enabled/3` and `trace/5` surface. This
 contract does not claim the optional meta callback ABI exercised differently by
 OTP's call probe.
 
+Return and exception marks retain the original route, provider generation,
+callee identity and timestamp mode, not the call-entry clock value. Every
+terminal constructor samples its actual return or exception event using that
+captured mode. The scheduler's unpublished process-tracer preparation chooses
+the final event time without replaying entry or terminal work.
+
 The selected call-trace surface uses explicit `VmRegistries` rather than the
 ambient compatibility registry. Its current `erlang:trace/3` contract accepts
 an exact pid, a boolean, and only `call`, `arity`, and one pid tracer option.

@@ -2051,12 +2051,15 @@ mutation re-validates instead of running blind to the new pattern. Standalone
 tables carry no barrier, matching their lack of generated code.
 
 Selected arity-only call tracing uses a rootless destination recipe containing
-the tracee pid, module atom, function atom, arity, and frozen timestamp. It
+the tracee pid, module atom, function atom, arity, and event timestamp. The
+built-in process tracer selects that scalar at its unpublished delivery
+preparation attempt, after any preceding slot-entry event. Source identities,
+roles, and captured timestamp mode remain unchanged on retry. It
 retains no source execution word, detached term, heap coordinate, or process
 owner. The tracer's resident inbox reserves its route, builds the canonical
 `{trace, Tracee, call, {M,F,A}}` or timestamped `trace_ts` tuple in the tracer
-heap, and restores every scalar unchanged when destination publication must
-retry.
+heap, and restores the original recipe when destination publication must
+retry. Committed events are never restamped.
 
 Selected local spawn tracing retains the exact detached argument list with
 canonical parent and child identities. Its destination recipe builds
