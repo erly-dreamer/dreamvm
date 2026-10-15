@@ -259,3 +259,6 @@ async fn await_initialization(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
