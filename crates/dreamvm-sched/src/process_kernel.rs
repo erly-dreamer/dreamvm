@@ -29760,9 +29760,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         use crate::task::PendingResidentFiberMonitorAdmission;
 
         let observer = self.process().pid.clone();
-        let target = server.monitor_pid();
         match monitor {
             PendingResidentFiberMonitorAdmission::Resident => {
+                let target = server.monitor_pid();
                 let _ = ResidentCallbackContext::commit_selected_process_demonitor(
                     &mut self.context,
                     &observer,
