@@ -140,7 +140,9 @@ fn builtin_module_os_port_state_receives_etf_command() {
 fn probe_lines(output: &str) -> Vec<String> {
     output
         .lines()
-        .filter(|line| line.starts_with("process=") || line.starts_with("os="))
+        .filter(|line| {
+            line.starts_with("process=") || line.starts_with("os=") || line.starts_with("file_")
+        })
         .map(str::to_owned)
         .collect()
 }
