@@ -1,5 +1,13 @@
 # dreamvm-sched
 
+Native child admission inherits the exact requester's group leader and
+proc_lib-style ancestry before publication. The parent's actual dictionary
+supplies its inherited list; its registered name, or PID when unnamed,
+heads the child list. Private heap preparation installs `$ancestors` and
+`$initial_call` using the existing native diagnostic descriptor. The
+original dictionary and ordinary same-PID apply handoff retain these roots.
+Startup metadata refusal rolls back the private admission.
+
 Scheduler-local Rust host attachments use one ordered keyed store. The
 existing VM-local PID coordinate selects an entry without comparing unrelated
 PIDs; full PID, directory generation, attachment generation and phase still

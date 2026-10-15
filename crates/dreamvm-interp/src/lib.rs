@@ -20898,6 +20898,12 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     // Process-dictionary operations
     // -----------------------------------------------------------------------
 
+    /// Borrow dictionary roles while the caller holds this interpreter's heap.
+    #[doc(hidden)]
+    pub fn process_dictionary_for_home(&self) -> &[(ExecutionWord, ExecutionWord)] {
+        &self.pdict
+    }
+
     /// Move this process's dictionary into its original native home.
     ///
     /// The caller keeps every key and value in the complete root inventory of

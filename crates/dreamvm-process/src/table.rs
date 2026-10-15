@@ -13455,6 +13455,86 @@ impl ReservedProcess {
         stored_process_mut(&mut self.process).group_leader = Some(leader);
     }
 
+    /// Install proc_lib-style startup metadata in the private native heap.
+    ///
+    /// The native initial-call tuple is diagnostic metadata, not a BEAM export.
+    #[doc(hidden)]
+    #[allow(clippy::result_unit_err)]
+    pub fn prepare_native_startup_dictionary(
+        &mut self,
+        term_lease: &dreamvm_term::SchedulerTermLease,
+        atom_table: &AtomTable,
+        parent: Option<(Pid, Option<erly_symbols::Atom>, OwnedTerm)>,
+        native_type: &'static str,
+    ) -> Result<(), ()> {
+        let process = stored_process_mut(&mut self.process);
+        process.prepare_native_process_dictionary()?;
+        let mut dictionary = Vec::new();
+        dictionary.try_reserve_exact(2).map_err(|_| ())?;
+        let mut owned = Vec::new();
+        let parent_identity = if let Some((pid, name, ancestors)) = parent {
+            owned.try_reserve_exact(1).map_err(|_| ())?;
+            owned.push(ancestors);
+            Some((pid, name))
+        } else {
+            None
+        };
+        let plan = dreamvm_term::PreparedTermBuildPlan::build(owned.len(), |builder, roots| {
+            let ancestors = if let Some((pid, name)) = parent_identity {
+                let parent = if let Some(name) = name {
+                    builder.atom(name)?
+                } else {
+                    builder.pid(pid)?
+                };
+                let inherited = builder.existing(
+                    roots
+                        .first()
+                        .ok_or(dreamvm_term::RegionSetTermBuildRejection::InvalidBuiltTerm)?,
+                )?;
+                builder.cons(parent, inherited)?
+            } else {
+                builder.nil()?
+            };
+            let key_ancestors = builder.atom(erly_symbols::Atom::known("$ancestors"))?;
+            let key_initial = builder.atom(erly_symbols::Atom::known("$initial_call"))?;
+            let module = builder.atom(erly_symbols::Atom::known("dreamvm_native"))?;
+            let function = builder.atom(erly_symbols::Atom::known(native_type))?;
+            let arity = builder.small(0)?;
+            let initial = builder.tuple(&[module, function, arity])?;
+            let result = builder.tuple(&[key_ancestors, ancestors, key_initial, initial])?;
+            builder.select_result(result)
+        })
+        .map_err(|_| ())?;
+        let fields = self.process.heap.with_term_scope(|mut scope| {
+            let commit = scope
+                .prepare_same_vm_owned_term_term_build(
+                    term_lease,
+                    owned,
+                    plan,
+                    |atom: erly_symbols::Atom| atom_table.intern(atom.as_str()),
+                    |_admission| {
+                        Ok::<_, core::convert::Infallible>(dreamvm_gc::Rootset::with_capacity(0))
+                    },
+                )
+                .map_err(|_| ())?
+                .install()
+                .map_err(|_| ())?;
+            let (built, _objects, _words, incident) = commit.into_parts();
+            if incident {
+                return Err(());
+            }
+            let mut fields = [scope.nil(); 4];
+            scope
+                .unpack_built_tuple_into(built, &mut fields)
+                .map_err(|_| ())?;
+            Ok(fields)
+        })?;
+        dictionary.push((fields[0], fields[1]));
+        dictionary.push((fields[2], fields[3]));
+        stored_process_mut(&mut self.process).restore_native_process_dictionary(dictionary);
+        Ok(())
+    }
+
     /// Configure an exact native child before its first shared publication.
     #[doc(hidden)]
     pub fn prepare_native_child(

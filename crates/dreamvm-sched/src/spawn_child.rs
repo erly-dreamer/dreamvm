@@ -187,6 +187,9 @@ pub enum ChildAdmissionError {
     /// The exact requester generation closed before owner acceptance.
     #[error("the child requester generation is no longer current")]
     RequesterGone,
+    /// Startup dictionary storage or inherited term transfer was refused.
+    #[error("child startup metadata could not be prepared")]
+    StartupMetadata,
     /// The VM identity retired before child runtime wiring could be prepared.
     #[error("the VM stopped before child admission")]
     VmStopped,
@@ -2148,6 +2151,7 @@ struct StagedChild {
 pub struct ChildAdmission<'a> {
     scheduler: &'a mut Scheduler,
     reserved: Option<ReservedProcess>,
+    parent_ancestry: Option<(Pid, Option<Atom>, OwnedTerm)>,
     pending_plan_storage: Option<crate::resident_store::PreparedPendingPlanStorage>,
     seated: Option<StagedChild>,
     key: Arc<()>,
@@ -2176,6 +2180,15 @@ impl<'a> ChildAdmission<'a> {
                     .ok_or(ChildAdmissionError::RequesterGone)
             })
             .transpose()?;
+        let parent_ancestry = requester
+            .map(|requester| {
+                let kernel = Self::kernel_mut_of(scheduler);
+                let pid = requester.observed.pid().clone();
+                let name = kernel.state().registered_name(&pid);
+                let ancestors = kernel.child_startup_ancestors(&pid)?;
+                Ok::<_, ChildAdmissionError>((pid, name, ancestors))
+            })
+            .transpose()?;
         #[cfg(feature = "beam")]
         let eval_handle = scheduler
             .try_eval_handle()
@@ -2191,6 +2204,7 @@ impl<'a> ChildAdmission<'a> {
         Ok(Self {
             scheduler,
             reserved: Some(reserved),
+            parent_ancestry,
             pending_plan_storage: Some(pending_plan_storage),
             seated: None,
             key: Arc::new(()),
@@ -2345,6 +2359,15 @@ impl<'a> ChildAdmission<'a> {
             .take()
             .ok_or(ChildAdmissionError::AlreadySeated)?;
         reserved.prepare_native_child(tracker, config.trap_exit, config.native_type);
+        let kernel = Self::kernel_mut_of(self.scheduler);
+        reserved
+            .prepare_native_startup_dictionary(
+                kernel.state().term_domain_lease(),
+                &kernel.state().arc_atom_table(),
+                self.parent_ancestry.take(),
+                config.native_type,
+            )
+            .map_err(|_| ChildAdmissionError::StartupMetadata)?;
         #[cfg(not(feature = "beam"))]
         if kind == ChildExecutionKind::NativeFiber {
             reserved.prepare_pending_native_fiber();

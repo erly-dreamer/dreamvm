@@ -96858,6 +96858,112 @@ impl ProcessKernel {
         ))
     }
 
+    /// Detach proc_lib's inherited ancestry from the actual requester heap.
+    pub(crate) fn child_startup_ancestors(
+        &mut self,
+        pid: &DreamPid,
+    ) -> Result<OwnedTerm, crate::spawn_child::ChildAdmissionError> {
+        use crate::spawn_child::ChildAdmissionError as Error;
+        fn detach(
+            dictionary: &[(dreamvm_term::ExecutionWord, dreamvm_term::ExecutionWord)],
+            heap: &mut dreamvm_gc::ProcessTermScope<'_>,
+            term_lease: &dreamvm_term::SchedulerTermLease,
+        ) -> Result<OwnedTerm, Error> {
+            for &(key, value) in dictionary {
+                let matches = heap
+                    .with_term_ref(key, |term| term.atom_name_is("$ancestors"))
+                    .map_err(|_| Error::StartupMetadata)?
+                    .map_err(|_| Error::StartupMetadata)?;
+                if matches {
+                    let class = heap
+                        .with_term_ref(value, |term| term.class())
+                        .map_err(|_| Error::StartupMetadata)?
+                        .map_err(|_| Error::StartupMetadata)?;
+                    return if matches!(
+                        class,
+                        dreamvm_term::LexicalTermClass::Nil
+                            | dreamvm_term::LexicalTermClass::ListCell
+                    ) {
+                        heap.detach_owned_term(term_lease, value)
+                            .map_err(|_| Error::StartupMetadata)
+                    } else {
+                        Ok(OwnedTerm::portable_nil())
+                    };
+                }
+            }
+            Ok(OwnedTerm::portable_nil())
+        }
+        let generation = self
+            .state
+            .pid_directory_handle()
+            .directory_generation(pid)
+            .ok_or(Error::RequesterGone)?;
+        self.release_runtime_host_gate_for_effect(pid, generation);
+        #[cfg(feature = "beam")]
+        if let Some((directory, key)) = self.host_attachments.active_identity(pid) {
+            let (state, residents, _owner) = self
+                .split_rust_host_gc_owner(pid, directory, RustHostEffectPurpose::Live)
+                .map_err(|_| Error::RequesterGone)?;
+            let mut lease = residents
+                .lease_pid(pid)
+                .map_err(|_| Error::RequesterGone)?
+                .ok_or(Error::RequesterGone)?;
+            let result = lease
+                .with_rust_host_gc_scope(key, |process, mut heap, _store| {
+                    detach(
+                        process.native_process_dictionary(),
+                        &mut heap,
+                        state.term_domain_lease(),
+                    )
+                })
+                .map_err(|_| Error::StartupMetadata)?;
+            lease.restore_origin().map_err(|_| Error::RequesterGone)?;
+            return result;
+        }
+        #[cfg(feature = "beam")]
+        {
+            let (state, residents, _absence) = self
+                .split_resident_gc_owner(pid)
+                .map_err(|_| Error::RequesterGone)?;
+            let mut lease = residents
+                .lease_pid(pid)
+                .map_err(|_| Error::RequesterGone)?
+                .ok_or(Error::RequesterGone)?;
+            let result = lease
+                .with_active_beam(|scope| {
+                    let (task, mut heap, _store, _resident) = scope.into_parts();
+                    detach(
+                        task.interp.process_dictionary_for_home(),
+                        &mut heap,
+                        state.term_domain_lease(),
+                    )
+                })
+                .map_err(|_| Error::StartupMetadata)?;
+            lease.restore_origin().map_err(|_| Error::RequesterGone)?;
+            result
+        }
+        #[cfg(not(feature = "beam"))]
+        {
+            let state = &self.state;
+            let mut lease = self
+                .residents
+                .lease_pid(pid)
+                .map_err(|_| Error::RequesterGone)?
+                .ok_or(Error::RequesterGone)?;
+            let result = lease
+                .with_native_selected_action_gc_scope(|process, mut heap, _store, _action| {
+                    detach(
+                        process.native_process_dictionary(),
+                        &mut heap,
+                        state.term_domain_lease(),
+                    )
+                })
+                .map_err(|_| Error::StartupMetadata)?;
+            lease.restore_origin().map_err(|_| Error::RequesterGone)?;
+            result
+        }
+    }
+
     /// Read one resident held by this owner.
     pub(crate) fn with_resident<R>(
         &self,
