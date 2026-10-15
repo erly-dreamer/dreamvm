@@ -6443,6 +6443,12 @@ Actual work, capacity, semantic-root and entry-allocation needs retain the
 original retry paths and debit; preparation alone does not force a zero-work
 retry.
 
+Detached ETS match-binding node publication retains the same running Task,
+native-host/fiber exclusions, VM term lease and lexical state/store root owners
+without counting roots that publication does not consume. The inventory wrapper
+uses that same scope setup for operations that can relocate existing roots;
+their complete census and admission remain required.
+
 An active BEAM projection validates its original lease once before
 classifying execution and performing the exhaustive detached-root authority
 checks. Those checks consume the immediately preceding qualification within

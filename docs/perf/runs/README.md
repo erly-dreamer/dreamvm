@@ -88,3 +88,5 @@ in [`../experiments/`](../experiments/README.md).
 - [Alias reply first-entry-preserving keyed lookup, 2026-10-15](sched-alias-reply-first-entry-2026-10-15.md)
 
 - [Alias reply selected production qualification, 2026-10-15](sched-alias-reply-production-2026-10-15.md)
+
+- [ETS match-binding publication without an unused root census, 2026-10-15](sched-ets-binding-root-scope-2026-10-15.md)

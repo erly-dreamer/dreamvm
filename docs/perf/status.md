@@ -8,6 +8,12 @@ requires both before shipping.
 
 ## Qualified campaigns and prototype evidence
 
+The selected [ETS match-binding scope](runs/sched-ets-binding-root-scope-2026-10-15.md)
+skips a discarded root census while retaining its lexical owner guards. Match
+workloads use 0.347–0.894% fewer instructions; CPU, cycle and RSS ranges overlap.
+This supports the simpler boundary without establishing a speed or memory gain.
+Four-owner controls use independent VMs and do not establish shared-VM scaling.
+
 The selected [scheduler host-sender capture](runs/sched-host-op-capture-2026-10-15.md)
 reduces ordinary empty-drive component CPU 75.880% with one owner and 64.927%
 with four sibling owners. Compute and real-effect CPU ranges overlap; no
