@@ -18719,11 +18719,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             let ResidentAccess::Current(resident) = &mut context.residents else {
                 unreachable!("an active BEAM root inventory owns its current resident")
             };
-            let pid = resident.process().pid.clone();
-            if fibers.contains(&pid) {
+            let pid = &resident.process().pid;
+            if fibers.contains(pid) {
                 return Err(TasklessGcBlock::NativeFiber);
             }
-            if hosts.contains(&pid) {
+            if hosts.contains(pid) {
                 return Err(TasklessGcBlock::RustHost);
             }
             let native_owner = TaskNativeOwnerAuthority {
@@ -18791,11 +18791,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM root inventory owns its current resident")
         };
-        let pid = resident.process().pid.clone();
-        if fibers.contains(&pid) {
+        let pid = &resident.process().pid;
+        if fibers.contains(pid) {
             return Err(TasklessGcBlock::NativeFiber);
         }
-        if hosts.contains(&pid) {
+        if hosts.contains(pid) {
             return Err(TasklessGcBlock::RustHost);
         }
         let native_owner = TaskNativeOwnerAuthority {
@@ -18985,9 +18985,9 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM prefix fold owns its current resident")
         };
-        let pid = resident.process().pid.clone();
-        assert!(!hosts.contains(&pid));
-        assert!(!fibers.contains(&pid));
+        let pid = &resident.process().pid;
+        assert!(!hosts.contains(pid));
+        assert!(!fibers.contains(pid));
         let Some(owner) = resident.process_mut().take_arrival_owner_claim() else {
             if resident.has_current_pending_action() {
                 resident.complete_current_pending_action();
@@ -56661,11 +56661,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         let ResidentAccess::Current(resident) = &mut context.residents else {
             unreachable!("an active BEAM hibernate inventory owns its current resident")
         };
-        let pid = resident.process().pid.clone();
-        if fibers.contains(&pid) {
+        let pid = &resident.process().pid;
+        if fibers.contains(pid) {
             return Err(TasklessGcBlock::NativeFiber);
         }
-        if hosts.contains(&pid) {
+        if hosts.contains(pid) {
             return Err(TasklessGcBlock::RustHost);
         }
         let native_owner = TaskNativeOwnerAuthority {
