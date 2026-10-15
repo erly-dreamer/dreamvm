@@ -73928,10 +73928,9 @@ impl ProcessKernel {
             && self.online_transitions.is_some()
             && home.home >= online
             && home.source.is_none()
+            && let Ok(Some(pid)) = self.residents.migration_candidate()
         {
-            if let Ok(Some(pid)) = self.residents.migration_candidate() {
-                let _ = self.begin_resident_owner_transfer(&mut home, pid, 0, halt);
-            }
+            let _ = self.begin_resident_owner_transfer(&mut home, pid, 0, halt);
         }
         if !home.has_pending_custody()
             && let Some(transitions) = self.online_transitions.as_ref()
