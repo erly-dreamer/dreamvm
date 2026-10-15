@@ -4542,9 +4542,11 @@ mod tests {
 
         let term = execution_word_invocation::observation::snapshot();
         assert_eq!(
-            term.term_calls, 1,
-            "one generated caller invocation: {term:?}"
+            term.term_calls, 3,
+            "caller enters, returns from its callee, then settles its put: {term:?}"
         );
+        assert_eq!(term.term_pending, 1, "original caller put settlement");
+        assert_eq!(term.term_returns, 1, "original caller returns from native");
         let operations =
             crate::execution_word_lowering::term_invocation::test_observation::snapshot();
         assert_eq!(
@@ -4552,12 +4554,12 @@ mod tests {
             "++/2 completed in generated control: {operations:?}"
         );
         assert_eq!(
-            operations.call_ext_handoffs, 1,
-            "user CallExt handed off once; operation counts: {operations:?}; term entry: {term:?}"
+            operations.call_ext_handoffs, 2,
+            "callee entry and caller put each hand off once: {operations:?}"
         );
         assert_eq!(
-            operations.call_ext_opcode_debits, 2,
-            "both emitted CallExt sources charge their exact opcode debit once"
+            operations.call_ext_opcode_debits, 3,
+            "append, external callee and caller put each charge their original source once"
         );
     }
 
@@ -4591,6 +4593,28 @@ mod tests {
             .label_offsets
             .get(&head.entry)
             .expect("original self-tail loop entry");
+        #[cfg(feature = "test-observability")]
+        let append_boundary = {
+            let offset = module
+                .instructions
+                .iter()
+                .position(|instruction| {
+                    matches!(instruction, dreamvm_ir::Instruction::CallExt { dest, .. }
+                        if module.atom_image.get(dest.module).unwrap().as_str() == "erlang"
+                            && module.atom_image.get(dest.function).unwrap().as_str() == "++")
+                })
+                .expect("original append callsite");
+            NativeBoundarySelector::new(
+                SharedNativeDefinitionIdentity::new(
+                    module.metadata.source_identity,
+                    NativeFunctionIdentity::new(head.entry.0, NativeFunctionRole::Entry),
+                ),
+                NativeSourceLocation::BeamInstruction { offset: offset as u64 },
+                "erlang",
+                "++",
+                2,
+            )
+        };
 
         let (construction, provider) = execution_word_invocation::build_selected((*plan).clone());
         let service = provider.upgrade().expect("original service owner");
@@ -4698,6 +4722,9 @@ mod tests {
         let long_pid = scheduler
             .try_spawn_activated_boot_driver(Arc::clone(&activated), long_entry)
             .expect("original long loop owner");
+        #[cfg(feature = "test-observability")]
+        let append_probe = NativeBoundaryProbe::install(append_boundary)
+            .expect("exact original append observer");
         execution_word_invocation::observation::begin_term(source, entry_ip, 2);
         crate::execution_word_lowering::term_invocation::test_observation::begin();
         let mut yielded = false;
@@ -4706,8 +4733,12 @@ mod tests {
                 RunResult::Yielded(owner) if owner == long_pid => {
                     let term = execution_word_invocation::observation::snapshot();
                     let operations =
-                        crate::execution_word_lowering::term_invocation::test_observation::snapshot();
-                    assert!(term.term_calls > 0, "native entry precedes the cut: {term:?}");
+                        crate::execution_word_lowering::term_invocation::test_observation::snapshot(
+                        );
+                    assert!(
+                        term.term_calls > 0,
+                        "native entry precedes the cut: {term:?}"
+                    );
                     assert_eq!(term.term_returns, 0);
                     assert!(operations.call_ext_completed > 0);
                     assert!(operations.call_ext_completed < iterations as u64);
@@ -4723,7 +4754,10 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(yielded, "real native loop reaches the original scheduler cut");
+        assert!(
+            yielded,
+            "real native loop reaches the original scheduler cut"
+        );
         let sibling_result = Term::Atom(Atom::known("sibling"));
         let sibling_entry = scheduler
             .prepare_selected_direct_entry(
@@ -4747,7 +4781,10 @@ mod tests {
                 RunResult::Exited(owner, SchedulerExitReason::Normal, result)
                     if owner == long_pid =>
                 {
-                    assert!(sibling_finished, "sibling progresses before native work completes");
+                    assert!(
+                        sibling_finished,
+                        "sibling progresses before native work completes"
+                    );
                     assert_eq!(dreamvm_etf::owned_to_etf(result).unwrap(), accumulator);
                     long_finished = true;
                     break;
@@ -4761,9 +4798,23 @@ mod tests {
         assert!(long_finished, "original native loop resumes to completion");
         let operations =
             crate::execution_word_lowering::term_invocation::test_observation::snapshot();
-        assert_eq!(operations.call_ext_completed, iterations as u64);
-        assert_eq!(operations.call_ext_opcode_debits, iterations as u64);
+        assert!(operations.call_ext_paid_yields > 0, "actual charged CallExt budget cut");
+        assert_eq!(
+            operations.call_ext_completed + operations.call_ext_paid_yields,
+            iterations as u64,
+            "native completions and ordinary paid replays remain distinct: {operations:?}"
+        );
+        assert_eq!(
+            operations.call_ext_opcode_debits + operations.call_ext_paid_yield_debits,
+            iterations as u64,
+            "each original call carries one debit across its actual budget cut"
+        );
         assert_eq!(operations.call_ext_handoffs, 0);
+        #[cfg(feature = "test-observability")]
+        {
+            assert_eq!(append_probe.snapshot().interpreter_callsite_hits, iterations as u64);
+            drop(append_probe);
+        }
 
         let bad_entry = scheduler
             .prepare_selected_direct_entry(

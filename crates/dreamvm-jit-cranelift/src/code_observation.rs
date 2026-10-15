@@ -95,7 +95,6 @@ impl JitCompileSourceIdentity {
     pub const fn entry_label(&self) -> Option<u32> {
         self.entry_label
     }
-
 }
 
 /// Per-source compile and emitted-text evidence.

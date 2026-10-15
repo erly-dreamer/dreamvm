@@ -61,6 +61,12 @@ extern "C" fn operation<'outer, 'services, 'scope, 'loan, 'heap, 'dispatch, 'pla
                 )) => {
                     test_observation::record_call_ext_handoff(debit);
                 }
+                Ok(Ok(NativeTermControlStep::Yield))
+                    if frame.lender.paid_source_for_runtime_observation()
+                        == Some((site.source, debit)) =>
+                {
+                    test_observation::record_call_ext_paid_yield(debit);
+                }
                 _ => {}
             },
             dreamvm_native_statepoint::TermControlOperation::Allocate
@@ -233,6 +239,8 @@ pub(crate) mod test_observation {
         pub(crate) call_ext_completed: u64,
         pub(crate) call_ext_handoffs: u64,
         pub(crate) call_ext_opcode_debits: u64,
+        pub(crate) call_ext_paid_yields: u64,
+        pub(crate) call_ext_paid_yield_debits: u64,
         pub(crate) dispatcher_operations_completed: u64,
         pub(crate) dispatcher_operation_handoffs: u64,
         pub(crate) dispatcher_operation_opcode_debits: u64,
@@ -246,6 +254,8 @@ pub(crate) mod test_observation {
             call_ext_completed: 0,
             call_ext_handoffs: 0,
             call_ext_opcode_debits: 0,
+            call_ext_paid_yields: 0,
+            call_ext_paid_yield_debits: 0,
             dispatcher_operations_completed: 0,
             dispatcher_operation_handoffs: 0,
             dispatcher_operation_opcode_debits: 0,
@@ -296,6 +306,13 @@ pub(crate) mod test_observation {
                 .saturating_add(u64::from(debit)),
             ..COUNTS.get()
         });
+    }
+
+    pub(super) fn record_call_ext_paid_yield(debit: u32) {
+        let mut counts = COUNTS.get();
+        counts.call_ext_paid_yields += 1;
+        counts.call_ext_paid_yield_debits += u64::from(debit);
+        COUNTS.set(counts);
     }
 
     pub(super) fn record_dispatcher_operation_completed(debit: u32) {
