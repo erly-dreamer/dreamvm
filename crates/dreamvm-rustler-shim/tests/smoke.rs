@@ -530,8 +530,9 @@ mod runtime_proof {
                 while !DIRTY_RESOURCE_BODY_RELEASE.load(std::sync::atomic::Ordering::Acquire) {
                     std::thread::yield_now();
                 }
+                let result = resource.encode(env);
                 DIRTY_RESOURCE_BODY_FINISHED.store(true, std::sync::atomic::Ordering::Release);
-                return Ok(resource.encode(env));
+                return Ok(result);
             }
         }
         if let Ok((target, value)) = input.decode::<(rustler::LocalPid, i64)>() {
@@ -1019,6 +1020,145 @@ fn admitted_dirty_send_routes_by_caller_home_and_delivers_to_sibling() {
             }
         });
     });
+}
+
+#[test]
+fn public_vm_stop_does_not_join_or_retire_an_admitted_dirty_body() {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    on_scheduler_stack(|| {
+        let host = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        host.block_on(async {
+            let _serial = PROOF_LOCK.lock().await;
+            reset_body();
+            let _release = ReleaseBody;
+            DIRTY_RESOURCE_COMPLETION_DROPS.store(0, Ordering::SeqCst);
+            let vm = dreamvm_host_runtime::Vm::start_blocking(
+                dreamvm_host_runtime::VmConfig::new()
+                    .runtime_bundle(dirty_stop_bundle())
+                    .shutdown_timeout(Duration::from_millis(100)),
+            )
+            .unwrap();
+            let loaded: erly_symbols::Atom = vm
+                .node()
+                .eval(
+                    "dreamvm_rustler_timeslice_test",
+                    "runtime_load",
+                    &[] as &[i64],
+                    Duration::from_secs(2),
+                )
+                .await
+                .unwrap();
+            assert_eq!(loaded.as_str(), "ok");
+            let node = vm.node().clone();
+            let caller = tokio::spawn(async move {
+                node.eval::<i64, i64>(
+                    "dreamvm_rustler_timeslice_test",
+                    "runtime_cancel",
+                    &[],
+                    Duration::from_secs(5),
+                )
+                .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !DIRTY_RESOURCE_BODY_STARTED.load(Ordering::Acquire) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the real dirty callback must enter before VM stop");
+            assert!(!DIRTY_RESOURCE_BODY_FINISHED.load(Ordering::Acquire));
+            assert_eq!(DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst), 0);
+
+            let outcome = tokio::time::timeout(Duration::from_secs(2), vm.stop())
+                .await
+                .expect("public stop must not join the held dirty worker")
+                .unwrap();
+            assert!(matches!(
+                outcome,
+                dreamvm_host_runtime::ShutdownOutcome::Drained
+                    | dreamvm_host_runtime::ShutdownOutcome::TimedOut
+            ));
+            assert!(
+                caller.await.unwrap().is_err(),
+                "shutdown cannot deliver the held callback's result"
+            );
+            assert!(!DIRTY_RESOURCE_BODY_FINISHED.load(Ordering::Acquire));
+            assert_eq!(DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst), 0);
+
+            // The admitted arena retains its registered resource and loaded
+            // callback capability after the public VM has released its services.
+            DIRTY_RESOURCE_BODY_RELEASE.store(true, Ordering::Release);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while !DIRTY_RESOURCE_BODY_FINISHED.load(Ordering::Acquire)
+                    || DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst) == 0
+                {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the abandoned dirty completion must retire its last resource");
+            assert_eq!(DIRTY_RESOURCE_COMPLETION_DROPS.load(Ordering::SeqCst), 1);
+        });
+    });
+}
+
+fn dirty_stop_bundle() -> dreamvm_host_runtime::RuntimeBundle {
+    use dreamvm_code_server::{APPLICATION_FILE_MODE, APPLICATION_INDEX_HEADER};
+    use sha2::{Digest, Sha256};
+    use std::io::{Cursor, Write};
+
+    let app = b"{application, dirty_stop_probe, [{vsn, \"1.0.0\"}, {modules, [dreamvm_rustler_timeslice_test, erlang]}]}.";
+    let files: [(&str, &[u8]); 3] = [
+        ("ebin/dirty_stop_probe.app", app),
+        (
+            "ebin/dreamvm_rustler_timeslice_test.beam",
+            include_bytes!(
+                "../../dreamvm-interp/tests/fixtures/dreamvm_rustler_timeslice_test.beam"
+            ),
+        ),
+        (
+            "ebin/erlang.beam",
+            include_bytes!("../../dreamvm-test-fixtures/fixtures/otp/erlang.beam"),
+        ),
+    ];
+    let mut index = format!("{APPLICATION_INDEX_HEADER}\nname=dirty_stop_probe\nversion=1.0.0\n");
+    for (path, bytes) in files {
+        let hash: String = Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        index.push_str(&format!(
+            "file={path}\t{}\t{:o}\t{hash}\n",
+            bytes.len(),
+            APPLICATION_FILE_MODE
+        ));
+    }
+    let mut archive = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    let options = zip::write::FileOptions::default()
+        .last_modified_time(zip::DateTime::default())
+        .unix_permissions(APPLICATION_FILE_MODE);
+    archive.start_file(".dreamvm/index", options).unwrap();
+    archive.write_all(index.as_bytes()).unwrap();
+    for (path, bytes) in files {
+        archive.start_file(path, options).unwrap();
+        archive.write_all(bytes).unwrap();
+    }
+    let bytes = archive.finish().unwrap().into_inner();
+    let app = dreamvm_host_runtime::EmbeddedApplication::from_zip_bytes(
+        "dirty_stop_probe",
+        "1.0.0",
+        bytes,
+    )
+    .unwrap();
+    dreamvm_host_runtime::RuntimeBundle::minimal(
+        dreamvm_host_runtime::ApplicationBundle::new([app]).unwrap(),
+    )
 }
 
 #[test]

@@ -56,6 +56,9 @@ dreamvm-loader = { path = "../dreamvm-loader" }
 dreamvm-ir = { path = "../dreamvm-ir" }
 dreamvm-interp = { path = "../dreamvm-interp" }
 dreamvm-process = { path = "../dreamvm-process" }
+dreamvm-host-runtime = { path = "../dreamvm-host-runtime" }
+sha2 = { workspace = true }
+zip = { workspace = true }
 tokio = { workspace = true }
 erly-symbols = { workspace = true }
 erly-etf = { workspace = true }

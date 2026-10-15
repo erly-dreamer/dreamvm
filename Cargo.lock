@@ -5584,6 +5584,7 @@ dependencies = [
  "dreamvm-code-server",
  "dreamvm-error",
  "dreamvm-etf",
+ "dreamvm-host-runtime",
  "dreamvm-interp",
  "dreamvm-ir",
  "dreamvm-loader",
@@ -5600,8 +5601,10 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "serde",
+ "sha2",
  "tokio",
  "trybuild",
+ "zip",
 ]
 
 [[package]]

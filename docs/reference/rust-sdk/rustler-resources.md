@@ -199,6 +199,12 @@ calling BEAM process exits and no longer waits for the result. Resource
 ownership therefore remains alive until the worker has finished and its
 result has been handed back or discarded.
 
+`Vm::stop` bounds its application shutdown drain and joins the VM schedulers;
+it does not join admitted dirty callbacks. A callback can finish after stop
+returns. Its native call capability and resource owners remain alive until
+that completion is discarded. Arrange any external device cleanup explicitly
+rather than treating VM stop as a worker-join guarantee.
+
 ## Understand registration and code versions
 
 `#[resource_impl]` registers automatic resource declarations before the

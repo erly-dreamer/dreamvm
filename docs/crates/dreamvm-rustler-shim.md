@@ -511,6 +511,12 @@ snapshot. The scheduler may briefly contend on that lock; no user body runs
 under it. A dirty call additionally detaches scheduler-owned argv, rehydrates
 the worker arena, and detaches completion. It owns its bounded admission
 through stock-compatible run-to-completion even after the caller exits.
+The public VM-stop control holds an admitted resource-bearing dirty body
+through the bounded shutdown, then releases it after the VM has stopped.
+The body can still encode its registered resource result, and the abandoned
+completion retires the final resource exactly once. VM stop does not join
+that worker; no delivery or graceful termination callback is promised for
+the abandoned caller.
 Resource registration and the optional load callback execute outside the
 code-server lock; resource values use typed leases after generation
 validation.
