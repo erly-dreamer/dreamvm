@@ -7644,6 +7644,28 @@ impl Process {
         ))
     }
 
+    /// Return the original generation for one still-unsettled exact deadline.
+    ///
+    /// This immutable observation carries no timer, recipe or cleanup owner.
+    /// A stale reference, already observed timeout or non-scanning holder
+    /// yields no generation; later admission and the timeout write remain
+    /// independently generation-qualified.
+    #[cfg(feature = "mailbox-await-borrowed-watch")]
+    #[must_use]
+    #[doc(hidden)]
+    pub fn selected_mailbox_await_timeout_generation(
+        &self,
+        timer_ref: &DreamRef,
+    ) -> Option<core::num::NonZeroU64> {
+        let SelectedMailboxAwaitState::Scanning { common, .. } =
+            self.rare_opt()?.selected_mailbox_await.as_ref()?
+        else {
+            return None;
+        };
+        (!common.timed_out && common.timeout_ref.as_ref() == Some(timer_ref))
+            .then_some(common.generation)
+    }
+
     /// Clone rootless cleanup identities for exact terminal preflight.
     ///
     /// The snapshot cannot remove an alias, monitor, timer, or mailbox entry.
