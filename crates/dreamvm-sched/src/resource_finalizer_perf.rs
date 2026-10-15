@@ -155,7 +155,8 @@ pub(crate) fn run_from_env() {
                             };
                             let pid = scheduler.spawn_activated_module(activated, entry, SpawnOpts::default());
                             let result = dreamvm_etf::owned_to_etf(scheduler.run_entry(&pid).unwrap()).unwrap();
-                            assert!(matches!(result, erly_etf::Term::Integer(n) if i64::from(n) == count as i64));
+                            assert!(matches!(result, erly_etf::Term::Integer(n) if i64::from(n) == count as i64)
+                                || matches!(result, erly_etf::Term::SmallInteger(n) if usize::from(n) == count));
                         }
                     }
                     let slots = scheduler.logical_slot_clock.wrapping_sub(before);
@@ -183,6 +184,8 @@ pub(crate) fn run_from_env() {
             command.send(()).unwrap();
         }
         expect(&events, Phase::Done, cpus.len());
+        assert_eq!(callbacks.load(Ordering::Relaxed), total * batch);
+        assert!(!domain.has_pending_finalizers());
         for command in commands {
             command.send(()).unwrap();
         }
