@@ -852,50 +852,46 @@ which is a layout question rather than an all-or-nothing one.
 
 `lib/mix/test/mix/tasks/profile.fprof_test.exs`
 
-- **`test expands callers`** — ADDRESS. The actual `--callers` invocation completes with invalid accounting.
-`MapSet.new/1` CNT is 5, matching OTP, but negative-counter diagnostics and
-negative accounting values cause the original output assertion to fail.
-The event producer responsible for the remaining chronology failure has
-not been isolated.
+- **`test expands callers`** — ADDRESS. The public `--callers` task passes the original MapSet count and
+nonnegative accounting assertion, including the caller-arrow suffix.
+The same arguments and assertions pass paired pinned OTP controls with
+minimal `Mix.start` and shell setup, without negative-counter diagnostics.
+This does not requalify the complete upstream ExUnit helper or change its
+recorded corpus verdict.
 
-Local BEAM functions and synchronous native BIFs report returns to their
-original caller, whether or not that caller is traced. For
-`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
-5 and return-to count 10 on both runtimes. Per-MFA agreement does not
-establish complete event chronology or callgraph parity.
-- **`test profiles evaluated expression`** — ADDRESS. This original Mix profiling case needs current qualification. The related
-actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
-negative accounting values; its output assertion still fails. No current
-result for this case or cause for the remaining chronology mismatch is
-inferred from that related invocation.
+Local BEAM and synchronous native returns identify their original caller.
+The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
+stream parity and Port/custom tracer retry chronology remain unqualified.
+- **`test profiles evaluated expression`** — ADDRESS. The public evaluated-expression task passes the original MapSet count
+and nonnegative accounting assertion.
+The same arguments and assertions pass paired pinned OTP controls with
+minimal `Mix.start` and shell setup, without negative-counter diagnostics.
+This does not requalify the complete upstream ExUnit helper or change its
+recorded corpus verdict.
 
-Local BEAM functions and synchronous native BIFs report returns to their
-original caller, whether or not that caller is traced. For
-`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
-5 and return-to count 10 on both runtimes. Per-MFA agreement does not
-establish complete event chronology or callgraph parity.
-- **`test profiles the script`** — ADDRESS. This original Mix profiling case needs current qualification. The related
-actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
-negative accounting values; its output assertion still fails. No current
-result for this case or cause for the remaining chronology mismatch is
-inferred from that related invocation.
+Local BEAM and synchronous native returns identify their original caller.
+The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
+stream parity and Port/custom tracer retry chronology remain unqualified.
+- **`test profiles the script`** — ADDRESS. The public script task passes the original MapSet count and nonnegative
+accounting assertion.
+The same arguments and assertions pass paired pinned OTP controls with
+minimal `Mix.start` and shell setup, without negative-counter diagnostics.
+This does not requalify the complete upstream ExUnit helper or change its
+recorded corpus verdict.
 
-Local BEAM functions and synchronous native BIFs report returns to their
-original caller, whether or not that caller is traced. For
-`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
-5 and return-to count 10 on both runtimes. Per-MFA agreement does not
-establish complete event chronology or callgraph parity.
-- **`test sort options`** — ADDRESS. This original Mix profiling case needs current qualification. The related
-actual `--callers` invocation reports correct `MapSet.new/1` CNT but invalid
-negative accounting values; its output assertion still fails. No current
-result for this case or cause for the remaining chronology mismatch is
-inferred from that related invocation.
+Local BEAM and synchronous native returns identify their original caller.
+The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
+stream parity and Port/custom tracer retry chronology remain unqualified.
+- **`test sort options`** — ADDRESS. The public sort task passes the original MapSet count and nonnegative
+accounting assertion for both `acc` and `own` in one invocation.
+The same arguments and assertions pass paired pinned OTP controls with
+minimal `Mix.start` and shell setup, without negative-counter diagnostics.
+This does not requalify the complete upstream ExUnit helper or change its
+recorded corpus verdict.
 
-Local BEAM functions and synchronous native BIFs report returns to their
-original caller, whether or not that caller is traced. For
-`Enum.each(1..5, fn _ -> MapSet.new(1..3) end)`, `MapSet.new/1` has call count
-5 and return-to count 10 on both runtimes. Per-MFA agreement does not
-establish complete event chronology or callgraph parity.
+Local BEAM and synchronous native returns identify their original caller.
+The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
+stream parity and Port/custom tracer retry chronology remain unqualified.
 - **`test writes traces to file`** — ADDRESS. ADDRESS: DREAM has no `trace_file_drv` linked-in driver, so a trace written
 to a file is always empty.
 
