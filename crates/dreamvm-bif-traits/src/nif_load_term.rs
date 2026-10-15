@@ -1018,6 +1018,7 @@ impl NifCallTermDocument {
     /// Iteration does not sort or collapse duplicate keys, and an early-stopped
     /// iterator does not project later pairs.
     #[doc(hidden)]
+    #[inline]
     pub fn map_pairs(
         &self,
     ) -> Option<impl ExactSizeIterator<Item = Option<(Arc<Self>, Arc<Self>)>> + '_> {
