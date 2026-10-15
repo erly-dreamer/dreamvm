@@ -23,6 +23,21 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 static SERIAL: Mutex<()> = Mutex::new(());
 static DROPS: AtomicUsize = AtomicUsize::new(0);
 static TERMINATES: AtomicUsize = AtomicUsize::new(0);
+static DROPPED_TRACE: AtomicUsize = AtomicUsize::new(0);
+static HELD_DROPS: AtomicUsize = AtomicUsize::new(0);
+static HELD_RESUMES: AtomicUsize = AtomicUsize::new(0);
+
+#[dreamvm_nif::beam_module("native_sys_service")]
+mod beam {
+    #[import(process)]
+    pub(super) fn held_callback(observer: erly_symbols::Atom) -> erly_symbols::Atom;
+}
+struct Held;
+impl Drop for Held {
+    fn drop(&mut self) {
+        HELD_DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
 
 #[derive(Decode, Encode)]
 #[term(tuple)]
@@ -36,6 +51,14 @@ struct PushCall;
 impl Request for PushCall {
     type Reply = (Pid, u64);
 }
+#[derive(Decode, Encode)]
+#[term(tuple)]
+struct Hold {
+    observer: Atom,
+}
+impl Request for Hold {
+    type Reply = (Pid, u64);
+}
 
 #[derive(Default)]
 struct State {
@@ -43,7 +66,24 @@ struct State {
 }
 impl Drop for State {
     fn drop(&mut self) {
+        DROPPED_TRACE.fetch_add(usize::try_from(self.trace).unwrap(), Ordering::SeqCst);
         DROPS.fetch_add(1, Ordering::SeqCst);
+    }
+}
+impl HandleCall<Hold> for State {
+    fn handle_call(
+        &mut self,
+        request: Hold,
+        ctx: &mut ServiceContext<'_>,
+    ) -> TypedCallReply<(Pid, u64), Self> {
+        let held = Held;
+        let call = beam::held_callback_prepare(ctx, request.observer).unwrap();
+        TypedCallReply::<_, Self>::import(call, move |state, result, context| {
+            assert_eq!(result.unwrap().as_str(), "ok");
+            HELD_RESUMES.fetch_add(1, Ordering::SeqCst);
+            drop(held);
+            TypedCallReply::Reply((context.self_pid().clone(), state.trace))
+        })
     }
 }
 impl HandleCall<Inspect> for State {
@@ -66,7 +106,7 @@ impl HandleCall<PushCall> for State {
     }
 }
 impl TypedGenServer for State {
-    type Calls = dreamvm_host_runtime::calls![Inspect, PushCall];
+    type Calls = dreamvm_host_runtime::calls![Inspect, PushCall, Hold];
     type Cast = Atom;
     type Info = Atom;
     fn handle_cast(&mut self, msg: Atom, _: &mut ServiceContext<'_>) -> TypedAction<Self> {
@@ -104,6 +144,23 @@ impl raw::GenServer for Raw {
         let Term::Atom(tag) = &fields[0] else {
             panic!("request tag")
         };
+        if tag.as_str() == "hold" {
+            let Term::Atom(observer) = &fields[1] else {
+                panic!("original observer name")
+            };
+            let prepared = beam::held_callback_prepare(ctx, observer.clone()).unwrap();
+            let held = Held;
+            return raw::CallReply::import(state, prepared, move |state, result, context| {
+                assert_eq!(result.unwrap().as_str(), "ok");
+                HELD_RESUMES.fetch_add(1, Ordering::SeqCst);
+                drop(held);
+                let reply = Term::Tuple(vec![
+                    Term::Pid(context.self_pid()),
+                    Term::Integer(state.trace as i32),
+                ]);
+                call.reply(reply, state)
+            });
+        }
         match tag.as_str() {
             "inspect" => {}
             "push_call" => state.trace = state.trace * 10 + 1,
@@ -174,19 +231,42 @@ inventory::submit! {
 
 #[test]
 fn typed_sys_suspension_preserves_original_mail_and_fifo() {
-    roundtrip(false);
+    probe(false, "roundtrip");
 }
 #[test]
 fn raw_sys_suspension_preserves_original_mail_and_fifo() {
-    roundtrip(true);
+    probe(true, "roundtrip");
+}
+#[test]
+fn raw_suspend_ack_waits_for_the_active_callback_boundary() {
+    probe(true, "callback_boundary");
+}
+#[test]
+fn application_stop_terminates_a_suspended_typed_service() {
+    probe(false, "stop_suspended");
+}
+#[test]
+fn kill_retires_a_suspended_raw_service_and_supervisor_replaces_it() {
+    probe(true, "kill_suspended");
+}
+#[test]
+fn public_vm_stop_retires_a_suspended_typed_service() {
+    probe(false, "prepare_close");
 }
 
-fn roundtrip(raw: bool) {
+fn probe(raw: bool, function: &str) {
     let _guard = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    DROPS.store(0, Ordering::SeqCst);
-    TERMINATES.store(0, Ordering::SeqCst);
+    for counter in [
+        &DROPS,
+        &TERMINATES,
+        &DROPPED_TRACE,
+        &HELD_DROPS,
+        &HELD_RESUMES,
+    ] {
+        counter.store(0, Ordering::SeqCst);
+    }
     let otp = dreamvm_test_toolchain::OtpInstallation::discover().unwrap();
     let scratch = tempfile::tempdir().unwrap();
     let ebin = scratch.path().join("native_sys_probe-1/ebin");
@@ -198,13 +278,23 @@ fn roundtrip(raw: bool) {
     .unwrap();
     let kind = if raw { "raw" } else { "typed" };
     std::fs::write(ebin.join("native_sys_probe.app"), format!("{{application,native_sys_probe,[{{vsn,\"1\"}},{{modules,[native_sys_service]}},{{applications,[kernel,stdlib]}},{{mod,{{native_sys_service,[]}}}},{{env,[{{kind,{kind}}}]}}]}}.")).unwrap();
+    let run = match function {
+        "roundtrip" => "run",
+        "callback_boundary" => "run_boundary",
+        "stop_suspended" => "run_stop",
+        "kill_suspended" => "run_kill",
+        "prepare_close" => "run_close",
+        _ => unreachable!(),
+    };
     let oracle = std::process::Command::new("timeout")
         .arg("15s")
         .arg(otp.executable("erl").unwrap())
         .args(["+S", "2", "-noshell", "-noinput", "-pa"])
         .arg(&ebin)
         .arg("-eval")
-        .arg("io:format(\"SYS=~w~n\",[native_sys_service:run()]),halt(0).")
+        .arg(format!(
+            "io:format(\"SYS=~w~n\",[native_sys_service:{run}()]),halt(0)."
+        ))
         .output()
         .unwrap();
     assert!(
@@ -230,12 +320,7 @@ fn roundtrip(raw: bool) {
         .unwrap();
     let result: (bool, bool, bool) = vm
         .node()
-        .eval_blocking(
-            "native_sys_service",
-            "roundtrip",
-            &[service.clone()],
-            TIMEOUT,
-        )
+        .eval_blocking("native_sys_service", function, &[service.clone()], TIMEOUT)
         .unwrap_or_else(|error| match error {
             dreamvm_host_runtime::EvalError::Raised(exception) => panic!(
                 "ordinary sys control raised {:?}: {:?}, {:?}",
@@ -246,28 +331,50 @@ fn roundtrip(raw: bool) {
             other => panic!("ordinary sys control: {other:?}"),
         });
     assert_eq!(result, (true, true, true));
+    if matches!(function, "roundtrip" | "callback_boundary") {
+        assert_eq!(
+            vm.node()
+                .call_blocking(Atom::known("native_sys_policy"), Inspect, TIMEOUT)
+                .unwrap(),
+            (service, if function == "roundtrip" { 123 } else { 0 })
+        );
+    }
+    let already_stopped = function == "stop_suspended";
     assert_eq!(
-        vm.node()
-            .call_blocking(Atom::known("native_sys_policy"), Inspect, TIMEOUT)
-            .unwrap(),
-        (service, 123)
+        DROPS.load(Ordering::SeqCst),
+        usize::from(matches!(function, "stop_suspended" | "kill_suspended"))
     );
-    assert_eq!(DROPS.load(Ordering::SeqCst), 0);
-    let stopped: Atom = vm
-        .node()
-        .eval_blocking(
-            "application",
-            "stop",
-            &[Atom::known("native_sys_probe")],
-            TIMEOUT,
-        )
-        .unwrap();
-    assert_eq!(stopped.as_str(), "ok");
-    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
-    assert_eq!(TERMINATES.load(Ordering::SeqCst), 1);
+    if !already_stopped && function != "prepare_close" {
+        let stopped: Atom = vm
+            .node()
+            .eval_blocking(
+                "application",
+                "stop",
+                &[Atom::known("native_sys_probe")],
+                TIMEOUT,
+            )
+            .unwrap();
+        assert_eq!(stopped.as_str(), "ok");
+    }
     assert_eq!(
         vm.stop_blocking(),
         dreamvm_host_runtime::ShutdownOutcome::Drained
     );
-    assert_eq!(DROPS.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        DROPS.load(Ordering::SeqCst),
+        if function == "kill_suspended" { 2 } else { 1 }
+    );
+    assert_eq!(TERMINATES.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        DROPPED_TRACE.load(Ordering::SeqCst),
+        if function == "roundtrip" { 123 } else { 0 }
+    );
+    assert_eq!(
+        HELD_DROPS.load(Ordering::SeqCst),
+        usize::from(function == "callback_boundary")
+    );
+    assert_eq!(
+        HELD_RESUMES.load(Ordering::SeqCst),
+        usize::from(function == "callback_boundary")
+    );
 }

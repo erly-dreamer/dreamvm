@@ -5,6 +5,8 @@
 -behaviour(gen_server).
 -export([start/2, stop/1, start_worker/0, target/0,
          roundtrip/1, run/0, held_callback/1,
+         callback_boundary/1, stop_suspended/1, kill_suspended/1, prepare_close/1,
+         run_boundary/0, run_stop/0, run_kill/0, run_close/0,
          init/1, handle_call/3, handle_cast/2, handle_info/2]).
 
 start(_, _) -> supervisor:start_link({local, native_sys_supervisor}, ?MODULE, supervisor).
@@ -33,11 +35,16 @@ held_callback(Observer) ->
     Observer ! {callback_entered, self()},
     receive callback_release -> ok end.
 
-run() ->
+run() -> run_case(roundtrip).
+run_boundary() -> run_case(callback_boundary).
+run_stop() -> run_case(stop_suspended).
+run_kill() -> run_case(kill_suspended).
+run_close() -> run_case(prepare_close).
+run_case(Function) ->
     {ok, _} = application:ensure_all_started(native_sys_probe),
     Pid = target(),
-    Result = roundtrip(Pid),
-    ok = application:stop(native_sys_probe),
+    Result = ?MODULE:Function(Pid),
+    case Function of stop_suspended -> ok; _ -> ok = application:stop(native_sys_probe) end,
     Result.
 
 roundtrip(Pid) ->
@@ -60,6 +67,79 @@ roundtrip(Pid) ->
     ok = sys:resume(Pid, 2000),
     {message_queue_len, 0} = process_info(Pid, message_queue_len),
     {true, true, true}.
+
+callback_boundary(Pid) ->
+    Controller = self(),
+    true = register(native_sys_controller, Controller),
+    {Caller, CallMonitor} = spawn_monitor(fun() ->
+        Controller ! {held_reply, self(), gen_server:call(Pid, {hold, native_sys_controller})}
+    end),
+    receive {callback_entered, Pid} -> ok
+    after 2000 -> error(callback_never_entered) end,
+    {Suspender, SuspendMonitor} = spawn_monitor(fun() ->
+        Controller ! {suspend_ack, self(), sys:suspend(Pid, 2000)}
+    end),
+    ok = await_queued_suspend(Pid, Suspender, erlang:monotonic_time(millisecond) + 2000),
+    receive {suspend_ack, Suspender, _} -> error(acknowledged_inside_callback)
+    after 0 -> ok end,
+    Pid ! callback_release,
+    receive {held_reply, Caller, {Pid, 0}} -> ok
+    after 2000 -> error(original_call_reply_lost) end,
+    receive {suspend_ack, Suspender, ok} -> ok
+    after 2000 -> error(suspend_not_acknowledged_at_callback_boundary) end,
+    receive {'DOWN', CallMonitor, process, Caller, normal} -> ok
+    after 2000 -> error(call_owner_not_retired) end,
+    receive {'DOWN', SuspendMonitor, process, Suspender, normal} -> ok
+    after 2000 -> error(suspend_owner_not_retired) end,
+    ok = status(Pid, suspended),
+    ok = sys:resume(Pid, 2000),
+    {Pid, 0} = gen_server:call(Pid, {inspect}),
+    true = unregister(native_sys_controller),
+    {true, true, true}.
+
+await_queued_suspend(Pid, Suspender, Deadline) ->
+    {messages, Messages} = process_info(Pid, messages),
+    case [ok || {system, _, suspend} <- Messages] of
+        [_] -> ok;
+        [] ->
+            true = erlang:monotonic_time(millisecond) < Deadline,
+            receive {suspend_ack, Suspender, _} -> error(acknowledged_inside_callback)
+            after 1 -> await_queued_suspend(Pid, Suspender, Deadline) end
+    end.
+
+prepare_close(Pid) ->
+    ok = sys:suspend(Pid, 2000),
+    Pid ! info,
+    {messages, [info]} = process_info(Pid, messages),
+    {true, true, true}.
+
+stop_suspended(Pid) ->
+    Monitor = monitor(process, Pid),
+    {true, true, true} = prepare_close(Pid),
+    ok = application:stop(native_sys_probe),
+    receive {'DOWN', Monitor, process, Pid, shutdown} -> ok
+    after 2000 -> error(parent_shutdown_not_delivered) end,
+    false = is_process_alive(Pid),
+    undefined = whereis(native_sys_supervisor),
+    {true, true, true}.
+
+kill_suspended(Pid) ->
+    Monitor = monitor(process, Pid),
+    {true, true, true} = prepare_close(Pid),
+    true = exit(Pid, kill),
+    receive {'DOWN', Monitor, process, Pid, killed} -> ok
+    after 2000 -> error(kill_not_delivered) end,
+    New = await_replacement(Pid, erlang:monotonic_time(millisecond) + 2000),
+    {New, 0} = gen_server:call(New, {inspect}),
+    {true, true, true}.
+
+await_replacement(Old, Deadline) ->
+    case target() of
+        New when is_pid(New), New =/= Old -> New;
+        _ ->
+            true = erlang:monotonic_time(millisecond) < Deadline,
+            receive after 1 -> await_replacement(Old, Deadline) end
+    end.
 
 status(Pid, Expected) ->
     Parent = whereis(native_sys_supervisor),
