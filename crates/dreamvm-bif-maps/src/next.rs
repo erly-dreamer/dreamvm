@@ -371,14 +371,7 @@ impl YieldingBifContinuation for Next {
                     // routing hash and exact collision keys in Collect/Sort.
                     // Keep the complete association schedule in representation
                     // order instead of sorting the same keys beforehand.
-                    #[cfg(feature = "unordered-map-representation-snapshot")]
                     let order = if self.large && !self.ordered {
-                        YieldingMapSnapshotOrder::Representation
-                    } else {
-                        YieldingMapSnapshotOrder::ExactKey
-                    };
-                    #[cfg(not(feature = "unordered-map-representation-snapshot"))]
-                    let order = if self.large && !self.ordered && self.enumeration.is_some() {
                         YieldingMapSnapshotOrder::Representation
                     } else {
                         YieldingMapSnapshotOrder::ExactKey

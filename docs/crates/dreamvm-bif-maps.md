@@ -48,13 +48,13 @@ scheduler. Applications use the loaded OTP `maps` module.
 
 The lexical inventory is unconditional; the crate exposes no migration selector.
 
-The private direct `unordered-map-representation-snapshot` performance comparator
-changes only the initial snapshot order of large unordered producers. Their
-existing hash-route/exact-collision sort still determines final associations.
+Large unordered producers request representation-order association snapshots.
+Their existing hash-route/exact-collision sort determines final associations;
+ordered/custom-key iteration and small enumeration retain exact-key snapshots.
 The owning `map_snapshot` consumer uses real committed BEAM builders and
-traversals; a separate original-root source-kind and collection law must prove
-the physical representation before its timings can be attributed to HAMT work.
-It adds no map owner, cache or production runtime dependency.
+traversals. Its separate original-root source-kind and collection laws qualify
+physical representation without adding a map owner, cache or production
+runtime dependency.
 
 ## Resident map boundary
 

@@ -1,8 +1,7 @@
 {
   "crate": "dreamvm-bif-maps",
   "bench": "map_snapshot",
-  "baseline_features": ["map-snapshot-bench"],
-  "candidate_features": ["map-snapshot-bench", "unordered-map-representation-snapshot"],
+  "features": ["map-snapshot-bench"],
   "rows": [
     {"name": "mutated-scalar33-list", "builder": "mutated", "keys": "scalar", "size": 33, "operation": "to_list", "rounds": 128},
     {"name": "mutated-scalar1024-list", "builder": "mutated", "keys": "scalar", "size": 1024, "operation": "to_list", "rounds": 16},
