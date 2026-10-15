@@ -1250,3 +1250,99 @@ failed_link(P) ->
 "#,
     );
 }
+
+/// OTP keeps Port priority-link options on the caller's relationship half.
+#[test]
+fn port_priority_links_match_otp() {
+    let Some(otp_root) = mise_otp_root() else {
+        eprintln!("skip: Port priority links require mise OTP 29.0.5");
+        return;
+    };
+    assert_escript_matches(
+        &otp_root,
+        "port-priority-links",
+        r#"#!/usr/bin/env escript
+%%! +S 2:2 -noshell
+main(_) ->
+    process_flag(trap_exit, true),
+    process_flag(scheduler, 1),
+    lists:foreach(fun(Mode) ->
+        io:format("~p=~p~n", [Mode, result(fun() -> delivery(Mode) end)])
+    end, [priority, repeated, plain_reset, empty_reset, unlink_reset]),
+    io:format("missing=~p~n", [result(fun missing/0)]),
+    io:format("validation=~p~n", [result(fun validation/0)]).
+result(F) -> try F() catch C:R -> {C, R} end.
+open() -> open_port({spawn_executable, "/bin/cat"}, [binary, use_stdio]).
+priority_flag(Expected) -> {priority_messages, Expected} = process_info(self(), priority_messages).
+delivery(Mode) ->
+    P = open(),
+    true = link(P, [priority]),
+    priority_flag(true),
+    Expected = case Mode of
+        priority -> priority;
+        repeated -> true = link(P, [priority, priority]), priority;
+        plain_reset -> true = link(P), ordinary;
+        empty_reset -> true = link(P, []), ordinary;
+        unlink_reset -> true = unlink(P), priority_flag(false), true = link(P), ordinary
+    end,
+    priority_flag(Expected =:= priority),
+    {links, Links} = process_info(self(), links),
+    true = lists:member(P, Links),
+    Ref = monitor(port, P),
+    self() ! ordinary_before_exit,
+    true = exit(P, {priority_port, Mode}),
+    receive {'DOWN', Ref, port, P, {priority_port, Mode}} -> ok
+        after 2000 -> error(port_down_timeout) end,
+    {messages, Messages} = process_info(self(), messages),
+    case Expected of
+        priority -> [{'EXIT', P, {priority_port, Mode}}, ordinary_before_exit] = Messages;
+        ordinary -> [ordinary_before_exit, {'EXIT', P, {priority_port, Mode}}] = Messages
+    end,
+    receive ordinary_before_exit -> ok after 0 -> error(ordinary_lost) end,
+    receive {'EXIT', P, {priority_port, Mode}} -> ok after 0 -> error(exit_lost) end,
+    priority_flag(false),
+    true.
+missing() ->
+    P = open(),
+    true = unlink(P),
+    true = erlang:port_close(P),
+    self() ! ordinary_before_missing,
+    true = link(P, [priority]),
+    {messages, [{'EXIT', P, noproc}, ordinary_before_missing]} = process_info(self(), messages),
+    receive {'EXIT', P, noproc} -> ok after 0 -> error(missing_exit_lost) end,
+    receive ordinary_before_missing -> ok after 0 -> error(missing_ordinary_lost) end,
+    priority_flag(false),
+    process_flag(trap_exit, false),
+    noproc = try link(P, [priority]) of _ -> unexpected catch error:R -> R end,
+    process_flag(trap_exit, true),
+    priority_flag(false),
+    true.
+validation() ->
+    P = open(),
+    Node = <<"priority_foreign@invalid">>,
+    Creation = erlang:system_info(creation),
+    Foreign = binary_to_term(<<131, 120, 119, (byte_size(Node)):8, Node/binary, 1:64, Creation:32>>),
+    lists:foreach(fun(Options) ->
+        badopt = bad_link(P, Options),
+        badopt = bad_link(Foreign, Options),
+        badopt = bad_link(not_a_target, Options)
+    end, [[unknown], [priority | improper], priority]),
+    badarg = bad_link(Foreign, [priority]),
+    priority_flag(false),
+    true = erlang:port_command(P, <<"still_live">>),
+    receive {P, {data, <<"still_live">>}} -> ok after 2000 -> error(validation_closed_port) end,
+    true = unlink(P),
+    true = erlang:port_close(P),
+    true.
+bad_link(Target, Options) ->
+    try link(Target, Options) of _ -> unexpected_success
+    catch error:badarg:Stack ->
+        [{erlang, link, _, Info} | _] = Stack,
+        case proplists:get_value(error_info, Info) of
+            #{cause := Cause} -> Cause;
+            _ -> badarg
+        end
+    end.
+"#,
+    );
+}
