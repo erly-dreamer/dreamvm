@@ -880,11 +880,11 @@ OTP `erl_trace.c` arms return-to when a local callee breakpoint fires;
 that caller for a breakpoint. The current native completion also retains
 that continuation, so missing caller marks are not a valid diagnosis.
 
-A current Elixir eval of the same Enum/MapSet expression still differs:
-`MapSet.new/1` has call count 5 on both runtimes, but return-to count 20 on
-DREAM versus 10 on pinned OTP. The exact profiling case needs requalification
-and the remaining callgraph difference needs isolation before assigning a
-production fix.
+Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
+expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
+count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
+isolates a duplicate continuation, but it does not requalify this full workload
+or the original profiling case.
 
 Second-order and NOT what these cases assert: DREAM implements parts of
 `lists`, `sets` and `maps` natively, so functions that exist only as BEAM
@@ -921,11 +921,11 @@ OTP `erl_trace.c` arms return-to when a local callee breakpoint fires;
 that caller for a breakpoint. The current native completion also retains
 that continuation, so missing caller marks are not a valid diagnosis.
 
-A current Elixir eval of the same Enum/MapSet expression still differs:
-`MapSet.new/1` has call count 5 on both runtimes, but return-to count 20 on
-DREAM versus 10 on pinned OTP. The exact profiling case needs requalification
-and the remaining callgraph difference needs isolation before assigning a
-production fix.
+Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
+expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
+count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
+isolates a duplicate continuation, but it does not requalify this full workload
+or the original profiling case.
 
 Second-order and NOT what these cases assert: DREAM implements parts of
 `lists`, `sets` and `maps` natively, so functions that exist only as BEAM
@@ -962,11 +962,11 @@ OTP `erl_trace.c` arms return-to when a local callee breakpoint fires;
 that caller for a breakpoint. The current native completion also retains
 that continuation, so missing caller marks are not a valid diagnosis.
 
-A current Elixir eval of the same Enum/MapSet expression still differs:
-`MapSet.new/1` has call count 5 on both runtimes, but return-to count 20 on
-DREAM versus 10 on pinned OTP. The exact profiling case needs requalification
-and the remaining callgraph difference needs isolation before assigning a
-production fix.
+Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
+expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
+count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
+isolates a duplicate continuation, but it does not requalify this full workload
+or the original profiling case.
 
 Second-order and NOT what these cases assert: DREAM implements parts of
 `lists`, `sets` and `maps` natively, so functions that exist only as BEAM
@@ -1003,11 +1003,11 @@ OTP `erl_trace.c` arms return-to when a local callee breakpoint fires;
 that caller for a breakpoint. The current native completion also retains
 that continuation, so missing caller marks are not a valid diagnosis.
 
-A current Elixir eval of the same Enum/MapSet expression still differs:
-`MapSet.new/1` has call count 5 on both runtimes, but return-to count 20 on
-DREAM versus 10 on pinned OTP. The exact profiling case needs requalification
-and the remaining callgraph difference needs isolation before assigning a
-production fix.
+Before the frame-transfer correction, an Elixir eval of the same Enum/MapSet
+expression has call count 5 on both runtimes for `MapSet.new/1`, but return-to
+count 20 on DREAM versus 10 on pinned OTP. The focused remote-tail regression
+isolates a duplicate continuation, but it does not requalify this full workload
+or the original profiling case.
 
 Second-order and NOT what these cases assert: DREAM implements parts of
 `lists`, `sets` and `maps` natively, so functions that exist only as BEAM
