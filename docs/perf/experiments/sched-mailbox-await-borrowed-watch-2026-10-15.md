@@ -4,7 +4,9 @@
 builds an ordinary-library workload. The comparison adds only the direct
 `mailbox-await-borrowed-watch` feature. The fixed inputs are in
 [`sched-mailbox-await-borrowed-watch-inputs-2026-10-15.json`](sched-mailbox-await-borrowed-watch-inputs-2026-10-15.json).
-Neither peer includes optional observers or a test-configured library.
+Both peers use the scalar deadline observation getter; the decision changes
+only watch borrowing during scanning. Neither peer includes optional observers
+or a test-configured library.
 
 Every await originates in committed bytecode calling the actual
 `dreamvm_native:get_state/2` BIF. Normal admission owns its original recipe,
@@ -32,7 +34,8 @@ the actual target exit emits its real monitor DOWN. Reported watch ordinals
 are inferred from these unique matching identities, not sampled from a new
 observer API. Independent process laws test actual matched ordinal custody.
 
-The alias row uses a real target-side sequential token before its one reply.
+The one- and four-owner alias rows use a real target-side sequential token
+before each actual reply.
 The caller checks label `53127` and serial `{0,1}` before sending its result
 notification. Other rows require absent label/serial observations and no live
 token after terminal settlement. Cleanup checks the original alias is absent,
@@ -49,8 +52,9 @@ Empty work repeats the existing owning scan consumer helper and checks
 Deadline work repeats only the existing immutable timeout observation helper:
 live returns its original generation, mismatch returns `None` for another
 same-VM reference, and retired returns `None` against the still-live caller
-after normal terminal cleanup. These are helper controls, not `run_one`
-throughput or timer expiry latency.
+after normal terminal cleanup. The retired case is a separate reduced semantic
+control, retained alongside the twelve timing rows. These are helper controls,
+not `run_one` throughput or timer expiry latency.
 
 Whole-command metrics include VM construction, activation, admission,
 verification, normal service, barriers and destruction. The zero-timeout

@@ -11381,7 +11381,6 @@ mod native_mailbox_tests {
             )
             .expect("the fresh process reserves one mailbox await");
         let generation = process.commit_selected_mailbox_await(admission);
-        #[cfg(feature = "mailbox-await-borrowed-watch")]
         {
             assert_eq!(
                 process.selected_mailbox_await_timeout_generation(&wrong_timer),
@@ -11394,7 +11393,6 @@ mod native_mailbox_tests {
         }
         assert!(!process.mark_selected_mailbox_await_timed_out(generation, &wrong_timer));
         assert!(process.mark_selected_mailbox_await_timed_out(generation, &timeout_ref));
-        #[cfg(feature = "mailbox-await-borrowed-watch")]
         assert_eq!(
             process.selected_mailbox_await_timeout_generation(&timeout_ref),
             None
@@ -11414,6 +11412,11 @@ mod native_mailbox_tests {
         assert_eq!(cleanup.target, target);
         assert_eq!(cleanup.timeout_ref, Some(timeout_ref));
         assert_eq!(process.selected_mailbox_await_status(), None);
+        assert_eq!(
+            process
+                .selected_mailbox_await_timeout_generation(cleanup.timeout_ref.as_ref().unwrap()),
+            None
+        );
 
         let next = process
             .prepare_selected_mailbox_await(
@@ -11427,7 +11430,6 @@ mod native_mailbox_tests {
         let next_generation = process.commit_selected_mailbox_await(next);
         assert!(next_generation > generation);
         assert!(!process.mark_selected_mailbox_await_timed_out(generation, &wrong_timer));
-        #[cfg(feature = "mailbox-await-borrowed-watch")]
         assert_eq!(
             process.selected_mailbox_await_timeout_generation(&wrong_timer),
             None

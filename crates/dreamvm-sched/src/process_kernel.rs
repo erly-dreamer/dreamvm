@@ -97060,20 +97060,7 @@ impl ProcessKernel {
         process: &dreamvm_process::Process,
         timer_ref: &DreamRef,
     ) -> Option<core::num::NonZeroU64> {
-        #[cfg(feature = "mailbox-await-borrowed-watch")]
-        {
-            process.selected_mailbox_await_timeout_generation(timer_ref)
-        }
-        #[cfg(not(feature = "mailbox-await-borrowed-watch"))]
-        {
-            let (generation, phase) = process.selected_mailbox_await_status()?;
-            if phase != dreamvm_process::SelectedMailboxAwaitPhase::Scanning {
-                return None;
-            }
-            let (_, _, timed_out) = process.selected_mailbox_await_scan_snapshot(generation)?;
-            let cleanup = process.selected_mailbox_await_cleanup_snapshot(generation)?;
-            (!timed_out && cleanup.timeout_ref.as_ref() == Some(timer_ref)).then_some(generation)
-        }
+        process.selected_mailbox_await_timeout_generation(timer_ref)
     }
 
     /// Whether one removed selected timer still owns the FIFO delivery head.

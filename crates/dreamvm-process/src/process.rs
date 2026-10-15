@@ -7657,7 +7657,6 @@ impl Process {
     /// A stale reference, already observed timeout or non-scanning holder
     /// yields no generation; later admission and the timeout write remain
     /// independently generation-qualified.
-    #[cfg(feature = "mailbox-await-borrowed-watch")]
     #[must_use]
     #[doc(hidden)]
     pub fn selected_mailbox_await_timeout_generation(

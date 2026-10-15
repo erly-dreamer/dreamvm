@@ -4,6 +4,9 @@
   "baseline_features": ["mailbox-await-bench"],
   "candidate_features": ["mailbox-await-bench", "mailbox-await-borrowed-watch"],
   "topology": "one or four real SchedulerSet homes sharing the same VM identity domain",
+  "semantic_controls": [
+    {"name":"deadline-retired-one","env":{"DREAM_AWAIT_WORK":"deadline-retired","DREAM_AWAIT_TOTAL":"32","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2"},"expected_digest":"32"}
+  ],
   "rows": [
     {"name":"empty-one","env":{"DREAM_AWAIT_WORK":"empty","DREAM_AWAIT_TOTAL":"1048576","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2"},"expected_digest":"1048576"},
     {"name":"ordinary-one","env":{"DREAM_AWAIT_WORK":"ordinary","DREAM_AWAIT_TOTAL":"1024","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2"},"expected_digest":"1024"},
@@ -14,7 +17,7 @@
     {"name":"timedout256-one","env":{"DREAM_AWAIT_WORK":"timedout","DREAM_AWAIT_TOTAL":"256","DREAM_AWAIT_NONMATCHES":"256","DREAM_AWAIT_CPUS":"2"},"expected_digest":"256"},
     {"name":"deadline-live-one","env":{"DREAM_AWAIT_WORK":"deadline-live","DREAM_AWAIT_TOTAL":"1048576","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2"},"expected_digest":"1048576"},
     {"name":"deadline-mismatch-one","env":{"DREAM_AWAIT_WORK":"deadline-mismatch","DREAM_AWAIT_TOTAL":"1048576","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2"},"expected_digest":"1048576"},
-    {"name":"deadline-retired-one","env":{"DREAM_AWAIT_WORK":"deadline-retired","DREAM_AWAIT_TOTAL":"1048576","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2"},"expected_digest":"1048576"},
+    {"name":"alias-four","env":{"DREAM_AWAIT_WORK":"alias","DREAM_AWAIT_TOTAL":"1024","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2,3,4,5"},"expected_digest":"1024"},
     {"name":"ordinary-four","env":{"DREAM_AWAIT_WORK":"ordinary","DREAM_AWAIT_TOTAL":"1024","DREAM_AWAIT_NONMATCHES":"0","DREAM_AWAIT_CPUS":"2,3,4,5"},"expected_digest":"1024"},
     {"name":"nonmatch256-four","env":{"DREAM_AWAIT_WORK":"nonmatch","DREAM_AWAIT_TOTAL":"256","DREAM_AWAIT_NONMATCHES":"256","DREAM_AWAIT_CPUS":"2,3,4,5"},"expected_digest":"256"}
   ]
