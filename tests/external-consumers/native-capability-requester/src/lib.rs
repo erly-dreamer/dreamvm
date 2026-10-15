@@ -46,6 +46,7 @@ pub fn classify_call_error(error: &CallError) -> &'static str {
         CallError::InvalidReply(_) => "invalid_reply",
         CallError::Resolve(_) => "resolve",
         CallError::Destination(_) => "destination",
+        CallError::Apply(_) => "apply",
     }
 }
 
