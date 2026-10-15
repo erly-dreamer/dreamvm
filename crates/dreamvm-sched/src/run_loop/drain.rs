@@ -13767,7 +13767,7 @@ impl Scheduler {
             //
             // OTP reference: `inet_drv.c` -- the driver's output callback
             // checks that the port's connected process is alive before sending.
-            if self.kernel.with_resident(&owner, |_| ()).is_none() {
+            if !self.kernel.resident_is_alive(&owner) {
                 if let socket_delivery::SocketMessage::ClosedNotice(receipt) = &delivery.message
                     && let Err(incident) =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

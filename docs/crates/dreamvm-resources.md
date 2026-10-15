@@ -66,7 +66,9 @@ passive notice, pending delivery and destination builder. Classic inet plans
 supply the exact canonical Port before host effects; modern and native resource
 APIs retain their original resource allocation. Port registration and owner
 transfer require the registry's exact VM identity domain. HTTP builders use the
-same custody and destination construction path.
+same custody and destination construction path. Under test observability, a
+read-only owner-qualified count observes queued inet replies in the original
+notice FIFO without consuming, duplicating or publishing a delivery.
 
 The concrete `port_profile` journal and activity token also live here so
 canonical classic readers can retain the same source admission without an

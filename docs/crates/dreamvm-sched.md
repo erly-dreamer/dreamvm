@@ -6791,7 +6791,10 @@ qualify separate logical and physical close boundaries. The original canonical
 Port requests, close receipts, trace source and first incident remain their
 owners; close-only paths do not require a newly entered Tokio handle.
 
-An in-flight passive socket notice during owner exit still needs a separate
-terminal qualification control. It can currently reach an active-BEAM borrow
-while the original resident is already closing. Parked cleanup does not close
-that distinct source-retirement contract, or TLS close_notify qualification.
+The in-flight owner-exit control retains the original send's queued inet
+reply before terminating its owner. Socket delivery checks the existing
+resident lifecycle, so a still-present exiting owner cannot acquire an active
+BEAM loan. The original dead-recipient branch retires that notice and completes
+any closed-notice receipt before continuing; it does not close the socket again.
+The same EOF, rebind and OS-child observations remain required before runtime
+teardown. TLS close_notify qualification remains separate.
