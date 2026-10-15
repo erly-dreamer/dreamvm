@@ -1453,3 +1453,7 @@ mod tests {
 #[cfg(all(test, target_os = "linux", not(loom)))]
 #[path = "autoload_retry_perf.rs"]
 mod retry_perf;
+
+#[cfg(all(test, target_os = "linux", not(loom)))]
+#[path = "heap_monitor_perf.rs"]
+mod heap_monitor_perf;

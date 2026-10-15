@@ -1,0 +1,76 @@
+{
+  "question": "Skip post-slot monitor-only heap observation when no collection ran, retaining its original collecting capture before self-GC reply and all independent heap enforcement.",
+  "documentation_effect": "Private scheduler implementation/workload; no public behavior or API change.",
+  "build": "cargo test -p dreamvm-sched --release --lib --no-run --message-format=json",
+  "features": "default",
+  "allocator": "System",
+  "selector": "Test-only compile-time DREAM_HEAP_MONITOR_ONLY_GC=1 will select conditional capture; unset keeps original.",
+  "runner": "scripts/perf-fixed-compare.py",
+  "repetitions": 7,
+  "task_cpu": "wait4-total",
+  "test_arguments": [
+    "--ignored",
+    "--exact",
+    "run_loop::module_load::heap_monitor_perf::fixed_work",
+    "--nocapture"
+  ],
+  "runtime_env_mapping": {
+    "work": "DREAM_HEAP_MONITOR_WORK",
+    "total": "DREAM_HEAP_MONITOR_TOTAL",
+    "cpus": "DREAM_HEAP_MONITOR_CPUS"
+  },
+  "rows": [
+    {
+      "work": "tail",
+      "total": 1048576,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "work": "tail",
+      "total": 1048576,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "yield",
+      "total": 4096,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "work": "yield",
+      "total": 4096,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "allocate",
+      "total": 8,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "work": "allocate",
+      "total": 8,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    },
+    {
+      "work": "self-gc",
+      "total": 1024,
+      "owners": 1,
+      "cpus": "2"
+    },
+    {
+      "work": "self-gc",
+      "total": 1024,
+      "owners": 4,
+      "cpus": "2,3,4,5"
+    }
+  ],
+  "phase_budget": "10 seconds per parent/worker phase; smoke each complete release input before timing. A failed input/source is excluded and replaced in a new committed input revision.",
+  "control_scope": "Actual bytecode through run_entry on one/four fully wired sibling owners in one VM. Tailcompute, short yielding jobs, retained-list allocation and explicit minor self-GC. Include setup/module loading/spawn/result assertions/shutdown in counters; not isolated observation, idle CPU or application throughput. Separate test-observability guards prove collection/noncollection coverage; timed peers use default features.",
+  "semantic_controls": "Run owning GC/monitor/max-heap/self-GC tests with the candidate and preserve capture before self-GC replies. Inspect optimized observation calls; never infer a cost from an eliminated expression.",
+  "stop_condition": "Select only if source-level avoided work survives compilation and matched quiet-slot gains or comparable performance with clearer capture semantics justify the branch and collecting controls. Otherwise delete private candidate and record measured rejection; no cache/new authority/layout change."
+}
