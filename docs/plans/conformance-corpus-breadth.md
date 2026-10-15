@@ -74,12 +74,11 @@ The ecosystem manifest and anchored acquisition already exist. Keep package
 versions independent of toolchain pins and use the package's real published
 support range when attributing failures.
 
-- Add real `gleam_otp` and `gleam_stdlib` dependencies to the Gleam interop
-  example, including reproducible offline provisioning. That supplies the
-  missing in-tree anchors and exercises the generated-module and Erlang FFI
-  boundaries. The `gleeunit` runner is already implemented. Add anchored
-  corpus entries, prioritize OTP actors, supervision, monitors, and selective
-  receive, then expand stdlib coverage.
+- Extend the locked Gleam build-project fixture beyond its stdlib list and
+  Unicode/string FFI probe with real `gleam_otp` consumers and reproducible
+  offline provisioning. The `gleeunit` runner is already implemented. Add
+  anchored corpus entries, prioritize OTP actors, supervision, monitors, and
+  selective receive, then expand stdlib coverage.
 - Continue Phoenix coverage through its recorded cases and actual adoption
   boundaries, including Plug/Cowboy lifecycle and capture/teardown. The initial
   harvest exists; it is not still a queue of unrecorded files. Attribute the
