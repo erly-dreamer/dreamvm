@@ -5265,6 +5265,12 @@ impl Scheduler {
                 if let Some(slot) = self.pending_profile_events.take_completed_slot() {
                     return self.finish_selected_system_slot(slot);
                 }
+                if let Err(incident) = self
+                    .kernel
+                    .retire_stale_exclusive_trace_probe(self.env.trace_lifecycle.request().as_ref())
+                {
+                    crate::host_attachment::retire_panic_contained(incident);
+                }
                 self.kernel.service_offline_owner_transfers(
                     self.env.trace_lifecycle.request().is_none()
                         && !self.env.halt_cell.is_pending(),

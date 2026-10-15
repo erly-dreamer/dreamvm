@@ -90835,6 +90835,26 @@ impl ProcessKernel {
         } else {
             count
         };
+        let operation = self
+            .with_beam_task(pid, |task| {
+                task.interp.resident_trace_process_domain_operation()
+            })
+            .flatten();
+        let publish_default = operation.as_ref().is_none_or(|operation| {
+            matches!(
+                operation.request.target,
+                dreamvm_error::YieldingTraceTarget::Processes {
+                    include_future: true
+                }
+            )
+        });
+        if !publish_default || mask & dreamvm_trace::flags::PROCESS_TRACEE_FLAGS == 0 {
+            let exclusive = self.with_beam_task_mut(pid, |task| {
+                task.interp.complete_resident_trace_process_domain(count)
+            });
+            drop(exclusive);
+            return Ok(Ok(true));
+        }
         let vm = self
             .vm_registries
             .as_ref()
@@ -90854,31 +90874,92 @@ impl ProcessKernel {
                 Err(Rejection::MissingSession) => return Err(Outcome::MissingSession),
                 Err(Rejection::IdentityExhausted) => return Err(Outcome::Retired),
             });
-            publication = Some(match sessions.selected_new_process_trace(session_id) {
-                Some((flags, association)) if flags & !mask != 0 => {
-                    SelectedTraceePublication::Set {
-                        flags: flags & !mask,
-                        association: association.clone(),
+            publication = Some(if let Some(operation) = &operation {
+                use dreamvm_error::YieldingTraceDestination;
+                use dreamvm_trace::registry::{
+                    SelectedTraceDestination as Destination,
+                    SelectedTraceeAssociation as Association,
+                };
+                let mask = operation.request.flags & dreamvm_trace::flags::PROCESS_TRACEE_FLAGS;
+                let old = sessions
+                    .selected_new_process_trace(session_id)
+                    .map_or(0, |(flags, _)| *flags);
+                let flags = if operation.request.enable {
+                    old | mask
+                } else {
+                    old & !mask
+                };
+                // OTP replaces the future tracer even when disabling flags.
+                // A nil tracer clears the remaining default flags as well.
+                let association = match &operation.request.destination {
+                    Some(YieldingTraceDestination::Process(pid)) => {
+                        Some(Association::Direct(Destination::Process(pid.clone())))
                     }
+                    Some(YieldingTraceDestination::Port(port)) => {
+                        Some(Association::Direct(Destination::Port(port.clone())))
+                    }
+                    Some(YieldingTraceDestination::Module { module, state }) => {
+                        Some(Association::Direct(Destination::Module {
+                            module: module.clone(),
+                            state: state.clone(),
+                        }))
+                    }
+                    None if operation.request.enable => operation
+                        .session
+                        .as_ref()
+                        .map(|session| Association::Session(Arc::downgrade(session))),
+                    None => None,
+                };
+                match association {
+                    Some(association) if flags != 0 => {
+                        SelectedTraceePublication::Set { flags, association }
+                    }
+                    _ => SelectedTraceePublication::Remove,
                 }
-                _ => SelectedTraceePublication::Remove,
+            } else {
+                match sessions.selected_new_process_trace(session_id) {
+                    Some((flags, association)) if flags & !mask != 0 => {
+                        SelectedTraceePublication::Set {
+                            flags: flags & !mask,
+                            association: association.clone(),
+                        }
+                    }
+                    _ => SelectedTraceePublication::Remove,
+                }
             });
-            self.with_beam_task(pid, |task| {
-                task.interp
-                    .with_resident_trace_process_domain_exclusive(|exclusive| {
-                        exclusive.with_current(|| {
-                            displaced = sessions
-                                .publish_selected_new_process_trace(
-                                    reservation.as_ref().expect("same prepared session"),
-                                    publication.take().expect("one future-process publication"),
-                                )
-                                .expect("same guard retains the prepared session");
+            let mut publish = || {
+                self.with_beam_task(pid, |task| {
+                    task.interp
+                        .with_resident_trace_process_domain_exclusive(|exclusive| {
+                            exclusive.with_current(|| {
+                                displaced = sessions
+                                    .publish_selected_new_process_trace(
+                                        reservation.as_ref().expect("same prepared session"),
+                                        publication.take().expect("one future-process publication"),
+                                    )
+                                    .expect("same guard retains the prepared session");
+                            })
                         })
-                    })
-            })
-            .flatten()
-            .flatten()
-            .is_some()
+                })
+                .flatten()
+                .flatten()
+                .is_some()
+            };
+            if let Some(operation) = &operation {
+                let domain = self.state.identity_domain().clone();
+                let mut committed = false;
+                match operation
+                    .admission
+                    .with_publication_permission(&domain, &mut || {
+                        committed = publish();
+                    }) {
+                    Ok(Ok(())) => committed,
+                    Ok(Err(_)) => return Err(Outcome::Retired),
+                    Err(incident) => return Ok(Err(incident)),
+                }
+            } else {
+                publish()
+            }
         };
         let mut first = None;
         retain_first_panic(
@@ -90907,6 +90988,24 @@ impl ProcessKernel {
         });
         drop(exclusive);
         Ok(Ok(true))
+    }
+
+    /// Retire obsolete operation scratch only after restoring the prior owner.
+    /// The grant owns the cursor; a probe never grants visitation on its own.
+    #[cfg(feature = "beam")]
+    pub(crate) fn retire_stale_exclusive_trace_probe(
+        &mut self,
+        current: Option<&dreamvm_resources::trace_lifecycle::TraceLifecycleRequest>,
+    ) -> std::thread::Result<()> {
+        let keep = self.exclusive_trace_probe.as_ref().is_some_and(|probe| {
+            current.is_some_and(|request| {
+                request.same_operation(&probe.request) && request.is_exclusive()
+            })
+        });
+        if !keep && let Some(probe) = self.exclusive_trace_probe.take() {
+            probe.probe.retire()?;
+        }
+        Ok(())
     }
 
     /// Visit canonical process seats while ordinary opcodes and arrivals pause.
@@ -90997,6 +91096,106 @@ impl ProcessKernel {
                 }
                 continue;
             };
+            if let Some(operation) = &visit.operation {
+                // Upgrade outside the coordinator, registry and resident loans.
+                // The original issuer retains this source until revocation or
+                // release, so a current exclusive visit cannot lose it.
+                let Some(operation) = operation.upgrade() else {
+                    assert!(
+                        !request.is_exclusive(),
+                        "current exclusive process operation retains its issuer source"
+                    );
+                    return Ok(Ok(false));
+                };
+                if operation.request.flags & dreamvm_trace::flags::PROCESS_TRACEE_FLAGS == 0 {
+                    if owner
+                        .commit_process_visit(request, visit.next, 0, || ())
+                        .map_err(|_| Outcome::Retired)?
+                        .is_none()
+                    {
+                        return Ok(Ok(false));
+                    }
+                    continue;
+                }
+                let matching = self.exclusive_trace_probe.as_ref().is_some_and(|probe| {
+                    probe.request.same_operation(request)
+                        && probe.seat == visit.next
+                        && probe.pid == pid
+                });
+                if !matching {
+                    if let Some(probe) = self.exclusive_trace_probe.take() {
+                        if let Err(incident) = probe.probe.retire() {
+                            return Ok(Err(incident));
+                        }
+                    }
+                    let Some(probe) =
+                        self.prepare_selected_trace_change_probe(&pid, &operation.request)?
+                    else {
+                        return Ok(Ok(false));
+                    };
+                    self.exclusive_trace_probe = Some(ExclusiveTraceProcessProbe {
+                        request: request.clone(),
+                        seat: visit.next,
+                        pid: pid.clone(),
+                        probe,
+                    });
+                }
+                let mut retained = self
+                    .exclusive_trace_probe
+                    .take()
+                    .expect("the current physical seat retains its original probe");
+                let step = self.advance_selected_trace_change_probe(
+                    &pid,
+                    &operation.request,
+                    &operation.admission,
+                    &mut retained.probe,
+                );
+                let settlement = match step {
+                    Ok(Ok(SelectedTraceProbeStep::Advanced)) => {
+                        self.exclusive_trace_probe = Some(retained);
+                        continue;
+                    }
+                    Ok(Ok(SelectedTraceProbeStep::Retry)) => {
+                        self.exclusive_trace_probe = Some(retained);
+                        return Ok(Ok(false));
+                    }
+                    Ok(Ok(SelectedTraceProbeStep::Ready)) => self
+                        .settle_selected_owner_trace_change(
+                            &pid,
+                            &operation.request,
+                            None,
+                            Some(&operation.admission),
+                            Some(&retained.probe),
+                            Some((owner, request, visit.next)),
+                        ),
+                    Ok(Err(outcome)) => Some((outcome, None)),
+                    Err(incident) => Some((Outcome::Retired, Some(incident))),
+                };
+                let Some((outcome, mut incident)) = settlement else {
+                    self.exclusive_trace_probe = Some(retained);
+                    return Ok(Ok(false));
+                };
+                retain_first_panic(retained.probe.retire(), &mut incident);
+                if let Some(incident) = incident {
+                    return Ok(Err(incident));
+                }
+                match outcome {
+                    Outcome::Applied { .. } => {}
+                    // OTP start_trace skips an existing active unequal tracer.
+                    // It is neither an error nor an affected process.
+                    Outcome::Badarg => {
+                        if owner
+                            .commit_process_visit(request, visit.next, 0, || ())
+                            .map_err(|_| Outcome::Retired)?
+                            .is_none()
+                        {
+                            return Ok(Ok(false));
+                        }
+                    }
+                    other => return Err(other),
+                }
+                continue;
+            }
             let mut prepared;
             let reservation;
             let mut displaced = None;
@@ -91931,6 +92130,9 @@ impl ProcessKernel {
                         {
                             None => Ok(false),
                             Some(Destination::Process(pid)) => Ok(ops.is_alive_observed(&pid)),
+                            Some(Destination::Port(port)) if bulk.is_some() => {
+                                vm.system_profile_port_is_alive(&port).ok_or(())
+                            }
                             Some(Destination::Port(port)) => port_table
                                 .map(|ports| ports.is_port_open(&port).unwrap_or(false))
                                 .ok_or(()),
@@ -91944,6 +92146,9 @@ impl ProcessKernel {
                                 let (pid, port) = state.trace_state_endpoint().map_err(|_| ())?;
                                 match (pid, port) {
                                     (Some(pid), None) => Ok(ops.is_alive_observed(&pid)),
+                                    (None, Some(port)) if bulk.is_some() => {
+                                        vm.system_profile_port_is_alive(&port).ok_or(())
+                                    }
                                     (None, Some(port)) => port_table
                                         .map(|ports| ports.is_port_open(&port).unwrap_or(false))
                                         .ok_or(()),
