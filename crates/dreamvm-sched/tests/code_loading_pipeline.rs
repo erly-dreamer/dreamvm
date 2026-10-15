@@ -2808,26 +2808,47 @@ fn on_load_can_load_a_distinct_module_before_outer_publication() {
         "-module(nested_on_load_caller).\n\
          -export([run/0]).\n\
          run() ->\n\
+             true = load(normal),\n\
+             true = code:delete(nested_on_load_outer),\n\
+             true = code:soft_purge(nested_on_load_outer),\n\
+             load(cancel).\n\
+         load(Mode) ->\n\
              Parent = self(),\n\
              {nested_on_load_dependency, Binary, File} =\n\
                  code:get_object_code(nested_on_load_dependency),\n\
              persistent_term:put(nested_on_load_input, {Parent, File, Binary}),\n\
-             spawn(fun() -> Parent ! {outer_loaded, code:load_file(nested_on_load_outer)} end),\n\
+             {Loader, Monitor} = spawn_monitor(fun() ->\n\
+                 Parent ! {outer_loaded, code:load_file(nested_on_load_outer)} end),\n\
              Hook = receive {hook_started, HookPid} -> HookPid end,\n\
              try\n\
                  receive\n\
                      {nested_loaded, Hook} ->\n\
                          false = erlang:module_loaded(nested_on_load_outer),\n\
                          true = erlang:module_loaded(nested_on_load_dependency),\n\
-                         Hook ! release_hook,\n\
-                         receive {outer_loaded, {module, nested_on_load_outer}} ->\n\
-                             outer_ready = nested_on_load_outer:value(),\n\
-                             true\n\
-                         after 2000 -> outer_publication_stalled end\n\
+                         case Mode of\n\
+                             normal ->\n\
+                                 Hook ! release_hook,\n\
+                                 receive {outer_loaded, {module, nested_on_load_outer}} -> ok\n\
+                                 after 2000 -> error(outer_publication_stalled) end,\n\
+                                 receive {'DOWN', Monitor, process, Loader, normal} -> ok end;\n\
+                             cancel ->\n\
+                                 exit(Loader, kill),\n\
+                                 receive {'DOWN', Monitor, process, Loader, killed} -> ok end,\n\
+                                 Hook ! release_hook,\n\
+                                 true = await_publication(2000)\n\
+                         end,\n\
+                         outer_ready = nested_on_load_outer:value(),\n\
+                         true\n\
                  after 2000 -> nested_load_stalled end\n\
              after\n\
                  Hook ! release_hook,\n\
                  persistent_term:erase(nested_on_load_input)\n\
+             end.\n\
+         await_publication(0) -> error(cancelled_client_lost_publication);\n\
+         await_publication(Remaining) ->\n\
+             case erlang:module_loaded(nested_on_load_outer) of\n\
+                 true -> true;\n\
+                 false -> receive after 1 -> await_publication(Remaining - 1) end\n\
              end.\n",
     );
     let expected = pinned_caller_result(&dir, "nested_on_load_caller");

@@ -5441,6 +5441,9 @@ mod tests {
                 .unwrap()
                 .claim(scheduler.id, Arc::clone(&scheduler.io.sched_inbox_notify))
                 .expect("previous transaction has released the loading lane");
+            let ClaimedCodeOperation::New(queued) = queued else {
+                panic!("test submits a new finish-loading operation")
+            };
             let id = queued.id;
             scheduler.code_operations.active = Some(ActiveOperation {
                 id,

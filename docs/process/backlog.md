@@ -518,20 +518,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   asserts a bare `1 = :erlang.trace(...)`. It would be a stronger differential
   if it compared against the pinned OTP the way the rest of the corpus does,
   rather than hard-coding the count.
-- **Free the code-operation lane across the whole `on_load` hook phase.** The
-  query-starvation half is fixed: read-only operations no longer queue behind
-  an in-flight load, which is what deadlocked `code:ensure_loaded(crypto)`. A
-  hook that issues a *mutating* code operation still wedges, because
-  `ActivePhase::Hook` keeps the lane while the hook runs arbitrary BEAM code.
-  Nothing on the OTP boot path does this today, so it is latent rather than
-  live. The complete fix is to stop treating a hook-phase operation as lane
-  occupancy at all -- it waits on BEAM execution, not on the code-service
-  worker -- and let the queue advance, which is what OTP's `code_server` does
-  across `schedule_on_load`. Per-module safety is already held by the autoload
-  flight registry and `stage_module`'s rejection of a second candidate. Care
-  needed around `HookContinuation::EnsureMany`, which reinstates the operation
-  as active while walking its remaining modules, and around
-  `cancel_code_operation_if_needed`, which assumes a single active slot.
 - **`gleam_stdlib` codegen and FFI are entirely uncovered.** The
   `gleam-interop` example declares no dependencies at all (`packages = []` in
   its manifest), so every Gleam test DREAM runs exercises the compiler's

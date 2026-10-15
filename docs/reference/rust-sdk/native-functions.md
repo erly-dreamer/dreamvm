@@ -194,7 +194,8 @@ the VM.
 An `on_load` hook can load a distinct dependency through ordinary `code:*`
 calls. That dependency becomes callable while the hook's own module remains
 unpublished. The outer load completes after its hook returns successfully;
-a failed hook preserves the previous module version.
+a failed hook preserves the previous module version. Terminating the requester
+does not cancel an already running hook's eventual publication.
 
 An ordinary Rustler wrapper marks a small BEAM function as `on_load`. That
 function calls `erlang:load_nif/2` directly from the wrapper module. Keep that
