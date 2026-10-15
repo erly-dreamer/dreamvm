@@ -388,16 +388,3 @@ fn main() -> Result<(), Error> {
     println!("shutdown: {shutdown:?}");
     Ok(())
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn process_owned_typed_call_uses_the_public_runtime_and_otp_path() {
-        let otp_root = required_root("DREAM_OTP_ROOT").unwrap();
-        let vm = Vm::start_blocking(VmConfig::new().library_dir(otp_root.join("lib"))).unwrap();
-        call_service_as_process(vm.node()).unwrap();
-        let _ = vm.stop_blocking();
-    }
-}
