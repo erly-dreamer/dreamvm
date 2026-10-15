@@ -1011,4 +1011,50 @@ fn remote_flag_invalid_inputs_outlive_requester_until_target_retirement() {
         assert_eq!(flag_drops.load(Ordering::SeqCst), 1);
         assert_eq!(value_drops.load(Ordering::SeqCst), 1);
     }
+
+    // An issued valid request must still mutate after its requester is gone.
+    // Keep the target home entirely undriven until physical requester exit,
+    // rather than relying on a DOWN observed after possible target service.
+    let Scenario { scheduler, owner } = Scenario::new();
+    let mut schedulers = dreamvm_sched::SchedulerSet::build(scheduler, 2).into_schedulers();
+    let mut target_home = schedulers.pop().expect("target scheduler");
+    let mut caller_home = schedulers.pop().expect("requester scheduler");
+    let target = target_home.test_admit_resident(SpawnOpts::default());
+    let function = caller_home
+        .atom_table()
+        .intern("remote_invalid")
+        .expect("fixture function");
+    let entry = caller_home
+        .prepare_selected_direct_entry(
+            function,
+            &[
+                erly_etf::Term::Pid(target.to_erly()),
+                erly_etf::Term::Atom(Atom::known("save_calls")),
+                erly_etf::Term::SmallInteger(5),
+            ],
+        )
+        .expect("valid original target request");
+    let requester = caller_home.spawn_activated_module(owner, entry, SpawnOpts::default());
+    assert_eq!(
+        drive_to_exit(&mut caller_home, &requester),
+        Value::atom("issued")
+    );
+    assert!(!caller_home.test_contains_resident(&requester));
+    assert_eq!(
+        target_home.test_with_resident(&target, |process| process.flags.save_calls_depth),
+        Some(None)
+    );
+    for _ in 0..DRIVE_BUDGET {
+        let _ = target_home.run_one();
+        if target_home.test_with_resident(&target, |process| process.flags.save_calls_depth)
+            == Some(Some(5))
+        {
+            break;
+        }
+    }
+    assert_eq!(
+        target_home.test_with_resident(&target, |process| process.flags.save_calls_depth),
+        Some(Some(5))
+    );
+    assert!(!caller_home.test_contains_resident(&requester));
 }
