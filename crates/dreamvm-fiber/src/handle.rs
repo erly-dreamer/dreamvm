@@ -1663,6 +1663,56 @@ fn validate_mfa_arity(target: &Mfa, argument_count: usize) -> Result<(), EvalErr
     }
 }
 
+impl dreamvm_nif::imports::PrepareProcessImportHost for Fiber<'_> {
+    fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
+        &mut self,
+        registration: &BeamImportRegistration,
+        arguments: A,
+    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, ImportError> {
+        use dreamvm_nif::imports::ProcessImportPreparationError as Failure;
+        let failure = match dreamvm_nif::imports::prepare_process_import_arguments(
+            arguments,
+            Some(self.identity_domain()),
+        ) {
+            Ok(recipe) => return Ok(recipe),
+            Err(Failure::Unavailable) => dreamvm_messaging::ProcessApplyError::Unavailable,
+            Err(Failure::Arguments) => dreamvm_messaging::ProcessApplyError::Arguments,
+            Err(Failure::Resources) => dreamvm_messaging::ProcessApplyError::Resources,
+            Err(Failure::Incident(incident)) => {
+                dreamvm_nif::imports::retire_process_import_value(incident);
+                channel::record_desire(Desire::SystemLimit);
+                self.yielder.suspend(());
+                unreachable!("a selected original source terminal never resumes its coroutine")
+            }
+        };
+        Err(dreamvm_messaging::process_import_failure(
+            failure,
+            registration,
+        ))
+    }
+}
+
+impl dreamvm_nif::imports::FiberProcessImportHost for Fiber<'_> {
+    fn invoke_process_import(
+        &mut self,
+        registration: &BeamImportRegistration,
+        arguments: dreamvm_nif::SelectedEncodeRecipeTransfer,
+    ) -> Result<OwnedTerm, ImportError> {
+        self.apply_arguments(
+            ProcessApplyTarget::Mfa {
+                module: Atom::known(registration.module),
+                function: Atom::known(registration.function),
+            },
+            ProcessApplyArguments::Prepared {
+                arity: registration.arity as usize,
+                recipe: Box::new(arguments),
+            },
+            true,
+        )
+        .map_err(|failure| dreamvm_messaging::process_import_failure(failure, registration))
+    }
+}
+
 #[cfg(test)]
 mod selected_tests {
     use std::future::Future;
@@ -2051,55 +2101,5 @@ mod selected_tests {
         let (poll, desire) = poll_once(&mut future, Resume::CallUnroutable);
         assert!(matches!(poll, Poll::Ready(TrapCompletion::Resume(_))));
         assert!(desire.is_none());
-    }
-}
-
-impl dreamvm_nif::imports::PrepareProcessImportHost for Fiber<'_> {
-    fn prepare_process_import<A: dreamvm_nif::imports::ProcessImportArguments>(
-        &mut self,
-        registration: &BeamImportRegistration,
-        arguments: A,
-    ) -> Result<dreamvm_nif::SelectedEncodeRecipeTransfer, ImportError> {
-        use dreamvm_nif::imports::ProcessImportPreparationError as Failure;
-        let failure = match dreamvm_nif::imports::prepare_process_import_arguments(
-            arguments,
-            Some(self.identity_domain()),
-        ) {
-            Ok(recipe) => return Ok(recipe),
-            Err(Failure::Unavailable) => dreamvm_messaging::ProcessApplyError::Unavailable,
-            Err(Failure::Arguments) => dreamvm_messaging::ProcessApplyError::Arguments,
-            Err(Failure::Resources) => dreamvm_messaging::ProcessApplyError::Resources,
-            Err(Failure::Incident(incident)) => {
-                dreamvm_nif::imports::retire_process_import_value(incident);
-                channel::record_desire(Desire::SystemLimit);
-                self.yielder.suspend(());
-                unreachable!("a selected original source terminal never resumes its coroutine")
-            }
-        };
-        Err(dreamvm_messaging::process_import_failure(
-            failure,
-            registration,
-        ))
-    }
-}
-
-impl dreamvm_nif::imports::FiberProcessImportHost for Fiber<'_> {
-    fn invoke_process_import(
-        &mut self,
-        registration: &BeamImportRegistration,
-        arguments: dreamvm_nif::SelectedEncodeRecipeTransfer,
-    ) -> Result<OwnedTerm, ImportError> {
-        self.apply_arguments(
-            ProcessApplyTarget::Mfa {
-                module: Atom::known(registration.module),
-                function: Atom::known(registration.function),
-            },
-            ProcessApplyArguments::Prepared {
-                arity: registration.arity as usize,
-                recipe: Box::new(arguments),
-            },
-            true,
-        )
-        .map_err(|failure| dreamvm_messaging::process_import_failure(failure, registration))
     }
 }
