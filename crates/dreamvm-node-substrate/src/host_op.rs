@@ -1143,13 +1143,7 @@ impl HostOpSender {
     ///
     /// Returns [`HostOpSendError`] when the scheduler has dropped the receiver.
     pub fn send(&self, op: HostOp) -> Result<(), HostOpSendError> {
-        {
-            self.send_recovering(op).map_err(|_| HostOpSendError)?;
-        };
-        if let Some(notify) = &self.notify {
-            notify.notify_one();
-        }
-        Ok(())
+        self.send_recovering(op).map_err(|_| HostOpSendError)
     }
 
     fn send_recover(&self, op: HostOp) -> Result<(), SelectedHostOpRejected> {
