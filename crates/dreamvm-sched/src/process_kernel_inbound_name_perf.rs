@@ -95,7 +95,7 @@ fn retire_helper(scheduler: &mut crate::Scheduler, pid: &DreamPid) {
 enum Command { Prepare(Instant), Run(Instant, Arc<Vec<Binding>>), Clear(Instant), Retire(Instant), Stop }
 enum Report {
     Ready(usize), Prepared(usize, Vec<Binding>, usize, u128),
-    Done(usize, usize, usize, u64, usize), Cleared, Retired(usize), Failed(usize),
+    Done(usize, Vec<(u32, u32)>, usize, u64, usize), Cleared, Retired(usize), Failed(usize),
 }
 fn receive(commands: &mpsc::Receiver<Command>, deadline: Instant) -> Command {
     commands.recv_timeout(deadline.saturating_duration_since(Instant::now())).unwrap()
@@ -215,7 +215,9 @@ fn worker(
     }
     for binding in all_retained.iter() { binding.assert_present(&scheduler); }
     assert_quiescent(&mut scheduler);
-    reports.send(Report::Done(owner, numbers.len(), removed_keys,
+    let mut numbers: Vec<_> = numbers.into_iter().collect();
+    numbers.sort_unstable();
+    reports.send(Report::Done(owner, numbers, removed_keys,
         scheduler.logical_slot_clock.wrapping_sub(slots_before), background.len())).unwrap();
     loop {
         match receive(&commands, Instant::now() + TEARDOWN) {
@@ -333,16 +335,21 @@ pub(crate) fn run_from_env() {
         for command in &commands { command.send(Command::Run(work, Arc::clone(&all))).unwrap(); }
         seen.fill(false);
         let mut total = 0;
+        let mut all_numbers = HashSet::new();
         let mut key_total = 0;
         let mut slot_total = 0;
         for _ in 0..homes {
-            let Report::Done(owner, count, keys, slots, backgrounds) = report(&events, work) else { panic!("done receipt") };
+            let Report::Done(owner, numbers, keys, slots, backgrounds) = report(&events, work) else { panic!("done receipt") };
             assert!(!std::mem::replace(&mut seen[owner], true));
-            assert_eq!(count, input.total / homes);
+            assert_eq!(numbers.len(), input.total / homes);
             assert_eq!(backgrounds, (owner..input.prefill.min(64)).step_by(homes).count());
-            total += count; key_total += keys; slot_total += slots;
+            total += numbers.len(); key_total += keys; slot_total += slots;
+            for number in numbers {
+                assert!(all_numbers.insert(number), "no target numeric identity is reused across homes");
+            }
         }
         assert_eq!(total, input.total);
+        assert_eq!(all_numbers.len(), total);
         let expected_keys = match input.work { Work::Exit => input.target_keys, Work::Demonitor => 1, Work::Peer => 2 } * total;
         assert_eq!(key_total, expected_keys);
         let teardown = Instant::now() + TEARDOWN;
