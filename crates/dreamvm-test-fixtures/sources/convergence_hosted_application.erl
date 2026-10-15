@@ -112,7 +112,7 @@ run_forced_signal() ->
     receive {hosted_signal_waiting, Old} -> ok
     after 5000 -> error(missing_original_nested_receive)
     end,
-    {status, waiting} = process_info(Old, status),
+    ok = await_signal_wait(Old, erlang:monotonic_time(millisecond) + 5000),
     true = exit(Old, kill),
     receive {'DOWN', Monitor, process, Old, killed} -> ok
     after 5000 -> error(missing_original_killed_down)
@@ -134,6 +134,14 @@ run_forced_signal() ->
     false = is_process_alive(New),
     true = unregister(hosted_signal_controller),
     {true, Silent, true}.
+
+await_signal_wait(Pid, Deadline) ->
+    case process_info(Pid, status) of
+        {status, waiting} -> ok;
+        _ ->
+            true = erlang:monotonic_time(millisecond) < Deadline,
+            receive after 1 -> await_signal_wait(Pid, Deadline) end
+    end.
 
 run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
     ok = logger:add_handler(hosted_report_probe, ?MODULE, #{config => #{observer => self()}}),

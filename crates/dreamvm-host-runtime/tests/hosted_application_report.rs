@@ -205,10 +205,12 @@ fn nested_signal_bridge<'call>(
             Atom::known("convergence_hosted_application"),
             Atom::known("signal_wait"),
             vec![],
-            move |_| {
+            move |result| {
                 SIGNAL_RESUMES.fetch_add(1, Ordering::SeqCst);
                 drop(capture);
-                dreamvm_error::resume::return_nil()
+                dreamvm_error::resume::return_owned(
+                    result.expect("a killed callback cannot resume"),
+                )
             },
         )
         .unwrap()
