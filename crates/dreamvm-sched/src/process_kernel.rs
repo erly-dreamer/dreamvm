@@ -95229,6 +95229,7 @@ impl ProcessKernel {
             .resident_pid_if_alive(pid, false)
             .ok()
             .flatten()
+            .cloned()
     }
 
     #[cfg(feature = "beam")]

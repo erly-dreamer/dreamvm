@@ -5455,7 +5455,7 @@ impl ResidentStore {
         &self,
         pid: &Pid,
         observe_pending_fatal_exit: bool,
-    ) -> Result<Option<Pid>, ResidentSeatError> {
+    ) -> Result<Option<&Pid>, ResidentSeatError> {
         let Some(address) = self.observe(pid)? else {
             return Ok(None);
         };
@@ -5477,7 +5477,7 @@ impl ResidentStore {
         Ok((alive
             && (!observe_pending_fatal_exit
                 || !process.inbox.pending_fatal_exit(process.flags.trap_exit)))
-        .then(|| process.pid.clone()))
+        .then_some(&process.pid))
     }
 
     /// Read one resident in place.

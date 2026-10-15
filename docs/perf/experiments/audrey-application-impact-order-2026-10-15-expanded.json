@@ -1,19 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "c14e304befaedc509d443ef63d5d79c54b4e4dc5",
+  "base_source": "4ade6f4b77b85691f8420070bf39ace45a4e3e6c",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 329,
+  "pending_findings": 328,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "c3dcc8ab7f1a60eb8a423d5c10dfd8ce71a8ce53fa5ff497253383b38e49ac4e",
+      "input_sha256": "16d4473ec93420285ce7dab0f956335fc36d4002d566af2c13bc9c9b6d3b9175",
       "findings": [
-        {
-          "id": "F-0090",
-          "title": "Resident liveness predicates manufacture a PID owner and immediately discard it"
-        },
         {
           "id": "F-0084",
           "title": "Local PID validation returns an owned clone to callers that only inspect or borrow it"
@@ -763,7 +759,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0090",
             "F-0084",
             "F-0177",
             "F-0189",

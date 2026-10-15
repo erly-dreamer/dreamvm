@@ -13825,7 +13825,7 @@ impl Scheduler {
                         {
                             crate::host_attachment::retire_panic_contained(incident);
                         }
-                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(&owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
                                 &owner,
                                 0,
@@ -13874,7 +13874,7 @@ impl Scheduler {
                     .install_selected_socket_data_delivery(&owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(&owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
                                 &owner,
                                 0,
@@ -13916,7 +13916,7 @@ impl Scheduler {
                     .install_selected_socket_datagram_delivery(&owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(&owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
                                 &owner,
                                 0,
@@ -13958,7 +13958,7 @@ impl Scheduler {
                     .install_selected_socket_sctp_delivery(&owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(&owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
                                 &owner,
                                 0,
@@ -14000,7 +14000,7 @@ impl Scheduler {
                     .install_selected_socket_port_data_delivery(&owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(&owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
                                 &owner,
                                 0,
@@ -14042,7 +14042,7 @@ impl Scheduler {
                     .install_selected_socket_framed_delivery(&owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(&owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
                                 &owner,
                                 0,
@@ -14084,7 +14084,7 @@ impl Scheduler {
                     .install_selected_socket_list_delivery(&owner, builder)
                 {
                     crate::process_kernel::SelectedSocketDataAdmission::Installed => {
-                        if should_wake && let Some(owner) = self.kernel.resident_pid(&owner) {
+                        if should_wake && self.kernel.resident_is_alive(&owner) {
                             let _ = self.kernel.nominate_pending_resident_service(
                                 &owner,
                                 0,
@@ -14130,7 +14130,7 @@ impl Scheduler {
                             // taskless, and RustHost owners. The
                             // arrival-positioned placeholder is already
                             // visible before this wake becomes observable.
-                            if let Some(owner) = self.kernel.resident_pid(&owner) {
+                            if self.kernel.resident_is_alive(&owner) {
                                 let _ = self.kernel.nominate_pending_resident_service(
                                     &owner,
                                     0,
@@ -15184,7 +15184,9 @@ impl Scheduler {
     /// poll (no `fiber_park` yet) returns `Resume::Start`. `None` also covers a
     /// vanished process.
     fn resolve_fiber_wake(&mut self, pid: &DreamPid) -> Option<Resume> {
-        let _dream_pid = self.kernel.resident_pid(pid)?;
+        if !self.kernel.resident_is_alive(pid) {
+            return None;
+        }
         let park = match self
             .kernel
             .with_resident_mut(pid, dreamvm_process::Process::take_fiber_park)?
@@ -16004,7 +16006,7 @@ impl Scheduler {
             return;
         }
         assert!(
-            self.kernel.resident_pid(pid).is_none(),
+            !self.kernel.resident_is_alive(pid),
             "a live resident cannot retain TrapWaiting after its trap owner is consumed"
         );
     }
@@ -16181,7 +16183,7 @@ impl Scheduler {
     /// heap-independent `Box`-RAII terms, so the abandon result is safe to hand
     /// to the resuming process without an arena copy.
     pub(crate) fn interrupt_trap_with_exit_signal(&mut self, pid: &DreamPid) {
-        if self.kernel.resident_pid(pid).is_none() {
+        if !self.kernel.resident_is_alive(pid) {
             return;
         }
         // OTP's `erts_code_purger` owns purge progress independently of the
