@@ -7008,28 +7008,16 @@ impl ResidentStore {
         pid: &Pid,
     ) -> Result<bool, ResidentSeatError> {
         self.claim_current_thread()?;
-        #[cfg(feature = "relationship-trace-read")]
-        {
-            let Some(address) = self.observe(pid)? else {
-                return Ok(false);
-            };
-            // Retain the lease's complete admission and error order without
-            // withdrawing the body or changing its run-lane membership.
-            self.prevalidate_lease(address)?;
-            Ok(self
-                .resident_body(address)
-                .pending_relationship_trace
-                .is_some())
-        }
-        #[cfg(not(feature = "relationship-trace-read"))]
-        {
-            let Some(lease) = self.lease_pid(pid)? else {
-                return Ok(false);
-            };
-            let pending = lease.body().pending_relationship_trace.is_some();
-            lease.restore_origin()?;
-            Ok(pending)
-        }
+        let Some(address) = self.observe(pid)? else {
+            return Ok(false);
+        };
+        // Retain the lease's complete admission and error order without
+        // withdrawing the body or changing its run-lane membership.
+        self.prevalidate_lease(address)?;
+        Ok(self
+            .resident_body(address)
+            .pending_relationship_trace
+            .is_some())
     }
 
     /// Whether one exact live resident already has a service retry authority.
@@ -7438,41 +7426,11 @@ impl ResidentStore {
         &mut self,
         address: ResidentAddress,
     ) -> Result<RunLease<'_>, ResidentSeatError> {
-        #[cfg(feature = "relationship-trace-read")]
         self.prevalidate_lease(address)?;
-        #[cfg(not(feature = "relationship-trace-read"))]
-        {
-            self.require_home()?;
-            if self.recovery.is_some() {
-                return Err(ResidentSeatError::RecoveryPending);
-            }
-            self.prevalidate_address(address)?;
-            let origin = match self.arena[address.slot.index()].membership {
-                Membership::Parked => LeaseOrigin::Parked,
-                Membership::Queued(gap) => LeaseOrigin::Queued(gap),
-                Membership::Migrating { .. } => {
-                    return Err(ResidentSeatError::StaleDirectory);
-                }
-                Membership::Leased { .. }
-                | Membership::Closing { .. }
-                | Membership::Vacant { .. }
-                | Membership::RecoveryPending { .. } => {
-                    return Err(ResidentSeatError::StaleDirectory);
-                }
-            };
-            self.next_lease_generation
-                .0
-                .checked_add(1)
-                .ok_or(ResidentSeatError::LeaseGenerationExhausted)?;
-            if let LeaseOrigin::Queued(gap) = origin {
-                self.prevalidate_gap(address.slot, gap)?;
-            }
-        }
         Ok(self.lease_prevalidated(address))
     }
 
     /// Qualify an ordinary lease without withdrawing its resident body.
-    #[cfg(any(test, feature = "relationship-trace-read"))]
     fn prevalidate_lease(&self, address: ResidentAddress) -> Result<(), ResidentSeatError> {
         self.require_home()?;
         if self.recovery.is_some() {
@@ -12781,13 +12739,7 @@ mod tests {
             assert_eq!(fixture.queue_state(), before);
             assert_eq!(fixture.store.queued_depth.load(Ordering::Acquire), depth);
         }
-        #[cfg(feature = "relationship-trace-read")]
         assert_eq!(fixture.store.next_lease_generation, generation);
-        #[cfg(not(feature = "relationship-trace-read"))]
-        assert_eq!(
-            fixture.store.next_lease_generation.0,
-            generation.0 + residents.len() as u64
-        );
     }
 
     #[cfg(feature = "beam")]

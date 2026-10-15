@@ -49,7 +49,6 @@ resource-finalizer-bench = ["beam"]
 os-signal-bench = ["beam"]
 # Private owning-crate qualification; no facade forwarding.
 relationship-trace-bench = ["beam"]
-relationship-trace-read = ["beam"]
 child-request-bench = ["beam"]
 child-request-lazy-sender = ["beam"]
 # Private original-dispatcher consumer for prepared effect loop callouts.
