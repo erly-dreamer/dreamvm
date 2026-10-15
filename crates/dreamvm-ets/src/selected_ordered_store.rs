@@ -2272,6 +2272,8 @@ mod tests {
         let one = insert(&zero, &[], 2, 20);
         let two = insert(&one, &[Ordering::Less], 1, 10);
         table.publication.write().unwrap().version = two;
+        // Qualify an actual warm-buffer borrower in either allocation policy.
+        drop(table.snapshot().begin_navigation_objects(false).unwrap());
         let mut cursor = table.snapshot().begin_navigation_objects(false).unwrap();
         assert_eq!(
             cursor.next().unwrap().unwrap().as_portable_small(),
@@ -2309,6 +2311,95 @@ mod tests {
             current.nodes.last().unwrap().objects[0].as_portable_small(),
             Some(11)
         );
+        drop(current);
+        drop(retired);
+    }
+
+    #[cfg(feature = "traversal-seat-first")]
+    fn seat_first_fixture() -> ResidentEtsOrderedTable {
+        let domain = VmIdentityDomain::new();
+        let table = ResidentEtsOrderedTable::new(TableId(73), domain.clone());
+        let mut version = ResidentEtsOrderedStoreVersion::new(domain);
+        for key in 1..=7 { version = small_put(&version, key); }
+        table.publication.write().unwrap().version = version;
+        table
+    }
+
+    #[cfg(feature = "traversal-seat-first")]
+    #[test]
+    fn warm_seat_first_keeps_original_buffer_path_and_busy_borrower_independent() {
+        let table = seat_first_fixture();
+        let snapshot = table.snapshot();
+        let mut first = snapshot.begin_navigation_objects(false).unwrap();
+        assert_eq!(first.next().unwrap().unwrap().as_portable_small(), Some(10));
+        drop(first);
+        let (pointer, keys) = {
+            let current = table.publication.read().unwrap();
+            let ResidentEtsOrderedTraversalSeat::Available(nodes) = &current.traversal else { panic!("original path returned") };
+            assert!(nodes.capacity() >= usize::from(height(&snapshot.version.root)));
+            (nodes.as_ptr(), nodes.iter().map(|node| node.key.as_portable_small().unwrap()).collect::<Vec<_>>())
+        };
+        let warm = snapshot.traversal(true).unwrap();
+        assert!(warm.seat.is_some());
+        assert_eq!(warm.nodes.as_ptr(), pointer);
+        assert_eq!(warm.nodes.iter().map(|node| node.key.as_portable_small().unwrap()).collect::<Vec<_>>(), keys);
+        assert!(Arc::ptr_eq(warm.root.as_ref().unwrap(), snapshot.version.root.as_ref().unwrap()));
+        let independent = snapshot.traversal(true).unwrap();
+        assert!(independent.seat.is_none());
+        assert_ne!(independent.nodes.as_ptr(), pointer);
+        assert!(Arc::ptr_eq(independent.root.as_ref().unwrap(), warm.root.as_ref().unwrap()));
+        drop(independent);
+        assert!(matches!(table.publication.read().unwrap().traversal, ResidentEtsOrderedTraversalSeat::Borrowed));
+        drop(warm);
+        let cleared = snapshot.traversal(false).unwrap();
+        assert!(cleared.nodes.is_empty());
+        assert_eq!(cleared.nodes.as_ptr(), pointer);
+        assert!(cleared.seat.is_some());
+    }
+
+    #[cfg(feature = "traversal-seat-first")]
+    #[test]
+    fn undersized_seat_first_reserves_before_replacing_original_buffer() {
+        let table = seat_first_fixture();
+        let snapshot = table.snapshot();
+        let mut small = Vec::with_capacity(1);
+        small.push(Arc::clone(snapshot.version.root.as_ref().unwrap()));
+        let pointer = small.as_ptr();
+        assert!(small.capacity() < usize::from(height(&snapshot.version.root)));
+        table.publication.write().unwrap().traversal = ResidentEtsOrderedTraversalSeat::Available(small);
+        let traversal = snapshot.traversal(false).unwrap();
+        assert!(traversal.seat.is_some());
+        assert!(traversal.nodes.is_empty());
+        assert!(traversal.nodes.capacity() >= usize::from(height(&snapshot.version.root)));
+        // The old allocation was still live when the fresh path was reserved.
+        assert_ne!(traversal.nodes.as_ptr(), pointer);
+        let replacement = traversal.nodes.as_ptr();
+        drop(traversal);
+        let warmed = snapshot.traversal(true).unwrap();
+        assert_eq!(warmed.nodes.as_ptr(), replacement);
+        assert!(warmed.seat.is_some());
+    }
+
+    #[cfg(feature = "traversal-seat-first")]
+    #[test]
+    fn empty_seat_first_still_requires_generation_after_real_clear() {
+        let domain = VmIdentityDomain::new();
+        let table = ResidentEtsOrderedTable::new(TableId(74), domain.clone());
+        let snapshot = table.snapshot();
+        let empty = snapshot.traversal(true).unwrap();
+        assert!(empty.seat.is_some());
+        assert_eq!(empty.nodes.capacity(), 0);
+        drop(empty);
+        let mut replacement = Some(ResidentEtsOrderedStoreVersion::new(domain));
+        let retired = table.commit_clear(&snapshot, &mut replacement).unwrap();
+        // Both versions have None roots: a root-only check would steal this seat.
+        let stale = snapshot.traversal(true).unwrap();
+        assert!(stale.seat.is_none());
+        assert!(stale.root.is_none());
+        drop(stale);
+        let current = table.snapshot().traversal(true).unwrap();
+        assert!(current.seat.is_some());
+        assert!(current.root.is_none());
         drop(current);
         drop(retired);
     }
@@ -2495,6 +2586,7 @@ mod tests {
         let two = insert(&one, &[Ordering::Less], 1, 10);
         table.publication.write().unwrap().version = two;
         let snapshot = table.snapshot();
+        drop(snapshot.begin_navigation_objects(false).unwrap());
         let mut cursor = snapshot.begin_navigation_objects(false).unwrap();
         assert_eq!(
             cursor.next().unwrap().unwrap().as_portable_small(),
