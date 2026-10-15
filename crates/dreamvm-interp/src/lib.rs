@@ -30928,8 +30928,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
     ) -> Result<(), InterpError> {
         #[derive(Clone, Copy)]
         enum Coordinate {
-            Register(Register),
-            Activated(ModuleValue),
+            Register(usize),
+            Activated(usize),
         }
 
         let prepared_destination = self.reserve_operand_destination(destination)?;
@@ -30959,24 +30959,26 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let mut push_coordinate = |operand: &Operand| {
             let coordinate = match operand {
                 Operand::Register(register) => {
-                    if !registers.contains(register) {
-                        registers.push(*register);
-                    }
-                    Coordinate::Register(*register)
+                    let index = registers.iter().position(|candidate| candidate == register)
+                        .unwrap_or_else(|| {
+                            let index = registers.len();
+                            registers.push(*register);
+                            index
+                        });
+                    Coordinate::Register(index)
                 }
                 Operand::Literal(value) => {
-                    if !activated
-                        .iter()
-                        .any(|candidate: &ResidentActivatedOperandCoordinate| {
-                            candidate.value == **value
-                        })
-                    {
-                        activated.push(ResidentActivatedOperandCoordinate {
-                            owner: ResidentActivatedOperandOwner::Execution,
-                            value: **value,
+                    let index = activated.iter()
+                        .position(|candidate: &ResidentActivatedOperandCoordinate| candidate.value == **value)
+                        .unwrap_or_else(|| {
+                            let index = activated.len();
+                            activated.push(ResidentActivatedOperandCoordinate {
+                                owner: ResidentActivatedOperandOwner::Execution,
+                                value: **value,
+                            });
+                            index
                         });
-                    }
-                    Coordinate::Activated(**value)
+                    Coordinate::Activated(index)
                 }
             };
             coordinates.push(coordinate);
@@ -30987,13 +30989,8 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         }
 
         let ordinal = |coordinate: Coordinate| match coordinate {
-            Coordinate::Register(register) => registers
-                .iter()
-                .position(|candidate| *candidate == register),
-            Coordinate::Activated(value) => activated
-                .iter()
-                .position(|candidate| candidate.value == value)
-                .and_then(|index| registers.len().checked_add(index)),
+            Coordinate::Register(index) => Some(index),
+            Coordinate::Activated(index) => registers.len().checked_add(index),
         };
         let source_ordinal =
             ordinal(coordinates[0]).ok_or(UpdateRecordMaterializationFailure::Allocation)?;
