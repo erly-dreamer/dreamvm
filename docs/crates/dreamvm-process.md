@@ -936,6 +936,11 @@ route but need no fallback message. The connection removes its link half and
 emits the correlated wire acknowledgement before the target observes the
 unlink. The target retains the scalar unlink id in arrival order; acknowledgments
 with a stale or repeated id are ordinary no-ops when the process drains them.
+The original caller marks its link inactive before `unlink/1` returns.
+Process-info snapshots exclude that unlinking node, while the internal link
+and exact acknowledgement identity remain owned until the handshake completes.
+Target process-info requests from the same caller follow the unlink signal in
+ordinary arrival order.
 
 Selected inbound process monitors reserve both the stable identity signal and
 the exact wire `noproc` response before touching the target producer. A

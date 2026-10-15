@@ -3961,9 +3961,10 @@ pub struct ProcessRareState {
     pub name_monitors_in: RefRegistryMap<AtomIndex>,
 
     /// Pending unlink operations initiated by this process (async unlink
-    /// protocol). Maps `Target -> unlink_id`; the link is removed from this
-    /// side only on receipt of `Signal::UnlinkAck`. OTP: `ErtsILink::unlinking`,
-    /// set in `unlink_1` and cleared in `handle_unlink_ack`.
+    /// protocol). Maps `Target -> unlink_id`; the inactive internal link node
+    /// remains until `Signal::UnlinkAck`, but is omitted from process-info links
+    /// and cannot propagate linked exits. OTP: `ErtsILink::unlinking`, set in
+    /// `unlink_1` and cleared in `handle_unlink_ack`.
     pub links_unlinking: PidRegistryMap<u64>,
 
     /// Per-suspender nested suspend counts (`erlang:suspend_process/1,2`).
@@ -5194,6 +5195,7 @@ impl Process {
                     rare.links
                         .sorted_values()
                         .into_iter()
+                        .filter(|pid| !rare.links_unlinking.contains_key(pid))
                         .map(SelectedProcessInfoLink::Pid)
                         .collect()
                 })
@@ -10937,6 +10939,7 @@ mod migration_tests {
     #[test]
     fn selected_plain_relink_cancels_unlink_and_priority_without_accepting_stale_ack() {
         let mut fixture = process_admission();
+        let heap = fixture.0.heap.observation();
         let process = fixture.0.process_mut();
         let peer = process.identity_domain.mint_pid(2, 0).unwrap();
         process
@@ -10945,12 +10948,23 @@ mod migration_tests {
         process.commit_selected_process_link_options(peer.clone(), true);
         process.try_reserve_selected_process_unlink().unwrap();
         process.commit_selected_process_unlink(peer.clone(), 7);
+        assert_eq!(process.selected_process_link_state(&peer), (true, true));
+        assert!(
+            process
+                .selected_process_info_snapshot(heap)
+                .links
+                .is_empty()
+        );
         process
             .try_reserve_selected_process_link_options(false)
             .unwrap();
         process.commit_selected_process_link_options(peer.clone(), false);
         assert_eq!(process.selected_process_link_state(&peer), (true, false));
         assert!(!process.rare_opt().unwrap().priority_links.contains(&peer));
+        assert!(matches!(
+            process.selected_process_info_snapshot(heap).links.as_slice(),
+            [SelectedProcessInfoLink::Pid(linked)] if linked == &peer
+        ));
         assert!(!process.take_selected_process_unlink(&peer, 7));
         assert_eq!(process.selected_process_link_state(&peer), (true, false));
     }

@@ -1581,8 +1581,9 @@ task-private scalar relationship cutoff. The cutoff retains only exact pids,
 references, and an optional unlink correlation ID, so it is explicitly
 zero-root in the Task inventory. Link preparation reserves both local halves,
 a stable cross-home signal route, or the remote outbox seat before the source
-half becomes visible. Unlink retains its exact ID across retries and leaves the
-link active until the matching acknowledgement. Monitor preparation reserves
+half becomes visible. Unlink retains its exact ID across retries; after commit,
+the caller's internal link is inactive and absent from process-info results
+while awaiting the matching acknowledgement. Monitor preparation reserves
 the observer origin, the target half or stable cross-home signal route, the
 remote outbox seat when needed, and a ready `noproc` DOWN fallback before any
 relationship becomes visible. Demonitor resolves the exact stored target and
