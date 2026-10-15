@@ -14,7 +14,13 @@ retains the original structured logger identity and stack, and application
 stop retires service state before VM shutdown. Reporting remains owned by the
 scheduler's existing uncaught completion, not a service-side logging task.
 Abnormal BEAM exit exceptions preserve that report, while proc_lib's normal
-and shutdown exclusions remain quiet.
+and shutdown exclusions remain quiet. An uncaught child-apply throw retains
+its raw report class and reason while the outward terminal becomes
+`{{nocatch, Reason}, Stacktrace}`. Its actual application consumer uses a
+stock proc_lib worker with the same supervisor and gen-call protocol, because
+OTP gen_server catches lexical callback throws as returned callback values.
+The native uncaught Apply action instead propagates the child exception to
+the process root; no generic throw or callback-return rule is changed.
 
 Serialized typed and raw service actions can retain an owned local fun in
 state, invoke it after a distinct module reload and suspend beneath a linked

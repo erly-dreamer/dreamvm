@@ -8,6 +8,7 @@
 -export([start/2, stop/1, init/1, start_worker/0, run/0, probe/0,
          handle_call/3, handle_cast/2, handle_info/2, terminate/2,
          run_throw/0, throw_outer/0, nested_throw_bridge/0, throw_inner/0,
+         init_uncaught_worker/0,
          run_exit_reports/0, abnormal_exit/0, normal_exit/0, shutdown_exit/0,
          shutdown_tuple_exit/0, nested_exit_bridge/0, exit_inner/0,
          log/2, adding_handler/1, removing_handler/1]).
@@ -21,7 +22,28 @@ init(worker) -> {ok, []}.
 
 start_worker() ->
     try dreamvm:spawn_native(hosted_report_policy, [], hosted_report_policy)
-    catch error:undef -> gen_server:start_link({local, hosted_report_policy}, ?MODULE, worker, [])
+    catch error:undef ->
+        case application:get_env(?MODULE, uncaught_entry, false) of
+            true -> proc_lib:start_link(?MODULE, init_uncaught_worker, []);
+            false -> gen_server:start_link({local, hosted_report_policy}, ?MODULE, worker, [])
+        end
+    end.
+
+%% An uncaught native Apply action propagates a child exception to the process
+%% root. gen_server instead catches lexical callback throws as return values.
+%% This stock worker retains proc_lib startup/report ownership and the same
+%% supervisor and gen-call protocol while letting this exception escape.
+init_uncaught_worker() ->
+    true = register(hosted_report_policy, self()),
+    proc_lib:init_ack({ok, self()}),
+    uncaught_worker_loop().
+
+uncaught_worker_loop() ->
+    receive
+        {'$gen_call', From, probe} ->
+            gen_server:reply(From, probe()),
+            uncaught_worker_loop();
+        {'$gen_call', _, uncaught_throw} -> throw_inner()
     end.
 
 probe() ->
@@ -95,6 +117,7 @@ run_failure(Request, Class, RawReason, InnerModule, InnerFunction) ->
 
 valid_initial({dreamvm_native, gen_server, 0}) -> true;
 valid_initial({?MODULE, init, 1}) -> true;
+valid_initial({?MODULE, init_uncaught_worker, 0}) -> true;
 valid_initial(_) -> false.
 
 await_report(Pid, GL, Ancestors, Initial, Class, Reason, Stacktrace, Seen, Deadline) ->

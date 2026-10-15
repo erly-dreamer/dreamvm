@@ -179,6 +179,13 @@ process's diagnostic core; the neighbour report list is empty. OTP's logger
 continues to own filtering, handler dispatch and formatting, and the supervisor
 publishes its ordinary child-termination report separately.
 
+An uncaught apply action propagates its BEAM child's exception to the original
+service root. For a `throw(Reason)`, the report retains
+`{throw, Reason, Stacktrace}`, while monitors observe
+`{{nocatch, Reason}, Stacktrace}`. Use a caught action to handle that exception
+and continue. This differs from throwing a value inside an Erlang
+`gen_server` callback, where OTP treats the throw as a callback return.
+
 `exit(normal)`, `exit(shutdown)` and `exit({shutdown, Detail})` omit this
 crash event. Their original monitor/link reasons and the supervisor's restart
 policy still apply. An external kill follows the signal terminal path rather

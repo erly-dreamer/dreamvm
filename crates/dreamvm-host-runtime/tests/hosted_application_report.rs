@@ -260,13 +260,20 @@ fn application_report_probe(
         .unwrap();
     }
     std::fs::write(ebin.join("convergence_hosted_application.app"), b"{application,convergence_hosted_application,[{vsn,\"1\"},{modules,[convergence_hosted_application,convergence_mixed_target]},{applications,[kernel,stdlib]},{mod,{convergence_hosted_application,[]}}]}.").unwrap();
+    // An uncaught Apply action propagates its BEAM child exception to the
+    // original process root, unlike gen_server's lexical callback throw catch.
+    let stock_startup = if function == "run_throw" {
+        "ok=application:set_env(convergence_hosted_application,uncaught_entry,true), "
+    } else {
+        ""
+    };
     let oracle = std::process::Command::new("timeout")
         .arg("20s")
         .arg(otp.executable("erl").unwrap())
         .args(["+S", "2", "-noshell", "-noinput", "-no_dot_erlang", "-pa"])
         .arg(&ebin)
         .arg("-eval")
-        .arg(format!(r#"{{ok,_}}=application:ensure_all_started(convergence_hosted_application), io:format("HOSTED=~w~n",[convergence_hosted_application:{function}()]), halt()."#))
+        .arg(format!(r#"{stock_startup}{{ok,_}}=application:ensure_all_started(convergence_hosted_application), io:format("HOSTED=~w~n",[convergence_hosted_application:{function}()]), halt()."#))
         .output().expect("run pinned OTP application and logger control");
     assert!(
         oracle.status.success(),
