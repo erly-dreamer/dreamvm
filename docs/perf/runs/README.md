@@ -16,6 +16,8 @@ in [`../experiments/`](../experiments/README.md).
 
 ### 2026-10
 
+- [Native population scaling blocker, 2026-10-15](native-population-scaling-2026-10-15.md)
+
 - [Gen_server retained-work attribution, 2026-10-15](genserver-attribution-2026-10-15.md)
 
 - [Reuse a current-loan semantic stamp, 2026-10-15](lexical-semantic-local-stamp-2026-10-15.md)
