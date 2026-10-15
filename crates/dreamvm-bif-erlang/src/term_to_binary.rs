@@ -1058,11 +1058,11 @@ impl SelectedEtfContinuation {
                     });
                     return Ok(result);
                 }
-                if let Some(field) = names.get(value_next) {
+                if value_next < names.len() {
                     let child = if let Some(value_root) = value_root {
                         value_root
                     } else {
-                        match context.retain_etf_native_record_value(root, field) {
+                        match context.retain_etf_native_record_value_at(root, value_next) {
                             Ok(value_root) => value_root,
                             Err(YieldingResumeFailure::Allocation) => {
                                 frames.push(SelectedEtfEncodeFrame::NativeRecord {

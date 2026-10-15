@@ -716,7 +716,7 @@ enum BoundedVisitWork {
         remaining: usize,
         scan: usize,
         count: usize,
-        after: Option<u32>,
+        after: Option<(u32, usize)>,
         best: Option<(u32, usize)>,
     },
     EndBigInt,
@@ -2024,8 +2024,8 @@ impl OwnedTermVisitCursor {
                             fail!(OwnedTermVisitCursorRejection::Projection, work_charged);
                         };
                         let index = field.index();
-                        if after.is_none_or(|after| index > after)
-                            && best.is_none_or(|(best, _)| index < best)
+                        if after.is_none_or(|after| (index, scan) > after)
+                            && best.is_none_or(|best| (index, scan) < best)
                         {
                             best = Some((index, scan));
                         }
@@ -2072,7 +2072,7 @@ impl OwnedTermVisitCursor {
                             remaining: remaining - 1,
                             scan: 0,
                             count,
-                            after: Some(atom_table_index),
+                            after: Some((atom_table_index, field)),
                             best: None,
                         });
                     }

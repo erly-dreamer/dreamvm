@@ -891,3 +891,8 @@ suffix count separately from operand and semantic roots. Collection rewrites
 that suffix in the same category, while candidate workspace refresh receives
 only its original operand and semantic prefix. The separate result stays at
 its original ordinal; a pending receipt never changes semantic root roles.
+
+The original ProcessTermScope projects a native-record value by definition
+ordinal into a caller-owned output root. Source, ordinal and child validation
+precede output mutation; non-record and out-of-range cases leave it unchanged.
+Name-based language field projection remains a separate operation.

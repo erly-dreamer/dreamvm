@@ -3253,12 +3253,12 @@ pub trait YieldingResumeDestination {
     }
 
     /// Retain one native-record value in definition order.
-    fn retain_etf_native_record_value(
+    fn retain_etf_native_record_value_at(
         &mut self,
         root: YieldingRootId,
-        field: &erly_symbols::Atom,
+        index: usize,
     ) -> Result<YieldingRootId, YieldingResumeFailure> {
-        let _ = (root, field);
+        let _ = (root, index);
         Err(YieldingResumeFailure::BackendInvariant)
     }
 
@@ -4075,19 +4075,20 @@ impl<'resume> YieldingResumeContext<'resume> {
         self.destination.etf_native_record_header(root)
     }
 
-    /// Retain one native record field value.
+    /// Retain one native record value at its definition-order ordinal.
     ///
     /// # Errors
     ///
     /// Returns [`YieldingResumeFailure`] if the context is terminal or the
-    /// destination rejects the native record root, requested field, or root retention.
-    pub fn retain_etf_native_record_value(
+    /// destination rejects the native record root, requested ordinal, or root retention.
+    pub fn retain_etf_native_record_value_at(
         &mut self,
         root: YieldingRootId,
-        field: &erly_symbols::Atom,
+        index: usize,
     ) -> Result<YieldingRootId, YieldingResumeFailure> {
         self.require_active()?;
-        self.destination.retain_etf_native_record_value(root, field)
+        self.destination
+            .retain_etf_native_record_value_at(root, index)
     }
 
     /// Read the bit length of one retained bitstring source.

@@ -59870,21 +59870,14 @@ impl dreamvm_error::YieldingResumeDestination for RunningYieldingResumeDestinati
             .resident_yielding_etf_native_record_header(self.heap_scope, root)
     }
 
-    fn retain_etf_native_record_value(
+    fn retain_etf_native_record_value_at(
         &mut self,
         root: dreamvm_error::YieldingRootId,
-        field: &erly_symbols::Atom,
+        index: usize,
     ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
-        let field = self
-            .resident
-            .context
-            .state
-            .atom_table()
-            .existing(field.as_str())
-            .ok_or(dreamvm_error::YieldingResumeFailure::Projection)?;
         self.task
             .interp
-            .retain_resident_yielding_etf_native_record_value(self.heap_scope, root, &field)
+            .retain_resident_yielding_etf_native_record_value_at(self.heap_scope, root, index)
     }
 
     fn etf_bitstring_len(

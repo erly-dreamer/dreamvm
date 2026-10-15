@@ -806,7 +806,7 @@ impl Printer {
                             .try_reserve(1)
                             .map_err(|_| YieldingResumeFailure::Allocation)?;
                         let field = header.field_names[*next].clone();
-                        let value = context.retain_etf_native_record_value(*root, &field)?;
+                        let value = context.retain_etf_native_record_value_at(*root, *next)?;
                         if *next != 0 {
                             self.bytes.push(b',');
                         }

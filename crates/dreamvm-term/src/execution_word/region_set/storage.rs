@@ -6890,7 +6890,7 @@ enum RegionSetPortableHashWork {
         remaining: usize,
         scan: usize,
         count: usize,
-        after: Option<u32>,
+        after: Option<(u32, usize)>,
         best: Option<(u32, usize)>,
     },
     ResidentMapCollect {
@@ -8499,8 +8499,8 @@ impl RegionSetOwner {
                             .get(scan)
                             .ok_or(RegionSetPortableHashRejection::Projection)?
                             .index();
-                        if after.is_none_or(|after| index > after)
-                            && best.is_none_or(|(best, _)| index < best)
+                        if after.is_none_or(|after| (index, scan) > after)
+                            && best.is_none_or(|best| (index, scan) < best)
                         {
                             best = Some((index, scan));
                         }
@@ -8572,7 +8572,7 @@ impl RegionSetOwner {
                                 remaining: remaining - 1,
                                 scan: 0,
                                 count,
-                                after: Some(atom_table_index),
+                                after: Some((atom_table_index, field_index)),
                                 best: None,
                             });
                     }
@@ -46984,6 +46984,48 @@ impl RegionSetOwner {
                 }
                 Ok(true)
             })?
+        else {
+            return Ok(false);
+        };
+        projected
+    }
+
+    /// Copy one definition-order native-record occurrence into an unpublished slot.
+    /// A non-record or out-of-range ordinal leaves the output unchanged.
+    #[doc(hidden)]
+    pub fn project_owner_native_record_value_into(
+        &self,
+        record: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        let decoded = record
+            .decode()
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let source = match decoded {
+            DecodedExecutionWord::Direct(_) | DecodedExecutionWord::External(_) => Some(
+                LiveB5Source::open_region_set_detach(self)
+                    .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?,
+            ),
+            _ => None,
+        };
+        self.validate_decoded_owner_term_in_source(decoded, source.as_ref())
+            .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+        let term = RegionSetTermRef {
+            owner: self,
+            word: record,
+            source: source.as_ref(),
+            _thread_bound: PhantomData,
+        };
+        let Some(projected) = term.with_native_record(|record| {
+            let Some(child) = record.descriptor.children.slots.get(index).copied() else {
+                return Ok(false);
+            };
+            self.validate_owner_term_word_in_source(child, source.as_ref())
+                .map_err(|_| RegionSetTermProjectionRejection::OwnerStorageMalformed)?;
+            *output_slot = child;
+            Ok(true)
+        })?
         else {
             return Ok(false);
         };
@@ -110440,7 +110482,7 @@ mod tests {
     }
 
     #[test]
-    fn resident_portable_hash_orders_native_record_values_by_atom_index() {
+    fn resident_portable_hash_preserves_repeated_native_record_occurrences() {
         let domain = Domain::new();
         let first = atom_registry::intern_atom(&Atom::known("portable_hash_field_first"));
         let second = atom_registry::intern_atom(&Atom::known("portable_hash_field_second"));
@@ -110462,10 +110504,13 @@ mod tests {
                         module.clone(),
                         name.clone(),
                         true,
-                        vec![high.clone(), low.clone()].into_boxed_slice(),
+                        vec![high.clone(), low.clone(), high.clone(), low.clone()]
+                            .into_boxed_slice(),
                         vec![
                             ExecutionWord::small(high_value).unwrap(),
                             ExecutionWord::small(low_value).unwrap(),
+                            ExecutionWord::small(high_value + 1).unwrap(),
+                            ExecutionWord::small(low_value + 1).unwrap(),
                         ]
                         .into_boxed_slice(),
                     )
@@ -110518,7 +110563,15 @@ mod tests {
                     module: module.atom().as_bytes(),
                     name: name.atom().as_bytes(),
                     exported: true,
-                    field_count: 2,
+                    field_count: 4,
+                },
+                PortableHashEvent::NativeRecordField {
+                    name: high.atom().as_bytes(),
+                    atom_table_index: high.index(),
+                },
+                PortableHashEvent::NativeRecordField {
+                    name: low.atom().as_bytes(),
+                    atom_table_index: low.index(),
                 },
                 PortableHashEvent::NativeRecordField {
                     name: high.atom().as_bytes(),
@@ -110533,15 +110586,59 @@ mod tests {
                 },
                 PortableHashEvent::Integer(low_value),
                 PortableHashEvent::NativeRecordValue {
+                    atom_table_index: low.index(),
+                },
+                PortableHashEvent::Integer(low_value + 1),
+                PortableHashEvent::NativeRecordValue {
                     atom_table_index: high.index(),
                 },
                 PortableHashEvent::Integer(high_value),
+                PortableHashEvent::NativeRecordValue {
+                    atom_table_index: high.index(),
+                },
+                PortableHashEvent::Integer(high_value + 1),
                 PortableHashEvent::End,
             ],
         );
         assert_eq!(actual, expected);
         assert_eq!(session.into_source(), source);
+        let mut projected = ExecutionWord::small(99).unwrap();
+        assert!(
+            owner
+                .project_owner_native_record_value_into(source, 3, &mut projected)
+                .unwrap()
+        );
+        assert_eq!(projected, ExecutionWord::small(low_value + 1).unwrap());
+        assert!(
+            !owner
+                .project_owner_native_record_value_into(source, 4, &mut projected)
+                .unwrap()
+        );
+        assert_eq!(projected, ExecutionWord::small(low_value + 1).unwrap());
+        let detached = owner
+            .detach_fragment_root_batch(&domain.lease, &[source])
+            .unwrap();
+        let mut roots = detached.fragment.into_owned_roots().unwrap().into_terms();
+        let mut cursor = OwnedTermVisitCursor::new_for_portable_hash(roots.next().unwrap());
         owner.close();
+        let mut hash = PortableHashStream::new(PortableHashAlgorithm::Hash2);
+        hash.try_reserve_events(16).unwrap();
+        loop {
+            match cursor
+                .resume(&mut PortableHashVisitor { hash: &mut hash }, 1)
+                .unwrap()
+            {
+                OwnedTermVisitCursorProgress::Pending { work_charged } => {
+                    assert_eq!(work_charged, 1)
+                }
+                OwnedTermVisitCursorProgress::NeedCapacity { required, .. } => {
+                    cursor.reserve_work_capacity(required).unwrap()
+                }
+                OwnedTermVisitCursorProgress::Ready { .. } => break,
+            }
+        }
+        assert_eq!(hash.finish().unwrap(), expected);
+        drop(cursor.into_source());
     }
 
     #[test]

@@ -1629,3 +1629,13 @@ preserves exact key families, caps synchronous candidate work at the caller's
 bound and reports exhaustion separately from absence. Tuple/cons children
 share the original immutable loan; no resident word, owner or raw address
 escapes. HAMT lookups use original hash routes and resident origin custody.
+
+Native-record enumeration retains definition ordinals separately from field
+identity. Repeated field names preserve every original value in ETF encoding
+and diagnostic printing; the yielding context projects an ordinal into its
+original pre-reserved root owner. Name-based language access remains separate.
+Portable hash cursors order each occurrence by atom index and definition
+ordinal, retaining both in their bounded resume state. Equal-index values keep
+ordinal order on the qualified pinned OTP build; its C `qsort` comparator does
+not specify equal-key ordering across libc implementations. Per-slot charges,
+capacity refusal, roots, cancellation and owner qualification stay unchanged.

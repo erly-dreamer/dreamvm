@@ -3626,3 +3626,8 @@ parser before target projection. It carries only the validated priority choice
 beside the original Port identity into the existing Home purpose; malformed
 options retain the ordinary selected provider's error precedence. Caller options
 remain process-owned and are not added to the Home graph or wire protocol.
+
+Yielding native-record enumeration copies the requested definition ordinal
+through the original ProcessTermScope into the current yielding root slab.
+Capacity refusal preserves the source and ordinal for retry. Name-based
+language field access retains its existing semantics.

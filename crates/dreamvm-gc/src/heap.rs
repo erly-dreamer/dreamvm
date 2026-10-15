@@ -3941,6 +3941,23 @@ impl ProcessTermScope<'_> {
             .project_owner_native_record_fields_into(record, fields, output_slots)
     }
 
+    /// Copy one definition-order native-record value into a caller-owned root.
+    /// Non-record and out-of-range sources leave the root unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns a projection rejection for an invalid source or child.
+    pub fn project_native_record_value_into(
+        &mut self,
+        record: ExecutionWord,
+        index: usize,
+        output_slot: &mut ExecutionWord,
+    ) -> Result<bool, RegionSetTermProjectionRejection> {
+        self.heap
+            .region_set
+            .project_owner_native_record_value_into(record, index, output_slot)
+    }
+
     /// Classify and copy one resident native-record field atomically.
     ///
     /// # Errors

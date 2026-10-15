@@ -3150,3 +3150,8 @@ The original on-demand distribution start queue carries a typed duplicate
 refusal with the existing supervisor PID. Ordinary startup errors retain their
 reason text. The reply grants no process, route or distribution authority; the
 selected consumer qualifies the PID against its original VM domain.
+
+ETF encoding and diagnostic printing enumerate native-record values by their
+original definition ordinals. Repeated field names keep distinct values; the
+existing yielding stack retains each index and root across capacity refusal.
+Name-based language record access remains separate from enumeration.

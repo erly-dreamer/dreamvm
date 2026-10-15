@@ -7024,3 +7024,7 @@ plain link and unlink clear it. Successful Port exit folding consumes the option
 without changing the canonical Port link graph. A failed trace prefix terminates
 the original caller through the existing incident owner, so no abandoned option
 outlives that caller. Completion never republishes options after an early exit.
+
+The yielding ETF destination delegates native-record ordinal projection to
+the original interpreter root owner. It performs no atom-name lookup, so
+repeated definition names cannot alias distinct value occurrences.

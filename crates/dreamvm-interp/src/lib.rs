@@ -52007,11 +52007,11 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
 
     /// Retain one definition-order native-record value in the root slab.
     #[doc(hidden)]
-    pub fn retain_resident_yielding_etf_native_record_value(
+    pub fn retain_resident_yielding_etf_native_record_value_at(
         &mut self,
         scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         root: dreamvm_error::YieldingRootId,
-        field: &dreamvm_term::AtomIndex,
+        index: usize,
     ) -> Result<dreamvm_error::YieldingRootId, dreamvm_error::YieldingResumeFailure> {
         let nil_word = self.nil_word;
         let wrapper = self
@@ -52021,11 +52021,7 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
         let word = wrapper.roots.word(root)?;
         let mut output = nil_word;
         if !scope
-            .project_native_record_fields_into(
-                word,
-                core::slice::from_ref(field),
-                core::slice::from_mut(&mut output),
-            )
+            .project_native_record_value_into(word, index, &mut output)
             .map_err(|_| dreamvm_error::YieldingResumeFailure::Projection)?
         {
             return Err(dreamvm_error::YieldingResumeFailure::Projection);

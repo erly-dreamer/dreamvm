@@ -185,3 +185,8 @@ no selection or bind operation. The complete stopped interpreter recovers the
 original start after installation of its unique original heap; binding then
 uses fresh destination root IDs under the canonical RunLease. This changes no
 application authoring API or accepted BEAM continuation behavior.
+
+The yielding ETF protocol retains native-record values by definition ordinal,
+not field name. The original destination validates the index and returns an
+ordinary root ID; source words remain with its existing root owner. Named
+language record access is separate from this enumeration contract.
