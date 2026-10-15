@@ -4602,6 +4602,15 @@ its new slot-entry event. Once committed, the event is never restamped. This
 does not qualify Port or custom callback retry chronology: their existing
 bounded encoder and callback owners can suspend after an event snapshot.
 
+Process schedule, collection, spawn and link trace preparation borrows the
+existing captured HostOp sender slice. A sibling-home Port frame moves through
+that Port's original input and retained postlease cursor; it does not require a
+local backing row. Active schedule and GC preparation retains the same admitted
+cohort on the existing event until the resident loan ends. No published prefix
+is rebuilt on retry. This does not extend the trace-delivered cutoff. Foreign
+Port destinations for name-registry and preclose exit events remain unqualified;
+those separate producers still use local backing checks.
+
 Scheduler context trace delivery uses the existing source-free system-event
 FIFO. Prepared profile cohorts retain builtin and module routes in their original
 order. Module argument preparation and callback advancement use the same

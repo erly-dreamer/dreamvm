@@ -246,7 +246,8 @@ main([Path]) ->
     Owner = get(file_owner),
     Owner = self(),
     1 = erlang:system_info(scheduler_id),
-    Worker ! stop,
+    Child = get(file_child),
+    Worker ! {stop, Child},
     receive {stopped, Worker} -> ok after 5000 -> error(trace_stop_timeout) end,
     io:format("file_cross_owner=original_pid_body_once~n"),
     halt(0).
@@ -261,17 +262,30 @@ install(Owner, Path) ->
         [call, return_to, running, procs, garbage_collection, arity,
          timestamp, set_on_spawn, {tracer, Port}]),
     Owner ! {armed, self()},
-    receive stop -> ok after 5000 -> error(owner_timeout) end,
+    Child = receive {stop, Pid} -> Pid after 5000 -> error(owner_timeout) end,
     1 = erlang:trace(Owner, false, [all]),
+    1 = erlang:trace(Child, false, [all]),
     [0] = port_control(Port, $f, []),
     {ok, Bytes} = file:read_file(Path),
     Events = frames(Bytes, []),
     1 = length([ok || {trace_ts, Pid, call, {?MODULE, work, 0}, {cp, _}, _} <- Events,
                      Pid =:= Owner]),
+    true = lists:any(fun({trace_ts, Pid, spawn, Kid, _, _}) ->
+                             Pid =:= Owner andalso Kid =:= Child;
+                        (_) -> false end, Events),
+    true = lists:any(fun({trace_ts, Pid, link, Kid, _}) ->
+                             Pid =:= Owner andalso Kid =:= Child;
+                        (_) -> false end, Events),
+    true = lists:any(fun({trace_ts, Pid, gc_major_end, _, _}) -> Pid =:= Owner;
+                        (_) -> false end, Events),
     true = port_close(Port),
+    Child ! stop,
     Owner ! {stopped, self()}.
 work() ->
     undefined = put(file_body, once),
+    Child = spawn_link(fun() -> receive stop -> ok end end),
+    put(file_child, Child),
+    true = erlang:garbage_collect(),
     length([a,b]).
 frames(<<>>, Acc) -> lists:reverse(Acc);
 frames(<<0, Size:32, Event:Size/binary, Rest/binary>>, Acc) ->

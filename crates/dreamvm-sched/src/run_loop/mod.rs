@@ -6396,9 +6396,9 @@ impl Scheduler {
                             }
                             Ok(event) => event,
                         };
-                        if let Some(event) = event {
+                        if let Some(mut event) = event {
                             match active_kernel
-                                .publish_running_schedule_trace(&mut slot.io.port_table, &event)
+                                .publish_running_schedule_trace(&mut slot.io.port_table, &mut event)
                             {
                                 Err(()) => {
                                     slot.pending_profile_events.push_schedule(event);
@@ -10293,7 +10293,7 @@ impl Scheduler {
                         match active_kernel.publish_running_gc_trace(
                             &mut slot.io.port_table,
                             gc_trace
-                                .as_ref()
+                                .as_mut()
                                 .expect("a captured collection owns its start edge"),
                         ) {
                             Err(()) => retain_gc_before_collection!(),

@@ -3002,6 +3002,7 @@ impl PendingSelectedScheduleTrace {
         state: &mut ProcessState,
         port_table: &mut dreamvm_port::PortTable,
         scheduler_id: Option<u32>,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<PreparedSelectedRelationshipTrace, ()> {
         prepare_selected_rootless_trace_with_modules(
             state,
@@ -3020,7 +3021,7 @@ impl PendingSelectedScheduleTrace {
                 )
             },
             scheduler_id,
-            None,
+            port_senders,
         )
     }
 }
@@ -3105,6 +3106,7 @@ impl PendingSelectedGcTrace {
         state: &mut ProcessState,
         port_table: &mut dreamvm_port::PortTable,
         scheduler_id: Option<u32>,
+        port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
     ) -> Result<PreparedSelectedRelationshipTrace, ()> {
         prepare_selected_rootless_trace_with_modules(
             state,
@@ -3121,7 +3123,7 @@ impl PendingSelectedGcTrace {
                 )
             },
             scheduler_id,
-            None,
+            port_senders,
         )
     }
 }
@@ -3140,6 +3142,7 @@ fn prepare_selected_relationship_trace(
     target: &DreamPid,
     authored: Option<&OwnedTerm>,
     scheduler_id: Option<u32>,
+    port_senders: Option<&[dreamvm_node_substrate::HostOpSender]>,
 ) -> Result<PreparedSelectedRelationshipTrace, ()> {
     use dreamvm_process::inbox::ResidentRelationshipTraceTarget as Target;
     prepare_selected_rootless_trace_with_modules(
@@ -3161,7 +3164,7 @@ fn prepare_selected_relationship_trace(
             )
         },
         scheduler_id,
-        None,
+        port_senders,
     )
 }
 
@@ -17993,13 +17996,32 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn publish_running_schedule_trace(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
-        event: &PendingSelectedScheduleTrace,
+        event: &mut PendingSelectedScheduleTrace,
     ) -> Result<(usize, std::thread::Result<()>), ()> {
         if event.routes.iter().any(|route| matches!(&route.destination,
             dreamvm_trace::registry::SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")) {
             return Err(());
         }
-        let prepared = event.prepare(self.context.state, port_table, None)?;
+        if event.prepared.is_none() {
+            event.prepared = Some(event.prepare(
+                self.context.state,
+                port_table,
+                None,
+                self.host_op_router.map(|router| router.senders.as_slice()),
+            )?);
+        }
+        if event
+            .prepared
+            .as_ref()
+            .expect("the original edge is prepared")
+            .needs_postlease()
+        {
+            return Err(());
+        }
+        let prepared = event
+            .prepared
+            .take()
+            .expect("the original edge is prepared");
         let work = prepared.work_charged;
         Ok((
             work,
@@ -18011,7 +18033,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     pub(crate) fn publish_running_gc_trace(
         &mut self,
         port_table: &mut dreamvm_port::PortTable,
-        event: &PendingSelectedGcTrace,
+        event: &mut PendingSelectedGcTrace,
     ) -> Result<(usize, std::thread::Result<()>), ()> {
         if event
             .prepared
@@ -18024,7 +18046,26 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             dreamvm_trace::registry::SelectedTraceDestination::Module { module, .. } if module.as_str() != "erl_tracer")) {
             return Err(());
         }
-        let prepared = event.prepare(self.context.state, port_table, None)?;
+        if event.prepared.is_none() {
+            event.prepared = Some(event.prepare(
+                self.context.state,
+                port_table,
+                None,
+                self.host_op_router.map(|router| router.senders.as_slice()),
+            )?);
+        }
+        if event
+            .prepared
+            .as_ref()
+            .expect("the original edge is prepared")
+            .needs_postlease()
+        {
+            return Err(());
+        }
+        let prepared = event
+            .prepared
+            .take()
+            .expect("the original edge is prepared");
         let work = prepared.work_charged;
         Ok((
             work,
@@ -37706,7 +37747,11 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                         reply.extend_from_slice(control.reply_bytes());
                         {
                             let binary = control.binary_reply();
-                            (reply, RunningSelectedPortControlEffect::Tracer(control), binary)
+                            (
+                                reply,
+                                RunningSelectedPortControlEffect::Tracer(control),
+                                binary,
+                            )
                         }
                     } else {
                         let control = port_table
@@ -42470,7 +42515,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             },
             self.tracer_scheduler_id,
-            None,
+            self.host_op_router.map(|router| router.senders.as_slice()),
         )
         .map_err(|_| ResidentStatelessBifFailure::TerminalInstall)?;
         task.interp
@@ -43271,6 +43316,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             &event_target,
             authored.as_ref(),
             self.tracer_scheduler_id,
+            self.host_op_router.map(|router| router.senders.as_slice()),
         )
         .map_err(|_| Failure::TerminalInstall)?;
         let mut containment = self.prepare_running_process_bif_postpublication_containment()?;
@@ -67954,7 +68000,16 @@ impl ProcessKernel {
         }
         if event.prepared.is_none() {
             let scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
-            event.prepared = Some(event.prepare(&mut self.state, port_table, scheduler_id)?);
+            event.prepared = Some(
+                event.prepare(
+                    &mut self.state,
+                    port_table,
+                    scheduler_id,
+                    self.host_op_router
+                        .as_ref()
+                        .map(|router| router.senders.as_slice()),
+                )?,
+            );
         }
         self.advance_rootless_trace_postlease(
             port_table,
@@ -67974,7 +68029,16 @@ impl ProcessKernel {
     ) -> Result<(usize, std::thread::Result<()>), ()> {
         if event.prepared.is_none() {
             let scheduler_id = self.selected_tracer_runtime.as_ref().map(|(_, id)| *id);
-            event.prepared = Some(event.prepare(&mut self.state, port_table, scheduler_id)?);
+            event.prepared = Some(
+                event.prepare(
+                    &mut self.state,
+                    port_table,
+                    scheduler_id,
+                    self.host_op_router
+                        .as_ref()
+                        .map(|router| router.senders.as_slice()),
+                )?,
+            );
         }
         self.advance_rootless_trace_postlease(
             port_table,
@@ -92317,7 +92381,7 @@ impl ProcessKernel {
                             }
                         };
                         match prepare_selected_relationship_trace(
-                            self.state_mut(),
+                            &mut self.state,
                             port_table.as_deref_mut(),
                             &resident_pid,
                             selected_routes,
@@ -92325,6 +92389,9 @@ impl ProcessKernel {
                             from,
                             None,
                             tracer_scheduler_id,
+                            self.host_op_router
+                                .as_ref()
+                                .map(|router| router.senders.as_slice()),
                         ) {
                             Ok(prepared) => Some(prepared),
                             Err(()) => break,
