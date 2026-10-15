@@ -228,6 +228,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 `start_application` uses OTP's `application:ensure_all_started/1`, so declared
 dependencies start first. Repeated calls retain the first requested order.
+If a configured application cannot start, `Vm::start` returns `BootError::Beam`
+with stage `BeamBootStage::ApplicationBoot` instead of returning a usable VM.
 
 The checked [embedded Elixir example](../../../examples/embedded-elixir) takes
 this filesystem-backed development path through a complete application. It

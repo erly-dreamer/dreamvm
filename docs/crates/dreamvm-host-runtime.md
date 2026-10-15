@@ -697,7 +697,11 @@ These settings belong to one `Vm`; they are not process-global. Filesystem
 code paths are load-only unless `VmConfig::start_application` names an
 application. An OTP runtime bundle starts `kernel` and `stdlib`; an Elixir
 runtime bundle starts those applications and `elixir`. Additional bundled
-applications start only when named explicitly.
+applications start only when named explicitly. Configured application starts use
+the boot driver's explicit success helper: a returned application error
+becomes the existing typed application-boot failure before the VM or its
+runtime services are published. Ordinary OTP boot-script `apply` directives
+continue to discard returned values.
 
 Rust embedders add filesystem roots with `VmConfig::library_dir` or
 `library_dirs`, keeping paths as `PathBuf`s. `VmConfig::erl_libs` remains as

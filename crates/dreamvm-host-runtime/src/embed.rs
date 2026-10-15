@@ -559,7 +559,9 @@ impl VmConfig {
     /// DREAM starts dependencies through `application:ensure_all_started/1`.
     /// The application and its `.app` resource must be available through the
     /// runtime bundle or [`Self::library_dir`]. Repeating a name is harmless; the
-    /// first occurrence determines startup order.
+    /// first occurrence determines startup order. A returned application startup
+    /// error makes [`Vm::start`] fail with [`BootError::Beam`] at
+    /// [`crate::BeamBootStage::ApplicationBoot`].
     ///
     /// OTP and Elixir runtime profiles already start their base applications.
     /// Use this for application code carried beside the runtime, or when a
@@ -1172,8 +1174,8 @@ fn boot_applications(
     instructions.extend(dreamvm_logging::make_logger_preamble(true));
     for application in &applications {
         instructions.push(BootInstruction::Apply(ApplyEntry {
-            module: atom("application")?,
-            function: atom("ensure_all_started")?,
+            module: atom("dreamvm_boot_driver")?,
+            function: atom("ensure_application_started")?,
             args: vec![EtfTerm::Atom(atom(application)?)],
         }));
     }

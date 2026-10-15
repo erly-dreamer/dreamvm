@@ -126,6 +126,54 @@ fn application_boot_preserves_the_executor_and_beam_failure_reason() {
     });
 }
 
+#[test]
+fn configured_missing_application_refuses_to_publish_a_vm() {
+    let Some(otp) = otp_root() else {
+        eprintln!("SKIP: application startup needs pinned OTP");
+        return;
+    };
+    let result = Vm::start_blocking(
+        VmConfig::new()
+            .library_dir(otp.join("lib"))
+            .start_application("embedded_missing_application"),
+    );
+    let error = match result {
+        Ok(vm) => {
+            let _ = vm.stop_blocking();
+            panic!("configured application failure must not publish a usable VM");
+        }
+        Err(error) => error,
+    };
+    let BootError::Beam(source) = error else {
+        panic!("expected a typed application startup failure, got {error:?}");
+    };
+    assert_eq!(source.stage(), BeamBootStage::ApplicationBoot);
+    let Some(BootExecError::ApplyFailed {
+        module,
+        function,
+        reason,
+        ..
+    }) = source.as_application_boot_source()
+    else {
+        panic!("configured startup preserves its apply failure: {source:?}");
+    };
+    assert_eq!(module, "dreamvm_boot_driver");
+    assert_eq!(function, "ensure_application_started");
+    let erly_etf::Term::Tuple(ref exception) = dreamvm_etf::owned_to_etf(reason.clone())
+        .expect("startup exception remains structurally decodable")
+    else {
+        panic!("startup failure retains class, reason and stack");
+    };
+    assert_eq!(exception[0], erly_etf::Term::Atom(Atom::known("error")));
+    let erly_etf::Term::Tuple(application_error) = &exception[1] else {
+        panic!("startup failure retains its application identity");
+    };
+    assert_eq!(
+        application_error[0],
+        erly_etf::Term::Atom(Atom::known("embedded_missing_application"))
+    );
+}
+
 fn embedded_otp_profile(root: &Path) -> RuntimeBundle {
     let mut archive = Vec::new();
     {
