@@ -9,6 +9,29 @@ even when upstream behavior is intentional or cannot change yet.
 Keep this list selective. Add behavior that would plausibly mislead another
 implementer, and include the audit question, mechanism, mitigation, and test.
 
+## Native-record atom order
+
+- **Audit:** are native-record hashes or printed fields assumed to be
+  independent of field-atom creation order, even when the ETF bytes agree?
+- **Mechanism:** OTP 29.0.5 decodes definition-order fields into atom-index
+  order, hashes every stored value and prints that internal order. ETF
+  encoding restores definition order. With module `m`, record `r`, fields
+  `[G,F,G,F]`, values `[11,22,33,44]` and unexported flags, fresh VMs give
+  `phash2(T, 1 bsl 32)` values `3214062798` for F-before-G and `1653857239`
+  for G-before-F, where F/G are `dream_native_record_dup_f` and
+  `dream_native_record_dup_g`. Printing reverses the field groups; both
+  engines preserve the original wire values and agree numerically.
+- **Mitigation:** retain actual atom-conversion results and verify the calls
+  remain in the compiled probe. Ignored `binary_to_atom/2` calls can disappear.
+  Do not turn this OTP behavior into an excuse for cross-engine disagreement.
+  Equal-key `qsort` order remains a pinned-build observation, not a C guarantee.
+- **Authority:** pinned `external.c::record_compare` and `RECORD_EXT` decoding,
+  `erl_utils.h::erts_cmp_flatmap_keys`, and
+  `erl_term_hashing.c::make_hash2_helper`'s `RECORD_SUBTAG` walk.
+- **Test:** `dream_portable_hash_diff` retains the controlled forward-order
+  regression across GC, exact ETF bytes and printing. The reverse-order
+  observation is separate manual qualification on identical record bytes.
+
 ## ETS match-spec compaction
 
 ### A global source rewrite can leave a large HAMT under its old hash
