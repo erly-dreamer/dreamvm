@@ -2391,6 +2391,136 @@ mod selected_tests {
     }
 
     #[test]
+    fn one_ordered_operation_excludes_other_hosts_and_retires_with_its_owner() {
+        struct Source {
+            encodes: Arc<AtomicUsize>,
+            drops: Arc<AtomicUsize>,
+        }
+        impl dreamvm_nif::Encode for Source {
+            fn encode_selected<'build>(
+                &self,
+                context: &mut dreamvm_nif::SelectedEncodeContext<'build, '_>,
+            ) -> Result<dreamvm_term::BuiltTerm<'build>, dreamvm_term::RegionSetTermBuildRejection>
+            {
+                self.encodes.fetch_add(1, Ordering::SeqCst);
+                dreamvm_nif::Encode::encode_selected(&17_u64, context)
+            }
+        }
+        impl Drop for Source {
+            fn drop(&mut self) {
+                self.drops.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let Fixture {
+            mut kernel,
+            mut store,
+            pid,
+            key,
+            directory,
+            pending_message,
+            ..
+        } = fixture();
+        pending_message.store(false, Ordering::SeqCst);
+        let other = kernel.spawn_resident(SpawnOpts::default());
+        let other_directory = kernel
+            .state()
+            .pid_directory_handle()
+            .directory_generation(&other)
+            .expect("the other resident has its exact directory generation");
+        let prepared = store
+            .prepare_active(
+                Box::new(SelectedTestHost {
+                    pid: other.clone(),
+                    pending_message: Arc::new(AtomicBool::new(false)),
+                    exits: Arc::new(AtomicUsize::new(0)),
+                }),
+                other_directory,
+            )
+            .unwrap();
+        let other_key = store.install_prepared_active(prepared);
+        let encodes = Arc::new(AtomicUsize::new(0));
+        let drops = Arc::new(AtomicUsize::new(0));
+        let send = PendingSelectedRustHostSend::unprepared_host(
+            crate::task::PendingResidentSendTarget::Pid(pid.clone()),
+            dreamvm_node_substrate::SelectedHostSendSource::from_typed(Source {
+                encodes: Arc::clone(&encodes),
+                drops: Arc::clone(&drops),
+            }),
+        );
+        let exit = || {
+            PendingSelectedHostedExit::from_parts(
+                PendingSelectedHostedExitState::Owned(OwnedTerm::portable_atom(
+                    erly_symbols::Atom::known("normal"),
+                )),
+                None,
+            )
+        };
+        store
+            .install_selected_hosted_exit(&other, other_directory, exit())
+            .unwrap_or_else(|_| panic!("one exact exit owns the FIFO head"));
+        let send = store
+            .install_selected_send(&pid, directory, send)
+            .err()
+            .expect("another host's send cannot overtake an exit");
+        assert!(store.selected_operation_pending());
+        assert!(!store.selected_send_pending());
+        assert_eq!(
+            store.selected_hosted_exit_identity(),
+            Some((other.clone(), other_directory, other_key))
+        );
+        let (_, _, _, pending_exit) = store.take_selected_hosted_exit().unwrap();
+        store
+            .restore_selected_hosted_exit(&other, other_directory, other_key, pending_exit)
+            .unwrap_or_else(|_| panic!("the same exact exit restores its head"));
+        drop(store.take_selected_hosted_exit().unwrap().3);
+
+        store
+            .install_selected_send(&pid, directory, send)
+            .unwrap_or_else(|_| panic!("the refused send retains its original source"));
+        assert!(
+            store
+                .install_selected_hosted_exit(&other, other_directory, exit())
+                .is_err()
+        );
+        assert_eq!(encodes.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        assert!(store.park_for_apply(&pid, key).is_none());
+        let parked = store
+            .park_for_apply(&other, other_key)
+            .expect("a different owner has no pending operation");
+        store.restore_after_apply(parked);
+        drop(
+            store
+                .take_exact_terminal(&other, other_directory, other_key)
+                .unwrap(),
+        );
+        assert_eq!(
+            store.selected_send_identity(),
+            Some((pid.clone(), directory, key))
+        );
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+        let (_, _, _, send) = store.take_selected_send().unwrap();
+        let stale = HostAttachmentKey {
+            attachment: HostAttachmentGeneration(2),
+            ..key
+        };
+        let send = store
+            .restore_selected_send(&pid, directory, stale, send)
+            .err()
+            .expect("a stale attachment cannot own the returned source");
+        assert!(!store.selected_operation_pending());
+        store
+            .restore_selected_send(&pid, directory, key, send)
+            .unwrap_or_else(|_| panic!("the original exact owner retains its retry"));
+        drop(store.take_exact_terminal(&pid, directory, key).unwrap());
+        assert!(store.is_vacant());
+        assert!(!store.selected_operation_pending());
+        assert_eq!(encodes.load(Ordering::SeqCst), 0);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
     fn keyed_host_slots_preserve_sparse_identity_and_original_removal_order() {
         let Fixture {
             kernel: _kernel,
