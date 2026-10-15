@@ -2159,7 +2159,7 @@ fn bif_exit_signal_3_selected<'call>(
 /// monitor reference and target identity.
 fn selected_monitor_target(
     target: TermRef<'_>,
-    local_node: &Atom,
+    local_node: impl FnOnce() -> Atom,
 ) -> Result<SelectedMonitorTarget, ExceptionSpec> {
     match target
         .class()
@@ -2175,7 +2175,7 @@ fn selected_monitor_target(
             .map_err(crate::arith::selected_projection_exception)?
             .map(|name| SelectedMonitorTarget::Name {
                 name,
-                node: local_node.clone(),
+                node: local_node(),
             })
             .ok_or(ExceptionSpec::RustPanic),
         LexicalTermClass::Tuple { arity: 2 } => {
@@ -2260,7 +2260,7 @@ fn selected_monitor<'call>(
     };
     let target = if kind.as_str() == "process" {
         match args.with_term_ref(1, |value| {
-            selected_monitor_target(value, &process.local_node())
+            selected_monitor_target(value, || process.local_node())
         }) {
             Ok(Ok(target)) => target,
             Ok(Err(exception)) => return selected_process_observation_raise(call, exception),
