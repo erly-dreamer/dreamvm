@@ -4956,13 +4956,6 @@ impl Scheduler {
             }
             return;
         }
-        if self
-            .kernel
-            .drive_selected_name_port_trace(pid, &self.io.port_table)
-        {
-            self.nominate_selected_resident_service(pid, 0);
-            return;
-        }
         use crate::selected_tracer_event::SelectedTracerEventProgress as Progress;
         match self.kernel.retire_stale_selected_name_traces(pid) {
             Ok(true) => {
@@ -4979,71 +4972,22 @@ impl Scheduler {
                 return;
             }
         }
-        let Some((context, scheduler_id)) = self.kernel.selected_tracer_runtime() else {
+        let Some(outcome) = self
+            .kernel
+            .advance_selected_name_trace(pid, &mut self.io.port_table)
+        else {
             return;
         };
-        let (index, callback, mut event) = match self
-            .kernel
-            .take_selected_name_trace_event(pid, scheduler_id)
-        {
-            Ok(Some(event)) => event,
-            Ok(None) => {
-                self.nominate_selected_resident_service(pid, 0);
-                return;
-            }
-            Err((_, event)) => {
-                if let Some(event) = event
-                    && let Err(incident) = event.retire()
-                {
-                    self.terminate_process_immediately_with_incident(
-                        pid,
-                        ExitReason::SystemLimit,
-                        incident,
-                    );
-                    return;
-                }
-                self.terminate_process(pid, ExitReason::SystemLimit);
-                return;
-            }
-        };
-        let outcome = if callback {
-            let mut environment = crate::SchedulerResourceCallbackEnv::new(&mut self.kernel);
-            event.advance(&context, &mut environment, 256)
-        } else {
-            Ok(event.prepare(256))
-        };
-        let work = match &outcome {
-            Ok(Ok(Progress::Pending { work } | Progress::Complete { work })) => *work,
-            _ => 0,
-        };
-        let complete = !matches!(outcome, Ok(Ok(Progress::Pending { .. })));
-        let restored = self
-            .kernel
-            .restore_selected_name_trace_event(pid, event, index, callback, complete, work);
-        let failed = matches!(outcome, Ok(Err(_))) || restored.is_err();
-        let retired = match restored {
-            Ok(event) | Err((_, event)) => event,
-        };
-        let mut incident = outcome.err();
-        if let Some(event) = retired
-            && let Err(retirement) = event.retire()
-        {
-            if incident.is_none() {
-                incident = Some(retirement);
-            } else {
-                crate::host_attachment::retire_panic_contained(retirement);
-            }
-        }
-        if let Some(incident) = incident {
-            self.terminate_process_immediately_with_incident(
+        match outcome {
+            Err(incident) => self.terminate_process_immediately_with_incident(
                 pid,
                 ExitReason::SystemLimit,
                 incident,
-            );
-        } else if failed {
-            self.terminate_process(pid, ExitReason::SystemLimit);
-        } else {
-            self.nominate_selected_resident_service(pid, 0);
+            ),
+            Ok(Err(_)) => self.terminate_process(pid, ExitReason::SystemLimit),
+            Ok(Ok(Progress::Pending { .. } | Progress::Complete { .. })) => {
+                self.nominate_selected_resident_service(pid, 0)
+            }
         }
     }
 

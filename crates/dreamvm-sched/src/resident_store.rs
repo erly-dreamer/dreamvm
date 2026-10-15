@@ -9023,6 +9023,26 @@ impl<'store> RunLease<'store> {
         accepted.then(|| task.pending_resident_materialization.withdraw())
     }
 
+    /// Withdraw only an accepted name mutation's remaining original trace cohort.
+    #[cfg(feature = "beam")]
+    pub(crate) fn take_committed_name_trace_retirement(
+        &mut self,
+        closing: &PreparedClosingResident,
+        owner_exit: &dreamvm_process::PreparedSelectedOwnerExit,
+    ) -> Option<crate::task::ResidentMaterializationSeat> {
+        self.prevalidate_closing(closing, owner_exit)
+            .expect("original name terminal claim");
+        let ResidentExecution::Active(ActiveExecution::Beam(task)) = &mut self.body_mut().execution
+        else {
+            return None;
+        };
+        let committed = matches!(task.pending_resident_materialization.as_ref(),
+            Some(crate::task::PendingResidentMaterialization::NameRegistry(pending))
+                if pending.operation.is_none() && pending.port_home.is_none()
+                    && pending.failure.is_none() && pending.next < pending.events.len());
+        committed.then(|| task.pending_resident_materialization.withdraw())
+    }
+
     #[cfg(feature = "beam")]
     pub(crate) fn accepted_port_trace_receipts_pending(&mut self) -> bool {
         match &mut self.body_mut().execution {

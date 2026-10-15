@@ -36,6 +36,9 @@ impl ProcessApplyAdmissionFailure {
     }
 }
 
+#[cfg(feature = "beam")]
+use crate::selected_tracer_event::{SelectedTracerEventFailure, SelectedTracerEventProgress};
+
 use std::cell::Cell;
 use std::collections::HashMap;
 
@@ -14737,6 +14740,56 @@ impl PreparedSelectedResidentTerminal {
         let pending = lease.accepted_port_trace_receipts_pending();
         lease.finish_parked_closing(closing);
         pending
+    }
+
+    /// Finish only a committed name cohort, retaining its original retirement seat.
+    #[cfg(feature = "beam")]
+    pub(crate) fn advance_committed_name_trace_before_close(
+        &mut self,
+        kernel: &mut ProcessKernel,
+        table: &mut dreamvm_port::PortTable,
+    ) -> std::thread::Result<bool> {
+        use crate::task::PendingResidentMaterialization as Purpose;
+        if self.prepared.cleanup.trace_callback_retirement.is_none() {
+            let mut lease = kernel
+                .residents
+                .lease_selected_closing(&self.closing, self.prepared.cleanup.owner_exit());
+            let closing = lease
+                .prepare_closing_disposition(&self.closing, self.prepared.cleanup.owner_exit());
+            let original = lease.take_committed_name_trace_retirement(
+                &self.closing,
+                self.prepared.cleanup.owner_exit(),
+            );
+            lease.finish_parked_closing(closing);
+            self.prepared.cleanup.trace_callback_retirement = original;
+        }
+        let Some(Purpose::NameRegistry(pending)) = self
+            .prepared
+            .cleanup
+            .trace_callback_retirement
+            .as_mut()
+            .and_then(crate::task::ResidentMaterializationSeat::as_mut)
+        else {
+            return Ok(true);
+        };
+        if pending.operation.is_some() || pending.port_home.is_some() || pending.failure.is_some() {
+            return Ok(true);
+        }
+        match kernel.advance_selected_name_trace_prefix(table, pending) {
+            Ok(Ok(SelectedTracerEventProgress::Complete { .. })) => Ok(true),
+            Ok(Ok(SelectedTracerEventProgress::Pending { .. })) => Ok(false),
+            failure => {
+                // An actual callback incident stops later routes, just as it does
+                // for a live caller. The already selected terminal remains first.
+                pending.failure =
+                    Some(dreamvm_process::name_registry::SelectedNameRegistryRejection::Resource);
+                match failure {
+                    Ok(Err(failure)) => Err(Box::new(failure)),
+                    Err(incident) => Err(incident),
+                    Ok(Ok(_)) => unreachable!(),
+                }
+            }
+        }
     }
 
     /// Extract only this terminal's original root-free classic birth sources.
@@ -44696,7 +44749,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         crate::task::PendingResidentNameRegistry,
         dreamvm_interp::ResidentStatelessBifFailure,
     > {
-        use crate::task::PendingResidentNameRegistryTrace as Event;
         use dreamvm_interp::ResidentStatelessBifFailure as Failure;
         if let Some(home) = pending.port_home.as_mut() {
             let crate::task::PortNamePhase::Completed(completion) = &home.phase else {
@@ -44870,54 +44922,8 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             pending.expected_target = None;
             pending.next = 0;
         }
-        while pending.next < pending.events.len() {
-            let event = pending.events[pending.next]
-                .take()
-                .expect("one registration event remains frozen");
-            match event {
-                event @ (Event::CustomRecipe { .. }
-                | Event::ModuleEvent(_)
-                | Event::PreparedModuleEvent(_)
-                | Event::CallbackInFlight
-                | Event::RoutedPort(_)) => {
-                    pending.events[pending.next] = Some(event);
-                    return RunningResidentMaterialization::Retry(pending);
-                }
-                Event::Completed => {
-                    pending.next += 1;
-                }
-                Event::Process(delivery) => {
-                    pending.next += 1;
-                    if let Err(incident) = dreamvm_process::commit_prepared_resident_signal_delivery(
-                        &mut self.context,
-                        delivery,
-                    ) {
-                        crate::host_attachment::retire_panic_contained(incident);
-                        assert!(task.pending_resident_materialization.is_none());
-                        task.pending_resident_materialization.set(Some(
-                            crate::task::PendingResidentMaterialization::NameRegistry(pending),
-                        ));
-                        return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
-                    }
-                }
-                Event::Port(event) => {
-                    let delivered = pending
-                        .port_batch
-                        .as_mut()
-                        .expect("all registration frames retain one prevalidated port batch")
-                        .commit_next(port_table)
-                        .expect("one registration route owns one admitted frame");
-                    pending.next += 1;
-                    if delivered && let Err(incident) = event.finish_after_port_commit() {
-                        crate::host_attachment::retire_panic_contained(incident);
-                        assert!(task.pending_resident_materialization.is_none());
-                        task.pending_resident_materialization.set(Some(
-                            crate::task::PendingResidentMaterialization::NameRegistry(pending),
-                        ));
-                        return RunningResidentMaterialization::Fatal(Failure::TerminalInstall);
-                    }
-                }
-            }
+        if pending.next < pending.events.len() {
+            return RunningResidentMaterialization::Retry(pending);
         }
         match task.interp.finish_direct_process_bif_return_atom(
             heap_scope,
@@ -73264,201 +73270,195 @@ impl ProcessKernel {
         }
     }
 
+    /// Advance the same name cohort after restoring the original caller.
     #[cfg(feature = "beam")]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal returns the original event for contained retirement outside the resident lease without allocating"
-    )]
-    pub(crate) fn take_selected_name_trace_event(
+    pub(crate) fn advance_selected_name_trace(
         &mut self,
         pid: &DreamPid,
-        scheduler_id: u32,
-    ) -> IndexedSelectedTraceEventLoan {
-        self.residents
-            .claim_current_thread()
-            .map_err(|error| (error, None))?;
-        let Some(mut lease) = self
-            .residents
-            .lease_pid(pid)
-            .map_err(|error| (error, None))?
-        else {
-            return Ok(None);
+        table: &mut dreamvm_port::PortTable,
+    ) -> Option<std::thread::Result<Result<SelectedTracerEventProgress, SelectedTracerEventFailure>>>
+    {
+        use crate::task::PendingResidentMaterialization as Purpose;
+        let mut pending = self.with_beam_task_mut(pid, |task| {
+            let Some(Purpose::NameRegistry(pending)) =
+                task.pending_resident_materialization.as_ref()
+            else {
+                return None;
+            };
+            if pending.port_home.is_some() {
+                return None;
+            }
+            match task.pending_resident_materialization.take() {
+                Some(Purpose::NameRegistry(pending)) => Some(pending),
+                _ => unreachable!("one original name cohort"),
+            }
+        })??;
+        let outcome = self.advance_selected_name_trace_prefix(table, &mut pending);
+        let work = match &outcome {
+            Ok(Ok(
+                SelectedTracerEventProgress::Pending { work }
+                | SelectedTracerEventProgress::Complete { work },
+            )) => *work,
+            _ => 0,
         };
-        let event = lease
-            .with_active_beam(|scope| {
-                let (task, _, _, _) = scope.into_parts();
-                let Some(crate::task::PendingResidentMaterialization::NameRegistry(pending)) =
-                    task.pending_resident_materialization.as_mut()
-                else {
-                    return None;
-                };
-                use crate::task::PendingResidentNameRegistryTrace as Trace;
-                let callback = pending.operation.is_none();
-                if !callback && pending.expected_target.is_none() {
-                    return None;
+        if !matches!(outcome, Ok(Ok(_))) {
+            pending.failure =
+                Some(dreamvm_process::name_registry::SelectedNameRegistryRejection::Resource);
+        }
+        self.with_beam_task_mut(pid, |task| {
+            assert!(task.pending_resident_materialization.is_none());
+            task.interp
+                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
+            task.pending_resident_materialization
+                .set(Some(Purpose::NameRegistry(pending)));
+        })
+        .expect("postlease callbacks cannot withdraw the original name caller");
+        let spent = u64::try_from(work).unwrap_or(u64::MAX);
+        self.with_resident_mut(pid, |process| {
+            process.reductions = process.reductions.saturating_add(spent);
+        });
+        if let Some(vm) = &self.vm_registries {
+            vm.runtime_metrics.add_reductions(spent);
+        }
+        Some(outcome)
+    }
+
+    /// Prepare arguments before mutation, then publish the accepted prefix.
+    /// Both the live caller and its terminal retirement retain this cursor.
+    #[cfg(feature = "beam")]
+    fn advance_selected_name_trace_prefix(
+        &mut self,
+        table: &mut dreamvm_port::PortTable,
+        pending: &mut crate::task::PendingResidentNameRegistry,
+    ) -> std::thread::Result<Result<SelectedTracerEventProgress, SelectedTracerEventFailure>> {
+        use crate::task::PendingResidentNameRegistryTrace as Event;
+        use SelectedTracerEventProgress as Progress;
+        let mut work = 0usize;
+        if pending.operation.is_some() {
+            if pending.expected_target.is_none() {
+                return Ok(Ok(Progress::Complete { work }));
+            }
+            for index in 0..pending.events.len() {
+                if !matches!(
+                    pending.events[index],
+                    Some(Event::CustomRecipe { .. } | Event::ModuleEvent(_))
+                ) {
+                    continue;
                 }
-                while pending.next < pending.events.len() {
-                    let slot = &pending.events[pending.next];
-                    let eligible = if callback {
-                        matches!(
-                            slot,
-                            Some(Trace::PreparedModuleEvent(_) | Trace::ModuleEvent(_))
-                        )
-                    } else {
-                        matches!(
-                            slot,
-                            Some(Trace::CustomRecipe { .. } | Trace::ModuleEvent(_))
-                        )
-                    };
-                    if eligible {
-                        let index = pending.next;
-                        return pending
-                            .take_custom_trace_event_at(index, scheduler_id)
-                            .map(|event| (index, callback, event));
+                let Some((_, scheduler_id)) = self.selected_tracer_runtime() else {
+                    return Ok(Err(SelectedTracerEventFailure::Closed));
+                };
+                let mut event = pending
+                    .take_custom_trace_event_at(index, scheduler_id)
+                    .expect("one original argument preparation");
+                let outcome = event.prepare(256);
+                let complete = matches!(outcome, Ok(Progress::Complete { .. }));
+                pending.events[index] = Some(if complete {
+                    Event::PreparedModuleEvent(event)
+                } else {
+                    Event::ModuleEvent(event)
+                });
+                match outcome {
+                    Ok(Progress::Complete { work: charged }) => work = work.saturating_add(charged),
+                    Ok(Progress::Pending { work: charged }) => {
+                        return Ok(Ok(Progress::Pending {
+                            work: work.saturating_add(charged),
+                        }));
                     }
-                    if callback {
-                        return None;
+                    Err(failure) => return Ok(Err(failure)),
+                }
+            }
+            pending.documents_ready = true;
+            return Ok(Ok(Progress::Complete { work }));
+        }
+        while pending.next < pending.events.len() {
+            let index = pending.next;
+            if matches!(
+                pending.events[index],
+                Some(Event::ModuleEvent(_) | Event::PreparedModuleEvent(_))
+            ) {
+                let Some((context, scheduler_id)) = self.selected_tracer_runtime() else {
+                    return Ok(Err(SelectedTracerEventFailure::Closed));
+                };
+                let mut event = pending
+                    .take_custom_trace_event_at(index, scheduler_id)
+                    .expect("one accepted original name callback");
+                let outcome = {
+                    let mut environment = crate::SchedulerResourceCallbackEnv::new(self);
+                    event.advance(&context, &mut environment, 256)
+                };
+                match outcome {
+                    Ok(Ok(Progress::Complete { work: charged })) => {
+                        work = work.saturating_add(charged);
+                        pending.events[index] = Some(Event::Completed);
+                        pending.next += 1;
+                        event.retire()?;
+                    }
+                    Ok(Ok(Progress::Pending { work: charged })) => {
+                        pending.events[index] = Some(Event::ModuleEvent(event));
+                        return Ok(Ok(Progress::Pending {
+                            work: work.saturating_add(charged),
+                        }));
+                    }
+                    Ok(Err(failure)) => {
+                        pending.events[index] = Some(Event::ModuleEvent(event));
+                        return Ok(Err(failure));
+                    }
+                    Err(incident) => {
+                        pending.events[index] = Some(Event::ModuleEvent(event));
+                        return Err(incident);
+                    }
+                }
+                continue;
+            }
+            let event = pending.events[index]
+                .take()
+                .expect("one original name trace route");
+            pending.events[index] = Some(Event::Completed);
+            match event {
+                Event::Completed => pending.next += 1,
+                Event::Process(delivery) => {
+                    pending.next += 1;
+                    self.with_resident_owner(|owner| {
+                        dreamvm_process::commit_prepared_resident_signal_delivery(owner, delivery)
+                    })?;
+                }
+                Event::Port(event) => {
+                    let outcome = pending
+                        .port_batch
+                        .as_mut()
+                        .expect("original admitted Port batch")
+                        .commit_next_contained(table)
+                        .expect("one admitted name frame");
+                    pending.next += 1;
+                    let delivered = outcome.delivered;
+                    let mut incident = outcome.retire().err();
+                    let retired = if delivered {
+                        event.finish_after_port_commit()
+                    } else {
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(event)))
+                    };
+                    retain_first_panic(retired, &mut incident);
+                    if let Some(incident) = incident {
+                        return Err(incident);
+                    }
+                }
+                Event::RoutedPort(mut routed) => {
+                    if !routed.advance(table) {
+                        pending.events[index] = Some(Event::RoutedPort(routed));
+                        return Ok(Ok(Progress::Pending { work }));
                     }
                     pending.next += 1;
                 }
-                if !callback {
-                    pending.documents_ready = true;
-                    pending.next = 0;
+                Event::CustomRecipe { .. }
+                | Event::ModuleEvent(_)
+                | Event::PreparedModuleEvent(_)
+                | Event::CallbackInFlight => {
+                    unreachable!("all accepted callback arguments are prepared before mutation")
                 }
-                None
-            })
-            .ok()
-            .flatten();
-        match lease.restore_origin() {
-            Ok(()) => Ok(event),
-            Err(error) => Err((error, event.map(|(_, _, event)| event))),
-        }
-    }
-
-    /// Advance the original sibling-home frame only after restoring its caller.
-    #[cfg(feature = "beam")]
-    pub(crate) fn drive_selected_name_port_trace(
-        &mut self,
-        pid: &DreamPid,
-        table: &dreamvm_port::PortTable,
-    ) -> bool {
-        use crate::task::{
-            PendingResidentMaterialization as Purpose, PendingResidentNameRegistryTrace as Trace,
-        };
-        let Some((index, mut routed)) = self
-            .with_beam_task_mut(pid, |task| {
-                let Some(Purpose::NameRegistry(pending)) =
-                    task.pending_resident_materialization.as_mut()
-                else {
-                    return None;
-                };
-                if pending.operation.is_some() {
-                    return None;
-                }
-                let slot = pending.events.get_mut(pending.next)?;
-                if !matches!(slot, Some(Trace::RoutedPort(_))) {
-                    return None;
-                }
-                let Some(Trace::RoutedPort(routed)) = slot.take() else {
-                    unreachable!("same original frame");
-                };
-                *slot = Some(Trace::CallbackInFlight);
-                Some((pending.next, routed))
-            })
-            .flatten()
-        else {
-            return false;
-        };
-        let complete = routed.advance(table);
-        let mut routed = Some(routed);
-        self.with_beam_task_mut(pid, |task| {
-            let Some(Purpose::NameRegistry(pending)) =
-                task.pending_resident_materialization.as_mut()
-            else {
-                return;
-            };
-            assert_eq!(pending.next, index, "same original name trace cursor");
-            assert!(matches!(
-                pending.events[index],
-                Some(Trace::CallbackInFlight)
-            ));
-            pending.events[index] = Some(if complete {
-                Trace::Completed
-            } else {
-                Trace::RoutedPort(routed.take().expect("one original frame receipt"))
-            });
-        });
-        // Any unclaimed receipt/source retires after both lexical loans.
-        drop(routed);
-        true
-    }
-
-    #[cfg(feature = "beam")]
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "the exact indexed event loan preserves its phase, completion and work debit"
-    )]
-    #[allow(
-        clippy::result_large_err,
-        reason = "refusal returns the original event for contained retirement outside the resident lease without allocating"
-    )]
-    pub(crate) fn restore_selected_name_trace_event(
-        &mut self,
-        pid: &DreamPid,
-        event: crate::selected_tracer_event::SelectedTracerEvent,
-        index: usize,
-        callback: bool,
-        complete: bool,
-        work: usize,
-    ) -> SelectedTraceEventLoan {
-        let metrics = self
-            .vm_registries
-            .as_ref()
-            .map(|vm| Arc::clone(&vm.runtime_metrics));
-        let mut event = Some(event);
-        if let Err(error) = self.residents.claim_current_thread() {
-            return Err((error, event));
-        }
-        let mut lease = match self.residents.lease_pid(pid) {
-            Ok(Some(lease)) => lease,
-            Ok(None) => return Ok(event),
-            Err(error) => return Err((error, event)),
-        };
-        let _ = lease.with_active_beam(|scope| {
-            let (task, _, _, mut resident) = scope.into_parts();
-            let Some(crate::task::PendingResidentMaterialization::NameRegistry(pending)) =
-                task.pending_resident_materialization.as_mut()
-            else {
-                return;
-            };
-            use crate::task::PendingResidentNameRegistryTrace as Trace;
-            assert!(matches!(
-                pending.events[index],
-                Some(Trace::CallbackInFlight)
-            ));
-            task.interp
-                .charge_reductions(u32::try_from(work).unwrap_or(u32::MAX));
-            let spent = u64::try_from(work).unwrap_or(u64::MAX);
-            let process = resident.process_mut();
-            process.reductions = process.reductions.saturating_add(spent);
-            if let Some(metrics) = &metrics {
-                metrics.add_reductions(spent);
             }
-            pending.events[index] = Some(if callback && complete {
-                Trace::Completed
-            } else if !callback && complete {
-                Trace::PreparedModuleEvent(event.take().expect("one name event"))
-            } else {
-                Trace::ModuleEvent(event.take().expect("one name event"))
-            });
-            if !callback && complete {
-                pending.next += 1;
-            }
-        });
-        match lease.restore_origin() {
-            Ok(()) => Ok(event),
-            Err(error) => Err((error, event)),
         }
+        Ok(Ok(Progress::Complete { work }))
     }
 
     #[cfg(feature = "beam")]

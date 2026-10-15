@@ -4631,6 +4631,11 @@ revalidation. After mutation, its postlease cursor submits each routed frame
 and waits for the original driver receipt before publishing the next route or
 returning to the caller. Preparation refusal cannot mutate the name or emit
 an old target's event; an accepted frame is neither rebuilt nor replayed.
+A caller terminal retains that committed cohort in its existing cleanup seat
+and advances the same cursor before exit tracing and physical close. A
+completed prefix cannot hide a later unpublished route. Uncommitted name
+operations retain ordinary cancellation; an actual callback incident stops
+later routes without replacing the already selected terminal reason.
 
 Scheduler context trace delivery uses the existing source-free system-event
 FIFO. Prepared profile cohorts retain builtin and module routes in their original

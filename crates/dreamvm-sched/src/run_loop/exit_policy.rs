@@ -625,6 +625,7 @@ impl Scheduler {
         if prepared.requires_containment() {
             return self.finish_contained_prepared_selected_process_immediately(prepared);
         }
+        prepared = self.gate_selected_name_trace_close(prepared)?;
         prepared = self.gate_selected_ets_fixation_close(prepared)?;
         let pid = prepared.pid().clone();
         let preserve_transient_route = prepared.active_completion_preserves_transient_route();
@@ -805,6 +806,7 @@ impl Scheduler {
         &mut self,
         mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
     ) -> Option<(Option<RunResult>, super::PostBeamSlotEffect)> {
+        prepared = self.gate_selected_name_trace_close(prepared)?;
         prepared = self.gate_selected_ets_fixation_close(prepared)?;
         let pid = prepared.pid().clone();
         let preserve_transient_route = prepared.active_completion_preserves_transient_route();
@@ -1010,6 +1012,33 @@ impl Scheduler {
         );
         self.schedule_timer_wake(delay);
         None
+    }
+
+    /// A committed name change publishes its captured cohort before exit tracing.
+    fn gate_selected_name_trace_close(
+        &mut self,
+        mut prepared: crate::process_kernel::PreparedSelectedResidentTerminal,
+    ) -> Option<crate::process_kernel::PreparedSelectedResidentTerminal> {
+        match prepared
+            .advance_committed_name_trace_before_close(&mut self.kernel, &mut self.io.port_table)
+        {
+            Ok(true) => Some(prepared),
+            Err(incident) => {
+                prepared.retain_preclose_panic(Err(incident));
+                Some(prepared)
+            }
+            Ok(false) => {
+                let attempt = prepared.retry_attempt().saturating_add(1);
+                let delay = crate::process_kernel::selected_owner_exit_retry_delay_ms(attempt);
+                self.kernel.park_prepared_selected_owner_exit_retry(
+                    prepared,
+                    attempt,
+                    dreamvm_timer::now_ms().saturating_add(delay),
+                );
+                self.schedule_timer_wake(delay);
+                None
+            }
+        }
     }
 
     /// Admit the late source-free edge before consuming the original close.
