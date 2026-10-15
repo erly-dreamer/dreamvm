@@ -14514,15 +14514,15 @@ impl RegionSetMapValueRef<'_> {
                     limit,
                 });
             }
-            for index in base..pair_count {
+            for entry in descriptor.origins.entries() {
                 let candidate = self
                     .source
-                    .object_field_value(*map, index)
+                    .origin_value(descriptor, *entry.key(), ResidentMapOriginRole::Key)
                     .map_err(map_live_semantic_rejection)?;
                 if key.matches(&candidate) {
                     let value = self
                         .source
-                        .object_field_value(*map, pair_count + index)
+                        .origin_value(descriptor, *entry.value(), ResidentMapOriginRole::Value)
                         .map_err(map_live_semantic_rejection)?;
                     return Ok(Some(read(RegionSetMapValueRef {
                         source: self.source,
@@ -53539,6 +53539,25 @@ impl<'source> SocketMessageSource<'source> {
         })
     }
 
+    fn origin_value(
+        &self,
+        descriptor: &HamtDescriptor,
+        token: ResidentMapOriginToken,
+        role: ResidentMapOriginRole,
+    ) -> Result<SemanticValue<'_, SocketMessageObject<'source>>, PersistentMapRejection> {
+        let qualified = self
+            .live
+            .source
+            .qualify_resident_map_origin(descriptor, token, role, RelocationWordLocation::Root(0))
+            .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
+        self.word_value(
+            qualified
+                .descriptor
+                .child(qualified.offset)
+                .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
+        )
+    }
+
     fn persistent_value(
         &self,
         root: &'source PersistentRoot,
@@ -53653,22 +53672,7 @@ impl<'source> ExactMapKeySemanticSource for SocketMessageSource<'source> {
                     } else {
                         (*entry.value(), ResidentMapOriginRole::Value)
                     };
-                    let qualified = self
-                        .live
-                        .source
-                        .qualify_resident_map_origin(
-                            descriptor,
-                            token,
-                            role,
-                            RelocationWordLocation::Root(0),
-                        )
-                        .map_err(|_| PersistentMapRejection::InvalidFragmentProjection)?;
-                    self.word_value(
-                        qualified
-                            .descriptor
-                            .child(qualified.offset)
-                            .ok_or(PersistentMapRejection::InvalidFragmentProjection)?,
-                    )
+                    self.origin_value(descriptor, token, role)
                 }
             }
             SocketMessageObject::Live(LiveSemanticObject::Resident(object)) => {
@@ -77602,6 +77606,15 @@ mod tests {
     fn lexical_map_fields_read_flat_and_store_children_without_detaching() {
         let domain = Domain::new();
         let name = Atom::known("field");
+        let nested = EtfTerm::Map(
+            (0_u8..40)
+                .map(|key| (EtfTerm::SmallInteger(key), EtfTerm::SmallInteger(key)))
+                .chain([(
+                    EtfTerm::Atom(Atom::known("leaf")),
+                    EtfTerm::SmallInteger(53),
+                )])
+                .collect(),
+        );
         let fields = vec![
             (
                 EtfTerm::Atom(name.clone()),
@@ -77611,6 +77624,7 @@ mod tests {
                         elements: vec![EtfTerm::Binary(b"value".to_vec())],
                         tail: Box::new(EtfTerm::Nil),
                     },
+                    nested,
                 ]),
             ),
             (
@@ -77668,6 +77682,22 @@ mod tests {
                                 .unwrap()
                                 .unwrap();
                             field
+                                .with_tuple_element(2, |nested| {
+                                    assert!(nested.is_map().unwrap());
+                                    assert_eq!(
+                                        nested
+                                            .with_atom_map_value(
+                                                &Atom::known("leaf"),
+                                                64,
+                                                |value| { value.as_small() }
+                                            )
+                                            .unwrap(),
+                                        Some(Some(53))
+                                    );
+                                })
+                                .unwrap()
+                                .unwrap();
+                            field
                                 .with_tuple_element(1, |list| {
                                     list.with_cons(|head, tail| {
                                         assert_eq!(
@@ -77716,13 +77746,37 @@ mod tests {
         let domain = Domain::new();
         let base_name = Atom::known("base");
         let overlay_name = Atom::known("updated");
+        let nested_name = Atom::known("nested");
+        let leaf_name = Atom::known("leaf");
+        let nested_store = Arc::new(
+            PersistentMapStore::from_hamt_pairs_last_wins(
+                domain.vm.clone(),
+                (0..40)
+                    .map(|value| (persistent_small(value), persistent_small(value)))
+                    .chain([(
+                        PersistentRoot::inline(PortableImmediate::atom(leaf_name.clone())),
+                        persistent_small(53),
+                    )])
+                    .collect(),
+            )
+            .unwrap(),
+        );
+        let nested_value = PersistentRoot::from_nested_store_edge(
+            PersistentNestedStoreEdge::from_shared(nested_store),
+        );
         let base = Arc::new(
             PersistentMapStore::from_hamt_pairs_last_wins(
                 domain.vm.clone(),
-                vec![(
-                    PersistentRoot::inline(PortableImmediate::atom(base_name.clone())),
-                    persistent_small(41),
-                )],
+                vec![
+                    (
+                        PersistentRoot::inline(PortableImmediate::atom(base_name.clone())),
+                        persistent_small(41),
+                    ),
+                    (
+                        PersistentRoot::inline(PortableImmediate::atom(nested_name.clone())),
+                        nested_value,
+                    ),
+                ],
             )
             .unwrap(),
         );
@@ -77767,6 +77821,16 @@ mod tests {
                             .unwrap(),
                         Some(Some(41))
                     );
+                    map.with_atom_map_value(&nested_name, 2, |nested| {
+                        assert_eq!(
+                            nested
+                                .with_atom_map_value(&leaf_name, 2, |value| value.as_small())
+                                .unwrap(),
+                            Some(Some(53))
+                        );
+                    })
+                    .unwrap()
+                    .unwrap();
                     assert_eq!(
                         map.with_atom_map_value(&overlay_name, 2, |value| {
                             assert!(!value.is_nil());
