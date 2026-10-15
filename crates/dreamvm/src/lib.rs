@@ -2702,11 +2702,19 @@ mod tests {
     }
 
     #[test]
-    fn merged_table_resolves_lists_reverse() {
+    fn merged_table_preserves_lists_wrappers_and_reverse_primitive() {
         let table = build_bif_table();
         assert!(
-            table.lookup("lists", "reverse", 1).is_some(),
-            "lists:reverse/1 must resolve in the merged BIF table"
+            table.lookup("lists", "reverse", 2).is_some(),
+            "lists:reverse/2 retains its canonical native provider"
+        );
+        assert!(
+            table.lookup("lists", "reverse", 1).is_none(),
+            "lists:reverse/1 enters the loaded OTP wrapper"
+        );
+        assert!(
+            table.lookup("lists", "suffix", 2).is_none(),
+            "lists:suffix/2 enters the loaded OTP wrapper"
         );
     }
 
