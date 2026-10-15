@@ -48594,7 +48594,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 };
 
                 let mut clock_retirement = None;
-                let clock_registry = self.context.state.clock_monitor_registry();
+                let clock_registry;
                 let clock_relationship = prepared_publication
                     .as_ref()
                     .and_then(|publication| publication.effect.relationship.as_ref());
@@ -48605,7 +48605,10 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     })
                     | Some(PreparedSelectedProcessBifRelationship::TimeOffsetDemonitor {
                         ..
-                    }) => Some(clock_registry.lock()),
+                    }) => {
+                        clock_registry = self.context.state.clock_monitor_registry();
+                        Some(clock_registry.lock())
+                    }
                     _ => None,
                 };
                 if let Some(cohort) = &mut clock_cohort {
