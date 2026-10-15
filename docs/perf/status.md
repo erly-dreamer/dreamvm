@@ -38,15 +38,19 @@ interpreter controls, input identity, local wins, and qualification limits.
 
 ## Integrated delivery screen
 
-The [integrated delivery screen](runs/runtime-delivery-screen-2026-10-14.md)
+The [latest integration screen](runs/caller-native-basket-screen-2026-10-15.md)
 refreshes the retained subset with frozen current and historical executables.
 All outputs agree, but every row still misses historical default performance.
 It is one round without noise qualification, so it prioritizes work rather
-than certifying recovery or small gains. Its source precedes the subsequent
-upstream performance rebase. ETF roundtrip in that screen takes 15.86 perf
-task-clock seconds versus 0.71 historically; its sampled source preparation
-motivates a compound-comparison investigation. The earlier spike table above
-remains evidence for its own frozen source.
+than certifying recovery or small gains. ETF roundtrip takes 13.55 scheduled
+task-clock seconds versus 0.71 historically on that source. Its current
+profile directs further semantic and encoding work without assigning an
+isolated cost to generic helper names. The checked-multiplication extension
+and native refusal repair follow that capture and are not measured there.
+
+The [earlier delivery screen](runs/runtime-delivery-screen-2026-10-14.md)
+precedes the upstream performance rebase. It and the spike table above remain
+evidence for their own frozen sources, rather than current-tip ratios.
 
 The later [Fibonacci attribution and CLI follow-up](runs/native-fib-attribution-2026-10-14.md)
 use separate frozen products after that rebase. The prepared scheduler run
