@@ -248,3 +248,33 @@ fn fixed_work() {
         DOWN_CALLS.load(Ordering::Relaxed)
     );
 }
+
+#[test]
+fn final_drop_removes_the_monitor_before_target_exit() {
+    let vm = VmIdentityDomain::new();
+    let domain = Arc::new(NativeResourceDomain::new());
+    let _scheduler = domain.attach_scheduler(true, Arc::new(tokio::sync::Notify::new()));
+    let live = Arc::new(LivePid {
+        pid: vm.mint_pid(17, 0).unwrap(),
+        alive: AtomicBool::new(true),
+        domain: Mutex::new(None),
+    });
+    domain.bind_process_liveness(
+        LocalPidDomain::from_vm_domain(vm.clone()),
+        Arc::clone(&live),
+    );
+    let set = registration_set(&domain);
+    let resource = NativeResourceArc::new(
+        Monitored(17),
+        set.lease_for::<Monitored>().unwrap(),
+        vm.mint_ref([1, 0, 0]).unwrap(),
+    )
+    .unwrap();
+    let key = NativeResourceAllocationKey::from_lease(&resource.allocation);
+    let monitor = resource.monitor_process(&live.pid).unwrap();
+    drop(resource);
+    // A later exit silently discards dead Weak entries too. Check removal now,
+    // while the target is still alive, rather than inferring it from callbacks.
+    assert!(live.alive.load(Ordering::Acquire));
+    assert!(!domain.demonitor_process(key, monitor, None));
+}
