@@ -54,6 +54,16 @@ Original I/O requestors differ from the persistent socket controller. Supplement
 rows give each worker its own distinct real published controller and create its
 original socket with that PID at birth; no owner field or identity is forged.
 
+The maintained workload is `cargo bench -p dreamvm-sched --bench socket_exit
+--no-run --features socket-exit-consumer-bench`; the historical candidate adds
+`dreamvm-bif-inet/socket-exit-associations` at its frozen experiment source.
+Unrelated zero/one-socket controls and zero-socket four-home work perform 8192
+exits; 64-socket unrelated/requestor/populated/stale controls perform 1024;
+both 4096-socket exit controls perform 128. Original and supplementary I/O rows
+complete 8192 datagrams total, divided evenly among workers. Controller cleanup
+performs 256 socket/controller birth-and-close rounds. These are fixed work
+counts rather than timing-selected totals.
+
 Medians below are baseline → candidate. Instructions/cycles are millions; CPU
 is milliseconds. Parentheses are the candidate delta against its matched
 baseline. Supplement rows are explicitly from the second source campaign.
