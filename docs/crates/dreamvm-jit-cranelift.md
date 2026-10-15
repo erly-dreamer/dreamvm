@@ -2307,6 +2307,19 @@ spare carrying an executable retirement hook. Further admission-fault and
 resource-bound qualification and measured complete-consumer performance remain
 required before product activation.
 
+The ordinary-factory control submits repeated transactions through the public
+runtime factory and its original cold worker. It requires actual source-bound
+native returns and matching operation receipts, rather than treating a prebuilt
+artifact as runtime readiness. The owning `native_transaction` example uses
+that same factory and fixture without test instrumentation. Its reported
+interval excludes Rust setup, activation, argument admission and warmup; the
+BEAM repeat entry includes one server start and stop around the requested
+transactions. Outer process counters also include all setup and warmup. The
+unchanged retained counter callback still refuses its initial multi-clause
+selector, so its CLI workload is a regression control until that complete
+source branch is admitted.
+
+
 ### Scoped product admission identity
 
 The original bounded native directory admits each prepared scoped term product

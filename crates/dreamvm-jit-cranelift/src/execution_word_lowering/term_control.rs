@@ -782,6 +782,46 @@ mod tests {
     }
 
     #[test]
+    fn retained_counter_clause_selection_remains_an_explicit_refusal() {
+        let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes("g1_counter"))
+            .expect("unchanged retained counter");
+        let mut bifs = BifTable::new();
+        bifs.extend_process_bif_resolver();
+        let module = lower(&representation, &bifs).unwrap();
+        let function = module
+            .functions
+            .iter()
+            .find(|function| {
+                function.arity == 3
+                    && module
+                        .atom(function.name)
+                        .is_some_and(|name| name.as_str() == "handle_call")
+            })
+            .unwrap();
+        let entry = *module.label_offsets.get(&function.entry).unwrap();
+        assert!(matches!(
+            module
+                .instructions
+                .iter()
+                .skip(entry)
+                .find(|instruction| !matches!(
+                    instruction,
+                    dreamvm_ir::Instruction::Label { .. }
+                        | dreamvm_ir::Instruction::Line { .. }
+                        | dreamvm_ir::Instruction::DebugLine { .. }
+                )),
+            Some(dreamvm_ir::Instruction::SelectVal { .. })
+        ));
+        // This actual callback needs a source-bound multi-clause selection.
+        // Its existing arithmetic and reply suffix does not justify admitting
+        // an unqualified branch before those effects.
+        assert!(matches!(
+            prepare_term_control_plan(&module, function),
+            Err(TermControlRejection::Unsupported)
+        ));
+    }
+
+    #[test]
     fn actual_gen_server_transaction_retains_its_complete_source_plan() {
         let representation = parse_beam(dreamvm_test_fixtures::fixture_bytes(
             "native_gen_server_transaction",

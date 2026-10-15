@@ -6,7 +6,7 @@
 -export([load_and_run/2, load_and_run_traced/2, load_and_run_resource/2,
          load_and_run_killed/2, load_and_run_limited/2, load_and_run_reloaded/3,
          load_and_run_trace_takeover/2,
-         run/1, start_link/0]).
+         run/1, start_link/0, repeat/2, load_and_repeat/3]).
 -export([init/1, handle_call/3, handle_cast/2, handle_info/2, terminate/2]).
 
 load_and_run(Wrapper, Payload) ->
@@ -80,6 +80,33 @@ run_killed(Payload, HeapLimit) ->
     receive {'DOWN', Ref, process, Client, normal} -> ok end,
     true = process_flag(trap_exit, OldTrap),
     {killed, Payload}.
+
+load_and_repeat(Wrapper, Payload, Count) ->
+    load_wrapper(Wrapper),
+    repeat(Payload, Count).
+
+repeat(Payload, Count) ->
+    {ok, Server} = start_link(),
+    repeat_on(Server, Payload, 0, Count),
+    {messages, []} = process_info(Server, messages),
+    ok = gen_server:stop(Server),
+    Count.
+
+repeat_on(_Server, _Payload, Count, Count) -> ok;
+repeat_on(Server, Payload, Previous, Count) ->
+    Observer = self(),
+    Client = spawn(fun() ->
+        Result = gen_server:call(Server, {transact, Observer, Payload}, infinity),
+        Observer ! {transaction_result, self(), Result}
+    end),
+    receive {transaction_waiting, Server} -> ok end,
+    wait_for_receive(Server, erlang:monotonic_time(millisecond) + 5000),
+    Server ! {transaction_continue, Payload, 0},
+    Next = Previous + 1,
+    receive
+        {transaction_result, Client, {Server, Previous, Next, Payload}} -> ok
+    end,
+    repeat_on(Server, Payload, Next, Count).
 
 load_wrapper(Wrapper) ->
     {module, linked_rustler_probe} = code:load_binary(

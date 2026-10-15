@@ -4902,7 +4902,10 @@ mod tests {
             (true, "load_and_run_limited"),
             (false, "load_and_run_reloaded"),
             (true, "load_and_run_reloaded"),
+            (false, "load_and_repeat"),
+            (true, "load_and_repeat"),
         ] {
+            let ordinary = function_name == "load_and_repeat";
             let expected = dreamvm_native_code::RuntimeIdentity {
                 otp_release: dreamvm_interp::pinned_otp_version().to_owned(),
                 runtime_profile: "minimal".to_owned(),
@@ -4926,7 +4929,12 @@ mod tests {
             vm.configure_code_path(dreamvm_code_server::CodePath::from_dirs(
                 otp.ebin_dirs().unwrap(),
             ));
-            if native {
+            if native && ordinary {
+                vm.configure_native_code_service(
+                    input,
+                    crate::runtime_native_code_service_factory(),
+                );
+            } else if native {
                 vm.configure_native_code_service(
                     input,
                     dreamvm_sched::SelectedNativeServiceFactory::new(TransactionFactory {
@@ -4948,8 +4956,8 @@ mod tests {
                 .expect("actual original scheduler");
             assert_eq!(
                 builds.load(std::sync::atomic::Ordering::Relaxed),
-                usize::from(native),
-                "only the native control assembles a selected service"
+                usize::from(native && !ordinary),
+                "only the prebuilt control assembles through its custom factory"
             );
             let activated = scheduler
                 .activate_portable_module(Arc::clone(&module))
@@ -4990,6 +4998,9 @@ mod tests {
                     ),
                 );
             }
+            if ordinary {
+                arguments.push(erly_etf::Term::SmallInteger(32));
+            }
             let invocation = scheduler
                 .prepare_selected_direct_entry(function, &arguments)
                 .expect("actual original argument import");
@@ -5009,7 +5020,9 @@ mod tests {
             });
             let externally_killed = function_name == "load_and_run_killed";
             let killed = externally_killed || limited;
-            let expected = if killed {
+            let expected = if ordinary {
+                erly_etf::Term::SmallInteger(32)
+            } else if killed {
                 erly_etf::Term::Tuple(vec![erly_etf::Term::Atom(Atom::known("killed")), payload])
             } else {
                 erly_etf::Term::Tuple(vec![
@@ -5033,6 +5046,16 @@ mod tests {
                 calls.term_calls > 0,
                 "{function_name}: actual callback enters native: {calls:?}"
             );
+            if ordinary {
+                assert!(
+                    calls.term_returns > 0,
+                    "ordinary cold worker reaches native return"
+                );
+                assert_eq!(effects.call_ext_opcode_debits, 4 * calls.term_returns);
+                assert_eq!(effects.sends, 2 * calls.term_returns);
+                assert_eq!(effects.removed_messages, 2 * calls.term_returns);
+                continue;
+            }
             assert_eq!(
                 calls.term_returns,
                 u64::from(!killed && !reloaded && !trace_takeover),
