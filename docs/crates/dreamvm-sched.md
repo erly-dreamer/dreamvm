@@ -6779,3 +6779,19 @@ and rearming therefore cannot replenish the trusted effect lane before resident
 service runs. The receipt has no registered user waker and is retired outside
 the endpoint mutex. Per-driver observations now describe a selected host service
 slice, not a scan of all admitted hosts.
+
+## Resource cleanup without an entered runtime
+
+The direct live-resource consumer opens classic TCP, UDP and an OS port with
+its admitting runtime entered, then observes the original BEAM owner parked
+after its completed readiness send. Owner exit and scheduler destruction run
+after the enter guard is dropped while that runtime stays alive. Original PID
+and connected-owner metadata, TCP EOF, TCP/UDP rebind and OS-child command EOF
+qualify separate logical and physical close boundaries. The original canonical
+Port requests, close receipts, trace source and first incident remain their
+owners; close-only paths do not require a newly entered Tokio handle.
+
+An in-flight passive socket notice during owner exit still needs a separate
+terminal qualification control. It can currently reach an active-BEAM borrow
+while the original resident is already closing. Parked cleanup does not close
+that distinct source-retirement contract, or TLS close_notify qualification.

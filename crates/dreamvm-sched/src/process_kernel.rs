@@ -28583,18 +28583,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             dreamvm_port::ResidentPortBang::Close { connected } => {
-                let handle = match tokio::runtime::Handle::try_current() {
-                    Ok(handle) => handle,
-                    Err(_) => {
-                        drop((ordinary, seq_trace, command_data, return_message));
-                        let failure = task
-                            .interp
-                            .abort_selected_send(&request)
-                            .err()
-                            .unwrap_or(Failure::Publication);
-                        return RunningResidentSendSettlement::Fatal(failure);
-                    }
-                };
                 let prepared = match port_table.prepare_port_bang_close(&port, &connected) {
                     Ok(Some(prepared)) => prepared,
                     Ok(None) => {
@@ -28662,7 +28650,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     return RunningResidentSendSettlement::Fatal(failure);
                 }
                 let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-                let (closed, profiled) = prepared.commit(&handle, &normal);
+                let (closed, profiled) = prepared.commit(&normal);
                 let _ = self.services.unregister_port(&port);
                 let (_closed_port, _owner, port_data) = closed.into_parts();
                 if port_data.is_some() {
@@ -52101,7 +52089,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 }
             }
             ResidentPortCallRecipe::Close { target } => {
-                let handle = handle.ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 let port = match target {
                     dreamvm_interp::ResidentPortTarget::Port(port) => port,
                     dreamvm_interp::ResidentPortTarget::Registered(name) => {
@@ -52117,7 +52104,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     task,
                     heap_scope,
                     port_table,
-                    handle,
                     request,
                     port,
                     dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
@@ -52313,7 +52299,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                 port,
                 reason_argument: _,
             } => {
-                let handle = handle.ok_or(ResidentStatelessBifFailure::Dispatch)?;
                 let reason = task
                     .interp
                     .take_direct_port_source(pending_request.as_ref())?
@@ -52426,7 +52411,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
                     }
                 };
                 task.interp.finish_direct_port_return_word(armed, word);
-                let committed = prepared.commit(handle);
+                let committed = prepared.commit();
                 let profiled = committed.profile_captured();
                 let _ = self.services.unregister_port(&port);
                 for delivery in delivery {
@@ -52980,7 +52965,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
 
     /// Finish a direct process-BIF port exit using the canonical borrowed close.
     ///
-    /// Prevalidate the runtime handle, exact Boolean terminal, link delivery,
+    /// Prevalidate the exact Boolean terminal, link delivery,
     /// and containment before publishing the return and closing the port.
     /// The close receipt borrows the sole table until its allocation-free commit.
     fn settle_running_selected_direct_port_exit(
@@ -52995,17 +52980,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
     {
         use dreamvm_interp::ResidentStatelessBifFailure;
 
-        let handle = match tokio::runtime::Handle::try_current() {
-            Ok(handle) => handle,
-            Err(_) => {
-                if let Err(payload) =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(reason)))
-                {
-                    crate::host_attachment::retire_panic_contained(payload);
-                }
-                return Err(ResidentStatelessBifFailure::Dispatch);
-            }
-        };
         let admission = (|| {
             let atom = self
                 .context
@@ -53112,7 +53086,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
             return Err(failure);
         }
-        let committed = prepared.commit(&handle);
+        let committed = prepared.commit();
         let profiled = committed.profile_captured();
         let _ = self.services.unregister_port(&port);
         for delivery in delivery {
@@ -53605,7 +53579,6 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
         task: &mut crate::Task<crate::LatencyPolicy>,
         heap_scope: &mut dreamvm_gc::ProcessTermScope<'_>,
         port_table: &mut dreamvm_port::PortTable,
-        handle: &tokio::runtime::Handle,
         request: dreamvm_interp::ResidentPortSettlementRequest,
         port: dreamvm_term::Port,
         reason: dreamvm_term::OwnedTerm,
@@ -53727,7 +53700,7 @@ impl<'scope> ActiveBeamKernelResidentScope<'scope> {
             }
         };
         task.interp.finish_direct_port_return_word(armed, word);
-        let committed = prepared.commit(handle);
+        let committed = prepared.commit();
         let profiled = committed.profile_captured();
         let _ = self.services.unregister_port(&port);
         for delivery in delivery {
@@ -60699,15 +60672,8 @@ enum SelectedPortCloseSources {
         dreamvm_port::SelectedPortDelivery,
         dreamvm_port::SelectedPortRetirement,
     ),
-    Exit(
-        dreamvm_port::SelectedCommittedPortExit,
-        tokio::runtime::Handle,
-    ),
-    Bang(
-        dreamvm_port::SelectedClosedPort,
-        OwnedTerm,
-        tokio::runtime::Handle,
-    ),
+    Exit(dreamvm_port::SelectedCommittedPortExit),
+    Bang(dreamvm_port::SelectedClosedPort, OwnedTerm),
 }
 
 #[cfg(feature = "beam")]
@@ -61167,21 +61133,18 @@ impl PreparedSelectedPortCloseTrace {
     pub(crate) fn retain_committed_close(
         &mut self,
         committed: dreamvm_port::SelectedCommittedPortExit,
-        handle: tokio::runtime::Handle,
     ) {
         assert!(self.storage[0].close_sources.is_none());
-        self.storage[0].close_sources = Some(SelectedPortCloseSources::Exit(committed, handle));
+        self.storage[0].close_sources = Some(SelectedPortCloseSources::Exit(committed));
     }
 
     pub(crate) fn retain_bang_close(
         &mut self,
         closed: dreamvm_port::SelectedClosedPort,
         reason: OwnedTerm,
-        handle: tokio::runtime::Handle,
     ) {
         assert!(self.storage[0].close_sources.is_none());
-        self.storage[0].close_sources =
-            Some(SelectedPortCloseSources::Bang(closed, reason, handle));
+        self.storage[0].close_sources = Some(SelectedPortCloseSources::Bang(closed, reason));
     }
 
     fn finish_close_sources(&mut self) -> std::thread::Result<()> {
@@ -61194,8 +61157,8 @@ impl PreparedSelectedPortCloseTrace {
                 retain_first_panic(sources.retire(), &mut first);
                 retain_first_panic(delivery.retire(), &mut first);
             }
-            SelectedPortCloseSources::Exit(mut committed, handle) => {
-                committed.finish_close_callbacks(&handle);
+            SelectedPortCloseSources::Exit(mut committed) => {
+                committed.finish_close_callbacks();
                 let (mut closed, reason, replaced_reason) = committed.into_parts();
                 self.retain_closing_name_route(&mut closed);
                 retain_first_panic(closed.retire_port_data(), &mut first);
@@ -61210,8 +61173,8 @@ impl PreparedSelectedPortCloseTrace {
                     &mut first,
                 );
             }
-            SelectedPortCloseSources::Bang(mut closed, reason, handle) => {
-                let _ = closed.finish_close_callbacks(&handle, &reason);
+            SelectedPortCloseSources::Bang(mut closed, reason) => {
+                let _ = closed.finish_close_callbacks(&reason);
                 self.retain_closing_name_route(&mut closed);
                 retain_first_panic(closed.retire_port_data(), &mut first);
                 retain_first_panic(

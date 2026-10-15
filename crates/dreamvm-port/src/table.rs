@@ -3418,12 +3418,10 @@ impl SelectedPortShutdown {
 impl SelectedClosedPort {
     /// Attempt each accepted close callback once, after registry guards end.
     /// Incidents remain in this original result for independent retirement.
+    /// OS descriptor work uses the runtime captured when that port opened;
+    /// classic backing closes synchronously. No entered runtime is required.
     #[doc(hidden)]
-    pub fn finish_close_callbacks(
-        &mut self,
-        handle: &tokio::runtime::Handle,
-        reason: &OwnedTerm,
-    ) -> bool {
+    pub fn finish_close_callbacks(&mut self, reason: &OwnedTerm) -> bool {
         if !std::mem::take(&mut self.callbacks_pending) {
             return self
                 .observer_activity
@@ -3460,8 +3458,10 @@ impl SelectedClosedPort {
             .err();
         }
         if let Some(mut port) = self.deferred_os_port.take() {
-            self.close_incident =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| port.close(handle))).err();
+            self.close_incident = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                port.close_on_admitting_runtime()
+            }))
+            .err();
             if let Err(incident) =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(port)))
             {
@@ -3688,24 +3688,16 @@ impl PreparedPortClose<'_> {
     /// and commit. No caller can remove the port, add a monitor, or consume the
     /// reserved pending-DOWN capacity while it prepares the owner route.
     #[doc(hidden)]
-    pub fn commit(
-        self,
-        handle: &tokio::runtime::Handle,
-        reason: &OwnedTerm,
-    ) -> (SelectedClosedPort, bool) {
-        let mut closed = self.commit_canonical(handle, reason);
-        let captured = closed.finish_close_callbacks(handle, reason);
+    pub fn commit(self, reason: &OwnedTerm) -> (SelectedClosedPort, bool) {
+        let mut closed = self.commit_canonical(reason);
+        let captured = closed.finish_close_callbacks(reason);
         (closed, captured)
     }
 
     /// Withdraw canonical membership and queue the admitted DOWN cohort only.
     /// The returned source must finish callbacks after registry guards end.
     #[doc(hidden)]
-    pub fn commit_canonical(
-        self,
-        handle: &tokio::runtime::Handle,
-        reason: &OwnedTerm,
-    ) -> SelectedClosedPort {
+    pub fn commit_canonical(self, reason: &OwnedTerm) -> SelectedClosedPort {
         let Self {
             table,
             port,
@@ -3715,8 +3707,7 @@ impl PreparedPortClose<'_> {
             profile_activity,
             accept_sources,
         } = self;
-        let mut closed =
-            table.commit_prepared_port_close(port, owner, handle, reason, accept_sources);
+        let mut closed = table.commit_prepared_port_close(port, owner, reason, accept_sources);
         closed.observer_activity = Some(profile_activity);
         closed.callbacks_pending = true;
         if deliver_closed {
@@ -7949,14 +7940,15 @@ impl PortTable {
     ///
     /// The caller retires `SelectedClosedPort::into_parts().2` only after the
     /// port-table borrow and every destination publication authority have been
-    /// restored.
+    /// restored. OS descriptor work uses its original admitting runtime, which
+    /// must remain alive through scheduler teardown; no runtime enter guard is
+    /// required on this thread.
     #[doc(hidden)]
     pub fn close_port(
         &mut self,
         port: &DreamPort,
-        handle: &tokio::runtime::Handle,
     ) -> Result<Option<SelectedClosedPort>, PortIdentityError> {
-        self.close_port_with_owned_reason(port, handle, &normal_owned_down_reason())
+        self.close_port_with_owned_reason(port, &normal_owned_down_reason())
     }
 
     /// Close a selected port while retaining one immutable monitor reason.
@@ -7971,13 +7963,12 @@ impl PortTable {
     pub fn close_port_with_owned_reason(
         &mut self,
         port: &DreamPort,
-        handle: &tokio::runtime::Handle,
         reason: &OwnedTerm,
     ) -> Result<Option<SelectedClosedPort>, PortIdentityError> {
         let Some(prepared) = self.prepare_port_close(port)? else {
             return Ok(None);
         };
-        Ok(Some(prepared.commit(handle, reason).0))
+        Ok(Some(prepared.commit(reason).0))
     }
 
     /// Consume one selected allocation-complete close authority.
@@ -7991,7 +7982,6 @@ impl PortTable {
         &mut self,
         port_identity: DreamPort,
         prepared_owner: DreamPid,
-        _handle: &tokio::runtime::Handle,
         reason: &OwnedTerm,
         mut accept_sources: Vec<ClassicAsyncAcceptState>,
     ) -> SelectedClosedPort {
@@ -9822,7 +9812,7 @@ mod tests {
                 )
                 .expect("local identities")
         );
-        let _ = table.close_port(&port_id, &handle);
+        let _ = table.close_port(&port_id);
     }
 
     #[test]
@@ -9897,7 +9887,7 @@ mod tests {
             .prepare_trace_monitor_down_retention(&port)
             .expect("original close suffix storage");
         let checkpoint = table.monitor_down_checkpoint();
-        table.close_port(&port, &handle).expect("local port");
+        table.close_port(&port).expect("local port");
         table.withdraw_trace_monitor_down_suffix(checkpoint, &mut retained);
         retained.fence_owner_exit(&receipt);
         assert_eq!(
@@ -10085,7 +10075,7 @@ mod tests {
         assert!(table.pending_port_deliveries.is_empty());
 
         let closed = table
-            .close_port(&port, &handle)
+            .close_port(&port)
             .expect("local port")
             .expect("ram-file port remains live");
         drop(closed);
@@ -10120,7 +10110,7 @@ mod tests {
             table.fail_next_monitor_down_reservation = true;
 
             let error = match kind {
-                CloseKind::Explicit => match table.close_port(&port, &handle) {
+                CloseKind::Explicit => match table.close_port(&port) {
                     Err(error) => error,
                     Ok(_) => panic!("explicit close mutated despite reserve failure"),
                 },
@@ -10488,7 +10478,7 @@ mod tests {
         assert!(take_test_busy_suspends(&mut table).is_empty());
 
         table
-            .close_port(&port, &handle)
+            .close_port(&port)
             .expect("selected port close")
             .expect("selected port remains live")
             .retire_port_data()
@@ -10541,7 +10531,7 @@ mod tests {
             "the child-input write is not accepted before monitor storage exists"
         );
         table
-            .close_port(&port, &handle)
+            .close_port(&port)
             .expect("selected port close")
             .expect("selected port remains live")
             .retire_port_data()
@@ -10617,7 +10607,7 @@ mod tests {
         );
 
         table
-            .close_port(&port, &handle)
+            .close_port(&port)
             .expect("selected port close")
             .expect("selected port remains live")
             .retire_port_data()
@@ -10642,7 +10632,7 @@ mod tests {
             Err(crate::ResidentPortCommandError::Notsup)
         ));
         table
-            .close_port(&port, &handle)
+            .close_port(&port)
             .expect("selected port close")
             .expect("selected port remains live")
             .retire_port_data()
@@ -10698,7 +10688,7 @@ mod tests {
             0
         );
         table
-            .close_port(&port, &local_handle())
+            .close_port(&port)
             .expect("selected RAM-file close")
             .expect("selected RAM-file remains live")
             .retire_port_data()
@@ -10753,7 +10743,7 @@ mod tests {
         }
 
         table
-            .close_port(&port, &handle)
+            .close_port(&port)
             .expect("selected port close")
             .expect("selected port remains live")
             .retire_port_data()
@@ -10781,7 +10771,7 @@ mod tests {
             .commit();
         assert!(!table.owner_linked(&port).expect("selected port identity"));
         table
-            .close_port(&port, &local_handle())
+            .close_port(&port)
             .expect("selected port close")
             .expect("selected port remains live")
             .retire_port_data()
@@ -11034,7 +11024,7 @@ mod tests {
         assert!(info.parallelism);
         assert_eq!(live_on_sibling.selected_port_parallelism(key), Some(true));
         let closed = table
-            .close_port(&port, &local_handle())
+            .close_port(&port)
             .expect("selected port close")
             .expect("live selected port");
         assert!(!live_on_sibling.selected_port_is_live(key));
@@ -11666,7 +11656,7 @@ mod tests {
         }
 
         let closed = table
-            .close_port(&port, &local_handle())
+            .close_port(&port)
             .expect("local port")
             .expect("live port");
         closed.retire_port_data().expect("empty port data retires");
@@ -11812,7 +11802,7 @@ mod tests {
             .prepare_port_close(&failing_port)
             .unwrap()
             .unwrap()
-            .commit_canonical(&handle, &normal);
+            .commit_canonical(&normal);
         assert_eq!(table.is_port_open(&failing_port), Ok(false));
         assert_eq!(wakes.load(Ordering::SeqCst), 0);
         assert_eq!(live_observers.load(Ordering::SeqCst), 0);
@@ -11825,14 +11815,14 @@ mod tests {
                 .closed
         );
         drop(guard);
-        assert!(closed.finish_close_callbacks(&handle, &normal));
+        assert!(closed.finish_close_callbacks(&normal));
         assert!(closed.deferred_os_port.is_none());
         assert_eq!(
             live_observers.load(Ordering::SeqCst),
             1,
             "observer panic cannot skip the physical callback"
         );
-        assert!(closed.finish_close_callbacks(&handle, &normal));
+        assert!(closed.finish_close_callbacks(&normal));
         assert_eq!(
             wakes.load(Ordering::SeqCst),
             1,
@@ -11940,7 +11930,7 @@ mod tests {
         assert!(admitted.commit_next(&mut table).is_some());
         assert_eq!(admitted.commit_next(&mut table), None);
         let closed = table
-            .close_port(&port, &local_handle())
+            .close_port(&port)
             .expect("local selected close")
             .expect("live selected tracer");
         let (closed_port, closed_owner, data) = closed.into_parts();
@@ -12223,7 +12213,7 @@ mod tests {
 
         for port in [os, ram, ip] {
             table
-                .close_port(&port, &handle)
+                .close_port(&port)
                 .expect("local trace sink")
                 .expect("live trace sink")
                 .retire_port_data()
@@ -12303,7 +12293,7 @@ mod tests {
         );
 
         let closed = table
-            .close_port(&port, &local_handle())
+            .close_port(&port)
             .expect("local port")
             .expect("live port");
         let (closed_port, _owner, port_data) = closed.into_parts();
@@ -12378,7 +12368,7 @@ mod tests {
             "unrequested monitor identities are not copied"
         );
 
-        drop(table.close_port(&port, &handle));
+        drop(table.close_port(&port));
     }
 
     /// `demonitor(Ref, [flush])` must reach a DOWN that has already left the
@@ -12405,7 +12395,7 @@ mod tests {
                 },
             )
             .expect("local identities");
-        let _ = table.close_port(&p, &handle);
+        let _ = table.close_port(&p);
 
         // The monitor set is already empty, so the live-monitor teardown is a
         // no-op -- only the pending-queue sweep can catch this DOWN.
@@ -12454,7 +12444,7 @@ mod tests {
         }
         let reason = OwnedTerm::portable_atom(erly_symbols::Atom::known("boom"));
         table
-            .close_port_with_owned_reason(&port, &handle, &reason)
+            .close_port_with_owned_reason(&port, &reason)
             .expect("local selected port")
             .expect("live selected port")
             .retire_port_data()
@@ -12590,7 +12580,7 @@ mod tests {
             .expect("open_port");
         assert_eq!(table.len(), 1);
 
-        let result = table.close_port(&port_id, &handle);
+        let result = table.close_port(&port_id);
         let result = result.expect("local port");
         assert!(result.is_some(), "close_port must return Some");
 
@@ -12612,7 +12602,7 @@ mod tests {
             .identity_domain()
             .mint_port(9999)
             .expect("valid test port");
-        let result = table.close_port(&unknown, &handle).expect("local port");
+        let result = table.close_port(&unknown).expect("local port");
         assert!(result.is_none());
     }
 
@@ -12702,7 +12692,7 @@ mod tests {
             "rejected monitor removals must not mutate the monitor set"
         );
 
-        let _ = table.close_port(&port, &handle);
+        let _ = table.close_port(&port);
     }
 
     /// `port_snapshot` captures the crash-dump fields for a real spawn port and
@@ -12751,7 +12741,7 @@ mod tests {
         assert_eq!(ram.output_bytes, None);
         assert_eq!(ram.queue_bytes, None);
 
-        let _ = table.close_port(&spawn_id, &handle);
+        let _ = table.close_port(&spawn_id);
     }
 
     #[test]
@@ -12799,7 +12789,7 @@ mod tests {
             "/bin/echo must deliver at least one Data message"
         );
 
-        let _ = table.close_port(&port_id, &handle);
+        let _ = table.close_port(&port_id);
     }
 
     #[test]
@@ -12851,7 +12841,7 @@ mod tests {
         assert!(ids.contains(&p1), "port_ids must include port 1 ID");
         assert!(ids.contains(&p2), "port_ids must include port 2 ID");
 
-        let _ = table.close_port(&p1, &handle);
+        let _ = table.close_port(&p1);
         assert_eq!(
             table.port_ids().count(),
             1,

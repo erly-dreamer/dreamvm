@@ -4290,9 +4290,6 @@ impl Scheduler {
         };
         use dreamvm_port::{ResidentPortCall, ResidentPortCallError, ResidentPortSettlementPlan};
 
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            return Err(call);
-        };
         let (port, reason, is_close) = match call {
             ResidentPortCall::Close { port } => {
                 (port, OwnedTerm::portable_atom(Atom::known("normal")), true)
@@ -4398,7 +4395,7 @@ impl Scheduler {
         };
         let domain = prepared.trace_source().0.identity_domain().clone();
         let down_checkpoint = prepared.trace_source().0.monitor_down_checkpoint();
-        let mut committed = prepared.commit_canonical(&handle);
+        let mut committed = prepared.commit_canonical();
         if let Some(trace) = &mut trace {
             trace.commit_retirement(&mut sessions, &domain);
         }
@@ -4411,10 +4408,10 @@ impl Scheduler {
             );
         }
         if let Some(source) = trace.as_mut() {
-            source.retain_committed_close(committed, handle);
+            source.retain_committed_close(committed);
             return Ok((terminal(), None, trace));
         }
-        committed.finish_close_callbacks(&handle);
+        committed.finish_close_callbacks();
         let (closed, reason, replaced_reason) = committed.into_parts();
 
         let mut first = None;
@@ -5752,13 +5749,6 @@ impl Scheduler {
                 executed
             }
             Bang::Close { connected } => {
-                let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                    return Err(Call::Bang {
-                        operation: Bang::Close { connected },
-                        data,
-                        policy,
-                    });
-                };
                 let mut prepared =
                     match self.io.port_table.prepare_port_bang_close(port, &connected) {
                         Ok(Some(prepared)) => prepared,
@@ -5896,7 +5886,7 @@ impl Scheduler {
                     trace.retain_closed_delivery(prepared.defer_closed_delivery());
                 }
                 let checkpoint = prepared.table_for_traces().monitor_down_checkpoint();
-                let mut closed = prepared.commit_canonical(&handle, &normal);
+                let mut closed = prepared.commit_canonical(&normal);
                 if let Some(trace) = &mut trace {
                     trace.commit_retirement(&mut sessions, &domain);
                 }
@@ -5909,12 +5899,12 @@ impl Scheduler {
                     );
                 }
                 if let Some(source) = trace.as_mut() {
-                    source.retain_bang_close(closed, normal, handle);
+                    source.retain_bang_close(closed, normal);
                     let incident =
                         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(data))).err();
                     return Ok((terminal(), incident, trace));
                 }
-                let _profiled = closed.finish_close_callbacks(&handle, &normal);
+                let _profiled = closed.finish_close_callbacks(&normal);
 
                 let mut incident = None;
 

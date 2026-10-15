@@ -213,7 +213,10 @@ committed VM halt uses a separate no-DOWN shutdown sweep because no BEAM
 process can observe another notification, but still retires each service and
 opaque-data owner before removing the halted resident.
 Each OS port retains the Tokio handle that admitted its reader and descriptor
-owner. Owner exit and scheduler destruction use that exact handle, so cleanup
+owner. Ordinary selected close, owner exit and scheduler destruction use that
+exact handle. Classic TCP/UDP backing closes synchronously without a runtime
+argument. Close preparation, postguard callbacks and retained trace sources do
+not acquire or retain an unrelated ambient handle, so cleanup
 does not require an entered runtime on the scheduler-drop thread. The host
 runtime must keep every admitting runtime live until scheduler destruction has
 completed its explicit port sweep; host shutdown joins schedulers before

@@ -3188,23 +3188,19 @@ impl BeamSlotDriver<'_> {
         }
         self.env.migration_override.remove(&term_pid);
         self.env.inet_monitor_registry.remove_watcher(&term_pid);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
-            dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
-                &self.env.tcp_registry,
-                &self.env.inet_monitor_registry,
-                &term_pid,
-                &handle,
-                &normal,
-            );
-            dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
-                &self.env.udp_registry,
-                &self.env.inet_monitor_registry,
-                &term_pid,
-                &handle,
-                &normal,
-            );
-        }
+        let normal = OwnedTerm::portable_atom(erly_symbols::Atom::known("normal"));
+        dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
+            &self.env.tcp_registry,
+            &self.env.inet_monitor_registry,
+            &term_pid,
+            &normal,
+        );
+        dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
+            &self.env.udp_registry,
+            &self.env.inet_monitor_registry,
+            &term_pid,
+            &normal,
+        );
         self.env.prim_socket_registry.close_owned_by(&term_pid);
     }
 
@@ -9737,7 +9733,8 @@ impl Scheduler {
                                             .interp
                                             .current_dispatch_activated_module()
                                             .unwrap_or(task.module.as_ref());
-                                        let mfa = selected_profile_mfa_at_ip(module, task.interp.ip);
+                                        let mfa =
+                                            selected_profile_mfa_at_ip(module, task.interp.ip);
                                         (erl_pid.clone(), mfa)
                                     },
                                 )

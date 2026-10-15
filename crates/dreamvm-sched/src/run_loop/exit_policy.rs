@@ -15,46 +15,28 @@ type SchedulerExitValue = OwnedTerm;
 impl Scheduler {
     /// Retire native Resource sockets after canonical Port link signals have
     /// entered their original Home lanes. Connected ownership is not a Port
-    /// process-death authority.
-    ///
-    /// # Errors
-    /// Returns Storage when native TCP/UDP resources need a missing runtime.
-    /// Physical VM shutdown retains its separate all-table close path.
+    /// process-death authority. Native backing closes synchronously without
+    /// borrowing an ambient Tokio runtime.
     pub(super) fn close_owned_ports_with_reason(
         &mut self,
         pid: &DreamPid,
         reason: &SchedulerExitValue,
-    ) -> Result<(), dreamvm_port::PortIdentityError> {
-        let has_external_resources = self.env.tcp_registry.has_resources_owned_by(pid)
-            || self.env.udp_registry.has_resources_owned_by(pid);
-        let handle = if has_external_resources {
-            Some(
-                tokio::runtime::Handle::try_current()
-                    .map_err(|_| dreamvm_port::PortIdentityError::Storage)?,
-            )
-        } else {
-            None
-        };
+    ) {
         self.env.migration_override.remove(pid);
         self.env.inet_monitor_registry.remove_watcher(pid);
-        if let Some(handle) = handle.as_ref() {
-            dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
-                &self.env.tcp_registry,
-                &self.env.inet_monitor_registry,
-                pid,
-                handle,
-                reason,
-            );
-            dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
-                &self.env.udp_registry,
-                &self.env.inet_monitor_registry,
-                pid,
-                handle,
-                reason,
-            );
-        }
+        dreamvm_bif_inet::close_owned_sockets_for_owner_with_owned_reason(
+            &self.env.tcp_registry,
+            &self.env.inet_monitor_registry,
+            pid,
+            reason,
+        );
+        dreamvm_bif_inet::close_owned_udp_for_owner_with_owned_reason(
+            &self.env.udp_registry,
+            &self.env.inet_monitor_registry,
+            pid,
+            reason,
+        );
         self.env.prim_socket_registry.close_owned_by(pid);
-        Ok(())
     }
 
     /// Publish or discard selected busy-port system-monitor events from their
@@ -723,19 +705,8 @@ impl Scheduler {
                 self.close_owned_ports_with_reason(&pid, prepared.reason())
             }));
             match port_cleanup {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    let next_attempt = prepared.retry_attempt().saturating_add(1);
-                    let delay =
-                        crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
-                    self.kernel.park_prepared_selected_owner_exit_retry(
-                        prepared,
-                        next_attempt,
-                        dreamvm_timer::now_ms().saturating_add(delay),
-                    );
-                    self.schedule_timer_wake(delay);
-                    return None;
-                }
+                Ok(()) => {}
+
                 Err(incident) => prepared.retain_preclose_panic(Err(incident)),
             }
             let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -913,19 +884,8 @@ impl Scheduler {
                 self.close_owned_ports_with_reason(&pid, prepared.reason())
             }));
             match port_cleanup {
-                Ok(Ok(())) => {}
-                Ok(Err(_)) => {
-                    let next_attempt = prepared.retry_attempt().saturating_add(1);
-                    let delay =
-                        crate::process_kernel::selected_owner_exit_retry_delay_ms(next_attempt);
-                    self.kernel.park_prepared_selected_owner_exit_retry(
-                        prepared,
-                        next_attempt,
-                        dreamvm_timer::now_ms().saturating_add(delay),
-                    );
-                    self.schedule_timer_wake(delay);
-                    return None;
-                }
+                Ok(()) => {}
+
                 Err(incident) => prepared.retain_preclose_panic(Err(incident)),
             }
             let cleanup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

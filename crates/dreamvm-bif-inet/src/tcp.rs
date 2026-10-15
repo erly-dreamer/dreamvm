@@ -246,31 +246,6 @@ impl TcpRegistry {
         }
     }
 
-    /// Whether this VM retains any TCP listener or socket owned by `owner`.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn has_resources_owned_by(&self, owner: &dreamvm_term::Pid) -> bool {
-        self.listeners
-            .lock()
-            .expect("TCP listener registry poisoned")
-            .values()
-            .any(|resource| {
-                resource
-                    .with_value(|listener| listener.owner().as_ref() == Some(owner))
-                    .unwrap_or(false)
-            })
-            || self
-                .sockets
-                .lock()
-                .expect("TCP socket registry poisoned")
-                .values()
-                .any(|resource| {
-                    resource
-                        .with_value(|socket| socket.owner().as_ref() == Some(owner))
-                        .unwrap_or(false)
-                })
-    }
-
     fn insert_listener(&self, key: usize, resource: Resource<ListenerState>) {
         self.listeners
             .lock()
@@ -3868,17 +3843,12 @@ pub fn bif_inet_close_1_selected<'call>(
 ///
 /// OTP: `erts/emulator/beam/erl_process.c` `erts_do_exit_process` ->
 /// driver/port release; sockets follow the same owner-release discipline.
-pub fn close_owned_sockets_for_owner(
-    registry: &TcpRegistry,
-    owner: &dreamvm_term::Pid,
-    handle: &tokio::runtime::Handle,
-) -> usize {
+pub fn close_owned_sockets_for_owner(registry: &TcpRegistry, owner: &dreamvm_term::Pid) -> usize {
     {
         close_owned_sockets_for_owner_with_owned_reason(
             registry,
             &crate::monitor::current_or_standalone_monitor_registry(),
             owner,
-            handle,
             &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
         )
     }
@@ -3887,7 +3857,8 @@ pub fn close_owned_sockets_for_owner(
 pub(crate) type RetainedSocketMonitorReason = dreamvm_term::OwnedTerm;
 
 /// Close an exiting process's selected TCP resources and retain its immutable
-/// exit reason for every socket monitor.
+/// exit reason for every socket monitor. Native backing closes synchronously;
+/// no entered Tokio runtime is required.
 ///
 /// # Panics
 ///
@@ -3896,7 +3867,6 @@ pub fn close_owned_sockets_for_owner_with_owned_reason(
     registry: &TcpRegistry,
     monitor_registry: &crate::monitor::InetMonitorRegistry,
     owner: &dreamvm_term::Pid,
-    _handle: &tokio::runtime::Handle,
     reason: &dreamvm_term::OwnedTerm,
 ) -> usize {
     close_owned_sockets_for_owner_with_retained_reason(registry, monitor_registry, owner, reason)

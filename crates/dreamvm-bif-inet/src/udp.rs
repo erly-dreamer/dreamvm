@@ -928,21 +928,6 @@ impl UdpRegistry {
         }
     }
 
-    /// Whether this VM retains any UDP socket owned by `owner`.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn has_resources_owned_by(&self, owner: &dreamvm_term::Pid) -> bool {
-        self.sockets
-            .lock()
-            .expect("UDP registry poisoned")
-            .values()
-            .any(|resource| {
-                resource
-                    .with_value(|socket| socket.owner().as_ref() == Some(owner))
-                    .unwrap_or(false)
-            })
-    }
-
     fn insert(&self, key: usize, resource: Resource<UdpSocketState>) {
         self.sockets
             .lock()
@@ -2527,24 +2512,20 @@ pub(crate) fn udp_socket_close(inner: &UdpInner) {
 ///
 /// Called from the scheduler's process-exit path alongside
 /// `close_owned_sockets_for_owner` for TCP.
-pub fn close_owned_udp_for_owner(
-    registry: &UdpRegistry,
-    owner: &dreamvm_term::Pid,
-    handle: &tokio::runtime::Handle,
-) -> usize {
+pub fn close_owned_udp_for_owner(registry: &UdpRegistry, owner: &dreamvm_term::Pid) -> usize {
     {
         close_owned_udp_for_owner_with_owned_reason(
             registry,
             &crate::monitor::current_or_standalone_monitor_registry(),
             owner,
-            handle,
             &dreamvm_term::OwnedTerm::portable_atom(erly_symbols::Atom::known("normal")),
         )
     }
 }
 
 /// Close an exiting process's selected UDP resources and retain its immutable
-/// exit reason for every socket monitor.
+/// exit reason for every socket monitor. Native backing closes synchronously;
+/// no entered Tokio runtime is required.
 ///
 /// # Panics
 ///
@@ -2553,7 +2534,6 @@ pub fn close_owned_udp_for_owner_with_owned_reason(
     registry: &UdpRegistry,
     monitor_registry: &crate::monitor::InetMonitorRegistry,
     owner: &dreamvm_term::Pid,
-    _handle: &tokio::runtime::Handle,
     reason: &dreamvm_term::OwnedTerm,
 ) -> usize {
     close_owned_udp_for_owner_with_retained_reason(registry, monitor_registry, owner, reason)

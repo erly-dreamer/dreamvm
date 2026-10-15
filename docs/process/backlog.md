@@ -490,8 +490,11 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   OS ports, classic TCP and UDP, retaining host handles until EOF, rebind and
   original-thread capture retirement are observed. Owner-exit controls keep the
   VM alive through separate terminal and physical-release observations.
-  Qualify directly driven scheduler teardown and TLS separately when the
-  embedding thread has no current runtime handle.
+  Direct parked-owner exit and scheduler destruction have separate actual
+  no-entered-runtime controls. Finish owner exit with an in-flight passive
+  socket notice: its deferred builder can still reach an active-BEAM borrow
+  after the resident starts closing. Qualify TLS separately when the embedding
+  thread has no current runtime handle.
   Use stored resource runtimes or an explicit forced-close terminal;
   synchronous close should not require ambient Tokio. Keep TLS close_notify
   and final release explicit. This is a lifecycle requirement, not a

@@ -178,8 +178,8 @@ pub struct SelectedCommittedPortExit {
 impl SelectedCommittedPortExit {
     /// Complete accepted callbacks after registry guards end.
     #[doc(hidden)]
-    pub fn finish_close_callbacks(&mut self, handle: &tokio::runtime::Handle) {
-        self.profile_captured = self.closed.finish_close_callbacks(handle, &self.reason);
+    pub fn finish_close_callbacks(&mut self) {
+        self.profile_captured = self.closed.finish_close_callbacks(&self.reason);
     }
 
     /// Whether this committed driver callback captured a runnable-port edge.
@@ -262,7 +262,7 @@ impl PreparedOwnedPortExit<'_> {
 
     /// Withdraw the original canonical seat before postguard callbacks.
     #[doc(hidden)]
-    pub fn commit_canonical(self, handle: &tokio::runtime::Handle) -> SelectedCommittedPortExit {
+    pub fn commit_canonical(self) -> SelectedCommittedPortExit {
         let Self {
             mut close,
             reason,
@@ -273,7 +273,7 @@ impl PreparedOwnedPortExit<'_> {
         if let Some(subject) = &broken_link {
             close.commit_broken_link(subject);
         }
-        let closed = close.commit_canonical(handle, &reason);
+        let closed = close.commit_canonical(&reason);
         SelectedCommittedPortExit {
             closed,
             reason,
@@ -284,7 +284,7 @@ impl PreparedOwnedPortExit<'_> {
 
     /// Close the exact prevalidated port without any monitor-DOWN growth.
     #[doc(hidden)]
-    pub fn commit(self, handle: &tokio::runtime::Handle) -> SelectedCommittedPortExit {
+    pub fn commit(self) -> SelectedCommittedPortExit {
         let Self {
             mut close,
             reason,
@@ -295,7 +295,7 @@ impl PreparedOwnedPortExit<'_> {
         if let Some(subject) = &broken_link {
             close.commit_broken_link(subject);
         }
-        let (closed, profile_captured) = close.commit(handle, &reason);
+        let (closed, profile_captured) = close.commit(&reason);
         SelectedCommittedPortExit {
             closed,
             reason,
@@ -457,7 +457,7 @@ mod selected_tests {
             reason.as_portable_atom().map(erly_symbols::Atom::as_str),
             Some("killed")
         );
-        let committed = prepared.commit(&handle);
+        let committed = prepared.commit();
         let (closed, reason, replaced_reason) = committed.into_parts();
         let (closed_port, closed_owner, port_data) = closed.into_parts();
         assert_eq!(closed_port, port);
@@ -529,7 +529,7 @@ mod selected_tests {
         );
         assert!(table.is_port_open(&port).expect("local selected port"));
         table
-            .close_port(&port, &handle)
+            .close_port(&port)
             .expect("selected port close")
             .expect("selected port remains live")
             .retire_port_data()

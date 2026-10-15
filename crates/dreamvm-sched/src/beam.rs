@@ -8112,7 +8112,7 @@ mod tests {
             );
             sched
                 .port_table_mut()
-                .close_port(&line_port, &tokio::runtime::Handle::current())
+                .close_port(&line_port)
                 .unwrap()
                 .unwrap()
                 .retire_port_data()
