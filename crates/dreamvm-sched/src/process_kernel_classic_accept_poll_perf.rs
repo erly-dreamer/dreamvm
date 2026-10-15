@@ -6,7 +6,7 @@ use dreamvm_bif_traits::{
     RegionTermRefVisitor, TermScope, TermScopeBackend,
 };
 use dreamvm_gc::{ProcessHeap, ProcessTermScope};
-use dreamvm_term::ExecutionWord;
+use dreamvm_term::{ExecutionWord, Port as DreamPort};
 use erly_etf::Term;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -165,7 +165,8 @@ impl Drop for ClearPid {
 }
 fn birth(scheduler: &mut crate::Scheduler, controller: &DreamPid, tcp: bool) -> DreamPort {
     use dreamvm_bif_inet::{ClassicBirthPlan, ClassicBirthRegistry, ClassicTcpFamily};
-    let _globals = scheduler.install_vm_globals();
+    let mut drive = scheduler.drive_context();
+    let scheduler = drive.scheduler_mut();
     let _pid = ClearPid;
     dreamvm_resources::async_bif::set_current_pid(controller.clone());
     let mut heap =
