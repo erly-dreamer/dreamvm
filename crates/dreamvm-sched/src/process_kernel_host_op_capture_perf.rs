@@ -73,7 +73,18 @@ fn run_fixture(
         args,
     };
     let pid = scheduler.spawn_activated_module(activated, entry, SpawnOpts::default());
-    let result = dreamvm_etf::owned_to_etf(scheduler.run_entry(&pid).unwrap()).unwrap();
+    let value = scheduler.run_entry(&pid).unwrap_or_else(|error| match error {
+        dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+            let (class, flags, reason, stack) = exception.into_parts();
+            panic!(
+                "fixture {module}:run: raised {class:?}, flags={flags:?}, reason={:?}, stack={:?}",
+                dreamvm_etf::owned_to_etf(reason),
+                dreamvm_etf::owned_to_etf(stack),
+            );
+        }
+        other => panic!("fixture {module}:run: entry fault: {other:?}"),
+    });
+    let result = dreamvm_etf::owned_to_etf(value).unwrap();
     // The monitor parent can return before its child finishes. Complete that
     // original computation before installing another global monitor recipient.
     let deadline = Instant::now() + DEADLINE;
