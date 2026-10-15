@@ -32,7 +32,8 @@ route. The 4096-cell graph is built once as the original entry argument, retaine
 by the outer BEAM frame throughout every call, and compared in full on return.
 Every owner checks its normal original-PID exit and complete result. All homes
 continue servicing until global physical Store (including Closing), kernel and
-LiveSet absence is proven. Only actual Drained uses the existing 1ms park adapter;
+LiveSet absence and empty pending owner-exit, resident-service and resident-action
+queues are proven under the same teardown deadline. Only actual Drained uses the existing 1ms park adapter;
 service steps, other results and parks are variable and reported.
 
 Shared absolute Prep, Work and Teardown phases each allow 600 seconds. All normal

@@ -37,6 +37,9 @@ fn activate_workload(scheduler: &mut crate::Scheduler, strip_hints: bool) -> Arc
         ("alternating_loop", 4, vec!["self", "node"]), ("control_loop", 2, vec![]),
     ] {
         let entry = module.resolve_function(&erly_symbols::Atom::from_utf8(name.as_bytes()).unwrap(), arity).unwrap();
+        // lower.rs uses disasm Function::entry, the label immediately after
+        // func_info; scanning to the next FuncInfo includes this whole body.
+        // The actual generated instruction assertion below remains mandatory.
         let body = module.instructions[entry..].iter().take_while(|instruction| !matches!(instruction, Instruction::FuncInfo { .. }));
         let mut actual = Vec::new();
         for instruction in body {
@@ -143,6 +146,9 @@ fn worker(mut scheduler: crate::Scheduler, module: Arc<dreamvm_code_server::Acti
                 let live = scheduler.kernel.state().live_set_handle();
                 assert!(originals.iter().all(|original| !live.contains(original) && !scheduler.kernel.contains_resident(original)));
                 assert!(physically_absent(&scheduler, &originals));
+                assert_eq!(scheduler.kernel.pending_owner_exit_retry_len(), 0);
+                assert_eq!(scheduler.kernel.pending_resident_service_len(), 0);
+                assert_eq!(scheduler.kernel.pending_resident_action_len(), 0);
                 return format!("home={} calls={count} service_steps={steps} other_run_results={other} drained_parks={parks} results_verified=true all_originals_retired=true", scheduler.id.0);
             },
             Ok(Command::BeginTeardown(teardown_deadline)) => {
@@ -179,7 +185,10 @@ fn worker(mut scheduler: crate::Scheduler, module: Arc<dreamvm_code_server::Acti
         }
         if finishing && completed && !announced_done && !scheduler.kernel.contains_resident(&pid)
             && physically_absent(&scheduler, std::slice::from_ref(&pid))
-            && !scheduler.kernel.state().live_set_handle().contains(&pid) && !scheduler.kernel.has_beam_tasks() {
+            && !scheduler.kernel.state().live_set_handle().contains(&pid) && !scheduler.kernel.has_beam_tasks()
+            && scheduler.kernel.pending_owner_exit_retry_len() == 0
+            && scheduler.kernel.pending_resident_service_len() == 0
+            && scheduler.kernel.pending_resident_action_len() == 0 {
             announced_done = true;
             report.send(Event::Done(home)).unwrap();
             // Every actual home continues service until global cleanup proof.
