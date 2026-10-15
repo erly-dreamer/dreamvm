@@ -110494,7 +110494,7 @@ mod tests {
         assert!(low.index() < high.index());
         let module = atom_registry::intern_atom(&Atom::known("portable_hash_module"));
         let name = atom_registry::intern_atom(&Atom::known("portable_hash_record"));
-        let owner = RegionSetOwner::build(
+        let mut owner = RegionSetOwner::build(
             &domain.lease,
             FreshB5Input {
                 young: FreshDirectInput::empty(),
