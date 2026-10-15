@@ -30,6 +30,18 @@ use std::path::PathBuf;
 static TIME_OFFSET_MONITOR_ORACLE_BEAM: &[u8] =
     include_bytes!("../fixtures/time_offset_monitor_oracle.beam");
 
+static BIF0_DISPATCH_PERF_BEAM: &[u8] = include_bytes!("../fixtures/bif0_dispatch_perf.beam");
+static CRYPTO_CHACHA_DECRYPT_PERF_BEAM: &[u8] =
+    include_bytes!("../fixtures/crypto_chacha_decrypt_perf.beam");
+static ETS_FIXATION_EXIT_PERF_BEAM: &[u8] = include_bytes!("../fixtures/ets_fixation_exit_perf.beam");
+static ETS_SLOT_RANK_PERF_BEAM: &[u8] = include_bytes!("../fixtures/ets_slot_rank_perf.beam");
+static LISTS_SEQ_ADMISSION_PERF_BEAM: &[u8] =
+    include_bytes!("../fixtures/lists_seq_admission_perf.beam");
+static LISTS_SEQUENCE_BOUNDARIES_BEAM: &[u8] =
+    include_bytes!("../fixtures/lists_sequence_boundaries.beam");
+static LISTS_SUBTRACT_ROOTS_PERF_BEAM: &[u8] =
+    include_bytes!("../fixtures/lists_subtract_roots_perf.beam");
+
 static ARITH_BEAM: &[u8] = include_bytes!("../fixtures/arith.beam");
 // Pinned-OTP real-BEAM differential for selected erlang:ceil/1.
 static SELECTED_CEIL_ORACLE_BEAM: &[u8] = include_bytes!("../fixtures/selected_ceil_oracle.beam");
@@ -2109,6 +2121,7 @@ static OTP_APPLICATION_BEAM: &[u8] = include_bytes!("../fixtures/otp/application
 static OTP_APPLICATION_CONTROLLER_BEAM: &[u8] =
     include_bytes!("../fixtures/otp/application_controller.beam");
 static OTP_CODE_BEAM: &[u8] = include_bytes!("../fixtures/otp/code.beam");
+static OTP_CRYPTO_BEAM: &[u8] = include_bytes!("../fixtures/otp/crypto.beam");
 static OTP_ERROR_LOGGER_BEAM: &[u8] = include_bytes!("../fixtures/otp/error_logger.beam");
 static OTP_ERLANG_BEAM: &[u8] = include_bytes!("../fixtures/otp/erlang.beam");
 static OTP_ERTS_INTERNAL_BEAM: &[u8] = include_bytes!("../fixtures/otp/erts_internal.beam");
@@ -2245,6 +2258,13 @@ static CONVERGENCE_PRIORITY_MESSAGES_BEAM: &[u8] =
 /// Call `list_fixtures()` to enumerate valid names.
 pub fn fixture_bytes(name: &str) -> &'static [u8] {
     match name {
+        "bif0_dispatch_perf" => BIF0_DISPATCH_PERF_BEAM,
+        "crypto_chacha_decrypt_perf" => CRYPTO_CHACHA_DECRYPT_PERF_BEAM,
+        "ets_fixation_exit_perf" => ETS_FIXATION_EXIT_PERF_BEAM,
+        "ets_slot_rank_perf" => ETS_SLOT_RANK_PERF_BEAM,
+        "lists_seq_admission_perf" => LISTS_SEQ_ADMISSION_PERF_BEAM,
+        "lists_sequence_boundaries" => LISTS_SEQUENCE_BOUNDARIES_BEAM,
+        "lists_subtract_roots_perf" => LISTS_SUBTRACT_ROOTS_PERF_BEAM,
         "arith" => ARITH_BEAM,
         "application_get_env_probe" => APPLICATION_GET_ENV_PROBE_BEAM,
         "compare" => COMPARE_BEAM,
@@ -2807,6 +2827,7 @@ pub fn fixture_bytes(name: &str) -> &'static [u8] {
         "otp/application" => OTP_APPLICATION_BEAM,
         "otp/application_controller" => OTP_APPLICATION_CONTROLLER_BEAM,
         "otp/code" => OTP_CODE_BEAM,
+        "otp/crypto" => OTP_CRYPTO_BEAM,
         "otp/error_logger" => OTP_ERROR_LOGGER_BEAM,
         "otp/erlang" => OTP_ERLANG_BEAM,
         "otp/erts_internal" => OTP_ERTS_INTERNAL_BEAM,
@@ -2980,6 +3001,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
     // (same reason as r3_relup_server_v2), so listing it would make the
     // loader registry-determinism test see two fixtures for one module.
     // Access its bytes via fixture_bytes("systools_relup_mod_v2").
+    // The minimal flat `crypto` probe and pinned OTP `crypto` share a module.
+    // Keep the probe reachable through fixture_bytes/fixture_path("crypto"),
+    // and list only the canonical OTP module for registry construction.
     &[
         "Elixir.PortedNif.Native",
         "alloc_pressure_probe",
@@ -2988,6 +3012,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "arith",
         "async_bif_trap",
         "base64_differential",
+        "bif0_dispatch_perf",
         "bif_reduction_cost",
         "bignum_arith",
         "bignum_inline",
@@ -3039,8 +3064,8 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "cross_module_ho_fun_caller",
         "cross_module_try_callee",
         "cross_module_try_caller",
-        "crypto",
         "crypto_aead_selected",
+        "crypto_chacha_decrypt_perf",
         "crypto_info_completeness",
         "crypto_negative_key_integer",
         "crypto_pbkdf2_errors",
@@ -3075,12 +3100,14 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "erts_internal_integer_oracle",
         "ets_basic_test",
         "ets_binding_scope_probe",
+        "ets_fixation_exit_perf",
         "ets_foldl_deep_acc_test",
         "ets_foldl_receive_park_test",
         "ets_foldl_tail_call_resume_test",
         "ets_magic_ref_test",
         "ets_match_bindings_test",
         "ets_match_spec_nesting_probe",
+        "ets_slot_rank_perf",
         "eunit_framework_driver",
         "exc_sweep",
         "exceptions",
@@ -3178,6 +3205,9 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "list_to_tuple_selected",
         "lists_ho_oracle",
         "lists_parity_edges",
+        "lists_seq_admission_perf",
+        "lists_sequence_boundaries",
+        "lists_subtract_roots_perf",
         "loader_candidate_oracle",
         "logger_calls",
         "logger_olp_probe",
@@ -3231,6 +3261,7 @@ pub fn list_fixtures() -> &'static [&'static str] {
         "otp/base64",
         "otp/binary",
         "otp/code",
+        "otp/crypto",
         "otp/dict",
         "otp/erl_tracer",
         "otp/erlang",
@@ -3419,6 +3450,7 @@ pub fn otp_fixture_bytes(name: &str) -> Option<&'static [u8]> {
         "application" => Some(OTP_APPLICATION_BEAM),
         "application_controller" => Some(OTP_APPLICATION_CONTROLLER_BEAM),
         "code" => Some(OTP_CODE_BEAM),
+        "crypto" => Some(OTP_CRYPTO_BEAM),
         "dict" => Some(OTP_DICT_BEAM),
         "error_logger" => Some(OTP_ERROR_LOGGER_BEAM),
         "erlang" => Some(OTP_ERLANG_BEAM),
@@ -3461,6 +3493,7 @@ pub fn list_otp_fixtures() -> &'static [&'static str] {
         "base64",
         "binary",
         "code",
+        "crypto",
         "dict",
         "erl_tracer",
         "erlang",
