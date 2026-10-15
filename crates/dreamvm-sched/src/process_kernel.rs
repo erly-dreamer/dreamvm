@@ -5737,7 +5737,7 @@ impl ResidentCallbackContext<'_, '_> {
             residents,
             current_disposition: _,
         } = context;
-        let identity_domain = state.identity_domain().clone();
+        let identity_domain = state.identity_domain();
         let term_lease = state.term_domain_lease();
         let ResidentAccess::Current(resident) = residents else {
             return Ok(None);
@@ -5745,7 +5745,7 @@ impl ResidentCallbackContext<'_, '_> {
         if resident.process().pid != *pid {
             return Ok(None);
         }
-        heap.take(resident.process_mut(), term_lease, &identity_domain)
+        heap.take(resident.process_mut(), term_lease, identity_domain)
     }
 
     fn visit_process(
@@ -7672,8 +7672,7 @@ impl FileDeviceServiceContext<'_, '_> {
         Option<(OwnedTerm, Option<dreamvm_process::OwnedSeqTraceToken>)>,
         SelectedFileDeviceMailboxTakeFailure,
     > {
-        let identity_domain = self.state.identity_domain().clone();
-        let current_key = LocalPidKey::validated(&identity_domain, pid)
+        let current_key = LocalPidKey::validated(self.state.identity_domain(), pid)
             .ok_or(SelectedFileDeviceMailboxTakeFailure::AuthorityUnavailable)?;
         let Some(mut lease) = self
             .residents
