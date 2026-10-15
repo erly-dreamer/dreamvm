@@ -7227,7 +7227,6 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
     }
 
     fn commit_arrival_owner_claim(&mut self, claim: dreamvm_process::RoutedArrivalOwnerClaim) {
-        let target = claim.route().key().pid().clone();
         assert_eq!(
             claim.action().route(),
             claim.route(),
@@ -7239,10 +7238,13 @@ impl dreamvm_process::ResidentOwner for ResidentCallbackContext<'_, '_> {
         ));
         let prepared = self
             .residents
-            .prepare_pending_pid(&target, crate::resident_store::PendingResidentKind::Action)
+            .prepare_pending_pid(
+                claim.route().key().pid(),
+                crate::resident_store::PendingResidentKind::Action,
+            )
             .expect("resident seating reserves one exact arrival Action entry");
         let installed = self
-            .write_process_by_status(&target, |process| {
+            .write_exact_process_by_status(prepared.address(), |process| {
                 process.install_arrival_owner_claim(claim)
             })
             .expect("an arrival owner claim retains its exact resident");
