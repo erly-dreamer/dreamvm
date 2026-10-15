@@ -28,8 +28,10 @@ call `native_math:identity(Value)` and receives that same value. The Rust call
 context lends arguments only for the callback and stages results in the calling
 process. Keep synchronous bodies bounded because they run on a scheduler thread.
 See [Native functions](native-functions.md) for projection, result construction,
-exceptions, costs, and NIF wrapper registration. General same-pid BEAM reentry
-from a Rust callback is not available; use the scoped lexical call boundary.
+exceptions, costs, and NIF wrapper registration. Process-aware callbacks can
+select an owned same-pid MFA or fun application through `ProcessBifContext`,
+then finish in a one-shot Rust continuation after the caller is restored.
+The scoped lexical call boundary handles synchronous lexical work.
 
 ## Choose a function or process
 
