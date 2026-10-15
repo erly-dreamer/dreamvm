@@ -19,10 +19,6 @@ use std::path::PathBuf;
 #[cfg(feature = "test-observability")]
 use std::rc::Rc;
 use std::sync::Arc;
-#[cfg(feature = "test-observability")]
-use std::sync::Mutex;
-#[cfg(feature = "test-observability")]
-use std::time::Instant;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::FinalizedRelocTarget;

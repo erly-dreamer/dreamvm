@@ -3,8 +3,7 @@
 //! These records contain values only. They construct no live compiler, runtime
 //! binding, generated entry, or process-wide observation registry.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt;
 
 use cranelift_codegen::ir::{Function, InstructionData, Opcode, Value, ValueDef};
@@ -97,17 +96,6 @@ impl JitCompileSourceIdentity {
         self.entry_label
     }
 
-    fn sort_key(&self) -> String {
-        format!(
-            "{:?}:{:?}:{}:{}/{}:{:?}",
-            self.source,
-            self.synthetic_generation,
-            self.module.atom().as_str(),
-            self.function.atom().as_str(),
-            self.arity,
-            self.entry_label,
-        )
-    }
 }
 
 /// Per-source compile and emitted-text evidence.
