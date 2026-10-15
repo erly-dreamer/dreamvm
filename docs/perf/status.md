@@ -38,6 +38,15 @@ interpreter controls, input identity, local wins, and qualification limits.
 
 ## Integrated delivery screen
 
+The [binary-operation comparison](runs/binary-operation-reuse-2026-10-15.md)
+qualifies a local parser reduction from scanner, validated-lease and aligned
+scalar reuse: median paired instructions fall 5.60 percent and task-clock
+2.48 percent on the original 1 MiB x 200 input. ETF changes slightly;
+gen_server has overlapping timing ranges and no established non-regression.
+The source bundle is retained for its complete parser improvement, without
+per-change attribution or historical recovery. A separate ETF profile directs
+the next semantic-comparison and codec source audit.
+
 The [atom-guard admission screen](runs/native-atom-guard-rejection-2026-10-15.md)
 rejects and deletes an extension that admits atom assertions and terminal
 Badmatch while preserving the per-call handoff. The complete 300K client
