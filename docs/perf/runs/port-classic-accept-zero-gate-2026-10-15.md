@@ -5,7 +5,15 @@ PortTable skips the two classic-socket scans; populated accepts, pending message
 and delivery FIFO checks retain their original behavior. Installation,
 detachment, restoration, close and shutdown account for the same operations.
 The private comparator is removed; current replay uses only
-`classic-accept-poll-bench`. Canonical-source qualification follows separately.
+`classic-accept-poll-bench`.
+
+The ordinary source passed 125 Port tests, one doctest, both scheduler wiring
+tests and the affected lints. Its normal release executable passed all fourteen
+full-work replays and 29 original normal-exit checks; all 430 normalized
+artifacts match the measured candidate after removing only its decision flag.
+This canonical executable is 57,906,664 bytes. The feature-peer ELF sizes below
+describe the measured builds, rather than this later executable. These replays
+add semantic qualification, with no new comparative timing.
 
 Measured source: `ece32def1be2a1e67d18e5d6f731325bdb97baf2`. The immutable external
 packet is `/home/dhedlund/dream-slot-3-disk/perf/port-classic-accept-zero-gate-current-runtime-2026-10-15`.

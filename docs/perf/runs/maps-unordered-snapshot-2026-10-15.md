@@ -16,6 +16,13 @@ and 70,123,504 bytes after. Full identities, source/configuration/environment
 bindings, helpers and raw records remain in the external packet:
 `/home/dhedlund/dream-slot-1-disk/perf/maps-unordered-snapshot-current-2026-10-15`.
 
+The ordinary source subsequently passed the maps differential (33 probes), all
+eight original-root laws, formatter, docs compilation and affected Clippy. Its
+normal release executable passed all twelve full-work order replays and matched
+all 379 normalized artifacts from the measured candidate. That executable is
+70,139,496 bytes; the feature-peer sizes above describe the measured builds.
+These later replays add semantic qualification, with no new comparative timing.
+
 Twelve fixed inputs ran on CPU 2 with one symmetric warm pair, seven A/A pairs
 and seven interleaved A/B pairs each: 360 successful records. CPU is wait4 child
 user plus system time, in milliseconds. User instructions and cycles include
