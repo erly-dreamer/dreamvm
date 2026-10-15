@@ -58242,18 +58242,6 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
                 },
             )
             || holder
-                .resident_coordinates
-                .iter()
-                .enumerate()
-                .any(|(index, coordinate)| {
-                    holder.resident_coordinates[..index].contains(coordinate)
-                })
-            || holder
-                .activated_values
-                .iter()
-                .enumerate()
-                .any(|(index, value)| holder.activated_values[..index].contains(value))
-            || holder
                 .activated_values
                 .iter()
                 .any(|value| owner.activated_module().operand(value).is_err())
@@ -58350,6 +58338,9 @@ impl<P: SchedulingPolicy> ProcessImpl<P> {
             activated_values
                 .try_reserve_exact(role_count)
                 .map_err(|_| MapUpdateSettlementFailure::Allocation)?;
+            // Deduplicate before assigning loci. These private boxed role lists
+            // stay immutable through replay, GC and owner transfer; replay
+            // requalifies their operand mapping and the holder's live state.
             let mut admit_operand = |operand: &Operand| -> Result<(), InterpError> {
                 match operand {
                     Operand::Register(register) => {
