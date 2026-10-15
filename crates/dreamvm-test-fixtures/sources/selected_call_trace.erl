@@ -7,6 +7,8 @@
 -compile({no_inline, [return_to_unmarked_leaf/0]}).
 -export([
     run/0,
+    running_termination/0,
+    running_termination_worker/2,
     suffix_wrapper/0,
     suffix_wrapper_worker/1,
     reverse_wrapper/0,
@@ -779,3 +781,46 @@ suffix_wrapper_worker(Parent) ->
     once = get(suffix_wrapper_body),
     Parent ! {self(), suffix_once},
     receive stop -> ok end.
+
+
+%% Trace an already waiting worker so its complete final scheduling episode
+%% has one real entry and no yield-dependent setup events. Monitor completion
+%% and trace_delivered fence the original tracer mailbox before inspection.
+running_termination() ->
+    lists:foreach(fun(Mode) ->
+        Tracer = spawn(?MODULE, barrier_mailbox, []),
+        Worker = spawn(?MODULE, running_termination_worker, [self(), Mode]),
+        Mon = erlang:monitor(process, Worker),
+        receive {Worker, ready} -> ok end,
+        running_termination_waiting(Worker),
+        1 = erlang:trace(Worker, true, [running, {tracer, Tracer}]),
+        Worker ! go,
+        receive {Worker, body, Mode} -> ok end,
+        receive
+            {'DOWN', Mon, process, Worker, normal} when Mode =:= normal -> ok;
+            {'DOWN', Mon, process, Worker, {running_terminal_failure, Stack}}
+                when Mode =:= uncaught, is_list(Stack) -> ok
+        end,
+        Ref = erlang:trace_delivered(Worker),
+        receive {trace_delivered, Worker, Ref} -> ok end,
+        {messages, Messages} = erlang:process_info(Tracer, messages),
+        [{trace, Worker, in, {?MODULE, running_termination_worker, 2}}] = Messages,
+        Tracer ! stop
+    end, [normal, uncaught]),
+    selected_running_termination_order.
+
+running_termination_waiting(Worker) ->
+    case erlang:process_info(Worker, status) of
+        {status, waiting} -> ok;
+        _ -> erlang:yield(), running_termination_waiting(Worker)
+    end.
+
+running_termination_worker(Parent, Mode) ->
+    Parent ! {self(), ready},
+    receive go -> ok end,
+    undefined = erlang:put(running_terminal_body, Mode),
+    Parent ! {self(), body, Mode},
+    case Mode of
+        normal -> ok;
+        uncaught -> erlang:error(running_terminal_failure)
+    end.

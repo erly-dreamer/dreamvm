@@ -344,6 +344,17 @@ fn drive_dream_function(
             RunResult::Exception(pid, error) if &pid == entry => {
                 return format!("entry_exception:{}", exception_diagnostic(&error));
             }
+            // This fixture validates the original monitored worker's exact
+            // uncaught reason through DOWN before inspecting its trace stream.
+            RunResult::Exception(
+                _,
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception),
+            ) if function == "running_termination"
+                && exception.class() == dreamvm_error::Class::Error
+                && exception
+                    .reason()
+                    .as_portable_atom()
+                    .is_some_and(|reason| reason.as_str() == "running_terminal_failure") => {}
             RunResult::Exception(pid, error) => {
                 return format!("child_exception:{pid:?}:{}", exception_diagnostic(&error));
             }
@@ -1217,4 +1228,15 @@ fn suffix_preserves_the_otp_wrapper_nested_nthtail_trace() {
         .expect("pinned OTP is required for the suffix wrapper trace oracle");
     assert_eq!(otp.trim(), expected);
     assert_eq!(run_dream_function("suffix_wrapper"), expected);
+}
+
+#[test]
+fn running_trace_ends_at_normal_and_uncaught_worker_termination() {
+    let expected = "selected_running_termination_order";
+    let otp = run_pinned_otp("running_termination")
+        .expect("pinned OTP is required for running termination order");
+    // The deliberately uncaught worker can also produce an emulator report.
+    // The fixture itself compares the complete original trace event stream.
+    assert!(otp.lines().any(|line| line == expected), "{otp}");
+    assert_eq!(run_dream_function("running_termination"), expected);
 }
