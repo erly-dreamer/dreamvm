@@ -265,13 +265,13 @@ static PRIM_FILE_LIST_DIR_WARNING_BEAM: &[u8] =
 // so the oracle test can assert correctness + accounting monotonicity.
 static GC_STATS_PROBE_BEAM: &[u8] = include_bytes!("../fixtures/gc_stats_probe.beam");
 static GC_STRESS_BEAM: &[u8] = include_bytes!("../fixtures/gc_stress.beam");
+// Numeric edge controls for the selected native Small multiplication body.
+static JIT_SMALL_MULTIPLY_BEAM: &[u8] = include_bytes!("../fixtures/jit_small_multiply.beam");
+
 // Self-tail accumulator loop whose header uses `is_ge`, unlike gc_stress's
 // `is_eq_exact`, so the unboxed type lattice stays
 // active across iterations. run/2 is the gc_stress-equivalent workload; sum/3
 // is a constant-addend loop for overflow-deopt testing.
-// Numeric edge controls for the selected native Small multiplication body.
-static JIT_SMALL_MULTIPLY_BEAM: &[u8] = include_bytes!("../fixtures/jit_small_multiply.beam");
-
 static LATTICE_LOOP_BEAM: &[u8] = include_bytes!("../fixtures/lattice_loop.beam");
 // Real X-register pressure for the RA-6 storage tournament. over8/9 crosses
 // the small inline bank and over16/17 crosses the scheduler dirty cache.

@@ -1490,11 +1490,10 @@ pub(crate) fn lower_integer_body(
     // in for reconstruction of an activation or a runtime lifetime authority.
     let remaining = builder.use_var(variables.reductions);
     let count = builder.use_var(variables.parent_count);
-    let source = builder.ins().iconst(I64, selector_for(entry_ip)?);
     let refusal_fields = [
         (remaining, METADATA_REDUCTIONS),
         (inputs.observed, METADATA_INTERRUPT),
-        (source, METADATA_SOURCE),
+        (selector, METADATA_SOURCE),
         (count, METADATA_PARENT_COUNT),
     ];
     let refusal_stores = refusal_fields.map(|(value, offset)| {

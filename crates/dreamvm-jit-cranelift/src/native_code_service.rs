@@ -5363,6 +5363,9 @@ mod tests {
     #[cfg(feature = "execution-word-jit")]
     #[test]
     fn real_scheduler_native_small_multiply_factorial_and_range_deopt() {
+        // Initial boot executes bytecode before its first native local call.
+        // The deeper case includes actual native multiplication and deopt;
+        // short calls also preserve exact results across that entry boundary.
         for n in [12, 19, 20, 21, 40] {
             let args = [erly_etf::Term::SmallInteger(n)];
             let (actual, counts) = real_scheduler_multiply("factorial", "fact", &args, true);
@@ -5396,15 +5399,28 @@ mod tests {
             ("scale", 1, -1, false),
             ("scale", 1, FIXNUM_MAX / 3, false),
             ("scale", 1, FIXNUM_MIN / 3, false),
-            ("scale", 1, FIXNUM_MAX / 3 + 1, true),
-            ("scale", 1, FIXNUM_MIN / 3 - 1, true),
-            ("square", 0, 0, false),
-            ("square", 0, -(1 << 29), false),
-            ("square", 0, 1 << 30, true),
-            ("square", 0, 1 << 32, true),
-            ("square", 0, -(1 << 32), true),
-            ("square", 0, FIXNUM_MAX, true),
-            ("square", 0, FIXNUM_MIN, true),
+            // The first operation runs in bytecode before the tail entry.
+            // These controls qualify unchanged refusal of its boxed result.
+            ("scale", 1, FIXNUM_MAX / 3 + 1, false),
+            ("scale", 1, FIXNUM_MIN / 3 - 1, false),
+            ("scale", 2, 1, false),
+            ("scale", 2, FIXNUM_MAX / 9, false),
+            ("double", 2, FIXNUM_MIN / 4, false),
+            ("double", 2, FIXNUM_MIN / 4 - 1, true),
+            ("double", 2, FIXNUM_MAX / 4 + 1, true),
+            ("scale", 3, 1, false),
+            ("scale", 3, -1, false),
+            ("scale", 3, FIXNUM_MAX / 27, false),
+            ("scale", 3, FIXNUM_MIN / 27, false),
+            ("scale", 3, FIXNUM_MAX / 27 + 1, true),
+            ("scale", 3, FIXNUM_MIN / 27 - 1, true),
+            ("square", 1, 0, false),
+            ("square", 1, -(1 << 29), false),
+            ("square", 1, 1 << 30, true),
+            ("square", 1, 1 << 32, true),
+            ("square", 1, -(1 << 32), true),
+            ("square", 1, FIXNUM_MAX, true),
+            ("square", 1, FIXNUM_MIN, true),
         ];
         for (head, n, value, deopt) in cases {
             let args = [
@@ -5423,7 +5439,9 @@ mod tests {
             let (actual, counts) = real_scheduler_multiply("jit_small_multiply", head, &args, true);
             assert_eq!(actual, interpreted, "{head}({n}, {value})");
             let expected = if head == "scale" {
-                i128::from(value) * -3
+                i128::from(value) * (-3_i128).pow(u32::from(n))
+            } else if head == "double" {
+                i128::from(value) * 2_i128.pow(u32::from(n))
             } else {
                 i128::from(value) * i128::from(value)
             };
@@ -5452,6 +5470,12 @@ mod tests {
                 deopt,
                 "{head}({n}, {value}): {counts:?}"
             );
+            if head == "scale" && n == 1 && value.unsigned_abs() > (FIXNUM_MAX / 3) as u64 {
+                assert!(
+                    counts.exits[4] > 0,
+                    "boxed result refuses without mutation: {counts:?}"
+                );
+            }
             assert_eq!(control.calls, 0);
         }
     }

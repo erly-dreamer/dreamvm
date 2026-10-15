@@ -44,6 +44,11 @@ returns. A separate real numeric-edge fixture checks negative and zero
 products, both Small boundaries and signed machine overflow against the
 independent interpreter and pinned OTP. These laws qualify capability, not
 a performance gain or a change to nomination policy.
+A refused entry preserves its input resume selector as well as every word,
+debit, epoch and parent count. In particular, a fresh selector remains zero;
+an entry coordinate cannot substitute for this unchanged-refusal receipt.
+The numeric-edge fixture retains a boxed bytecode result through that refusal
+and checks its exact return independently of the multiplication deopt cases.
 
 The bounded current integer bank includes X0 through X3 and two Y spills.
 Emitter checks, statepoint extents, typed entry storage and interpreter
