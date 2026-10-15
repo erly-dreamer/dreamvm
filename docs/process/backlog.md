@@ -671,6 +671,20 @@ must identify the actual build profile and workload.
   refusal from the EPP worker's propagated DOWN reason through existing
   diagnostics before changing runtime behavior, deadlines, or the oracle.
 
+- **Attribute the unresolved Task shutdown reason difference.** A workspace
+  sweep reports `task.shutdown_exit` as `{:exit, :noproc}` on DREAM versus
+  `{:exit, :bye}` on pinned OTP in
+  `dream_elixir_concurrency_diff::elixir_concurrency_battery_matches_otp`.
+  The unchanged frozen test binary passes its exact filter in 63.36 seconds;
+  a separate paired execution of the original shutdown subcase also agrees
+  on `{:exit, :bye}`. Reproduce the owning test with `cargo test -p
+  dreamvm-cli --test dream_elixir_concurrency_diff
+  elixir_concurrency_battery_matches_otp -- --exact --nocapture`.
+  These focused checks do not rerun the full workspace sweep or establish a
+  cause or fix. Receive markers are inert, and no overtaking of an already
+  committed original monitor DOWN is demonstrated. Attribute the failure
+  before changing terminal ordering, deadlines, or the oracle.
+
 - **One test still declares more sequential budget than its cap allows, and it
   wants a look rather than a number.** `session_cookie_round_trip_returns_200`
   does not run: it needs `acceptance/phoenix_app/_build/prod/lib`, which only
