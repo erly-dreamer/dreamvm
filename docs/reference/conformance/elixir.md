@@ -861,7 +861,9 @@ recorded corpus verdict.
 
 Local BEAM and synchronous native returns identify their original caller.
 The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and Port/custom tracer retry chronology remain unqualified.
+stream parity and custom tracer retry chronology remain unqualified.
+Built-in Port call and terminal clocks preserve the qualified file stream
+order.
 - **`test profiles evaluated expression`** — ADDRESS. The public evaluated-expression task passes the original MapSet count
 and nonnegative accounting assertion.
 The same arguments and assertions pass paired pinned OTP controls with
@@ -871,7 +873,9 @@ recorded corpus verdict.
 
 Local BEAM and synchronous native returns identify their original caller.
 The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and Port/custom tracer retry chronology remain unqualified.
+stream parity and custom tracer retry chronology remain unqualified.
+Built-in Port call and terminal clocks preserve the qualified file stream
+order.
 - **`test profiles the script`** — ADDRESS. The public script task passes the original MapSet count and nonnegative
 accounting assertion.
 The same arguments and assertions pass paired pinned OTP controls with
@@ -881,7 +885,9 @@ recorded corpus verdict.
 
 Local BEAM and synchronous native returns identify their original caller.
 The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and Port/custom tracer retry chronology remain unqualified.
+stream parity and custom tracer retry chronology remain unqualified.
+Built-in Port call and terminal clocks preserve the qualified file stream
+order.
 - **`test sort options`** — ADDRESS. The public sort task passes the original MapSet count and nonnegative
 accounting assertion for both `acc` and `own` in one invocation.
 The same arguments and assertions pass paired pinned OTP controls with
@@ -891,29 +897,22 @@ recorded corpus verdict.
 
 Local BEAM and synchronous native returns identify their original caller.
 The Enum/MapSet per-MFA call and return-to counts agree, but complete trace
-stream parity and Port/custom tracer retry chronology remain unqualified.
-- **`test writes traces to file`** — ADDRESS. ADDRESS: DREAM has no `trace_file_drv` linked-in driver, so a trace written
-to a file is always empty.
+stream parity and custom tracer retry chronology remain unqualified.
+Built-in Port call and terminal clocks preserve the qualified file stream
+order.
+- **`test writes traces to file`** — ADDRESS. The public Mix file task passes its original MapSet count and nonnegative
+accounting assertion without negative-counter diagnostics. The same task
+arguments pass pinned OTP with minimal Mix.start and shell setup. This does
+not requalify the complete upstream ExUnit helper or change its recorded
+corpus verdict.
 
-`Mix.Tasks.Profile.Fprof` with `--trace-to-file` calls `fprof:trace([start,
-{file, Name}])`, which builds its port with `dbg:trace_port(file, Filename)`.
-That fun (`lib/runtime_tools/src/dbg.erl:1344`) does
-`erl_ddll:load_driver(code:priv_dir(runtime_tools) ++ "/lib",
-"trace_file_drv")` and then `open_port({spawn, "trace_file_drv n " ++ Name},
-[eof])`. DREAM ships no such driver, `load_driver` fails, and the `spawn`
-port falls through to running an OS command — the run prints
-
-    /bin/sh: line 1: trace_file_drv: command not found
-
-and the trace file is never written, so `fprof:profile/1` answers
-`{error, empty_trace}` and Mix raises `TryClauseError` out of
-`profile.fprof.ex:231`.
-
-Closing it means a native `trace_file_drv` equivalent: the driver's own
-protocol is small (a header plus length-prefixed term binaries, optionally
-wrapped across N files), and the port command string is the documented
-interface. It is the file half of the same driver pair as `trace_ip_drv`,
-which DREAM also lacks.
+Non-wrapping regular-file trace ports write OTP framing, acknowledge prior
+output on flush and release the descriptor on close. Real dbg readback and
+strict cross-home event ordering cover the file path. File operations are
+synchronous, and flush does not promise filesystem durability. Wrapped
+commands and special files are refused. Port trace-delivered cutoffs,
+foreign-home name-registry and preclose-exit tracing, custom callback retry
+chronology and complete trace-stream parity remain unqualified.
 
 ### `profile.tprof_test.exs`
 

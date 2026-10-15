@@ -27,9 +27,10 @@
 //! tracer client, `fprof:trace` routes live events to it, and `fprof:analyse`
 //! writes the report through ordinary file I/O.
 //!
-//! The separate `type = file` sink used by `fprof:apply/3` opens OTP's
-//! `trace_file_drv` linked-in driver. DREAM does not implement that driver yet;
-//! the gap is tracked in `docs/process/backlog.md`.
+//! The separate `type = file` sink opens the non-wrapping regular-file
+//! `trace_file_drv` Port. CLI differential controls cover its framing, flush,
+//! close, readback and actual Mix file output; this probe isolates the
+//! process-tracer path.
 //!
 //! The fixture (`sources/fprof_driver.erl`) drives the tracer-process path, so
 //! this probe needs live tracer delivery, the `{{cp,{caller}}}` match-spec,
@@ -214,12 +215,9 @@ fn tuple_to_vec(t: &EtfTerm) -> Option<&[EtfTerm]> {
 /// delivery, and live trace-message delivery to a designated tracer process --
 /// the trace-layer features fprof's tracer-process path depends on.
 ///
-/// Missing companion path: fprof's `type = file` trace sink, used
-/// by `fprof:apply/3`, opens a `dbg:trace_port(file, _)` linked-in
-/// `trace_file_drv` PORT to stream the raw binary trace to disk. DREAM has the
-/// in-VM `trace_ip_drv` and `ram_file_drv` linked-in drivers but not
-/// `trace_file_drv`. This probe drives the documented tracer-process path,
-/// while the file driver remains a port-subsystem compatibility gap.
+/// The companion file sink uses the existing regular-file Port driver and
+/// is exercised by CLI file-tracer differential controls. This test keeps
+/// the documented tracer-process path separate from file delivery.
 ///
 /// The scheduler runs inside a multi-thread Tokio runtime so the analysis-file
 /// `file:open`/`file:consult` `trap_io` path has a live reactor (mirrors

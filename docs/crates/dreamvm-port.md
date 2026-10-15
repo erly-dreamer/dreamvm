@@ -487,8 +487,9 @@ OTP linked-in drivers have native DREAM implementations:
   zero tag, big-endian length and exact ETF synchronously, sharing that framing
   with ordinary `port_command`. File metadata, open and writes are synchronous
   host syscalls; direct callbacks may retain the active resident heap lease.
-  This is not an asynchronous or nonblocking file API. The `$f` control acknowledges visibility of
-  prior writes, not filesystem durability; normal close releases the same
+  This is not an asynchronous or nonblocking file API. The `$f` control
+  acknowledges visibility of prior writes, not filesystem durability;
+  normal close releases the same
   descriptor. Wrapped commands and special-file backings are refused.
   A write failure retires the descriptor and retains one POSIX driver terminal
   in the original port channel. The canonical close path publishes that reason

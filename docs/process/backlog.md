@@ -379,8 +379,6 @@ questions to remeasure, not current-tip shares or fixed gain thresholds.
   see `ka3-ka4-native-file-front-door.md`.
 - Finish trace-tool compatibility:
   - maintain smoke tests for `observer_cli` and `etop`;
-  - add the `trace_file_drv` linked-in driver needed by
-    `dbg:trace_port(file, ...)`, `fprof:apply/3`, and `mix profile.fprof`;
   - qualify the optional custom meta callback ABI against pinned OTP before
     extending the current mandatory `enabled/3` and `trace/5` contract;
   - implement concrete port trace targets and event behavior for the accepted

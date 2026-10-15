@@ -4593,14 +4593,20 @@ Prepared mixed trace batches and ordinary output callbacks share the same
 serialized file frame write. The original driver channel retains a failed
 write's POSIX reason through canonical close, including link exits and monitor
 DOWN. A partial write is terminal rather than a retried output. These file
-writes do not add a Port trace-delivered cutoff or change timestamp selection.
+writes do not add a Port trace-delivered cutoff.
 
 Built-in process call, return and exception trace delivery selects its event
 timestamp immediately before unpublished destination preparation. A refused
 attempt retains the same recipe, route and mode; a later attempt samples after
 its new slot-entry event. Once committed, the event is never restamped. This
-does not qualify Port or custom callback retry chronology: their existing
-bounded encoder and callback owners can suspend after an event snapshot.
+also applies to built-in Port call, return and exception events after their
+bounded encoding completes. Their original flattening reserves clock suffix
+capacity before publication. Local batches complete the clock after admission;
+routed frames complete it immediately before each unaccepted enqueue. An
+accepted frame awaiting its original driver receipt is never restamped. The
+strict cross-home file stream and actual Mix file task cover this boundary;
+custom callback retry chronology and complete trace-stream parity remain
+unqualified.
 
 Process schedule, collection, spawn and link trace preparation borrows the
 existing captured HostOp sender slice. A sibling-home Port frame moves through
