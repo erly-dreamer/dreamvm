@@ -4733,6 +4733,194 @@ impl dreamvm_term::MagicReferenceRecovery for ResidentEtsRegistry {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "fixation-exit-presence")]
+    mod exit_presence_laws {
+        use super::*;
+
+        fn time() -> ResidentEtsFixationTime {
+            ResidentEtsFixationTime { monotonic: 7, timestamp: [0; 3] }
+        }
+
+        fn fixture(count: usize) -> (ResidentEtsRegistry, Arc<ResidentEtsTable>, Vec<Pid>, Pid) {
+            let vm = VmIdentityDomain::new();
+            let owner = vm.mint_pid(1, 0).unwrap();
+            let fixers = (0..count).map(|index| vm.mint_pid(index as u32 + 2, 0).unwrap()).collect();
+            let absent = vm.mint_pid(1000, 0).unwrap();
+            let registry = ResidentEtsRegistry::new(vm);
+            let table = create_table(&registry, atom("exit_presence_law"), owner,
+                ResidentEtsCreateOptions { named_table: true, ..Default::default() }).unwrap();
+            (registry, table, fixers, absent)
+        }
+
+        fn ready(registry: &ResidentEtsRegistry, receipt: &mut ResidentEtsPreparedFixation) {
+            for _ in 0..4096 {
+                if registry.advance_fixation(receipt, 1).unwrap() { return; }
+            }
+            panic!("bounded owning fixation law completes")
+        }
+
+        fn fix(registry: &ResidentEtsRegistry, table: &Arc<ResidentEtsTable>, caller: &Pid) {
+            let mut receipt = registry.prepare_fixation(Arc::clone(table), caller.clone(), false, true, time());
+            ready(registry, &mut receipt);
+            let displaced = registry.commit_fixation(&mut receipt, time()).unwrap();
+            drop(displaced);
+            receipt.retire().unwrap();
+        }
+
+        fn exit_request(registry: &ResidentEtsRegistry, caller: &Pid) -> ResidentEtsPreparedFixation {
+            let mut scan = registry.begin_fixation_exit(caller.clone()).unwrap();
+            let ResidentEtsFixationExitStep::Request(receipt) = registry.advance_fixation_exit(&mut scan, 1).unwrap()
+                else { panic!("one fixed table produces the original exit request") };
+            scan.retire().unwrap();
+            receipt
+        }
+
+        #[test]
+        fn absent_probe_obeys_zero_and_single_step_budgets_without_replacement_owners() {
+            let (registry, table, fixers, absent) = fixture(3);
+            for pid in &fixers { fix(&registry, &table, pid); }
+            let before = table.metadata.read().unwrap().fixation.revision;
+            let mut receipt = exit_request(&registry, &absent);
+            assert!(!registry.advance_fixation(&mut receipt, 0).unwrap());
+            assert!(receipt.prepared.is_none());
+            assert!(!registry.advance_fixation(&mut receipt, 1).unwrap());
+            for next in 0..3 {
+                let prepared = receipt.prepared.as_ref().unwrap();
+                assert_eq!(prepared.next, next);
+                assert_eq!(prepared.processes.capacity(), 0);
+                assert!(!registry.advance_fixation(&mut receipt, 0).unwrap());
+                assert_eq!(receipt.prepared.as_ref().unwrap().next, next);
+                assert_eq!(registry.advance_fixation(&mut receipt, 1).unwrap(), next == 2);
+            }
+            let prepared = receipt.prepared.as_ref().unwrap();
+            assert!(prepared.ready && !prepared.changed);
+            assert!(prepared.processes.is_empty());
+            assert_eq!(prepared.processes.capacity(), 0);
+            assert!(registry.commit_fixation(&mut receipt, time()).unwrap().is_none());
+            let metadata = table.metadata.read().unwrap();
+            assert_eq!(metadata.fixation.revision, before);
+            assert_eq!(metadata.fixation.total, 3);
+            assert_eq!(metadata.fixation.processes.iter().map(|(pid, _)| pid).collect::<Vec<_>>(), fixers.iter().collect::<Vec<_>>());
+            drop(metadata);
+            receipt.retire().unwrap();
+        }
+
+        #[test]
+        fn first_middle_last_members_preserve_nested_release_and_original_copy_order() {
+            for member in 0..3 {
+                let (registry, table, fixers, _) = fixture(3);
+                for pid in &fixers { fix(&registry, &table, pid); fix(&registry, &table, pid); }
+                let mut receipt = exit_request(&registry, &fixers[member]);
+                assert!(!registry.advance_fixation(&mut receipt, 1).unwrap());
+                for _ in 0..=member { assert!(!registry.advance_fixation(&mut receipt, 1).unwrap()); }
+                let prepared = receipt.prepared.as_ref().unwrap();
+                assert!(matches!(prepared.phase, ResidentEtsFixationPreparationPhase::AdmitCopy));
+                assert_eq!(prepared.next, 0);
+                assert_eq!(prepared.processes.capacity(), 0);
+                assert_eq!(table.metadata.read().unwrap().fixation.total, 6);
+                assert!(!registry.advance_fixation(&mut receipt, 1).unwrap());
+                let prepared = receipt.prepared.as_ref().unwrap();
+                assert!(matches!(prepared.phase, ResidentEtsFixationPreparationPhase::Copy));
+                assert!(prepared.processes.capacity() >= 3);
+                ready(&registry, &mut receipt);
+                let displaced = registry.commit_fixation(&mut receipt, time()).unwrap();
+                assert!(displaced.is_none(), "other fixers keep the original hash mode");
+                let metadata = table.metadata.read().unwrap();
+                assert_eq!(metadata.fixation.total, 4);
+                assert_eq!(metadata.fixation.processes, fixers.iter().enumerate()
+                    .filter(|(index, _)| *index != member).map(|(_, pid)| (pid.clone(), 2)).collect::<Vec<_>>());
+                drop(metadata);
+                assert_eq!(receipt.retired_processes.len(), 3);
+                receipt.retire().unwrap();
+            }
+        }
+
+        #[test]
+        fn changed_probe_and_ready_absence_keep_original_stale_retry_authority() {
+            let (registry, table, fixers, absent) = fixture(3);
+            for pid in &fixers { fix(&registry, &table, pid); }
+            let mut receipt = exit_request(&registry, &absent);
+            assert!(!registry.advance_fixation(&mut receipt, 1).unwrap());
+            assert!(!registry.advance_fixation(&mut receipt, 1).unwrap());
+            fix(&registry, &table, &fixers[0]);
+            assert_eq!(registry.advance_fixation(&mut receipt, 1), Err(ResidentEtsFixationRejection::Stale));
+            let mut retry = receipt.retry_request();
+            assert!(retry.prepared.is_none());
+            receipt.retire().unwrap();
+            ready(&registry, &mut retry);
+            fix(&registry, &table, &fixers[1]);
+            assert!(matches!(registry.commit_fixation(&mut retry, time()), Err(ResidentEtsFixationRejection::Stale)));
+            let mut retry_again = retry.retry_request();
+            retry.retire().unwrap();
+            ready(&registry, &mut retry_again);
+            assert!(registry.commit_fixation(&mut retry_again, time()).unwrap().is_none());
+            assert_eq!(table.metadata.read().unwrap().fixation.total, 5);
+            retry_again.retire().unwrap();
+        }
+
+        #[test]
+        fn member_admits_copy_before_original_copy_revision_refusal() {
+            let (registry, table, fixers, _) = fixture(1);
+            fix(&registry, &table, &fixers[0]);
+            let mut receipt = exit_request(&registry, &fixers[0]);
+            assert!(!registry.advance_fixation(&mut receipt, 1).unwrap());
+            assert!(!registry.advance_fixation(&mut receipt, 1).unwrap());
+            fix(&registry, &table, &fixers[0]);
+            assert!(!registry.advance_fixation(&mut receipt, 1).unwrap());
+            assert!(receipt.prepared.as_ref().unwrap().processes.capacity() >= 1);
+            assert_eq!(registry.advance_fixation(&mut receipt, 1), Err(ResidentEtsFixationRejection::Stale));
+            assert_eq!(table.metadata.read().unwrap().fixation.total, 2);
+            receipt.retire().unwrap();
+        }
+
+        #[test]
+        fn no_op_cannot_commit_to_deleted_or_same_name_replacement_table() {
+            let (registry, table, fixers, absent) = fixture(1);
+            fix(&registry, &table, &fixers[0]);
+            let mut receipt = exit_request(&registry, &absent);
+            ready(&registry, &mut receipt);
+            remove_table(&registry, Arc::clone(&table)).unwrap();
+            let replacement = create_table(&registry, table.name(), table.owner(),
+                ResidentEtsCreateOptions { named_table: true, ..Default::default() }).unwrap();
+            assert_ne!(replacement.id(), table.id());
+            assert!(matches!(registry.commit_fixation(&mut receipt, time()), Err(ResidentEtsFixationRejection::Badarg)));
+            assert_eq!(replacement.metadata.read().unwrap().fixation.total, 0);
+            receipt.retire().unwrap();
+            let foreign = VmIdentityDomain::new().mint_pid(9, 0).unwrap();
+            assert!(matches!(registry.begin_fixation_exit(foreign), Err(ResidentEtsFixationRejection::Badarg)));
+        }
+
+        #[test]
+        fn final_nested_member_release_purges_real_deleted_hash_anchor() {
+            let (registry, table, fixers, _) = fixture(1);
+            let hash = table.hash().unwrap();
+            let mutation = hash.snapshot().query(0x71).unwrap().prepare_missing_insert(
+                OwnedTerm::portable_small(7).unwrap(), vec![OwnedTerm::portable_small(71).unwrap()], 0,
+            ).unwrap_or_else(|_| panic!("real lower insertion prepares"));
+            hash.commit(mutation).unwrap_or_else(|_| panic!("real lower insertion commits"));
+            for _ in 0..3 { fix(&registry, &table, &fixers[0]); }
+            let mutation = hash.snapshot().query(0x71).unwrap().select(0).unwrap().prepare_remove()
+                .unwrap_or_else(|_| panic!("fixed removal prepares"));
+            hash.commit(mutation).unwrap_or_else(|_| panic!("fixed removal commits"));
+            let old = hash.snapshot();
+            assert!(old.fixed());
+            assert_eq!(old.object_count(), 0);
+            assert_eq!(old.key_count(), 1, "actual deletion retains a fixed anchor");
+            let mut receipt = exit_request(&registry, &fixers[0]);
+            ready(&registry, &mut receipt);
+            let displaced = registry.commit_fixation(&mut receipt, time()).unwrap();
+            assert!(displaced.is_some());
+            assert_eq!(table.metadata.read().unwrap().fixation.total, 0);
+            assert!(!hash.snapshot().fixed());
+            assert_eq!(hash.snapshot().key_count(), 0);
+            assert_eq!(old.key_count(), 1, "accepted original source survives publication");
+            assert!(table.metadata.try_write().is_ok(), "postlease retirement holds no metadata guard");
+            drop(displaced);
+            receipt.retire().unwrap();
+            drop(old);
+        }
+    }
+
     #[test]
     fn panic_snapshot_skips_ets_when_directory_writer_is_held() {
         let registry = ResidentEtsRegistry::new(VmIdentityDomain::new());

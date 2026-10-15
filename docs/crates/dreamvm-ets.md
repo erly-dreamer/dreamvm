@@ -392,6 +392,20 @@ transfer. Ordinary local scheduler teardown uses the same release receipt
 before resident close, while committed whole-VM immediate halt deletes owned
 tables without heir publication.
 
+The private default-off `fixation-exit-presence` experiment first probes an
+exit-only release receipt for its caller under the captured metadata revision,
+at most the supplied number of fixer entries per advance. An absent caller
+retains an empty no-change preparation and still passes the original commit
+requalification. A present caller admits the original complete replacement
+buffer outside metadata guards before the ordinary bounded copy and hash-mode
+transition. Refused copy capacity resets the unpublished scalar probe for fresh
+capture; stale and postlease retirement use the original receipt protocol.
+Ordinary fixation calls retain their copy route. The probe adds member-path
+work and private phase state, so selection requires matched runtime and memory
+evidence, not an inferred allocation or application gain. Owning laws exercise
+bounded steps, revision and identity refusals, nested counts and final anchor
+purge; they do not inject allocator failure.
+
 Fixation info preparation captures revision, list length, total and first-fix
 clock roles under the metadata guard, then admits its detached list storage
 outside that guard. Observation advancement copies only the supplied budget
