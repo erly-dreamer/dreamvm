@@ -197,8 +197,8 @@ through the existing service termination hooks.
 
 ## Pause a hosted service for inspection
 
-Typed and raw services started through `ServiceSpec` accept OTP system
-requests. From another process in the same VM:
+Typed and raw services started through `ServiceSpec` accept `sys:suspend/2`,
+`sys:resume/2` and `sys:get_status/2`. From another process in the same VM:
 
 ```erlang
 try

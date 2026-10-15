@@ -215,7 +215,8 @@ request retain their mailbox order across the wait.
 
 ## Pause and inspect a hosted service
 
-Typed and raw `ServiceSpec` services support ordinary OTP system requests:
+Typed and raw `ServiceSpec` services support `sys:suspend/2`, `sys:resume/2`
+and `sys:get_status/2`:
 
 ```erlang
 try
