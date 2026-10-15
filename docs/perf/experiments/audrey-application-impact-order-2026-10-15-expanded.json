@@ -1,23 +1,15 @@
 {
   "classification": "Maintainer-only prospective execution order based on current reachability/frequency/scaling; not measured application cost shares or certification of unresolved audit claims.",
-  "base_source": "96f0fc5a8ac59a662fcc42da50a2260cc3c6847b",
+  "base_source": "4b785a185d330c2434c14bde7fb7325927a8facc",
   "previous_inventory": "audrey-application-impact-order-2026-10-15.json",
-  "pending_findings": 285,
+  "pending_findings": 305,
   "reports": [
     {
       "report_rank": 1,
       "crate": "dreamvm-sched",
       "report": "performance-and-efficiency-dreamvm-sched-findings.md",
-      "input_sha256": "dd6c6db985bb0247231b8a8eb6c16e458d4a6ba4385b6736089a73dd610a3a2f",
+      "input_sha256": "6de5b86d564d0e4d148226651745431971e56273c93a00b413f9c915b6095857",
       "findings": [
-        {
-          "id": "F-0065",
-          "title": "Noncollecting slots obtain a heap snapshot solely for GC monitor events that cannot run"
-        },
-        {
-          "id": "F-0079",
-          "title": "Unprofiled process transitions build and discard profile MFA and PID owners"
-        },
         {
           "id": "F-0092",
           "title": "Process-group notification draining clones services even when its queue is empty"
@@ -87,8 +79,12 @@
           "title": "Normal NIF environments copy a caller PID that the resident loan already supplies"
         },
         {
+          "id": "F-0162",
+          "title": "Dirty NIF admission clones an accounting owner at its final handoff"
+        },
+        {
           "id": "F-0001",
-          "title": "Yielding detachment allocates an ordinal map that it immediately discards"
+          "title": "Yielding root checks allocate ordinal maps that they immediately discard"
         },
         {
           "id": "F-0114",
@@ -115,6 +111,14 @@
           "title": "Ordinary process BIF settlement clones a service owner used only by native_info"
         },
         {
+          "id": "F-0155",
+          "title": "Ordinary synchronous process BIFs retain an unused clock-monitor registry"
+        },
+        {
+          "id": "F-0154",
+          "title": "Scalar process-BIF results clone the table for immediate atom lookup"
+        },
+        {
           "id": "F-0136",
           "title": "Fixed stateless results clone the atom table for immediate admission"
         },
@@ -127,6 +131,14 @@
           "title": "Ordinary ETS information terminals compute fixation clocks they discard"
         },
         {
+          "id": "F-0167",
+          "title": "Already ordered maps allocate and fill merge scratch they never read"
+        },
+        {
+          "id": "F-0166",
+          "title": "Canonical-map merge sort recopies the entire permutation after each pass"
+        },
+        {
           "id": "F-0139",
           "title": "Every selected process-flag update reads defaults and heap metadata used by only a few flags"
         },
@@ -137,6 +149,14 @@
         {
           "id": "F-0144",
           "title": "Timer setup creates temporary identity and atom-table owners"
+        },
+        {
+          "id": "F-0163",
+          "title": "Demonitor preflight creates avoidable temporary identity owners"
+        },
+        {
+          "id": "F-0153",
+          "title": "Alias removal copies the current PID solely for comparisons"
         },
         {
           "id": "F-0066",
@@ -169,6 +189,26 @@
         {
           "id": "F-0124",
           "title": "Port send phases clone the current PID only for borrowed preparation"
+        },
+        {
+          "id": "F-0168",
+          "title": "Port event-route preparation copies a domain that its table already lends"
+        },
+        {
+          "id": "F-0159",
+          "title": "Fixed port results allocate a raw Atom just to read its name"
+        },
+        {
+          "id": "F-0156",
+          "title": "Port completion clones the atom table for synchronous lookups"
+        },
+        {
+          "id": "F-0160",
+          "title": "Port demonitor routing snapshots the same origin twice and discards the first"
+        },
+        {
+          "id": "F-0158",
+          "title": "Port demonitor completion copies its reference only to borrow it"
         },
         {
           "id": "F-0072",
@@ -247,6 +287,14 @@
           "title": "Substrate query routing retains a PID that the query already keeps alive"
         },
         {
+          "id": "F-0150",
+          "title": "Reply-route preparation copies a requester used only as a borrowed key"
+        },
+        {
+          "id": "F-0164",
+          "title": "Suspension reply preparation clones a target whose original is finished"
+        },
+        {
           "id": "F-0119",
           "title": "Gen-call encoders clone identities into a borrowed temporary before retaining them again"
         },
@@ -285,6 +333,14 @@
         {
           "id": "F-0142",
           "title": "Unmonitored asynchronous spawn clones its reply reference into an eager Option argument"
+        },
+        {
+          "id": "F-0157",
+          "title": "Classic port birth copies identities solely for synchronous trace preparation"
+        },
+        {
+          "id": "F-0161",
+          "title": "Port-open trace setup eagerly copies a PID that can stay borrowed"
         },
         {
           "id": "F-0033",
@@ -341,6 +397,10 @@
         {
           "id": "F-0112",
           "title": "Port-monitor exit cleanup clones its owned Port at the request's final handoff"
+        },
+        {
+          "id": "F-0169",
+          "title": "Port-close trace setup duplicates the registered name retained by its cleanup"
         },
         {
           "id": "F-0031",
@@ -447,6 +507,14 @@
           "title": "Spawn sequence builders retain an atom table for synchronous borrowed resolvers"
         },
         {
+          "id": "F-0148",
+          "title": "Sequential trace settlement creates temporary current-PID owners"
+        },
+        {
+          "id": "F-0165",
+          "title": "Trace publication copies a domain used only by a synchronous permission check"
+        },
+        {
           "id": "F-0141",
           "title": "Disabling saved-call recording retains a buffer that selected re-enabling replaces"
         },
@@ -519,6 +587,10 @@
           "title": "Process snapshots stage a heap-size HashMap between two equivalent resident walks"
         },
         {
+          "id": "F-0149",
+          "title": "Allocator fanout clones an unused requester identity for every scheduler"
+        },
+        {
           "id": "F-0002",
           "title": "Unbound affinity preparation builds a CPU-order vector that no assignment reads"
         },
@@ -533,6 +605,14 @@
         {
           "id": "F-0135",
           "title": "System-logger replacement clones the borrowed prior destination before encoding it"
+        },
+        {
+          "id": "F-0151",
+          "title": "Unrelated system-flag updates read the spawn-default cache"
+        },
+        {
+          "id": "F-0152",
+          "title": "Binding-policy dispatch clones the name from a consumed flag"
         },
         {
           "id": "F-0014",
@@ -587,8 +667,6 @@
         {
           "priority_band": "ordinary scheduling, messages and polled continuations",
           "ids": [
-            "F-0065",
-            "F-0079",
             "F-0092",
             "F-0019",
             "F-0126",
@@ -606,6 +684,7 @@
             "F-0009",
             "F-0098",
             "F-0111",
+            "F-0162",
             "F-0001",
             "F-0114",
             "F-0040",
@@ -613,12 +692,18 @@
             "F-0052",
             "F-0023",
             "F-0063",
+            "F-0155",
+            "F-0154",
             "F-0136",
             "F-0129",
             "F-0131",
+            "F-0167",
+            "F-0166",
             "F-0139",
             "F-0128",
             "F-0144",
+            "F-0163",
+            "F-0153",
             "F-0066",
             "F-0080",
             "F-0093"
@@ -632,6 +717,11 @@
             "F-0071",
             "F-0074",
             "F-0124",
+            "F-0168",
+            "F-0159",
+            "F-0156",
+            "F-0160",
+            "F-0158",
             "F-0072",
             "F-0097",
             "F-0020",
@@ -651,6 +741,8 @@
             "F-0130",
             "F-0140",
             "F-0068",
+            "F-0150",
+            "F-0164",
             "F-0119",
             "F-0121",
             "F-0120",
@@ -666,6 +758,8 @@
             "F-0034",
             "F-0056",
             "F-0142",
+            "F-0157",
+            "F-0161",
             "F-0033",
             "F-0058",
             "F-0024",
@@ -680,6 +774,7 @@
             "F-0108",
             "F-0109",
             "F-0112",
+            "F-0169",
             "F-0031",
             "F-0055",
             "F-0057",
@@ -711,6 +806,8 @@
             "F-0122",
             "F-0107",
             "F-0106",
+            "F-0148",
+            "F-0165",
             "F-0141",
             "F-0101"
           ]
@@ -734,10 +831,13 @@
             "F-0012",
             "F-0013",
             "F-0099",
+            "F-0149",
             "F-0002",
             "F-0050",
             "F-0138",
             "F-0135",
+            "F-0151",
+            "F-0152",
             "F-0014",
             "F-0018",
             "F-0028",
@@ -1577,5 +1677,6 @@
       ]
     }
   ],
-  "refresh_rule": "Preserve appended unresolved entries; refresh arrivals against current reachability when encountered and reassess report priority at report boundaries. Counts and old hashes are snapshot identities, never deletion criteria."
+  "refresh_rule": "Preserve appended unresolved entries; refresh arrivals against current reachability when encountered and reassess report priority at report boundaries. Counts and old hashes are snapshot identities, never deletion criteria.",
+  "previous_snapshot_sha256": "e4799eb3ff6e11ee2a19122c3fbde0253d55a82ea8d22ff02ad29d402f67141b"
 }

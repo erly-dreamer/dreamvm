@@ -1,13 +1,14 @@
 # Expanded application-impact order after initial scheduler fixes
 
-This snapshot contains 285 unresolved findings across sixteen reports. Forty
-scheduler entries arrived after the earlier 107-entry snapshot; four scheduler
-findings have since been resolved and removed. The complete current IDs, titles,
-input hashes and prospective execution order live in the
+The current prospective inventory contains 305 unresolved findings across
+sixteen reports. The scheduler input now extends through F0169 and contains
+163 unresolved entries. The complete IDs, titles, input hashes and execution
+order live in the
 [inventory](audrey-application-impact-order-2026-10-15-expanded.json).
 The [earlier ordering](audrey-application-impact-order-2026-10-15.md)
-retains the original report-level rationale. All other report inventories and
-internal orders remain the same; their current hashes are recorded again.
+retains the initial report-level rationale. Other report hashes and internal
+orders are unchanged. This current ordering is updated as findings arrive or
+resolve; Git retains prior snapshots.
 
 Priority combines ordinary-application reachability, frequency once reached,
 and scaling/allocation/lock costs. It is not a measured cost share or acceptance
@@ -34,7 +35,7 @@ Cold or small genuine costs remain included. None are moved to a backlog.
 | 15 | dreamvm-native-statepoint | Native planning and proof consumers |
 | 16 | dreamvm-boot-image | Build/envelope work; production activation detached |
 
-The forty additions are inserted into the existing five scheduler bands,
+The additions are inserted into the existing five scheduler bands,
 preserving prior unresolved relative order. Reached result writers (F0126),
 ordinary send/receive identity borrowing (F0123/F0134), actual normal Rustler
 NIF/load environment setup (F0111), root-inventory/staging borrowing (F0114),
@@ -48,7 +49,7 @@ process exit. Optional receive/custom tracing, NIF atom conversion, match-spec
 builds and saved-call capacity retirement stay conditional. Disabling saved
 calls can retire unused capacity without establishing an RSS decrease.
 Configuration, init-stop/logger replacement and exceptional result construction
-remain later. The five bands contain 35/29/30/17/32 unresolved findings.
+remain later. The five bands contain 40/36/33/19/35 unresolved findings.
 
 Source checks distinguish a method's own operations from the frequency of its
 callers. The ordinary-slot GC inventory caller is collection-dependent;
@@ -58,12 +59,21 @@ control, mailbox-await and terminal cleanup rather than every ordinary slot. Nat
 callback, not per pure-BEAM BIF. ETS scalar/point operations and timer setup can
 be frequent in relevant applications but are not unconditional scheduling work.
 
-The ordinary noncollecting-slot GC-monitor heap observation remains the next
-finding. Its proposed conditional capture adds a branch and needs matched
-release comparisons, collecting/populated controls and unchanged monitor values.
-Keep the pre-GC/max-heap observations and postcollection capture before the
-self-GC reply. Do not infer runtime gains from a removed source expression if
-the optimizer already eliminates its work.
+The next finding is process-group notification service borrowing (F0092), an
+unconditional drain cost including empty passes. Among newer entries, generic
+synchronous process-BIF settlement (F0155/F0154) is a broad reached join,
+including no-effect/scalar terminals, but excludes traps, earlier dedicated
+handlers and stateless BIFs outside that join. Dirty NIF accounting (F0162)
+belongs beside actual Rustler admission, not every lexical native call.
+
+Ordered canonical-map installation (F0167) serves successful maps:from_list
+builds after producer sorting/deduplication, even for initially shuffled or
+duplicate inputs. Source-order map permutation copying (F0166) instead serves
+Jiffy materialization. Both scale with map size; neither is ordinary map lookup
+or every bytecode map construction. Port command/fixed-result work includes
+tracing-disabled paths, while birth and registered-close costs remain lifecycle
+work. Allocator fanout and binding/system-flag configuration stay requested
+introspection or control operations.
 
 Fresh-eyes review independently reads the new finding blocks and their callers,
 then checks complete ID coverage and placement. Snapshot counts are not deletion
