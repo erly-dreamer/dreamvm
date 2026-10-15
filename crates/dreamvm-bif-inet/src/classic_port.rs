@@ -663,13 +663,7 @@ impl ClassicPortResource {
                 })
                 .ok(),
             ClassicResource::Datagram(resource) => resource
-                .with_value(|state| {
-                    if state.inner().is_closed() {
-                        0
-                    } else {
-                        1
-                    }
-                })
+                .with_value(|state| if state.inner().is_closed() { 0 } else { 1 })
                 .ok(),
         }
     }

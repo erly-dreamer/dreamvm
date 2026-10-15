@@ -655,7 +655,12 @@ fn receive_kind<'call>(
             return selected_socket_raise(call, ExceptionSpec::NoRuntime);
         }
         reservation.key = Some(key);
-        match admit_operation_ref(&slot.read_queue, &slot.pending_recv, key, reference, owner,
+        match admit_operation_ref(
+            &slot.read_queue,
+            &slot.pending_recv,
+            key,
+            reference,
+            owner,
             #[cfg(feature = "socket-exit-associations")]
             slot.exit_associations.get(),
         ) {

@@ -22,7 +22,10 @@ pub(super) struct Source {
 
 impl Source {
     pub(super) fn new(associations: Arc<Associations>, socket: SocketKey) -> Self {
-        Self { associations, socket }
+        Self {
+            associations,
+            socket,
+        }
     }
 
     pub(super) fn try_associate(&self, owner: &Pid) -> Result<Ticket, ()> {
@@ -30,7 +33,8 @@ impl Source {
     }
 
     pub(super) fn try_associate_requestor(&self, owner: &Pid) -> Result<Ticket, ()> {
-        self.associations.try_associate_checked(owner, self.socket, true)
+        self.associations
+            .try_associate_checked(owner, self.socket, true)
     }
 }
 
@@ -63,12 +67,14 @@ impl Associations {
 
     #[cfg(test)]
     pub(super) fn fail_next_reservation(&self) {
-        self.fail_reservation.store(true, std::sync::atomic::Ordering::Release);
+        self.fail_reservation
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(test)]
     pub(super) fn fail_next_snapshots(&self, count: usize) {
-        self.fail_snapshots.store(count, std::sync::atomic::Ordering::Release);
+        self.fail_snapshots
+            .store(count, std::sync::atomic::Ordering::Release);
     }
 
     #[cfg(test)]
@@ -114,7 +120,10 @@ impl Associations {
         if owner.local_parts(&self.identity_domain).is_none() {
             return Err(());
         }
-        let mut by_process = self.by_process.lock().expect("socket associations poisoned");
+        let mut by_process = self
+            .by_process
+            .lock()
+            .expect("socket associations poisoned");
         // Production binds the original VM LiveSet view before dispatch.
         // Closing is published before its observer snapshots this table, and
         // the observer holds neither LiveSet shard nor arrival-state locks.
@@ -122,11 +131,19 @@ impl Associations {
         // or observes Closing and never publishes a registration.
         // Controller publication retains its separate original slots-lock
         // handshake and must not replace an accepted transfer with refusal.
-        if requestor && self.process_liveness.get().is_some_and(|probe| !probe(owner)) {
+        if requestor
+            && self
+                .process_liveness
+                .get()
+                .is_some_and(|probe| !probe(owner))
+        {
             return Err(());
         }
         #[cfg(test)]
-        if self.fail_reservation.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        if self
+            .fail_reservation
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+        {
             return Err(());
         }
         if let Some(sockets) = by_process.get_mut(owner) {
@@ -157,14 +174,21 @@ impl Associations {
             return Ok(Vec::new());
         }
         #[cfg(test)]
-        if self.fail_snapshots.fetch_update(
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Acquire,
-            |remaining| remaining.checked_sub(1),
-        ).is_ok() {
+        if self
+            .fail_snapshots
+            .fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |remaining| remaining.checked_sub(1),
+            )
+            .is_ok()
+        {
             return Err(());
         }
-        let by_process = self.by_process.lock().expect("socket associations poisoned");
+        let by_process = self
+            .by_process
+            .lock()
+            .expect("socket associations poisoned");
         let Some(sockets) = by_process.get(owner) else {
             return Ok(Vec::new());
         };
