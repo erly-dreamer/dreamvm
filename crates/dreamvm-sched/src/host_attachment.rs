@@ -2298,6 +2298,7 @@ mod selected_tests {
     #[test]
     fn keyed_host_slots_preserve_sparse_identity_and_original_removal_order() {
         let Fixture {
+            kernel: _kernel,
             mut store,
             pid,
             key,
@@ -2385,6 +2386,7 @@ mod selected_tests {
     #[test]
     fn keyed_terminal_host_cannot_be_overwritten_by_another_binding() {
         let Fixture {
+            kernel: _kernel,
             mut store,
             pid,
             key,
