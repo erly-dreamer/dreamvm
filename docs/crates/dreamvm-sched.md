@@ -1,5 +1,14 @@
 # dreamvm-sched
 
+A remote `process_flag/3` request changes save-calls state only under the
+original target signal owner. That owner reserves the replacement history
+before committing the depth and prepares the previous-depth reply before
+publication. Invalid requests and target exit retain the original default
+`badarg` reply. Caller cancellation never retracts an issued mutation; reply
+retirement follows the existing exact destination lifecycle. Current-process
+changes retain their original preparation and scheduling transition.
+
+
 Native child admission distinguishes plain spawn from proc_lib-style startup.
 Plain Async, Thread, Fiber, and scope helpers retain an empty dictionary;
 service and supervisor factories explicitly select startup metadata before

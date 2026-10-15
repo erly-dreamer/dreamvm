@@ -1,5 +1,15 @@
 # dreamvm-bif-erlang
 
+Selected `erts_internal:process_flag/3` admits only the shared OTP
+`save_calls` operation. The self path uses the existing current-process
+settlement. Other local PIDs receive a typed ordered request, and the BIF
+returns its canonical reference before the target posts `{Ref, Result}`.
+Invalid remote flag or value inputs remain ordered target requests with a
+`badarg` outcome. Nonlocal or non-PID inputs return the internal `badtype`
+value. The loaded OTP wrapper owns public error framing and selective reply
+receive; no generic RPC closure or arbitrary argument graph is retained.
+
+
 Equality BIFs finish synchronously only for a validated Small/Float/Atom/Nil
 pair. That terminal records one semantic pair reduction through the original
 NativeCall receipt. Compound, bignum, binary, resource and fun values use the

@@ -1,5 +1,13 @@
 # dreamvm-process
 
+Remote save-calls changes use one rootless typed request in the original
+signal queue. Its prepared reply retains the caller reference and defaults
+to `badarg` if the target exits before mutation. The request remains issued
+when its requester exits; only the original reply route may retire. The
+same destination-built reply owner publishes the ordinary `{Ref, Result}`
+message without borrowing a foreign heap or retaining resident words.
+
+
 Fiber completion carries the canonical detached `ProcessApplyResult` from
 `dreamvm-messaging`. This lower pure vocabulary adds no scheduler or I/O
 ownership. The original future is restored before its one result enters the
