@@ -1190,6 +1190,12 @@ OTP's file layout exactly:
   Pinned OTP `rand.beam` owns random seeding, state transitions, and output.
   Its `rand_seed` state lives in the ordinary process dictionary; selected
   `bs_get_float2` supports the BEAM body, and no native rand state mirrors it.
+  Handler maps and their funs stay in that ordinary BEAM execution path.
+  `next` receives the raw generator state; optional `uniform`, `uniform_n`,
+  `jump`, and `bytes` callbacks receive the complete handler/state tuple.
+  The committed rand differential qualifies overrides, next-based fallbacks,
+  original caller identity, dictionary and unread mail through callback GC,
+  and seed preservation after a caught callback error.
   `is_integer/1` is true for bignums, so
   an argument guarded that way is *entered* rather than rejected, and what the
   boxed case then meets is the argument's own bound: a `rand:bytes/1` count no

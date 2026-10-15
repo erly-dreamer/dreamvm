@@ -487,11 +487,6 @@ Coordinate cross-repository changes without duplicating identity or wire logic.
   SIGINT/break handling. Distinguish documented backend-specific limits from
   accepted flags whose promised observable effects are absent.
 
-- **Rand plug-in callbacks.** Complete the documented handler-map fun protocol
-  through current callable roots and process-owned apply. The register records
-  both directions of this gap; ordinary seeded reproducibility is not proof
-  of plug-in support.
-
 - **Native Windows clock replay.** Run the paired VmClock correction and
   single-mode finalization laws on native Windows, preserving virtual-clock
   behavior. The current real-BEAM time-offset monitor differential already

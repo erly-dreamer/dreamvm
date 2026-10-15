@@ -62,7 +62,7 @@ run_plugin() ->
     Hook = fun(Name) ->
         Owner = self(),
         Owner = get(plugin_owner),
-        true = erlang:garbage_collect(),
+        true = erts_internal:garbage_collect(major),
         2816 = byte_size(Payload),
         put(plugin_calls, [Name | get(plugin_calls)])
     end,

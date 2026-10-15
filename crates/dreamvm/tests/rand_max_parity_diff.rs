@@ -66,7 +66,20 @@ fn public_rand_max_handler_semantics_match_pinned_otp() {
         .expect("rand_max_parity.beam must load");
     let actual = vm
         .run_scheduled("rand_max_parity", "run", &[])
-        .expect("rand_max_parity:run/0 must complete on DREAM");
+        .unwrap_or_else(|error| match error {
+            dreamvm::VmError::CallError(error) => match *error {
+                dreamvm_interp::InterpError::OwnedUncaughtException(exception) => {
+                    let (class, _, reason, stacktrace) = exception.into_parts();
+                    panic!(
+                        "rand oracle raised {class:?}: reason={:?}, stacktrace={:?}",
+                        dreamvm_etf::owned_to_etf(reason),
+                        dreamvm_etf::owned_to_etf(stacktrace)
+                    );
+                }
+                error => panic!("rand oracle failed: {error:?}"),
+            },
+            error => panic!("rand oracle failed: {error:?}"),
+        });
 
     assert_eq!(
         selected_value::into_etf(actual),
