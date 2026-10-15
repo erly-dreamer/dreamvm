@@ -52,37 +52,56 @@ fn tempdir(tag: &str) -> TempDir {
     support::tempdir(&format!("tarzip-{tag}"))
 }
 
-/// Run a command with a wall-clock timeout. Returns `(stdout, code)`; a
-/// timed-out process is killed and reported as `("<TIMEOUT>", -2)` so a hang
+/// Run a command with a wall-clock timeout. Returns `(stdout, code, stderr)`; a
+/// timed-out process is killed and reports stdout `<TIMEOUT>` and code `-2`, so a hang
 /// is a loud, deterministic failure rather than a stalled test run.
-fn run_with_timeout(mut cmd: Command, timeout: Duration) -> (String, i32) {
+fn run_with_timeout(mut cmd: Command, timeout: Duration) -> (String, i32, String) {
+    use std::io::{Read, Seek};
+
+    // A file retains failure diagnostics without filling a stderr pipe while
+    // this thread waits for the child to exit.
+    let mut stderr = tempfile::tempfile().expect("create child stderr");
     cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(stderr.try_clone().expect("clone child stderr"));
     let mut child = cmd.spawn().expect("spawn child");
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait().expect("try_wait") {
             let mut out = String::new();
             if let Some(mut so) = child.stdout.take() {
-                use std::io::Read;
                 let _ = so.read_to_string(&mut out);
             }
-            return (out, status.code().unwrap_or(-1));
+            stderr.rewind().expect("rewind child stderr");
+            let mut diagnostics = String::new();
+            stderr
+                .read_to_string(&mut diagnostics)
+                .expect("read child stderr");
+            return (out, status.code().unwrap_or(-1), diagnostics);
         }
         if start.elapsed() > timeout {
             let _ = child.kill();
             let _ = child.wait();
-            return ("<TIMEOUT>".to_string(), -2);
+            stderr.rewind().expect("rewind child stderr");
+            let mut diagnostics = String::new();
+            stderr
+                .read_to_string(&mut diagnostics)
+                .expect("read child stderr");
+            return ("<TIMEOUT>".to_string(), -2, diagnostics);
         }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-fn run_otp(otp_root: &Path, script: &Path, args: &[&str]) -> (String, i32) {
+fn run_otp(otp_root: &Path, script: &Path, args: &[&str]) -> (String, i32, String) {
     run_otp_in(otp_root, script, args, None)
 }
 
-fn run_otp_in(otp_root: &Path, script: &Path, args: &[&str], cwd: Option<&Path>) -> (String, i32) {
+fn run_otp_in(
+    otp_root: &Path,
+    script: &Path,
+    args: &[&str],
+    cwd: Option<&Path>,
+) -> (String, i32, String) {
     let mut cmd = Command::new(otp_root.join("bin").join("escript"));
     cmd.arg(script).args(args);
     if let Some(d) = cwd {
@@ -91,7 +110,7 @@ fn run_otp_in(otp_root: &Path, script: &Path, args: &[&str], cwd: Option<&Path>)
     run_with_timeout(cmd, Duration::from_secs(30))
 }
 
-fn run_dream(otp_root: &Path, script: &Path, args: &[&str]) -> (String, i32) {
+fn run_dream(otp_root: &Path, script: &Path, args: &[&str]) -> (String, i32, String) {
     run_dream_in(otp_root, script, args, None)
 }
 
@@ -100,7 +119,7 @@ fn run_dream_in(
     script: &Path,
     args: &[&str],
     cwd: Option<&Path>,
-) -> (String, i32) {
+) -> (String, i32, String) {
     let mut cmd = Command::new(dream_bin());
     cmd.arg("escript")
         .arg(script)
@@ -137,13 +156,13 @@ fn assert_escript_matches(otp_root: &Path, name: &str, body: &str) {
 
     assert_eq!(
         dream.0, otp.0,
-        "[{name}] stdout diverged:\n dream={:?}\n   otp={:?}",
-        dream.0, otp.0
+        "[{name}] stdout diverged:\n dream={:?}\n   otp={:?}\n dream status={} stderr={}\n   otp status={} stderr={}",
+        dream.0, otp.0, dream.1, dream.2, otp.1, otp.2
     );
     assert_eq!(
         dream.1, otp.1,
-        "[{name}] exit code diverged: dream={} otp={}",
-        dream.1, otp.1
+        "[{name}] exit code diverged: dream={} otp={}\n dream stderr={}\n   otp stderr={}",
+        dream.1, otp.1, dream.2, otp.2
     );
 }
 
