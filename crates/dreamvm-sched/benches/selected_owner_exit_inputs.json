@@ -1,0 +1,26 @@
+{
+  "description": "Actual Scheduler selected natural exits with constructed production-admitted inbound name bindings; retained/prefill count bindings shared across homes, not processes. Full total is aggregate; reduced total preserves populations. Whole-command setup and lifecycle are included.",
+  "full_total": 1024,
+  "reduced_total": 4,
+  "phase_seconds": {"ready":600,"prepare":600,"work":180,"teardown":600},
+  "rows": [
+    {"label":"exit-empty-1","work":"exit","retained":0,"prefill":0,"target_keys":0,"homes":1},
+    {"label":"exit-empty-4","work":"exit","retained":0,"prefill":0,"target_keys":0,"homes":4},
+    {"label":"exit-one-1","work":"exit","retained":1,"prefill":1,"target_keys":0,"homes":1},
+    {"label":"exit-one-4","work":"exit","retained":1,"prefill":1,"target_keys":0,"homes":4},
+    {"label":"exit-4096-1","work":"exit","retained":4096,"prefill":4096,"target_keys":0,"homes":1},
+    {"label":"exit-4096-4","work":"exit","retained":4096,"prefill":4096,"target_keys":0,"homes":4},
+    {"label":"exit-65536-1","work":"exit","retained":65536,"prefill":65536,"target_keys":0,"homes":1},
+    {"label":"exit-65536-4","work":"exit","retained":65536,"prefill":65536,"target_keys":0,"homes":4},
+    {"label":"exit-sparse-1","work":"exit","retained":4096,"prefill":65536,"target_keys":0,"homes":1},
+    {"label":"exit-sparse-4","work":"exit","retained":4096,"prefill":65536,"target_keys":0,"homes":4},
+    {"label":"demonitor-4096-1","work":"demonitor","retained":4096,"prefill":4096,"target_keys":0,"homes":1},
+    {"label":"demonitor-4096-4","work":"demonitor","retained":4096,"prefill":4096,"target_keys":0,"homes":4},
+    {"label":"exit-positive-one-1","work":"exit","retained":4096,"prefill":4096,"target_keys":1,"homes":1},
+    {"label":"exit-positive-one-4","work":"exit","retained":4096,"prefill":4096,"target_keys":1,"homes":4},
+    {"label":"exit-positive-64-1","work":"exit","retained":4096,"prefill":4096,"target_keys":64,"homes":1},
+    {"label":"exit-positive-64-4","work":"exit","retained":4096,"prefill":4096,"target_keys":64,"homes":4},
+    {"label":"peer-cleanup-4096-1","work":"peer","retained":4096,"prefill":4096,"target_keys":0,"homes":1},
+    {"label":"peer-cleanup-4096-4","work":"peer","retained":4096,"prefill":4096,"target_keys":0,"homes":4}
+  ]
+}
