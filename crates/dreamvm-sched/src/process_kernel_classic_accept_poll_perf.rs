@@ -501,14 +501,21 @@ fn work(
                         .restore_classic_async_accept_front(original);
                     step(scheduler);
                 } else {
-                    let query = scheduler
-                        .io
-                        .port_table
-                        .prepare_classic_control_query(&listener, 0x03f1_a305, &[])
-                        .unwrap()
-                        .unwrap();
-                    let (address, activity) = query.into_parts();
-                    assert_eq!(address.len(), 8);
+                    let (address, activity) = {
+                        // The query resolves this canonical listener through
+                        // its original VM's scoped registry, like ordinary
+                        // service callbacks. A prior run_one restores TLS.
+                        let mut drive = scheduler.drive_context();
+                        drive
+                            .scheduler_mut()
+                            .io
+                            .port_table
+                            .prepare_classic_control_query(&listener, 0x03f1_a305, &[])
+                            .unwrap()
+                            .unwrap()
+                            .into_parts()
+                    };
+                    assert_eq!(address.len(), 8, "original name control reply: {address:?}");
                     assert_eq!(&address[..2], &[1, 1]);
                     let port = u16::from_be_bytes([address[2], address[3]]);
                     drop(activity);
