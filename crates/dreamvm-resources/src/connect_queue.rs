@@ -416,13 +416,13 @@ mod tests {
         let admission = state.prepare_auto_connect(peer.clone()).unwrap();
         assert_eq!(state.depth(), 0);
         assert!(!state.is_pending(&peer));
-        assert!(
-            state
-                .identity_domain
-                .snapshot_node_entries(|_| {})
-                .unwrap()
-                .is_empty()
+        let known = state.identity_domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(known.len(), 1, "a reserved peer is not published");
+        assert_eq!(
+            known[0].node,
+            *state.identity_domain.wire_identity().node().as_atom()
         );
+        assert!(known[0].connected.is_none());
         drop(admission);
         assert_eq!(state.prepared_auto_connects.load(Ordering::Relaxed), 0);
         state.prepare_auto_connect(peer.clone()).unwrap().commit();
@@ -554,9 +554,22 @@ mod tests {
         let drained = state.drain();
         drop(state);
         assert!(domain.node_connection_pending(peer.as_atom()));
+        let local_node = domain.wire_identity().node().as_atom().clone();
+        let known = domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(known.len(), 2);
+        assert!(known.iter().any(|entry| entry.node == local_node));
+        assert!(known.iter().any(|entry| entry.node == *peer.as_atom()));
+        assert!(known.iter().all(|entry| entry.connected.is_none()));
         drop(drained);
         assert!(!domain.node_connection_pending(peer.as_atom()));
-        assert!(domain.snapshot_node_entries(|_| {}).unwrap().is_empty());
+        let remaining = domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "only canonical local membership remains"
+        );
+        assert_eq!(remaining[0].node, local_node);
+        assert!(remaining[0].connected.is_none());
     }
 
     #[test]

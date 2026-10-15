@@ -5240,16 +5240,25 @@ mod tests {
                 .is_none()
         );
         let known = node.identity_domain.snapshot_node_entries(|_| {}).unwrap();
-        assert_eq!(known.len(), 1);
-        assert_eq!(known[0].node, *peer.as_atom());
-        assert!(known[0].connected.is_none());
+        assert_eq!(known.len(), 2);
+        let local_node = node
+            .identity_domain
+            .wire_identity()
+            .node()
+            .as_atom()
+            .clone();
+        assert!(known.iter().any(|entry| entry.node == local_node));
+        assert!(known.iter().any(|entry| entry.node == *peer.as_atom()));
+        assert!(known.iter().all(|entry| entry.connected.is_none()));
         drop(retained);
-        assert!(
-            node.identity_domain
-                .snapshot_node_entries(|_| {})
-                .unwrap()
-                .is_empty()
+        let remaining = node.identity_domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "the external carrier alone retains the peer"
         );
+        assert_eq!(remaining[0].node, local_node);
+        assert!(remaining[0].connected.is_none());
         drop(accepted);
     }
 
@@ -5300,22 +5309,29 @@ mod tests {
                 .is_none()
         );
         let entries = node.identity_domain.snapshot_node_entries(|_| {}).unwrap();
-        assert_eq!(
-            entries.len(),
-            1,
-            "the queued remote pid retains its disconnected entry"
-        );
+        assert_eq!(entries.len(), 2);
+        let local_node = node
+            .identity_domain
+            .wire_identity()
+            .node()
+            .as_atom()
+            .clone();
+        assert!(entries.iter().any(|entry| entry.node == local_node));
+        assert!(entries.iter().any(|entry| entry.node == *peer.as_atom()));
+        assert!(entries.iter().all(|entry| entry.connected.is_none()));
         let events = rx.drain();
         assert!(
             events.iter().any(|event| matches!(event, DistEvent::NodeDown { link_pairs, .. } if link_pairs == &[(local.clone(), DreamPid::external(remote.clone()))]))
         );
         drop(events);
-        assert!(
-            node.identity_domain
-                .snapshot_node_entries(|_| {})
-                .unwrap()
-                .is_empty()
+        let remaining = node.identity_domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "dropping the queued identity retires the peer"
         );
+        assert_eq!(remaining[0].node, local_node);
+        assert!(remaining[0].connected.is_none());
         drop(accepted);
     }
 

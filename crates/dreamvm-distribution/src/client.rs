@@ -3607,13 +3607,20 @@ mod tests {
             ]
         ));
         let known = domain.snapshot_node_entries(|_| {}).unwrap();
-        assert_eq!(
-            known.len(),
-            1,
-            "queued remote identities retain the peer entry"
-        );
+        assert_eq!(known.len(), 2);
+        let local_node = domain.wire_identity().node().as_atom().clone();
+        assert!(known.iter().any(|entry| entry.node == local_node));
+        assert!(known.iter().any(|entry| entry.node == *remote.node()));
+        assert!(known.iter().all(|entry| entry.connected.is_none()));
         drop(events);
-        assert!(domain.snapshot_node_entries(|_| {}).unwrap().is_empty());
+        let remaining = domain.snapshot_node_entries(|_| {}).unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "only canonical local membership remains"
+        );
+        assert_eq!(remaining[0].node, local_node);
+        assert!(remaining[0].connected.is_none());
         drop(server_connection);
     }
 
