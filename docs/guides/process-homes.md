@@ -13,6 +13,11 @@ The runnable comparison is the
 [process-homes example](../../examples/process-homes/), which runs one typed
 protocol across all three.
 
+Plain Async, Thread, and Fiber processes start with an empty process dictionary.
+They inherit the spawning process's group leader. Services and supervisors
+also install proc_lib-style startup metadata before their initializer runs;
+see [native child startup](supervision.md#inspect-native-child-startup).
+
 ## Async — the default
 
 An async process runs as a Tokio future on the host runtime. This is the

@@ -1,5 +1,16 @@
 # dreamvm-sched
 
+Native child admission distinguishes plain spawn from proc_lib-style startup.
+Plain Async, Thread, Fiber, and scope helpers retain an empty dictionary;
+service and supervisor factories explicitly select startup metadata before
+initialization. Group-leader inheritance remains independent of this choice.
+The original requester observation stays cold until seating; only proc_lib
+startup detaches its actual dictionary ancestry under the original heap lease.
+This matches pinned OTP's empty dictionary in `erl_process.c` and explicit
+`proc_lib:init_p` dictionary initialization. Avoiding the build for plain homes
+also avoids its initial-call tuple and temporary projection tuple, without
+changing the native process-info initial-call descriptor.
+
 Native child admission inherits the exact requester's group leader and
 proc_lib-style ancestry before publication. The parent's actual dictionary
 supplies its inherited list; its registered name, or PID when unnamed,

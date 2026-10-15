@@ -691,7 +691,9 @@ pub(crate) fn seat_supervisor_initializing(
         lower_child,
     });
     let nested_exit: Arc<dyn HostExitControl> = Arc::new(NestedExitSender(nested_exit_tx.clone()));
-    let mut config = dreamvm_sched::ChildConfig::new("supervisor").trap_exit(true);
+    let mut config = dreamvm_sched::ChildConfig::new("supervisor")
+        .proc_lib_startup()
+        .trap_exit(true);
     if let Some(name) = name {
         config = config.registered(name);
     }

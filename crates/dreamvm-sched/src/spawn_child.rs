@@ -237,6 +237,13 @@ pub struct ChildConfig {
     registration: Option<Atom>,
     trap_exit: bool,
     native_type: &'static str,
+    startup: NativeChildStartup,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum NativeChildStartup {
+    Plain,
+    ProcLib,
 }
 
 impl ChildConfig {
@@ -247,7 +254,18 @@ impl ChildConfig {
             registration: None,
             trap_exit: false,
             native_type,
+            startup: NativeChildStartup::Plain,
         }
+    }
+
+    /// Install proc_lib-style ancestry and initial-call dictionary metadata.
+    ///
+    /// Service and supervisor factories select this before running their
+    /// initializer. Plain process factories retain an empty dictionary.
+    #[must_use]
+    pub const fn proc_lib_startup(mut self) -> Self {
+        self.startup = NativeChildStartup::ProcLib;
+        self
     }
 
     /// Register the child under `name` before active publication.
@@ -2151,7 +2169,7 @@ struct StagedChild {
 pub struct ChildAdmission<'a> {
     scheduler: &'a mut Scheduler,
     reserved: Option<ReservedProcess>,
-    parent_ancestry: Option<(Pid, Option<Atom>, OwnedTerm)>,
+    requester: Option<ChildRequester>,
     pending_plan_storage: Option<crate::resident_store::PreparedPendingPlanStorage>,
     seated: Option<StagedChild>,
     key: Arc<()>,
@@ -2180,15 +2198,6 @@ impl<'a> ChildAdmission<'a> {
                     .ok_or(ChildAdmissionError::RequesterGone)
             })
             .transpose()?;
-        let parent_ancestry = requester
-            .map(|requester| {
-                let kernel = Self::kernel_mut_of(scheduler);
-                let pid = requester.observed.pid().clone();
-                let name = kernel.state().registered_name(&pid);
-                let ancestors = kernel.child_startup_ancestors(&pid)?;
-                Ok::<_, ChildAdmissionError>((pid, name, ancestors))
-            })
-            .transpose()?;
         #[cfg(feature = "beam")]
         let eval_handle = scheduler
             .try_eval_handle()
@@ -2204,7 +2213,7 @@ impl<'a> ChildAdmission<'a> {
         Ok(Self {
             scheduler,
             reserved: Some(reserved),
-            parent_ancestry,
+            requester: requester.cloned(),
             pending_plan_storage: Some(pending_plan_storage),
             seated: None,
             key: Arc::new(()),
@@ -2360,14 +2369,26 @@ impl<'a> ChildAdmission<'a> {
             .ok_or(ChildAdmissionError::AlreadySeated)?;
         reserved.prepare_native_child(tracker, config.trap_exit, config.native_type);
         let kernel = Self::kernel_mut_of(self.scheduler);
-        reserved
-            .prepare_native_startup_dictionary(
-                kernel.state().term_domain_lease(),
-                &kernel.state().arc_atom_table(),
-                self.parent_ancestry.take(),
-                config.native_type,
-            )
-            .map_err(|_| ChildAdmissionError::StartupMetadata)?;
+        if matches!(config.startup, NativeChildStartup::ProcLib) {
+            let parent_ancestry = self
+                .requester
+                .as_ref()
+                .map(|requester| {
+                    let pid = requester.observed.pid().clone();
+                    let name = kernel.state().registered_name(&pid);
+                    let ancestors = kernel.child_startup_ancestors(&pid)?;
+                    Ok::<_, ChildAdmissionError>((pid, name, ancestors))
+                })
+                .transpose()?;
+            reserved
+                .prepare_native_startup_dictionary(
+                    kernel.state().term_domain_lease(),
+                    &kernel.state().arc_atom_table(),
+                    parent_ancestry,
+                    config.native_type,
+                )
+                .map_err(|_| ChildAdmissionError::StartupMetadata)?;
+        }
         #[cfg(not(feature = "beam"))]
         if kind == ChildExecutionKind::NativeFiber {
             reserved.prepare_pending_native_fiber();
@@ -5490,6 +5511,19 @@ mod tests {
 
     fn pending_receipt() -> (crate::Scheduler, ChildReceipt, ResidentRuntimeReceiver) {
         pending_receipt_with_config(ChildConfig::new("test-child"))
+    }
+
+    #[test]
+    fn plain_native_admission_has_no_dictionary_heap_words() {
+        let (scheduler, receipt, _runtime) = pending_receipt();
+        assert_eq!(scheduler.kernel.resident_memory_stats().total_heap_words, 0);
+        scheduler
+            .kernel
+            .with_resident(receipt.pid(), |process| {
+                assert!(process.native_process_dictionary().is_empty());
+                assert!(process.initial_call.is_some());
+            })
+            .expect("original pending resident");
     }
 
     #[cfg(feature = "beam")]

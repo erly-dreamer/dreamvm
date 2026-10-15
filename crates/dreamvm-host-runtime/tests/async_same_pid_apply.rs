@@ -2858,3 +2858,69 @@ fn refusing_owned_fun_after_other_effect_retires_panicking_capture() {
 fn refusing_owned_fun_after_terminal_retires_panicking_capture() {
     assert_cached_policy_refusal(CachedPolicyRefusal::Terminal);
 }
+
+// OTP-29.0.5 erl_process.c initializes a plain spawn's dictionary to NULL;
+// proc_lib:init_p alone installs $ancestors and $initial_call. Native process
+// homes follow plain spawn semantics even when they execute BEAM in place.
+#[test]
+fn plain_native_homes_start_with_empty_dictionaries() {
+    let runtime = runtime();
+    let (done, received) = std::sync::mpsc::channel();
+    let async_done = done.clone();
+    let asynchronous = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::async_task(move |mut context| async move {
+            let dictionary = context
+                .apply(atom("erlang"), atom("get"), vec![])
+                .await
+                .unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(dictionary).unwrap(),
+                erly_etf::Term::Nil
+            );
+            async_done.send(context.self_pid()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    let thread_done = done.clone();
+    let threaded = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::thread(move |mut context| {
+            let dictionary = context.apply(atom("erlang"), atom("get"), vec![]).unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(dictionary).unwrap(),
+                erly_etf::Term::Nil
+            );
+            thread_done.send(context.self_pid()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    let fibered = runtime
+        .node()
+        .spawn_process_blocking(ProcessSpec::fiber(move |fiber| {
+            let dictionary = fiber.apply(atom("erlang"), atom("get"), vec![]).unwrap();
+            assert_eq!(
+                dreamvm_etf::owned_to_etf(dictionary).unwrap(),
+                erly_etf::Term::Nil
+            );
+            done.send(fiber.self_pid()).unwrap();
+            Ok(())
+        }))
+        .unwrap();
+    let mut expected = vec![
+        asynchronous.pid().clone(),
+        threaded.pid().clone(),
+        fibered.pid().clone(),
+    ];
+    for _ in 0..3 {
+        let pid = received
+            .recv_timeout(Duration::from_secs(5))
+            .expect("plain native dictionary observation");
+        let index = expected
+            .iter()
+            .position(|expected| *expected == pid)
+            .expect("original native PID");
+        expected.swap_remove(index);
+    }
+    assert!(expected.is_empty());
+}

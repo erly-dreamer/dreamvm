@@ -130,7 +130,7 @@ process it talked to a moment ago no longer exists.
 ## Inspect native child startup
 
 A native child inherits its parent's group leader before its initializer runs.
-Its process dictionary contains `$ancestors`, headed by the parent's registered
+A hosted service or supervisor also starts with a process dictionary containing `$ancestors`, headed by the parent's registered
 name or PID, followed by the parent's own ancestry. Interpreted calls from the
 initializer or service callbacks observe that same dictionary and PID.
 

@@ -525,7 +525,9 @@ where
         }
     };
     let (supervised, inbound) = SupervisedGenServer::new();
-    let mut config = ChildConfig::new("gen_server").trap_exit(trap_exit);
+    let mut config = ChildConfig::new("gen_server")
+        .proc_lib_startup()
+        .trap_exit(trap_exit);
     if let Some(name) = registration {
         config = config.registered(name);
     }
